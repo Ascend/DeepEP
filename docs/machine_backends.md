@@ -1,9 +1,9 @@
 # Mesh+PCIe、Mesh+Clos 与 Global Clos
 
-一个安装包包含两个独立实现，共用 `dependencies.lock.json` 固定的 CANN SHMEM。
-Mesh+Clos 保留本仓已有的 HT、LL、
+一个安装包包含两个独立实现，共用 `dependencies.lock.json` 固定的 CANN SHMEM
+`b41a8fa560b03ddfd9001052cd6002c6a28de809`。Mesh+Clos 保留本仓已有的 HT、LL、
 实验组件和接口限制。Direct 实现包含 V1 Buffer、V2 ElasticBuffer、
-MTE/UDMA、fresh/cached、FP8/BF16、permute/unpermute 以及资源接口。
+MTE/UDMA、fresh/cached、FP8/BF16、expand/aggregate 以及资源接口。
 各实现继续使用自己的 kernel、工作区、QP 调度和 handle，功能范围不互相推导。
 Mesh+PCIe（`mesh_pcie`，当前适配 board `0x6c`）使用 Direct 的 MTE kernel，
 Global Clos（`global_clos`）使用 Direct 的 UDMA kernel，不复制公共实现或 SHMEM。
@@ -100,16 +100,13 @@ print(buffer.machine_type, buffer.machine_selection)
 `TOPO_FILE_DESC` 按 topo 边声明解释；有 Clos 且无 NPU Mesh 的设备选择 `global_clos`。
 Mesh+Clos 还需已核对的 Mesh+Clos board 规则（0x03/0x07）。完整四卡 Mesh 域与 board `0x6c`
 共同选择 `mesh_pcie`；主机 NIC 的 `d2h` 声明不算 NPU Clos。
-缺省文件缺失时按 DCMI board 自动选择：`0x03/0x07` 为 `mesh_clos`，
-`0x46/0x48` 为 `global_clos`，`0x6c` 为 `mesh_pcie`。已有文件仍优先按拓扑判断。
-板号只决定 DeepEP 后端；后续 SHMEM 根据硬件信息自动生成 RootInfo 并建链，
-无需创建 `/etc/hccl_rootinfo.json`，但仍需驱动提供的 topo 文件及相应硬件查询可用。
-DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛盾或
+缺省文件缺失时可回退到 Mesh+Clos 及 `0x6c` 的
+DCMI board 规则；DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛盾或
 不完整拓扑报错，要求显式指定，不能仅凭“16 卡”或某一 EID 位推断机型。
 `rootinfo_path="/path/to/rootinfo.json"` 可指定文件；显式文件错误不会悄悄回退。
 这些信息是拓扑声明，不证明物理连接健康或带宽利用率。
 
-现场无法自动识别且已确认机型时，可显式设置 `machine_type`。显式选择跳过
+现场没有可靠 rootinfo 时使用 `machine_type="global_clos"` 或 `"mesh_clos"`。显式选择跳过
 自动探测，但不修改 SHMEM 自身的拓扑初始化；依赖的驱动/SDK 仍须支持该环境。
 传入 EP ProcessGroup/MPI communicator 时，构造阶段先核对全组的后端选择和探测错误，
 再进入 SHMEM 初始化。保留 Mesh+Clos 的显式 rank/world_size/MPI 启动方式；没有 EP group 时
@@ -122,51 +119,76 @@ DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛
 
 ```python
 config = deep_ep.Config(num_sms=32)
-num_bytes = config.get_nvl_buffer_size_hint(
-    6144 * 2, ep_group.size(), 8192, num_topk=8, use_fp8_dispatch=False, machine_type="global_clos",
-)
+num_bytes = config.get_nvl_buffer_size_hint(6144 * 2, ep_group.size(), 8192)
 buffer = deep_ep.Buffer(
     ep_group, num_nvl_bytes=num_bytes, explicitly_destroy=True,
     machine_type="global_clos",
 )
+# 原 V1 get_dispatch_layout -> dispatch -> combine 调用和返回语义保持不变。
 ```
 
-Direct V1 和 V2 使用相同的容量计算。V1 指明 dtype 时传 dispatch 的实际行字节数，例如
-FP8 用 `hidden`，BF16 用 `2 * hidden`。沿用 V1 三参数调用时，传所有操作中的最大行字节数，
-例如 BF16 combine 用 `2 * hidden`。这种调用会为两种传输和可选的 top-k、scale 预留容量。
-V2 的 `get_buffer_size_hint(..., machine_type=...)` 同样选择 Buffer 使用的后端。
-Global Clos UDMA 的 payload 直接写最终 GM，Mesh+PCIe MTE 保留接收中转区，两者都为 BF16 combine
-留出空间。容量查询在本地完成。V2 还可在构造时直接按 shape 计算。
+V2 的 `get_buffer_size_hint(..., machine_type=...)` 也须选择同一后端；容量查询是
+非 collective，不增加跨 rank 同步。直接让构造函数按 shape 计算可避免选错 hint。
 Mesh+Clos 保留其 endpoint/MPI bootstrap；Clos 保留默认 UID 与显式 `shmem_ip_port` 方式。
 
-## 全 Clos 超时配置
+## 全 Clos 的默认调度与手动调优
 
-在创建 Buffer 前为各 rank 设置相同的环境变量。两个变量均接受正整数，单位为秒。
+V1/V2 在 UDMA 下默认 `udma_auto_policy=True`，fresh/cached dispatch 与 combine
+采用相同的 peer 调度参数。机型识别与此策略是两层逻辑：先选通信实现，再选 Clos 调度。
 
-| 环境变量 | 默认值 | 等待范围 |
-|---|---:|---|
-| `DEEPEP_NPU_TIMEOUT_SECONDS` | DeepEP 设备轮询 10 秒，SHMEM 设备同步沿用 SDK 设置 | Dispatch/Combine completion flag、FP8 scale ready，以及 SHMEM 集合和本卡软件同步 |
-| `DEEPEP_CPU_TIMEOUT_SECONDS` | 120 | Fresh Notify 后，CPU 等待映射到 Host 的接收计数 |
+| EP | peers/worker | workers/peer | QPs/worker | WQEs/visit | peer 顺序 |
+| --- | --- | --- | --- | --- | --- |
+| 2–8 | 1 | 2 | 1 | 8 | rank |
+| 9–16 | 1 | 1 | 1 | 8 | rank |
+| 17–128 | 4 | 1 | 1 | 32 | rank |
+| 129–256 | 8 | 1 | 1 | 32 | rank |
 
-`Buffer` 和 `ElasticBuffer` 的初始化参数 `shmem_init_timeout_secs` 默认 600 秒，
-用于 SHMEM 初始化、创建和 bootstrap 控制操作。设备同步超时由上表中的 NPU 环境变量控制。
+后两档是在 32 个 QP 预算内的推广，不代表所有 EP、核数和路由均已有性能测量。
+策略不修改用户指定的核数：V1 通过 `Config(num_sms=...)`，V2 在 dispatch/combine
+传 `num_sms=...`。上表为初始策略；核数不足时，自动将 peers/worker 按 1、2、4、8
+逐档增加，直到 `ceil((EP-1)/peers_per_worker) * workers_per_peer` 不超过核数及 32-QP
+预算。workers/peer、QPs/worker 和 WQEs/visit 保持不变；核数仍须为合法正偶数。
+例如 8 核下 EP4/8/16/32 的 peers/worker 分别为 1/2/2/4；EP128 的 20 核使用
+8 peers/worker、16 个发送 worker。P=8 仍放不下时在下发前报错，例如 EP32 的 2 核。
 
-`DEEPEP_NPU_TIMEOUT_SECONDS` 显式设置时接受 1–4294 秒，DeepEP 和 SHMEM 使用同一阈值，
-各自从进入等待时开始计时。SHMEM 在首次成功初始化时锁定进程级阈值，活跃实例存在时
-不接受不同的显式配置。变量未设置时，后续 SHMEM 实例继承进程中已锁定的阈值。
+QP 资源初始化已覆盖上述所有 peer 分组，无需为低核数重建 Buffer。每次调用从不可变的
+初始策略与核数推导有效策略，不改变其他 handle；V2 cached dispatch/combine 沿用
+handle 核数，因此得到同一策略。`buffer.udma_auto_policy` 返回初始策略，
+`.for_num_aiv(n)` 返回指定核数的有效策略；带宽报告记录后者，版本为 `clos-v2`。
+手动模式不做自动调整。这里的核数约束作用于通信、notify 及对应 expand/reduce；
+fresh dispatch 前的独立 layout 仍按专家数和设备能力选核，不受该参数限制。
+实验性的 aggregate pipeline 仍要求 32/64 核。
+V1 未传 `Config` 时使用 `set_num_sms` 设置的当前核数，初始值为 32，不按 handle
+自动继承核数。V2 fresh dispatch 的 `num_sms=0` 使用 32 核；cached dispatch/combine
+的 0 沿用 handle 核数，显式值必须与 handle 一致。`get_theoretical_num_sms()`
+仍可供调用方查询，但不参与 fresh dispatch 的默认选核。
+带宽脚本默认显式传 32 核，与 V2 fresh dispatch 的库默认值一致。
 
-设备超时直接打印阶段、rank、`aiv_core_idx`、等待对象、`timeout_s` 和 `elapsed_us`，
-随后触发设备异常。Ascend950 的 `elapsed_us` 由系统计数器差值除以 1000 得到。
-SHMEM 同步超时通过 `SHMEM_SYNC_TIMEOUT` 打印对应 PE、核、等待阶段及信号值后触发设备异常。
-CPU 超时向 stderr 打印第一个未就绪的计数槽位和耗时，随后抛出异常。
+自动模式下显式传入的策略参数不改变结果；与有效值不同会在 rank 0 记录 warning。
+要调优，请在构造 Buffer 时设 `udma_auto_policy=False`，完整指定所用策略参数。例如 V2：
 
-CPU 阈值适用于默认 Host polling 路径。`DEEPEP_CLOS_NOTIFY_HOST_POLL=0` 或映射不可用时，
-计数回读走同步拷贝，不使用这个阈值。NPU 阈值不覆盖硬件同步指令或 SHMEM 的独立 quiet。
-同步超时后，由作业管理器停止失败通信组的所有 worker，并在新进程中重建通信组和 Buffer。
+```python
+buffer = deep_ep.ElasticBuffer(
+    group=ep_group, num_max_tokens_per_rank=8192, hidden=6144, num_topk=8,
+    machine_type="global_clos", explicitly_destroy=True,
+    udma_auto_policy=False, udma_schedule="peer",
+    udma_dispatch_peer_order="rank", udma_combine_peer_order="rank",
+    udma_peers_per_worker=4, udma_workers_per_peer=1,
+    udma_qps_per_worker=1, udma_wqes_per_visit=32,
+)
+```
 
-## 全 Clos 精度与带宽测试
+V1 的 peers/worker 和 WQEs/visit 放在每次调用的 `Config` 中，其余参数在 Buffer 构造时设置。
+group 顺序还需 `udma_ranks_per_group`；group_round_robin 还需
+`udma_peers_per_group_per_worker`。MTE 不启用 UDMA 自动策略。
 
-Clos 提供以下精度与带宽测试入口：
+UDMA 控制区固定在工作区开头，每个源 rank 保留 512 字节（256 字节对齐），
+dispatch/combine 数据区与容量计算同步后移。普通 combine 省去前置 cached-notify，
+但保留 kernel Begin 的跨 rank 同步、接收完成等待和发送 Quiet，避免上一轮读写尚未结束就复用数据。
+cached dispatch、MTE 和需要独立初始化的实验路径保留对应 notify。
+这些改动需要整体重编 Python/native/device 库，不能只替换 Python 文件。
+
+Clos 仅保留两个精度与带宽入口，均使用库的默认自动调度策略，不提供手动调度或参数扫描：
 
 ```bash
 python benchmarks/clos/bench_v1_bandwidth.py --ep-size 8 --output clos_v1_ep8
@@ -180,9 +202,7 @@ python benchmarks/clos/bench_v2_bandwidth.py --ep-size 8 --output clos_v2_ep8
 V2 通信带宽分母仅为通信 kernel 耗时，notify/reduce 单列；V1 的 fused combine
 保留融合耗时，不能将其当作独立通信耗时。
 
-带宽脚本接受 EP128 和 EP256。EP256 默认 16 台、每台 16 rank；每台 8 rank 时用
-`--nnodes 32`，各节点的 `--node-rank` 为 0 到 31。EP32 默认两机、每机 16 rank；
-每机只有 8 卡时显式设置 `--nnodes 4`。所有节点
+EP32 默认两机、每机 16 rank；每机只有 8 卡时显式设置 `--nnodes 4`。所有节点
 使用相同的 `--ep-size`、`--nnodes`、`--master-addr` 和 `--run-id`，分别设置
 `--node-rank`。例如两机时在 node0/node1 分别执行以下命令并替换 node-rank：
 
@@ -198,19 +218,17 @@ python benchmarks/clos/bench_v2_bandwidth.py --ep-size 32 --nnodes 2 --node-rank
 V1/V2 带宽脚本在每轮预热和 profiling 调用后等待本卡 NPU 执行完成，再提交下一轮，
 避免未完成输出和分配持续积压。该 Host 等待位于采样结束标记之外，不计入 kernel
 带宽分母；报告通过 `sampling.host_sync_each_iteration=true` 记录此测量方式。
-V2 的 fresh/cached dispatch、无权重/带权重 combine 在每轮预热、profiling（含边界
-保护轮次）和独立 Event 计时前，先执行可选 L2 清理，再等待本卡 NPU 完成，最后通过
-`buffer.runtime.barrier()` 对齐当前通信组的所有 rank，之后才开始计时并调用算子。
-L2 清理与外层同步均不计入耗时；报告通过 `all_rank_sync_each_iteration=true` 标识
-这一采样方式，旧报告仍按其原有顺序解析。V1 保留原行为，仅 combine 通过
-`buffer.barrier()` 在可选缓存清理之前对齐 rank。上述调整不改变算子内部同步。
+Combine 的预热、profiling（含边界保护轮次）及独立 Event 计时还会在每次调用前，
+先等待本卡 NPU 完成，再通过 Buffer 的 Host SHMEM barrier 对齐所有 rank。
+V1 使用 `buffer.barrier()`，V2 使用 `buffer.runtime.barrier()`；该对齐位于采样标记、
+Event 起点及可选缓存清理之前，不计入耗时，也不改变算子内部同步。
 SHMEM Host barrier 内部的设备 barrier kernel 仅在采样区间之外排除，原始 profiler 仍保留它。
 它减少 rank 间的启动偏差，但不保证 kernel 同时启动；不同对齐条件下的性能需区分比较。
 
 Direct 原生实现集中在 `csrc/direct/`：`bindings/` 提供 Python 注册，`runtime/`
 管理 Buffer 和 SHMEM，`ops/` 处理参数、tensor 分配和 kernel 下发，`common/`
 存放 host/device 共用定义。设备实现位于 `kernels/`，按 dispatch、combine、notify、
-permute、unpermute 分组。`ops/stream_allocator.h` 由 V1/V2 共用，保持分配流与
+expand、aggregate 分组。`ops/stream_allocator.h` 由 V1/V2 共用，保持分配流与
 执行流的生命周期约束。dispatch/combine 中无 `_udma` 后缀的通信 kernel 使用 MTE，
 带 `_udma` 后缀的 kernel 使用 UDMA；`ops/launcher.cpp` 按选定引擎下发。
 
@@ -239,65 +257,6 @@ SHMEM 初始化后、DeepEP 算子启动前，逐 peer 查询 metadata/workspace
 映射存在不等于物理链路健康或已验证性能。Mesh+PCIe 域内 EP4、跨域 EP8/EP16、多组 EP4 的
 NPU 精度与稳定性尚待实机验证；不能将 Mesh+Clos 环境结果视为 Mesh+PCIe 验证通过。
 
-## Global Clos V2 的 notify 与通信核数
-
-UDMA peer 路径的 fresh dispatch 默认使用32个 notify AIV 和32个逻辑 channel，
-通信与独立 layout 的核数仍由 `num_sms` 决定，permute 可通过 `permute_num_sms` 独立指定。融合 layout/notify 时整个融合
-kernel 使用 notify 核数；发送 P/W/Q、visit 和 QP 分配仍按通信核数选择。
-
-```python
-recv_x, recv_topk, recv_weights, handle, event = buffer.dispatch(
-    x, topk_idx=topk_idx, topk_weights=topk_weights, num_experts=256,
-    num_sms=8, notify_num_sms=32, do_expand=True,
-)
-# handle.num_sms == 8; handle.num_channels == 32
-```
-
-`notify_num_sms=None`（省略）在 fresh UDMA peer 调用中取32，在 cached 调用中继承
-handle 的 channel 数；显式0在 fresh 调用中跟随 `num_sms`，在 cached 中仍继承 handle。
-非零值使用设备支持的8～64之间偶数，所有 rank 必须一致。cached 调用不能改变 channel
-布局，纯同步 cached notify 跟随本次调用解析后的 `num_sms`，与逻辑 channel 数独立；
-plan 如需重建则按逻辑 channel 数启动。
-普通 UDMA peer cached dispatch 可以显式传入不同的 `num_sms`，复用原 handle 的
-channel 前缀、发送列表和接收布局；省略或传0仍继承 fresh 时保存的 `handle.num_sms`。
-例如 fresh 使用 `num_sms=32, notify_num_sms=64` 后，cached 可以使用 `num_sms=8`；
-原 handle 仍为32个默认通信核、64个逻辑 channel，不影响后续 combine 的默认设置。
-普通展开和非展开都支持；展开路径统一先完成 unpermute，再提交 combine。
-MTE、token 调度和 V1 保留原有默认核数规则，不支持独立 notify 核数。
-
-`combine_num_sms`、`reduce_num_sms` 继续独立控制 combine 和 reduce，默认继承
-`handle.num_sms`，不继承 notify 核数。独立 notify 更快不代表完整 dispatch 更快；通信
-仍包含 metadata、本卡处理和 handle 构建。需要重新编译安装 Host/kernel 后验证精度。
-
-普通展开路径的本地算子独立控核：`dispatch(..., do_expand=True, permute_num_sms=0)`
-和 `combine(..., unpermute_num_sms=0)` 默认使用设备可用的全部 AIV，不继承通信核数。
-非零值可指定设备支持的偶数核数（最少2核）；例如通信8核、本地重排32核可以设置
-`num_sms=8, permute_num_sms=32`，combine 设置 `combine_num_sms=8, unpermute_num_sms=32`。
-逻辑 channel、handle 的通信默认值及 reduce 核数不变。全核不保证双流端到端更快，
-需要与计算重叠时可显式限制本地算子核数。
-展开 combine 统一先生成连续 unpermute 输出，旧的私有 early-single 和 unpermute pipeline
-实验开关会被拒绝。无需 Buffer 的独立接口见 [本地 permute/unpermute](api.md#独立-permute--unpermute)。
-单独调用 `Buffer.permute/unpermute` 时，省略 `config` 同样使用全部设备 AIV；显式
-`Config(num_aiv=...)` 仍优先。不再用 `Buffer.set_num_sms` 控制这两个本地算子的默认值。
-
-unpermute 对零贡献行直接写正零；单贡献且无 payload 乘权时直接复制原始位模式，
-保留负零、NaN payload，不再执行 FP32 转换和加零。带乘权或多贡献行仍按原路由顺序
-在 FP32 中累加。独立返回的 FP32 权重值不属于 payload 乘权，不影响单贡献复制条件。
-
-单卡独立算子回归入口，无需构造 Buffer 或初始化通信组：
-
-```bash
-python tests/clos/source/check_token_layout.py --device 0
-```
-
-检查 BF16/FP16、零/单/多贡献、乘权与独立权重输出、空分区、非对齐及跨 UB 分块的
-hidden、负零/NaN 位模式，以及 fresh/cached permute 跨核数复用映射。
-
-带宽入口 `benchmarks/clos/bench_v2_bandwidth.py` 新增 `--notify-aiv`（默认32），
-可用 `--aiv 8 --notify-aiv 0` 对照跟随通信核数的配置；`--expand 0 1` 验证两种布局。
-每个 case 内的 fresh/cached/combine 复用同一 Buffer 和 handle，profiler 分别检查 notify
-与通信的实际核数。本参数不改变采样、精度检查或已有多 case 的会话划分。
-
 ## 生命周期
 
 同一进程不能并存 Mesh+Clos 和 Direct SHMEM 会话。初始化/销毁使用共享锁，native 端检查
@@ -311,82 +270,3 @@ SDK 初始化状态，禁止覆盖另一后端的 QP/heap 配置。必须在整�
 自动机型选择；`check_machine.py` 的检查结果不会改变这些脚本的后端。
 后端专用测试也可直接导入 `deep_ep.backends.direct`。
 导入、CPU 契约检查、编译成功都不等于 NPU 精度或性能验证通过。
-
-### 中断 notify 主机等待、单边释放与重建
-
-Direct 后端（Global Clos 的 V1/V2）提供以下故障恢复接口。
-
-- `abort_host_wait()` 可由另一个 Python 线程调用，仅设置当前 Buffer 的原子取消标志，
-  不获取通信操作锁，不执行设备同步。正在轮询映射内存的 notify 计数等待抛出
-  `deep_ep.NotifyWaitAborted`；没有取消时仍按原超时规则退出。
-- 可中断的是 UDMA fresh dispatch 的 mapped host-count 路径，包括融合 notify。
-  cached/fixed-capacity 路径没有这段计数等待；MTE、禁用 host polling 或映射失败后的
-  阻塞 `.cpu()` 回读、SDK/设备同步不在可中断范围。取消不会停止 kernel 或撤销 WQE。
-- 取消标志持续有效，后续 `dispatch()` 和 `combine()` 会抛出 `deep_ep.NotifyWaitAborted`。
-  `barrier()` 仍可用于设备任务能够正常结束时的集合收尾。调用方须停止提交，
-  等待正在执行的 Python 调用退出，并确认设备任务能够正常结束后再进行集合销毁。
-  **host 取消返回不代表设备已停止；如果某些 rank 未提交后续通信，不能直接假设
-  正常销毁会成功。** 设备停止与单边释放的前提见下文。
-- `reinitialize()` 在同一组所有 rank 上以相同顺序调用，使用原构造参数先销毁旧对象的
-  native 资源，再返回新的同后端 Buffer。必须接收返回值；旧对象保持 destroyed，
-  旧 handle、图捕获及 SHMEM-backed Tensor 不能用于新对象。新 UID 使用原初始化流程生成，
-  显式 endpoint 配置也保持原值；构造时依赖的环境配置应保持不变。
-- `reinitialize()` 不要求 `explicitly_destroy=True`，但保留正常销毁的同步和全员参与要求。
-  正常 dispatch/combine 不获取新增的生命周期锁；上层必须先停止提交并 join 所有 host 调用，
-  库不自动检测它们是否仍在执行。生命周期锁只防止销毁／重建互相并发。
-  销毁失败不会开始新建；新建失败时旧对象保持已销毁。
-  不支持成员替换、切换 EP group 或重置失效的设备运行时。
-
-**设备强制停止后的限制：** `abort_host_wait()` 只中断 CPU 轮询，与上层的设备停止、
-kernel 强制终止或设备 reset 不同。如果设备 kernel 在 SHMEM 同步过程中被停止，
-各 rank 的 barrier 轮次和信号槽可能只完成部分更新。旧实例上的下一次设备 barrier
-不具备修复这些状态的能力，可能继续等待或超时；不能把“再做一次全卡同步”作为恢复保证。
-
-设备同步返回错误不等于通信已安全结束；即使本地任务已停止，也不能据此证明远端访问已结束。
-SHMEM finalize 内部的 Host control barrier 只协调清理进度，不修复设备侧同步状态。
-当旧 EP 有成员失联时，使用默认固定地址 SDK 的存活进程可调用 `buffer.abort_local()`。
-故障恢复框架须先停止旧任务提交、join 所有旧 Host 调用，并在旧 SHMEM 域之外确认
-本地 kernel 已停止且所有对端（含在途 DMA）都不能再访问此实例。调用线程应切回创建
-Buffer 的 ACL 设备上下文，退出图捕获，并停用旧 handle、图及 SHMEM 内存视图。
-已完成的 Direct dispatch 输出由 Tensor 独立持有，本地释放后仍可读取。
-
-`abort_local()` 选择本进程内该 Buffer 的 instance ID，调用 SHMEM 单边释放。
-它跳过旧域的 Buffer barrier 和集合式内存释放；成功后再次调用可直接返回。
-同进程内其他 Buffer 各自持有独立的 SHMEM 实例。SHMEM abort 返回错误后，DeepEP
-保留实例编号和外部大页内存，阻止集合式销毁和重建。排除本地故障后可在原对象上重试
-`abort_local()`。若 SDK 已成功释放，仅重试剩余的本地内存清理。若 SDK 已移除实例
-且仍报告失败，保留错误并由框架重启该进程。动态 metadata 旧 SDK
-缺少单边释放接口，调用会在销毁前报错。
-
-新一轮由框架建立可用的 process group，所有新成员共同调用 Buffer 构造函数，
-获得新的堆、链路和 handle。`reinitialize()` 用于旧成员均健康的集合式重建。
-若进程中还保留其他旧域实例，构造仍会校验组身份和各 rank 的可用实例编号。不要
-通过忽略这些校验将替换进程接入旧域。
-
-可在四卡环境运行多实例回归，依次释放两组 rank，并校验存活 Buffer 的 dispatch 和 combine：
-
-```bash
-python tests/clos/source/test_multi_buffer.py --api v2 --ep-size 4 --cycles 1 --abort-local
-```
-
-```python
-from deep_ep import NotifyWaitAborted
-
-# 通信线程：捕获主动取消，与原有超时异常分别处理。
-try:
-    result = buffer.dispatch(x, topk_idx=topk_idx, num_experts=256)
-except NotifyWaitAborted:
-    pass  # 通知上层停止流程；此处不代表设备工作已完成。
-
-# 停止线程：只中断当前 Buffer 的 host 计数等待。
-buffer.abort_host_wait()
-
-# 独立的正常重建流程：所有 rank 都可用，上层已停止提交并 join 所有 host 调用，
-# 已确认既有设备工作正常完成，且没有强制停止 kernel/reset 设备。
-# 不要将这行无条件放到上面的异常处理里。
-buffer = buffer.reinitialize()
-```
-
-远端验证需配套重编 Host 扩展和 kernel，以匹配 permute/unpermute 的导出符号。先验证正常
-fresh/cached/combine 与多轮重建，再验证另一线程的取消响应和新旧 handle 隔离；
-取消后不得直接宣称故障域可以正常销毁。

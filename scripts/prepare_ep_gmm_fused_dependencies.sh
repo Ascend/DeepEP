@@ -8,7 +8,7 @@ PROJECT_DIR=$(cd -- "${SCRIPT_DIR}/.." && pwd)
 REPO_ROOT=${PROJECT_DIR}
 PYTHON=${PYTHON:-python3}
 CATCCOS_REPOSITORY=https://gitcode.com/cann/catccos.git
-CATCCOS_COMMIT=878c2e0a504be8c49c03b5e1157a7c714a628e29
+CATCCOS_COMMIT=6331f052b5dcce22080cafc7b82e207fadd23440
 CATCCOS_DIR=${CATCCOS_SOURCE_PATH:-"${REPO_ROOT}/third-party/catccos"}
 SHMEM_REPOSITORY=https://gitcode.com/cann/shmem.git
 SHMEM_COMMIT=$("${PYTHON}" -c 'import json, sys; print(json.load(open(sys.argv[1]))["shmem"]["revision"])' "${REPO_ROOT}/dependencies.lock.json")
@@ -30,8 +30,8 @@ else
     fi
 fi
 
-# Only CATLASS is needed from CatCCOS submodules; SHMEM follows the main lock.
-git -C "${CATCCOS_DIR}" submodule update --init --recursive 3rdparty/catlass
+# All EP_GMM_FUSED operators share this pinned CatCCOS/CATLASS tree.
+git -C "${CATCCOS_DIR}" submodule update --init 3rdparty/catlass
 
 if [[ ! -e "${SHMEM_DIR}/.git" ]]; then
     if [[ -e "${SHMEM_DIR}" ]]; then
@@ -67,6 +67,7 @@ DEFAULT_SDK_DIR=$(realpath -m -- "${DEFAULT_SDK_DIR}")
 if [[ -e "${SDK_DIR}/deepep-sdk.json" ]]; then
     # Never silently rebuild or relabel a mismatched SDK.
     "${PYTHON}" "${SCRIPT_DIR}/record_shmem_sdk.py" --sdk "${SDK_DIR}" --check
+    "${PYTHON}" "${SCRIPT_DIR}/shmem_sdk_identity.py" "${SDK_DIR}"
     echo "Reusing verified SHMEM SDK: ${SDK_DIR}"
 elif [[ "${SDK_DIR}" != "${DEFAULT_SDK_DIR}" ]]; then
     echo "error: SHMEM_ROOT=${SDK_DIR} has no deepep-sdk.json; provide a recorded SDK or unset SHMEM_ROOT to build ${DEFAULT_SDK_DIR}" >&2
@@ -80,7 +81,7 @@ else
     (
         cd -- "${SHMEM_DIR}"
         # The upstream script does not enable errexit itself.
-        bash -e -o pipefail scripts/build.sh -soc_type Ascend950
+        bash -e -o pipefail scripts/build.sh -soc_type Ascend950 -enable_rdma -rdma_backend HNS_1825
     )
     # Only attest a successful build from the clean, locked source tree.
     ACTUAL_SHMEM_COMMIT=$(git -C "${SHMEM_DIR}" rev-parse HEAD)
@@ -89,7 +90,8 @@ else
         echo "error: SHMEM source changed during the build; SDK identity was not recorded" >&2
         exit 1
     fi
-    "${PYTHON}" "${SCRIPT_DIR}/record_shmem_sdk.py" --sdk "${SDK_DIR}" --revision "${SHMEM_COMMIT}"
+    "${PYTHON}" "${SCRIPT_DIR}/record_shmem_sdk.py" --sdk "${SDK_DIR}" \
+        --revision "${SHMEM_COMMIT}" --build-source "${SHMEM_DIR}"
     "${PYTHON}" "${SCRIPT_DIR}/record_shmem_sdk.py" --sdk "${SDK_DIR}" --check
 fi
 

@@ -66,29 +66,43 @@ def inspect_wheel(path):
         if len([n for n in names if n.endswith("deepseek-deepep.LICENSE")]) != 1:
             raise RuntimeError("Wheel must include the adopted API's third-party license")
         info = json.loads(archive.read("deep_ep/_build_info.json"))
-        megamoe_enabled = info.get("megamoe", {}).get("enabled", False)
-        component = "deep_ep_experimental/megamoe/"
-        members = [n for n in names if n.startswith(component)]
-        if any(component in n and not n.startswith(component) for n in names):
-            raise RuntimeError("Wheel contains nested MegaMoE staging")
-        if megamoe_enabled:
-            required = (
-                "__init__.py",
-                "api.py",
-                "_bf16.py",
-                "_autograd.py",
-                "benchmark.py",
-                "configs/smoke.json",
-                "libmegamoe_kernel.so",
-            )
-            libraries = [n for n in members if n.endswith(".so")]
-            extensions = [n for n in libraries if n.startswith(component + "_C.")]
-            if len(extensions) != 1 or any(component + n not in names for n in required):
-                raise RuntimeError("Incomplete MegaMoE wheel")
-            if len(libraries) != 2:
-                raise RuntimeError("MegaMoE wheel must contain exactly one Host extension and one device library")
-        elif members:
-            raise RuntimeError("MegaMoE payload in an OFF wheel; use a fresh build directory")
+        beta = info.get("megamoe", {}).get("enabled", False)
+        beta_names = [name for name in names if name.startswith("deep_ep_experimental/megamoe/")]
+        if beta:
+            required = {
+                "deep_ep_experimental/megamoe/api.py",
+                "deep_ep_experimental/megamoe/weights.py",
+                "deep_ep_experimental/megamoe/benchmark.py",
+                "deep_ep_experimental/megamoe/configs/smoke.json",
+            }
+            extensions = [
+                n for n in beta_names if n.startswith("deep_ep_experimental/megamoe/_C.") and n.endswith(".so")
+            ]
+            # MegaMoE device code is compiled at runtime, so the wheel must carry
+            # its kernel sources and the pinned CATLASS closure instead of
+            # prebuilt device libraries.
+            kernel_required = {
+                "deep_ep/_kernel_src/megamoe/mte/kernels/mega_moe/mega_moe_entry.hpp",
+                "deep_ep/_kernel_src/megamoe/mte/kernels/mega_moe_ep32/stage/mega_moe_hierarchical_dispatch.hpp",
+                "deep_ep/_kernel_src/megamoe/mte/kernels/megamoe_combine_config.hpp",
+                "deep_ep/_kernel_src/megamoe/urma/kernels/mega_moe_urma/mega_moe_urma_entry.hpp",
+                "deep_ep/_kernel_src/megamoe/catlass/include/catlass/catlass.hpp",
+            }
+            if len(extensions) != 1 or not required.issubset(names) or not kernel_required.issubset(names):
+                raise RuntimeError("Incomplete MegaMoE Beta wheel")
+            stale = [
+                n
+                for n in names
+                if n.startswith("deep_ep_experimental/megamoe/")
+                and (n.endswith(("libmegamoe_kernel.so", "libmegamoe_urma_kernel.so", "libmegamoe_ep32_kernel.so"))
+                     or ("/_ep32_C." in n and n.endswith(".so")))
+            ]
+            if stale:
+                raise RuntimeError("Wheel carries a prebuilt MegaMoE device library; rebuild the package")
+            if not any(name.endswith("cann.LICENSE") for name in names):
+                raise RuntimeError("Missing CANN license for MegaMoE")
+        elif beta_names:
+            raise RuntimeError("MegaMoE Beta payload in an OFF wheel; use a fresh build directory")
         component = "deep_ep_experimental/ep_gmm_fused/"
         if any(component in n and not n.startswith(component) for n in names):
             raise RuntimeError("Wheel contains nested EP_GMM_FUSED staging artifacts")
@@ -119,6 +133,7 @@ def inspect_wheel(path):
             raise RuntimeError("Core wheel contains disabled EP_GMM_FUSED artifacts")
 
         kernel_capabilities = {
+            "elastic-low-latency-ndr-hns1825-v8",
             "elastic-notify-metadata-v6",
             "elastic-notify-metadata-v7",
             "elastic-dispatch-expanded-v1",
@@ -202,7 +217,7 @@ def main():
         parser.error("EP roundtrip output must be outside the source tree")
     output.mkdir(parents=True, exist_ok=False)
     env = dict(os.environ, PYTHONNOUSERSITE="1", PYTHONUNBUFFERED="1")
-    # SHMEM 和 CATLASS 不随 sdist 分发；两次构建使用同一份外部依赖。
+    # sdist 不包含子模块源码；两次构建必须使用原 checkout 的同一份依赖。
     env.setdefault("SHMEM_ROOT", str(source / "third-party/shmem/install/shmem"))
     env.setdefault("CATLASS_ROOT", str(source / "third-party/catlass"))
     env.pop("PYTHONPATH", None)
@@ -231,15 +246,6 @@ def main():
             or len(set(devices)) != len(devices)
         ):
             parser.error("Runtime tests require an explicit, distinct device per rank and DEEPEP_SHMEM_ENDPOINT")
-    # Include the locked JIT headers in the sdist as well as the checkout build.
-    if env.get("DEEPEP_BUILD_MEGAMOE") == "ON" and (source / ".git").exists():
-        git_env = {key: value for key, value in env.items() if key not in {"LD_LIBRARY_PATH", "LD_PRELOAD"}}
-        run(
-            ["git", "submodule", "update", "--init", "--checkout", "--", "third-party/deep_jit", "third-party/fmt"],
-            source,
-            dict(git_env, GIT_TERMINAL_PROMPT="0"),
-            timeout=300,
-        )
     virtual = output / "venv"
     venv.EnvBuilder(with_pip=True, system_site_packages=args.system_site_packages).create(virtual)
     python = virtual / "bin/python"
@@ -363,17 +369,15 @@ def main():
             "assert not torch.npu.is_initialized(); print('Installed shared EP_GMM_FUSED runtime verified')"
         )
     run([python, "-I", "-c", probe], output, env, 120)
-    megamoe = info.get("megamoe", {})
-    if megamoe.get("enabled"):
-        probe_megamoe = (
-            "import pathlib,sys,torch,torch_npu; from deep_ep_experimental.megamoe.api import _extension; "
+    if info.get("megamoe", {}).get("enabled"):
+        probe_beta = (
+            "import pathlib,sys; from deep_ep_experimental.megamoe.api import _extension; "
             "m=_extension(); assert pathlib.Path(m.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()); "
-            "assert m.quantized_enabled and m.bf16_enabled; "
-            "assert callable(m.Plan.forward) and callable(m.BF16Plan.forward) and callable(m.BF16Plan.backward); "
-            f"assert m.timer_enabled is {megamoe['timer']!r}; "
-            "assert not torch.npu.is_initialized(); print('Installed MegaMoE extension verified')"
+            "assert callable(m.buffer_size) and callable(m.init_megamoe_jit) and m.api_protocol == 19; "
+            "assert pathlib.Path(m.__file__).parent.parent.parent.joinpath('deep_ep/_kernel_src/megamoe').is_dir(); "
+            "print('Installed MegaMoE extension loaded; no device call')"
         )
-        run([python, "-I", "-c", probe_megamoe], output, env, 120)
+        run([python, "-I", "-c", probe_beta], output, env, 120)
     # Copy tests, not the Python package: sys.path cannot select checkout code.
     shutil.copytree(source / "tests", output / "tests", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copytree(
@@ -382,11 +386,6 @@ def main():
         ignore=shutil.ignore_patterns("__pycache__"),
     )
     shutil.copy2(source / "pytest.ini", output / "pytest.ini")
-    # Keep source-dependent checks runnable without putting the checkout on sys.path.
-    for name in ("csrc", "scripts"):
-        (output / name).symlink_to(source / name, target_is_directory=True)
-    (output / "experiments/megamoe").mkdir(parents=True)
-    (output / "experiments/megamoe/csrc").symlink_to(source / "experiments/megamoe/csrc", target_is_directory=True)
     run(
         [
             python,

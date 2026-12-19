@@ -19,13 +19,6 @@ import pytest
 from tests.runtime.test_build import ROOT, load
 
 
-@pytest.fixture(autouse=True)
-def isolate_optional_components(monkeypatch):
-    # Exercise EpGmmFused and core packaging independently of the caller's MegaMoE build.
-    monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", "OFF")
-    monkeypatch.setenv("DEEPEP_MEGAMOE_TIMER", "OFF")
-
-
 @pytest.fixture
 def build(monkeypatch):
     module = load(ROOT / "build_support.py")
@@ -41,7 +34,8 @@ def test_source_metadata_location_follows_component_flag(tmp_path, monkeypatch, 
         monkeypatch.delenv("DEEPEP_BUILD_EP_GMM_FUSED", raising=False)
     else:
         monkeypatch.setenv("DEEPEP_BUILD_EP_GMM_FUSED", ep_gmm_fused)
-    for name in ("setup.py", "build_support.py", "VERSION"):
+    for name in ("setup.py", "build_support.py", "VERSION", "scripts/shmem_sdk_identity.py"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / name, tmp_path / name)
     packages = ["deep_ep"]
     if ep_gmm_fused == "ON":
@@ -108,10 +102,14 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
         "build_type": "RelWithDebInfo",
         "python_executable": "/private/python",
         "build_environment": {"CXXFLAGS": "-I/private/include"},
-        "ep_gmm_fused": {"enabled": ep_gmm_fused, "lineinfo": False},
+        "ep_gmm_fused": {"enabled": ep_gmm_fused, "lineinfo": False, "alltoall_group_size": 8},
     }
     if ep_gmm_fused:
         configuration["ep_gmm_fused_paths"] = {"SHMEM_SOURCE_PATH": "/private/shmem"}
+        configuration["ep_gmm_fused"]["qmma"] = {
+            "CATCCOS_HIERARCHICAL_GROUP_SIZE": "8",
+            "ENABLE_TIMER": "ON",
+        }
     monkeypatch.setattr(build, "build_configuration", lambda: configuration)
     monkeypatch.setenv("MAX_JOBS", max_jobs)
     if cmake_jobs is None:
@@ -162,6 +160,11 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
     assert f"-DDEEPEP_DEVICE_JOBS={expected_jobs}" in calls[0]
     assert f"-Dpybind11_DIR={pybind11_cmake_dir}" in calls[0]
     assert f"-DDEEPEP_BUILD_EP_GMM_FUSED={'ON' if ep_gmm_fused else 'OFF'}" in calls[0]
+    if ep_gmm_fused:
+        assert "-DEP_GMM_FUSED_ALLTOALL_GROUP_SIZE=8" in calls[0]
+
+    assert ("-DCATCCOS_HIERARCHICAL_GROUP_SIZE=8" in calls[0]) is ep_gmm_fused
+    assert ("-DENABLE_TIMER=ON" in calls[0]) is ep_gmm_fused
     assert calls[1][-2:] == ["--parallel", expected_jobs]
     assert not (destination / "libdeepep_notify.so").exists()
     assert all(not (destination / name).exists() for name in obsolete_modules)
@@ -178,6 +181,7 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
         component_info = json.loads((component / "_build_info.json").read_text())
         assert component_info["upstream"] == upstream["commit"]
         assert component_info["enabled"] is True
+        assert component_info["qmma"] == info["ep_gmm_fused"]["qmma"] == configuration["ep_gmm_fused"]["qmma"]
 
 
 @pytest.mark.parametrize("ep_gmm_fused", [False, True])
@@ -231,7 +235,8 @@ def test_build_directories_preserve_core_defaults_and_explicit_paths(build, monk
 
 @pytest.fixture
 def packaging_source(tmp_path):
-    for name in ("setup.py", "build_support.py", "VERSION", "pyproject.toml"):
+    for name in ("setup.py", "build_support.py", "VERSION", "pyproject.toml", "scripts/shmem_sdk_identity.py"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / name, tmp_path / name)
     for directory in ("deep_ep", "ascend_deepep", "experiments/ep_gmm_fused/python"):
         shutil.copytree(ROOT / directory, tmp_path / directory, ignore=shutil.ignore_patterns("__pycache__"))
@@ -314,7 +319,7 @@ assert Buffer is ascend_deepep.Buffer is deep_ep.Buffer
 assert ElasticBuffer is ascend_deepep.ElasticBuffer is deep_ep.ElasticBuffer
 assert Config is ascend_deepep.Config is deep_ep.Config
 assert EventHandle is deep_ep.EventHandle
-for name in ('token_layout', 'resources', 'dtypes', 'utils'):
+for name in ('expand', 'resources', 'dtypes', 'utils'):
     module = importlib.import_module('ascend_deepep.' + name)
     assert module is getattr(ascend_deepep, name)
 assert 'torch' not in sys.modules and 'deep_ep._C' not in sys.modules
@@ -326,10 +331,10 @@ torch.int32, torch.int64 = 'int32', 'int64'
 sys.modules['torch'] = torch
 from ascend_deepep.utils import align_up
 from ascend_deepep.dtypes import topk_idx_t
-from ascend_deepep.token_layout import PermuteHandle
+from ascend_deepep.expand import ExpandHandle
 from ascend_deepep.resources import Handle, Slot, SlotState
 assert align_up(33, 32) == 64
-for name in ('topk_idx_t', 'PermuteHandle', 'Handle', 'Slot', 'SlotState'):
+for name in ('topk_idx_t', 'ExpandHandle', 'Handle', 'Slot', 'SlotState'):
     assert globals()[name] is getattr(deep_ep, name)
 """
     result = subprocess.run(
@@ -366,6 +371,7 @@ def sdk_environment(build, monkeypatch, tmp_path):
         json.dumps(
             {
                 "revision": lock["shmem"]["revision"],
+                "build": {"rdma_backend": "HNS_1825", "hns_1825_pi_on_chip": 0, "cann_version": "test", "cann_timestamp": "test", "target": "Ascend950", "source_patches": []},
                 "sha256": {
                     path.relative_to(sdk).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
                     for path in files
@@ -422,6 +428,59 @@ def test_lineinfo_only_affects_component_builds(build, sdk_environment, ep_gmm_f
         configuration = build.build_configuration(env)
         assert configuration["build_type"] == expected
         assert configuration["ep_gmm_fused"]["lineinfo"] is (ep_gmm_fused and lineinfo == "ON")
+
+
+def test_alltoall_group_size_isolates_compiled_kernel_cache(build, sdk_environment):
+    env = {**sdk_environment, "DEEPEP_BUILD_EP_GMM_FUSED": "ON"}
+    default = build.build_configuration(env)
+    group8 = build.build_configuration({**env, "EP_GMM_FUSED_ALLTOALL_GROUP_SIZE": "8"})
+    assert default["ep_gmm_fused"]["alltoall_group_size"] == 16
+    assert group8["ep_gmm_fused"]["alltoall_group_size"] == 8
+    assert build.build_cache_key(default) != build.build_cache_key(group8)
+    for value in ("0", "3", "32", "8;16"):
+        with pytest.raises(RuntimeError, match="GROUP_SIZE"):
+            build.build_configuration({**env, "EP_GMM_FUSED_ALLTOALL_GROUP_SIZE": value})
+
+
+def test_shared_catccos_source_is_preserved_for_sdist(build, sdk_environment, tmp_path):
+    catccos = tmp_path / "catccos"
+    env = {
+        **sdk_environment,
+        "DEEPEP_BUILD_EP_GMM_FUSED": "ON",
+        "CATCCOS_SOURCE_PATH": str(catccos),
+    }
+    validator = load(ROOT / "scripts/validate_package.py")
+    validator.resolve_component_paths(env, ROOT)
+    paths = build.build_configuration(env)["ep_gmm_fused_paths"]
+    assert paths["CATCCOS_SOURCE_PATH"] == str(catccos.resolve())
+    validator.resolve_component_paths(env, tmp_path / "unpacked-sdist")
+    assert env["CATCCOS_SOURCE_PATH"] == paths["CATCCOS_SOURCE_PATH"]
+
+@pytest.mark.parametrize(
+    "overrides,expected",
+    [
+        ({}, {"CATCCOS_HIERARCHICAL_GROUP_SIZE": "16", "ENABLE_TIMER": "OFF"}),
+        ({"CATCCOS_HIERARCHICAL_GROUP_SIZE": "4"}, {"CATCCOS_HIERARCHICAL_GROUP_SIZE": "4", "ENABLE_TIMER": "OFF"}),
+        ({"CATCCOS_HIERARCHICAL_GROUP_SIZE": "8", "ENABLE_TIMER": "ON"},
+         {"CATCCOS_HIERARCHICAL_GROUP_SIZE": "8", "ENABLE_TIMER": "ON"}),
+        ({"ENABLE_TIMER": "1"}, {"CATCCOS_HIERARCHICAL_GROUP_SIZE": "16", "ENABLE_TIMER": "ON"}),
+    ],
+)
+def test_qmma_options_are_forwarded_and_invalidate_cache(build, sdk_environment, overrides, expected):
+    env = {**sdk_environment, "DEEPEP_BUILD_EP_GMM_FUSED": "ON"}
+    baseline = build.build_configuration(env)
+    configured = build.build_configuration({**env, **overrides})
+    assert configured["ep_gmm_fused"]["qmma"] == expected
+    assert (build.build_cache_key(configured) != build.build_cache_key(baseline)) is bool(overrides)
+
+
+def test_qmma_options_are_ignored_by_core_builds(build, sdk_environment):
+    baseline = build.build_configuration(sdk_environment)
+    configured = build.build_configuration({
+        **sdk_environment, "CATCCOS_HIERARCHICAL_GROUP_SIZE": "invalid", "ENABLE_TIMER": "invalid"
+    })
+    assert "qmma" not in configured["ep_gmm_fused"]
+    assert build.build_cache_key(configured) == build.build_cache_key(baseline)
 
 
 @pytest.mark.parametrize("component", ["ep_gmm_fused", "other", "nested"])

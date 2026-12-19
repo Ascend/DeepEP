@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include "common/dispatch_output.h"
 
 #ifdef ASCEND_DEEPEP_DEVICE_SCHEDULE
 #define ASCEND_DEEPEP_SCHEDULE_FN __aicore__ inline
@@ -12,63 +11,30 @@
 namespace ascend_deepep::udma {
 inline constexpr uint32_t kQpCount = 32;
 inline constexpr uint32_t kMaxPeers = 8;
-// Preserve existing P8/P16 windows; P32 uses a separate instantiation.
-inline constexpr uint32_t kMidRankPeers = 16;
-inline constexpr uint32_t kMaxRankPeers = 32;
 inline constexpr uint32_t kTileTokens = 256;
 inline constexpr uint32_t kBatchWqes = 32;
 inline constexpr uint32_t kWqeBytes = 64;
-inline constexpr uint32_t kDispatchSavedIndexBytes = kBatchWqes * sizeof(int32_t);
 inline constexpr uint32_t kSignalBytes = 512;
 static_assert(kSignalBytes % 256 == 0, "completion slots must be 256-byte aligned");
 inline constexpr uint32_t kRankOrder = 0;
-
-// Live dispatch WQE/descriptor/header/output-record region plus index windows.
-// Shared output-record size keeps Host gating and device layout identical.
-#ifdef ASCEND_DEEPEP_DEVICE_SCHEDULE
-__aicore__
-#endif
-inline constexpr uint32_t DispatchLiveSendUbBytes(uint32_t capacity, uint32_t qps)
-{
-    return kBatchWqes * (kWqeBytes + 4U * sizeof(uint64_t)) +
-        capacity * qps * (2U * kWqeBytes + kOutputRecordBytes) + 32U + kDispatchSavedIndexBytes +
-        capacity * kTileTokens * sizeof(int32_t);
-}
-
-// Prefixes live after the sender/index windows until remote metadata drains.
-// Every DMA destination row is 32-byte aligned, including non-multiple-of-eight
-// channel counts. Rank bases need only one source-rank row, not the EP x EP matrix.
-ASCEND_DEEPEP_SCHEDULE_FN uint32_t DispatchPrefixRowStride(uint32_t count)
-{
-    return (count + 7U) / 8U * 8U;
-}
-ASCEND_DEEPEP_SCHEDULE_FN uint32_t DispatchPrefixUbBytes(uint32_t capacity, uint32_t world, uint32_t channels)
-{
-    return (DispatchPrefixRowStride(world) + capacity * DispatchPrefixRowStride(channels)) * sizeof(int32_t);
-}
-ASCEND_DEEPEP_SCHEDULE_FN uint32_t DispatchMetadataScratchOffset(
-    uint32_t capacity, uint32_t qps, uint32_t world, uint32_t channels)
-{
-    return DispatchLiveSendUbBytes(capacity, qps) + DispatchPrefixUbBytes(capacity, world, channels);
-}
+inline constexpr uint32_t kGroupOrder = 1;
+inline constexpr uint32_t kGroupStaggeredOrder = 2;
+inline constexpr uint32_t kGroupRoundRobinOrder = 3;
+inline constexpr uint32_t kGroupPeerCapacity = 64;
 
 ASCEND_DEEPEP_SCHEDULE_FN bool ValidPeers(uint32_t peers)
 {
-    return peers == 1 || peers == 2 || peers == 4 || peers == 8 || peers == 16 || peers == 32;
-}
-ASCEND_DEEPEP_SCHEDULE_FN uint32_t RankPeerCapacity(uint32_t peers)
-{
-    return peers > kMidRankPeers ? kMaxRankPeers : peers > kMaxPeers ? kMidRankPeers : kMaxPeers;
+    return peers == 1 || peers == 2 || peers == 4 || peers == 8;
 }
 ASCEND_DEEPEP_SCHEDULE_FN bool ValidVisit(uint32_t wqes)
 {
-    // A peer visit can span several fixed-size WQE submissions. It does not
-    // resize the sender's kBatchWqes scratch or change SQ admission granularity.
-    return wqes == 4 || wqes == 8 || wqes == 16 || wqes == 32 || wqes == 64 || wqes == 128;
+    return wqes == 4 || wqes == 8 || wqes == 16 || wqes == 32;
 }
 ASCEND_DEEPEP_SCHEDULE_FN uint32_t Workers(uint32_t world, uint32_t peers,
     uint32_t order = kRankOrder, uint32_t ranks_per_group = 0)
 {
+    if (order == kGroupRoundRobinOrder)
+        return (ranks_per_group + peers - 1) / peers;
     return (world - 1 + peers - 1) / peers;
 }
 // Token mode partitions channels/return rows across half the AIVs. The other
@@ -82,76 +48,99 @@ ASCEND_DEEPEP_SCHEDULE_FN uint64_t TokenPeerMask(uint32_t rank, uint32_t peer)
 {
     return rank == peer ? 0 : (uint64_t{1} << kQpCount) - 1U;
 }
-// First spare AIV, or zero if every AIV owns a QP. Scale producers always
-// use this partition, independently of the local channel copy schedule.
+// Spare AIVs own all metadata channels; if every AIV owns a QP, each core
+// handles its metadata before sending payload, without changing QP ownership.
 ASCEND_DEEPEP_SCHEDULE_FN uint32_t MetadataFirst(uint32_t world, uint32_t peers, uint32_t cores,
     uint32_t order = kRankOrder, uint32_t ranks_per_group = 0, uint32_t workers_per_peer = 1)
 {
     const uint32_t payload = workers_per_peer * Workers(world, peers, order, ranks_per_group);
     return payload < cores ? payload : 0U;
 }
-
-ASCEND_DEEPEP_SCHEDULE_FN bool DispatchSelfAfterSubmit(uint32_t first, uint32_t cores, bool automatic)
-{
-    // With too few helpers, share the channels after submission instead of
-    // changing payload ownership. Manual plans keep their chosen partition.
-    return first == 0 || (automatic && cores - first <= 2U);
-}
-
 // Fixed local-position ownership. Removing self never shifts another peer.
 ASCEND_DEEPEP_SCHEDULE_FN uint32_t WorkerCount(
     uint32_t rank, uint32_t world, uint32_t owner, uint32_t peers,
     uint32_t order = kRankOrder, uint32_t ranks_per_group = 0)
 {
-    const uint32_t workers = Workers(world, peers);
+    const uint32_t workers = Workers(world, peers, order, ranks_per_group);
     if (owner >= workers) return 0;
+    if (order == kGroupRoundRobinOrder) {
+        const uint32_t locals = (ranks_per_group - 1 - owner) / workers + 1;
+        return locals * (world / ranks_per_group) - uint32_t(rank % ranks_per_group % workers == owner);
+    }
     const uint32_t remaining = world - 1 - owner * peers;
     return remaining < peers ? remaining : peers;
 }
-// Rank traversal starts after self. Topology fields remain in the launch ABI only.
+// Group modes require a validated nonzero divisor of world. Rank mode does not
+// use ranks_per_group. The omitted self entry is always ordinal groups - 1.
 ASCEND_DEEPEP_SCHEDULE_FN uint32_t Peer(
     uint32_t rank, uint32_t world, uint32_t index, uint32_t order = kRankOrder, uint32_t ranks_per_group = 0)
 {
-    return (rank + 1 + index) % world;
+    if (order == kRankOrder)
+        return (rank + 1 + index) % world;
+    const uint32_t groups = world / ranks_per_group;
+    const uint32_t ordinal = index + uint32_t(index >= groups - 1);
+    const uint32_t local = (rank % ranks_per_group + ordinal / groups) % ranks_per_group;
+    const uint32_t group = (rank / ranks_per_group + 1 + ordinal % groups) % groups;
+    return group * ranks_per_group + local;
 }
 ASCEND_DEEPEP_SCHEDULE_FN uint32_t Owner(
     uint32_t rank, uint32_t peer, uint32_t world, uint32_t peers,
     uint32_t order = kRankOrder, uint32_t ranks_per_group = 0)
 {
-    return ((peer + world - rank - 1) % world) / peers;
+    if (order == kGroupRoundRobinOrder)
+        return (peer % ranks_per_group) % Workers(world, peers, order, ranks_per_group);
+    if (order == kRankOrder)
+        return ((peer + world - rank - 1) % world) / peers;
+    const uint32_t groups = world / ranks_per_group;
+    const uint32_t local = (peer % ranks_per_group + ranks_per_group - rank % ranks_per_group) % ranks_per_group;
+    const uint32_t group = (peer / ranks_per_group + groups - rank / ranks_per_group - 1) % groups;
+    const uint32_t ordinal = local * groups + group;
+    return (ordinal - uint32_t(ordinal > groups - 1)) / peers;
 }
-// Each owner has a contiguous slice of the rank traversal; visits do not change ownership.
+// Rotate only within the owner's actual (possibly short) list. QP ownership
+// cannot change with visit, token/chunk index, or staggering.
 ASCEND_DEEPEP_SCHEDULE_FN uint32_t WorkerPeer(
     uint32_t rank, uint32_t world, uint32_t owner, uint32_t peers, uint32_t index,
     uint32_t order = kRankOrder, uint32_t ranks_per_group = 0)
 {
-    return Peer(rank, world, owner * peers + index);
+    if (order == kGroupRoundRobinOrder) {
+        const uint32_t workers = Workers(world, peers, order, ranks_per_group);
+        const uint32_t locals = (ranks_per_group - 1 - owner) / workers + 1;
+        const uint32_t groups = world / ranks_per_group;
+        const uint32_t self = (groups - 1) * locals + (rank % ranks_per_group) / workers;
+        const uint32_t ordinal = index + uint32_t(rank % ranks_per_group % workers == owner && index >= self);
+        const uint32_t target = (rank / ranks_per_group + 1 + ordinal / locals) % groups;
+        return target * ranks_per_group + owner + ordinal % locals * workers;
+    }
+    const uint32_t first = owner * peers;
+    const uint32_t remaining = world - 1 - first;
+    const uint32_t count = remaining < peers ? remaining : peers;
+    if (order == kGroupStaggeredOrder)
+        index = (index + rank % ranks_per_group + owner) % count;
+    return Peer(rank, world, first + index, order, ranks_per_group);
 }
 // Both endpoints must create the same channel/QP set. Include every supported
-// rank mapping, so switching visit after a drained call needs no reinit.
+// schedule, so switching visit/group size after a drained call needs no reinit.
 ASCEND_DEEPEP_SCHEDULE_FN uint64_t PeerMask(
     uint32_t rank, uint32_t peer, uint32_t world, uint32_t dispatch_order = kRankOrder,
     uint32_t combine_order = kRankOrder, uint32_t ranks_per_group = 0, uint32_t peers_per_group = 0, uint32_t workers_per_peer = 1)
 {
-    if (rank == peer) return 0;
-    uint64_t mask = 1; // SDK control QP, symmetric endpoint ownership.
-    for (uint32_t peers = 1; peers <= kMaxRankPeers; peers *= 2) {
-        if (Workers(world, peers) * workers_per_peer > kQpCount) continue;
-        for (uint32_t lane = 0; lane < workers_per_peer; ++lane) {
-            mask |= uint64_t{1} << (Owner(rank, peer, world, peers) * workers_per_peer + lane);
-            mask |= uint64_t{1} << (Owner(peer, rank, world, peers) * workers_per_peer + lane);
+    if (rank == peer)
+        return 0;
+    uint64_t mask = 1; // SDK control QP.
+    for (uint32_t peers = 1; peers <= kMaxPeers; peers *= 2) {
+        for (uint32_t op = 0; op < 2; ++op) {
+            const uint32_t order = op ? combine_order : dispatch_order;
+            const uint32_t count = order == kGroupRoundRobinOrder ? peers_per_group : peers;
+            if (Workers(world, count, order, ranks_per_group) * workers_per_peer <= kQpCount) {
+                for (uint32_t lane = 0; lane < workers_per_peer; ++lane) {
+                    mask |= uint64_t{1} << (Owner(rank, peer, world, count, order, ranks_per_group) * workers_per_peer + lane);
+                    mask |= uint64_t{1} << (Owner(peer, rank, world, count, order, ranks_per_group) * workers_per_peer + lane);
+                }
+            }
         }
     }
     return mask;
-}
-// Union shared by automatic resources and benchmark sessions. Reserve both
-// endpoint mappings once; launches retain exclusive SQ ownership. Group size
-// is immutable for the lifetime of these resources.
-ASCEND_DEEPEP_SCHEDULE_FN uint64_t TuningPeerMask(
-    uint32_t rank, uint32_t peer, uint32_t world, uint32_t ranks_per_group)
-{
-    return PeerMask(rank, peer, world, kRankOrder, kRankOrder, ranks_per_group, 0, 1) |
-        PeerMask(rank, peer, world, kRankOrder, kRankOrder, ranks_per_group, 0, 2);
 }
 } // namespace ascend_deepep::udma
 

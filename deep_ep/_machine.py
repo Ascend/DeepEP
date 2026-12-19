@@ -34,14 +34,6 @@ def normalize_machine_type(value):
 # Only the migrated implementation takes an engine argument internally. Mesh+Clos
 # retains its own initialization contract and mixed-engine configuration.
 _TRANSPORT_BY_MACHINE = {"global_clos": "udma", "mesh_pcie": "mte"}
-# Missing-file fallback only; Clos boards match the pinned SHMEM product rules.
-_MACHINE_BY_BOARD = {
-    0x03: "mesh_clos",
-    0x07: "mesh_clos",
-    0x46: "global_clos",
-    0x48: "global_clos",
-    0x6C: "mesh_pcie",
-}
 
 
 def read_json(path):
@@ -189,7 +181,7 @@ def detect_physical(physical, rootinfo_path=None):
         topo, topo_hash = read_json(topo_path)
         kind = classify_root(root, topo, physical)
         if kind == "mesh_and_clos":
-            if board_id(physical) not in (3, 7):
+            if board_id(physical) not in (3, 7, 0x44):
                 raise ValueError("Mesh+Clos board is not validated; specify machine_type")
             kind = "mesh_clos"
         elif kind == "mesh4":
@@ -206,11 +198,10 @@ def detect_physical(physical, rootinfo_path=None):
     if rootinfo_path is not None:
         raise ValueError(f"explicit rootinfo is missing: {path}")
     board = board_id(physical)
-    kind = _MACHINE_BY_BOARD.get(board)
-    if kind is None:
+    if board not in (3, 7, 0x44, 0x6C):
         raise ValueError(f"no rootinfo and no validated rule for board 0x{board:02x}; specify machine_type")
     return {
-        "machine_type": kind,
+        "machine_type": "mesh_pcie" if board == 0x6C else "mesh_clos",
         "source": "dcmi_board_rule",
         "physical_device": physical,
         "board": board,
@@ -220,6 +211,11 @@ def detect_physical(physical, rootinfo_path=None):
 def gather_records(group, record):
     """Object collective scoped to the supplied EP group, including MPI."""
     import torch.distributed as dist
+
+    from ._store import StoreGroup
+
+    if isinstance(group, StoreGroup):
+        return group.all_gather(record, "machine selection")
 
     if isinstance(group, dist.ProcessGroup):
         records = [None] * dist.get_world_size(group)

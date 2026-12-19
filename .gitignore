@@ -51,6 +51,7 @@ Thumbs.db
 .vscode/
 
 # User-owned MegaMoE deployment configuration
+/.megamoe-bs32/
 /experiments/megamoe/hosts*.json
 /experiments/megamoe/clusters*.json
 /.test-deps/
@@ -58,3 +59,11 @@ Thumbs.db
 /.venv-ep-gmm-fused/
 /third-party/catccos/
 /third-party/shmem/
+/third-party/catlass/
+
+/.venv-ll-timer/
+/.venv-ll-rdma/
+/.tmp/
+/.cache/
+/.logs/
+/results/

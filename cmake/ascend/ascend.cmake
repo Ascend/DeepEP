@@ -1,9 +1,9 @@
-# Copyright (c) 2026, Lu Lu
+# Copyright (c) 2025 Huawei Technologies Co., Ltd.
 # Modified by zhu-mingzhe71 2026
 
 # find ascend toolkit
 if(UNIX)
-  set(SYSTEM_PREFIX ${CMAKE_SYSTEM_PROCESSOR}-linux)
+  set(SYSTEM_PREFIX ${DEEPEP_HOST_PROCESSOR}-linux)
 endif()
 
 # The root build validates ASCEND_HOME_PATH before enabling this component.

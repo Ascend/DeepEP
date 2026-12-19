@@ -1,4 +1,3 @@
-#include "kernels/common/kernel_trace.h"
 #include <cstdint>
 
 #include "kernels/common/ub_workspace.h"
@@ -19,6 +18,9 @@ constexpr uint32_t kCombineUbBytes = static_cast<uint32_t>(ascend_deepep::platfo
 constexpr uint32_t kCombineAlignmentBytes = 32;
 constexpr uint32_t kCombineFloatBytes = sizeof(float);
 constexpr uint32_t kCombineMaxTopk = 128;
+constexpr uint32_t kCombineSrcIdxTileElements = 4096;
+constexpr uint32_t kCombineUdmaWqeScratchBytes =
+    ascend_deepep::udma::kBatchWqes * ascend_deepep::udma::kWqeBytes;
 // One tile uses 14 bytes per element: two BF16/FP16 input slots, two FP32
 // workspaces, and one BF16/FP16 output. Keep the tile on a 64-element vector
 // repeat boundary and consume the available UB on each architecture.
@@ -34,8 +36,6 @@ constexpr uint32_t kCombineOutputBytes = kCombineInputBufferBytes;
 constexpr uint32_t kCombineTopkInputOffset = 0;
 constexpr uint32_t kCombineTopkInputBufferBytes = kCombineMaxTopk * sizeof(float);
 constexpr uint32_t kCombineTopkAccumulatorOffset = kCombineTopkInputOffset + kCombineTopkInputBufferBytes;
-constexpr uint32_t kCombineWeightMetaOffset = kCombineTopkAccumulatorOffset + kCombineTopkInputBufferBytes;
-constexpr uint32_t kCombineWeightHeadTokens = 16;
 constexpr uint32_t kCombineDtypeBfloat16 = 0;
 constexpr uint32_t kCombineDtypeFloat16 = 1;
 
@@ -43,10 +43,17 @@ constexpr uint32_t kCombineDtypeFloat16 = 1;
 
 static_assert(kCombineOutputOffset + kCombineOutputBytes <= kCombineUbBytes);
 static_assert(kCombineTopkAccumulatorOffset + kCombineTopkInputBufferBytes <= kCombineUbBytes);
+static_assert(kCombineSrcIdxTileElements * sizeof(int32_t) % kCombineAlignmentBytes == 0);
+static_assert(kCombineUdmaWqeScratchBytes < kCombineUbBytes);
 
 __aicore__ inline int32_t CombineMin(int32_t lhs, int32_t rhs)
 {
     return lhs < rhs ? lhs : rhs;
+}
+
+__aicore__ inline uint32_t CombineAlignUp32(uint32_t value)
+{
+    return (value + kCombineAlignmentBytes - 1U) / kCombineAlignmentBytes * kCombineAlignmentBytes;
 }
 
 __aicore__ inline int32_t CombineAlignUpElements(int32_t value, int32_t alignment)
@@ -54,42 +61,8 @@ __aicore__ inline int32_t CombineAlignUpElements(int32_t value, int32_t alignmen
     return (value + alignment - 1) / alignment * alignment;
 }
 
-__aicore__ inline uint64_t ContributorSlot(const ascend_deepep::CombineTilingData& td,
-    AscendC::GlobalTensor<int32_t>& channel_prefix, uint32_t contributor, uint32_t token, uint32_t ordinal)
-{
-    uint32_t row = token;
-    if (td.compact_self_rows && contributor == td.rank) {
-        const uint32_t channel_tokens = (td.num_tokens + td.num_channels - 1) / td.num_channels;
-        const uint32_t ch = token / channel_tokens;
-        row = channel_prefix.GetValue(td.rank * td.num_channels + ch) + ordinal;
-    }
-    return uint64_t(contributor) * td.token_capacity + row;
-}
-
-__aicore__ inline uint64_t CompactWeightSlot(const ascend_deepep::CombineTilingData& td,
-    AscendC::LocalTensor<int32_t>& send_prefix, uint32_t contributor, uint32_t token, uint32_t ordinal)
-{
-    const uint32_t channel_tokens = (td.num_tokens + td.num_channels - 1U) / td.num_channels;
-    const uint32_t channel = token / channel_tokens;
-    // Shared dense payload/weight mapping. Original send prefixes are
-    // inclusive ends, unlike recv-channel starts.
-    const uint32_t begin = channel ? send_prefix.GetValue(contributor * td.num_channels + channel - 1U) : 0U;
-    return uint64_t(contributor) * td.token_capacity + begin + ordinal;
-}
-
-__aicore__ inline uint64_t CombineLocalInputRow(const ascend_deepep::CombineTilingData& td,
-    AscendC::GlobalTensor<int32_t>& channel_starts, uint64_t self_input_base, uint32_t token, uint32_t ordinal)
-{
-    // These are the original dispatch channels, independent of reduce cores.
-    // The recv-channel table contains starts relative to the source-rank block.
-    const uint32_t channel_tokens = (td.num_tokens + td.num_channels - 1U) / td.num_channels;
-    const uint32_t channel = token / channel_tokens;
-    return self_input_base + channel_starts.GetValue(td.rank * td.num_channels + channel) + ordinal;
-}
-
-template <typename T, bool DoCommunication = true, bool DoReduction = true, uint32_t Phase = 0,
-          class Trace = ascend_deepep::udma::DisabledDispatchDeviceTrace>
-__aicore__ inline void CombineUdmaImpl(
+template <typename T, bool DoCommunication = true, bool DoReduction = true, uint32_t Phase = 0>
+__aicore__ inline void V1CombineUdmaImpl(
     GM_ADDR x, GM_ADDR topk_weights, GM_ADDR bias_0, GM_ADDR bias_1, GM_ADDR src_idx, GM_ADDR rank_prefix_matrix,
     GM_ADDR channel_prefix_matrix, GM_ADDR send_head, GM_ADDR symmetric_buffer, GM_ADDR recv_x,
     GM_ADDR recv_topk_weights, const ascend_deepep::CombineTilingData& tiling)
@@ -100,37 +73,45 @@ __aicore__ inline void CombineUdmaImpl(
     const int32_t num_tokens = static_cast<int32_t>(tiling.num_tokens);
     const int32_t hidden = static_cast<int32_t>(tiling.hidden);
     const int32_t num_topk = static_cast<int32_t>(tiling.num_topk);
-    const int32_t core_num = get_block_num() * get_subblockdim();
-    Trace trace(tiling.combine_device_trace);
-    trace.Set(Trace::Version, 2);
-    trace.Set(Trace::Operation, 1);
-    trace.Set(Trace::Rank, tiling.rank);
-    trace.Set(Trace::Core, core_idx);
-    trace.Set(Trace::Entry, trace.Now());
+    const int32_t num_channels = static_cast<int32_t>(tiling.num_channels);
+    const int32_t token_capacity = static_cast<int32_t>(tiling.token_capacity);
     const uint32_t hidden_bytes = static_cast<uint32_t>(hidden) * tiling.x_element_bytes;
     const uint32_t topk_weights_row_bytes = static_cast<uint32_t>(num_topk) * kCombineFloatBytes;
 
+    AscendC::GlobalTensor<uint8_t> x_bytes_gm;
+    AscendC::GlobalTensor<float> topk_weights_gm;
+    AscendC::GlobalTensor<int32_t> src_idx_gm;
+    AscendC::GlobalTensor<int32_t> rank_prefix_gm;
+    AscendC::GlobalTensor<int32_t> channel_prefix_gm;
     AscendC::GlobalTensor<int32_t> send_head_gm;
     AscendC::GlobalTensor<uint8_t> local_shmem_gm;
     AscendC::GlobalTensor<uint8_t> recv_x_bytes_gm;
     AscendC::GlobalTensor<float> recv_topk_weights_gm;
 
+    x_bytes_gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(x));
+    src_idx_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(src_idx));
+    rank_prefix_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rank_prefix_matrix));
+    channel_prefix_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(channel_prefix_matrix));
     send_head_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(send_head));
     local_shmem_gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(symmetric_buffer));
     recv_x_bytes_gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(recv_x));
     if (tiling.has_topk_weights != 0) {
+        topk_weights_gm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(topk_weights));
         recv_topk_weights_gm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(recv_topk_weights));
     }
 
     ascend_deepep::UbWorkspace resource;
+    const uint32_t communication_ub_offset = kCombineUdmaWqeScratchBytes;
+    AscendC::LocalTensor<uint8_t> staging_ub =
+        resource.template GetBufferByByte<uint8_t>(communication_ub_offset);
     AscendC::DataCopyPadExtParams<uint8_t> uint8_pad_params{false, 0, 0, 0};
+    AscendC::DataCopyPadExtParams<int32_t> int32_pad_params{false, 0, 0, 0};
     AscendC::DataCopyPadExtParams<float> float_pad_params{false, 0, 0, 0};
 
-    trace.Mark(Trace::InitDone);
     if constexpr (DoCommunication && Phase == 1) {
         ascend_deepep::udma::Begin(symmetric_buffer, tiling.udma_completion_signal_offset, rank, world_size,
-            core_idx, core_num, resource.template GetBufferByByte<uint64_t>(0),
-            tiling.udma_token_schedule ? ascend_deepep::udma::TokenWorkers(core_num) : tiling.udma_workers_per_peer * tiling.udma_qps_per_worker);
+            core_idx, num_channels, resource.template GetBufferByByte<uint64_t>(0),
+            tiling.udma_token_schedule ? ascend_deepep::udma::TokenWorkers(num_channels) : tiling.udma_workers_per_peer * tiling.udma_qps_per_worker);
         if (tiling.udma_token_schedule) {
             ascend_deepep::udma::CombineTokenRemote<1>(resource, x, topk_weights, src_idx, rank_prefix_matrix,
                 channel_prefix_matrix, symmetric_buffer, tiling, core_idx);
@@ -140,71 +121,150 @@ __aicore__ inline void CombineUdmaImpl(
         }
     }
     if constexpr (DoCommunication && Phase != 1) {
+        // One AIV owns the source-channel slice produced by the matching dispatch
+        // AIV. (combine rank, original token) is a collision-free remote slot.
+        uint32_t staging_row_bytes = hidden_bytes;
+        staging_row_bytes = topk_weights_row_bytes > staging_row_bytes ? topk_weights_row_bytes : staging_row_bytes;
+        const uint32_t staging_stride = CombineAlignUp32(staging_row_bytes);
+        // With top-k, hidden uses slot 0 and weights use slot 1. Without top-k,
+        // keep hidden on one slot so a full-row remote store completes before the
+        // same slot is refilled; peer rotation still distributes traffic.
+        const int32_t staging_buffer_num =
+            tiling.has_topk_weights != 0 && communication_ub_offset + staging_stride * 2U <= kCombineUbBytes ? 2 : 1;
+        const int32_t staging_buffer_mask = staging_buffer_num - 1;
+        // The send-only src_idx tile starts after staging. Reduction reuses this
+        // UB later, after all sends and the cross-rank barrier have completed.
+        const uint32_t staging_bytes = staging_stride * static_cast<uint32_t>(staging_buffer_num);
+        const uint32_t src_idx_available_bytes = kCombineUbBytes - communication_ub_offset - staging_bytes;
+        const int32_t src_idx_buffer_elements = CombineMin(
+            static_cast<int32_t>(kCombineSrcIdxTileElements),
+            static_cast<int32_t>(
+                src_idx_available_bytes / kCombineAlignmentBytes * (kCombineAlignmentBytes / sizeof(int32_t))));
+        const uint32_t src_idx_ub_offset = src_idx_buffer_elements > 0 ? communication_ub_offset + staging_bytes : 0;
+        AscendC::LocalTensor<int32_t> src_idx_ub = resource.template GetBufferByByte<int32_t>(src_idx_ub_offset);
+        int32_t staging_buffer_idx = 0;
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+
         if constexpr (Phase == 0) {
             ascend_deepep::udma::Begin(symmetric_buffer, tiling.udma_completion_signal_offset, rank, world_size,
-                core_idx, core_num, resource.template GetBufferByByte<uint64_t>(0),
-                tiling.udma_token_schedule ? ascend_deepep::udma::TokenWorkers(core_num) : tiling.udma_workers_per_peer * tiling.udma_qps_per_worker);
+                core_idx, num_channels, resource.template GetBufferByByte<uint64_t>(0),
+                tiling.udma_token_schedule ? ascend_deepep::udma::TokenWorkers(num_channels) : tiling.udma_workers_per_peer * tiling.udma_qps_per_worker);
         }
 
-        trace.Mark(Trace::BeginDone);
-        // Self copies belong to the sender's post-submit phase, never its entry.
-        trace.Mark(Trace::MetadataDone);
+        // Each AIV copies its self-rank channel before the remote send phase.
+        const int32_t source_rank = rank;
+        const int32_t source_rank_base =
+            source_rank > 0 ? rank_prefix_gm.GetValue((source_rank - 1) * world_size + rank) : 0;
+        const int32_t source_rank_end = rank_prefix_gm.GetValue(source_rank * world_size + rank);
+        const int32_t source_rank_tokens = source_rank_end - source_rank_base;
+        const int32_t channel_begin = channel_prefix_gm.GetValue(source_rank * num_channels + core_idx);
+        const int32_t channel_end = core_idx + 1 < num_channels ?
+                                        channel_prefix_gm.GetValue(source_rank * num_channels + core_idx + 1) :
+                                        source_rank_tokens;
+
+        __gm__ uint8_t* remote_shmem_base = static_cast<__gm__ uint8_t*>(
+            aclshmem_ptr(reinterpret_cast<__gm__ uint8_t*>(symmetric_buffer), source_rank));
+        AscendC::GlobalTensor<uint8_t> remote_shmem_gm;
+        remote_shmem_gm.SetGlobalBuffer(remote_shmem_base);
+
+        for (int32_t source_token_tile_begin = channel_begin; source_token_tile_begin < channel_end;) {
+            const int32_t recv_token_tile_begin = source_rank_base + source_token_tile_begin;
+            const int32_t aligned_recv_token_tile_begin = recv_token_tile_begin / 8 * 8;
+            const int32_t src_idx_leading_elements = recv_token_tile_begin - aligned_recv_token_tile_begin;
+            const int32_t source_token_tile_count =
+                src_idx_buffer_elements > 0 ?
+                    CombineMin(
+                        src_idx_buffer_elements - src_idx_leading_elements, channel_end - source_token_tile_begin) :
+                    1;
+            if (src_idx_buffer_elements > 0) {
+                const int32_t src_idx_copy_elements = src_idx_leading_elements + source_token_tile_count;
+                AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID2);
+                AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID2);
+                AscendC::DataCopyExtParams src_idx_copy_params(
+                    1, static_cast<uint32_t>(src_idx_copy_elements) * sizeof(int32_t), 0, 0, 0);
+                AscendC::DataCopyPad(
+                    src_idx_ub, src_idx_gm[aligned_recv_token_tile_begin], src_idx_copy_params, int32_pad_params);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+            }
+
+            for (int32_t source_token_tile_idx = 0; source_token_tile_idx < source_token_tile_count;
+                 ++source_token_tile_idx) {
+                const int32_t recv_token = recv_token_tile_begin + source_token_tile_idx;
+                const int32_t source_token = src_idx_buffer_elements > 0 ?
+                                                 src_idx_ub.GetValue(src_idx_leading_elements + source_token_tile_idx) :
+                                                 src_idx_gm.GetValue(recv_token);
+                const uint64_t remote_slot = static_cast<uint64_t>(rank) * token_capacity + source_token;
+
+                const auto x_event_id = staging_buffer_idx == 0 ? EVENT_ID0 : EVENT_ID1;
+                AscendC::LocalTensor<uint8_t> x_staging_ub = staging_ub[staging_buffer_idx * staging_stride];
+                AscendC::DataCopyExtParams x_copy_params(1, hidden_bytes, 0, 0, 0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(x_event_id);
+                AscendC::DataCopyPad(
+                    x_staging_ub, x_bytes_gm[static_cast<uint64_t>(recv_token) * hidden_bytes], x_copy_params,
+                    uint8_pad_params);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(x_event_id);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(x_event_id);
+                AscendC::DataCopyPad(
+                    remote_shmem_gm[tiling.x_buffer_offset + remote_slot * tiling.x_row_stride], x_staging_ub,
+                    x_copy_params);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(x_event_id);
+                staging_buffer_idx = (staging_buffer_idx + 1) & staging_buffer_mask;
+
+                if (tiling.has_topk_weights != 0) {
+                    const auto weight_event_id = staging_buffer_idx == 0 ? EVENT_ID0 : EVENT_ID1;
+                    AscendC::LocalTensor<uint8_t> weight_staging_ub = staging_ub[staging_buffer_idx * staging_stride];
+                    AscendC::LocalTensor<float> weight_staging_float_ub = weight_staging_ub.ReinterpretCast<float>();
+                    AscendC::DataCopyExtParams weight_copy_params(1, topk_weights_row_bytes, 0, 0, 0);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(weight_event_id);
+                    AscendC::DataCopyPad(
+                        weight_staging_float_ub, topk_weights_gm[recv_token * num_topk], weight_copy_params,
+                        float_pad_params);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(weight_event_id);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(weight_event_id);
+                    AscendC::DataCopyPad(
+                        remote_shmem_gm
+                            [tiling.topk_weights_buffer_offset + remote_slot * tiling.topk_weights_row_stride],
+                        weight_staging_ub, weight_copy_params);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(weight_event_id);
+                    staging_buffer_idx = (staging_buffer_idx + 1) & staging_buffer_mask;
+                }
+            }
+            source_token_tile_begin += source_token_tile_count;
+        }
+
+        // Drain local-copy slots before the remote phase takes ownership of UB.
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+        // Sender writes scalar header templates into the former self-copy staging
+        // area. MTE3_MTE2 only orders the next DMA load, not these scalar stores.
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID2);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID2);
         if (tiling.udma_token_schedule) {
             ascend_deepep::udma::CombineTokenRemote<Phase>(resource, x, topk_weights, src_idx, rank_prefix_matrix,
                 channel_prefix_matrix, symmetric_buffer, tiling, core_idx);
         } else {
             ascend_deepep::udma::CombineRemote<Phase>(resource, x, topk_weights, src_idx, rank_prefix_matrix,
-                channel_prefix_matrix, symmetric_buffer, tiling, core_idx, trace);
+                channel_prefix_matrix, symmetric_buffer, tiling, core_idx);
         }
 
     }
 
-    if constexpr (Trace::enabled) {
-        trace.Mark(Trace::OutputDone);
-        trace.Mark(Trace::HandleDone);
-        trace.Save(resource, core_idx);
-    }
     if constexpr (DoReduction) {
-        AscendC::GlobalTensor<int32_t> channel_starts;
-        channel_starts.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(channel_prefix_matrix));
         // Communication is complete, so the reduction phase reuses UB from zero.
-        const bool compact_payload = tiling.combine_payload_max_rows > 1U;
-        // Reserve an aligned prefix table before the five payload buffers.
-        // 14 bytes/element = 2*2 input + 4 temporary + 4 accumulator + 2 output.
-        // Reduce cores are independent of the original dispatch channel count.
-        const uint32_t payload_prefix_elements = compact_payload ? tiling.world_size * tiling.num_channels : 0U;
-        const uint32_t payload_prefix_bytes = (payload_prefix_elements * sizeof(int32_t) + 31U) / 32U * 32U;
-        const uint32_t payload_chunk_elements = (kCombineUbBytes - payload_prefix_bytes) / (14U * 64U) * 64U;
-        const uint32_t payload_input_bytes = payload_chunk_elements * sizeof(T);
-        auto payload_prefix_ub = resource.template GetBufferByByte<int32_t>(0);
         AscendC::LocalTensor<uint8_t> input_pingpong_bytes_ub =
-            resource.template GetBufferByByte<uint8_t>(payload_prefix_bytes);
-        AscendC::LocalTensor<float> temporary_ub =
-            resource.template GetBufferByByte<float>(payload_prefix_bytes + 2U * payload_input_bytes);
+            resource.template GetBufferByByte<uint8_t>(kCombineInputOffset);
+        AscendC::LocalTensor<float> temporary_ub = resource.template GetBufferByByte<float>(kCombineTemporaryOffset);
         AscendC::LocalTensor<float> accumulator_ub =
-            resource.template GetBufferByByte<float>(payload_prefix_bytes + 4U * payload_input_bytes);
+            resource.template GetBufferByByte<float>(kCombineAccumulatorOffset);
         AscendC::LocalTensor<uint8_t> output_bytes_ub =
-            resource.template GetBufferByByte<uint8_t>(payload_prefix_bytes + 6U * payload_input_bytes);
+            resource.template GetBufferByByte<uint8_t>(kCombineOutputOffset);
         AscendC::LocalTensor<T> output_ub = output_bytes_ub.ReinterpretCast<T>();
 
-        const int32_t tokens_per_channel = (num_tokens + core_num - 1) / core_num;
+        const int32_t tokens_per_channel = (num_tokens + num_channels - 1) / num_channels;
         const int32_t token_begin = CombineMin(core_idx * tokens_per_channel, num_tokens);
         const int32_t token_end = CombineMin(token_begin + tokens_per_channel, num_tokens);
-        if (compact_payload && token_begin < token_end) {
-            AscendC::GlobalTensor<int32_t> prefixes;
-            prefixes.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(tiling.combine_send_channel_prefix));
-            AscendC::DataCopyExtParams copy{1, payload_prefix_elements * uint32_t(sizeof(int32_t)), 0, 0, 0};
-            AscendC::DataCopyPad(payload_prefix_ub, prefixes, copy,
-                                AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
-        }
-        uint64_t self_input_base = 0;
-        if (tiling.combine_direct_self && token_begin < token_end && tiling.rank != 0) {
-            AscendC::GlobalTensor<int32_t> ranks;
-            ranks.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rank_prefix_matrix));
-            self_input_base = ranks.GetValue((tiling.rank - 1U) * tiling.world_size + tiling.rank);
-        }
 
         int32_t input_buffer_idx = 0;
         // EVENT_ID0/1 protect the two GM-to-UB input slots. EVENT_ID2 protects
@@ -213,13 +273,8 @@ __aicore__ inline void CombineUdmaImpl(
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
         for (int32_t token = token_begin; token < token_end; ++token) {
-            uint64_t self_input_row = 0;
-            const int32_t self_ordinal = tiling.combine_direct_self
-                ? send_head_gm.GetValue(token * world_size + rank) : -1;
-            if (self_ordinal >= 0)
-                self_input_row = CombineLocalInputRow(tiling, channel_starts, self_input_base, token, self_ordinal);
-            for (int32_t hidden_begin = 0; hidden_begin < hidden; hidden_begin += payload_chunk_elements) {
-                const int32_t hidden_count = CombineMin(static_cast<int32_t>(payload_chunk_elements), hidden - hidden_begin);
+            for (int32_t hidden_begin = 0; hidden_begin < hidden; hidden_begin += kCombineChunkElements) {
+                const int32_t hidden_count = CombineMin(static_cast<int32_t>(kCombineChunkElements), hidden - hidden_begin);
                 const int32_t aligned_hidden_count = CombineAlignUpElements(hidden_count, 16);
                 const uint32_t hidden_chunk_bytes = static_cast<uint32_t>(hidden_count) * tiling.x_element_bytes;
 
@@ -241,21 +296,12 @@ __aicore__ inline void CombineUdmaImpl(
                         contributor_ptr =
                             reinterpret_cast<__gm__ uint8_t*>(bias_1) + static_cast<uint64_t>(token) * hidden_bytes;
                     } else {
-                        const int32_t ordinal = tiling.combine_direct_self && contributor == rank
-                            ? self_ordinal : send_head_gm.GetValue(token * world_size + contributor);
-                        if (ordinal < 0) {
+                        if (send_head_gm.GetValue(token * world_size + contributor) < 0) {
                             continue;
                         }
-                        if (tiling.combine_direct_self && contributor == rank) {
-                            // Input tensors are tightly packed even when SHMEM rows are padded.
-                            contributor_ptr = reinterpret_cast<__gm__ uint8_t*>(x) + self_input_row * hidden_bytes;
-                        } else {
-                            const uint64_t local_slot = compact_payload
-                                ? CompactWeightSlot(tiling, payload_prefix_ub, contributor, token, ordinal)
-                                : ContributorSlot(tiling, channel_starts, contributor, token, ordinal);
-                            contributor_ptr = reinterpret_cast<__gm__ uint8_t*>(symmetric_buffer) + tiling.x_buffer_offset +
-                                              local_slot * tiling.x_row_stride;
-                        }
+                        const uint64_t local_slot = static_cast<uint64_t>(contributor) * token_capacity + token;
+                        contributor_ptr = reinterpret_cast<__gm__ uint8_t*>(symmetric_buffer) + tiling.x_buffer_offset +
+                                          local_slot * tiling.x_row_stride;
                     }
 
                     AscendC::GlobalTensor<uint8_t> contributor_gm;
@@ -263,7 +309,7 @@ __aicore__ inline void CombineUdmaImpl(
                     AscendC::DataCopyExtParams contributor_copy_params(1, hidden_chunk_bytes, 0, 0, 0);
                     const auto input_event_id = input_buffer_idx == 0 ? EVENT_ID0 : EVENT_ID1;
                     AscendC::LocalTensor<uint8_t> input_bytes_ub =
-                        input_pingpong_bytes_ub[input_buffer_idx * payload_input_bytes];
+                        input_pingpong_bytes_ub[input_buffer_idx * kCombineInputBufferBytes];
                     AscendC::LocalTensor<T> input_ub = input_bytes_ub.ReinterpretCast<T>();
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(input_event_id);
                     AscendC::DataCopyPad(
@@ -297,11 +343,6 @@ __aicore__ inline void CombineUdmaImpl(
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
 
         if (tiling.has_topk_weights != 0) {
-            // Scalar prefix readers are finished before weight DMA reuses UB.
-            if (compact_payload) {
-                AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
-                AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
-            }
             // X reduction is drained, so top-k reduction also starts at UB offset 0.
             AscendC::LocalTensor<uint8_t> weight_input_bytes_ub =
                 resource.template GetBufferByByte<uint8_t>(kCombineTopkInputOffset);
@@ -309,72 +350,26 @@ __aicore__ inline void CombineUdmaImpl(
             AscendC::LocalTensor<float> weight_accumulator_ub =
                 resource.template GetBufferByByte<float>(kCombineTopkAccumulatorOffset);
             const int32_t aligned_num_topk = CombineAlignUpElements(num_topk, 8);
-            // Payload UB is no longer live. Keep both FP32 vectors in [0,1024),
-            // then the aligned original send-prefix table and a head tile.
-            const uint32_t prefix_elements = tiling.world_size * tiling.num_channels;
-            const uint32_t head_offset = kCombineWeightMetaOffset +
-                (prefix_elements * sizeof(int32_t) + 31U) / 32U * 32U;
-            auto prefix_ub = resource.template GetBufferByByte<int32_t>(kCombineWeightMetaOffset);
-            auto heads_ub = resource.template GetBufferByByte<int32_t>(head_offset);
-            if (tiling.combine_compact_weights && token_begin < token_end) {
-                AscendC::GlobalTensor<int32_t> prefixes;
-                prefixes.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(tiling.combine_send_channel_prefix));
-                AscendC::DataCopyExtParams copy{1, prefix_elements * uint32_t(sizeof(int32_t)), 0, 0, 0};
-                AscendC::DataCopyPad(prefix_ub, prefixes, copy,
-                                    AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
-            }
-            int32_t head_tile_begin = token_begin;
             // EVENT_ID3 protects the single input buffer; EVENT_ID5 protects output.
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID5);
 
             for (int32_t token = token_begin; token < token_end; ++token) {
-                if (tiling.combine_compact_weights && (token - token_begin) % kCombineWeightHeadTokens == 0) {
-                    head_tile_begin = token;
-                    const uint32_t count = CombineMin(kCombineWeightHeadTokens, token_end - token);
-                    // Scalar readers of the previous tile finish before reuse.
-                    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
-                    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
-                    AscendC::DataCopyExtParams copy{1, count * tiling.world_size * uint32_t(sizeof(int32_t)), 0, 0, 0};
-                    AscendC::DataCopyPad(heads_ub, send_head_gm[uint64_t(token) * world_size], copy,
-                                        AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
-                }
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID5);
                 AscendC::Duplicate(weight_accumulator_ub, 0.0F, aligned_num_topk);
                 AscendC::PipeBarrier<PIPE_V>();
 
                 for (int32_t contributor = 0; contributor < world_size; ++contributor) {
-                    const int32_t ordinal = tiling.combine_compact_weights
-                        ? heads_ub.GetValue((token - head_tile_begin) * world_size + contributor)
-                        : send_head_gm.GetValue(token * world_size + contributor);
-                    if (ordinal < 0) {
+                    if (send_head_gm.GetValue(token * world_size + contributor) < 0) {
                         continue;
                     }
-                    const bool direct_self = tiling.combine_direct_self && contributor == rank;
-                    const uint64_t local_slot = direct_self
-                        ? CombineLocalInputRow(tiling, channel_starts, self_input_base, token, ordinal)
-                        : (tiling.combine_compact_weights
-                            ? CompactWeightSlot(tiling, prefix_ub, contributor, token, ordinal)
-                            : ContributorSlot(tiling, channel_starts, contributor, token, ordinal));
+                    const uint64_t local_slot = static_cast<uint64_t>(contributor) * token_capacity + token;
                     AscendC::DataCopyExtParams weight_copy_params(1, topk_weights_row_bytes, 0, 0, 0);
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
-                    if (direct_self || tiling.combine_compact_weights) {
-                        AscendC::GlobalTensor<float> weight_source;
-                        weight_source.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(direct_self
-                            ? topk_weights + local_slot * topk_weights_row_bytes
-                            : symmetric_buffer + tiling.topk_weights_buffer_offset + local_slot * tiling.topk_weights_row_stride));
-                        AscendC::DataCopyPad(weight_input_ub, weight_source, weight_copy_params,
-                            AscendC::DataCopyPadExtParams<float>{true, 0,
-                                static_cast<uint8_t>(aligned_num_topk - num_topk), 0.0F});
-                    } else {
-                        AscendC::DataCopyPad(weight_input_bytes_ub,
-                            local_shmem_gm[tiling.topk_weights_buffer_offset + local_slot * tiling.topk_weights_row_stride],
-                            weight_copy_params, uint8_pad_params);
-                    }
+                    AscendC::DataCopyPad(
+                        weight_input_bytes_ub,
+                        local_shmem_gm[tiling.topk_weights_buffer_offset + local_slot * tiling.topk_weights_row_stride],
+                        weight_copy_params, uint8_pad_params);
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID3);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID3);
                     AscendC::Add(weight_accumulator_ub, weight_accumulator_ub, weight_input_ub, aligned_num_topk);
@@ -397,232 +392,178 @@ __aicore__ inline void CombineUdmaImpl(
 
 } // namespace
 
-extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ void direct_combine_udma_kernel(
+extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void v1_combine_udma_kernel(
     GM_ADDR x, GM_ADDR topk_weights, GM_ADDR bias_0, GM_ADDR bias_1, GM_ADDR src_idx, GM_ADDR rank_prefix_matrix,
     GM_ADDR channel_prefix_matrix, GM_ADDR send_head, GM_ADDR symmetric_buffer, GM_ADDR recv_x,
     GM_ADDR recv_topk_weights, ascend_deepep::CombineTilingData tiling, uint64_t ffts_addr)
 {
-    const uint64_t trace_start = tiling.kernel_trace_slot ? AscendC::GetSystemCycle() : 0;
-    aclshmemx_instance_ctx_set(tiling.instance_id);
     util_set_ffts_config(ffts_addr);
     if ASCEND_IS_AIC {
         return;
     }
 
-    ascend_deepep::trace::Begin(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim, trace_start);
     if (tiling.x_dtype == kCombineDtypeBfloat16) {
-        CombineUdmaImpl<bfloat16_t>(
+        V1CombineUdmaImpl<bfloat16_t>(
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
             symmetric_buffer, recv_x, recv_topk_weights, tiling);
     } else if (tiling.x_dtype == kCombineDtypeFloat16) {
-        CombineUdmaImpl<half>(
+        V1CombineUdmaImpl<half>(
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
             symmetric_buffer, recv_x, recv_topk_weights, tiling);
     }
-    ascend_deepep::trace::Finish(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim);
 }
 
-extern "C" ASCEND_DEEPEP_EXPORT void direct_combine_udma_kernel_do(
+extern "C" ASCEND_DEEPEP_EXPORT void v1_combine_udma_kernel_do(
     uint32_t block_dim, void* stream, uint8_t* x, uint8_t* topk_weights, uint8_t* bias_0, uint8_t* bias_1,
     uint8_t* src_idx, uint8_t* rank_prefix_matrix, uint8_t* channel_prefix_matrix, uint8_t* send_head,
     uint8_t* symmetric_buffer, uint8_t* recv_x, uint8_t* recv_topk_weights, uint8_t* tiling_host, uint64_t ffts_addr)
 {
     auto* td = reinterpret_cast<ascend_deepep::CombineTilingData*>(tiling_host);
-    direct_combine_udma_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kCombineUbBytes), stream>>>(
+    v1_combine_udma_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kCombineUbBytes), stream>>>(
         x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
         symmetric_buffer, recv_x, recv_topk_weights, *td, ffts_addr);
 }
 
-extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ void direct_combine_udma_comm_kernel(
+extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void v1_combine_udma_comm_kernel(
     GM_ADDR x, GM_ADDR topk_weights, GM_ADDR bias_0, GM_ADDR bias_1, GM_ADDR src_idx, GM_ADDR rank_prefix_matrix,
     GM_ADDR channel_prefix_matrix, GM_ADDR send_head, GM_ADDR symmetric_buffer, GM_ADDR recv_x,
     GM_ADDR recv_topk_weights, ascend_deepep::CombineTilingData tiling, uint64_t ffts_addr)
 {
-    const uint64_t trace_start = tiling.kernel_trace_slot ? AscendC::GetSystemCycle() : 0;
-    aclshmemx_instance_ctx_set(tiling.instance_id);
     util_set_ffts_config(ffts_addr);
     if ASCEND_IS_AIC {
         return;
     }
 
-    ascend_deepep::trace::Begin(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim, trace_start);
     if (tiling.x_dtype == kCombineDtypeBfloat16) {
-        CombineUdmaImpl<bfloat16_t, true, false>(
+        V1CombineUdmaImpl<bfloat16_t, true, false>(
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
             symmetric_buffer, recv_x, recv_topk_weights, tiling);
     } else if (tiling.x_dtype == kCombineDtypeFloat16) {
-        CombineUdmaImpl<half, true, false>(
+        V1CombineUdmaImpl<half, true, false>(
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
             symmetric_buffer, recv_x, recv_topk_weights, tiling);
     }
-    ascend_deepep::trace::Finish(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim);
 }
 
-extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ void direct_combine_udma_comm_trace_kernel(
-    GM_ADDR x, GM_ADDR topk_weights, GM_ADDR bias_0, GM_ADDR bias_1, GM_ADDR src_idx, GM_ADDR rank_prefix_matrix,
-    GM_ADDR channel_prefix_matrix, GM_ADDR send_head, GM_ADDR symmetric_buffer, GM_ADDR recv_x,
-    GM_ADDR recv_topk_weights, ascend_deepep::CombineTilingData tiling, uint64_t ffts_addr)
-{
-    const uint64_t trace_start = tiling.kernel_trace_slot ? AscendC::GetSystemCycle() : 0;
-    aclshmemx_instance_ctx_set(tiling.instance_id);
-    util_set_ffts_config(ffts_addr);
-    if ASCEND_IS_AIC {
-        return;
-    }
-
-    ascend_deepep::trace::Begin(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim, trace_start);
-    if (tiling.x_dtype == kCombineDtypeBfloat16) {
-        CombineUdmaImpl<bfloat16_t, true, false, 0, ascend_deepep::udma::DispatchDeviceTrace>(
-            x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
-            symmetric_buffer, recv_x, recv_topk_weights, tiling);
-    } else if (tiling.x_dtype == kCombineDtypeFloat16) {
-        CombineUdmaImpl<half, true, false, 0, ascend_deepep::udma::DispatchDeviceTrace>(
-            x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
-            symmetric_buffer, recv_x, recv_topk_weights, tiling);
-    }
-    ascend_deepep::trace::Finish(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim);
-}
-
-extern "C" ASCEND_DEEPEP_EXPORT void direct_combine_udma_comm_kernel_do(
+extern "C" ASCEND_DEEPEP_EXPORT void v1_combine_udma_comm_kernel_do(
     uint32_t block_dim, void* stream, uint8_t* x, uint8_t* topk_weights, uint8_t* bias_0, uint8_t* bias_1,
     uint8_t* src_idx, uint8_t* rank_prefix_matrix, uint8_t* channel_prefix_matrix, uint8_t* send_head,
     uint8_t* symmetric_buffer, uint8_t* recv_x, uint8_t* recv_topk_weights, uint8_t* tiling_host, uint64_t ffts_addr)
 {
     auto* td = reinterpret_cast<ascend_deepep::CombineTilingData*>(tiling_host);
-    if (td->combine_device_trace) {
-        direct_combine_udma_comm_trace_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kCombineUbBytes), stream>>>(
-            x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
-            symmetric_buffer, recv_x, recv_topk_weights, *td, ffts_addr);
-    } else {
-        direct_combine_udma_comm_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kCombineUbBytes), stream>>>(
-            x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
-            symmetric_buffer, recv_x, recv_topk_weights, *td, ffts_addr);
-    }
-}
-
-extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void direct_combine_udma_reduce_kernel(
-    GM_ADDR x, GM_ADDR topk_weights, GM_ADDR bias_0, GM_ADDR bias_1, GM_ADDR src_idx, GM_ADDR rank_prefix_matrix,
-    GM_ADDR channel_prefix_matrix, GM_ADDR send_head, GM_ADDR symmetric_buffer, GM_ADDR recv_x,
-    GM_ADDR recv_topk_weights, ascend_deepep::CombineTilingData tiling, uint64_t ffts_addr)
-{
-    const uint64_t trace_start = tiling.kernel_trace_slot ? AscendC::GetSystemCycle() : 0;
-    aclshmemx_instance_ctx_set(tiling.instance_id);
-    util_set_ffts_config(ffts_addr);
-    if ASCEND_IS_AIC {
-        return;
-    }
-
-    ascend_deepep::trace::Begin(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim, trace_start);
-    if (tiling.x_dtype == kCombineDtypeBfloat16) {
-        CombineUdmaImpl<bfloat16_t, false, true>(
-            x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
-            symmetric_buffer, recv_x, recv_topk_weights, tiling);
-    } else if (tiling.x_dtype == kCombineDtypeFloat16) {
-        CombineUdmaImpl<half, false, true>(
-            x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
-            symmetric_buffer, recv_x, recv_topk_weights, tiling);
-    }
-    ascend_deepep::trace::Finish(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim);
-}
-
-extern "C" ASCEND_DEEPEP_EXPORT void direct_combine_udma_reduce_kernel_do(
-    uint32_t block_dim, void* stream, uint8_t* x, uint8_t* topk_weights, uint8_t* bias_0, uint8_t* bias_1,
-    uint8_t* src_idx, uint8_t* rank_prefix_matrix, uint8_t* channel_prefix_matrix, uint8_t* send_head,
-    uint8_t* symmetric_buffer, uint8_t* recv_x, uint8_t* recv_topk_weights, uint8_t* tiling_host, uint64_t ffts_addr)
-{
-    auto* td = reinterpret_cast<ascend_deepep::CombineTilingData*>(tiling_host);
-    direct_combine_udma_reduce_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kCombineUbBytes), stream>>>(
+    v1_combine_udma_comm_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kCombineUbBytes), stream>>>(
         x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
         symmetric_buffer, recv_x, recv_topk_weights, *td, ffts_addr);
 }
 
-extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ void direct_combine_udma_early_kernel(
+extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void v1_combine_udma_reduce_kernel(
     GM_ADDR x, GM_ADDR topk_weights, GM_ADDR bias_0, GM_ADDR bias_1, GM_ADDR src_idx, GM_ADDR rank_prefix_matrix,
     GM_ADDR channel_prefix_matrix, GM_ADDR send_head, GM_ADDR symmetric_buffer, GM_ADDR recv_x,
     GM_ADDR recv_topk_weights, ascend_deepep::CombineTilingData tiling, uint64_t ffts_addr)
 {
-    const uint64_t trace_start = tiling.kernel_trace_slot ? AscendC::GetSystemCycle() : 0;
-    aclshmemx_instance_ctx_set(tiling.instance_id);
     util_set_ffts_config(ffts_addr);
     if ASCEND_IS_AIC {
         return;
     }
 
-    ascend_deepep::trace::Begin(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim, trace_start);
     if (tiling.x_dtype == kCombineDtypeBfloat16) {
-        CombineUdmaImpl<bfloat16_t, true, false, 1>(
+        V1CombineUdmaImpl<bfloat16_t, false, true>(
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
             symmetric_buffer, recv_x, recv_topk_weights, tiling);
     } else if (tiling.x_dtype == kCombineDtypeFloat16) {
-        CombineUdmaImpl<half, true, false, 1>(
+        V1CombineUdmaImpl<half, false, true>(
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
             symmetric_buffer, recv_x, recv_topk_weights, tiling);
     }
-    ascend_deepep::trace::Finish(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim);
 }
 
-extern "C" ASCEND_DEEPEP_EXPORT void direct_combine_udma_early_kernel_do(
+extern "C" ASCEND_DEEPEP_EXPORT void v1_combine_udma_reduce_kernel_do(
     uint32_t block_dim, void* stream, uint8_t* x, uint8_t* topk_weights, uint8_t* bias_0, uint8_t* bias_1,
     uint8_t* src_idx, uint8_t* rank_prefix_matrix, uint8_t* channel_prefix_matrix, uint8_t* send_head,
     uint8_t* symmetric_buffer, uint8_t* recv_x, uint8_t* recv_topk_weights, uint8_t* tiling_host, uint64_t ffts_addr)
 {
     auto* td = reinterpret_cast<ascend_deepep::CombineTilingData*>(tiling_host);
-    direct_combine_udma_early_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kCombineUbBytes), stream>>>(
+    v1_combine_udma_reduce_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kCombineUbBytes), stream>>>(
+        x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
+        symmetric_buffer, recv_x, recv_topk_weights, *td, ffts_addr);
+}
+
+extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void v1_combine_udma_early_kernel(
+    GM_ADDR x, GM_ADDR topk_weights, GM_ADDR bias_0, GM_ADDR bias_1, GM_ADDR src_idx, GM_ADDR rank_prefix_matrix,
+    GM_ADDR channel_prefix_matrix, GM_ADDR send_head, GM_ADDR symmetric_buffer, GM_ADDR recv_x,
+    GM_ADDR recv_topk_weights, ascend_deepep::CombineTilingData tiling, uint64_t ffts_addr)
+{
+    util_set_ffts_config(ffts_addr);
+    if ASCEND_IS_AIC {
+        return;
+    }
+
+    if (tiling.x_dtype == kCombineDtypeBfloat16) {
+        V1CombineUdmaImpl<bfloat16_t, true, false, 1>(
+            x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
+            symmetric_buffer, recv_x, recv_topk_weights, tiling);
+    } else if (tiling.x_dtype == kCombineDtypeFloat16) {
+        V1CombineUdmaImpl<half, true, false, 1>(
+            x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
+            symmetric_buffer, recv_x, recv_topk_weights, tiling);
+    }
+}
+
+extern "C" ASCEND_DEEPEP_EXPORT void v1_combine_udma_early_kernel_do(
+    uint32_t block_dim, void* stream, uint8_t* x, uint8_t* topk_weights, uint8_t* bias_0, uint8_t* bias_1,
+    uint8_t* src_idx, uint8_t* rank_prefix_matrix, uint8_t* channel_prefix_matrix, uint8_t* send_head,
+    uint8_t* symmetric_buffer, uint8_t* recv_x, uint8_t* recv_topk_weights, uint8_t* tiling_host, uint64_t ffts_addr)
+{
+    auto* td = reinterpret_cast<ascend_deepep::CombineTilingData*>(tiling_host);
+    v1_combine_udma_early_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kCombineUbBytes), stream>>>(
         x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
         symmetric_buffer, recv_x, recv_topk_weights, *td, ffts_addr);
 }
 
 
-extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ void direct_combine_udma_remaining_kernel(
+extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void v1_combine_udma_remaining_kernel(
     GM_ADDR x, GM_ADDR topk_weights, GM_ADDR bias_0, GM_ADDR bias_1, GM_ADDR src_idx, GM_ADDR rank_prefix_matrix,
     GM_ADDR channel_prefix_matrix, GM_ADDR send_head, GM_ADDR symmetric_buffer, GM_ADDR recv_x,
     GM_ADDR recv_topk_weights, ascend_deepep::CombineTilingData tiling, uint64_t ffts_addr)
 {
-    const uint64_t trace_start = tiling.kernel_trace_slot ? AscendC::GetSystemCycle() : 0;
-    aclshmemx_instance_ctx_set(tiling.instance_id);
     util_set_ffts_config(ffts_addr);
     if ASCEND_IS_AIC {
         return;
     }
 
-    ascend_deepep::trace::Begin(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim, trace_start);
     if (tiling.x_dtype == kCombineDtypeBfloat16) {
-        CombineUdmaImpl<bfloat16_t, true, false, 2>(
+        V1CombineUdmaImpl<bfloat16_t, true, false, 2>(
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
             symmetric_buffer, recv_x, recv_topk_weights, tiling);
     } else if (tiling.x_dtype == kCombineDtypeFloat16) {
-        CombineUdmaImpl<half, true, false, 2>(
+        V1CombineUdmaImpl<half, true, false, 2>(
             x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
             symmetric_buffer, recv_x, recv_topk_weights, tiling);
     }
-    ascend_deepep::trace::Finish(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim);
 }
 
-extern "C" ASCEND_DEEPEP_EXPORT void direct_combine_udma_remaining_kernel_do(
+extern "C" ASCEND_DEEPEP_EXPORT void v1_combine_udma_remaining_kernel_do(
     uint32_t block_dim, void* stream, uint8_t* x, uint8_t* topk_weights, uint8_t* bias_0, uint8_t* bias_1,
     uint8_t* src_idx, uint8_t* rank_prefix_matrix, uint8_t* channel_prefix_matrix, uint8_t* send_head,
     uint8_t* symmetric_buffer, uint8_t* recv_x, uint8_t* recv_topk_weights, uint8_t* tiling_host, uint64_t ffts_addr)
 {
     auto* td = reinterpret_cast<ascend_deepep::CombineTilingData*>(tiling_host);
-    direct_combine_udma_remaining_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kCombineUbBytes), stream>>>(
+    v1_combine_udma_remaining_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kCombineUbBytes), stream>>>(
         x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
         symmetric_buffer, recv_x, recv_topk_weights, *td, ffts_addr);
 }
 
 
-extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ void direct_combine_udma_pipeline_kernel(
+extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void v1_combine_udma_pipeline_kernel(
     GM_ADDR x, GM_ADDR topk_weights, GM_ADDR bias_0, GM_ADDR bias_1, GM_ADDR src_idx, GM_ADDR rank_prefix_matrix,
     GM_ADDR channel_prefix_matrix, GM_ADDR send_head, GM_ADDR symmetric_buffer, GM_ADDR recv_x,
     GM_ADDR recv_topk_weights, ascend_deepep::CombineTilingData tiling, uint64_t ffts_addr)
 {
-    const uint64_t trace_start = tiling.kernel_trace_slot ? AscendC::GetSystemCycle() : 0;
-    aclshmemx_instance_ctx_set(tiling.instance_id);
     util_set_ffts_config(ffts_addr);
     if ASCEND_IS_AIC {
         return;
     }
 
-    ascend_deepep::trace::Begin(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim, trace_start);
     if (tiling.x_dtype == kCombineDtypeBfloat16) {
         ascend_deepep::udma::CombinePipelineImpl<bfloat16_t>(
             x, topk_weights, src_idx, rank_prefix_matrix, channel_prefix_matrix, symmetric_buffer, tiling);
@@ -630,16 +571,15 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         ascend_deepep::udma::CombinePipelineImpl<half>(
             x, topk_weights, src_idx, rank_prefix_matrix, channel_prefix_matrix, symmetric_buffer, tiling);
     }
-    ascend_deepep::trace::Finish(tiling.kernel_trace_slot, tiling.kernel_trace_seq, tiling.block_dim);
 }
 
-extern "C" ASCEND_DEEPEP_EXPORT void direct_combine_udma_pipeline_kernel_do(
+extern "C" ASCEND_DEEPEP_EXPORT void v1_combine_udma_pipeline_kernel_do(
     uint32_t block_dim, void* stream, uint8_t* x, uint8_t* topk_weights, uint8_t* bias_0, uint8_t* bias_1,
     uint8_t* src_idx, uint8_t* rank_prefix_matrix, uint8_t* channel_prefix_matrix, uint8_t* send_head,
     uint8_t* symmetric_buffer, uint8_t* recv_x, uint8_t* recv_topk_weights, uint8_t* tiling_host, uint64_t ffts_addr)
 {
     auto* td = reinterpret_cast<ascend_deepep::CombineTilingData*>(tiling_host);
-    direct_combine_udma_pipeline_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kCombineUbBytes), stream>>>(
+    v1_combine_udma_pipeline_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(kCombineUbBytes), stream>>>(
         x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
         symmetric_buffer, recv_x, recv_topk_weights, *td, ffts_addr);
 }

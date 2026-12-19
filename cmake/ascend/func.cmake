@@ -1,4 +1,4 @@
-# Copyright (c) 2026, Lu Lu
+# Copyright (c) 2025 Huawei Technologies Co., Ltd.
 # Modified by zhu-mingzhe71 2026
 
 # define functions

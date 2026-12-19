@@ -34,10 +34,10 @@ pre-commit run --all-files --show-diff-on-failure
 
 钩子检查行尾空白、文件末尾换行、YAML/JSON、文件大小、合并冲突标记、私钥标记和拼写。Ruff 检查 Python 常规错误并格式化代码；clang-format 格式化 C/C++/AscendC。格式化工具可能改写文件，应检查并暂存这些修改，再次运行检查。钩子在隔离环境中运行，首次使用需要网络，不依赖 Torch 或 NPU。
 
-提交前运行上述全仓 pre-commit 命令，纯文档修改也应检查。暂存文件和 PR 改动范围的检查命令见[开发指南](docs/development.md)。GitHub 自动检查和设备测试触发方式见 [CI 部署与门禁](docs/ci.md)。
+当前仓库未配置自动 CI 流水线，请在提交前手动运行上述全仓 pre-commit 命令，纯文档修改也应检查。暂存文件和 PR 改动范围的检查命令见[开发指南](docs/development.md)。
 
 API 契约、资源/事件、HT dispatch/combine 和 LL 的测试入口见[测试说明](tests/README.md)。构建安装及其检查见[构建指南](docs/build.md)，各入口的通过范围分别记录。
 
 ## 许可证
 
-Lu Lu 持有权利的项目内容采用 [MIT 许可证](LICENSE)。引入依赖源码时应保留原版权和许可证信息，并在相应文件头及依赖文档中记录来源。采用的接口声明来源记录在[第三方依赖说明](third-party/README.md)中。
+Lu Lu 持有权利的项目内容采用 [BSD 2-Clause 许可证](LICENSE)。引入依赖源码时应保留原版权和许可证信息，并在相应文件头及依赖文档中记录来源。采用的接口声明来源记录在[第三方依赖说明](third-party/README.md)中。

@@ -88,6 +88,9 @@ def test_build_isolates_git_libraries_and_preserves_framework_environment(tmp_pa
     (tmp_path / "dependencies.lock.json").write_text(json.dumps(lock))
     for name in ("SHMEM_ROOT", "CATLASS_ROOT"):
         monkeypatch.delenv(name, raising=False)
+    catlass = tmp_path / "external catlass"
+    catlass.mkdir()
+    monkeypatch.setenv("CATLASS_ROOT", str(catlass))
     for name, value in {
         "DEEPEP_NPU_ARCH": lock["target"],
         "DEEPEP_BUILD_MEGAMOE": "ON",
@@ -143,8 +146,8 @@ def test_build_isolates_git_libraries_and_preserves_framework_environment(tmp_pa
     monkeypatch.setattr(builder.subprocess, "check_output", check_output)
     with pytest.raises(DependenciesPrepared):
         builder.build(tmp_path)
-    assert clones == ["third-party/shmem", "third-party/catlass"]
-    assert len(queries) == 4
+    assert clones == ["third-party/shmem"]
+    assert len(queries) == 2
     assert len(framework_checks) == 1
     assert dict(os.environ) == original_environment
 
@@ -179,6 +182,9 @@ def test_shmem_nested_git_preserves_compiler_environment_and_cleans_up(tmp_path,
     (source / "scripts/build.sh").write_text(
         'git clone --branch v3.11.3 --depth 1 https://example.invalid/json.git "json target"\n'
         f"{q(sys.executable)} -c {q(probe)} compiler-env.json\n"
+        "mkdir -p build/fixture/CMakeFiles/aclshmem_device.dir\n"
+        "printf '%s\\n' 'CXX_DEFINES = -DACLSHMEMI_HNS_1825_PI_ON_CHIP=0' "
+        "> build/fixture/CMakeFiles/aclshmem_device.dir/flags.make\n"
     )
     for name, value in {
         "PATH": str(tools) + os.pathsep + os.defpath,

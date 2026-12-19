@@ -86,7 +86,7 @@ LL 按容量上限 M 选择传输路径：M≤32 不执行 server 级去重，32
 | --- | --- |
 | EP、token | P=16/32/64/128，`0 < B ≤ M ≤ 256` |
 | 容量 | 构造时显式 `num_bytes=8 << 30`，各 rank 相同 |
-| 输入 | BF16/FP16 `[B,H]`，或 FP8 E4M3FN payload 与 scales 元组 |
+| 输入 | BF16 `[B,H]`，或 FP8 E4M3FN payload 与 scales 元组 |
 | 路由 | int64 `topk_idx [B,K]`；必须传入 FP32 `topk_weights [B,K]` |
 | Shape | H>0，1≤K≤32，P≤E≤1024，E 可被 P 整除；组合还须满足 Host 布局、UB 和工作区校验 |
 | 调度 | 默认固定调度，`num_sms=0`、`num_qps=0` |
@@ -123,6 +123,15 @@ combine 接受与 handle 行数一致的连续 BF16/FP16 专家输出，返回 `
 
 LL handle 的 combine 沿用 LL 路径。设备用例见 [LL 系统测试](../tests/elastic/test_ep_low_latency.py)。
 
+### RDMA Combine 的 V2 接入
+
+`DEEPEP_LL_BACKEND=rdma` 时，同一 `ElasticBuffer.combine()` 使用 UBX route-plan kernel，
+直接消费现有 RDMA Dispatch 的设备 Tensor/handle。原 POD `mte` 分支不变。
+上述默认流限制对 RDMA Combine 有扩展：支持公共 `previous_event`、epilogue 依赖、
+异步完成事件、通信流分配和 Tensor bias；每个参数及限制见 [UBX V2 API](ubx.md#elasticbuffercombine)。
+不需要手工组装或从 CPU 上传 Combine 元数据，也不创建第二个 SHMEM Session。
+Dispatch 的接口与流选项不因本次 Combine 接入而变化。
+
 ## 工作区与输出所有权
 
 HT 的 `num_bytes` 包含 Notify/dispatch 和 combine 两个固定半区，按 2 MiB 对齐。size hint 的接收/gather 行预算为 `min(P,4)*T*K`，不是最坏路由上界。严重热点需要更大的显式容量；超过实际容量时在 payload 启动前报错，不自动扩容。
@@ -146,56 +155,3 @@ random 仅指随机路由，hidden/权重仍使用确定性精度输入，不代
 
 单独使用 random 时按实际路由计算容量；dispatch 的 `--route all` 还包含 hotspot，保留全局热点容量要求。
 其他路由和运行方式见[测试说明](../tests/README.md)。
-
-
-### Global Clos 的 Notify 计数回传
-
-UDMA 的 fresh dispatch 在需要精确输出容量时，默认通过 Buffer 持有的映射
-Host 通知区接收行数和专家计数，由 Notify 使用 MTE3 写入。计数就绪后 Host 即可继续
-分配输出，无须等待 Notify 后续的 Handle 元数据生成结束，也不再为这组计数执行阻塞 `.cpu()`。
-Dispatch 仍在原执行流中排在 Notify 之后，不会提前读取未完成的元数据。
-
-这条路径仍会等待准确计数，不代表整个 API 完全异步。Cached dispatch、固定容量
-输出及图捕获不使用该通知区，MTE 路径保持原计数回读。映射不可用时会记录 warning
-并回退到原回读方式。可设置 `DEEPEP_CLOS_NOTIFY_HOST_POLL=0` 进行关闭对照；
-未设置或设为 `1` 时启用。比较性能时，应同时检查 Notify、Notify 到通信的间隔
-以及调用总耗时；通信 kernel 的计时边界没有改变。
-
-Notify 的跨 rank 计数汇总默认按 source 分配给 AIV，批量读取完整 rank 计数行，
-再从本地快照计算前缀和与专家计数。分块宽度由 EP、UB 和现有暂存区容量决定，
-不限定 hidden、专家数或 32/64 核；例如 EP256 的 rank 矩阵分四个列块处理。
-专家矩阵超过暂存容量时分块复用，容量不足一个对齐块时保留原实现。
-工作区生命周期同步和 MTE3 Host 通知不变，cached Notify 与 payload 发送策略不变。
-这项优化减少 fresh Notify 的小请求开销，收益须按目标环境测量，不计入通信 kernel 带宽。
-
-### Global Clos V2 的独立 Combine / Reduce 核数
-
-UDMA 路径的 `combine()` 支持两个可选关键字参数：
-
-- `combine_num_sms=0`：Combine 通信 kernel 的 AIV 核数。
-- `reduce_num_sms=0`：最终 Reduce kernel 的 AIV 核数。
-
-两者分别回退到 `num_sms`；如果 `num_sms` 也为 0，则使用 dispatch handle
-记录的核数。例如 `num_sms=48, combine_num_sms=16, reduce_num_sms=8` 表示
-通信用 16 核、最终归并用 8 核；只指定 `combine_num_sms=16` 时，Reduce
-仍使用原 `num_sms`，不会跟着变为 16 核。Dispatch、cached dispatch、handle
-布局与展开后的预聚合保持原行为。原 `num_sms` 仍须与 handle 的核数一致，
-独立控核请使用新增参数。所有 rank 应使用相同配置。
-
-显式核数必须为正偶数，不超过设备 AIV 数及实现上限 64。通信核数还必须满足
-所选 peer/worker/QP 策略的资源预算。逻辑 channel 数不要求整除通信核数。
-默认两个参数均为 0 时保持原行为；MTE 路径仍要求与 dispatch 核数一致，
-实验性 aggregate pipeline 的通信核数也仍须与 dispatch channel 数一致。
-
-```python
-out, out_weights, event = buffer.combine(
-    expert_output, handle,
-    combine_num_sms=16,
-    reduce_num_sms=8,
-)
-```
-
-已有精度入口 `tests/clos/source/test_v1_v2_shared_backend.py` 的 V2 模式新增
-`--combine-num-sms` 和 `--reduce-num-sms`，可在同一 dispatch handle 上验证
-带/不带权重、bias、cached dispatch 和事件依赖。运行 NPU 用例前须按目标
-EP 和通信核数选择合法的 peer 策略。

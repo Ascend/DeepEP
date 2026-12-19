@@ -11,6 +11,7 @@ not separable: report fused_combine_us, never fabricate a communication timer.
 from __future__ import annotations
 
 import datetime
+from dataclasses import asdict
 import json
 import os
 from pathlib import Path
@@ -37,7 +38,7 @@ class V1Operations:
 
     Fresh timing includes get_dispatch_layout, matching V2 fresh dispatch scope.
     Expanded combine carries weights as expanded_values; topk_weights on
-    Buffer.unpermute would multiply payload, which is a different workload.
+    Buffer.aggregate would multiply payload, which is a different workload.
     """
 
     def __init__(self, buffer, config, idx, weights, num_experts, expanded):
@@ -46,7 +47,7 @@ class V1Operations:
         self.num_experts, self.expanded = num_experts, expanded
 
     def dispatch(self, x, handles=None):
-        options = dict(config=self.config, async_finish=True, allocate_on_comm_stream=False)
+        options = dict(config=self.config, async_finish=True, zero_copy=False, allocate_on_comm_stream=False)
         layout = None
         if handles is None:
             layout = self.buffer.get_dispatch_layout(self.idx, self.num_experts, async_finish=True)
@@ -69,7 +70,7 @@ class V1Operations:
                 config=self.config, async_finish=True, allocate_on_comm_stream=False, previous_event=dispatched[-1]
             )
             if handles is None:
-                expanded = self.buffer.permute(
+                expanded = self.buffer.expand(
                     dispatched[0],
                     recv_topk_idx=dispatched[1],
                     topk_weights=dispatched[2],
@@ -78,14 +79,14 @@ class V1Operations:
                     **options,
                 )
             else:
-                expanded = self.buffer.permute(dispatched[0], handle=handles[1], **options)
+                expanded = self.buffer.expand(dispatched[0], handle=handles[1], **options)
         return dispatched, expanded, layout, (expanded if self.expanded else dispatched)[-1]
 
     def combine(self, x, handles, weights=None, bias=None):
         aggregated = None
         options = dict(config=self.config, async_finish=True, allocate_on_comm_stream=False)
         if self.expanded:
-            aggregated = self.buffer.unpermute(x, handles[1], expanded_values=weights, **options)
+            aggregated = self.buffer.aggregate(x, handles[1], expanded_values=weights, **options)
             x, weights = aggregated[:2]
             options["previous_event"] = aggregated[-1]
         combined = self.buffer.combine(x, handles[0], topk_weights=weights, bias=bias, **options)
@@ -113,10 +114,9 @@ def worker(args):
     ):
         raise RuntimeError("torchrun local/global rank mapping does not match this node")
     args.num_aiv, args.dtype, expanded = args.aiv[0], args.dtypes[0], bool(args.expand[0])
-    args.expert_alignment = 1
+    args.expert_alignment, args.zero_copy = 1, False
     args.profile_warmup, args.profile_iters = args.warmup, args.iterations
     args.profile_sample_markers = True
-    args.combine_notify = True
     device = args.first_device + local_rank
     destination = args.output / f"rank{rank}"
     destination.mkdir(parents=True, exist_ok=False)
@@ -136,32 +136,17 @@ def worker(args):
         torch.npu.set_device(device)
         dist.init_process_group("gloo", timeout=datetime.timedelta(seconds=args.rendezvous_timeout))
         config = Config(args.num_aiv)
-        fp8 = args.dtype == "fp8"
-        args.num_bytes = config.get_nvl_buffer_size_hint(
-            args.hidden * (1 if fp8 else 2),
-            args.ep_size,
-            args.num_tokens,
-            num_topk=args.num_topk,
-            use_fp8_dispatch=fp8,
-            machine_type="global_clos",
-        )
+        # Dispatch FP8 is smaller than the BF16 combine workspace; reserve for both.
+        args.num_bytes = config.get_nvl_buffer_size_hint(args.hidden * 2, args.ep_size, num_tokens=args.num_tokens)
         buffer = Buffer(
             dist.group.WORLD,
-            combine_notify=True,
             num_nvl_bytes=args.num_bytes,
             explicitly_destroy=True,
             transport="udma",
             use_1g_huge_pages=args.huge_pages,
         )
-        args.effective_udma_config = shared.effective_udma_config(
-            buffer,
-            config,
-            row_bytes=args.hidden * (1 if fp8 else 2),
-            combine_row_bytes=args.hidden * 2,
-            bf16=not fp8,
-            v2=False,
-        )
-        args.resolved_udma_policy = args.effective_udma_config["operation_plans"]["dispatch"]
+        args.resolved_udma_policy = asdict(buffer.udma_auto_policy.for_num_aiv(config.num_aiv))
+        args.effective_udma_config = shared.effective_udma_config(buffer, config)
         if rank == 0:
             print("EFFECTIVE_UDMA_CONFIG", json.dumps(args.effective_udma_config, sort_keys=True), flush=True)
         identity = shared.loaded_identity()
@@ -198,11 +183,7 @@ def worker(args):
             ref = golden._dispatch_reference(rank, args, delta=delta)
             golden._assert_equal("dispatch payload/scales", dispatched[0], ref["recv_x"])
             if check_storage:
-                golden._assert_recv_storage("dispatch payload", dispatched[0], buffer)
-                if not cached:
-                    golden._assert_recv_storage("dispatch indices", dispatched[1], buffer)
-                    golden._assert_recv_storage("dispatch weights", dispatched[2], buffer)
-                    golden._assert_recv_storage("dispatch source indices", dispatched[4][3], buffer)
+                golden._assert_recv_storage("dispatch payload", dispatched[0], buffer, False)
             if not cached:
                 golden._assert_equal("dispatch indices", dispatched[1], ref["recv_topk_idx"])
                 golden._assert_equal("dispatch weights", dispatched[2], ref["recv_topk_weights"])
@@ -224,7 +205,7 @@ def worker(args):
                 raise AssertionError("independent route count disagrees with actual receive rows")
             expected = ref["recv_x"]
             if expanded:
-                exp = golden._permute_reference(
+                exp = golden._expand_reference(
                     ref["recv_x"], ref["recv_topk_idx"], ref["recv_topk_weights"], ref["expert_counts"]
                 )
                 expected = exp["expanded_x"]
@@ -268,7 +249,7 @@ def worker(args):
         def combine(weighted):
             return operations.combine(owned, handles, recv_weights if weighted else None, bias if weighted else None)
 
-        # Independent FP32 accumulation with BF16 rounding at each unpermute boundary.
+        # Independent FP32 accumulation with BF16 rounding at each aggregate boundary.
         source = golden._dequantize_x(golden._make_dispatch_x(rank, args), torch.bfloat16)
         for weighted in (False, True):
             result = wait(combine(weighted))[1]
@@ -358,8 +339,6 @@ def worker(args):
                 sample_markers=True,
             )
             profile["sampling"]["host_sync_each_iteration"] = True
-            profile["sampling"]["combine_notify"] = True
-            profile["sampling"]["combine_notify_profile_only"] = False
             dist.barrier()
             for _ in range(args.warmup):
                 if before_iteration is not None:

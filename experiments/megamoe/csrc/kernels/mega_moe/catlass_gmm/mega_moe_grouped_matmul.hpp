@@ -3,7 +3,7 @@
 #ifndef MEGA_MOE_CATLASS_GROUPED_MATMUL_H
 #define MEGA_MOE_CATLASS_GROUPED_MATMUL_H
 
-#include "../common/mega_moe_types.hpp"
+#include "kernels/mega_moe_common/common/mega_moe_types.hpp"
 #include "catlass/gemm/block/block_mmad.hpp"
 #include "catlass/gemm/gemm_type.hpp"
 #include "block_mmad_a8w4.hpp"
@@ -32,13 +32,12 @@ class A8W4MatmulPipeline {
     using C = typename Config::KernelConfig;
     using A = typename C::ElementAType;
     using W = typename C::ElementBType;
-    static constexpr bool PACKED_WEIGHT = std::is_same_v<W, __fp4e2m1x2>;
     using Out = typename C::ElementCType;
     using SA = typename C::ElementMxScaleAType;
     using SB = typename C::ElementMxScaleBType;
     using Arch = Catlass::Arch::Ascend950;
     using LayoutA = CatlassGroupedMatmulLayouts::LayoutA;
-    using LayoutB = CatlassGroupedMatmulLayouts::LayoutB<PACKED_WEIGHT, true>;
+    using LayoutB = CatlassGroupedMatmulLayouts::LayoutB<true, true>;
     using LayoutC = CatlassGroupedMatmulLayouts::LayoutC;
     using LayoutScaleA = CatlassGroupedMatmulLayouts::LayoutScaleA;
     using LayoutScaleB = CatlassGroupedMatmulLayouts::LayoutScaleB;
@@ -52,7 +51,7 @@ class A8W4MatmulPipeline {
                                                      ScaleALayout, SB, ScaleBLayout, Out, LayoutC, void, false,
                                                      Catlass::Gemm::Tile::ScaleGranularity::PER_TENSOR>;
     using Policy = Catlass::Gemm::MmadA8W4Mx<Arch, true, false, 16, 1, 2, 2, 2, 2>;
-    using Mmad = Catlass::Gemm::Block::MegaMoeBlockMmadA8W4<Policy, L1, L0, A, A, Out, void, TileCopy, PACKED_WEIGHT>;
+    using Mmad = Catlass::Gemm::Block::MegaMoeBlockMmadA8W4<Policy, L1, L0, A, A, Out, void, TileCopy>;
     using Prologue =
         Catlass::Gemm::Block::MegaMoeBlockPrologueA8W4<Arch, 2, Catlass::Gemm::GemmType<W, LayoutB>,
                                                        Catlass::Gemm::GemmType<A, LayoutDequantizedB>, L1, TileCopy>;
@@ -107,26 +106,31 @@ class A8W4MatmulPipeline {
         GM_ADDR bScaleGlobal = nullptr;
     } addr_;
     GM_ADDR output_ = nullptr;
-    uint32_t outputRowStride_ = 0;
     bool active_ = false;
+#ifdef DEEPEP_MEGAMOE_ROCE
+    bool bypassWeight_ = false;
+#endif
 
+#ifdef DEEPEP_MEGAMOE_ROCE
+    template <class Element, class Layout>
+    __aicore__ inline auto Tensor(GM_ADDR address, const Layout& layout, bool bypass = false)
+    {
+#else
     template <class Element, class Layout>
     __aicore__ inline auto Tensor(GM_ADDR address, const Layout& layout)
     {
+#endif
         AscendC::GlobalTensor<Element> gm;
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(address));
+#ifdef DEEPEP_MEGAMOE_ROCE
+        if (bypass) gm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+#endif
         return tla::MakeTensor(gm, layout, Catlass::Arch::PositionGM{});
     }
 
 public:
     // Construct fixed buffer views once, without touching shared hardware events.
     __aicore__ inline A8W4MatmulPipeline() : block_(resource_) {}
-    __aicore__ inline A8W4MatmulPipeline(const Config& config, const GMMAddrInfo& addr, GM_ADDR output)
-        : A8W4MatmulPipeline()
-    {
-        UpdateProblem(config, addr, output, config.n);
-        Begin();
-    }
     A8W4MatmulPipeline(const A8W4MatmulPipeline&) = delete;
     A8W4MatmulPipeline& operator=(const A8W4MatmulPipeline&) = delete;
     __aicore__ inline ~A8W4MatmulPipeline()
@@ -137,8 +141,7 @@ public:
     // Scheduling policies (shared expert, Wave, gate/up) stay in the caller.
     // Only dimensions and GM addresses are consumed by this block adapter.
     template <class ProblemConfig>
-    __aicore__ inline void UpdateProblem(const ProblemConfig& config, const GMMAddrInfo& addr, GM_ADDR output,
-                                         uint32_t outputRowStride)
+    __aicore__ inline void UpdateProblem(const ProblemConfig& config, const GMMAddrInfo& addr, GM_ADDR output)
     {
         using Next = typename ProblemConfig::KernelConfig;
         static_assert(std::is_same_v<A, typename Next::ElementAType> &&
@@ -147,13 +150,17 @@ public:
                           std::is_same_v<SA, typename Next::ElementMxScaleAType> &&
                           std::is_same_v<SB, typename Next::ElementMxScaleBType>,
                       "Cannot change GMM element types");
+#ifdef DEEPEP_MEGAMOE_ROCE
+        bypassWeight_ = !Next::IS_SHARED && config.m <= 128U &&
+                        ((config.k == 3584U && config.n == 2560U) || (config.k == 1280U && config.n == 3584U) ||
+                         (config.k == 5120U && config.n == 4608U) || (config.k == 2304U && config.n == 5120U));
+#endif
         config_.m = config.m;
         config_.n = config.n;
         config_.k = config.k;
         config_.scaleK = config.scaleK;
         addr_ = {addr.aGlobal, addr.bGlobal, addr.aScaleGlobal, addr.bScaleGlobal};
         output_ = output;
-        outputRowStride_ = outputRowStride;
         if constexpr (g_coreType == AscendC::AIV) {
             block_.params.layoutPrologueB = tla::MakeLayout<W, LayoutB>(config.k, config.n);
         }
@@ -172,8 +179,7 @@ public:
         }
     }
 
-    // Retire the active pipeline before another execution path takes ownership
-    // of its hardware events and L1/L0/UB storage.
+    // Release shared event IDs and scratch before a different pipeline takes ownership.
     __aicore__ inline void End(bool outputDrained = false)
     {
         if (active_) {
@@ -183,27 +189,32 @@ public:
     }
 
 protected:
-    __aicore__ inline void ComputeProjection(uint32_t m, uint32_t weightN, uint32_t rows, uint32_t cols,
-                                             uint32_t outputN)
+    __aicore__ inline bool ComputeProjection(uint32_t m, uint32_t weightN, uint32_t rows, uint32_t cols,
+                                             uint32_t outputN, __gm__ int32_t* credit = nullptr, int32_t sequence = 0)
     {
         auto a = Tensor<A>(addr_.aGlobal, tla::MakeLayout<A, LayoutA>(config_.m, config_.k));
         auto sa =
             Tensor<SA>(addr_.aScaleGlobal, tla::MakeMxScaleLayout<SA, LayoutScaleA, false>(config_.m, config_.scaleK));
         auto sb =
             Tensor<SB>(addr_.bScaleGlobal, tla::MakeMxScaleLayout<SB, LayoutScaleB, true>(config_.scaleK, config_.n));
-        auto c = Tensor<Out>(output_, tla::MakeLayout<Out, LayoutC>(config_.m, outputRowStride_));
+        auto c = Tensor<Out>(output_, tla::MakeLayout<Out, LayoutC>(config_.m, config_.n));
         auto tileA = tla::GetTile(a, tla::MakeCoord(m, 0), tla::MakeShape(rows, config_.k));
         auto tileSA = tla::GetTile(sa, tla::MakeCoord(m, 0), tla::MakeShape(rows, config_.scaleK));
         auto tileSB = tla::GetTile(sb, tla::MakeCoord(0, weightN), tla::MakeShape(config_.scaleK, cols));
         auto tileC = tla::GetTile(c, tla::MakeCoord(m, outputN), tla::MakeShape(rows, cols));
-        block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB, config_.m < 256U);
+        return block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB, config_.m < 256U,
+                      credit, sequence);
     }
 
     __aicore__ inline void DequantizeWeight(uint32_t weightN, uint32_t rows, uint32_t cols)
     {
+#ifdef DEEPEP_MEGAMOE_ROCE
+        auto b = Tensor<W>(addr_.bGlobal, block_.params.layoutPrologueB, bypassWeight_);
+#else
         auto b = Tensor<W>(addr_.bGlobal, block_.params.layoutPrologueB);
+#endif
         auto tileB = tla::GetTile(b, tla::MakeCoord(0, weightN), tla::MakeShape(config_.k, cols));
-        block_.op(tileB, Catlass::GemmCoord{rows, cols, config_.k}, block_.params, config_.m < 256U, weightN);
+        block_.op(tileB, Catlass::GemmCoord{rows, cols, config_.k}, block_.params, config_.m < 256U);
     }
 };
 
@@ -211,7 +222,7 @@ protected:
 
 // Routed GMM1 consumes offline-packed [gate128, up128] in one N256 projection.
 // Shared GMM1 retains planar weights and its independently scheduled N192 tiles.
-// The object may remain alive across expert slices; Begin/End delimit scratch ownership.
+// Routed GMM2 uses a single down projection on the same pipeline when its wave owns the scratch.
 template <class Config>
 class CatlassGmm1 : private detail::A8W4MatmulPipeline<Config> {
     bool fused_ = false;
@@ -225,32 +236,23 @@ public:
     using Pipeline::End;
 
     template <class ProblemConfig>
-    __aicore__ inline void UpdateProblem(const ProblemConfig& config, const GMMAddrInfo& addr)
+    __aicore__ inline void UpdateProblem(const ProblemConfig& config, const GMMAddrInfo& addr, bool down = false)
     {
-        Pipeline::UpdateProblem(config, addr, addr.gmm1OutGlobal, addr.gmm1OutRowStride);
-        fused_ = ProblemConfig::FUSED_GATE_UP;
-        planarSingle_ = config.sharedPolicy.decode;
+        Pipeline::UpdateProblem(config, addr, down ? addr.gmm2OutGlobal : addr.gmm1OutGlobal);
+        fused_ = !down && ProblemConfig::FUSED_GATE_UP;
+        planarSingle_ = down || config.sharedPolicy.decode;
         halfN_ = config.outputN;
     }
-
-    // Routed GMM1 and GMM2 share the same physical MMAD and prologue resources.
-    __aicore__ inline void UpdateDownProblem(const Config& config, const GMMAddrInfo& addr)
-    {
-        Pipeline::UpdateProblem(config, addr, addr.gmm2OutGlobal, config.n);
-        fused_ = false;
-        planarSingle_ = true;
-    }
-    __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols)
+    __aicore__ inline bool Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols,
+                                   __gm__ int32_t* credit = nullptr, int32_t sequence = 0)
     {
         // Logical activation columns map to contiguous gate/up pairs in GM.
         if (fused_) {
-            Pipeline::ComputeProjection(m, n * 2U, rows, cols * 2U, n * 2U);
-        } else {
-            Pipeline::ComputeProjection(m, n, rows, cols, n);
-            if (!planarSingle_) {
-                Pipeline::ComputeProjection(m, n + halfN_, rows, cols, n + halfN_);
-            }
+            return Pipeline::ComputeProjection(m, n * 2U, rows, cols * 2U, n * 2U, credit, sequence);
         }
+        Pipeline::ComputeProjection(m, n, rows, cols, n);
+        if (!planarSingle_) Pipeline::ComputeProjection(m, n + halfN_, rows, cols, n + halfN_);
+        return false;
     }
     __aicore__ inline void Dequantize(uint32_t n, uint32_t rows, uint32_t cols)
     {
@@ -262,27 +264,6 @@ public:
                 Pipeline::DequantizeWeight(n + halfN_, rows, cols);
             }
         }
-    }
-};
-
-// GMM2 owns the down projection and always writes row-major output.
-template <class Config>
-class CatlassGmm2 : private detail::A8W4MatmulPipeline<Config> {
-    using Pipeline = detail::A8W4MatmulPipeline<Config>;
-
-public:
-    __aicore__ inline CatlassGmm2(const Config& config, const GMMAddrInfo& addr)
-        : Pipeline(config, addr, addr.gmm2OutGlobal)
-    {
-    }
-
-    __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols)
-    {
-        Pipeline::ComputeProjection(m, n, rows, cols, n);
-    }
-    __aicore__ inline void Dequantize(uint32_t n, uint32_t rows, uint32_t cols)
-    {
-        Pipeline::DequantizeWeight(n, rows, cols);
     }
 };
 

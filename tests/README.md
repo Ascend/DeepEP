@@ -17,10 +17,10 @@ Modified by Joyce_An 2026
 | `elastic/test_dispatch.py` | HT Notify 元数据、BF16/FP8 payload、权重、fresh/cached 和路由 |
 | `elastic/test_combine.py` | HT dispatch → 专家输出 → BF16 combine、独立权重回传、重复调用及输出生命周期 |
 | `elastic/test_ep_low_latency.py` | LL 返回、精度、重复 combine，以及 profiler kernel 耗时 |
+| `ubx/test_combine.py`、`ubx/test_ffn.py` | RDMA V2 Combine 独立性能与 Dispatch→两层 FFN→Combine 前向精度；命令见 [UBX 文档](../docs/ubx.md) |
 | `elastic/test_low_latency_host.py`、`elastic/test_ll_st_contract.py` | LL Host 分支、计数通信、启动参数、测试参考及统计 |
 | `integration/` | CPU/NPU 测试适配器、安装检查和结果校验 |
 | `../experiments/megamoe/tests/` | MegaMoE 接口、Golden、主机协调、打包与计时解析；设备入口见 [MegaMoE 文档](../experiments/megamoe/README.md) |
-| `../experiments/megamoe/tests/bf16/` | BF16 推理前向、训练保存状态与 autograd 梯度验证。见[测试命令](../experiments/megamoe/README.md#bf16测试)和[BF16 接口说明](../experiments/megamoe/README.md#bf16前向与训练)。 |
 | `../experiments/ep_gmm_fused/tests/` | 通信计算融合算子的路由参考、精度、性能与 profiler；命令见[组件测试说明](../experiments/ep_gmm_fused/tests/README.md) |
 | `test_reference.py`、`test_precision.py`、`utils/` | 独立路由参考、Golden、dtype 模拟和精度比较器 |
 | `legacy/` 及通用 V2 设备用例 | 兼容性测试入口；其参数矩阵不等于当前 Elastic 算子支持范围 |
@@ -58,11 +58,8 @@ done
 
 ## CPU 回归
 
-没有 Torch 的 CPU 环境先安装 CPU 版 PyTorch。已有匹配的 Torch/torch_npu 环境可以沿用现有版本。
-
 ```bash
 python -m pip install -r requirements-dev.txt
-python -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch==2.12.0'
 python -m pytest -m "not framework" -q
 ```
 
@@ -73,7 +70,7 @@ python -m pytest tests/api tests/elastic/test_low_latency_host.py tests/elastic/
 python -m pytest tests/test_reference.py tests/test_precision.py tests/test_benchmark.py -q
 ```
 
-普通 pytest 不会自动执行设备 ST。Host 故障注入及保留的 CPU 编译检查需要 C++ 编译器，缺少编译器时相关项跳过。这些检查不验证 AIV 并发、真实 SHMEM 通信或设备性能。
+普通 pytest 不会自动执行设备 ST。Host 故障注入使用 C++ 编译器；combine 的部分 Host 回归也通过 C++17 编译器或已安装的 ziglang 检查 kernel 判断函数，缺少编译器时相关项跳过。这些检查不验证 AIV 并发、真实 SHMEM 通信或设备性能。
 
 ## HT 单机测试
 
@@ -205,7 +202,7 @@ MTE 完成后再发布 generation 的顺序，以及出口完成协议保持不�
 
 ## LL 正确性与性能
 
-LL 要求 EP16/32/64/128、`0 < B ≤ M ≤ 256`、固定 8 GiB 工作区。默认 `M=B`；BS32/96/256 均可进入 LL，其他 shape 与选项仍须通过检查。先在无设备环境检查矩阵：
+LL 测试脚本允许 EP16/32/64/128/256、`0 < B ≤ M ≤ 512`，使用固定 8 GiB 工作区；EP16 RoCE Dispatch 的容量上限为 512，其他拓扑及 shape 仍须通过对应原生能力检查。`--num-max-tokens-per-rank` 默认 512，也可显式指定较小的 M。一次传入多个 BS 时，默认共用一个 ElasticBuffer 和一次通信域初始化。用 `--num-tokens 32 96 256 512` 一次跑完，避免在外层逐 BS 启动脚本。`--fresh-buffer-per-case` 仅用于逐 case 重建 Buffer 的诊断，各 case 仍使用指定的 M（默认 512）。先在无设备环境检查矩阵：
 
 ```bash
 python tests/elastic/test_ep_low_latency.py --plan \
@@ -236,6 +233,16 @@ master 地址、master 端口和 SHMEM endpoint 必须通过 CLI、JSON 或环�
 用 `--dtype fp8 --fp8-scale-dtype int32 float32 --do-cpu-sync 0 1` 覆盖两种 scales 格式及同步选项；JSON matrix 也支持这些组合。FP32 scales 用例按源 rank、token 和分组生成非单位值，检查搬运与行对应关系，并在专家参考计算中反量化。
 
 默认执行正确性和 kernel 测量。`--skip-perf-test` 只检查正确性；`--skip-check` 的结果标记为 `skipped`，不能作为精度通过证据。诊断选项 `--trace-ops` 会影响测量。计时与跨 rank 汇总口径见[性能说明](../docs/performance.md)。
+
+周期对齐有两条路径。`--clock-align` 默认走 `--clock-align-mode stream`，每个迭代前由 Host 入队一次 `sleep_at`。`--clock-align-mode graph` 需要同时给出 `--dispatch-only` 和 `--do-cpu-sync 0`：先准备资源、完成首次编译和核绑定、在 capture stream 上捕获 `num_iters` 对 wait+Dispatch，之后才做校准，最后按 `--clock-align-replays` 逐次重放。
+
+capture 只登记操作、不执行，因此 records 在 capture 后必须仍是初始哨兵；记录通路由一次显式的 `probe_replay` 验证（全零过期死线表、同步后读回全部核），probe 与后续失败都会把当次完整记录写成 `failure` 文件后退出，而不是删除检查。
+
+时钟模型是以 rank 0 为参考的仿射模型 `R(L) = R0 + alpha * (L - L0)`。校准按 `--clock-align-calibration-windows` 采集多个相隔 `--clock-align-calibration-gap-secs` 的四时间戳窗口；三个及以上窗口会把最后一个留作独立 holdout，锚点、斜率、截距和斜率误差界都只来自训练窗口，holdout 只用于未来时刻残差验收。斜率误差界按 RTT 上界 `B_alpha = Σ|d_i|(e_i+e_a) / Σd_i²` 以整数有理数计算（`uncertainty_method=rtt_bound_v1`），不再用残差为零推断零频率误差；窗口不足或斜率被截断时模型不可用于正式路径，`error_budget()` 会直接报错而不是给出有限预算。死线由同一模型反算并向上取整，释放统计也走正算；预算在提交图之前按实际 local deadline 计算。
+
+每次重放都在图外重新取锚点（超过 `--clock-align-model-max-age-secs` 或新锚点偏离旧预测超出预算时重拟合，且每次 replay 最多一次）、选择未来的共同起点、在原地址刷新死线表、把 records 与计数输出清成哨兵，重放后单独校验该次的全部记录与全部节点输出：每个活动 AIV 核的 `enter/release/batch/core` 必须齐全，`enter` 早于死线、`release` 不早于死线；每个节点的计数按 `(local expert, source rank)` 累计 ABI 与路由期望逐一比对，payload/scales 复用 `verify_dispatch`。记录槽为 128 B（schema 2，`low_latency_clock_wait_record_stride_bytes`，参数块 40 B），与旧的四 word 存储不兼容，遇到旧 wheel 会直接报版本不匹配。全局预算按每个 iteration 的最差两个 rank 预算求和，跨 rank 汇总一致；`--clock-align-max-pair-error-ns` 配置时在提交前失败，未配置时状态为 `reported_only`。
+
+最后一次重放由 profiler 采样（replay 在 active step 内、`step()` 之前）。先完成各 rank 的 profiler 启动，再在图外同步就绪状态、取新的设备时钟锚点并选择未来起点、刷新死线表，避免启动耗时消耗 lead；就绪同步每次 replay 只执行一次。从 `kernel_details.csv` 提取 Dispatch Duration 并校验 100 个 wait 与 100 个 Dispatch 交替出现，AOT 的 `dispatch_server_dedup_kernel` 与 JIT 的 `dispatch_jit` 都映射到同一逻辑 Dispatch；`--skip-perf-test` 关闭这次采样。`--clock-align-graph-exp-prefix 100` 在校准之后、fresh anchor 之前补上正式 Exp 前缀，原生验收保持 0。验收范围只到模型域：逐次偏差、传播后的两两误差界、holdout 残差与校准年龄都会写入 `clock_graph/.../clock_alignment.json`，不包含 SuperKernel 融合解析，也不据此声称物理首指令对齐。
 
 ## 日志与结果
 
@@ -276,3 +283,5 @@ python scripts/validate_ep.py --backend npu-stub --devices 0,1 \
 脚本将测试复制到源码目录外，使用当前 Python 启动 torchrun，不自动安装依赖或选择设备。可用 `--case` 选择上述场景；每次 torchrun 默认超时 600 秒，进程组超时 120 秒。不要使用 `python -O` 或 `PYTHONOPTIMIZE` 禁用断言。
 
 仅当选定场景的全部 rank、精度和退出检查成功，参考闭环才生成成功摘要。保留日志与 `rank-*.json/summary.json`；缺失、失败或 skip 不记为通过。完整 wheel/sdist 构建及安装验证见[构建指南](../docs/build.md)。
+
+UBX 的独立 Combine 性能入口为 `tests/ubx/test_combine.py`，通过现有 Dispatch 创建真实 V2 handle，再单独测量 Combine。默认 ACL Event 计时、关闭 profiler；仅显式 `--timer profiler` 采集 kernel task/流水图。每轮前有 HCCL all_reduce，默认使用本地 Notify 门控，等 HCCL 依赖与 Combine 都入队后放行；仅显式 `--launch-gate none` 关闭。按每轮最慢 rank 汇总，不截尾；命令、精度检查和测量边界见 [UBX 说明](../docs/ubx.md)。

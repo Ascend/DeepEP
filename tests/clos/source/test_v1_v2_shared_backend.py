@@ -48,43 +48,6 @@ def wait(result):
     return result
 
 
-def check_cached_weight_replay(buffer, handle, x, weights, ref, args):
-    from deep_ep.backends.direct._native import load_native_module
-
-    static_x = x.clone()
-    static_weights = weights.clone()
-
-    def dispatch():
-        return buffer.dispatch(
-            static_x,
-            handle=handle,
-            topk_weights=static_weights,
-            num_sms=args.num_aiv,
-            async_with_compute_stream=False,
-            allocate_on_comm_stream=args.allocate_on_comm_stream,
-        )
-
-    count = ref["recv_src_idx"].numel()
-    eager_x, _, eager_weights, _, _ = dispatch()
-    torch.npu.synchronize()
-    assert load_native_module().last_dispatch_metadata_options() & 1, "eager dispatch did not pack weights"
-    golden._assert_equal("cached payload", eager_x[:count], ref["recv_x"])
-    golden._assert_equal("cached weights", eager_weights[:count], ref["recv_topk_weights"])
-    graph = torch.npu.NPUGraph()
-    caller = torch.npu.Stream()
-    with torch.npu.graph(graph, stream=caller):
-        recv_x, _, recv_weights, _, _ = dispatch()
-    assert load_native_module().last_dispatch_metadata_options() & 1, "capture did not use cached weight packing"
-    for factor in (2.0, 0.5, 4.0, 1.0):
-        with torch.npu.stream(caller):
-            static_x.copy_(x * factor)
-            static_weights.copy_(weights * factor)
-            graph.replay()
-        caller.synchronize()
-        golden._assert_equal("replayed cached payload", recv_x[:count], ref["recv_x"] * factor)
-        golden._assert_equal("replayed cached weights", recv_weights[:count], ref["recv_topk_weights"] * factor)
-
-
 def check_combine_events(buffer, owned, handle, recv_weights, bias0, bias1, rank, args, config):
     """Independent producer/consumer streams, using the existing CPU golden.
 
@@ -123,8 +86,6 @@ def check_combine_events(buffer, owned, handle, recv_weights, bias0, bias1, rank
                         pending_x,
                         handle,
                         num_sms=args.num_aiv,
-                        combine_num_sms=args.combine_num_sms,
-                        reduce_num_sms=args.reduce_num_sms,
                         previous_event_before_epilogue=bias_event,
                         async_with_compute_stream=asynchronous,
                         **kwargs,
@@ -176,14 +137,16 @@ def run_rank(rank, args):
     num_experts = args.ep_size * args.experts_per_rank
     group = dist.group.WORLD
     buffer_type, elastic_type, engine_options = buffer_entrypoints(args, group)
-    machine = "mesh_pcie" if engine_options.get("transport") == "mte" else "global_clos"
-    capacity = config.get_nvl_buffer_size_hint(
-        args.hidden * 2,
-        args.ep_size,
-        args.num_tokens,
-        num_topk=args.num_topk,
-        use_fp8_dispatch=False,
-        machine_type=machine,
+    # The same workspace capacity for both APIs avoids allocation-size confounds.
+    capacity = max(
+        config.get_nvl_buffer_size_hint(args.hidden * 2, args.ep_size, args.num_tokens),
+        elastic_type.get_buffer_size_hint(
+            group,
+            args.num_tokens,
+            args.hidden,
+            args.num_topk,
+            **({"machine_type": "global_clos"} if args.public_clos else {}),
+        ),
     )
     common = dict(
         explicitly_destroy=True,
@@ -237,8 +200,6 @@ def run_rank(rank, args):
         assert selection["machine_type"] == "global_clos"
         assert (selection["source"] == "explicit") == args.public_clos
         assert buffer.transport == "udma"
-    # Expected channels follow the API contract, not the returned handle.
-    args.num_channels = 32 if args.api == "v2" and buffer.transport == "udma" else args.num_aiv
     x = golden._make_x(rank, args).to("npu")
     idx_cpu = golden._make_topk_idx(rank, args)
     idx = idx_cpu.to("npu")
@@ -258,7 +219,7 @@ def run_rank(rank, args):
                 allocate_on_comm_stream=args.allocate_on_comm_stream,
             )
         kwargs = dict(
-            config=config, async_finish=True, allocate_on_comm_stream=args.allocate_on_comm_stream, zero_copy=True
+            config=config, async_finish=True, zero_copy=False, allocate_on_comm_stream=args.allocate_on_comm_stream
         )
         if handle is not None:
             out = buffer.dispatch(value, handle=handle, **kwargs)
@@ -284,15 +245,7 @@ def run_rank(rank, args):
         kwargs = dict(topk_weights=route_weights, bias=bias, allocate_on_comm_stream=args.allocate_on_comm_stream)
         if args.api == "v1":
             return buffer.combine(value, handle, config=config, async_finish=True, **kwargs)
-        return buffer.combine(
-            value,
-            handle,
-            num_sms=args.num_aiv,
-            combine_num_sms=args.combine_num_sms,
-            reduce_num_sms=args.reduce_num_sms,
-            async_with_compute_stream=True,
-            **kwargs,
-        )
+        return buffer.combine(value, handle, num_sms=args.num_aiv, async_with_compute_stream=True, **kwargs)
 
     success = False
     try:
@@ -347,8 +300,6 @@ def run_rank(rank, args):
         cached_ref = golden._dispatch_reference(rank, args, delta=1.0)
         golden._assert_equal("cached payload", cached[:count], cached_ref["recv_x"])
         golden._assert_equal("original retained", recv[:count], ref["recv_x"])
-        if args.check_cached_weight_replay:
-            check_cached_weight_replay(buffer, handle, x, weights, ref, args)
         if args.check_events:
             check_combine_events(buffer, owned, handle, recv_weights, bias0, bias1, rank, args, config)
         print(
@@ -363,6 +314,7 @@ def run_rank(rank, args):
             hidden=args.hidden,
             topk=args.num_topk,
             seed=args.seed,
+            zero_copy=False,
             num_bytes=capacity,
             peer_counts=membership.sum(0).tolist(),
             topk_sha256=hashlib.sha256(idx_cpu.numpy().tobytes()).hexdigest(),
@@ -392,8 +344,6 @@ def main():
     p.add_argument("--num-topk", type=int, default=8)
     p.add_argument("--experts-per-rank", type=int, default=32)
     p.add_argument("--num-aiv", type=int, default=64)
-    p.add_argument("--combine-num-sms", type=int, default=0)
-    p.add_argument("--reduce-num-sms", type=int, default=0)
     p.add_argument("--udma-peers-per-worker", type=int, default=1)
     p.add_argument("--udma-wqes-per-visit", type=int, default=8)
     p.add_argument("--transport", choices=("udma", "mte"), default=None)
@@ -416,12 +366,7 @@ def main():
     p.add_argument("--fixed-capacity", action="store_true")
     p.add_argument("--inject-error", action="store_true")
     p.add_argument("--check-events", action="store_true")
-    p.add_argument("--check-cached-weight-replay", action="store_true")
     args = p.parse_args()
-    if args.check_cached_weight_replay and (args.api != "v2" or args.transport == "mte"):
-        p.error("cached weight replay requires V2 peer UDMA")
-    if args.api != "v2" and (args.combine_num_sms or args.reduce_num_sms):
-        p.error("independent combine/reduce cores require --api v2")
     if (args.public_auto or args.public_clos) and args.transport is not None:
         p.error("--public-auto selects the engine from topology; omit --transport")
     args.dtype, args.expert_alignment = "bf16", 1
