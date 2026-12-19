@@ -1,14 +1,13 @@
 #pragma once
 
 #include "kernels/dispatch/udma_dispatch_sender.h"
-#include "common/platform.h"
 #include "common/types.h"
 #include "simt_api/device_sync_functions.h"
 
 namespace ascend_deepep::udma {
 // Separate list windows from the sender's in-flight WQE staging region.
 constexpr uint32_t kTokenListsOffset = kDispatchSenderBytes;
-static_assert(kTokenListsOffset + kMaxPeers * kTileTokens * sizeof(int32_t) <= platform::kKernelUbBytes);
+static_assert(kTokenListsOffset + kMaxPeers * kTileTokens * sizeof(int32_t) <= 216 * 1024);
 #if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
 
 template <class Resource>
@@ -98,9 +97,9 @@ __aicore__ inline void DispatchTokenRemote(
             sender.Publish(workspace, td.udma_completion_signal_offset, td.rank, core);
             sender.Quiet(); // Drain every physical SQ state before reusing this window.
         }
-    WaitIncoming<true>(workspace, td, core, cores, workers);
+    WaitIncoming<true>(workspace, td.udma_completion_signal_offset, td.rank, td.world_size, core, cores, workers);
     // Also includes the parallel SIMT metadata writers on every rank.
-    aclshmemx_sync_vec_all();
+    aclshmemi_sync_npu_v4<true>(0);
 }
 #endif
 } // namespace ascend_deepep::udma

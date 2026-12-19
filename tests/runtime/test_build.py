@@ -5,58 +5,13 @@
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from types import ModuleType
 import zipfile
 
 import pytest
-
-
-@pytest.mark.parametrize("dynamic", [False, True])
-def test_shmem_metadata_identity(build, tmp_path, dynamic):
-    import hashlib
-
-    header = "host_device/shmem_common_macros.h"
-    fixed = b"#define ACLSHMEM_DYNAMIC_META 0\n"
-    enabled = fixed.replace(b"META 0", b"META 1")
-    expected = {
-        "revision": "pinned",
-        "header_sha256_lf": {header: hashlib.sha256(fixed).hexdigest()},
-        "dynamic_header_sha256_lf": {header: hashlib.sha256(enabled).hexdigest()},
-    }
-    files = {"include/" + header: enabled if dynamic else fixed, "lib/libshmem.so": b"runtime"}
-    if dynamic:
-        files.update({"lib/libshmem_device.a": b"archive", "src/host_device/shmem_device_symbol.h": b"anchor"})
-    for relative, data in files.items():
-        path = tmp_path / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-    mode = "dynamic" if dynamic else "fixed"
-    identity = {
-        "revision": "pinned",
-        "metadata_mode": mode,
-        "sha256": {name: hashlib.sha256(data).hexdigest() for name, data in files.items()},
-    }
-    manifest = tmp_path / "deepep-sdk.json"
-    manifest.write_text(json.dumps(identity))
-    assert build.validate_shmem_sdk(tmp_path, expected)["metadata_mode"] == mode
-    assert build.shmem_metadata_mode(tmp_path) == mode
-    identity["metadata_mode"] = "fixed" if dynamic else "dynamic"
-    manifest.write_text(json.dumps(identity))
-    with pytest.raises(RuntimeError, match="metadata mode"):
-        build.validate_shmem_sdk(tmp_path, expected)
-    if dynamic:
-        identity["metadata_mode"] = mode
-        identity["sha256"].pop("lib/libshmem_device.a")
-        manifest.write_text(json.dumps(identity))
-        with pytest.raises(RuntimeError, match="device archive"):
-            build.validate_shmem_sdk(tmp_path, expected)
-        identity["sha256"]["lib/libshmem_device.a"] = hashlib.sha256(b"archive").hexdigest()
-        manifest.write_text(json.dumps(identity))
-        (tmp_path / "lib/libshmem_device.a").write_bytes(b"replaced")
-        with pytest.raises(RuntimeError, match="checksum mismatch"):
-            build.validate_shmem_sdk(tmp_path, expected)
 
 
 @pytest.mark.parametrize(
@@ -83,7 +38,7 @@ def test_native_topology_manifest_and_direct_source_paths():
     text = (ROOT / "CMakeLists.txt").read_text()
     manifest = json.loads(text.split("CONTENT [=[", 1)[1].split("]=])", 1)[0])
     entries = manifest["machine_backends"]
-    assert set(entries) == {"mesh_clos", "mesh_pcie", "global_clos"}
+    assert set(entries) == {"mesh_clos", "mesh_pcie", "global_clos", "ubx"}
     assert entries["mesh_pcie"]["transport"] == "mte"
     assert entries["global_clos"]["transport"] == "udma"
     assert entries["mesh_pcie"]["module"] == entries["global_clos"]["module"] == "deep_ep._clos_C"
@@ -121,6 +76,50 @@ def load(path):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_deepjit_probes_use_the_host_target_standard(tmp_path):
+    cmake = shutil.which("cmake")
+    deepjit = ROOT / "third-party/deep_jit"
+    if not cmake or not shutil.which("c++") or not (deepjit / "README.md").is_file():
+        pytest.skip("Requires CMake, a host C++ compiler and the DeepJIT submodule")
+
+    # Reuse a tree where the old C++17 probe cached a negative result and left
+    # a generated <format> on the consumer's include path.
+    build_dir = tmp_path / "build"
+    shim = build_dir / "generated/deepjit-compat/format"
+    shim.parent.mkdir(parents=True)
+    shim.write_text('#error "stale format shim"\n')
+    (tmp_path / "CMakeLists.txt").write_text(r"""
+cmake_minimum_required(VERSION 3.20)
+project(deepjit_format_test LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+include(CheckCXXSourceCompiles)
+set(CMAKE_CXX_STANDARD 20)
+check_cxx_source_compiles([=[
+#include <format>
+int main() { return std::format("{}", 42).empty(); }
+]=] NATIVE_FORMAT)
+set(CMAKE_CXX_STANDARD 17)
+set(DEEPEP_DEEPJIT_HAS_STD_FORMAT FALSE CACHE INTERNAL "Old probe")
+include("${DEEP_EP_ROOT}/cmake/DeepJIT.cmake")
+if(NOT CMAKE_CXX_STANDARD EQUAL 17 OR (NATIVE_FORMAT AND NOT DEEPEP_DEEPJIT_COMPAT_MODE STREQUAL "native"))
+    message(FATAL_ERROR "DeepJIT selected the wrong host standard or format library")
+endif()
+add_executable(consumer main.cpp)
+deepep_apply_deepjit(consumer)
+""")
+    (tmp_path / "main.cpp").write_text(r"""
+#include <deep_jit/utils/hash.hpp>
+#include <format>
+static_assert(__cplusplus >= 202002L);
+int main() { return std::format("{}", deep_jit::hash::FNV1a().get_hex_digest()).empty(); }
+""")
+    subprocess.run([cmake, "-S", str(tmp_path), "-B", str(build_dir), f"-DDEEP_EP_ROOT={ROOT}",
+                    f"-DDEEPJIT_ROOT={deepjit}", f"-DDEEPEP_DEEPJIT_FMT_ROOT={ROOT / 'third-party/fmt'}"], check=True)
+    subprocess.run([cmake, "--build", str(build_dir)], check=True)
+    subprocess.run([str(build_dir / "consumer")], check=True)
 
 
 @pytest.fixture
@@ -163,23 +162,27 @@ def test_beta_requires_sdk_and_timer_requires_beta(build):
 
 
 @pytest.mark.parametrize(
-    "fault,version,error",
-    [(None, version, None if accepted else r"requires CANN >= 9\.2\.0") for version, accepted in CANN_VERSIONS]
+    "fault,version,accepted",
+    [(None, version, accepted) for version, accepted in CANN_VERSIONS]
     + [
-        ("missing", "9.2.0", "deepep-sdk.json"),
-        ("json", "9.2.0", "Expecting value"),
-        ("list", "9.2.0", "Invalid SHMEM SDK manifest"),
-        ("revision", "9.2.0", "source revision"),
-        ("header", "9.2.0", "public API differs"),
-        ("checksum", "9.2.0", "checksum mismatch"),
-        ("coverage", "9.2.0", "manifest must cover"),
-        ("path", "9.2.0", "manifest path"),
-        ("missing_library", "9.2.0", "missing"),
-        ("missing_device_header", "9.2.0", "missing"),
+        (fault, "9.2.0", True)
+        for fault in (
+            "missing",
+            "json",
+            "list",
+            "revision",
+            "header",
+            "checksum",
+            "coverage",
+            "path",
+            "missing_library",
+            "missing_device_header",
+        )
     ],
 )
-def test_sdk_identity_and_cann_version(build, monkeypatch, tmp_path, fault, version, error):
+def test_sdk_identity_and_cann_version(build, monkeypatch, tmp_path, fault, version, accepted):
     import hashlib
+    import warnings
     from types import SimpleNamespace
 
     cann, sdk = tmp_path / "cann", tmp_path / "shmem"
@@ -222,7 +225,7 @@ def test_sdk_identity_and_cann_version(build, monkeypatch, tmp_path, fault, vers
     elif fault == "checksum":
         (sdk / "lib/libshmem.so").write_text("changed library")
     elif fault == "coverage":
-        del identity["sha256"]["include/host/shmem_host_def.h"]
+        identity["sha256"] = {}
     elif fault == "path":
         identity["sha256"]["../outside"] = "0" * 64
     manifest = sdk / "deepep-sdk.json"
@@ -237,24 +240,26 @@ def test_sdk_identity_and_cann_version(build, monkeypatch, tmp_path, fault, vers
         "ASCEND_HOME_PATH": str(cann),
         "SHMEM_ROOT": str(sdk),
     }
-    if error is not None:
-        with pytest.raises((RuntimeError, ValueError), match=error):
-            build.build_configuration(env)
-        return
-    result = build.build_configuration(env)
+    with warnings.catch_warnings(record=True) as messages:
+        warnings.simplefilter("always")
+        if fault in ("missing_library", "missing_device_header"):
+            with pytest.raises(RuntimeError, match="missing"):
+                build.build_configuration(env)
+            return
+        if not accepted:
+            with pytest.raises(RuntimeError, match=r"requires CANN >= 9\.2\.0"):
+                build.build_configuration(env)
+            return
+        result = build.build_configuration(env)
     assert result["cann"]["version"] == version
-    assert result["clos_debug"] is False
-    debug = build.build_configuration({**env, "DEEPEP_CLOS_DEBUG": "ON"})
-    assert debug["clos_debug"] is True
-    assert debug["build_type"] == result["build_type"] == "Release"
-    assert build.build_cache_key(debug) != build.build_cache_key(result)
-    with pytest.raises(ValueError, match="DEEPEP_CLOS_DEBUG"):
-        build.build_configuration({**env, "DEEPEP_CLOS_DEBUG": "invalid"})
+    assert bool(messages) == (fault is not None)
+    assert all("continuing with SHMEM_ROOT=" in str(message.message) for message in messages)
     assert (
         result["shmem"]["sha256"]["lib/libshmem.so"]
         == hashlib.sha256((sdk / "lib/libshmem.so").read_bytes()).hexdigest()
     )
-    assert result["shmem"]["revision"] == identity["revision"]
+    assert result["shmem"]["revision"] == ("unknown" if fault in ("missing", "json", "list") else identity["revision"])
+    assert manifest.exists() == (fault != "missing")
     before = build.build_cache_key(result)
     result["shmem"]["sha256"]["lib/libshmem.so"] = "0" * 64
     assert build.build_cache_key(result) != before
@@ -324,30 +329,10 @@ def test_lock_declares_operators_without_claiming_device_qualification():
         "expanded-combine-urma-mte",
         "expanded-dispatch-low-latency",
         "expanded-combine-low-latency",
+        "ubx-combine-route-plan-mte-roce",
     ]
     assert len(lock["shmem"]["revision"]) == 40
     assert len(lock["shmem"]["header_sha256_lf"]) == 6
-    assert set(lock["shmem"]["dynamic_header_sha256_lf"]) == {"host_device/shmem_common_macros.h"}
-
-
-@pytest.mark.parametrize("dynamic", [False, True])
-def test_pinned_shmem_source_supports_both_metadata_modes(build, tmp_path, dynamic):
-    source = ROOT / "third-party/shmem"
-    if not (source / ".git").exists():
-        pytest.skip("SHMEM submodule not initialized")
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
-    lock = json.loads((ROOT / "dependencies.lock.json").read_text())
-    pinned = lock["shmem"]
-    assert pinned["revision"] == revision
-    for header in pinned["header_sha256_lf"]:
-        data = (source / "include" / header).read_bytes()
-        if dynamic and header == "host_device/shmem_common_macros.h":
-            # The SDK presets this macro when installing the device-symbol build.
-            data = data.replace(b"#define ACLSHMEM_DYNAMIC_META 0", b"#define ACLSHMEM_DYNAMIC_META 1")
-        installed = tmp_path / "include" / header
-        installed.parent.mkdir(parents=True, exist_ok=True)
-        installed.write_bytes(data)
-    assert build.validate_shmem_headers(tmp_path, pinned) == ("dynamic" if dynamic else "fixed")
 
 
 @pytest.mark.parametrize(
@@ -387,7 +372,8 @@ def test_elastic_wheel_requires_device_library(tmp_path, capability, shmem_wheel
 
 
 @pytest.mark.parametrize(
-    "missing", [None, "deep_ep/libdeepep_kernels.so", "deep_ep_experimental/megamoe/libmegamoe_kernel.so"]
+    "missing", [None, "deep_ep/libdeepep_kernels.so",
+                "deep_ep/_kernel_src/megamoe/mte/kernels/mega_moe/mega_moe_entry.hpp"]
 )
 def test_combined_elastic_megamoe_wheel_requires_both_payloads(tmp_path, missing, shmem_wheel_payload):
     validator = load(ROOT / "scripts/validate_package.py")
@@ -400,14 +386,16 @@ def test_combined_elastic_megamoe_wheel_requires_both_payloads(tmp_path, missing
         "deep_ep/_C.fake.so",
         "deep_ep/libdeepep_kernels.so",
         "deep_ep/deepseek-deepep.LICENSE",
-        "deep_ep_experimental/megamoe/__init__.py",
         "deep_ep_experimental/megamoe/api.py",
-        "deep_ep_experimental/megamoe/_bf16.py",
-        "deep_ep_experimental/megamoe/_autograd.py",
         "deep_ep_experimental/megamoe/benchmark.py",
         "deep_ep_experimental/megamoe/configs/smoke.json",
+        "deep_ep_experimental/megamoe/weights.py",
         "deep_ep_experimental/megamoe/_C.fake.so",
-        "deep_ep_experimental/megamoe/libmegamoe_kernel.so",
+        "deep_ep/_kernel_src/megamoe/mte/kernels/mega_moe/mega_moe_entry.hpp",
+        "deep_ep/_kernel_src/megamoe/mte/kernels/mega_moe_ep32/stage/mega_moe_hierarchical_dispatch.hpp",
+        "deep_ep/_kernel_src/megamoe/mte/kernels/megamoe_combine_config.hpp",
+        "deep_ep/_kernel_src/megamoe/urma/kernels/mega_moe_urma/mega_moe_urma_entry.hpp",
+        "deep_ep/_kernel_src/megamoe/catlass/include/catlass/catlass.hpp",
         "deep_ep_experimental/megamoe/cann.LICENSE",
     }
     wheel = tmp_path / "combined.whl"
@@ -428,7 +416,6 @@ def test_cache_survives_source_edits_but_not_toolchain_changes(build):
         "source_sha256": "before",
         "source_version": "1",
         "build_type": "Release",
-        "megamoe": {"enabled": True, "timer": False, "bf16_forward_schedule": "0"},
         "ASCEND_HOME_PATH": "/sdk/cann",
         "SHMEM_ROOT": "/sdk/shmem",
         "arch": "Ascend950",
@@ -441,7 +428,6 @@ def test_cache_survives_source_edits_but_not_toolchain_changes(build):
     key = build.build_cache_key(configuration)
     assert build.build_cache_key({**configuration, "source_sha256": "after", "source_version": "2"}) == key
     for name, value in (
-        ("megamoe", {**configuration["megamoe"], "bf16_forward_schedule": "1"}),
         ("build_type", "RelWithDebInfo"),
         ("ASCEND_HOME_PATH", "/sdk/new-cann"),
         ("SHMEM_ROOT", "/sdk/new-shmem"),
@@ -474,7 +460,6 @@ def source_native(build, monkeypatch, tmp_path):
         "_clos_C.test.so",
         "libdeepep_kernels.so",
         "libdeepep_clos_kernels.so",
-        "libdeepep_instances.so",
         "_build_info.json",
     ]
     for name in names:
@@ -482,6 +467,11 @@ def source_native(build, monkeypatch, tmp_path):
     (destination / ".libs").mkdir()
     for name in build.SHMEM_RUNTIME_LIBRARIES:
         (destination / ".libs" / name).write_bytes(b"SDK")
+    # Device kernel sources are bundled for DeepJIT; both layouts resolve them
+    # through the same package-relative path.
+    kernel_src = destination / "_kernel_src"
+    (kernel_src / "csrc").mkdir(parents=True)
+    (kernel_src / "csrc" / "kernel.hpp").write_bytes(b"first:kernel")
     return package, destination, names
 
 
@@ -501,6 +491,8 @@ def test_source_native_snapshot_survives_staging_removal_and_refresh(build, sour
     assert all((package / name).read_bytes() == b"second" for name in names)
     assert (package / ".libs").is_symlink()
     assert all((package / ".libs" / name).read_bytes() == b"SDK" for name in build.SHMEM_RUNTIME_LIBRARIES)
+    assert (package / "_kernel_src").is_symlink()
+    assert (package / "_kernel_src" / "csrc" / "kernel.hpp").read_bytes() == b"first:kernel"
 
 
 @pytest.mark.parametrize("missing", [None, "libshmem_utils.so", "aclshmem_bootstrap_uid.so"])
@@ -589,11 +581,12 @@ def test_source_native_never_overwrites_unmanaged_files(build, source_native, fo
 def test_source_native_removes_only_managed_old_abi_links(build, source_native, monkeypatch):
     package, destination, names = source_native
     build.publish_source_native(destination)
-    for name in names[:2]:
+    native_names = [name for name in names if name.endswith(".test.so")]
+    for name in native_names:
         (destination / name).rename(destination / name.replace(".test.so", ".next.so"))
     monkeypatch.setattr(build.sysconfig, "get_config_var", lambda key: ".next.so")
     build.publish_source_native(destination)
-    assert all(not (package / name).is_symlink() for name in names[:2])
+    assert all(not (package / name).is_symlink() for name in native_names)
     assert (package / "_C.next.so").is_file()
 
 
@@ -607,17 +600,9 @@ def test_source_native_recovers_after_build_directory_removed(build, source_nati
 
 
 @pytest.mark.parametrize(
-    "beta,timer,inplace,schedule,clos_debug",
-    [
-        (False, False, False, "0", False),
-        (True, False, False, "0", True),
-        (True, True, False, "1", False),
-        (False, False, True, "0", True),
-    ],
+    "beta,timer,inplace", [(False, False, False), (True, False, False), (True, True, False), (False, False, True)]
 )
-def test_packaging_uses_cmake_capabilities_and_removes_old_library(
-    build, monkeypatch, tmp_path, beta, timer, inplace, schedule, clos_debug
-):
+def test_packaging_uses_cmake_capabilities_and_removes_old_library(build, monkeypatch, tmp_path, beta, timer, inplace):
     from setuptools import Distribution, Extension
 
     # This CPU-only test mocks the build tools, including their discovery paths.
@@ -626,35 +611,25 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
     pybind11.get_cmake_dir = lambda: pybind11_cmake_dir
     monkeypatch.setitem(sys.modules, "pybind11", pybind11)
 
+    # The runtime-compiled MegaMoE payload needs a real CATLASS closure to ship.
     catlass = tmp_path / "catlass"
-    shmem = tmp_path / "shmem"
-    jit_headers = {
-        catlass / "include/catlass/catlass.hpp": "CATLASS header",
-        catlass / "examples/common/catlass_helper.hpp": "CATLASS helper",
-        shmem / "include/shmem.h": "SHMEM header",
-    }
-    if beta:
-        for path, contents in jit_headers.items():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(contents, encoding="utf-8")
+    for sub in ("include/catlass", "examples/common"):
+        (catlass / sub).mkdir(parents=True)
+    (catlass / "include/catlass/catlass.hpp").write_text("// catlass\n")
     configuration = {
-        "megamoe": {"enabled": beta, "timer": timer, "bf16_forward_schedule": schedule},
-        "clos_debug": clos_debug,
+        "megamoe": {"enabled": beta, "timer": timer},
         "CATLASS_ROOT": str(catlass) if beta else "",
         "source_sha256": "current",
         "source_version": "1",
         "cmake_path": "/tools/cmake",
         "compiler_path": "/tools/c++",
         "ASCEND_HOME_PATH": "/sdk/cann",
-        "SHMEM_ROOT": str(shmem),
+        "SHMEM_ROOT": "/sdk/shmem",
         "build_type": "RelWithDebInfo",
         "python_executable": "/private/python",
         "build_environment": {"CXXFLAGS": "-I/private/include"},
     }
     monkeypatch.setattr(build, "build_configuration", lambda: configuration)
-    # CMakeBuild.run checks these flags before calling build_configuration().
-    monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", "ON" if beta else "OFF")
-    monkeypatch.setenv("DEEPEP_BUILD_EP_GMM_FUSED", "OFF")
     monkeypatch.setenv("CMAKE_BUILD_PARALLEL_LEVEL", "6")
     ext = Extension("deep_ep._C", sources=[])
     command = build.CMakeBuild(Distribution({"ext_modules": [ext]}))
@@ -697,29 +672,16 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
     assert published == ([] if inplace else [destination.resolve()])
     assert "-DCMAKE_BUILD_TYPE=RelWithDebInfo" in calls[0]
     assert "-DDEEPEP_DEVICE_JOBS=6" in calls[0]
-    assert f"-DDEEPEP_CLOS_DEBUG={'ON' if clos_debug else 'OFF'}" in calls[0]
     assert f"-DDEEPEP_BUILD_MEGAMOE={'ON' if beta else 'OFF'}" in calls[0]
     assert f"-DDEEPEP_MEGAMOE_TIMER={'ON' if timer else 'OFF'}" in calls[0]
-    assert f"-DDEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE={schedule}" in calls[0]
     assert f"-Dpybind11_DIR={pybind11_cmake_dir}" in calls[0]
     assert calls[1][-2:] == ["--parallel", "6"]
-    kernel_src = destination / "_kernel_src"
-    if beta:
-        assert len(calls) == 4
-        assert Path(calls[3][1]).name == "prepare_jit_headers.py"
-        assert (kernel_src / "megamoe/catlass/include/catlass/catlass.hpp").read_text() == "CATLASS header"
-        assert (kernel_src / "megamoe/catlass/examples/common/catlass_helper.hpp").read_text() == "CATLASS helper"
-        assert (kernel_src / "shmem/include/shmem.h").read_text() == "SHMEM header"
-    else:
-        assert len(calls) == 3
-        assert not kernel_src.exists()
     assert not (destination / "libdeepep_notify.so").exists()
     assert all(not (destination / name).exists() for name in obsolete_modules)
     info = json.loads((destination / "_build_info.json").read_text())
     assert info["capabilities"] == capabilities["capabilities"]
     assert info["source_sha256"] == "current"
-    assert info["megamoe"] == configuration["megamoe"]
-    assert info["clos_debug"] is clos_debug
+    assert info["megamoe"] == {"enabled": beta, "timer": timer}
     assert "CATLASS_ROOT" not in info
     assert not {"cmake_path", "compiler_path", "python_executable", "build_environment"}.intersection(info)
 

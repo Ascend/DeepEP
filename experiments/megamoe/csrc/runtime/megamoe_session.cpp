@@ -3,6 +3,7 @@
 
 #include "runtime/megamoe_session.hpp"
 
+#include "common/megamoe_combine_config.hpp"
 #include <cstdlib>
 #include <stdexcept>
 
@@ -12,31 +13,25 @@
 namespace deepep::megamoe {
 namespace {
 
-SessionOptions options_for(bool bf16, const std::string& backend)
+SessionOptions options_for(const std::string& backend)
 {
     SessionOptions options;
-    if (bf16) {
-        if (backend != "mte") {
-            throw std::invalid_argument("MegaMoE BF16 training requires backend=mte");
-        }
-        options.megamoe_train = true;
-        options.maximum_bytes = (1ULL << 63) - 1U;
-        return options;
-    }
     options.megamoe = true;
-    if (backend == "mte") {
-        options.maximum_bytes = Session::kMegaMoeCapacityLimit;
+    if (backend == "mte" || backend == "ep32") {
+        if (backend == "ep32") options.roce_qps = 1U + megamoe_config::COMBINE_QPS;
+        options.maximum_bytes = 1ULL << 30;
         return options;
     }
-    if (backend != "urma") {
-        throw std::invalid_argument("MegaMoE backend must be mte or urma");
-    }
+    if (backend != "urma") throw std::invalid_argument("MegaMoE backend must be mte or urma");
 
     options.udma = true;
     options.maximum_bytes = 32ULL << 30;
     options.required_peer_transports = ACLSHMEM_TRANSPORT_MTE | ACLSHMEM_TRANSPORT_UDMA;
     options.dedicated_peer_qp = true;
 
+    // This is an internal A/B switch for the resource smoke test.  Production
+    // MegaMoE keeps one QP per peer; setting it to elastic selects the existing
+    // shared-jetty UDMA allocation without changing the Python API.
     const char* resource_mode = std::getenv("DEEPEP_MEGAMOE_RESOURCE_MODE");
     if (resource_mode != nullptr && resource_mode[0] != '\0') {
         const std::string mode(resource_mode);
@@ -52,9 +47,9 @@ SessionOptions options_for(bool bf16, const std::string& backend)
 }  // namespace
 
 std::unique_ptr<Session> create_runtime(int rank, int size, uint64_t bytes, const std::string& endpoint,
-                                        unsigned timeout, bool bf16, const std::string& backend)
+                                        unsigned timeout, const std::string& backend)
 {
-    return std::make_unique<Session>(rank, size, bytes, endpoint, timeout, options_for(bf16, backend));
+    return std::make_unique<Session>(rank, size, bytes, endpoint, timeout, options_for(backend));
 }
 
 }  // namespace deepep::megamoe

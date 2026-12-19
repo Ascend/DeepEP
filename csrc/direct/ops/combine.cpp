@@ -1,11 +1,6 @@
 #include "ops/combine.h"
-#include "ops/dispatch_device_timing.h"
-#include "runtime/kernel_trace.h"
-#include "torch_npu/csrc/core/npu/NPUGraphsUtils.h"
 
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <limits>
 #include <algorithm>
 
@@ -18,20 +13,6 @@
 #include "runtime/shmem_instance.h"
 
 namespace {
-
-uint32_t ParseCombinePayloadMaxRows(const char* value, uint64_t payload_row_bytes)
-{
-    if (!value) return payload_row_bytes <= 8192U ? 4U : (payload_row_bytes < 32768U ? 2U : 1U);
-    uint32_t rows = 0;
-    TORCH_CHECK(*value, "DEEPEP_CLOS_COMBINE_PAYLOAD_MAX_ROWS must be an integer in [1, 32]");
-    for (const char* p = value; *p; ++p) {
-        TORCH_CHECK(*p >= '0' && *p <= '9', "DEEPEP_CLOS_COMBINE_PAYLOAD_MAX_ROWS must be an integer in [1, 32]");
-        rows = rows * 10U + uint32_t(*p - '0');
-        TORCH_CHECK(rows <= 32U, "DEEPEP_CLOS_COMBINE_PAYLOAD_MAX_ROWS must be in [1, 32]");
-    }
-    TORCH_CHECK(rows >= 1U, "DEEPEP_CLOS_COMBINE_PAYLOAD_MAX_ROWS must be in [1, 32]");
-    return rows;
-}
 
 constexpr int64_t kMaxCombineAiv = ascend_deepep::platform::kMaxNumAiv;
 constexpr int64_t kMaxCombineTopk = 128;
@@ -158,7 +139,7 @@ CombineResult CombineEpilogue::Run()
     return launch_();
 }
 
-std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
+std::tuple<torch::Tensor, c10::optional<torch::Tensor>> V1Combine(
     torch::Tensor x, c10::optional<torch::Tensor> topk_weights, c10::optional<torch::Tensor> bias_0,
     c10::optional<torch::Tensor> bias_1, torch::Tensor src_idx, torch::Tensor rank_prefix_matrix,
     torch::Tensor channel_prefix_matrix, torch::Tensor send_head, int64_t num_aiv,
@@ -167,18 +148,12 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
     void* symmetric_buffer, c10::optional<int64_t> allocation_stream_id, c10::optional<int64_t> num_max_tokens_per_rank,
     int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit, c10::intrusive_ptr<CombineEpilogue>* epilogue,
     c10::optional<torch::Tensor> expanded_x, c10::optional<torch::Tensor> single_source_slots,
-    std::function<void()> unpermute, c10::optional<torch::Tensor> pipeline_mapping,
-    c10::optional<torch::Tensor> pipeline_values, int64_t pipeline_chunk_tokens, int64_t reduce_num_aiv,
-    const std::vector<int64_t>& launch_plan, c10::optional<torch::Tensor> send_channel_prefix_matrix,
-    trace::KernelTrace* trace_sink)
+    std::function<void()> aggregate, c10::optional<torch::Tensor> pipeline_mapping,
+    c10::optional<torch::Tensor> pipeline_values, int64_t pipeline_chunk_tokens)
 {
-    const auto udma_launch =
-        shmem.ResolveLaunch(launch_plan, true, udma_peers_per_worker, udma_wqes_per_visit, num_aiv);
-    udma_peers_per_worker = udma_launch.peers;
-    udma_wqes_per_visit = udma_launch.visit;
     StreamAllocator allocator(allocation_stream_id);
     allocator.Record({x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
-                      expanded_x, single_source_slots, send_channel_prefix_matrix});
+                      expanded_x, single_source_slots});
     CheckNpuContiguous(x, "x");
     CheckNpuContiguous(src_idx, "src_idx");
     CheckNpuContiguous(rank_prefix_matrix, "rank_prefix_matrix");
@@ -212,34 +187,27 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
                 "num_max_nvl_chunked_send_tokens must be smaller than num_max_nvl_chunked_recv_tokens");
 
     const int64_t resolved_num_aiv = ResolveNumAiv(num_aiv);
-    TORCH_CHECK(resolved_num_aiv >= 8, "communication num_aiv must be at least 8");
-    const int64_t num_channels = channel_prefix_matrix.size(1);
-    TORCH_CHECK(num_channels > 0 && num_channels <= kMaxCombineAiv && num_channels % 2 == 0,
-                "invalid dispatch channel count");
-    TORCH_CHECK(reduce_num_aiv >= 0, "reduce_num_aiv must be nonnegative");
-    const int64_t reduce_aivs = reduce_num_aiv == 0 ? resolved_num_aiv : ResolveNumAiv(reduce_num_aiv);
-    TORCH_CHECK(use_udma || (resolved_num_aiv == num_channels && reduce_aivs == num_channels),
-                "independent combine/reduce core counts require UDMA");
-    TORCH_CHECK(epilogue || reduce_aivs == resolved_num_aiv, "independent reduction cores require split combine");
-    TORCH_CHECK(!pipeline_chunk_tokens || resolved_num_aiv == num_channels,
-                "unpermute pipeline requires combine cores to match dispatch channels");
+    const int64_t num_channels = resolved_num_aiv;
+    if (shmem.CombinePeerOrder() == ascend_deepep::udma::kGroupRoundRobinOrder)
+        udma_peers_per_worker = shmem.PeersPerGroupPerWorker();
     if (use_udma) {
-        TORCH_CHECK(shmem.SharedJetty(), "UDMA requires a shared-Jetty Buffer runtime");
-        TORCH_CHECK(udma_peers_per_worker > 0 && udma_peers_per_worker <= ascend_deepep::udma::kMaxRankPeers &&
-                        ascend_deepep::udma::ValidPeers(udma_peers_per_worker),
-                    "udma_peers_per_worker must be 1, 2, 4, 8, 16 or 32");
-        TORCH_CHECK(udma_launch.order == ascend_deepep::udma::kRankOrder, "only rank peer order is supported");
+        TORCH_CHECK(shmem.SharedJetty(), "V1 UDMA requires a V1 shared-Jetty Buffer runtime");
+        TORCH_CHECK(udma_peers_per_worker == 1 || udma_peers_per_worker == 2 || udma_peers_per_worker == 4 ||
+                        udma_peers_per_worker == 8,
+                    "udma_peers_per_worker must be 1, 2, 4 or 8");
         TORCH_CHECK(udma_wqes_per_visit == 4 || udma_wqes_per_visit == 8 || udma_wqes_per_visit == 16 ||
-                        udma_wqes_per_visit == 32 || udma_wqes_per_visit == 64 || udma_wqes_per_visit == 128,
-                    "udma_wqes_per_visit must be 4, 8, 16, 32, 64 or 128");
-        const int64_t workers =
-            shmem.TokenSchedule()
-                ? ascend_deepep::udma::TokenWorkers(static_cast<uint32_t>(resolved_num_aiv))
-                : udma_launch.workers * ascend_deepep::udma::Workers(world_size, udma_peers_per_worker,
-                                                                     udma_launch.order, udma_launch.group);
-        TORCH_CHECK(workers <= resolved_num_aiv && workers * udma_launch.qps <= ascend_deepep::udma::kQpCount,
+                        udma_wqes_per_visit == 32,
+                    "udma_wqes_per_visit must be 4, 8, 16 or 32");
+        const int64_t workers = shmem.TokenSchedule()
+                                    ? ascend_deepep::udma::TokenWorkers(static_cast<uint32_t>(resolved_num_aiv))
+                                    : shmem.WorkersPerPeer() *
+                                          ascend_deepep::udma::Workers(world_size, udma_peers_per_worker,
+                                                                       shmem.CombinePeerOrder(), shmem.RanksPerGroup());
+        TORCH_CHECK(workers <= resolved_num_aiv && workers * shmem.QpsPerWorker() <= ascend_deepep::udma::kQpCount,
                     "UDMA peer grouping exceeds the AIV or 32-QP pool budget");
     }
+    TORCH_CHECK(channel_prefix_matrix.size(1) == num_channels,
+                "channel_prefix_matrix second dim must equal num_channels");
 
     const int64_t num_tokens = send_head.size(0);
     const int64_t token_capacity = num_max_tokens_per_rank.value_or(num_tokens);
@@ -254,13 +222,7 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
     TORCH_CHECK(AlignUpInt64(hidden_bytes, kCombineAlignmentBytes) <= communication_ub_bytes,
                 "one combine token row requires ", hidden_bytes,
                 " bytes plus alignment, but the combine staging area provides ", communication_ub_bytes, " bytes");
-    // The ordinary UDMA V2 epilogue writes every original token, including
-    // tokens with no contributors. Its UB accumulators remain zero-initialized;
-    // no previous output contents are read. Other paths retain their allocation.
-    const bool overwrite_output =
-        use_udma && epilogue && !unpermute && !pipeline_chunk_tokens && !shmem.TokenSchedule();
-    auto recv_x = overwrite_output ? allocator.Empty({num_tokens, hidden}, x.options())
-                                   : allocator.Zeros({num_tokens, hidden}, x.options());
+    auto recv_x = allocator.Zeros({num_tokens, hidden}, x.options());
 
     c10::optional<torch::Tensor> recv_topk_weights = c10::nullopt;
     int64_t num_topk = 0;
@@ -272,8 +234,7 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
         TORCH_CHECK(num_topk > 0, "topk_weights second dim must be greater than zero");
         TORCH_CHECK(num_topk <= kMaxCombineTopk, "num_topk must not exceed ", kMaxCombineTopk,
                     " for the combine UB layout");
-        recv_topk_weights = overwrite_output ? allocator.Empty({num_tokens, num_topk}, topk_weights->options())
-                                             : allocator.Zeros({num_tokens, num_topk}, topk_weights->options());
+        recv_topk_weights = allocator.Zeros({num_tokens, num_topk}, topk_weights->options());
     }
     if (bias_0.has_value()) {
         TORCH_CHECK(bias_0->dim() == 2 && bias_0->size(0) == num_tokens && bias_0->size(1) == hidden,
@@ -311,26 +272,9 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
                 "combine workspace exceeds the symmetric buffer");
     TORCH_CHECK(expanded_x.has_value() == single_source_slots.has_value(),
                 "both single-source combine inputs must be provided");
-    TORCH_CHECK(!unpermute || (expanded_x.has_value() && use_udma && epilogue != nullptr),
+    TORCH_CHECK(!aggregate || (expanded_x.has_value() && use_udma && epilogue != nullptr),
                 "early single-source combine requires expanded UDMA inputs and an epilogue");
     ascend_deepep::CombineTilingData tiling{};
-    CombineDeviceTimingSlot().reset();
-    c10::optional<torch::Tensor> combine_trace;
-    const char* trace_option = std::getenv("DEEPEP_CLOS_COMBINE_DEVICE_TIMING");
-    TORCH_CHECK(!trace_option || std::strcmp(trace_option, "0") == 0 || std::strcmp(trace_option, "1") == 0,
-                "DEEPEP_CLOS_COMBINE_DEVICE_TIMING must be 0 or 1");
-    if (trace_option && std::strcmp(trace_option, "1") == 0) {
-        TORCH_CHECK(use_udma && epilogue && !shmem.TokenSchedule() && !unpermute && !pipeline_chunk_tokens &&
-                        !expanded_x.has_value(),
-                    "combine device timing requires ordinary peer-scheduled split UDMA combine");
-        TORCH_CHECK(c10_npu::currentStreamCaptureStatusMayInitCtx() == c10_npu::CaptureStatus::None,
-                    "combine device timing does not support graph capture");
-        combine_trace = allocator.Empty({resolved_num_aiv, 64}, x.options().dtype(torch::kInt64));
-        tiling.combine_device_trace = reinterpret_cast<uint64_t>(combine_trace->data_ptr());
-        CombineDeviceTimingSlot() = combine_trace;
-    }
-    tiling.instance_id = shmem.InstanceId();
-    if (use_udma) tiling.npu_timeout_cycles = shmem.NpuTimeoutCycles();
     if (expanded_x.has_value()) {
         TORCH_CHECK(use_udma && epilogue != nullptr, "single-source combine requires the UDMA V2 path");
         CheckNpuContiguous(*expanded_x, "expanded_x");
@@ -355,32 +299,13 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
     tiling.num_topk = static_cast<uint32_t>(num_topk);
     tiling.block_dim = static_cast<uint32_t>(resolved_num_aiv);
     tiling.num_channels = static_cast<uint32_t>(num_channels);
-    tiling.udma_peer_order = udma_launch.order;
-    tiling.udma_ranks_per_group = udma_launch.group;
-    tiling.udma_workers_per_peer = udma_launch.workers;
-    tiling.udma_qps_per_worker = udma_launch.qps;
+    tiling.udma_peer_order = shmem.CombinePeerOrder();
+    tiling.udma_ranks_per_group = shmem.RanksPerGroup();
+    tiling.udma_workers_per_peer = shmem.WorkersPerPeer();
+    tiling.udma_qps_per_worker = shmem.QpsPerWorker();
     tiling.udma_peers_per_worker = static_cast<uint32_t>(udma_peers_per_worker);
     tiling.udma_wqes_per_visit = static_cast<uint32_t>(udma_wqes_per_visit);
     tiling.udma_token_schedule = use_udma && shmem.TokenSchedule();
-    // Serial unpermute materializes every self row; remote single-source rows
-    // may still read expanded_x through the sender's existing slot mapping.
-    // Every sending AIV posts before its self copy, including fused/remaining
-    // and token paths. Legacy mode 0 and the old AFTER_SUBMIT=0 cannot opt out.
-    tiling.udma_self_copy_after_submit = use_udma;
-    if (use_udma && epilogue && !tiling.udma_token_schedule && !unpermute && !pipeline_chunk_tokens) {
-        const char* overlap = std::getenv("DEEPEP_CLOS_COMBINE_PARALLEL_SELF_COPY");
-        const bool use_spare_aivs = udma_launch.self_copy >= 0 ? udma_launch.self_copy == 1
-                                                               : overlap && overlap[0] == '1' && overlap[1] == '\0';
-        // After-submit retains each AIV's self-copy channels, including weights.
-        // Spare-AIV self-copy is still unweighted-only: weighted peers already
-        // use spare AIVs for SIMT stores and must keep their original ownership.
-        if (use_spare_aivs && !topk_weights) {
-            tiling.udma_self_copy_first_aiv = ascend_deepep::udma::MetadataFirst(
-                tiling.world_size, tiling.udma_peers_per_worker, tiling.block_dim, tiling.udma_peer_order,
-                tiling.udma_ranks_per_group, tiling.udma_workers_per_peer);
-        }
-    }
-    tiling.udma_weight_mode = udma_launch.weight_mode;
     tiling.has_topk_weights = topk_weights.has_value() ? 1U : 0U;
     tiling.has_bias_0 = bias_0.has_value() ? 1U : 0U;
     tiling.has_bias_1 = bias_1.has_value() ? 1U : 0U;
@@ -389,75 +314,6 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
     tiling.token_capacity = static_cast<uint32_t>(workspace.token_capacity);
     tiling.x_row_stride = static_cast<uint32_t>(workspace.x_row_stride);
     tiling.topk_weights_row_stride = static_cast<uint32_t>(workspace.topk_weights_row_stride);
-    // The ordinary split path owns a fully materialized, contiguous input
-    // through its reduction epilogue. Local rows need no SHMEM staging.
-    // Early single-source, pipeline and token schedules retain their copies.
-    tiling.combine_direct_self = use_udma && epilogue && !tiling.udma_token_schedule && !unpermute &&
-                                 !pipeline_chunk_tokens && !expanded_x.has_value();
-    // Legacy staging controls never re-enable a copy on the direct-self path.
-    // For staging, only the local reader uses compact dispatch row order.
-    const char* compact_self = std::getenv("DEEPEP_CLOS_COMBINE_COMPACT_SELF");
-    TORCH_CHECK(!compact_self || std::strcmp(compact_self, "0") == 0 || std::strcmp(compact_self, "1") == 0,
-                "DEEPEP_CLOS_COMBINE_COMPACT_SELF must be 0 or 1");
-    const bool compact_self_enabled = !compact_self || std::strcmp(compact_self, "1") == 0;
-    tiling.compact_self_rows =
-        compact_self_enabled && !tiling.combine_direct_self && use_udma && epilogue && !tiling.udma_token_schedule &&
-        !unpermute && !pipeline_chunk_tokens && !expanded_x.has_value() && x.scalar_type() == torch::kBFloat16 &&
-        workspace.x_row_stride == hidden_bytes &&
-        (!topk_weights.has_value() || workspace.topk_weights_row_stride == topk_weights_row_bytes);
-    const char* wqe_fast = std::getenv("DEEPEP_CLOS_COMBINE_WQE_FAST");
-    TORCH_CHECK(!wqe_fast || std::strcmp(wqe_fast, "0") == 0 || std::strcmp(wqe_fast, "1") == 0,
-                "DEEPEP_CLOS_COMBINE_WQE_FAST must be 0 or 1");
-    tiling.combine_wqe_fast = wqe_fast && std::strcmp(wqe_fast, "1") == 0 && use_udma && epilogue &&
-                              !tiling.udma_token_schedule && !unpermute && !pipeline_chunk_tokens &&
-                              !expanded_x.has_value();
-    const uint32_t payload_max_rows = ParseCombinePayloadMaxRows(std::getenv("DEEPEP_CLOS_COMBINE_PAYLOAD_MAX_ROWS"),
-                                                                 static_cast<uint64_t>(hidden_bytes));
-    tiling.combine_payload_max_rows = use_udma && epilogue && !tiling.udma_token_schedule && !unpermute &&
-                                              !pipeline_chunk_tokens && !expanded_x.has_value() &&
-                                              workspace.x_row_stride == hidden_bytes &&
-                                              send_channel_prefix_matrix.has_value()
-                                          ? payload_max_rows
-                                          : 1U;
-    const char* self_db = std::getenv("DEEPEP_CLOS_COMBINE_SELF_DOUBLE_BUFFER");
-    TORCH_CHECK(!self_db || std::strcmp(self_db, "0") == 0 || std::strcmp(self_db, "1") == 0,
-                "DEEPEP_CLOS_COMBINE_SELF_DOUBLE_BUFFER must be 0 or 1");
-    tiling.combine_self_double_buffer = self_db && std::strcmp(self_db, "1") == 0 && tiling.compact_self_rows;
-    const char* compact_weights = std::getenv("DEEPEP_CLOS_COMBINE_COMPACT_WEIGHTS");
-    TORCH_CHECK(!compact_weights || std::strcmp(compact_weights, "0") == 0 || std::strcmp(compact_weights, "1") == 0,
-                "DEEPEP_CLOS_COMBINE_COMPACT_WEIGHTS must be 0 or 1");
-    const bool compact_weights_enabled = !compact_weights || std::strcmp(compact_weights, "1") == 0;
-    // V2 supplies the original send prefixes. Older native callers without
-    // that mapping retain their token-addressed weight layout.
-    tiling.combine_compact_weights = compact_weights_enabled && send_channel_prefix_matrix.has_value() &&
-                                     topk_weights.has_value() && use_udma && epilogue && !tiling.udma_token_schedule &&
-                                     !unpermute && !pipeline_chunk_tokens && !expanded_x.has_value();
-    // Reuse the row-limit field as the dense-payload contract. Mixed legacy
-    // weight descriptors and older native callers retain token-addressed rows.
-    if (topk_weights.has_value() && !tiling.combine_compact_weights) tiling.combine_payload_max_rows = 1U;
-    if (tiling.combine_compact_weights || tiling.combine_payload_max_rows > 1U) {
-        TORCH_CHECK(send_channel_prefix_matrix.has_value(),
-                    "compact combine requires the original dispatch send channel prefixes");
-        CheckNpuContiguous(*send_channel_prefix_matrix, "send_channel_prefix_matrix");
-        TORCH_CHECK(send_channel_prefix_matrix->scalar_type() == torch::kInt32 &&
-                        send_channel_prefix_matrix->sizes() == channel_prefix_matrix.sizes() &&
-                        send_channel_prefix_matrix->device() == x.device(),
-                    "send channel prefixes must be int32 [world_size, dispatch_channels] on the input device");
-        // Weight-only reduction reuses UB after payload reduction has drained:
-        // 2 * 512 B vectors, aligned prefix table, then 16 token rows of heads.
-        const int64_t prefix_bytes = CheckedMulInt64(
-            CheckedMulInt64(world_size, num_channels, "combine weight prefixes"), 4, "combine weight prefix bytes");
-        const int64_t head_bytes = CheckedMulInt64(world_size, 16 * 4, "combine weight head tile");
-        TORCH_CHECK(1024 + AlignUpInt64(prefix_bytes, 32) + head_bytes <= platform::kKernelUbBytes,
-                    "compact combine weight metadata exceeds UB capacity");
-        TORCH_CHECK(AlignUpInt64(prefix_bytes, 32) + 14 * 64 <= platform::kKernelUbBytes,
-                    "compact combine payload metadata exceeds UB capacity");
-        tiling.combine_send_channel_prefix = reinterpret_cast<uint64_t>(send_channel_prefix_matrix->data_ptr());
-        // Retain the padded workspace reservation; the dense view fits inside
-        // it, so changing this mode never reallocates the symmetric Buffer.
-        if (tiling.combine_compact_weights)
-            tiling.topk_weights_row_stride = static_cast<uint32_t>(topk_weights_row_bytes);
-    }
     tiling.x_buffer_offset = static_cast<uint64_t>(workspace.x_buffer_offset);
     tiling.topk_weights_buffer_offset = static_cast<uint64_t>(workspace.topk_weights_buffer_offset);
     tiling.udma_completion_signal_offset = static_cast<uint64_t>(workspace.udma_completion_signal_offset);
@@ -465,25 +321,26 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
 
     c10::optional<torch::Tensor> pipeline_ready;
     if (pipeline_chunk_tokens) {
-        TORCH_CHECK(udma_launch.qps == 1, "unpermute pipeline requires one QP per worker");
-        TORCH_CHECK(use_udma && epilogue && !unpermute && pipeline_mapping.has_value() && expanded_x.has_value(),
-                    "invalid unpermute pipeline mode");
+        TORCH_CHECK(shmem.QpsPerWorker() == 1, "aggregate pipeline requires one QP per worker");
+        TORCH_CHECK(use_udma && epilogue && !aggregate && pipeline_mapping.has_value() && expanded_x.has_value(),
+                    "invalid aggregate pipeline mode");
         TORCH_CHECK(!shmem.TokenSchedule() || (resolved_num_aiv == 32 && world_size <= 8),
-                    "self-send unpermute pipeline requires 32 AIV and EP <= 8");
+                    "self-send aggregate pipeline requires 32 AIV and EP <= 8");
         TORCH_CHECK(pipeline_chunk_tokens == 32 || pipeline_chunk_tokens == 64, "invalid pipeline chunk size");
         TORCH_CHECK(resolved_num_aiv == 32 || resolved_num_aiv == 64, "pipeline requires 32/64 AIV");
-        TORCH_CHECK(shmem.TokenSchedule() ||
-                        udma_launch.workers * ascend_deepep::udma::Workers(world_size, udma_peers_per_worker,
-                                                                           udma_launch.order, udma_launch.group) <
-                            resolved_num_aiv,
-                    "unpermute pipeline needs at least one producer core");
+        TORCH_CHECK(
+            shmem.TokenSchedule() ||
+                shmem.WorkersPerPeer() * ascend_deepep::udma::Workers(world_size, udma_peers_per_worker,
+                                                                      shmem.CombinePeerOrder(), shmem.RanksPerGroup()) <
+                    resolved_num_aiv,
+            "aggregate pipeline needs at least one producer core");
         TORCH_CHECK(num_recv_tokens <= std::numeric_limits<int32_t>::max() - 64,
                     "pipeline receive rows exceed signed device range");
         CheckNpuContiguous(*pipeline_mapping, "pipeline_mapping");
         TORCH_CHECK(pipeline_mapping->scalar_type() == torch::kInt32 && pipeline_mapping->dim() == 2 &&
                         pipeline_mapping->size(0) == num_recv_tokens && pipeline_mapping->size(1) > 0 &&
                         pipeline_mapping->size(1) <= 128,
-                    "invalid unpermute pipeline mapping");
+                    "invalid aggregate pipeline mapping");
         TORCH_CHECK(pipeline_values.has_value() == topk_weights.has_value(), "pipeline values mismatch");
         if (!shmem.TokenSchedule()) {
             const int64_t chunks = (num_recv_tokens + pipeline_chunk_tokens - 1) / pipeline_chunk_tokens;
@@ -499,48 +356,18 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
         tiling.pipeline_topk = static_cast<uint32_t>(pipeline_mapping->size(1));
     }
     const auto ffts_addr = shmem.FftsAddr();
-    LastCombinePayloadMaxRows() = tiling.combine_payload_max_rows;
-    LastCombineWqeFast() = tiling.combine_wqe_fast;
-    LastCombineLaunch() = {tiling.udma_peer_order,
-                           tiling.udma_peers_per_worker,
-                           tiling.udma_workers_per_peer,
-                           tiling.udma_qps_per_worker,
-                           tiling.udma_wqes_per_visit,
-                           tiling.block_dim,
-                           static_cast<uint32_t>(reduce_aivs),
-                           tiling.combine_compact_weights,
-                           tiling.combine_direct_self};
-    const bool separate_notify = shmem.CombineNotify();
-    if (trace_sink && (!use_udma || c10_npu::currentStreamCaptureStatusMayInitCtx() != c10_npu::CaptureStatus::None)) {
-        trace_sink = nullptr;
-    }
     // Capture the prepared tensors/tiling by value once; no recomputation or
     // allocation between communication and reduction, and no host synchronize.
-    const auto trace_metadata = trace_sink ? trace::CurrentTraceMetadata() : trace::TraceMetadataSnapshot{};
     auto launch = [=](CombinePhase phase) {
-        (void)combine_trace;
         // Explicit odr-use retains GM source owners, not just tiling addresses.
         (void)expanded_x;
         (void)single_source_slots;
         (void)pipeline_mapping;
         (void)pipeline_values;
         (void)pipeline_ready;
-        (void)send_channel_prefix_matrix;
-        auto phase_tiling = tiling;
-        auto* phase_trace_sink = trace_sink;
-        auto phase_trace_metadata = trace_metadata;
-        if (phase == CombinePhase::Reduction) {
-            phase_tiling.block_dim = static_cast<uint32_t>(reduce_aivs);
-            // An eager begin may be followed by reduction on a captured stream.
-            if (phase_trace_sink && c10_npu::currentStreamCaptureStatusMayInitCtx() != c10_npu::CaptureStatus::None) {
-                phase_trace_sink = nullptr;
-                phase_trace_metadata.reset();
-            }
-        }
-        trace::ScopedTraceMetadata trace_scope(std::move(phase_trace_metadata));
-        LaunchCombineKernel(x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix,
-                            send_head, recv_x, recv_topk_weights, phase_tiling, symmetric_buffer, ffts_addr, use_udma,
-                            phase, separate_notify, phase_trace_sink);
+        LaunchV1CombineKernel(x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix,
+                              send_head, recv_x, recv_topk_weights, tiling, symmetric_buffer, ffts_addr, use_udma,
+                              phase);
 
         return CombineResult{recv_x, recv_topk_weights};
     };
@@ -548,9 +375,9 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
         *epilogue = c10::make_intrusive<CombineEpilogue>([launch] { return launch(CombinePhase::Reduction); });
         if (pipeline_chunk_tokens) {
             launch(CombinePhase::Pipeline);
-        } else if (unpermute) {
+        } else if (aggregate) {
             launch(CombinePhase::EarlySingles);
-            unpermute();
+            aggregate();
             launch(CombinePhase::Remaining);
         } else {
             launch(CombinePhase::Communication);

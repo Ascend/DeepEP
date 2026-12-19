@@ -222,150 +222,6 @@ def test_events_do_not_load_native_extension(event_backend, monkeypatch):
     events.EventOverlap(events.EventHandle()).current_stream_wait()
 
 
-@pytest.mark.parametrize("consume_outputs", [True, False])
-@pytest.mark.parametrize("same_stream_outputs", [True, False])
-def test_selected_consumers_preserve_producer_protection_and_ownership(
-    event_backend, monkeypatch, consume_outputs, same_stream_outputs
-):
-    import gc
-    import weakref
-
-    from deep_ep.backends.direct import elastic
-
-    log, npu = event_backend
-
-    class Tensor:
-        device = SimpleNamespace(type="npu", index=0)
-
-        def __init__(self, name):
-            self.name = name
-
-        def record_stream(self, stream):
-            log.append((self.name, stream))
-            if stream == "broken-consumer":
-                raise RuntimeError("registration failed")
-
-    class Owner:
-        pass
-
-    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(Tensor=Tensor))
-    producer = SimpleNamespace(device=0)
-    instance = elastic.ElasticBuffer.__new__(elastic.ElasticBuffer)
-    instance._communication_stream = producer
-    output, plan, source, owner = Tensor("output"), Tensor("plan"), Tensor("source"), Owner()
-    refs = [weakref.ref(value) for value in (output, plan, source, owner)]
-    overlap = instance._finish_comm_event(
-        True,
-        (output, plan, source, owner),
-        consumer_tensors=(output,) if consume_outputs else (),
-        producer_tensors=(source,) if same_stream_outputs else None,
-    )
-    assert log == [("record", producer)] + (
-        [("source", producer)]
-        if same_stream_outputs
-        else [("output", producer), ("plan", producer), ("source", producer)]
-    )
-    del output, plan, source, owner
-    gc.collect()
-    assert all(ref() is not None for ref in refs)
-
-    if consume_outputs:
-        npu.current_stream = lambda device: "broken-consumer"
-        with pytest.raises(RuntimeError, match="registration failed"):
-            overlap.current_stream_wait(release_handle=True)
-        assert overlap.event is not None and all(ref() is not None for ref in refs)
-
-    for stream in ("consumer-one", "consumer-two"):
-        npu.current_stream = lambda device, current=stream: current
-        begin = len(log)
-        overlap.current_stream_wait(release_handle=stream == "consumer-two")
-        assert log[begin:] == [("wait", stream)] + ([("output", stream)] if consume_outputs else [])
-    gc.collect()
-    assert all(ref() is None for ref in refs)
-
-
-def test_dispatch_wait_reuses_registered_stream_and_protects_new_consumers(event_backend, monkeypatch):
-    import gc
-    import weakref
-
-    from deep_ep.backends.direct import elastic
-
-    log, npu = event_backend
-
-    class Stream:
-        # Framework stream wrappers can differ in identity while naming the same stream.
-        def __init__(self, number):
-            self.number = number
-
-        def __eq__(self, other):
-            return isinstance(other, Stream) and self.number == other.number
-
-    class Tensor:
-        device = SimpleNamespace(type="npu", index=0)
-
-        def __init__(self, name):
-            self.name = name
-            self.fail = False
-
-        def record_stream(self, stream):
-            log.append((self.name, stream.number))
-            if self.fail:
-                raise RuntimeError("registration failed")
-
-    class Owner:
-        pass
-
-    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(Tensor=Tensor))
-    instance = elastic.ElasticBuffer.__new__(elastic.ElasticBuffer)
-    instance._communication_stream = SimpleNamespace(device=0)
-    first, second, source, owner = Tensor("first"), Tensor("second"), Tensor("source"), Owner()
-    refs = [weakref.ref(t) for t in (first, second, source, owner)]
-    overlap = instance._finish_comm_event(
-        True,
-        (first, second, source, owner),
-        consumer_tensors=(first, second),
-        producer_tensors=(),  # Native already protects all producer use.
-        consumer_streams=(Stream(1),),  # Outputs were registered before dispatch returned.
-    )
-    assert len(log) == 1 and log[0][0] == "record"
-    npu.current_stream = lambda device: Stream(1)
-    overlap.wait()
-    overlap.wait()
-    assert [item[0] for item in log] == ["record", "wait", "wait"]
-    npu.current_stream = lambda device: Stream(2)
-    second.fail = True
-    with pytest.raises(RuntimeError, match="registration failed"):
-        overlap.current_stream_wait(True)
-    assert overlap.event is not None and len(overlap._consumer_streams) == 1
-    second.fail = False
-    begin = len(log)
-    overlap.wait()
-    assert log[begin + 1 :] == [("first", 2), ("second", 2)]
-    begin = len(log)
-    overlap.wait()
-    assert [item[0] for item in log[begin:]] == ["wait"]
-    del first, second, source, owner
-    gc.collect()
-    assert all(ref() is not None for ref in refs)
-    original_wait = overlap.event._event.wait
-
-    def fail_wait(stream):
-        raise RuntimeError("wait failed")
-
-    overlap.event._event.wait = fail_wait
-    with pytest.raises(RuntimeError, match="wait failed"):
-        overlap.current_stream_wait(True)
-    assert all(ref() is not None for ref in refs)
-    overlap.event._event.wait = original_wait
-    npu.current_stream = lambda device: Stream(3)
-    begin = len(log)
-    overlap.current_stream_wait(True)
-    assert log[begin + 1 :] == [("first", 3), ("second", 3)]
-    gc.collect()
-    assert all(ref() is None for ref in refs)
-    assert overlap._consumer_streams is None
-
-
 @pytest.mark.parametrize("value", [None, -1, 0, True, 1.5, 2**63])
 def test_capacity_rejection(value):
     with pytest.raises(ValueError):
@@ -452,14 +308,14 @@ def test_close_failure_retains_owner(monkeypatch):
         raise RuntimeError("close fault")
 
     runtime.native = SimpleNamespace(close=fail)
-    monkeypatch.setattr(_runtime, "_OWNERS", {runtime})
+    monkeypatch.setattr(_runtime, "_OWNER", runtime)
     with pytest.raises(RuntimeError, match="close fault"):
         runtime.close()
-    assert runtime in _runtime._OWNERS and not runtime.closed
+    assert _runtime._OWNER is runtime and not runtime.closed
     runtime.native.close = lambda: None
     runtime.close()
     runtime.close()
-    assert not _runtime._OWNERS and runtime.closed
+    assert _runtime._OWNER is None and runtime.closed
 
 
 def test_scaleup_capacity_reaches_runtime_without_translation(monkeypatch):
@@ -507,6 +363,39 @@ def test_debug_collectives_requires_bool_and_group(monkeypatch, debug):
         _runtime.Runtime(None, 2 << 20, rank=0, world_size=2, debug_collectives=debug)
 
 
+@pytest.mark.parametrize(
+    "backend,world,put_tag,local_flags,peer_flags",
+    [
+        ("rdma", 32, _runtime._PUT_ROUTE_TAG, 32 | 128, 32),
+        ("rdma", 16, _runtime._PUT_ROUTE_TAG, 32 | 128 | 256 | 512, 32 | 128 | 256),
+        ("rdma", 32, None, 32, 32 | 128),
+        ("ep32", 32, _runtime._PUT_ROUTE_TAG, 128 | (3 << 8), 128 | (4 << 8)),
+    ],
+)
+def test_roce_bootstrap_rejects_incompatible_peer(monkeypatch, backend, world, put_tag, local_flags, peer_flags):
+    native = SimpleNamespace(Runtime=object, create_megamoe_runtime=object, runtime_busy=lambda: False,
+                             megamoe_combine_qps=3, low_latency_put_route_tag=put_tag,
+                             low_latency_pair8_tag=_runtime._PAIR8_ROUTE_TAG, low_latency_pair8_fixed_pitch=True)
+    monkeypatch.setattr(_runtime, "require_native", lambda _: native)
+    monkeypatch.setattr(_runtime, "npu_api", lambda: SimpleNamespace(current_device=lambda: 0))
+    monkeypatch.setattr(_runtime, "endpoint", lambda: "tcp://127.0.0.1:19091")
+    monkeypatch.setenv("DEEPEP_LL_BACKEND", "mte" if backend == "ep32" else "rdma")
+    monkeypatch.setenv("DEEPEP_SHMEM_DENSE_QPS", "0")
+    group = _runtime.StoreGroup(None, 0, world, prefix="test")
+
+    def gather(values, label):
+        assert label == "runtime configuration"
+        assert values[-1] == local_flags
+        return [values] * (world - 1) + [[*values[:-1], peer_flags]]
+
+    monkeypatch.setattr(group, "all_gather", gather)
+    if backend == "ep32":
+        monkeypatch.setattr(_runtime.Runtime, "_megamoe", True)
+        monkeypatch.setattr(_runtime.Runtime, "_megamoe_backend", "ep32")
+    with pytest.raises(ValueError, match="Ranks disagree.*RoCE PUT protocol"):
+        _runtime.Runtime(group, 2 << 20)
+
+
 @pytest.mark.parametrize("kind", ["ordinary", "combine", "mpi", "combine-mpi"])
 @pytest.mark.parametrize("huge", [False, True])
 def test_huge_page_option_reaches_native_factory(monkeypatch, kind, huge):
@@ -516,18 +405,13 @@ def test_huge_page_option_reaches_native_factory(monkeypatch, kind, huge):
         calls.append(args)
         return SimpleNamespace(close=lambda: None)
 
-    monkeypatch.setattr(_runtime, "_OWNERS", set())
+    monkeypatch.setattr(_runtime, "_OWNER", None)
     monkeypatch.setattr(_runtime, "endpoint", lambda: "tcp://127.0.0.1:19091")
     monkeypatch.setattr(
         _runtime,
         "require_native",
         lambda _: SimpleNamespace(
-            Runtime=factory,
-            create_combine_runtime=factory,
-            create_mpi_runtime=factory,
-            next_instance_id=lambda: 0,
-            instance_unique_id=lambda: [0] * 128,
-            runtime_busy=lambda: False,
+            Runtime=factory, create_combine_runtime=factory, create_mpi_runtime=factory, runtime_busy=lambda: False
         ),
     )
     monkeypatch.setattr(
@@ -549,10 +433,7 @@ def test_huge_page_option_reaches_native_factory(monkeypatch, kind, huge):
         combine_only="combine" in kind,
         use_1g_huge_pages=huge,
     )
-    assert len(calls) == 1 and calls[0][-1 if kind == "mpi" else -2] is huge
-    assert runtime.use_1g_huge_pages is huge
-    if kind != "mpi":
-        assert calls[0][-1] == []
+    assert len(calls) == 1 and calls[0][-1] is huge and runtime.use_1g_huge_pages is huge
     runtime.close()
 
 
@@ -566,10 +447,7 @@ class Block(importlib.abc.MetaPathFinder):
             raise AssertionError(name)
 sys.meta_path.insert(0, Block())
 import deep_ep
-assert {'Buffer', 'ElasticBuffer', 'EPHandle', 'Config', 'EventHandle', 'EventOverlap',
-        'permute', 'unpermute'} <= set(deep_ep.__all__)
-assert 'deep_ep.token_layout' not in sys.modules
-assert callable(deep_ep.permute) and callable(deep_ep.unpermute)
+assert len(deep_ep.__all__) == 6
 """
     result = subprocess.run(
         [sys.executable, "-S", "-c", code],
@@ -588,13 +466,11 @@ def test_bootstrap_without_host_device_checks(monkeypatch, mismatch, debug):
     import torch.distributed as dist
 
     monkeypatch.setattr(_runtime, "endpoint", lambda: "tcp://xxx.xxx.xxx.xxx:xxxxx")
-    monkeypatch.setattr(_runtime, "_OWNERS", set())
+    monkeypatch.setattr(_runtime, "_OWNER", None)
     monkeypatch.setattr(_runtime, "rank_and_world", lambda *args: (0, 2))
     monkeypatch.setattr(dist, "get_backend", lambda group: "gloo")
     created = []
     native = SimpleNamespace(
-        next_instance_id=lambda: 0,
-        instance_unique_id=lambda: [0] * 128,
         runtime_busy=lambda: False,
         Runtime=lambda *args: created.append(args) or SimpleNamespace(close=lambda: None),
     )
@@ -621,9 +497,6 @@ def test_bootstrap_without_host_device_checks(monkeypatch, mismatch, debug):
                 peers[1][index] += 16 if mismatch == "debug" else 1
 
     monkeypatch.setattr(dist, "all_gather", gather)
-    monkeypatch.setattr(
-        dist, "all_gather_object", lambda out, value, group: out.__setitem__(slice(None), [value, value])
-    )
     if mismatch:
         message = {
             "capacity": "workspace capacity",

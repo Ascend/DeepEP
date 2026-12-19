@@ -10,8 +10,7 @@
 #define MEGA_MOE_ARCH35_SWIGLU_ACTIVATION_H
 
 #if defined(__DAV_C310__)
-#include "activation_common.hpp"
-#include "swiglu_math.hpp"
+#include "kernels/mega_moe_common/epilogue/activation/activation_common.hpp"
 
 namespace MegaMoeImpl {
 namespace Activation {
@@ -24,6 +23,8 @@ struct SwiGluParams {
 template <typename InputType, bool FuseTopkWeight, bool IsStep>
 __aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& context, const SwiGluParams& params)
 {
+    const float scalarOne = 1.0F;
+    const float negScalarOne = -1.0F;
     bfloat16_t zeroValue = 0;
     const uint16_t rowLoopCount = context.rowLoopCount;
     const uint16_t fullVectorLoopCount = context.fullVectorLoopCount;
@@ -43,6 +44,10 @@ __aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& co
         AscendC::Reg::RegTensor<float> expReg;
         AscendC::Reg::RegTensor<float> denominatorReg;
         AscendC::Reg::RegTensor<float> sigmoidReg;
+#ifndef DEEPEP_MEGAMOE_ROCE
+        AscendC::Reg::RegTensor<float> oneReg;
+        AscendC::Reg::Duplicate(oneReg, scalarOne);
+#endif
         AscendC::Reg::RegTensor<float> outputFp32Reg;
         AscendC::Reg::RegTensor<float> weightReg;
         AscendC::Reg::RegTensor<bfloat16_t> outputReg;
@@ -74,8 +79,21 @@ __aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& co
                 AscendC::Reg::Mins(upFp32Reg, upFp32Reg, params.clampLimit, fullMask);
                 AscendC::Reg::Maxs(upFp32Reg, upFp32Reg, -params.clampLimit, fullMask);
 
-                SwiGluFp32<false, IsStep>(outputFp32Reg, gateFp32Reg, upFp32Reg, negReg, expReg, denominatorReg,
-                                          sigmoidReg, fullMask, params.clampLimit);
+                AscendC::Reg::Muls(negReg, gateFp32Reg, negScalarOne, fullMask);
+                AscendC::Reg::Exp(expReg, negReg, fullMask);
+                AscendC::Reg::Adds(denominatorReg, expReg, scalarOne, fullMask);
+#ifdef DEEPEP_MEGAMOE_ROCE
+                AscendC::Reg::Div(sigmoidReg, gateFp32Reg, denominatorReg, fullMask);
+#else
+                // Use the same FP32 sigmoid-then-multiply sequence as the
+                // independent NPU reference, before BF16/MX rounding.
+                AscendC::Reg::Div(sigmoidReg, oneReg, denominatorReg, fullMask);
+                AscendC::Reg::Mul(sigmoidReg, gateFp32Reg, sigmoidReg, fullMask);
+#endif
+                if constexpr (IsStep) {
+                    AscendC::Reg::Mins(sigmoidReg, sigmoidReg, params.clampLimit, fullMask);
+                }
+                AscendC::Reg::Mul(outputFp32Reg, sigmoidReg, upFp32Reg, fullMask);
                 if constexpr (FuseTopkWeight) {
                     AscendC::Reg::Mul(outputFp32Reg, outputFp32Reg, weightReg, fullMask);
                 }
@@ -105,8 +123,21 @@ __aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& co
                 AscendC::Reg::Mins(upFp32Reg, upFp32Reg, params.clampLimit, tailComputeMask);
                 AscendC::Reg::Maxs(upFp32Reg, upFp32Reg, -params.clampLimit, tailComputeMask);
 
-                SwiGluFp32<false, IsStep>(outputFp32Reg, gateFp32Reg, upFp32Reg, negReg, expReg, denominatorReg,
-                                          sigmoidReg, tailComputeMask, params.clampLimit);
+                AscendC::Reg::Muls(negReg, gateFp32Reg, negScalarOne, tailComputeMask);
+                AscendC::Reg::Exp(expReg, negReg, tailComputeMask);
+                AscendC::Reg::Adds(denominatorReg, expReg, scalarOne, tailComputeMask);
+#ifdef DEEPEP_MEGAMOE_ROCE
+                AscendC::Reg::Div(sigmoidReg, gateFp32Reg, denominatorReg, tailComputeMask);
+#else
+                // Use the same FP32 sigmoid-then-multiply sequence as the
+                // independent NPU reference, before BF16/MX rounding.
+                AscendC::Reg::Div(sigmoidReg, oneReg, denominatorReg, tailComputeMask);
+                AscendC::Reg::Mul(sigmoidReg, gateFp32Reg, sigmoidReg, tailComputeMask);
+#endif
+                if constexpr (IsStep) {
+                    AscendC::Reg::Mins(sigmoidReg, sigmoidReg, params.clampLimit, tailComputeMask);
+                }
+                AscendC::Reg::Mul(outputFp32Reg, sigmoidReg, upFp32Reg, tailComputeMask);
                 if constexpr (FuseTopkWeight) {
                     AscendC::Reg::Mul(outputFp32Reg, outputFp32Reg, weightReg, tailComputeMask);
                 }

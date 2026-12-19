@@ -14,24 +14,15 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from deep_ep_experimental.megamoe.reference import (
-    FP4,
     dequantize_input,
     error_metrics,
     expert_forward,
-    fp8_encode,
+    fp4_to_fp8,
     local_reference,
     make_weights,
     quantize_input,
     unpack_weight,
 )
-
-
-def fp4_to_fp8(packed: np.ndarray) -> np.ndarray:
-    packed = np.asarray(packed, dtype=np.uint8)
-    values = np.empty((*packed.shape[:-1], packed.shape[-1] * 2), dtype=np.float32)
-    values[..., ::2] = FP4[packed & 15]
-    values[..., 1::2] = FP4[packed >> 4]
-    return fp8_encode(values)
 
 
 def _np_bf16(arr: np.ndarray) -> torch.Tensor:
@@ -62,11 +53,11 @@ def _cpu_golden_rank(
     for r, raw in enumerate(all_raw_routed):
         l1 = unpack_weight(raw[0])
         l2 = unpack_weight(raw[1])
-        out += local_reference(x_fp32, topk_idx, topk_w, l1, l2, r * local_e)
+        out += local_reference(x_fp32, topk_idx, topk_w, l1, l2, r * local_e, activation_clamp)
     if shared_raw is not None:
         sl1 = unpack_weight(shared_raw[0])[0]
         sl2 = unpack_weight(shared_raw[1])[0]
-        out += expert_forward(x_fp32, sl1, sl2)
+        out += expert_forward(x_fp32, sl1, sl2, activation_clamp)
     elif shared_bf16 is not None:
         x_sh, sw1, sw2 = shared_bf16
         out += _shared_bf16_reference(x_sh, sw1, sw2)
@@ -113,11 +104,11 @@ def _worker(rank: int, world: int, shmem_port: int, gloo_port: int, iters: int):
     group = dist.group.WORLD
     device = f"npu:{rank}"
 
-    BS, H, intermediate, E, K = 256, 1024, 256, 4 * world, 4
+    BS, H, I, E, K = 256, 1024, 256, 4 * world, 4
     local_e = E // world
     seed = 20261202
 
-    all_raw = [make_weights(local_e, H, intermediate, seed + r) for r in range(world)]
+    all_raw = [make_weights(local_e, H, I, seed + r) for r in range(world)]
     raw = all_raw[rank]
 
     def to_dev_pair(pair, fp8=False):
@@ -138,7 +129,7 @@ def _worker(rank: int, world: int, shmem_port: int, gloo_port: int, iters: int):
             num_max_tokens_per_rank=BS,
             num_topk=K,
             hidden=H,
-            intermediate_hidden=intermediate,
+            intermediate_hidden=I,
             num_shared_experts=num_shared,
         )
         shared_raw = None
@@ -152,16 +143,16 @@ def _worker(rank: int, world: int, shmem_port: int, gloo_port: int, iters: int):
         x_deq = dequantize_input(xq, xs)
 
         if shared_mode == "fp8":
-            shared_raw = make_weights(1, H, intermediate, seed + 100000)
+            shared_raw = make_weights(1, H, I, seed + 100000)
             sp = tuple((w[0], sf[0]) for w, sf in tuple(to_dev_pair(p, True) for p in shared_raw))
             sl1, sl2 = transform_weights_for_mega_moe(*sp)
             shared_kwargs = dict(shared_l1_weights=sl1, shared_l2_weights=sl2)
             buf.x[:BS].copy_(torch.from_numpy(xq).view(torch.float8_e4m3fn))
-            buf.x_sf[:BS].copy_(torch.from_numpy(xs).view(torch.float8_e8m0fnu))
+            buf.x_sf[:BS].copy_(torch.from_numpy(xs.view(np.int16)))
         elif shared_mode == "bf16":
             rng_s = np.random.default_rng(seed + 200000)
-            sw1_f = rng_s.standard_normal((2 * intermediate, H)).astype(np.float32) * (1.0 / np.sqrt(H))
-            sw2_f = rng_s.standard_normal((H, intermediate)).astype(np.float32) * (1.0 / np.sqrt(intermediate))
+            sw1_f = rng_s.standard_normal((2 * I, H)).astype(np.float32) * (1.0 / np.sqrt(H))
+            sw2_f = rng_s.standard_normal((H, I)).astype(np.float32) * (1.0 / np.sqrt(I))
             sw1_t = _np_bf16(sw1_f).to(device).contiguous()
             sw2_t = _np_bf16(sw2_f).to(device).contiguous()
             shared_bf16_np = (sw1_t.float().cpu().numpy(), sw2_t.float().cpu().numpy())
@@ -172,7 +163,7 @@ def _worker(rank: int, world: int, shmem_port: int, gloo_port: int, iters: int):
             x_deq = dequantize_input(xq_b, xs_b)
         else:
             buf.x[:BS].copy_(torch.from_numpy(xq).view(torch.float8_e4m3fn))
-            buf.x_sf[:BS].copy_(torch.from_numpy(xs).view(torch.float8_e8m0fnu))
+            buf.x_sf[:BS].copy_(torch.from_numpy(xs.view(np.int16)))
 
         rng_w = np.random.default_rng(seed + 900 + rank)
         wts = rng_w.uniform(0.1, 1.0, size=(BS, K)).astype(np.float32)
@@ -219,7 +210,9 @@ def _worker(rank: int, world: int, shmem_port: int, gloo_port: int, iters: int):
             assert max_zero_err == 0.0, f"[{name}] rank {rank}: all-masked S=0 row not zero ({max_zero_err})!"
 
         shared_bf16_input = (
-            (x_bf16_last.float().cpu().numpy(), shared_bf16_np[0], shared_bf16_np[1]) if shared_mode == "bf16" else None
+            (x_bf16_last.float().cpu().numpy(), shared_bf16_np[0], shared_bf16_np[1])
+            if shared_mode == "bf16"
+            else None
         )
         ref = _cpu_golden_rank(
             x_deq_last, routes_last, wts_last, all_raw, shared_raw=shared_raw, shared_bf16=shared_bf16_input
@@ -227,9 +220,7 @@ def _worker(rank: int, world: int, shmem_port: int, gloo_port: int, iters: int):
 
         metrics = error_metrics(got, ref)
         if float(np.abs(ref).max()) == 0.0:
-            assert metrics["max_abs"] == 0.0, (
-                f"[{name}] rank {rank}: expected exact 0, got max_abs={metrics['max_abs']}"
-            )
+            assert metrics["max_abs"] == 0.0, f"[{name}] rank {rank}: expected exact 0, got max_abs={metrics['max_abs']}"
             rel_rmse = 0.0
         else:
             rel_rmse = metrics["relative_rmse"]
@@ -257,55 +248,20 @@ def _worker(rank: int, world: int, shmem_port: int, gloo_port: int, iters: int):
 
         buf.destroy()
 
-    run_scenario(
-        "S0_fp8_int32_mixed_stale",
-        shared_mode="none",
-        id_dtype=torch.int32,
-        rank_modes=["mixed"] * world,
-        prime_unmasked=True,
-    )
-    run_scenario(
-        "S1_fp8_int64_mixed_stale",
-        shared_mode="fp8",
-        id_dtype=torch.int64,
-        rank_modes=["mixed"] * world,
-        prime_unmasked=True,
-    )
-    run_scenario(
-        "S1_bf16_int32_mixed_stale",
-        shared_mode="bf16",
-        id_dtype=torch.int32,
-        rank_modes=["mixed"] * world,
-        prime_unmasked=True,
-    )
-    run_scenario(
-        "S0_rank0_all_masked",
-        shared_mode="none",
-        id_dtype=torch.int32,
-        rank_modes=["all_masked"] + ["mixed"] * (world - 1),
-        prime_unmasked=True,
-    )
-    run_scenario(
-        "S1_rank0_all_masked",
-        shared_mode="fp8",
-        id_dtype=torch.int64,
-        rank_modes=["all_masked"] + ["mixed"] * (world - 1),
-        prime_unmasked=True,
-    )
-    run_scenario(
-        "S0_global_all_masked",
-        shared_mode="none",
-        id_dtype=torch.int32,
-        rank_modes=["all_masked"] * world,
-        prime_unmasked=True,
-    )
-    run_scenario(
-        "S1_global_all_masked",
-        shared_mode="fp8",
-        id_dtype=torch.int32,
-        rank_modes=["all_masked"] * world,
-        prime_unmasked=True,
-    )
+    run_scenario("S0_fp8_int32_mixed_stale", shared_mode="none", id_dtype=torch.int32,
+                 rank_modes=["mixed"] * world, prime_unmasked=True)
+    run_scenario("S1_fp8_int64_mixed_stale", shared_mode="fp8", id_dtype=torch.int64,
+                 rank_modes=["mixed"] * world, prime_unmasked=True)
+    run_scenario("S1_bf16_int32_mixed_stale", shared_mode="bf16", id_dtype=torch.int32,
+                 rank_modes=["mixed"] * world, prime_unmasked=True)
+    run_scenario("S0_rank0_all_masked", shared_mode="none", id_dtype=torch.int32,
+                 rank_modes=["all_masked"] + ["mixed"] * (world - 1), prime_unmasked=True)
+    run_scenario("S1_rank0_all_masked", shared_mode="fp8", id_dtype=torch.int64,
+                 rank_modes=["all_masked"] + ["mixed"] * (world - 1), prime_unmasked=True)
+    run_scenario("S0_global_all_masked", shared_mode="none", id_dtype=torch.int32,
+                 rank_modes=["all_masked"] * world, prime_unmasked=True)
+    run_scenario("S1_global_all_masked", shared_mode="fp8", id_dtype=torch.int32,
+                 rank_modes=["all_masked"] * world, prime_unmasked=True)
 
     dist.destroy_process_group()
 
@@ -320,7 +276,6 @@ def test_urma_variable_bs_stress_ep8():
     if os.environ.get("DEEPEP_RUN_NPU_MASK_TEST") != "1":
         pytest.skip("Set DEEPEP_RUN_NPU_MASK_TEST=1 with >=8 NPUs to run live EP8 URMA variable-BS stress test")
     import torch_npu
-
     if torch_npu.npu.device_count() < 8:
         pytest.skip("Requires 8 NPUs for EP8 URMA variable-BS stress test")
     mp.spawn(_worker, args=(8, 29841, 29842, 200), nprocs=8, join=True)

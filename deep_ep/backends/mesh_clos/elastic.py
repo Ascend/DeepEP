@@ -5,13 +5,14 @@
 
 from __future__ import annotations
 
+import os
+
 from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 from ..._native import _unavailable, npu_api, require_native
 from ..._runtime import Runtime, rank_and_world, runtime_of, warn_unclosed
 from ..._machine import HandleSelector
 from ..._compat import public_keywords
-from ...utils.api_statistics import initialize_api_statistics, record_native
 from ._elastic_layout import (
     combine_layout,
     dispatch_layout,
@@ -199,7 +200,7 @@ class ElasticBuffer:
         world_size: Optional[int] = None,
         bootstrap: str = "default",
         combine_only: bool = False,
-        use_1g_huge_pages: bool = True,
+        use_1g_huge_pages: Optional[bool] = None,
         debug_collectives: bool = False,
         machine_type: str = "auto",
         rootinfo_path: Optional[str] = None,
@@ -210,13 +211,16 @@ class ElasticBuffer:
         bootstrap="mpi" uses MPI_COMM_WORLD under MPICH instead of Config Store.
         combine_only=True omits Dispatch metadata and its QP admission pairs;
         Dispatch and LL require combine_only=False. SDKs with peer-mask support
-        use sparse channels; DEEPEP_SHMEM_DENSE_QPS=1 forces dense admission.
+        use sparse channels when supported by the SDK; SHMEM 1.8 uses dense
+        admission. DEEPEP_SHMEM_DENSE_QPS=1 forces dense admission on either SDK.
         All ranks must agree on configuration and collective call order.
         debug_collectives=True requires a group and enables HT preflight collectives.
         Otherwise HT checks parameters locally; the caller handles job-wide failure.
         num_bytes is the entire symmetric workspace, cleared at construction.
         The workspace uses 1 GiB pages by default; allocation failure does not fall back to smaller pages.
         Dispatch validates exactly 8 GiB when selecting LL; no extra allocation.
+        EP16 LL uses fixed H, M, E, TopK and input family per buffer.
+        The first Dispatch initializes probes; later calls may change BS within M.
         """
         require_native("ElasticBuffer.__init__")
         if (
@@ -256,19 +260,27 @@ class ElasticBuffer:
         self.hidden = hidden
         self.num_topk = num_topk
         self._handle_token = object()
+        ll_backend = os.environ.get("DEEPEP_LL_BACKEND", "mte")
+        if ll_backend not in ("mte", "rdma"):
+            raise ValueError("DEEPEP_LL_BACKEND must be mte or rdma")
+        rdma = ll_backend == "rdma"
+        if use_1g_huge_pages is not None and type(use_1g_huge_pages) is not bool:
+            raise TypeError("use_1g_huge_pages must be bool or None")
+        if rdma and (use_1g_huge_pages is True or combine_only):
+            raise ValueError("RDMA LL rejects explicit 1 GiB huge pages and combine_only")
+        huge_pages = False if rdma else (True if use_1g_huge_pages is None else use_1g_huge_pages)
         self._runtime = Runtime(
             group,
             num_bytes,
             num_cpu_timeout_secs,
-            udma=True,
+            udma=not rdma,
             rank=rank,
             world_size=world_size,
             bootstrap=bootstrap,
             combine_only=combine_only,
-            use_1g_huge_pages=use_1g_huge_pages,
+            use_1g_huge_pages=huge_pages,
             debug_collectives=debug_collectives,
         )
-        initialize_api_statistics()
 
     def __del__(self):
         warn_unclosed(self)
@@ -400,7 +412,7 @@ class ElasticBuffer:
         pinned.copy_(source)
         return pinned.to(device=device, non_blocking=True)
 
-    def _low_latency_plan(self, x, topk_idx, topk_weights, num_experts, capacity):
+    def _low_latency_plan(self, x, topk_idx, topk_weights, num_experts, capacity, smooth=None):
         """Check only Host metadata before selecting LL; never read routes."""
         import torch
 
@@ -411,12 +423,12 @@ class ElasticBuffer:
         b, h = hidden.shape
         if (
             type(capacity) is not int
-            or not b <= capacity <= 256
+            or not b <= capacity <= (512 if runtime.ll_backend == "rdma" and runtime.world_size == 16 else 256)
             or runtime.world_size not in (16, 32, 64, 128, 256)
             or topk_weights is None
         ):
             return None
-        if hidden.dtype not in (torch.bfloat16, torch.float16, torch.float8_e4m3fn):
+        if hidden.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
             return None
         if not isinstance(topk_idx, torch.Tensor) or topk_idx.ndim != 2:
             return None
@@ -425,6 +437,18 @@ class ElasticBuffer:
             return None
         if (self.hidden and h != self.hidden) or (self.num_topk and k != self.num_topk):
             return None
+        if smooth is not None:
+            # EP16 Group4 quantizes once per token with a replicated [1,H] table.
+            if hidden.dtype != torch.bfloat16 or scales is not None or runtime.world_size != 16:
+                return None
+            if (
+                not isinstance(smooth, torch.Tensor)
+                or smooth.dtype != torch.float32
+                or tuple(smooth.shape) != (1, h)
+                or not smooth.is_contiguous()
+                or smooth.device != hidden.device
+            ):
+                return None
         if hidden.dtype == torch.float8_e4m3fn:
             if (
                 not isinstance(scales, torch.Tensor)
@@ -449,14 +473,21 @@ class ElasticBuffer:
         if scales is not None and not scales.is_contiguous():
             return None
         return require_native("ElasticBuffer.dispatch").low_latency_layout(
-            runtime.world_size, b, h, k, num_experts, str(hidden.dtype).removeprefix("torch.")
+            runtime.world_size,
+            capacity,
+            h,
+            k,
+            num_experts,
+            str(hidden.dtype).removeprefix("torch."),
+            smooth is not None,
         )
 
     def _dispatch_low_latency(
-        self, x, topk_idx, topk_weights, num_experts, capacity, do_handle_copy, do_cpu_sync, plan
+        self, x, topk_idx, topk_weights, num_experts, capacity, do_handle_copy, do_cpu_sync, plan, smooth=None
     ):
         import torch
         from ...utils.event import EventHandle, EventOverlap
+        from ...utils.ll_reference_profile import attach
 
         runtime = runtime_of(self)
         native, npu = require_native("ElasticBuffer.dispatch"), npu_api()
@@ -464,18 +495,26 @@ class ElasticBuffer:
         b, h = hidden.shape
         k = topk_idx.shape[1]
         dtype = str(hidden.dtype).removeprefix("torch.")
+        smooth_int8 = smooth is not None
+        ep16 = runtime.ll_backend == "rdma" and runtime.world_size == 16
         with runtime.notify_lock:
             if runtime.notify_failed:
                 raise RuntimeError("A previous communication launch failed; restart the distributed job")
+            if runtime.ll_backend == "rdma" and runtime.world_size == 16:
+                runtime.prepare_low_latency_dispatch(h, k, num_experts, capacity, dtype, smooth_int8)
             producer = EventHandle()
             with npu.stream(runtime.stream):
                 producer.current_stream_wait()
                 indices = topk_idx.clone() if do_handle_copy else topk_idx
-                for value in (hidden, topk_idx, indices, topk_weights, scales):
+                for value in (hidden, topk_idx, indices, topk_weights, scales, smooth):
                     if value is not None:
                         value.record_stream(runtime.stream)
                 # Every allocation is kept alive on error after the first collective.
-                retained = (hidden, indices, topk_weights) + (() if scales is None else (scales,))
+                retained = (
+                    (hidden, indices, topk_weights)
+                    + (() if scales is None else (scales,))
+                    + (() if smooth is None else (smooth,))
+                )
                 runtime.notify_inflight = retained
                 try:
                     rows = self._notify_low_latency(indices, num_experts) if do_cpu_sync is not False else None
@@ -487,41 +526,49 @@ class ElasticBuffer:
                         runtime.low_latency_comm_args = self._upload_low_latency(
                             native.low_latency_comm_args(runtime.native), hidden.device
                         )
+                    if smooth_int8:
+                        output, output_scales = (
+                            torch.empty((output_rows, h), dtype=torch.int8, device=hidden.device),
+                            torch.empty((output_rows, 1), dtype=torch.float32, device=hidden.device),
+                        )
+                    else:
+                        output = torch.empty((output_rows, h), dtype=hidden.dtype, device=hidden.device)
+                        output_scales = (
+                            torch.empty((output_rows, (h + 127) // 128), dtype=scales.dtype, device=hidden.device)
+                            if scales is not None
+                            else None
+                        )
                     tensors = {
                         "input": hidden,
                         "indices": indices.to(torch.int32),
                         "weights": topk_weights,
                         "scales": scales,
-                        "output": torch.empty((output_rows, h), dtype=hidden.dtype, device=hidden.device),
-                        "output_scales": torch.empty(
-                            (output_rows, (h + 127) // 128), dtype=scales.dtype, device=hidden.device
-                        )
-                        if scales is not None
-                        else None,
+                        "output": output,
+                        "output_scales": output_scales,
                         "expert_recv_counts": torch.empty(
                             (num_experts // runtime.world_size,), dtype=torch.int64, device=hidden.device
                         ),
                         "send_counts": torch.empty((num_experts,), dtype=torch.int32, device=hidden.device),
-                        "token_type": torch.empty((c,), dtype=torch.int32, device=hidden.device),
                         "destination_index": torch.empty((c, 3), dtype=torch.int32, device=hidden.device),
-                        "relay_read_index": torch.empty((c, k, 2), dtype=torch.int32, device=hidden.device),
-                        "source_mask": torch.empty((b,), dtype=torch.int32, device=hidden.device),
-                        "source_weights": torch.empty((b, k), dtype=torch.float32, device=hidden.device),
                         "comm_args": runtime.low_latency_comm_args,
-                        "tiling": self._upload_low_latency(
-                            native.low_latency_dispatch_tiling(
-                                runtime.world_size, b, h, k, num_experts, dtype, capacity
-                            ),
-                            hidden.device,
-                        ),
                     }
+                    if ep16:
+                        # The paired source can be larger than this rank's B.
+                        tensors["pair8_plan"] = torch.empty((2, capacity, 16), dtype=torch.int32, device=hidden.device)
+                        tensors["num_tokens_per_rank"] = torch.empty((16,), dtype=torch.int32, device=hidden.device)
+                    else:
+                        tensors.update(
+                            token_type=torch.empty((c,), dtype=torch.int32, device=hidden.device),
+                            relay_read_index=torch.empty((c, k, 2), dtype=torch.int32, device=hidden.device),
+                            source_mask=torch.empty((capacity,), dtype=torch.int32, device=hidden.device),
+                            source_weights=torch.empty((capacity, k), dtype=torch.float32, device=hidden.device),
+                        )
+                    attach(self, tensors, "dispatch")
                     retained += tuple(value for value in tensors.values() if value is not None)
                     runtime.notify_inflight = retained
                     for value in retained:
                         value.record_stream(runtime.stream)
-                    record_native(
-                        "low_latency_dispatch",
-                        native.dispatch_low_latency,
+                    native.dispatch_low_latency(
                         runtime.native,
                         tensors,
                         b,
@@ -529,7 +576,9 @@ class ElasticBuffer:
                         k,
                         num_experts,
                         output_rows,
+                        capacity,
                         dtype,
+                        smooth,
                         runtime.stream.npu_stream,
                     )
                     result = EPHandle(
@@ -551,17 +600,23 @@ class ElasticBuffer:
                         None,
                         is_low_latency=True,
                     )
-                    result.token_type = tensors["token_type"]
                     result.destination_index = tensors["destination_index"]
-                    result.relay_read_index = tensors["relay_read_index"]
-                    result.source_mask = tensors["source_mask"]
-                    result.source_weights = tensors["source_weights"]
+                    if ep16:
+                        result._put_route_tag = native.low_latency_pair8_tag
+                        result.pair8_plan = tensors["pair8_plan"]
+                        result.num_tokens_per_rank = tensors["num_tokens_per_rank"]
+                    else:
+                        if runtime.ll_backend == "rdma":
+                            result._put_route_tag = getattr(native, "low_latency_put_route_tag", None)
+                        for name in ("token_type", "relay_read_index", "source_mask", "source_weights"):
+                            setattr(result, name, tensors[name])
                     result.send_counts = tensors["send_counts"]
                     # Expert counts remain kernel scratch; handle count tensors stay None.
                     result.metadata_only = False
                     result._buffer_token = self._handle_token
                     result.rank, result.world_size = runtime.rank, runtime.world_size
                     result.num_tokens, result.num_topk, result.hidden = b, k, h
+                    result.smooth_int8 = smooth_int8
                     out, out_scales = tensors["output"], tensors["output_scales"]
                     if rows is not None:
                         out = out.narrow(0, 0, rows)
@@ -571,9 +626,9 @@ class ElasticBuffer:
                 except Exception:
                     runtime.notify_failed = True
                     raise
-            event.current_stream_wait(release_handle=True)
+            event.current_stream_wait()
             runtime.notify_inflight = None
-            return (out, out_scales) if scales is not None else out, None, None, result, event
+            return (out, out_scales) if out_scales is not None else out, None, None, result, event
 
     def _combine_low_latency(
         self,
@@ -593,6 +648,22 @@ class ElasticBuffer:
 
         runtime = runtime_of(self)
         runtime.ensure_alive()
+        if runtime.ll_backend == "rdma":
+            from ..ubx.elastic import combine
+
+            return combine(
+                self,
+                x,
+                handle,
+                topk_weights,
+                bias,
+                num_compute_units,
+                num_qps,
+                previous_event,
+                previous_event_before_epilogue,
+                async_with_compute_stream,
+                allocate_on_comm_stream,
+            )
         if handle._buffer_token is not self._handle_token or handle.metadata_only:
             raise ValueError("LL handle must come from this buffer's payload dispatch")
         if topk_weights is not None or bias is not None:
@@ -648,15 +719,14 @@ class ElasticBuffer:
                     value.record_stream(runtime.stream)
                 runtime.notify_inflight = retained
                 try:
-                    record_native(
-                        "low_latency_combine",
-                        native.combine_low_latency,
+                    native.combine_low_latency(
                         runtime.native,
                         tensors,
                         b,
                         h,
                         k,
                         e,
+                        handle.num_max_tokens_per_rank,
                         dtype,
                         runtime.stream.npu_stream,
                     )
@@ -664,7 +734,7 @@ class ElasticBuffer:
                 except Exception:
                     runtime.notify_failed = True
                     raise
-            event.current_stream_wait(release_handle=True)
+            event.current_stream_wait()
             runtime.notify_inflight = None
             return tensors["output"], None, event
 
@@ -689,6 +759,7 @@ class ElasticBuffer:
         do_expand: Optional[bool] = None,
         do_zero_padding: bool = False,
         use_aligned_col_major_sf: bool = False,
+        smooth: Optional[torch.Tensor] = None,
     ) -> Tuple[
         Optional[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]],
         Optional[torch.Tensor],
@@ -698,9 +769,20 @@ class ElasticBuffer:
     ]:
         """Return (expanded_x, None, expanded_weights, handle, event).
 
-        Supports H <= 7168: BF16 (H divisible by 16) or FP8 E4M3FN (H divisible by 128,
-        with FP32 [T,H/128] scales),
-        Fresh calls with resolved num_max_tokens_per_rank <= 256 prefer LL;
+        EP16 RoCE prequantized FP8 uses Group4 Dispatch with K1..8, E16..1024
+        divisible by 16, and B1..512 on 56 AIV. Hidden sizes are bounded by actual
+        UB/SHMEM capacity and require 32-element alignment.
+        BF16 input with `smooth` uses shared Smooth INT8 Group4 directly, with the
+        same native layout limits. Every EP16 configuration retains per-expert
+        row identities and Pair8 source/relay plans, including zero-padded weights
+        when K<8.
+        EP16 returns a full contiguous Pair8 plan with physical pitch M and
+        NPU-resident `num_tokens_per_rank: int32[16]` in logical rank
+        order. Dispatch never reads these counts on the Host.
+        Unsupported EP16 RoCE configurations raise before payload launch.
+        Other backends retain H <= 7168: BF16 (H divisible by 16) or FP8
+        (H divisible by 128, with FP32 [T,H/128] scales),
+        Fresh calls prefer LL up to capacity 512 on EP16 RoCE and 256 elsewhere;
         unsupported LL options use HT only before payload launch. HT supports
         fresh/cached expanded routing with expert_alignment=1, num_qps=0/2,
         and num_compute_units=0/32 for BF16 or 0/64 for FP8. These hints do
@@ -716,7 +798,13 @@ class ElasticBuffer:
         LL returns no expanded weights: its combine applies the saved weights
         internally, so expert output must not be preweighted. With CPU sync
         and an existing EP group LL returns exact R rows; otherwise it returns
-        P*M*min(K,E/P) capacity rows. Default M resolution is unchanged.
+        P*M*min(K,E/P) capacity rows. EP16 LL retains the first resolved M
+        when the constructor has no token bound; later BS changes reuse it.
+        `smooth` enables low-latency smooth INT8 dispatch for BF16 input: the
+        expanded output becomes int8 with one FP32 dequant scale per row. A
+        `[1, H]` FP32 table is shared by every expert (one quantized payload per
+        token). EP16 Group4 requires every rank to supply the
+        same smooth values.
         """
         require_native("ElasticBuffer.dispatch")
         import torch
@@ -729,11 +817,13 @@ class ElasticBuffer:
             raise ValueError("Dispatch requires combine_only=False when constructing ElasticBuffer")
         if issubclass(type(handle), EPHandle) and handle.is_low_latency:
             raise NotImplementedError("Cached dispatch is not supported for LL handles")
+        if smooth is not None and handle is not None:
+            raise NotImplementedError("Smooth INT8 dispatch does not support cached handles")
         if handle is None:
             hidden = x[0] if isinstance(x, tuple) and len(x) == 2 else x
             if isinstance(hidden, torch.Tensor) and hidden.ndim == 2:
                 capacity = (
-                    (self.num_max_tokens_per_rank or hidden.shape[0])
+                    (self.num_max_tokens_per_rank or runtime.low_latency_dispatch_capacity or hidden.shape[0])
                     if num_max_tokens_per_rank is None
                     else num_max_tokens_per_rank
                 )
@@ -742,6 +832,7 @@ class ElasticBuffer:
                 )
                 ll_options = (
                     within_bound
+                    and (hidden.shape[0] > 0 or (runtime.ll_backend == "rdma" and runtime.world_size == 16))
                     and type(do_handle_copy) is bool
                     and (do_cpu_sync is None or type(do_cpu_sync) is bool)
                     and (do_expand is None or do_expand is True)
@@ -758,7 +849,11 @@ class ElasticBuffer:
                     and do_zero_padding is False
                     and use_aligned_col_major_sf is False
                 )
-                plan = self._low_latency_plan(x, topk_idx, topk_weights, num_experts, capacity) if ll_options else None
+                plan = (
+                    self._low_latency_plan(x, topk_idx, topk_weights, num_experts, capacity, smooth)
+                    if ll_options
+                    else None
+                )
                 if plan is not None:
                     if runtime.capacity != 8 << 30:
                         raise ValueError(
@@ -766,8 +861,15 @@ class ElasticBuffer:
                             f"got {runtime.capacity} bytes for EP{runtime.world_size}"
                         )
                     return self._dispatch_low_latency(
-                        x, topk_idx, topk_weights, num_experts, capacity, do_handle_copy, do_cpu_sync, plan
+                        x, topk_idx, topk_weights, num_experts, capacity, do_handle_copy, do_cpu_sync, plan, smooth
                     )
+                if smooth is not None:
+                    raise NotImplementedError(
+                        "Smooth INT8 dispatch requires the low-latency path and a BF16 [1, H] "
+                        "FP32 smooth table"
+                    )
+        if runtime.ll_backend == "rdma" and runtime.world_size == 16:
+            raise NotImplementedError("EP16 RoCE Dispatch requires a supported low-latency configuration")
         with runtime.notify_lock:
             error, signature = None, []
             try:
@@ -1004,9 +1106,7 @@ class ElasticBuffer:
                 with npu.stream(runtime.stream):
                     if diagnostics is not None:
                         tensors["kernel_timing"] = diagnostics.get("kernel_timing", True)
-                    device_times = record_native(
-                        "internode_dispatch",
-                        native.dispatch,
+                    device_times = native.dispatch(
                         runtime.native,
                         tensors,
                         tokens,
@@ -1047,7 +1147,7 @@ class ElasticBuffer:
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], EventOverlap]:
         """Combine expert rows using the backend recorded by the dispatch handle.
 
-        LL applies handle.source_weights internally to unweighted BF16/FP16
+        LL applies the routing weights retained by Dispatch to unweighted BF16/FP16
         expert results. HT sums BF16 expert results without implicit weighting.
         Both return (output, None, event) and keep the handle reusable. No
         backend fallback is performed by combine.
@@ -1287,9 +1387,7 @@ class ElasticBuffer:
             runtime.notify_inflight = retained
             try:
                 with npu.stream(runtime.stream):
-                    record_native(
-                        "internode_combine",
-                        native.combine,
+                    native.combine(
                         runtime.native,
                         tensors,
                         tokens,

@@ -4,30 +4,23 @@ from __future__ import annotations
 
 import os
 import warnings
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from threading import RLock
 from typing import Any, List, Optional, Tuple, Union
 
 from deep_ep._backend_lock import LOCK as _BOOTSTRAP_LOCK
-from deep_ep.utils.api_statistics import initialize_api_statistics, record_native
-
-from deep_ep.errors import NotifyWaitAborted
 
 from ._native import get_native_class, load_native_module
-from ._lifecycle import BufferLifecycle, exclusive, raise_if_notify_aborted, remember_init
 from .config import Config, _MAX_NUM_AIV
 from .event import EventHandle, EventOverlap
-from deep_ep.token_layout import PermuteHandle
+from .expand import ExpandHandle
 from .resources import Handle, Slot, SlotState
 from .udma_policy import resolve_udma_policy, validate_manual_config
 
 
 _ORPHANED_NATIVE_RESOURCES: list[tuple[Any, ...]] = []
-_COMMUNICATION_STREAMS: dict[tuple[int, int], Any] = {}
-_COMMUNICATION_STREAM_LOCK = RLock()
 _MAX_SHMEM_INTRANODE_RANKS = 1024
 _SUPPORTED_TRANSPORTS = frozenset(("auto", "mte", "roce", "sdma", "udma"))
-_NO_TRACE = nullcontext()
 
 
 class _V1Handle(tuple):
@@ -44,7 +37,7 @@ def _is_blackwell() -> bool:
     return False
 
 
-class Buffer(BufferLifecycle):
+class Buffer:
     """Own one CANN SHMEM communication session and symmetric workspace.
 
     UDMA defaults to automatic peer/rank host tuning. Core counts
@@ -54,14 +47,14 @@ class Buffer(BufferLifecycle):
     ``num_bytes`` is the usable communication-workspace capacity. The native
     runtime maps it into one CANN SHMEM heap together with its metadata.
     ``transport`` selects the CANN SHMEM data-operation engine; ``auto`` uses
-    MTE. ``udma`` enables both MTE and UDMA resources and selects the UDMA
-    dispatch kernel; other transports keep the MTE dispatch kernel.
+    MTE. ``udma`` enables both MTE and UDMA resources and selects the URMA V1
+    dispatch kernel; other transports keep the UBMEM V1 dispatch kernel.
     ``udma_schedule="peer"`` retains the peer-owned UDMA scheduler. Experimental
     ``"token"`` assigns input channels/return rows to half the AIVs (at most 32),
     each with its own QP to all peers. All ranks must select the same schedule
     and launch configuration; changing schedule requires a new Buffer.
     ``udma_dispatch_peer_order`` and ``udma_combine_peer_order`` select immutable
-    ``rank`` traversal in peer mode.
+    ``rank`` (default), ``group``, ``group_staggered`` or ``group_round_robin`` traversal in peer mode.
     Group orders require ``udma_ranks_per_group``, a positive divisor of EP size;
     groups are contiguous EP-local ranks, not automatically discovered servers.
     ``use_1g_huge_pages`` registers the workspace as one caller-owned CANN VMM
@@ -79,17 +72,6 @@ class Buffer(BufferLifecycle):
     # asks the backend to select the platform default explicitly.
     num_sms: int = 32
 
-    @property
-    def shmem_init_timeout_secs(self) -> int:
-        """SHMEM initialization and bootstrap timeout in seconds (read-only)."""
-        return self._shmem_init_timeout_secs
-
-    @property
-    def combine_notify(self) -> bool:
-        """Whether this Buffer requests a separate combine rendezvous (read-only)."""
-        return self._combine_notify
-
-    @remember_init
     def __init__(
         self,
         group: Any,
@@ -114,16 +96,9 @@ class Buffer(BufferLifecycle):
         udma_qps_per_worker: Optional[int] = None,
         udma_auto_policy: bool = True,
         use_1g_huge_pages: bool = False,
-        shmem_init_timeout_secs: int = 600,
-        combine_notify: bool = False,
         shmem_ip_port: Optional[str] = None,
         num_max_tokens_per_rank: Optional[int] = None,
     ) -> None:
-        _validate_shmem_init_timeout(shmem_init_timeout_secs)
-        self._shmem_init_timeout_secs = shmem_init_timeout_secs
-        if type(combine_notify) is not bool:
-            raise TypeError("combine_notify must be a bool")
-        self._combine_notify = combine_notify
         if _is_capturing():
             raise RuntimeError("construct Buffer outside NPU graph capture")
         if num_max_tokens_per_rank is not None:
@@ -151,8 +126,7 @@ class Buffer(BufferLifecycle):
         if self._udma_auto_policy is not None:
             udma_schedule = "peer"
             udma_dispatch_peer_order = udma_combine_peer_order = "rank"
-            udma_ranks_per_group = self._udma_auto_policy.ranks_per_group
-            udma_peers_per_group_per_worker = None
+            udma_ranks_per_group = udma_peers_per_group_per_worker = None
             udma_workers_per_peer = self._udma_auto_policy.workers_per_peer
             udma_qps_per_worker = self._udma_auto_policy.qps_per_worker
         else:
@@ -220,11 +194,6 @@ class Buffer(BufferLifecycle):
         self._lock = RLock()
         self._destroyed = False
         self._failed_event_tensors: Optional[Tuple[Any, ...]] = None
-        self._kernel_trace = None
-        self._trace_session = None
-        from ...utils.kernel_trace import _recorder_enabled, attach_trace_session
-
-        trace_enabled = resolved_transport == "udma" and _recorder_enabled()
         native_type = get_native_class("BufferRuntime")
         with _BOOTSTRAP_LOCK:
             unique_id, bootstrap_key = _prepare_shmem_bootstrap(
@@ -239,9 +208,6 @@ class Buffer(BufferLifecycle):
                 num_max_tokens_per_rank,
                 udma_schedule,
                 peer_options,
-                combine_notify=combine_notify,
-                shmem_init_timeout_secs=shmem_init_timeout_secs,
-                trace_enabled=trace_enabled,
                 **(
                     {"udma_auto_options": self._udma_auto_policy.signature()}
                     if self._udma_auto_policy is not None
@@ -260,27 +226,15 @@ class Buffer(BufferLifecycle):
                 bootstrap_key,
                 True,  # V1 requests shared Jetty when the resolved transport is UDMA.
                 udma_schedule == "token",
-                # Older manual options omit trailing defaults. Fill them before
-                # appending the resource flag so it cannot become a QP count.
-                *(peer_options + (0, 0, 0, 0, 1, 1)[len(peer_options) :]),
-                self._udma_auto_policy is not None,
-                self._udma_auto_policy.reservation_spec() if self._udma_auto_policy is not None else "",
-                combine_notify,
-                False,  # V1 does not fuse layout/notify.
-                shmem_init_timeout_secs,
+                *peer_options,
             )
             mapping_check = getattr(self, "_validate_native_mappings", None)
             if mapping_check is not None:
                 mapping_check(comm if comm is not None else resolved_group)
-            # Slot/generation tracks one layout -> dispatch -> combine session.
-            # The native runtime owns the symmetric workspace itself.
-            self._slot = Slot(0, owner=self, native_resources=self._native)
-            self._communication_stream = get_global_comm_stream()
-            if trace_enabled:
-                self._kernel_trace, self._trace_session = attach_trace_session(
-                    load_native_module(), resolved_group, rank, resolved_num_ranks, _bootstrap_all_gather, comm=comm
-                )
-        initialize_api_statistics()
+        # Slot/generation tracks one future layout -> dispatch -> combine
+        # session. The native runtime owns the symmetric workspace itself.
+        self._slot = Slot(0, owner=self, native_resources=self._native)
+        self._communication_stream = _create_communication_stream()
 
     @property
     def udma_auto_policy(self):
@@ -385,25 +339,15 @@ class Buffer(BufferLifecycle):
         handle.validate(self)
 
     def barrier(self) -> None:
-        self._ensure_alive(allow_aborted=True)
+        self._ensure_alive()
         self._native.barrier()
 
-    def _release_local_references(self) -> None:
-        self._slot._discard()
-        self._failed_event_tensors = None
-
-    def _destroy_for_reinitialize(self) -> None:
-        self.destroy()
-
-    @exclusive
     def destroy(self) -> None:
         """Free the communication workspace when no operation is active."""
 
         if _is_capturing():
             raise RuntimeError("destroy Buffer outside NPU graph capture")
         with _BOOTSTRAP_LOCK, self._lock:
-            if self._local_abort_incomplete():
-                raise RuntimeError("Cannot collectively destroy a Buffer with incomplete local abort")
             if self._destroyed:
                 return
             if self._slot.state is not SlotState.FREE:
@@ -413,24 +357,10 @@ class Buffer(BufferLifecycle):
             # Device work enqueued on the communication stream must finish
             # before its SHMEM queues and symmetric allocations are released.
             self._communication_stream.synchronize()
-            try:
-                self._detach_trace(synchronized=True)
-            finally:
-                self._native.destroy()
-                self._destroyed = True
-                self._failed_event_tensors = None
-                self._communication_stream = None
-
-    def _detach_trace(self, *, synchronized=False) -> None:
-        identity = getattr(self, "_kernel_trace", None)
-        session = getattr(self, "_trace_session", None)
-        if identity is None and session is None:
-            return
-        from ...utils.kernel_trace import detach_trace_session
-
-        self._kernel_trace = None
-        self._trace_session = None
-        detach_trace_session(identity, session, synchronized=synchronized)
+            self._native.destroy()
+            self._destroyed = True
+            self._failed_event_tensors = None
+            self._communication_stream = None
 
     @staticmethod
     def is_sm90_compiled() -> bool:
@@ -452,8 +382,6 @@ class Buffer(BufferLifecycle):
             raise TypeError("new_num_sms must be an integer")
         if new_num_sms < 0:
             raise ValueError("new_num_sms must be greater than or equal to zero")
-        if 0 < new_num_sms < 8:
-            raise ValueError("communication num_sms must be at least 8 (or zero for default)")
         if new_num_sms % 2:
             raise ValueError("new_num_sms must be even")
         if new_num_sms > _MAX_NUM_AIV:
@@ -463,7 +391,7 @@ class Buffer(BufferLifecycle):
     def get_comm_stream(self) -> Any:
         """Return the internal NPU communication stream."""
 
-        self._ensure_alive(allow_aborted=True)
+        self._ensure_alive()
         return self._communication_stream
 
     def _finish_comm_event(self, async_finish: bool, extra_tensors: Tuple[Any, ...]) -> EventOverlap:
@@ -502,13 +430,7 @@ class Buffer(BufferLifecycle):
                 num_tokens_per_rdma_rank,
                 num_tokens_per_expert,
                 is_token_in_rank,
-            ) = record_native(
-                "get_dispatch_layout",
-                self._native.get_dispatch_layout,
-                topk_idx,
-                num_experts,
-                allocation_stream_id,
-            )
+            ) = self._native.get_dispatch_layout(topk_idx, num_experts, allocation_stream_id)
         _record_recv_outputs_on_current_stream(
             num_tokens_per_rank,
             num_tokens_per_rdma_rank,
@@ -560,25 +482,25 @@ class Buffer(BufferLifecycle):
     ]:
         """Dispatch tokens with the DeepEP V1 Python signature.
 
-        Fresh and cached dispatch return independently owned GM tensors.
-        Both values of the legacy zero_copy argument use the same dispatch path.
-        UDMA writes payloads directly into the output tensors.
+        Payload outputs own independent GM storage by default, including in
+        cached mode. With zero_copy=True they instead alias this Buffer's
+        symmetric workspace: consume or materialize them before the next
+        dispatch/combine, and keep this Buffer alive while using the views.
         Non-cached fixed output requires num_worst_tokens == group_size * C,
         where C is num_max_tokens_per_rank (or local T with the equal-T default).
         A smaller bound is rejected before any communication is launched.
         """
 
         self._ensure_alive()
-        if not isinstance(zero_copy, bool):
-            raise TypeError("zero_copy must be a bool")
         _validate_operation_flags(async_finish, allocate_on_comm_stream)
         allocation_stream_id = _get_allocation_stream_id(allocate_on_comm_stream)
+        if not isinstance(zero_copy, bool):
+            raise TypeError("zero_copy must be a bool")
         _validate_previous_event(previous_event)
         x_tensor, x_scales = _split_x_and_scales(x)
         if self.num_max_tokens_per_rank is not None and x_tensor.size(0) > self.num_max_tokens_per_rank:
             raise ValueError("local token count exceeds num_max_tokens_per_rank")
-        capturing = _is_capturing()
-        if capturing and handle is None and num_worst_tokens <= 0:
+        if _is_capturing() and handle is None and num_worst_tokens <= 0:
             raise RuntimeError("NPU graph dispatch requires num_worst_tokens > 0 (no CPU count readback)")
         if handle is None and num_worst_tokens > 0:
             capacity = self.num_max_tokens_per_rank if self.num_max_tokens_per_rank is not None else x_tensor.size(0)
@@ -593,20 +515,7 @@ class Buffer(BufferLifecycle):
         elif config is None:
             config = self.get_dispatch_config(self.group_size)
         num_aiv, nvl_send, nvl_recv = _config_to_native_args(config)
-        launch_policy = (
-            self._udma_auto_policy.for_launch(
-                num_aiv,
-                int(x_tensor.size(1)) * x_tensor.element_size(),
-                "dispatch",
-                element_bytes=x_tensor.element_size(),
-                v2=False,
-            )
-            if self._udma_auto_policy is not None
-            else None
-        )
         del num_tokens_per_rdma_rank
-        trace_session = getattr(self, "_trace_session", None)
-        trace_call = _NO_TRACE
 
         if handle is not None:
             if isinstance(handle, _V1Handle) and handle._buffer_owner is not self:
@@ -622,63 +531,44 @@ class Buffer(BufferLifecycle):
                 _send_head,
             ) = _unpack_v1_handle(handle)
             num_recv_tokens = int(recv_src_idx.size(0))
-            if trace_session is not None and not capturing:
-                trace_handle = handle if isinstance(handle, _V1Handle) else None
-                num_tokens = x_tensor.size(0)
-                trace_call = trace_session.call_shape(
-                    "dispatch",
+            with _use_comm_stream_after_dependency(self._communication_stream, previous_event):
+                (
+                    recv_x,
+                    recv_x_scales,
+                    _recv_topk_idx,
+                    _recv_topk_weights,
+                    _num_recv_tokens_per_expert_list,
+                    _rank_prefix_matrix,
+                    _channel_prefix_matrix,
+                    _recv_channel_prefix_matrix,
+                    _recv_src_idx,
+                    _send_head,
+                    dispatch_plan,
+                ) = self._native.intranode_dispatch_with_plan(
                     x_tensor,
-                    num_tokens=num_tokens,
-                    num_experts=getattr(trace_handle, "_trace_num_experts", None),
-                    topk=getattr(trace_handle, "_trace_topk", None),
-                    handle=trace_handle,
-                    cached=True,
-                    capacity=self.num_max_tokens_per_rank or num_tokens,
+                    x_scales,
+                    None,
+                    None,
+                    None,
+                    is_token_in_rank_from_handle,
+                    None,
+                    num_recv_tokens,
+                    rank_prefix_matrix,
+                    channel_prefix_matrix,
+                    expert_alignment,
+                    num_worst_tokens,
+                    num_aiv,
+                    nvl_send,
+                    nvl_recv,
+                    zero_copy,
+                    allocation_stream_id,
+                    self.num_max_tokens_per_rank,
+                    config.udma_peers_per_worker,
+                    config.udma_wqes_per_visit,
+                    getattr(handle, "_dispatch_plan", None),
                 )
-            with _use_comm_stream_after_dependency(self._communication_stream, previous_event), trace_call:
-                try:
-                    (
-                        recv_x,
-                        recv_x_scales,
-                        _recv_topk_idx,
-                        _recv_topk_weights,
-                        _num_recv_tokens_per_expert_list,
-                        _rank_prefix_matrix,
-                        _channel_prefix_matrix,
-                        _recv_channel_prefix_matrix,
-                        _recv_src_idx,
-                        _send_head,
-                        dispatch_plan,
-                    ) = record_native(
-                        "intranode_dispatch",
-                        self._native.intranode_dispatch_with_plan,
-                        x_tensor,
-                        x_scales,
-                        None,
-                        None,
-                        None,
-                        is_token_in_rank_from_handle,
-                        None,
-                        num_recv_tokens,
-                        rank_prefix_matrix,
-                        channel_prefix_matrix,
-                        expert_alignment,
-                        num_worst_tokens,
-                        num_aiv,
-                        nvl_send,
-                        nvl_recv,
-                        False,  # Reserved in the native dispatch schema.
-                        allocation_stream_id,
-                        self.num_max_tokens_per_rank,
-                        config.udma_peers_per_worker,
-                        config.udma_wqes_per_visit,
-                        getattr(handle, "_dispatch_plan", None),
-                        launch_policy.native_plan() if launch_policy else [],
-                    )
-                except Exception as exc:
-                    raise_if_notify_aborted(self, exc)
-                    raise
-            _record_recv_outputs_on_current_stream(recv_x, recv_x_scales)
+            if not zero_copy:
+                _record_recv_outputs_on_current_stream(recv_x, recv_x_scales)
             plan_refs = () if dispatch_plan is None else (dispatch_plan,)
             if plan_refs:
                 _record_recv_outputs_on_current_stream(*plan_refs)
@@ -698,65 +588,43 @@ class Buffer(BufferLifecycle):
             raise ValueError("is_token_in_rank is required for non-cached dispatch")
         if num_tokens_per_expert is None:
             raise ValueError("num_tokens_per_expert is required for non-cached dispatch")
-        if trace_session is not None and not capturing:
-            num_tokens = x_tensor.size(0)
-            trace_num_experts = num_tokens_per_expert.numel()
-            trace_topk = topk_idx.size(1) if getattr(topk_idx, "ndim", None) == 2 else None
-            trace_call = trace_session.call_shape(
-                "dispatch",
+        with _use_comm_stream_after_dependency(self._communication_stream, previous_event):
+            (
+                recv_x,
+                recv_x_scales,
+                recv_topk_idx,
+                recv_topk_weights,
+                num_recv_tokens_per_expert_list,
+                rank_prefix_matrix,
+                channel_prefix_matrix,
+                recv_channel_prefix_matrix,
+                recv_src_idx,
+                send_head,
+                dispatch_plan,
+            ) = self._native.intranode_dispatch_with_plan(
                 x_tensor,
-                num_tokens=num_tokens,
-                num_experts=trace_num_experts,
-                topk=trace_topk,
-                capacity=self.num_max_tokens_per_rank or num_tokens,
+                x_scales,
+                topk_idx,
+                topk_weights,
+                num_tokens_per_rank,
+                is_token_in_rank,
+                num_tokens_per_expert,
+                0,
+                None,
+                None,
+                expert_alignment,
+                num_worst_tokens,
+                num_aiv,
+                nvl_send,
+                nvl_recv,
+                zero_copy,
+                allocation_stream_id,
+                self.num_max_tokens_per_rank,
+                config.udma_peers_per_worker,
+                config.udma_wqes_per_visit,
             )
-        with (
-            _use_comm_stream_after_dependency(self._communication_stream, previous_event),
-            trace_call as trace_metadata,
-        ):
-            try:
-                (
-                    recv_x,
-                    recv_x_scales,
-                    recv_topk_idx,
-                    recv_topk_weights,
-                    num_recv_tokens_per_expert_list,
-                    rank_prefix_matrix,
-                    channel_prefix_matrix,
-                    recv_channel_prefix_matrix,
-                    recv_src_idx,
-                    send_head,
-                    dispatch_plan,
-                ) = record_native(
-                    "intranode_dispatch",
-                    self._native.intranode_dispatch_with_plan,
-                    x_tensor,
-                    x_scales,
-                    topk_idx,
-                    topk_weights,
-                    num_tokens_per_rank,
-                    is_token_in_rank,
-                    num_tokens_per_expert,
-                    0,
-                    None,
-                    None,
-                    expert_alignment,
-                    num_worst_tokens,
-                    num_aiv,
-                    nvl_send,
-                    nvl_recv,
-                    False,
-                    allocation_stream_id,
-                    self.num_max_tokens_per_rank,
-                    config.udma_peers_per_worker,
-                    config.udma_wqes_per_visit,
-                    None,
-                    launch_policy.native_plan() if launch_policy else [],
-                )
-            except Exception as exc:
-                raise_if_notify_aborted(self, exc)
-                raise
-        _record_recv_outputs_on_current_stream(recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights)
+        if not zero_copy:
+            _record_recv_outputs_on_current_stream(recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights)
         v1_handle = _V1Handle(
             (
                 rank_prefix_matrix,
@@ -769,12 +637,6 @@ class Buffer(BufferLifecycle):
             self,
             dispatch_plan,
         )
-        if trace_metadata is not None:
-            v1_handle._trace_num_experts = trace_num_experts
-            v1_handle._trace_topk = trace_topk
-            v1_handle._trace_handle_id = trace_metadata["handle_id"]
-            if "dispatch_count" in trace_metadata:
-                v1_handle._trace_dispatch_count = trace_metadata["dispatch_count"]
         plan_refs = () if dispatch_plan is None else (dispatch_plan,)
         _record_recv_outputs_on_current_stream(*v1_handle, *plan_refs)
         event = self._finish_comm_event(
@@ -823,16 +685,6 @@ class Buffer(BufferLifecycle):
         elif config is None:
             config = self.get_combine_config(self.group_size)
         num_aiv, nvl_send, nvl_recv = _config_to_native_args(config)
-        launch_policy = (
-            self._udma_auto_policy.for_launch(
-                num_aiv,
-                int(x.size(1)) * x.element_size(),
-                "weighted" if topk_weights is not None else "combine",
-                v2=False,
-            )
-            if self._udma_auto_policy is not None
-            else None
-        )
         if isinstance(handle, _V1Handle) and handle._buffer_owner is not self:
             raise ValueError("V1 handle belongs to a different Buffer")
         (
@@ -845,27 +697,8 @@ class Buffer(BufferLifecycle):
         ) = _unpack_v1_handle(handle)
         bias_0, bias_1 = self._unpack_bias(bias)
 
-        trace_session = getattr(self, "_trace_session", None)
-        trace_call = _NO_TRACE
-        if trace_session is not None and not _is_capturing():
-            trace_handle = handle if isinstance(handle, _V1Handle) else None
-            num_tokens = send_head.size(0)
-            trace_topk = getattr(trace_handle, "_trace_topk", None)
-            if trace_topk is None and getattr(topk_weights, "ndim", None) == 2:
-                trace_topk = topk_weights.size(1)
-            trace_call = trace_session.call_shape(
-                "combine",
-                x,
-                num_tokens=num_tokens,
-                num_experts=getattr(trace_handle, "_trace_num_experts", None),
-                topk=trace_topk,
-                handle=trace_handle,
-                capacity=self.num_max_tokens_per_rank or num_tokens,
-            )
-        with _use_comm_stream_after_dependency(self._communication_stream, previous_event), trace_call:
-            recv_x, recv_topk_weights = record_native(
-                "intranode_combine",
-                self._native.intranode_combine,
+        with _use_comm_stream_after_dependency(self._communication_stream, previous_event):
+            recv_x, recv_topk_weights = self._native.intranode_combine(
                 x,
                 topk_weights,
                 bias_0,
@@ -881,20 +714,19 @@ class Buffer(BufferLifecycle):
                 self.num_max_tokens_per_rank,
                 config.udma_peers_per_worker,
                 config.udma_wqes_per_visit,
-                launch_policy.native_plan() if launch_policy else [],
             )
         _record_recv_outputs_on_current_stream(recv_x, recv_topk_weights)
         event = self._finish_comm_event(async_finish, (recv_x, recv_topk_weights))
         return recv_x, recv_topk_weights, event
 
-    def permute(
+    def expand(
         self,
         x: Union[Any, Tuple[Any, Any]],
         recv_topk_idx: Optional[Any] = None,
         topk_weights: Optional[Any] = None,
         num_tokens_per_expert: Optional[List[int]] = None,
         expert_alignment: Optional[int] = None,
-        handle: Optional[PermuteHandle] = None,
+        handle: Optional[ExpandHandle] = None,
         config: Optional[Config] = None,
         previous_event: Optional[EventOverlap] = None,
         async_finish: bool = False,
@@ -902,41 +734,42 @@ class Buffer(BufferLifecycle):
     ) -> Tuple[
         Union[Any, Tuple[Any, Any]],
         Optional[Any],
-        PermuteHandle,
+        ExpandHandle,
         EventOverlap,
     ]:
-        """Permute rows using all device AIVs unless config explicitly selects cores."""
+        """Expand rank-deduplicated dispatch rows into expert-major rows."""
 
         self._ensure_alive()
         _validate_operation_flags(async_finish, allocate_on_comm_stream)
         allocation_stream_id = _get_allocation_stream_id(allocate_on_comm_stream)
         _validate_previous_event(previous_event)
         x_tensor, x_scales = _split_x_and_scales(x)
-        num_aiv = 0 if config is None else _config_to_native_args(config)[0]
+        config = Config(Buffer.num_sms) if config is None else config
+        num_aiv = _config_to_native_args(config)[0]
 
         if handle is None:
             if recv_topk_idx is None:
-                raise ValueError("recv_topk_idx is required for non-cached permute")
+                raise ValueError("recv_topk_idx is required for non-cached expand")
             if num_tokens_per_expert is None:
-                raise ValueError("num_tokens_per_expert is required for non-cached permute")
+                raise ValueError("num_tokens_per_expert is required for non-cached expand")
             if expert_alignment is None:
                 expert_alignment = 1
-            aligned_counts = _validate_permute_counts(num_tokens_per_expert, expert_alignment)
+            aligned_counts = _validate_expand_counts(num_tokens_per_expert, expert_alignment)
             cached_num_expanded_tokens = 0
             cached_expert_offsets = None
             cached_actual_expert_counts = None
             cached_mapping = None
         else:
-            if not isinstance(handle, PermuteHandle):
-                raise TypeError("handle must be an PermuteHandle")
+            if not isinstance(handle, ExpandHandle):
+                raise TypeError("handle must be an ExpandHandle")
             if int(x_tensor.size(0)) != handle.num_recv_tokens:
-                raise ValueError("cached permute x must match the handle num_recv_tokens")
+                raise ValueError("cached expand x must match the handle num_recv_tokens")
             if recv_topk_idx is not None:
-                raise ValueError("cached permute requires recv_topk_idx=None")
+                raise ValueError("cached expand requires recv_topk_idx=None")
             if num_tokens_per_expert is not None:
-                raise ValueError("cached permute requires num_tokens_per_expert=None")
+                raise ValueError("cached expand requires num_tokens_per_expert=None")
             if expert_alignment is not None and (expert_alignment != handle.expert_alignment):
-                raise ValueError("cached permute expert_alignment must match the handle")
+                raise ValueError("cached expand expert_alignment must match the handle")
             expert_alignment = handle.expert_alignment
             aligned_counts = []
             cached_num_expanded_tokens = handle.num_expanded_tokens
@@ -952,7 +785,7 @@ class Buffer(BufferLifecycle):
                 expert_offsets,
                 actual_expert_counts,
                 recv_to_expanded_idx,
-            ) = self._native.permute(
+            ) = self._native.expand(
                 x_tensor,
                 x_scales,
                 recv_topk_idx,
@@ -968,7 +801,7 @@ class Buffer(BufferLifecycle):
             )
 
         if handle is None:
-            handle = PermuteHandle(
+            handle = ExpandHandle(
                 expert_offsets,
                 actual_expert_counts,
                 recv_to_expanded_idx,
@@ -1008,10 +841,10 @@ class Buffer(BufferLifecycle):
             event,
         )
 
-    def unpermute(
+    def aggregate(
         self,
         x: Any,
-        handle: PermuteHandle,
+        handle: ExpandHandle,
         topk_weights: Optional[Any] = None,
         expanded_values: Optional[Any] = None,
         config: Optional[Config] = None,
@@ -1019,23 +852,20 @@ class Buffer(BufferLifecycle):
         async_finish: bool = False,
         allocate_on_comm_stream: bool = False,
     ) -> Tuple[Any, Optional[Any], EventOverlap]:
-        """Unpermute rows using all device AIVs unless config explicitly selects cores.
-
-        One unweighted contributor is copied bit-for-bit, including signed zero
-        and NaN payloads. Multiple contributors retain ordered FP32 reduction.
-        """
+        """Reduce expert-major rows back to the V1 rank-deduplicated layout."""
 
         self._ensure_alive()
         _validate_operation_flags(async_finish, allocate_on_comm_stream)
         allocation_stream_id = _get_allocation_stream_id(allocate_on_comm_stream)
         _validate_previous_event(previous_event)
-        if not isinstance(handle, PermuteHandle):
-            raise TypeError("handle must be an PermuteHandle")
+        if not isinstance(handle, ExpandHandle):
+            raise TypeError("handle must be an ExpandHandle")
         if int(x.size(0)) != handle.num_expanded_tokens:
-            raise ValueError("unpermute x must match the handle num_expanded_tokens")
-        num_aiv = 0 if config is None else _config_to_native_args(config)[0]
+            raise ValueError("aggregate x must match the handle num_expanded_tokens")
+        config = Config(Buffer.num_sms) if config is None else config
+        num_aiv = _config_to_native_args(config)[0]
         with _use_comm_stream_after_dependency(self._communication_stream, previous_event):
-            aggregated_x, aggregated_values = self._native.unpermute(
+            aggregated_x, aggregated_values = self._native.aggregate(
                 x,
                 topk_weights,
                 expanded_values,
@@ -1095,13 +925,11 @@ class Buffer(BufferLifecycle):
         if slot is not self._slot or slot.owner is not self:
             raise ValueError("Slot belongs to a different Buffer")
 
-    def _ensure_alive(self, *, allow_aborted: bool = False) -> None:
+    def _ensure_alive(self) -> None:
         if self._destroyed:
             raise RuntimeError("Buffer has been destroyed")
         if self._failed_event_tensors is not None:
             raise RuntimeError("Buffer has a failed completion event; call destroy() before replacing it")
-        if not allow_aborted and getattr(self, "_host_wait_aborted", False):
-            raise NotifyWaitAborted("Notify wait was aborted; reinitialize the Buffer before reuse")
 
     def __del__(self) -> None:
         try:
@@ -1136,8 +964,6 @@ class Buffer(BufferLifecycle):
                     ResourceWarning,
                     stacklevel=2,
                 )
-                return
-            self._detach_trace()
         except Exception:
             # Python may already be partially finalized.
             pass
@@ -1157,22 +983,14 @@ def _pack_x_and_scales(x: Any, x_scales: Optional[Any], return_tuple: bool) -> U
     return x
 
 
-def _record_recv_outputs_on_current_stream(*tensors: Any, streams: Optional[dict] = None) -> None:
-    # Register owned outputs and handles on the caller stream regardless of which stream allocated them.
+def _record_recv_outputs_on_current_stream(*tensors: Any) -> None:
+    # Register owned outputs/handles for caller use, independently of the
+    # allocation stream. SHMEM payload views must never enter this path.
     import torch
 
-    # Share only within one caller-stream scope, never across API calls or a
-    # stream-context change. Keep every registration, including repeated tensors.
-    if streams is None:
-        streams = {}
     for tensor in tensors:
-        if tensor is None:
-            continue
-        device = tensor.device
-        if device.type == "npu":
-            if device not in streams:
-                streams[device] = torch.npu.current_stream(device)
-            tensor.record_stream(streams[device])
+        if tensor is not None and tensor.device.type == "npu":
+            tensor.record_stream(torch.npu.current_stream(tensor.device))
 
 
 def _validate_operation_flags(async_finish: bool, allocate_on_comm_stream: bool) -> None:
@@ -1262,7 +1080,7 @@ def _config_to_native_args(config: Any) -> Tuple[int, int, int]:
     return int(num_aiv), int(nvl_send), int(nvl_recv)
 
 
-def _validate_permute_counts(counts: List[int], expert_alignment: int) -> List[int]:
+def _validate_expand_counts(counts: List[int], expert_alignment: int) -> List[int]:
     if not isinstance(expert_alignment, int) or isinstance(expert_alignment, bool):
         raise TypeError("expert_alignment must be an integer")
     if expert_alignment <= 0:
@@ -1363,15 +1181,18 @@ def _validate_udma_peer_order(
     qps_per_worker=1,
 ):
     """Validate immutable EP-local topology and return native enum values."""
-    orders = ("rank",)
+    orders = ("rank", "group", "group_staggered", "group_round_robin")
     if dispatch_order not in orders or combine_order not in orders:
-        raise ValueError("only rank peer order is supported")
+        raise ValueError("UDMA peer order must be rank, group, group_staggered or group_round_robin")
+    topology = dispatch_order != "rank" or combine_order != "rank"
     if ranks_per_group is not None:
         if isinstance(ranks_per_group, bool) or not isinstance(ranks_per_group, int):
             raise TypeError("udma_ranks_per_group must be an integer or None")
         if ranks_per_group <= 0 or ranks_per_group > size or size % ranks_per_group:
             raise ValueError("udma_ranks_per_group must be a positive divisor of the EP group size")
-    if ranks_per_group is not None and (transport != "udma" or schedule != "peer"):
+    if topology and ranks_per_group is None:
+        raise ValueError("group peer order requires udma_ranks_per_group")
+    if (topology or ranks_per_group is not None) and (transport != "udma" or schedule != "peer"):
         raise ValueError("UDMA peer order/group size requires transport='udma' and udma_schedule='peer'")
     if isinstance(workers_per_peer, bool) or not isinstance(workers_per_peer, int) or workers_per_peer not in (1, 2):
         raise ValueError("udma_workers_per_peer must be 1 or 2")
@@ -1382,22 +1203,29 @@ def _validate_udma_peer_order(
     qp_lanes = workers_per_peer * qps_per_worker
     if workers_per_peer != 1 and (transport != "udma" or schedule != "peer"):
         raise ValueError("multiple workers per peer require transport='udma' and udma_schedule='peer'")
-    if ((size - 1 + 31) // 32) * qp_lanes > 32:
+    if (
+        qp_lanes != 1
+        and (dispatch_order != "group_round_robin" or combine_order != "group_round_robin")
+        and ((size - 1 + 7) // 8) * qp_lanes > 32
+    ):
         raise ValueError("no peer configuration fits the 32 sending QP limit")
-    result = (0, 0, ranks_per_group or 0)
+    result = (orders.index(dispatch_order), orders.index(combine_order), ranks_per_group or 0)
+    if "group_round_robin" in (dispatch_order, combine_order):
+        count = 1 if peers_per_group_per_worker is None else peers_per_group_per_worker
+        if isinstance(count, bool) or not isinstance(count, int) or count not in (1, 2, 4):
+            raise ValueError("udma_peers_per_group_per_worker must be 1, 2 or 4")
+        workers = (ranks_per_group + count - 1) // count
+        capacity = ((ranks_per_group + workers - 1) // workers) * (size // ranks_per_group)
+        if workers * qp_lanes > 32 or capacity > 64:
+            raise ValueError("group_round_robin exceeds 32 workers or 64 peers per worker")
+        if qps_per_worker != 1:
+            return result + (count, workers_per_peer, qps_per_worker)
+        return result + (count,) + ((workers_per_peer,) if workers_per_peer != 1 else ())
     if peers_per_group_per_worker is not None:
-        raise ValueError("udma_peers_per_group_per_worker is no longer supported")
+        raise ValueError("udma_peers_per_group_per_worker requires group_round_robin")
     if qps_per_worker != 1:
         return result + (0, workers_per_peer, qps_per_worker)
     return result + ((0, workers_per_peer) if workers_per_peer != 1 else ())
-
-
-def _validate_shmem_init_timeout(seconds: int) -> None:
-    if isinstance(seconds, bool) or not isinstance(seconds, int):
-        raise TypeError("shmem_init_timeout_secs must be an integer")
-    # SHMEM bootstrap converts seconds to uint32 milliseconds.
-    if not 1 <= seconds <= 4294967:
-        raise ValueError("shmem_init_timeout_secs must be in [1, 4294967] seconds")
 
 
 def _prepare_shmem_bootstrap(
@@ -1413,14 +1241,9 @@ def _prepare_shmem_bootstrap(
     udma_schedule="peer",
     udma_peer_options=(0, 0, 0),
     udma_auto_options=None,
-    combine_notify=False,
-    fused_layout_notify=False,
-    shmem_init_timeout_secs=600,
-    trace_enabled=False,
 ):
     native = load_native_module()
     options = (
-        trace_enabled,
         num_bytes,
         transport,
         use_1g_huge_pages,
@@ -1429,29 +1252,22 @@ def _prepare_shmem_bootstrap(
         num_max_tokens_per_rank,
         udma_schedule,
         udma_peer_options,
-        combine_notify,
-        fused_layout_notify,
-        shmem_init_timeout_secs,
     )
     if udma_auto_options is not None:
         options += (udma_auto_options,)
     # This key is compared only within this process. Buffer retains group, so
     # its identity cannot be recycled while the associated runtime is alive.
-    key = repr((id(group) if comm is None else id(comm), transport, udma_schedule, udma_peer_options))
+    key = repr((id(group), options))
     state, uid = native.get_shmem_bootstrap(key)
     peers = _bootstrap_all_gather(group, comm, size, (options, state, uid))
-    if any(peer[0][0] != trace_enabled for peer in peers):
-        raise ValueError(
-            "all EP ranks must agree on trace enablement (DEEPEP_TRACE_RECORDER_ENABLE and DEEPEP_TRACE_DIR)"
-        )
     if any(peer[0] != options for peer in peers):
         raise ValueError("all EP ranks must use the same workspace/transport/huge-page/bootstrap options")
     if any(peer[1] < 0 for peer in peers):
         raise RuntimeError("CANN SHMEM already has an active Buffer for a different group or configuration")
     if any(peer[1] != state or peer[2] != uid for peer in peers):
-        raise RuntimeError("EP ranks disagree on the next Buffer instance ID")
-    if ip_port is not None:
-        return [], key
+        raise RuntimeError("inconsistent active SHMEM sessions across EP ranks")
+    if state or ip_port is not None:
+        return uid, key
 
     # Only EP rank 0 reserves an endpoint. Other ranks receive its opaque UID,
     # never create their own endpoint or interpret a peer's socket descriptor.
@@ -1512,27 +1328,15 @@ def _resolve_group_or_comm(group: Any, comm: Optional[Any]) -> Tuple[int, int, A
         raise TypeError("group must be a valid torch.distributed process group") from exc
 
 
-def get_global_comm_stream() -> Any:
-    """Return the process/device communication stream shared by V1 and V2.
-
-    Keep it alive independently of any Buffer. Callers must submit collective
-    operations in the same order on all ranks; sharing a stream does not order
-    independent Host threads across ranks.
-    """
+def _create_communication_stream() -> Any:
+    """Create a dedicated stream on the current NPU device."""
 
     try:
         import torch_npu  # noqa: F401
         import torch
     except ImportError as exc:
         raise ImportError("torch_npu must be installed before creating a Buffer communication stream") from exc
-    device = int(torch.npu.current_device())
-    key = (os.getpid(), device)
-    with _COMMUNICATION_STREAM_LOCK:
-        stream = _COMMUNICATION_STREAMS.get(key)
-        if stream is None:
-            stream = torch.npu.Stream(device=device)
-            _COMMUNICATION_STREAMS[key] = stream
-        return stream
+    return torch.npu.Stream(device=torch.npu.current_device())
 
 
 def _validate_config_world_size(num_ranks: int) -> None:

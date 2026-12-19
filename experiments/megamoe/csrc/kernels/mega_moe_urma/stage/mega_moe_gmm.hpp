@@ -56,6 +56,9 @@ __aicore__ inline uint32_t FragmentGmm2Tiles(const Arguments& args, const Fragme
 
 __aicore__ inline GM_ADDR ResolveExpertAddress(uint64_t baseOrTable, bool isTable, uint64_t expert, uint64_t byteOffset)
 {
+    if (baseOrTable == 0U) {
+        return nullptr;
+    }
     if (isTable) {
         auto* entry = reinterpret_cast<__gm__ uint64_t*>(baseOrTable) + expert;
         GlobalTensor<uint8_t> line;

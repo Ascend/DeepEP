@@ -5,6 +5,10 @@
 #include <cstddef>
 #include <cstdint>
 using aclrtContext = void*;
+using aclrtStream = void*;
+int aclrtCreateStream(aclrtStream*);
+int aclrtSynchronizeStream(aclrtStream);
+int aclrtDestroyStream(aclrtStream);
 using aclrtDrvMemHandle = void*;
 constexpr int ACL_MEM_HANDLE_TYPE_NONE = 0;
 constexpr int ACL_MEM_ALLOCATION_TYPE_PINNED = 1;
@@ -39,9 +43,3 @@ int aclrtFreePhysical(aclrtDrvMemHandle);
 int aclrtGetCurrentContext(aclrtContext*);
 const char* aclrtGetSocName();
 int aclrtMemset(void*, size_t, int, size_t);
-
-using aclrtStream = void*;
-constexpr int ACL_SUCCESS = 0;
-int aclrtCreateStream(aclrtStream*);
-int aclrtSynchronizeStream(aclrtStream);
-int aclrtDestroyStream(aclrtStream);

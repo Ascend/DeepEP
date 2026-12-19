@@ -119,11 +119,10 @@ def _layout_reference(topk_idx: torch.Tensor, args):
 
 
 def _channel_metadata(membership: torch.Tensor, args):
-    num_channels = getattr(args, "num_channels", args.num_aiv)
-    counts = torch.zeros(args.ep_size, num_channels, dtype=torch.int32)
+    counts = torch.zeros(args.ep_size, args.num_aiv, dtype=torch.int32)
     send_head = torch.full((args.num_tokens, args.ep_size), -1, dtype=torch.int32)
-    tokens_per_channel = (args.num_tokens + num_channels - 1) // num_channels
-    for channel in range(num_channels):
+    tokens_per_channel = (args.num_tokens + args.num_aiv - 1) // args.num_aiv
+    for channel in range(args.num_aiv):
         begin = min(channel * tokens_per_channel, args.num_tokens)
         end = min(begin + tokens_per_channel, args.num_tokens)
         routed = membership[begin:end]
@@ -145,14 +144,13 @@ def _make_x_rows(rank: int, args, tokens: torch.Tensor, delta: float):
 
 
 def _dispatch_reference_plan(rank: int, args):
-    num_channels = getattr(args, "num_channels", args.num_aiv)
     key = (
         rank,
         args.ep_size,
         args.experts_per_rank,
         args.num_tokens,
         args.num_topk,
-        num_channels,
+        args.num_aiv,
         args.seed,
         args.expert_alignment,
         topk_idx_t,
@@ -165,7 +163,7 @@ def _dispatch_reference_plan(rank: int, args):
     source_tokens, recv_topk, recv_weights = [], [], []
     expert_begin = rank * args.experts_per_rank
     expert_end = expert_begin + args.experts_per_rank
-    tokens_per_channel = (args.num_tokens + num_channels - 1) // num_channels
+    tokens_per_channel = (args.num_tokens + args.num_aiv - 1) // args.num_aiv
     for source_rank in range(args.ep_size):
         topk = _make_topk_idx(source_rank, args)
         counts, per_expert, membership = _layout_reference(topk, args)
@@ -175,8 +173,8 @@ def _dispatch_reference_plan(rank: int, args):
         # need just this destination's channel counts, not full T x EP scans.
         if source_rank == rank:
             local_prefix, _, local_send_head = _channel_metadata(membership, args)
-        channel_counts = torch.zeros(num_channels, dtype=torch.int32)
-        for channel in range(num_channels):
+        channel_counts = torch.zeros(args.num_aiv, dtype=torch.int32)
+        for channel in range(args.num_aiv):
             begin = channel * tokens_per_channel
             channel_counts[channel] = membership[begin : begin + tokens_per_channel, rank].sum(dtype=torch.int32)
         exclusive = torch.zeros_like(channel_counts)
@@ -247,7 +245,7 @@ def _dispatch_reference(
     return result
 
 
-def _permute_reference(
+def _expand_reference(
     recv_x: DispatchX,
     recv_topk_idx: torch.Tensor,
     recv_topk_weights: torch.Tensor,
@@ -336,10 +334,10 @@ def _assert_equal(name: str, actual: Any, expected: Any) -> None:
         )
 
 
-def _assert_recv_storage(name: str, tensor: DispatchX, buffer: Buffer) -> None:
+def _assert_recv_storage(name: str, tensor: DispatchX, buffer: Buffer, zero_copy: bool) -> None:
     if isinstance(tensor, tuple):
-        _assert_recv_storage(f"{name}.x", tensor[0], buffer)
-        _assert_recv_storage(f"{name}.x_scales", tensor[1], buffer)
+        _assert_recv_storage(f"{name}.x", tensor[0], buffer, zero_copy)
+        _assert_recv_storage(f"{name}.x_scales", tensor[1], buffer, zero_copy)
         return
     if not tensor.is_contiguous():
         raise AssertionError(f"{name} receive output must be contiguous")
@@ -349,10 +347,11 @@ def _assert_recv_storage(name: str, tensor: DispatchX, buffer: Buffer) -> None:
     workspace_end = workspace_begin + buffer.num_nvl_bytes
     tensor_begin = tensor.data_ptr()
     tensor_end = tensor_begin + tensor.numel() * tensor.element_size()
+    in_workspace = workspace_begin <= tensor_begin and tensor_end <= workspace_end
     overlaps_workspace = tensor_begin < workspace_end and workspace_begin < tensor_end
-    if overlaps_workspace:
+    if (zero_copy and not in_workspace) or (not zero_copy and overlaps_workspace):
         raise AssertionError(
-            f"{name} aliases the communication workspace: "
+            f"{name} storage mismatch (zero_copy={zero_copy}): "
             f"tensor=[{tensor_begin}, {tensor_end}), "
             f"workspace=[{workspace_begin}, {workspace_end})"
         )

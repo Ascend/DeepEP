@@ -11,17 +11,20 @@
 #else
 #include "kernel_operator.h"
 #endif
-#include "../common/ascend_timer_v2_device.hpp"
+#include "kernels/mega_moe_common/common/ascend_timer_v2_device.hpp"
 #include "kernel_tiling/kernel_tiling.h"
 #include "kernel_operator_list_tensor_intf.h"
 #include "lib/matmul_intf.h"
 #include "tensor_api/tensor.h"
 #include "adv_api/reduce/reduce.h"
-#include "../common/mega_moe_gmm_common.hpp"
-#include "../common/mega_moe_utils.hpp"
+#include "kernels/mega_moe_common/common/mega_moe_gmm_common.hpp"
+#include "kernels/mega_moe_common/common/mega_moe_utils.hpp"
 #include "../common/mega_moe_mxfp8_utils.hpp"
 #include "../mc2_common/mc2_kernel_utils.hpp"
 #include "../mc2_common/quantize_functions.hpp"
+#ifdef DEEPEP_MEGAMOE_ROCE
+#include "kernels/mega_moe_ep32/stage/mega_moe_combine_packet.hpp"
+#endif
 
 namespace MegaMoeImpl {
 
@@ -67,24 +70,35 @@ __aicore__ inline void CombineTokens(uint32_t nLoc, uint32_t n, LocalTensor<int3
     ub2GmParams.blockLen = Get<N_VALUE>(actualBlockShape) * sizeof(ElementMMadOut2);
     for (int32_t tileIdx = 0; tileIdx < lenTile; ++tileIdx) {
         CombineTokenRoute route = LoadCombineTokenRoute(metaInfoTensor, static_cast<uint32_t>(tileIdx));
-        gmRemoteD.SetGlobalBuffer(reinterpret_cast<__gm__ ElementMMadOut2*>(
-            GetRankWinAddrWithOffset(g_winRankAddr_, route.dstRankId, gmRemoteBaseOffset)));
+        gmRemoteD.SetGlobalBuffer(
+            reinterpret_cast<__gm__ ElementMMadOut2*>(GetRankWinAddrWithOffset(route.dstRankId, gmRemoteBaseOffset)));
         uint64_t gmDstOffset = GetCombineDstRowIndex(route, params) * n + nLoc;
         AscendC::DataCopyPad(gmRemoteD[gmDstOffset], l0cOutUbGMM2[tileIdx * ubTileN], ub2GmParams);
     }
 }
 
 // 发送一行完整的 Combine 数据，BF16 与 FP8 记录复用相同的定长搬运流程。
+#ifdef DEEPEP_MEGAMOE_ROCE
+template <typename Element>
+__aicore__ inline void SendCombineTokenRow(uint32_t rowElements, uint64_t gmRemoteBaseOffset,
+                                           LocalTensor<int32_t>& metaInfoTensor, LocalTensor<Element>& rowTensor,
+                                           const Params& params, uint32_t rankId)
+{
+#else
 template <typename Element>
 __aicore__ inline void SendCombineTokenRow(uint32_t rowElements, uint64_t gmRemoteBaseOffset,
                                            LocalTensor<int32_t>& metaInfoTensor, LocalTensor<Element>& rowTensor,
                                            const Params& params)
 {
+#endif
     CombineTokenRoute route = LoadCombineTokenRoute(metaInfoTensor, 0U);
 
+#ifdef DEEPEP_MEGAMOE_ROCE
+    (void)rankId;
+#endif
     GlobalTensor<Element> gmRemoteD;
-    gmRemoteD.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(
-        GetRankWinAddrWithOffset(g_winRankAddr_, route.dstRankId, gmRemoteBaseOffset)));
+    gmRemoteD.SetGlobalBuffer(
+        reinterpret_cast<__gm__ Element*>(GetRankWinAddrWithOffset(route.dstRankId, gmRemoteBaseOffset)));
     uint64_t gmDstRowOffset = GetCombineDstRowIndex(route, params) * rowElements;
 
     DataCopyExtParams ub2GmParams{1U, static_cast<uint32_t>(rowElements * sizeof(Element)), 0U, 0U, 0U};
@@ -110,7 +124,7 @@ __aicore__ inline void CombineSendTokenToRemote(uint32_t batchStart, uint32_t cu
     GM_ADDR srcAddr = localSrcPtr;
 
     if (toRankId == rankId) {
-        srcAddr = GetRankWinAddrWithOffset(g_winRankAddr_, toRankId, gmRemoteOffset);
+        srcAddr = GetRankWinAddrWithOffset(toRankId, gmRemoteOffset);
     }
 
     gmLocalD.SetGlobalBuffer(reinterpret_cast<__gm__ DataType*>(srcAddr));
@@ -136,8 +150,7 @@ __aicore__ inline void CombineSendTokenToRemote(uint32_t batchStart, uint32_t cu
 
     if (toRankId != rankId) {
         uint64_t channelHandle = GetUrmaCommHandle(params.combineCommParams.mc2Context, toRankId, rankId);
-        GM_ADDR remoteAddr =
-            GetRankWinAddrWithOffset(g_winRankAddr_, toRankId, gmRemoteOffset) + dstBaseOffset * sizeof(DataType);
+        GM_ADDR remoteAddr = GetRankWinAddrWithOffset(toRankId, gmRemoteOffset) + dstBaseOffset * sizeof(DataType);
         params.combineCommParams.hcomm->WriteNbi(channelHandle, remoteAddr, srcAddr, quantTokenSize * sizeof(DataType));
     }
 #endif
@@ -155,7 +168,7 @@ __aicore__ inline void CombineQuantizedTokens(uint32_t batchStart, uint32_t curR
     AscendC::GlobalTensor<QuantOutType> gmRemoteD;
     uint64_t gmRemoteOffset =
         static_cast<uint64_t>(params.peermemInfo.combineSendPtr - params.peermemInfo.rankSyncInWorldPtr);
-    __gm__ void* dstPeermemPtr = GetRankWinAddrWithOffset(g_winRankAddr_, route.dstRankId, gmRemoteOffset);
+    __gm__ void* dstPeermemPtr = GetRankWinAddrWithOffset(route.dstRankId, gmRemoteOffset);
     gmRemoteD.SetGlobalBuffer(reinterpret_cast<__gm__ QuantOutType*>(dstPeermemPtr));
 
     uint64_t dstBaseOffset = GetCombineDstRowIndex(route, params) * quantTokenSizeBytes;
@@ -253,10 +266,18 @@ constexpr uint32_t WAVE_COMBINE_META_INFO_TOKEN_CAPACITY = 1536U;
 
 // 非 layered 路径统一使用的 Combine 行环。常规 Wave 只有 AIV1 建立并使用这些 UB 视图；
 // 最后一轮不再与 GMM1/SwiGLU 并行时，调用方才为 AIV0 补充初始化。
+#ifdef DEEPEP_MEGAMOE_ROCE
+template <uint8_t CombineMode, bool IncludeAiv0 = false, uint32_t MaxRowBufferCount = WAVE_COMBINE_MAX_ROW_BUFFER_COUNT>
+__aicore__ inline WaveCombineBufferConfig InitWaveCombineBuffers(const MoeStageCommonConfig& common,
+                                                                 WaveCombineScratch& scratch,
+                                                                 bool packetGateway = false)
+{
+#else
 template <uint8_t CombineMode, bool IncludeAiv0 = false, uint32_t MaxRowBufferCount = WAVE_COMBINE_MAX_ROW_BUFFER_COUNT>
 __aicore__ inline WaveCombineBufferConfig InitWaveCombineBuffers(const MoeStageCommonConfig& common,
                                                                  WaveCombineScratch& scratch)
 {
+#endif
     static_assert(MaxRowBufferCount > 0U && MaxRowBufferCount <= WAVE_COMBINE_MAX_ROW_BUFFER_COUNT,
                   "invalid Combine row buffer count");
     WaveCombineBufferConfig bufferConfig{};
@@ -270,6 +291,13 @@ __aicore__ inline WaveCombineBufferConfig InitWaveCombineBuffers(const MoeStageC
     bufferConfig.rowStrideBytes = static_cast<uint32_t>(
         Ops::Base::CeilAlign(static_cast<uint64_t>(bufferConfig.rowBytes), static_cast<uint64_t>(ALIGN_32)));
     bufferConfig.slotStrideBytes = bufferConfig.rowStrideBytes;
+#ifdef DEEPEP_MEGAMOE_ROCE
+    if constexpr (CombineMode == COMBINE_NO_QUANT) {
+        if (packetGateway) {
+            bufferConfig.slotStrideBytes = CalcGatewayCombinePacketRowBytes(common.tokenHiddenDim);
+        }
+    }
+#endif
     if constexpr (CombineMode != COMBINE_NO_QUANT) {
         uint32_t nScale = Ops::Base::CeilDiv(common.tokenHiddenDim, static_cast<uint32_t>(MXFP_SCALE_GROUP_NUM));
         uint32_t tokenStorageBytes = Ops::Base::CeilAlign(common.tokenHiddenDim, static_cast<uint32_t>(ALIGN_256));
@@ -308,15 +336,27 @@ __aicore__ inline WaveCombineBufferConfig InitWaveCombineBuffers(const MoeStageC
 
 // 默认由 AIV1 复用既有配置，仅为 AIV0 绑定最终 Combine 的 UB 视图。steady Wave 使用较小行环，
 // 调用方排空旧行环后通过 ReinitializeAllAiv 让两个 AIV 都恢复最终 Wave 的最大容量。
+#ifdef DEEPEP_MEGAMOE_ROCE
+template <uint8_t CombineMode, bool ReinitializeAllAiv = false>
+__aicore__ inline WaveCombineBufferConfig PrepareFinalWaveCombineBuffers(
+    const MoeStageCommonConfig& common, const WaveCombineBufferConfig& currentBufferConfig, WaveCombineScratch& scratch,
+    bool packetGateway = false)
+{
+#else
 template <uint8_t CombineMode, bool ReinitializeAllAiv = false>
 __aicore__ inline WaveCombineBufferConfig PrepareFinalWaveCombineBuffers(
     const MoeStageCommonConfig& common, const WaveCombineBufferConfig& currentBufferConfig, WaveCombineScratch& scratch)
 {
+#endif
     if constexpr (g_coreType == AIC) {
         return currentBufferConfig;
     }
     if (ReinitializeAllAiv || GetSubBlockIdx() == 0U) {
+#ifdef DEEPEP_MEGAMOE_ROCE
+        return InitWaveCombineBuffers<CombineMode, true>(common, scratch, packetGateway);
+#else
         return InitWaveCombineBuffers<CombineMode, true>(common, scratch);
+#endif
     }
     return currentBufferConfig;
 }
@@ -400,14 +440,45 @@ __aicore__ inline void SendWaveCombineToken(const MoeStageCommonConfig& common,
     }
     uint32_t slotElementOffset = slot * bufferConfig.slotStrideBytes / sizeof(bfloat16_t);
     LocalTensor<bfloat16_t> rowUb = scratch.rowBufferTensor[slotElementOffset];
+#ifdef DEEPEP_MEGAMOE_ROCE
+    if constexpr (CombineMode == COMBINE_NO_QUANT) {
+        if (UsePacketizedGatewayCombine(params.tilingData)) {
+            const auto route = CombineImpl::LoadCombineTokenRoute(tokenMetaInfo, 0U);
+            if (HierarchicalHost(route.dstRankId) != HierarchicalHost(common.rankId)) {
+                GlobalTensor<uint32_t> source, target;
+                source.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(gmm2OutGm.GetPhyAddr(0U)) +
+                                       static_cast<uint64_t>(tokenLocal) * (bufferConfig.rowBytes / sizeof(uint32_t)));
+                auto packed = rowUb.template ReinterpretCast<uint32_t>();
+                PackGatewayCombineRow(packed, source, bufferConfig.rowBytes, params.tilingData->hierarchicalSequence,
+                                      eventId);
+                const uint64_t gatewayOffset =
+                    params.peermemInfo.gatewayCombinePtr - params.peermemInfo.rankSyncInWorldPtr;
+                target.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(
+                    GetRankWinAddrWithOffset(HierarchicalGateway(route.dstRankId), gatewayOffset)));
+                const uint32_t packedBytes = CalcGatewayCombinePacketRowBytes(common.tokenHiddenDim);
+                const uint64_t row = CombineImpl::GetCombineDstRowIndex(route, params);
+                DataCopyPad(target[row * (packedBytes / sizeof(uint32_t))], packed, {1U, packedBytes, 0U, 0U, 0U});
+                // The ring still drains before yielding UB to another stage.
+                // No per-row remote scalar ready store or MTE3_S wait is needed.
+                SetFlag<HardEvent::MTE3_MTE2>(eventId);
+                return;
+            }
+        }
+    }
+#endif
     DataCopyExtParams gm2UbParams{1U, bufferConfig.rowBytes, 0U, 0U, 0U};
     DataCopyPadExtParams<bfloat16_t> gm2UbPad{false, 0U, 0U, 0U};
     DataCopyPad(rowUb, gmm2OutGm[static_cast<uint64_t>(tokenLocal) * common.tokenHiddenDim], gm2UbParams, gm2UbPad);
     if constexpr (CombineMode == COMBINE_NO_QUANT) {
         SetFlag<HardEvent::MTE2_MTE3>(eventId);
         WaitFlag<HardEvent::MTE2_MTE3>(eventId);
+#ifdef DEEPEP_MEGAMOE_ROCE
+        CombineImpl::SendCombineTokenRow<bfloat16_t>(common.tokenHiddenDim, gmRemoteBaseOffset, tokenMetaInfo, rowUb,
+                                                     params, common.rankId);
+#else
         CombineImpl::SendCombineTokenRow<bfloat16_t>(common.tokenHiddenDim, gmRemoteBaseOffset, tokenMetaInfo, rowUb,
                                                      params);
+#endif
     } else {
         LocalTensor<bfloat16_t> quantUb =
             scratch.rowBufferTensor[slotElementOffset + bufferConfig.rowStrideBytes / sizeof(bfloat16_t)];
@@ -418,8 +489,13 @@ __aicore__ inline void SendWaveCombineToken(const MoeStageCommonConfig& common,
         WaitFlag<HardEvent::V_MTE3>(eventId);
         using Fp8Type = typename std::conditional<CombineMode == MXFP8_E4M3_COMM_QUANT, fp8_e4m3fn_t, fp8_e5m2_t>::type;
         LocalTensor<Fp8Type> quantSendUb = quantUb.template ReinterpretCast<Fp8Type>();
+#ifdef DEEPEP_MEGAMOE_ROCE
+        CombineImpl::SendCombineTokenRow<Fp8Type>(bufferConfig.quantRowElements, gmRemoteBaseOffset, tokenMetaInfo,
+                                                  quantSendUb, params, common.rankId);
+#else
         CombineImpl::SendCombineTokenRow<Fp8Type>(bufferConfig.quantRowElements, gmRemoteBaseOffset, tokenMetaInfo,
                                                   quantSendUb, params);
+#endif
     }
     SetFlag<HardEvent::MTE3_MTE2>(eventId);
 }
@@ -667,14 +743,13 @@ __aicore__ inline void Gmm2AicMmadA8W4(BlockMmad& blockMmad, Scheduler& schedule
         }
 
         blockMmad.Compute(mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
-        if constexpr (NotifyCombineTileReady && !IsShared) {
+        if constexpr ((NotifyCombineTileReady || TokenCombine) && !IsShared) {
+            // 保留 tile 基线的 FIX 完成边界；token 路径改在 slice 结束后发布行前缀，
+            // 不再推进 GMM1/SwiGLU 复用的配对序号。
             AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
             AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
-            AscendC::WriteGmByPassDCache(gmmAddrInfo.gmmToEpilogueFlag, ++(*gmTileSequence));
-        } else if constexpr (TokenCombine) {
-            if (gmmAddrInfo.routedA8W4Pipeline == nullptr) {
-                AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
-                AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+            if constexpr (NotifyCombineTileReady) {
+                AscendC::WriteGmByPassDCache(gmmAddrInfo.gmmToEpilogueFlag, ++(*gmTileSequence));
             }
         } else if constexpr (IsLayered && !IsShared) {
             NotifyCombineConsumersOfTileCompletion(rowOffsetInExpert + mLoc, groupSyncSlotLayout,
@@ -767,69 +842,38 @@ template <typename ElementC, bool IsShared, bool IsLayered, bool NotifyCombineTi
 __aicore__ inline void Gmm2ExecA8W4(Scheduler& scheduler, const GMMAddrInfo& gmmAddrInfo, const Config& config,
                                     uint32_t startLoopIdx, uint32_t tileNum, uint32_t expertTokenCount,
                                     uint32_t rowOffsetInExpert, const Params* params = nullptr,
-                                    int32_t* gmTileSequence = nullptr)
+                                    int32_t* gmTileSequence = nullptr, CatlassGmm1<Config>* routed = nullptr)
 {
-    if constexpr (TokenCombine) {
-        if (gmmAddrInfo.routedA8W4Pipeline != nullptr) {
-            // The routed GMM1 and GMM2 launchers instantiate the same Config.
-            auto& kernel = *static_cast<CatlassGmm1<Config>*>(gmmAddrInfo.routedA8W4Pipeline);
-            if constexpr (g_coreType == AscendC::AIC) {
-                kernel.UpdateDownProblem(config, gmmAddrInfo);
-                kernel.Begin();
-                Gmm2AicMmadA8W4<IsShared, IsLayered, NotifyCombineTileReady, TokenCombine>(
-                    kernel, scheduler, gmmAddrInfo, config, startLoopIdx, tileNum, expertTokenCount, rowOffsetInExpert,
-                    gmTileSequence);
-            } else if (GetSubBlockIdx() == 0U) {
-                kernel.UpdateDownProblem(config, gmmAddrInfo);
-                kernel.Begin();
-                Gmm2Aiv0PrologueA8W4(kernel, scheduler, config, startLoopIdx, tileNum);
+    using KernelConfig = typename Config::KernelConfig;
+    if constexpr (g_coreType == AscendC::AIV) {
+        if (GetSubBlockIdx() == 1U) {
+            if constexpr (NotifyCombineTileReady) {
+                using MakeLayoutC = typename KernelConfig::MakeLayoutC;
+                auto gmC = Te::MakeTensor(Te::MakeMemPtr<Te::Location::GM>(
+                    reinterpret_cast<__gm__ ElementC*>(gmmAddrInfo.gmm2OutGlobal)), MakeLayoutC{}(config.m, config.n));
+                CombineTokenRange<ElementC, MakeLayoutC>(scheduler, gmC, *params, gmmAddrInfo, *gmTileSequence,
+                                                         config, startLoopIdx, tileNum);
             }
             return;
         }
     }
-    using KernelConfig = typename Config::KernelConfig;
-    using ElementA = typename KernelConfig::ElementAType;
-    using ElementB = typename KernelConfig::ElementBType;
-    using ElementMxScaleA = typename KernelConfig::ElementMxScaleAType;
-    using ElementMxScaleB = typename KernelConfig::ElementMxScaleBType;
-    using BiasType = typename KernelConfig::BiasType;
-
-    auto layouts = KernelConfig::BuildLayouts(config);
-    auto gmC = Te::MakeTensor(
-        Te::MakeMemPtr<Te::Location::GM>(reinterpret_cast<__gm__ ElementC*>(gmmAddrInfo.gmm2OutGlobal)), layouts.c);
-    auto gmA = Te::MakeTensor(Te::MakeMemPtr<Te::Location::GM>(reinterpret_cast<__gm__ ElementA*>(gmmAddrInfo.aGlobal)),
-                              layouts.a);
-    auto gmB = Te::MakeTensor(Te::MakeMemPtr<Te::Location::GM>(reinterpret_cast<__gm__ ElementB*>(gmmAddrInfo.bGlobal)),
-                              layouts.b);
-    auto gmScaleA = Te::MakeTensor(
-        Te::MakeMemPtr<Te::Location::GM>(reinterpret_cast<__gm__ ElementMxScaleA*>(gmmAddrInfo.aScaleGlobal)),
-        layouts.scaleA);
-    auto gmScaleB = Te::MakeTensor(
-        Te::MakeMemPtr<Te::Location::GM>(reinterpret_cast<__gm__ ElementMxScaleB*>(gmmAddrInfo.bScaleGlobal)),
-        layouts.scaleB);
-    auto gmBias =
-        Te::MakeTensor(Te::MakeMemPtr<Te::Location::GM>(reinterpret_cast<__gm__ BiasType*>(0UL)), layouts.bias);
-
-    using WorkSetType = GroupMatmulWorkSet<Scheduler, decltype(gmA), decltype(gmB), decltype(gmScaleA),
-                                           decltype(gmScaleB), decltype(gmBias), decltype(gmC)>;
-    WorkSetType workSet{scheduler, gmA, gmB, gmScaleA, gmScaleB, gmBias, gmC};
-
-    if constexpr (g_coreType == AscendC::AIC) {
-        CatlassGmm2<Config> blockMmad(config, gmmAddrInfo);
-        Gmm2AicMmadA8W4<IsShared, IsLayered, NotifyCombineTileReady, TokenCombine>(
-            blockMmad, workSet.scheduler, gmmAddrInfo, config, startLoopIdx, tileNum, expertTokenCount,
-            rowOffsetInExpert, gmTileSequence);
-    } else {
-        if (GetSubBlockIdx() == 0U) {
-            AscendTimerSpanScope prologueTimer(IsShared ? gmmAddrInfo.timer : nullptr,
-                                               AscendTimer::AIV_SHARED_GMM2_PROLOGUE);
-            CatlassGmm2<Config> blockPrologue(config, gmmAddrInfo);
-            Gmm2Aiv0PrologueA8W4(blockPrologue, workSet.scheduler, config, startLoopIdx, tileNum);
-        } else if constexpr (NotifyCombineTileReady) {
-            using MakeLayoutC = typename KernelConfig::MakeLayoutC;
-            CombineTokenRange<ElementC, MakeLayoutC>(workSet.scheduler, workSet.gmC, *params, gmmAddrInfo,
-                                                     *gmTileSequence, config, startLoopIdx, tileNum);
+    AscendTimerSpanScope timing(IsShared && g_coreType == AscendC::AIV ? gmmAddrInfo.timer : nullptr,
+                               AscendTimer::AIV_SHARED_GMM2_PROLOGUE);
+    auto run = [&](auto& kernel) __aicore__ {
+        kernel.UpdateProblem(config, gmmAddrInfo, true);
+        kernel.Begin();
+        if constexpr (g_coreType == AscendC::AIC) {
+            Gmm2AicMmadA8W4<IsShared, IsLayered, NotifyCombineTileReady, TokenCombine>(kernel, scheduler, gmmAddrInfo,
+                config, startLoopIdx, tileNum, expertTokenCount, rowOffsetInExpert, gmTileSequence);
+        } else {
+            Gmm2Aiv0PrologueA8W4(kernel, scheduler, config, startLoopIdx, tileNum);
         }
+    };
+    if (routed) {
+        run(*routed);
+    } else {
+        CatlassGmm1<Config> local;
+        run(local);
     }
 }
 
@@ -860,11 +904,12 @@ __aicore__ inline void RunGmm2Generic(const AscendC::Shape<int64_t, int64_t, int
     uint32_t tileNum = scheduler.GetTileNum();
 
     if constexpr (CombineQuantMode == COMBINE_NO_QUANT && g_coreType == AscendC::AIV && !NotifyCombineTileReady) {
-        startBlockIdx = GetGmmNextStartBlock(startBlockIdx, tileNum, config.blockNum);
+        startBlockIdx = (startBlockIdx + tileNum) % config.blockNum;
         return;
     }
 
-    uint32_t startLoopIdx = GetGmmFirstOwnedTile(config.blockIdx, config.blockNum, startBlockIdx);
+    uint32_t startLoopIdx =
+        (config.blockIdx < startBlockIdx ? config.blockIdx + config.blockNum : config.blockIdx) - startBlockIdx;
     using BlockMmad = typename GmmConfig::BlockMmad;
     using MmadContext = GmmKernel::BlockMmadContext<BlockMmad>;
     auto* typedBlockMmadContext = reinterpret_cast<MmadContext*>(blockMmadContext);
@@ -872,7 +917,7 @@ __aicore__ inline void RunGmm2Generic(const AscendC::Shape<int64_t, int64_t, int
         scheduler, gmmAddrInfo, config, startLoopIdx, tileNum, typedBlockMmadContext, allowWeightL2Bypass,
         rowOffsetInExpert, params, gmTileSequence);
 
-    startBlockIdx = GetGmmNextStartBlock(startBlockIdx, tileNum, config.blockNum);
+    startBlockIdx = (startBlockIdx + tileNum) % config.blockNum;
 }
 
 template <uint8_t CombineQuantMode, typename ElementA, typename ElementB, typename ElementC, typename ElementMxScaleA,
@@ -897,12 +942,12 @@ __aicore__ inline void RunGmm2Generic(const AscendC::Shape<int64_t, int64_t, int
 template <typename ElementA, typename ElementB, typename ElementC, typename ElementMxScaleA, typename ElementMxScaleB,
           uint32_t Gmm1TileM = L1_TILE_M_256, bool TopkWeightsPrefetch = false, bool IsShared = false,
           bool IsLayered = false, bool IsWaveFlagGrained = false, bool NotifyCombineTileReady = false,
-          bool TokenCombine = false, bool SourceGmm1Fused = false>
+          bool TokenCombine = false, bool SourceGmm1Fused = false, class RoutedKernel = decltype(nullptr)>
 __aicore__ inline void RunGmm2A8W4(const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
                                    const GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
                                    const BlockJobContext& blockJob, uint32_t expertTokenCount,
                                    uint32_t rowOffsetInExpert, const Params* params = nullptr,
-                                   int32_t* gmTileSequence = nullptr, bool reverseBlocks = false)
+                                   int32_t* gmTileSequence = nullptr, bool reverseBlocks = false, RoutedKernel routed = nullptr)
 {
     static_assert(!IsShared || !NotifyCombineTileReady, "Shared expert GMM2 has its own completion counter");
     static_assert(!IsLayered || !NotifyCombineTileReady, "Layered GMM2 selects its synchronization through IsLayered");
@@ -911,8 +956,7 @@ __aicore__ inline void RunGmm2A8W4(const AscendC::Shape<int64_t, int64_t, int64_
     static_assert(!SourceGmm1Fused || (IsWaveFlagGrained && !IsShared && !IsLayered),
                   "Fused GMM1 readiness requires routed wave counters");
     static_assert(std::is_same_v<ElementA, __fp8e4m3>, "Activation must be __fp8e4m3");
-    static_assert(std::is_same_v<ElementB, __fp4e2m1x2> || (IsShared && std::is_same_v<ElementB, __fp8e4m3>),
-                  "Weights must be packed FP4 or native FP8 for a shared expert");
+    static_assert(std::is_same_v<ElementB, __fp4e2m1x2>, "Weight must be __fp4e2m1x2");
 
     using GmmConfig =
         GmmKernel::Config<true, 0, ElementA, ElementB, ElementC, ElementMxScaleA, ElementMxScaleB, false,
@@ -925,16 +969,16 @@ __aicore__ inline void RunGmm2A8W4(const AscendC::Shape<int64_t, int64_t, int64_
     uint32_t tileNum = scheduler.GetTileNum();
     uint32_t startLoopIdx = GetGmmFirstOwnedTile(config.blockIdx, config.blockNum, startBlockIdx, reverseBlocks);
     if (startLoopIdx >= tileNum) {
-        startBlockIdx = GetGmmNextStartBlock(startBlockIdx, tileNum, config.blockNum);
+        startBlockIdx = (startBlockIdx + tileNum) % config.blockNum;
         return;
     }
 
     GmmKernel::Gmm2ExecA8W4<ElementC, IsShared, IsLayered, NotifyCombineTileReady, TokenCombine,
                             GmmKernel::BlockScheduler, decltype(config)>(scheduler, gmmAddrInfo, config, startLoopIdx,
                                                                          tileNum, expertTokenCount, rowOffsetInExpert,
-                                                                         params, gmTileSequence);
+                                                                         params, gmTileSequence, routed);
 
-    startBlockIdx = GetGmmNextStartBlock(startBlockIdx, tileNum, config.blockNum);
+    startBlockIdx = (startBlockIdx + tileNum) % config.blockNum;
 }
 
 template <typename ElementA, typename ElementB, typename ElementC, typename ElementMxScaleA, typename ElementMxScaleB,
@@ -965,15 +1009,14 @@ __aicore__ inline void UpdateMoeExpertGmm2GlobalBuffer(const GmmExecutionConfig&
     constexpr uint32_t activationOutputElementsPerByte = PackedElementTraits<ActivationOutType>::ELEMENTS_PER_BYTE;
     uint64_t gmm1OutputDim = static_cast<uint64_t>(Get<N_VALUE>(state.problemShape));
     uint64_t tokenHiddenDim = static_cast<uint64_t>(Get<K_VALUE>(state.problemShape));
-    uint64_t logicalRow = static_cast<uint64_t>(state.globalTokenStartIndex) + rowOffsetInExpert;
-    uint64_t globalTokenStartIndex = logicalRow + workspace.waveRowDelta;
+    uint64_t globalTokenStartIndex = static_cast<uint64_t>(state.globalTokenStartIndex) + rowOffsetInExpert;
     uint32_t expertMGroupOffset = rowOffsetInExpert / L1_TILE_M_256;
     uint64_t activationOutputWidth = gmm1OutputDim / ACTIVATION_N_HALF;
     uint64_t activationScaleWidth =
         Ops::Base::CeilDiv(activationOutputWidth, static_cast<uint64_t>(MXFP_DIVISOR_SIZE)) * MXFP_MULTI_BASE_SIZE;
 
     gmmAddrInfo.gmm2OutGlobal = workspace.gmm2MmadResPtr + globalTokenStartIndex * tokenHiddenDim * sizeof(bfloat16_t);
-    gmmAddrInfo.metaInfoGlobal = workspace.metaInfoPtr + logicalRow * META_INFO_SIZE * sizeof(int32_t);
+    gmmAddrInfo.metaInfoGlobal = workspace.metaInfoPtr + globalTokenStartIndex * META_INFO_SIZE * sizeof(int32_t);
     gmmAddrInfo.aGlobal = workspace.activationQuantDataPtr + globalTokenStartIndex * activationOutputWidth /
                                                                  activationOutputElementsPerByte *
                                                                  sizeof(ActivationOutType);
@@ -1027,12 +1070,21 @@ __aicore__ inline void UpdateSharedExpertGmm2GlobalBuffer(const MoeStageCommonCo
         sharedExpertTokenStartIndex * activationOutputWidth / activationElementsPerByte * sizeof(ActivationType);
     gmmAddrInfo.aScaleGlobal = workspace.sharedExpertActivationScalePtr +
                                sharedExpertTokenStartIndex * activationScaleWidth * sizeof(QuantScaleType);
+#ifdef DEEPEP_MEGAMOE_ROCE
     gmmAddrInfo.bGlobal = GetExpertWeightAddr<WeightType>(
-        weights.weight2, gmmConfig.isSharedPerExpertWeightTensor, sharedExpertIdx,
+        weights.weight2, gmmConfig.sharedWeightList, sharedExpertIdx,
         static_cast<uint64_t>(sharedExpertIdx) * tokenHiddenDim * activationOutputWidth / weightElementsPerByte);
     gmmAddrInfo.bScaleGlobal = GetExpertWeightAddr<QuantScaleType>(
-        weights.weightScales2, gmmConfig.isSharedPerExpertWeightTensor, sharedExpertIdx,
+        weights.weightScales2, gmmConfig.sharedWeightList, sharedExpertIdx,
         static_cast<uint64_t>(sharedExpertIdx) * tokenHiddenDim * activationScaleWidth);
+#else
+    gmmAddrInfo.bGlobal = GetExpertWeightAddr<WeightType>(
+        weights.weight2, gmmConfig.isPerExpertWeightTensor, sharedExpertIdx,
+        static_cast<uint64_t>(sharedExpertIdx) * tokenHiddenDim * activationOutputWidth / weightElementsPerByte);
+    gmmAddrInfo.bScaleGlobal = GetExpertWeightAddr<QuantScaleType>(
+        weights.weightScales2, gmmConfig.isPerExpertWeightTensor, sharedExpertIdx,
+        static_cast<uint64_t>(sharedExpertIdx) * tokenHiddenDim * activationScaleWidth);
+#endif
     uint32_t tokenGroupCount = Ops::Base::CeilDiv(commonConfig.tokenNum, Gmm1TileM);
     gmmAddrInfo.sharedExpertGmm2TileCounter =
         reinterpret_cast<__gm__ int32_t*>(workspace.sharedExpertGmm2TileCounterPtr) +
@@ -1178,8 +1230,9 @@ __aicore__ inline __gm__ int32_t* GetTokenCombineReadyCounter(const Params& para
 __aicore__ inline uint32_t GetTokenCombineProducerCount(const MoeStageCommonConfig& common, const AivJobContext& job,
                                                         uint32_t rowCount)
 {
-    const uint32_t tiles = GetGmm2SliceTiles<L1_TILE_M_256, L1_TILE_N>(rowCount, common.tokenHiddenDim);
-    return GetGmm2ProducerCount(tiles, job.totalJobs);
+    uint32_t tiles = GetMGroupCountForRows(rowCount, L1_TILE_M_256) *
+                     Ops::Base::CeilDiv(common.tokenHiddenDim, static_cast<uint32_t>(L1_TILE_N));
+    return tiles < job.totalJobs ? tiles : job.totalJobs;
 }
 
 // 由调用方保证仅实际生产核、每 slice 调用一次。先完成 FIX 写出，再发布完成计数。
@@ -1195,11 +1248,20 @@ __aicore__ inline void NotifyTokenCombineSliceReady(const Params& params, uint32
 // 按完整 token 行发送当前专家 slice；调用方传入的 job 已包含所需的通信 owner 轮换。
 // InputReadyChecked=true 仅供已探测同一 slice 就绪的优先级调度器使用。
 // 其他调用保留一次阻塞等待；输出 metadata、发送目的地及 timer 协议不变。
+#ifdef DEEPEP_MEGAMOE_ROCE
+template <bool InputReadyChecked = false>
+__aicore__ inline void RunTokenCombineSlice(const MoeStageCommonConfig& common, const AivJobContext& job,
+                                            const Params& params, const ExpertLoopState& state, uint32_t rowStart,
+                                            uint32_t rowCount, AscendTimerDevice& timer, WaveCombineScratch& scratch,
+                                            const WorkRange* assigned = nullptr)
+{
+#else
 template <bool InputReadyChecked = false>
 __aicore__ inline void RunTokenCombineSlice(const MoeStageCommonConfig& common, const AivJobContext& job,
                                             const Params& params, const ExpertLoopState& state, uint32_t rowStart,
                                             uint32_t rowCount, AscendTimerDevice& timer, WaveCombineScratch& scratch)
 {
+#endif
     if constexpr (g_coreType == AIC) {
         return;
     }
@@ -1207,17 +1269,29 @@ __aicore__ inline void RunTokenCombineSlice(const MoeStageCommonConfig& common, 
         return;
     }
     uint64_t globalRowStart = static_cast<uint64_t>(state.globalTokenStartIndex) + rowStart;
+#ifdef DEEPEP_MEGAMOE_ROCE
+    WorkRange owned = assigned != nullptr ? *assigned : GetWaveCombineOwnedRange(job, rowCount, globalRowStart);
+#else
     WorkRange owned = GetWaveCombineOwnedRange(job, rowCount, globalRowStart);
+#endif
     if (owned.count == 0U) {
         return;
     }
     // 按实际单卡 BS 选择，不能用专家 slice 行数：Prefill 恢复两槽以限制并发搬运，Decode 保留六槽。
     // AIV1 任务不抢占；Dispatch/Combine 均排空后才交还 UB 和事件 0..5。
+#ifdef DEEPEP_MEGAMOE_ROCE
+    auto buffers =
+        common.tokenNum <= W4A8_SMALL_BATCH_MAX_TOKENS
+            ? InitWaveCombineBuffers<COMBINE_NO_QUANT>(common, scratch, UsePacketizedGatewayCombine(params.tilingData))
+            : InitWaveCombineBuffers<COMBINE_NO_QUANT, false, 2U>(common, scratch,
+                                                                  UsePacketizedGatewayCombine(params.tilingData));
+#else
     auto buffers = common.tokenNum <= W4A8_SMALL_BATCH_MAX_TOKENS
                        ? InitWaveCombineBuffers<COMBINE_NO_QUANT>(common, scratch)
                        : InitWaveCombineBuffers<COMBINE_NO_QUANT, false, 2U>(common, scratch);
-    GM_ADDR sliceOutput = params.workspaceInfo.gmm2MmadResPtr + (globalRowStart + params.workspaceInfo.waveRowDelta) *
-                                                                    common.tokenHiddenDim * sizeof(bfloat16_t);
+#endif
+    GM_ADDR sliceOutput =
+        params.workspaceInfo.gmm2MmadResPtr + globalRowStart * common.tokenHiddenDim * sizeof(bfloat16_t);
     uint32_t rowSequence = 0U;
     timer.SetSlice(state.expertIdx, rowStart, rowCount);
     for (uint32_t done = 0U; done < owned.count;) {

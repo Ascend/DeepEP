@@ -6,73 +6,8 @@ Modified by Joyce_An 2026
 # 构建、打包与安装
 
 wheel 包含 Host 运行时、Notify 及 HT/LL dispatch/combine kernel。输入和执行约束见 [Elastic 接口](elastic.md)，资源与事件见 [API 指南](api.md)。
-MegaMoE 和 EpGmmFused 各有一个可选构建开关。启用 MegaMoE 后，推理与训练一起构建。
+MegaMoE 和 EpGmmFused 通过独立开关选择构建，见下文实验组件说明。
 包名为 `ascend-deepep`，导入名仍为 `deep_ep`；不要与其他提供 `deep_ep` 的包装在同一环境。
-
-## 可选动态 SHMEM metadata
-
-固定地址和动态地址模式共用 `dependencies.lock.json` 中锁定的 SHMEM dev 提交，均支持按实例单边释放。
-默认使用固定地址。构建动态地址 SDK 时执行以下命令。
-
-```bash
-git submodule update --init --recursive
-python scripts/build_shmem.py --enable-device-symbol
-```
-
-已有 SDK 要切换模式时，停止使用该 SDK 的进程后加 `--rebuild`，然后重新构建并安装
-DeepEP wheel。切回固定模式时执行 `python scripts/build_shmem.py --rebuild`。模式参与 SDK 身份和构建缓存，
-不能只替换 `libshmem.so`。使用外部动态 SDK 时，先用 `scripts/record_shmem_sdk.py`
-登记与锁定提交一致的安装包；动态模式要求同包的 `libshmem_device.a` 和设备头文件。
-
-DeepEP 根据安装头文件自动选择编译方式，不需要额外定义 `ACLSHMEM_DYNAMIC_META`。
-动态模式会在首次原生后端使用时、创建 Buffer 前加载两个主要 kernel 库，并保持模块驻留；
-普通 `import deep_ep` 仍不加载驱动或设备库。应用中的其他 SHMEM 算子也必须在第一次
-SHMEM 初始化前加载，且使用同模式的 SDK 编译。运行时须提供 `aclrtGetSymbolAddress`，
-同时满足本仓 CANN/芯片要求。此次接入范围不包含可选 MegaMoE。
-
-### Host 地址占用回归
-
-`tests/clos/source/test_metadata_address.py` 在每个 rank 创建 `ElasticBuffer` 前，
-用 Linux `mmap(MAP_FIXED_NOREPLACE)` 精确保留旧 metadata 的 32 MiB 地址区间，
-持续到 Buffer 销毁。使用 `PROT_NONE` 只占虚拟地址，不消耗对应物理内存；
-不使用普通 NumPy 分配，因为后者不能保证命中目标地址。已有映射不会被覆盖，
-注入失败或返回地址不符直接报错。
-
-在已分配的双卡 Linux 环境中，分别构建并安装 **fixed / dynamic 两套完整 SDK 和 wheel**，
-每组用新进程运行。四组预期如下：
-
-| SDK / wheel 模式 | 占用旧地址 | 预期 |
-| --- | --- | --- |
-| fixed | 否 | 初始化、设备 barrier、销毁成功 |
-| fixed | 是 | 原生 SHMEM 初始化报错，复现冲突 |
-| dynamic | 否 | 初始化、设备 barrier、销毁成功 |
-| dynamic | 是 | 初始化、设备 barrier、销毁成功 |
-
-```bash
-export ASCEND_RT_VISIBLE_DEVICES=0,1
-export DEEPEP_SHMEM_ENDPOINT=tcp://127.0.0.1:19091
-set -o pipefail
-
-# 安装 fixed SDK/wheel 后，先跑正常对照，再注入地址冲突。
-python tests/clos/source/test_metadata_address.py --metadata-mode fixed \
-  --expect-init success --output-dir /tmp/meta-fixed-control 2>&1 | tee /tmp/meta-fixed-control.log
-python tests/clos/source/test_metadata_address.py --metadata-mode fixed \
-  --occupy-old-meta --expect-init failure --output-dir /tmp/meta-fixed-collision 2>&1 | tee /tmp/meta-fixed-collision.log
-
-# 切换为 dynamic SDK，重建并安装 DeepEP wheel 后，在新进程运行。
-python tests/clos/source/test_metadata_address.py --metadata-mode dynamic \
-  --expect-init success --output-dir /tmp/meta-dynamic-control 2>&1 | tee /tmp/meta-dynamic-control.log
-python tests/clos/source/test_metadata_address.py --metadata-mode dynamic \
-  --occupy-old-meta --expect-init success --output-dir /tmp/meta-dynamic-collision 2>&1 | tee /tmp/meta-dynamic-collision.log
-```
-
-设备和端口需替换为已分配资源；输出目录必须全新。默认 EP2、单机，
-`--first-device` 设置进程可见的起始设备号，`--dist-init-method` 设置 HCCL 建组端口，
-`--timeout` 为每个 rank 的整体超时（默认 180 秒）。
-每个 rank 保存实际 wheel 构建信息、占用地址、执行阶段和结果到 JSON。
-负例只接受原生 `aclshmemx_init_attr*` 返回的错误，导入失败、设备崩溃或超时均不算通过；
-仍需结合 fixed 正常对照和 SHMEM 原始日志确认是地址冲突，而非其他初始化错误。
-此用例验证初始化及设备 barrier，不替代 dispatch/combine 精度回归。
 
 ## 前置条件
 
@@ -85,21 +20,22 @@ python tests/clos/source/test_metadata_address.py --metadata-mode dynamic \
 - 同一构建 Python 环境安装匹配的 Torch/torch_npu；Clos Host 扩展需要其头文件和库，构建指纹记录框架版本及 C++ ABI。
 - 由本仓子模块构建或使用外部固定提交的 SHMEM SDK（见 `dependencies.lock.json`），安装根包含 `include/`、
   `lib/libshmem.so` 以及 `src/device`、`src/device_simt` 等 Device 头文件。
-- 普通（HT）dispatch/combine 依赖 SHMEM 的 shared-jetty 支持，包括 Host 配置接口和 Device 共享队列状态；使用锁文件固定的 `cann/shmem` dev 提交，不直接跟随分支最新版本。
+- 普通（HT）dispatch/combine 依赖 SHMEM 的 shared-jetty 支持，包括 Host 配置接口和 Device 共享队列状态；使用锁文件固定的 `cann/shmem` `release/v1.8.0` 提交，不直接跟随分支最新版本。
 - CANN 安装中须包含 `tools/bisheng_compiler/bin/bisheng`，Device 使用 `-xasc` 编译。
-- CPU 测试使用 `requirements-dev.txt` 和 PyTorch，安装命令见[测试说明](../tests/README.md#cpu-回归)。wheel 构建依赖固定在 `pyproject.toml`。
+- 普通 CPU 测试仅需 `requirements-dev.txt`；wheel 构建依赖固定在 `pyproject.toml`。
 - wheel 构建不自动下载/编译外部 SDK。构建时将所选 SHMEM SDK 的运行库打入 wheel；驱动和 CANN 仍由部署环境提供。
+
+全仓共用上述 SDK。1.8.0 含 IPv6 与 HNS_1825 全卡同步修复；UDMA shared-jetty 改由初始化属性配置。该 release 不含旧 dev 的稀疏 peer/QP 准入接口：有该符号时仍使用稀疏准入，否则完整建链，算子 QP 编号不变，但初始化资源和耗时需要在对应机型重新验证。
+
+UBX RDMA V2 Combine 构建与运行说明见 [UBX](ubx.md)。
 
 ## 可选实验组件
 
 MegaMoE 的构建和多机测试入口位于 `experiments/megamoe/scripts/`，
 命令、依赖和环境配置见 [MegaMoE 使用说明](../experiments/megamoe/README.md#2-编译安装)。
-Ascend950 的 W4A8、W8A8 和 BF16 前反向统一通过 `DEEPEP_BUILD_MEGAMOE=ON` 构建。
-使用根仓锁定的 CATLASS/SHMEM、兼容的 PyTorch/torch_npu，并通过 wheel 安装。
-BF16 的调用方式见 [MegaMoE BF16 推理与训练](../experiments/megamoe/README.md#bf16前向与训练)。
 EpGmmFused 通过 `DEEPEP_BUILD_EP_GMM_FUSED=ON` 构建 AllToAllV → GMM 和 GMM → AllToAllV，
 需要单独准备 CatCCOS、其 CATLASS 依赖及 SHMEM SDK，见 [EpGmmFused 使用说明](../experiments/ep_gmm_fused/README.md#构建)。
-基础包使用下面的通用构建流程，这些可选组件默认均关闭。
+基础包使用下面的通用构建流程，两个实验组件默认均关闭。
 
 ## 分步骤构建（外部 SDK、打包或 CI）
 
@@ -107,7 +43,7 @@ EpGmmFused 通过 `DEEPEP_BUILD_EP_GMM_FUSED=ON` 构建 AllToAllV → GMM 和 GM
 
 ```bash
 source /path/to/ascend-toolkit/set_env.sh
-git submodule update --init --recursive
+git submodule update --init --recursive -- third-party/shmem
 unset SHMEM_ROOT CATLASS_ROOT  # 使用仓内依赖；外部 SDK 用户见下文。
 python scripts/build_shmem.py
 export DEEPEP_NPU_ARCH=Ascend950
@@ -119,12 +55,15 @@ python -m pip install -r requirements-build.txt
 准备脚本默认要求 SHMEM 源码干净且提交与锁文件一致；已有 build/install 时要求显式 `--rebuild`（会再生成这些构建产物）。
 更换 SDK 前停止使用它的作业，之后重建 wheel。完整边界及离线依赖见 [第三方依赖](../third-party/README.md)。
 
+外部 SDK 必须以 HNS_1825 RDMA 构建。下面的 `HNS_1825_PI_ON_CHIP` 必须由 SDK 提供方根据编译记录设置为 0 或 1，不能由算子自行猜测。
+
 已有外部 SDK 时，加载 CANN 环境、设置 `DEEPEP_NPU_ARCH=Ascend950` 并安装 `requirements-build.txt` 后，跳过子模块准备和 SHMEM 构建，改用：
 
 ```bash
 export SHMEM_ROOT=/path/to/pinned/shmem-sdk
 # 仅未登记身份的 SDK 运行一次；不能改 manifest 来绕过源码/二进制检查。
 python scripts/record_shmem_sdk.py --sdk "$SHMEM_ROOT" \
+  --hns-1825-pi-on-chip "$HNS_1825_PI_ON_CHIP" \
   --revision "$(python -c 'import json; print(json.load(open("dependencies.lock.json"))["shmem"]["revision"])')"
 # 启用 MegaMoE 且不用仓内子模块时，再设置 CATLASS_ROOT=/path/to/pinned/catlass。
 ```
@@ -133,8 +72,8 @@ sdist 不携带子模块，解包后构建需显式设置 SHMEM_ROOT，以及启
 下方自动化验证入口会将原 checkout 的默认依赖路径固定为绝对路径，确保 sdist 重建使用相同 SDK。
 
 版本声明由 SDK 提供方负责，脚本校验固定公共头文件、记录头文件及库的校验和；不把“头文件一致”等同于“二进制来源可信”。
-基础包、MegaMoE（含 URMA）和 EpGmmFused 共用锁文件中的 SHMEM dev 提交。
-使用外部 SDK 时必须先登记。缺少 `deepep-sdk.json`、提交不匹配或校验和不一致时，构建会停止。
+基础构建对 SDK 身份或校验和不匹配发出警告，并记录实际头文件和库的校验和；缺少必需文件仍会失败。
+MegaMoE 构建及仓内 SDK 复用保持严格校验，SDK 必须与锁文件匹配，不能修改 manifest 绕过检查。
 
 `setup.py` 元数据查询不需要 SDK/框架。实际构建只经 `build_support.py` 调用根 CMake。
 不同工具链、SDK、Python 环境和构建模式使用不同指纹目录；源码哈希仅用于标识产物，
@@ -183,7 +122,7 @@ python -m pip install --force-reinstall --no-deps /path/to/shared/wheels/实际�
 
 `pip wheel` 只编译打包，不安装。第一条仅执行一次，第二条在每个独立 Python 环境执行；
 使用本次生成的实际文件名，不要硬编码旧版本，也不要在多台机器同时编译同一共享 checkout。
-每台运行节点都需要加载匹配的 CANN 环境并设置运行时共享 endpoint；SHMEM 使用同一 wheel 内附的运行库，详见
+每台运行节点都需要加载匹配的 CANN/SHMEM 环境并设置运行时共享 endpoint，详见
 [单机/多机测试](../tests/README.md)。
 
 若需要同时交付源码包与 wheel，可在安装构建依赖后执行
@@ -195,17 +134,6 @@ python -m pip install --force-reinstall --no-deps /path/to/shared/wheels/实际�
 export CMAKE_BUILD_PARALLEL_LEVEL=8
 export DEEPEP_BUILD_TYPE=RelWithDebInfo  # Release / RelWithDebInfo / Debug
 ```
-
-排查 Global Clos dispatch 或 UDMA 发送异常时，可在构建前执行
-`export DEEPEP_CLOS_DEBUG=ON`，然后重新构建并安装。此开关独立于
-`DEEPEP_BUILD_TYPE`，可在 Release 下开启。开启后，设备端会额外检查
-metadata 打包窗口的 token 范围和顺序、channel 前缀与发送计数、本卡复制索引、
-SIMT 元数据写入范围及 scale 的 channel 跨度，并在相关 trap 前打印定位信息。
-同一 SIMT warp 中同时触发同一检查的线程只打印一次。
-默认值为 `OFF`，跳过上述额外检查。请保持路由、前缀及缓存 plan 一致，
-不要修改 handle 内部张量。WQE 源和目标、接收输出容量、scale 前缀和 token
-范围等基础检查及通信超时日志在两种构建下均保留。
-可通过 `_build_info.json` 的 `clos_debug` 字段核实实际构建选项。
 
 支持 Ninja、Unix Makefiles 等单配置生成器。不同构建模式保留各自的缓存。
 并行度改变不会切换缓存；内外层并行任务可能重叠，内存不足时降低并行度。
@@ -262,6 +190,10 @@ python scripts/validate_package.py --output /path/to/another-new-directory \
 
 ## CI 与产物
 
-按变更范围运行 pre-commit、CPU API、参考、运行时和构建预检，并在匹配环境中执行设备检查。CPU fault-injection 使用 Linux/g++；CANN ABI 和 NPU 测试在目标环境单独执行。检查命令见[开发指南](development.md#提交前检查与-ci)，Runner 和触发配置见 [CI 部署与门禁](ci.md)。
+当前仓库未配置自动 CI 流水线。请手动运行 pre-commit，并按变更范围运行 CPU API、参考、运行时和构建预检。CPU fault-injection 使用 Linux/g++，不等于 CANN ABI 或 NPU 测试。检查命令见[开发指南](development.md#提交前检查与-ci)。
 
 在具备 CANN、SHMEM、框架与已分配 NPU 的环境执行本页验证命令。保留 `source-tests.xml`、`installed-tests.xml`、`validation.json` 和逐 rank 输出，wheel/sdist 作为独立产物归档。安装成功、CPU 通过和设备算子通过分别记录，不互相替代。
+
+### 双机 EP32 MegaMoE
+
+设置 `CATLASS_ROOT` 后运行 `bash experiments/megamoe/scripts/build.sh`。构建脚本使用锁文件中的 SHMEM `b41a8fa` 和 HNS_1825，并在安装后加载两种 MegaMoE 扩展。由旧 SDK 升级时，先停止使用它的作业，再向该命令追加 `--rebuild-shmem`。运行及接口示例见 [MegaMoE 说明](../experiments/megamoe/README.md)。

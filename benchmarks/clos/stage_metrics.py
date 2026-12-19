@@ -68,31 +68,19 @@ class L2CacheFlush:
         return invoke
 
 
-def prepare_v2_sample(buffer, flush_cache):
-    """Finish eviction, then rendezvous on the Buffer's existing stream.
-
-    L2CacheFlush completes eviction before returning. The blocking device
-    barrier orders both caller/communication streams before sample markers;
-    runtime.barrier() instead creates and destroys an ACL stream per call.
-    """
-    flush_cache()
-    buffer.barrier(use_comm_stream=True, with_cpu_sync=True)
-
-
 STAGES = {
     "dispatch_layout_kernel": "layout",
-    "dispatch_layout_simt_kernel": "layout",
     "notify_dispatch_kernel": "notify",
     "cached_notify_dispatch_kernel": "notify",
     "cached_notify_combine_kernel": "notify",
-    "direct_dispatch_udma_kernel": "comm",
-    "direct_combine_udma_comm_kernel": "comm",
-    "direct_combine_udma_early_kernel": "early_submit",
-    "direct_combine_udma_remaining_kernel": "comm",
-    "direct_combine_udma_reduce_kernel": "reduce",
-    "direct_combine_udma_kernel": "fused_combine",
-    "permute_kernel": "permute",
-    "unpermute_kernel": "unpermute",
+    "v1_dispatch_udma_kernel": "comm",
+    "v1_combine_udma_comm_kernel": "comm",
+    "v1_combine_udma_early_kernel": "early_submit",
+    "v1_combine_udma_remaining_kernel": "comm",
+    "v1_combine_udma_reduce_kernel": "reduce",
+    "v1_combine_udma_kernel": "fused_combine",
+    "expand_kernel": "expand",
+    "aggregate_kernel": "aggregate",
 }
 LIMITS = [
     "New captures use two guard iterations on each side and fixed sample IDs linked to caller-stream "
@@ -107,11 +95,11 @@ LIMITS = [
     "metadata and (dispatch) GM output copy; it is not an isolated NIC transfer timer.",
     "device_sum_us sums all API device kernels. device_span_us includes gaps between those kernels; "
     "caller_us is measured separately without profiler and includes host submission/event waits.",
-    "combine_stage_us = unpermute_us + comm_us; excludes notify and final reduce. "
+    "combine_stage_us = aggregate_us + comm_us; excludes notify and final reduce. "
     "It is reported separately from comm_us and full API time.",
     "For early single-source combine, comm_us is early_submit_us + late_comm_us. "
-    "The NIC can progress during unpermute; comm_us alone is not the full transfer interval. "
-    "Use combine_stage_us for unpermute plus communication, or combine_stage_span_us including kernel gaps.",
+    "The NIC can progress during aggregate; comm_us alone is not the full transfer interval. "
+    "Use combine_stage_us for aggregate plus communication, or combine_stage_span_us including kernel gaps.",
     "Algorithm bytes = T*K*H*element_bytes, including invalid top-k slots. "
     "valid_algorithm_bytes excludes invalid slots. Combine payload is always BF16.",
     "L2 eviction mode is recorded in flush_l2_cache/l2_flush_bytes. When enabled, eviction precedes "
@@ -122,13 +110,13 @@ LIMITS = [
 ]
 V1_LIMITS = [s for s in LIMITS if not s.startswith(("combine_stage_us", "For early single-source"))] + [
     "V1 uses public Buffer APIs: fresh dispatch includes get_dispatch_layout; expanded "
-    "dispatch adds Buffer.permute; expanded combine adds unweighted Buffer.unpermute. "
+    "dispatch adds Buffer.expand; expanded combine adds unweighted Buffer.aggregate. "
     "Top-k weights are returned metadata (expanded_values), not payload multipliers.",
     "Public V1 combine fuses transfer and final rank reduction. fused_combine_us measures "
     "that entire kernel; comm_us/reduce_us/combine_stage_us and their bandwidths are null, "
     "not zero. logical_fused_combine_GBps uses the official logical numerator but INCLUDES "
     "reduce, so it is not the official communication bandwidth. combine_with_reduce_us "
-    "adds unpermute to that fused kernel; notify is still separate.",
+    "adds aggregate to that fused kernel; notify is still separate.",
 ]
 
 
@@ -224,33 +212,15 @@ def byte_ledger(counts, rank, *, tokens, hidden, topk, dtype, idx_bytes, op):
     )
 
 
-def _profile_events(trace):
-    if isinstance(trace, list):
-        return trace
-    events = json.loads(Path(trace).read_text(encoding="utf-8"), parse_float=Decimal)
-    if isinstance(events, dict):
-        events = events.get("traceEvents", [])
-    # CANN can mirror record_function ranges onto runtime and device tracks.
-    # When a Host track exists, only its annotations identify calls.
-    if any(e.get("cat") == "cpu_op" and e.get("name", "").startswith(PROFILE_SAMPLE_RANGE) for e in events):
-        return [
-            e
-            for e in events
-            if e.get("cat") == "cpu_op"
-            or not (e.get("name") == L2_FLUSH_RANGE or e.get("name", "").startswith(PROFILE_SAMPLE_RANGE))
-        ]
-    return events
-
-
-def select_profile_samples(
-    rows, trace, iterations, device, *, allow_shmem_barrier=False, allow_elastic_barrier=False, allow_v1_barrier=False
-):
+def select_profile_samples(rows, trace, iterations, device, *, allow_shmem_barrier=False):
     """Select fixed IDs 0..N-1 using caller-stream device events, not row count.
 
     Guards may be clipped by capture boundaries. A missing marker/kernel in a
     measured sample is still an error; never independently shift rank samples.
     """
-    events = _profile_events(trace)
+    events = json.loads(Path(trace).read_text(encoding="utf-8"), parse_float=Decimal)
+    if isinstance(events, dict):
+        events = events.get("traceEvents", [])
     annotations, starts, ends, tasks = {}, [], {}, {}
     for event in events:
         name, phase = event.get("name", ""), event.get("ph")
@@ -330,20 +300,12 @@ def select_profile_samples(
         if not overlap:
             if begin < intervals[0][0] or begin >= intervals[-1][1]:
                 continue  # explicitly outside the fixed measured interval
-            # Only benchmark alignment in a gap is excluded. The same kernel
-            # names can appear in actual API work within a measured sample.
-            name = row["Name"]
-            one_block = str(row.get("Block Num", "")).strip() == "1"
+            # CANN SHMEM's blocking Host barrier launches this device kernel.
+            # Only benchmark alignment in a gap is excluded; an in-sample
+            # barrier is retained, and unknown/out-of-device tasks still fail.
             if (
-                (
-                    (allow_shmem_barrier and name == "_Z24barrier_on_stream_kernelim")
-                    or (allow_elastic_barrier and name == "cached_notify_combine_kernel" and one_block)
-                    or (
-                        (allow_v1_barrier or allow_elastic_barrier)
-                        and name == "deepep_instance_sync_kernel"
-                        and one_block
-                    )
-                )
+                allow_shmem_barrier
+                and row["Name"] == "_Z24barrier_on_stream_kernelim"
                 and str(row["Device_id"]).strip() == str(device)
                 and str(row["Step Id"]).strip() == "1"
             ):
@@ -358,14 +320,16 @@ def select_profile_samples(
     return selected, intervals, host_ranges, len(rows) - len(selected)
 
 
-def split_cache_flush(rows, trace, iterations, device, *, sample_host_ranges=None, before_samples=False):
+def split_cache_flush(rows, trace, iterations, device, *, sample_host_ranges=None):
     """Follow torch_to_npu flows from annotated Host calls to device kernels.
 
     Host annotations are not device execution intervals. Match flow endpoints
     to trace tasks, then use device-side name/start time to identify CSV rows.
     An API's own zero_ is retained even when it has the same kernel name.
     """
-    events = _profile_events(trace)
+    events = json.loads(Path(trace).read_text(encoding="utf-8"), parse_float=Decimal)
+    if isinstance(events, dict):
+        events = events.get("traceEvents", [])
     annotations = []
     tasks, flow_starts, flow_ends = {}, [], {}
     for event in events:
@@ -374,13 +338,9 @@ def split_cache_flush(rows, trace, iterations, device, *, sample_host_ranges=Non
             if not start.is_finite() or not duration.is_finite() or duration <= 0:
                 raise ValueError("invalid L2 flush annotation timestamp")
             entry = (start, start + duration, event.get("pid"), event.get("tid"))
-            if (
-                before_samples
-                or sample_host_ranges is None
-                or any(
-                    pid == entry[2] and tid == entry[3] and a <= start and start + duration <= b
-                    for a, b, pid, tid in sample_host_ranges
-                )
+            if sample_host_ranges is None or any(
+                pid == entry[2] and tid == entry[3] and a <= start and start + duration <= b
+                for a, b, pid, tid in sample_host_ranges
             ):
                 annotations.append(entry)
         if event.get("ph") == "X":
@@ -393,37 +353,6 @@ def split_cache_flush(rows, trace, iterations, device, *, sample_host_ranges=Non
             elif event.get("ph") == "f":
                 flow_ends.setdefault(key, []).append(event)
     annotations.sort(key=lambda a: a[0])
-    if before_samples:
-        if sample_host_ranges is None:
-            raise ValueError("pre-sample L2 flush requires sample markers")
-        ends = [
-            e
-            for e in events
-            if e.get("ph") == "X" and e.get("name", "").startswith(PROFILE_SAMPLE_RANGE) and e["name"].endswith("/end")
-        ]
-        selected = []
-        for i, (start, _, pid, tid) in enumerate(sample_host_ranges):
-            previous_ends = [
-                Decimal(str(event["ts"])) + Decimal(str(event["dur"]))
-                for event in ends
-                if (event.get("pid"), event.get("tid")) == (pid, tid)
-                and Decimal(str(event["ts"])) + Decimal(str(event["dur"])) <= start
-            ]
-            lower = max(previous_ends, default=Decimal("-Infinity"))
-            candidates = [
-                entry
-                for entry in annotations
-                if entry[2:] == (pid, tid)
-                and entry[1] <= start
-                and entry[0] >= lower
-                and (i == 0 or entry[0] >= sample_host_ranges[i - 1][1])
-            ]
-            # Warmup/guard flushes may precede sample zero. Later samples must
-            # have exactly one flush since the preceding measured call ended.
-            if not candidates or (i > 0 and len(candidates) != 1):
-                raise ValueError("missing/ambiguous pre-sample L2 flush")
-            selected.append(candidates[-1])
-        annotations = selected
     if len(annotations) != iterations or any(a[1] > b[0] for a, b in zip(annotations, annotations[1:])):
         raise ValueError("expected one nonoverlapping L2 flush annotation per iteration; check profiler trace export")
 
@@ -490,33 +419,10 @@ def split_cache_flush(rows, trace, iterations, device, *, sample_host_ranges=Non
     return kept, intervals, excluded
 
 
-def parse_profile(
-    root,
-    op,
-    expanded,
-    iterations,
-    device,
-    aiv,
-    *,
-    api="v2",
-    flush_l2_cache=False,
-    sample_markers=False,
-    all_rank_sync_each_iteration=False,
-    notify_aiv=0,
-    permute_aiv=0,
-    unpermute_aiv=0,
-    reduce_aiv=0,
-):
-    """A list of ops denotes equal consecutive blocks with their own guards."""
+def parse_profile(root, op, expanded, iterations, device, aiv, *, api="v2", flush_l2_cache=False, sample_markers=False):
+    """Fail closed on missing, duplicated or unrecognizable profiler samples."""
     if api not in ("v1", "v2") or iterations <= 0:
         raise ValueError("invalid API or iteration count")
-    grouped = isinstance(op, (list, tuple))
-    ops = list(op) if grouped else [op]
-    if grouped and (not ops or not sample_markers):
-        raise ValueError("grouped profiles require operators and explicit sample IDs")
-    guard = PROFILE_GUARD_ITERS if grouped else 0
-    measured = iterations
-    iterations = len(ops) * (measured + 2 * guard)
     root = Path(root)
     csvs = list(root.rglob("kernel_details.csv"))
     traces = list(root.rglob("trace_view.json"))
@@ -530,142 +436,66 @@ def parse_profile(
         rows = list(csv.DictReader(stream))
     rows.sort(key=lambda r: Decimal(r["Start Time(us)"].strip()))
     sample_intervals, sample_host_ranges, discarded = [], None, 0
-    flush_intervals, flush_kernels = [], []
-    trace = _profile_events(traces[0]) if sample_markers or flush_l2_cache else None
-    if all_rank_sync_each_iteration and not sample_markers:
-        raise ValueError("all-rank pre-sample synchronization requires sample markers")
-    if all_rank_sync_each_iteration and flush_l2_cache:
-        # New V2 captures evict before the blocking rank rendezvous and start
-        # marker. Identify those flushes by Host flows before selecting kernels.
-        _, _, host_ranges, _ = select_profile_samples([], trace, iterations, device)
-        rows, flush_intervals, flush_kernels = split_cache_flush(
-            rows, trace, iterations, device, sample_host_ranges=host_ranges, before_samples=True
-        )
     if sample_markers:
-        has_combine = any(key.startswith("combine") for key in ops)
         rows, sample_intervals, sample_host_ranges, discarded = select_profile_samples(
-            rows,
-            trace,
-            iterations,
-            device,
-            allow_shmem_barrier=has_combine or all_rank_sync_each_iteration,
-            allow_elastic_barrier=all_rank_sync_each_iteration,
-            allow_v1_barrier=api == "v1" and has_combine,
+            rows, traces[0], iterations, device, allow_shmem_barrier=op.startswith("combine")
         )
-    if flush_l2_cache and not all_rank_sync_each_iteration:
+    flush_intervals, flush_kernels = [], []
+    if flush_l2_cache:
         rows, flush_intervals, flush_kernels = split_cache_flush(
-            rows, trace, iterations, device, sample_host_ranges=sample_host_ranges
+            rows, traces[0], iterations, device, sample_host_ranges=sample_host_ranges
         )
-    results = []
-    for index, operation in enumerate(ops):
-        start = index * (measured + 2 * guard) + guard
-        span = slice(start, start + measured)
-        intervals = sample_intervals[span]
-        block = rows
-        if grouped:
-            block = [r for r in rows if intervals[0][0] <= Decimal(r["Start Time(us)"].strip()) < intervals[-1][1]]
-        results.append(
-            _validate_block(
-                root,
-                operation,
-                expanded,
-                measured,
-                device,
-                aiv,
-                api,
-                notify_aiv,
-                permute_aiv,
-                unpermute_aiv,
-                reduce_aiv,
-                block,
-                artifacts,
-                intervals,
-                flush_intervals[span],
-                flush_kernels[span],
-                discarded,
-                all_rank_sync_each_iteration,
-            )
-        )
-        if grouped:
-            results[-1]["sampling"]["capture_sample_offset"] = start
-    return results if grouped else results[0]
-
-
-def _validate_block(
-    root,
-    op,
-    expanded,
-    iterations,
-    device,
-    aiv,
-    api,
-    notify_aiv,
-    permute_aiv,
-    unpermute_aiv,
-    reduce_aiv,
-    rows,
-    artifacts,
-    sample_intervals,
-    flush_intervals,
-    flush_kernels,
-    discarded,
-    all_rank_sync_each_iteration,
-):
-    sample_markers = bool(sample_intervals)
-    flush_l2_cache = bool(flush_intervals)
     combine = op.startswith("combine")
     fused = api == "v1" and combine
     counts = Counter(r["Name"] for r in rows)
-    layout = "dispatch_layout_simt_kernel" if counts["dispatch_layout_simt_kernel"] else "dispatch_layout_kernel"
-    if api != "v2" and counts["dispatch_layout_simt_kernel"]:
-        raise ValueError("SIMT layout is only supported by V2")
-    early = bool(counts["direct_combine_udma_early_kernel"] or counts["direct_combine_udma_remaining_kernel"])
+    early = bool(counts["v1_combine_udma_early_kernel"] or counts["v1_combine_udma_remaining_kernel"])
     if early and not (combine and expanded and api == "v2"):
         raise ValueError("early single-source stages require expanded combine")
     main = (
-        ("direct_combine_udma_remaining_kernel" if early else "direct_combine_udma_comm_kernel")
+        ("v1_combine_udma_remaining_kernel" if early else "v1_combine_udma_comm_kernel")
         if combine
-        else "direct_dispatch_udma_kernel"
+        else "v1_dispatch_udma_kernel"
     )
     if fused:
-        main = "direct_combine_udma_kernel"
+        main = "v1_combine_udma_kernel"
     required = [main]
-    # Current benchmarks always enable the separate combine entry rendezvous.
-    combine_notify = ["cached_notify_combine_kernel"] if combine else []
+    # Fixed-header UDMA combine folds its entry synchronization into Begin().
+    # Accept old reports too, but reject partial/mixed notify sequences below.
+    combine_notify = ["cached_notify_combine_kernel"] if early or counts["cached_notify_combine_kernel"] else []
     required += (
-        combine_notify + ([] if fused else ["direct_combine_udma_reduce_kernel"])
+        combine_notify + ([] if fused else ["v1_combine_udma_reduce_kernel"])
         if combine
-        else [layout, "notify_dispatch_kernel"]
+        else ["dispatch_layout_kernel", "notify_dispatch_kernel"]
         if op == "dispatch"
         else ["cached_notify_dispatch_kernel"]
     )
     if expanded:
-        required.append("unpermute_kernel" if combine else "permute_kernel")
+        required.append("aggregate_kernel" if combine else "expand_kernel")
     if early:
-        required.append("direct_combine_udma_early_kernel")
-        if counts["direct_combine_udma_comm_kernel"]:
+        required.append("v1_combine_udma_early_kernel")
+        if counts["v1_combine_udma_comm_kernel"]:
             raise ValueError("mixed serial and early communication stages")
     if any(counts[n] != iterations for n in required):
         raise ValueError(f"{root}: unexpected kernel counts {counts}; required {required}")
     if any(name in STAGES and name not in required for name in counts):
         raise ValueError(f"unexpected known stage for {api}/{op}: {counts}")
     forbidden = (
-        ["permute_kernel", "dispatch_layout_kernel", "notify_dispatch_kernel"]
+        ["expand_kernel", "dispatch_layout_kernel", "notify_dispatch_kernel"]
         if combine
-        else ["unpermute_kernel", "direct_combine_udma_reduce_kernel"]
+        else ["aggregate_kernel", "v1_combine_udma_reduce_kernel"]
     )
     forbidden += (
         [
-            "direct_combine_udma_comm_kernel",
-            "direct_combine_udma_reduce_kernel",
-            "direct_combine_udma_early_kernel",
-            "direct_combine_udma_remaining_kernel",
+            "v1_combine_udma_comm_kernel",
+            "v1_combine_udma_reduce_kernel",
+            "v1_combine_udma_early_kernel",
+            "v1_combine_udma_remaining_kernel",
         ]
         if fused
-        else ["direct_combine_udma_kernel"]
+        else ["v1_combine_udma_kernel"]
     )
     if not expanded:
-        forbidden += ["unpermute_kernel", "permute_kernel"]
+        forbidden += ["aggregate_kernel", "expand_kernel"]
     if op == "cached-dispatch":
         forbidden += ["dispatch_layout_kernel", "notify_dispatch_kernel"]
     if any(counts[n] for n in forbidden):
@@ -676,19 +506,19 @@ def _validate_block(
     sequence = [r["Name"] for r in rows[:width]]
     if any([r["Name"] for r in rows[i * width : (i + 1) * width]] != sequence for i in range(iterations)):
         raise ValueError("kernel sequence changed between iterations; cannot assign samples")
-    if combine and not fused and sequence.index(main) >= sequence.index("direct_combine_udma_reduce_kernel"):
+    if combine and not fused and sequence.index(main) >= sequence.index("v1_combine_udma_reduce_kernel"):
         raise ValueError("reduce precedes communication")
     if expanded and (
-        (combine and sequence.index("unpermute_kernel") >= sequence.index(main))
-        or (not combine and sequence.index(main) >= sequence.index("permute_kernel"))
+        (combine and sequence.index("aggregate_kernel") >= sequence.index(main))
+        or (not combine and sequence.index(main) >= sequence.index("expand_kernel"))
     ):
         raise ValueError("local stage order mismatch")
     if early and not (
         sequence.index("cached_notify_combine_kernel")
-        < sequence.index("direct_combine_udma_early_kernel")
-        < sequence.index("unpermute_kernel")
+        < sequence.index("v1_combine_udma_early_kernel")
+        < sequence.index("aggregate_kernel")
     ):
-        raise ValueError("early send must follow initialization and precede unpermute")
+        raise ValueError("early send must follow initialization and precede aggregate")
     notify = (
         "cached_notify_combine_kernel"
         if combine
@@ -696,7 +526,7 @@ def _validate_block(
     )
     if notify in sequence and sequence.index(notify) >= sequence.index(main):
         raise ValueError("communication precedes notify")
-    if op == "dispatch" and sequence.index(layout) >= sequence.index(notify):
+    if op == "dispatch" and sequence.index("dispatch_layout_kernel") >= sequence.index(notify):
         raise ValueError("notify precedes layout")
     samples = []
     kernels = []
@@ -722,8 +552,8 @@ def _validate_block(
                 "notify",
                 "early_submit",
                 "comm",
-                "permute",
-                "unpermute",
+                "expand",
+                "aggregate",
                 "reduce",
                 "fused_combine",
                 "other",
@@ -738,18 +568,10 @@ def _validate_block(
                 raise ValueError("nonpositive/nonfinite kernel duration")
             if not Decimal(row["Start Time(us)"].strip()).is_finite():
                 raise ValueError("nonfinite kernel timestamp")
-            if name in ("notify_dispatch_kernel", "cached_dispatch_plan_kernel"):
-                if int(row["Block Num"]) != (notify_aiv or aiv):
-                    raise ValueError("unexpected notify/plan AIV count")
-            if name in ("permute_kernel", "unpermute_kernel"):
-                local_aiv = permute_aiv if name == "permute_kernel" else unpermute_aiv
-                if int(row["Block Num"]) != (local_aiv or aiv):
-                    raise ValueError("unexpected permute/unpermute AIV count")
             if (
-                STAGES.get(name) in ("early_submit", "comm", "reduce", "fused_combine")
-                or name
-                in ("cached_notify_combine_kernel", "cached_notify_dispatch_kernel", "dispatch_layout_simt_kernel")
-            ) and int(row["Block Num"]) != ((reduce_aiv or aiv) if STAGES.get(name) == "reduce" else aiv):
+                STAGES.get(name) in ("early_submit", "comm", "expand", "aggregate", "reduce", "fused_combine")
+                and int(row["Block Num"]) != aiv
+            ):
                 raise ValueError("unexpected launch AIV count")
             times[STAGES.get(name, "other") + "_us"] += duration
             kernels.append(
@@ -770,8 +592,8 @@ def _validate_block(
         starts = [Decimal(r["Start Time(us)"].strip()) for r in chunk]
         ends = [s + Decimal(r["Duration(us)"]) for s, r in zip(starts, chunk)]
         times["device_span_us"] = max(ends) - min(starts)
-        times["combine_stage_us"] = times["unpermute_us"] + times["comm_us"] if combine else None
-        stage_rows = [r for r in chunk if STAGES.get(r["Name"]) in ("early_submit", "unpermute", "comm")]
+        times["combine_stage_us"] = times["aggregate_us"] + times["comm_us"] if combine else None
+        stage_rows = [r for r in chunk if STAGES.get(r["Name"]) in ("early_submit", "aggregate", "comm")]
         times["combine_stage_span_us"] = (
             (
                 max(Decimal(r["Start Time(us)"]) + Decimal(r["Duration(us)"]) for r in stage_rows)
@@ -780,7 +602,7 @@ def _validate_block(
             if combine and not fused
             else None
         )
-        times["combine_with_reduce_us"] = times["unpermute_us"] + times["fused_combine_us"] if fused else None
+        times["combine_with_reduce_us"] = times["aggregate_us"] + times["fused_combine_us"] if fused else None
         if fused:
             for key in ("comm_us", "late_comm_us", "reduce_us", "combine_stage_us", "combine_stage_span_us"):
                 times[key] = None
@@ -794,7 +616,7 @@ def _validate_block(
         unseparated_stages=["comm", "reduce"] if fused else [],
         absent_stages=[
             k
-            for k in ("layout", "permute", "unpermute", "reduce")
+            for k in ("layout", "expand", "aggregate", "reduce")
             if not (fused and k == "reduce") and not any(STAGES.get(n) == k for n in sequence)
         ],
     )
@@ -805,7 +627,6 @@ def _validate_block(
             guard_iterations_per_side=PROFILE_GUARD_ITERS,
             excluded_boundary_kernels=discarded,
             device_intervals_us=[[str(a), str(b)] for a, b in sample_intervals],
-            all_rank_sync_each_iteration=all_rank_sync_each_iteration,
         )
     return result
 
@@ -864,8 +685,8 @@ def summarize(records):
             "early_submit_us",
             "late_comm_us",
             "comm_us",
-            "permute_us",
-            "unpermute_us",
+            "expand_us",
+            "aggregate_us",
             "reduce_us",
             "fused_combine_us",
             "combine_with_reduce_us",

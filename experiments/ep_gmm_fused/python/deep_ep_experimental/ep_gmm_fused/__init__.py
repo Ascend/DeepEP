@@ -13,15 +13,21 @@ from ._version import __version__ as __version__
 
 _EXPORTS = {
     "ops": [
+        "alltoall_matmul",
         "alltoallv_gmm",
         "gmm_alltoallv",
         "all_to_allv_grouped_matmul",
         "grouped_matmul_all_to_allv",
+        "quant_matmul_alltoall",
     ],
     "runtime": [
+        "ShmemGroupConfig",
         "UdmaConfig",
+        "destroy_shmem_group",
         "destroy_udma_group",
+        "get_shmem_config",
         "get_udma_config",
+        "init_shmem_group",
         "init_udma_group",
         "udma_group",
     ],

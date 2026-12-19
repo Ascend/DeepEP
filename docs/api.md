@@ -18,7 +18,6 @@ Modified by Joyce_An 2026
 | `Buffer` | `deep_ep`、`deep_ep.buffers`、`deep_ep.buffers.legacy` | 按机型选择 V1 后端；Clos/CARD 支持高吞吐 dispatch/combine，Mesh+Clos 仅支持资源构造、通信流、事件与销毁 |
 | `Config` | `deep_ep` | Clos V1 的核数、分块配置与容量查询，默认 32 AIV；不表示 Mesh+Clos 已支持 V1 通信 |
 | `EventHandle`、`EventOverlap` | `deep_ep`、`deep_ep.utils`、`deep_ep.utils.event` | 记录 NPU 事件、建立流依赖和保留相关 Tensor |
-| `permute`、`unpermute`、`PermuteHandle` | `deep_ep` | 本地专家展开、聚合与可复用映射，不要求构造 Buffer 或初始化通信组 |
 
 同一对象的不同导入路径指向同一个类。普通 `import deep_ep` 不加载 Torch、torch_npu 或原生扩展；通信运行时调用按需加载当前安装目录的扩展并校验 SHMEM 库身份。普通导入成功不表示运行环境、算法或设备验证通过。
 
@@ -39,65 +38,9 @@ Mesh+Clos 与 Direct 的同步调用均先建立计算流依赖，再返回 `eve
 清除事件与内部资源，但保留用户传入的 `extra_tensors`，与官方保持一致。NPU Tensor
 的生产/消费流登记和后端资源保活作为内部适配保留，不改变这些公共语义。
 
-## 独立 permute / unpermute
-
-两者使用 Direct 本地 kernel，由 Host 异步提交到调用方当前 NPU 流。运行需要安装原生
-Host/kernel 及其动态库依赖，可以独立于 SHMEM 和通信流调用。`num_sms=0` 默认使用当前设备
-可用且当前编译目标支持的全部 AIV，也可传入合法的偶数核数。
-
-```python
-import torch
-import torch_npu
-from deep_ep import permute, unpermute
-
-torch.npu.set_device(0)
-x = torch.ones((3, 2816), device="npu", dtype=torch.bfloat16)
-routes = torch.tensor([[0, 1], [1, -1], [0, -1]], device="npu", dtype=torch.int64)
-# counts 是每个本地专家的对齐后容量，来自调用方；接口不从 NPU 回读计数。
-expert_x, expert_weights, layout = permute(x, routes, [2, 2])
-# expert_x 可送入本地专家计算。聚合返回连续 [3, 2816]，第 0 行有两份贡献。
-token_x, route_values = unpermute(expert_x, handle=layout)
-# 不需要 PermuteHandle 时可直接传 int32 [tokens, topk] 映射；-1 表示无效路由。
-token_x, _ = unpermute(expert_x, layout.recv_to_expanded_idx, num_sms=8)
-```
-
-`permute` 返回 `(expert_x, expert_weights, layout)`；输入也可为 `(payload, scales)`，
-此时第一个返回值也是二元组。`topk_idx` 必须是本地专家编号，`-1` 为无效槽位；
-`num_tokens_per_expert` 是 Host 整数列表，各项必须与路由及 `expert_alignment` 一致。
-对齐 padding 内容未定义，不应参与计算。相同 token 顺序及路由可调用
-`permute(new_x, handle=layout)` 复用映射，不能同时传入新路由或计数。
-
-`unpermute` 返回 `(token_x, route_values)`：可选 `topk_weights` 是一维 FP32 的展开行权重，
-会乘入 payload；可选 `expanded_values` 仅按映射回收为 `[tokens, topk]`，不乘入 payload。
-无权单来源行保持原始位模式，空路由行清零，多来源按原路由次序以 FP32 累加后转换。
-所有输出行均物化，不依赖 Buffer、rank prefix、single-source 表或通信 handle。
-
-跨流时显式建立 event 依赖；算子内部登记输入存储在执行流上的使用，输出由当前流分配：
-
-```python
-producer = torch.npu.current_stream()
-ready = torch.npu.Event()
-ready.record(producer)
-local_stream = torch.npu.Stream()
-with torch.npu.stream(local_stream):
-    ready.wait()
-    expert_x, _, layout = permute(x, routes, [2, 2])
-    token_x, _ = unpermute(expert_x, handle=layout)
-    done = torch.npu.Event()
-    done.record()
-done.wait(producer)
-token_x.record_stream(producer)  # 后续在 producer 流消费
-```
-
-V2 `dispatch(..., do_expand=True)` 在通信流上提交 permute，展开输出和专家前缀在对应的
-设备任务完成后就绪。异步调用返回的事件可用于在消费流上建立依赖。使用展开 handle 的 V2
-combine 先完整生成连续 unpermute 输出，再使用普通 combine 发送布局。Buffer 成员方法同样
-使用 `permute()` 和 `unpermute()`，沿用各自的流与事件约定。单卡精度及跨流生命周期检查：
-`python tests/clos/source/check_token_layout.py --device 0`。
-
 ## 初始化与资源
 
-调用方先设置当前 NPU。传入 EP 进程组时，每次构造使用组内交换的新 SHMEM UID。Mesh+Clos 的显式 `rank/world_size` 方式使用 `DEEPEP_SHMEM_ENDPOINT=tcp://<IPv4>:<port>`；端口范围为 1024～65535，应为作业独占且未占用，多机时地址须可达。Direct 后端也可通过 `shmem_ip_port` 显式指定 endpoint。
+调用方先设置当前 NPU，并在所有 rank 配置相同的 `DEEPEP_SHMEM_ENDPOINT=tcp://<IPv4>:<port>`。端口范围为 1024～65535，使用作业独占且未占用的端口。多机作业使用所有节点可达的地址。
 
 ### 显式 rank/world_size
 
@@ -124,77 +67,30 @@ combine 先完整生成连续 unpermute 输出，再使用普通 combine 发送�
 
 ### 容量与运行时
 
-#### Global Clos 多 Buffer
-
-Global Clos / Mesh+PCIe 的 `Buffer` 与 `ElasticBuffer` 接受 `shmem_init_timeout_secs=600`（秒）。该参数统一设置 SHMEM 的 `shm_init_timeout`、`shm_create_timeout`、`control_operation_timeout`，覆盖 UID 和显式 IP/port 初始化及 bootstrap 控制操作。所有 EP rank 必须一致；仅接受 1～4294967 的整数，不接受 bool。它不改变 UDMA channel 建链轮询超时、设备算子超时或外部进程组/TCPStore 超时。
-
-Global Clos / Mesh+PCIe 的 `Buffer` 与 `ElasticBuffer` 接受初始化参数 `combine_notify=False`。设为 `True` 时，UDMA combine 在通信 kernel 前执行独立 `cached_notify_combine_kernel`；原有完成同步仍保留。该参数在 Buffer 生命周期内固定，所有 EP rank 必须一致；benchmark 固定开启，普通调用默认关闭。它替代原 `DEEPEP_CLOS_PROFILE_COMBINE_NOTIFY` 环境变量。MTE 和需要独立 notify 的特殊阶段仍执行必要同步。
-
-Global Clos / Mesh+PCIe 的 V2 `ElasticBuffer` 接受 `fused_layout_notify=False`。设为 `True` 时，fresh UDMA dispatch 将 layout 融入 notify；cached dispatch 和 combine 不变。该参数在 Buffer 生命周期内固定，同一 EP 所有 rank 必须一致；MTE 不支持开启。
-
-同一进程可创建不同容量的 `Buffer` / `ElasticBuffer`，调用接口不变。每个对象持有独立的 SHMEM 实例、通信工作区、队列和同步状态。构造新对象不会销毁或扩展旧对象的存储：
-
-```python
-MiB = 1024 * 1024
-cached_buffer = deep_ep.Buffer(
-    ep_group, 64 * MiB, 0, machine_type="global_clos", explicitly_destroy=True,
-)
-buffer = deep_ep.Buffer(
-    ep_group, 128 * MiB, 0, machine_type="global_clos", explicitly_destroy=True,
-)
-# cached_buffer 及其未消费的 handle 仍可继续执行 cached dispatch / combine。
-# 各 rank 在对应通信完成后，按相同顺序释放各自的对象。
-cached_buffer.destroy()
-buffer.destroy()
-```
-
-上述容量仅为示例；实际容量仍按 shape 查询 size hint。同一时刻存活的对象须使用相同设备、EP 进程组与传输/QP 配置；各 rank 按相同顺序构造和销毁。默认 UID 初始化会为每个对象建立独立会话。显式 endpoint 须由调用方为每个存活实例分配独立端口。
-
-V1 路由 handle 和 V2 `EPHandle` 都会保留所属 Buffer 的引用。handle 只能交回其原 Buffer，显式 `destroy()` 会使旧 handle 失效。Direct V1/V2 的 fresh 和 cached dispatch 输出拥有独立 GM 存储。通信完成后，只要保留输出 Tensor 的引用，复用或销毁原 Buffer 都不会覆盖输出。
-
-V1 保留布尔参数 `zero_copy` 以兼容已有调用。省略、传 `True` 或传 `False` 都走同一实现。Global Clos UDMA 把 payload 直接写入接收方的输出 Tensor，Mesh+PCIe MTE 使用中转区。
-
-Global Clos V2 的带权 cached dispatch 启用打包时，普通执行和图捕获都在 SHMEM 工作区尾部打包 TopK 索引和权重。`ElasticBuffer.get_buffer_size_hint()` 已计入打包区及对齐空间。若手动指定的容量不足，dispatch 会在启动 cached notify 前报错。
-
-同一进程、同一设备上的 Direct V1/V2 Buffer 共用一条通信 stream，SHMEM 实例及存储仍各自独立。销毁一个 Buffer 不会销毁共享 stream。计算 stream 可以不同，输入就绪和输出完成仍通过事件衔接；异步调用允许通信与计算重叠，不表示两个 Buffer 的通信 kernel 同时执行。
-
-所有 rank 须按相同顺序提交不同 Buffer 的操作，包括 dispatch、combine 和 barrier。建议由一个 Host 线程统一提交；本地线程锁或共享 stream 本身不能纠正跨 rank 不一致的调用顺序。创建和销毁也应统一组织，不与在途 Host 调用竞争。MPI bootstrap、MegaMoE 与 fused 实验入口保留独占运行时约束。
-
-多 Buffer 用例使用两条计算 stream，由单 Host 线程按 old→new 顺序提交到共享通信 stream。覆盖容量共存、旧输出与 handle 保留、cached dispatch/combine，以及销毁后重建；每轮先提交两次 dispatch，再执行 CPU 精度检查。用例检查两个 Buffer 和重建实例复用同一通信 stream，核数保持每次 32 AIV。该共享 stream 版本须在目标设备重新回归，不将此前双通信流结果计为本版本通过。
-
-```bash
-python tests/clos/source/test_multi_buffer.py \
-    --api v2 --ep-size 8 --num-tokens 129 --small-tokens 17 \
-    --hidden 6144 --num-aiv 32 --cycles 20 --allocate-on-comm-stream
-```
-
-`--api v1` 验证 V1；V2 可加 `--expand` 覆盖专家展开与 unpermute/combine，`--dtype fp8` 覆盖量化 payload 和 scale。每项会逐 rank 输出 `MULTI_BUFFER_PASSED`，同时要求整个命令退出码为 0。`--trace-workers` 保存各阶段及计算/通信 stream ID；旧 `--serialize-streams` 参数保留兼容，当前始终按一致顺序提交。
-
-多机 EP64 在 8 台节点上分别执行同一命令；`NODE_RANK` 取 0～7，
-`MASTER_ADDR` 为 0 号节点的可达 IP，`MASTER_PORT` 为该作业独占的空闲端口。
-每台启动 8 个进程，使用本机 device 0～7：
-
-```bash
-python tests/clos/source/test_multi_buffer.py \
-    --api v2 --ep-size 64 --nnodes 8 --node-rank "$NODE_RANK" \
-    --dist-init-method "tcp://$MASTER_ADDR:$MASTER_PORT" \
-    --num-tokens 129 --small-tokens 17 --hidden 6144 --num-aiv 32 --cycles 5 \
-    --allocate-on-comm-stream --expand
-```
-
 `Buffer/ElasticBuffer` 的普通 Runtime 接受 EP2/4/8/16/32/64/128/256/512。对称工作区至少 2 MiB，按 2 MiB 对齐，字节数不能超过 int64 上限；实际分配受设备内存和 SHMEM 地址空间限制。各 rank 的容量相同。**这是资源准入范围；算子的 EP、shape 和容量限制另见 Elastic 文档。**
 
 `ElasticBuffer` 使用 MTE+URMA Session。`num_bytes` 可显式指定；省略时由 HT size hint 计算，不能据此满足 LL 的固定 8 GiB 要求。Mesh+Clos 的 `Buffer` 使用 MTE 配置，要求显式进程组、`num_nvl_bytes` 和 `explicitly_destroy=True`，拒绝非零 `num_rdma_bytes`；资源构造不启用 V1 通信算法。Global Clos / Mesh+PCIe 的 V1 通信能力见机型后端说明。
 
 `ElasticBuffer(use_1g_huge_pages=True)` 默认为 SHMEM 工作区申请 1 GiB 大页；所有 rank 须使用相同设置。设置为 `False` 使用 SHMEM 常规分配。`num_bytes` 仍表示逻辑容量，实际分配包含页对齐和必要的保护区。
 
+## UBX RDMA V2 Combine
+
+`from deep_ep import ElasticBuffer` 同时提供 RDMA Dispatch 和 Combine。
+构造前设置 `DEEPEP_LL_BACKEND=rdma`，Combine 使用 Dispatch 返回的 `EPHandle` 和相同
+Runtime；不再使用独立 `ubx.Session/Combine.run()` 接口。`mte` 模式保留 POD 路径。
+公共 Combine 的参数名称、顺序、默认值及 `(out, out_weights, event)` 返回格式保持 V2。
+
+完整调用示例、每个参数的类型/含义、流与事件、LL 权重约束、资源生命周期和独立性能
+用例见 [UBX V2 接口说明](ubx.md#elasticbuffercombine)。这里的格式对齐不表示 LL 支持
+全部 HT/训练功能：独立权重回传仍不支持，不能重复对专家输出乘 Dispatch 的 gate 权重。
+
 ## 生命周期与失败处理
 
-同一进程可持有配置兼容的多个 Session，不接管外部已初始化的 SHMEM。每个实例的参与 rank 必须遵守相同的通信顺序；构造和销毁由框架按一致顺序协调。通信失败后应结束并重启整个分布式作业。
+一个进程同时只允许一个活跃 Session，不接管外部已初始化的 SHMEM。所有参与 rank 按相同顺序构造、调用和销毁；通信失败后应结束并重启整个分布式作业。
 
-Mesh+Clos 的两个 Buffer 类都要求 `explicitly_destroy=True`；Global Clos 也建议显式管理生命周期。使用结束后，所有 rank 显式调用 `buffer.destroy()`：先等待通信流完成，再执行 SHMEM 集体清理、释放工作区和关闭 Session。如使用进程组，在 Buffer 销毁后再销毁该组。成功销毁后重复调用不再释放资源，其他运行时操作拒绝使用已关闭的对象。
+两个 Buffer 类都要求 `explicitly_destroy=True`。使用结束后，所有 rank 显式调用 `buffer.destroy()`：先等待通信流完成，再执行 SHMEM 集体清理、释放工作区和关闭 Session。如使用进程组，在 Buffer 销毁后再销毁该组。成功销毁后重复调用不再释放资源，其他运行时操作拒绝使用已关闭的对象。
 
-Mesh+Clos 忘记销毁时只发出警告并保留资源，不在 Python GC 或解释器退出时发起 collective。Global Clos 的异步在途资源同样不得依赖 GC 释放。局部参数错误或某个 rank 退出也不代表其他 rank 已安全退出，调用方须管理整个作业的超时与终止。
+忘记销毁时只发出警告并保留资源，不在 Python GC 或解释器退出时发起 collective。局部参数错误或某个 rank 退出也不代表其他 rank 已安全退出，调用方须管理整个作业的超时与终止。
 
 `EPHandle` 由成功的 dispatch 返回，与创建它的 Buffer 绑定。不要修改内部路由 Tensor，也不要跨实例传入 handle。HT 支持在约束内 cached dispatch 和重复 combine；LL 的可用操作见 [Elastic 接口](elastic.md)。输出 Tensor 拥有独立框架存储，但 Buffer 销毁后 handle 不能继续用于通信。
 

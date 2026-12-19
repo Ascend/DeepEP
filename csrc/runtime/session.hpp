@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <vector>
 #include <array>
 #include <limits>
 #include <stdexcept>
@@ -15,9 +14,11 @@
 #endif
 
 namespace deepep {
+// Generic resource policy passed by an optional backend factory.  The common
+// Session remains the owner of SHMEM/LL resources; MegaMoE selects these
+// values in experiments/megamoe/csrc/runtime without changing the LL ABI.
 struct SessionOptions {
     bool megamoe = false;
-    bool megamoe_train = false;
     bool udma = false;
     bool dedicated_peer_qp = false;
     uint64_t maximum_bytes = (1ULL << 63) - 1U;
@@ -25,23 +26,22 @@ struct SessionOptions {
     bool mpi = false;
     bool combine_only = false;
     bool use_1g_huge_pages = false;
+    unsigned roce_qps = 0;
 };
 
 // The framework owns ACL initialization, device and context. Only this workspace
 // and the SHMEM instance are owned here. Destruction is an explicit collective.
 class Session {
 public:
-    static constexpr int64_t kMegaMoeCapacityLimit = 1LL << 30;
     Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool udma = false,
-            bool megamoe = false, bool mpi = false, bool combine_only = false, bool use_1g_huge_pages = false,
-            const std::vector<uint8_t>& uid_bytes = {}, bool megamoe_train = false);
+            bool megamoe = false, bool mpi = false, bool combine_only = false, bool use_1g_huge_pages = false);
     Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout,
-            const SessionOptions& options, const std::vector<uint8_t>& uid_bytes = {});
+            const SessionOptions& options);
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
     ~Session() = default;  // Never start collectives from Python GC/interpreter exit.
-    void barrier();
-    void close();
+    void barrier(bool host_coordinated = false);
+    void close(bool host_coordinated = false);
     bool closed() const
     {
         return closed_;
@@ -58,11 +58,14 @@ public:
     {
         return use_1g_huge_pages_ ? huge_page_bytes_ : allocation_bytes_;
     }
-    static bool busy();
-    uint32_t instance_id() const
-    {
-        return instance_id_;
+    uint32_t pin_low_latency_cores(uint32_t cores) {
+        check_context();
+        if (low_latency_cores_ && low_latency_cores_ != cores)
+            throw std::runtime_error("LL core count changed within a Session; recreate it");
+        low_latency_cores_ = cores;
+        return cores;
     }
+    static bool busy();
     // 仅借给可选 MegaMoE 扩展；内存仍由本 Session 独占并显式销毁。
     uintptr_t workspace_address() const;
 #ifdef DEEPEP_BUILD_EP_GMM_FUSED
@@ -122,10 +125,10 @@ public:
     {
         return udma_;
     }
-    const std::string& peer_access_error() const
-    {
-        return peer_access_error_;
-    }
+    bool ll_rdma() const { return ll_rdma_; }
+    uint32_t ll_rdma_qps() const { return ll_rdma_qps_; }
+    void* ll_rdma_stage() const { check_context(); return ll_rdma_stage_; }
+    const std::string& peer_access_error() const { return peer_access_error_; }
 
 private:
 #ifdef DEEPEP_BUILD_EP_GMM_FUSED
@@ -134,7 +137,11 @@ private:
     void check_context() const;
     void allocate_huge_workspace(uint64_t bytes);
     void release_huge_workspace();
-    uint32_t instance_id_ = 0;
+    uint32_t low_latency_cores_ = 0;
+    bool megamoe_roce_ = false;
+    bool ll_rdma_ = false;
+    uint32_t ll_rdma_qps_ = 0;
+    void* ll_rdma_stage_ = nullptr;
     aclrtContext context_ = nullptr;
     void* workspace_ = nullptr;
     void* huge_page_source_ = nullptr;

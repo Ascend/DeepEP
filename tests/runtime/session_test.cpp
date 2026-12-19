@@ -2,36 +2,22 @@
 
 // Link-time SDK doubles test ownership decisions, never ABI/device support.
 #include "runtime/session.hpp"
-#include "runtime/instances.hpp"
-#include "runtime/megamoe_session.hpp"
-#include "runtime/udma_peer_masks.hpp"
-#include <array>
-#include <memory>
 #include "host/init/shmem_host_init.h"
-#include "host/shmem_host_def.h"
-#include "host_device/shmem_common_types.h"
 #include <cassert>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
-// Export the same host state that the MegaMoE transport check reads from SHMEM.
-aclshmem_device_host_state_t g_state{};
-
 namespace {
 int initialized = 0, allocations = 0, frees = 0, finalized = 0, barriers = 0, memsets = 0;
 int init_status = 0, memset_status = 0, finalize_status = 0;
 bool allocation_failure = false;
 int qp_count = 0;
-int mask_calls = 0;
-std::vector<uint64_t> peer_masks;
-aclshmem_config_state_t shared_jetty = ACLSHMEM_CONFIG_DEFAULT;
 int expected_world = 2;
 uint64_t expected_bytes = 2 << 20;
-int storage[128]{}, context_token = 0, another_context = 0;
-uint32_t current_id = 0;
-std::array<int, 128> states{};
+alignas(512) int storage = 0;
+int context_token = 0, another_context = 0;
 void* current_context = &context_token;
 void* source_address = reinterpret_cast<void*>(0x100000000ULL);
 void* symmetric_address = reinterpret_cast<void*>(0x200000000ULL);
@@ -41,6 +27,15 @@ size_t page_granularity = 1ULL << 30;
 std::string fault;
 std::vector<std::string> physical_calls;
 bool huge_registered = false;
+void check_init_attributes(const aclshmemx_init_attr_t* attr)
+{
+    assert(attr->option_attr.version == ACLSHMEM_INIT_ATTR_VERSION);
+    assert(attr->option_attr.sockFd == 0 && attr->instance_id == 0);
+    const bool udma = (attr->option_attr.data_op_engine_type & ACLSHMEM_DATA_OP_UDMA) != 0;
+    assert(attr->runtime_config.udma_shared_jetty ==
+           (udma ? ACLSHMEM_CONFIG_ENABLED : ACLSHMEM_CONFIG_DEFAULT));
+    for (auto value : attr->runtime_config.reserved) assert(value == 0);
+}
 template <class Action>
 void fails(Action action)
 {
@@ -64,7 +59,7 @@ const char* aclrtGetSocName()
 }
 int aclrtMemset(void* destination, size_t maximum, int value, size_t count)
 {
-    assert(destination == (huge_registered ? symmetric_address : &storage[current_id]));
+    assert(destination == (huge_registered ? symmetric_address : &storage));
     assert(maximum == expected_bytes && count == expected_bytes && value == 0);
     ++memsets;
     return memset_status;
@@ -135,10 +130,10 @@ int aclrtFreePhysical(aclrtDrvMemHandle handle)
 int aclshmemx_init_attr_with_buffers(int mode, aclshmemx_init_attr_t* attr, const aclshmemx_buffer_desc_t* descriptors,
                                      size_t count)
 {
-    assert(attr->runtime_config.udma_shared_jetty == ACLSHMEM_CONFIG_ENABLED);
+    check_init_attributes(attr);
     assert(mode == ACLSHMEMX_INIT_WITH_DEFAULT || mode == ACLSHMEMX_INIT_WITH_MPI);
-    aclshmemx_instance_ctx_set(attr->instance_id);
     assert(attr->n_pes == expected_world && attr->local_mem_size == 0 && count == 1);
+    assert(attr->runtime_config.udma_shared_jetty == ACLSHMEM_CONFIG_ENABLED);
     assert(attr->option_attr.data_op_engine_type == (ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA));
     assert(descriptors->addr == source_address && descriptors->size == physical_bytes);
     assert(descriptors->optional_attr->mem_handle == &physical_token);
@@ -164,10 +159,9 @@ int aclshmemx_init_status()
 }
 int aclshmemx_init_attr(int, aclshmemx_init_attr_t* attr)
 {
-    aclshmemx_instance_ctx_set(attr->instance_id);
-    shared_jetty = attr->runtime_config.udma_shared_jetty;
-    if (!qp_count) assert(shared_jetty == ACLSHMEM_CONFIG_DEFAULT && mask_calls == 0);
+    check_init_attributes(attr);
     assert(attr->n_pes == expected_world && attr->local_mem_size == expected_bytes);
+    assert(attr->runtime_config.udma_shared_jetty == (qp_count ? ACLSHMEM_CONFIG_ENABLED : ACLSHMEM_CONFIG_DEFAULT));
     assert(attr->option_attr.data_op_engine_type == (ACLSHMEM_DATA_OP_MTE | (qp_count ? ACLSHMEM_DATA_OP_UDMA : 0)));
     if (init_status == 0) {
         initialized = 2;
@@ -176,18 +170,9 @@ int aclshmemx_init_attr(int, aclshmemx_init_attr_t* attr)
 }
 int aclshmemx_set_qp_num(data_op_engine_type_t engine, uint32_t count)
 {
-    assert(engine == ACLSHMEM_DATA_OP_UDMA && (count == 1 || count == 32) && initialized == 0);
+    assert(engine == ACLSHMEM_DATA_OP_UDMA && count == 32 && initialized == 0);
     qp_count = count;
     return 0;
-}
-int aclshmemx_set_udma_peer_qp_masks(const uint64_t* masks, uint32_t count)
-{
-    assert(initialized == 0 && qp_count > 0);
-    assert((masks == nullptr) == (count == 0));
-    ++mask_calls;
-    peer_masks.clear();
-    if (masks) peer_masks.assign(masks, masks + count);
-    return fault == "masks" ? -1 : 0;
 }
 int aclshmem_finalize()
 {
@@ -202,7 +187,7 @@ void* aclshmem_malloc(size_t bytes)
 {
     assert(bytes == expected_bytes);
     ++allocations;
-    return allocation_failure ? nullptr : &storage[current_id];
+    return allocation_failure ? nullptr : &storage;
 }
 // Match the aligned allocation API used by Session; reuse the existing fault-injection stub.
 void* aclshmem_align(size_t, size_t bytes)
@@ -211,103 +196,28 @@ void* aclshmem_align(size_t, size_t bytes)
 }
 void aclshmem_free(void* value)
 {
-    assert(value == &storage[current_id]);
+    assert(value == &storage);
     ++frees;
 }
 void aclshmem_barrier_all()
 {
     ++barriers;
 }
-
-int aclshmemx_instance_ctx_set(uint64_t id)
-{
-    assert(id < states.size());
-    states[current_id] = initialized;
-    current_id = static_cast<uint32_t>(id);
-    initialized = states[current_id];
-    return 0;
-}
-int aclshmemx_finalize(uint64_t id)
-{
-    aclshmemx_instance_ctx_set(id);
-    const auto rc = aclshmem_finalize();
-    if (id != 0 && rc == 0) aclshmemx_instance_ctx_set(0);
-    return rc;
-}
-uint64_t shmemx_get_ffts_config()
-{
-    return 0;
-}
-int aclrtCreateStream(aclrtStream* stream)
-{
-    *stream = &storage[0];
-    return 0;
-}
-int aclrtSynchronizeStream(aclrtStream)
-{
-    return 0;
-}
-int aclrtDestroyStream(aclrtStream)
-{
-    return 0;
-}
-extern "C" void deepep_instance_sync_do(void*, uint32_t id, uint64_t, bool)
-{
-    assert((id == current_id ? initialized : states[id]) == 2);
-    ++barriers;
-}
+int barrier_sync_status = 0, barrier_streams = 0;
+int aclrtCreateStream(aclrtStream* stream) { *stream = &storage; ++barrier_streams; return 0; }
+int aclrtSynchronizeStream(aclrtStream) { return barrier_sync_status; }
+int aclrtDestroyStream(aclrtStream) { --barrier_streams; return 0; }
+void aclshmemx_barrier_all_on_stream(void*) { ++barriers; }
+extern "C" void deepep_ndr_host_barrier_launch_v2(void*, uint64_t, uint32_t) { ++barriers; }
 
 int main(int argc, char** argv)
 {
     assert(argc == 2);
+    // These SDK doubles intentionally exercise the explicit dense compatibility path.
     setenv("DEEPEP_SHMEM_DENSE_QPS", "1", 1);
     const std::string mode = argv[1];
     auto create = []() { return deepep::Session(0, 2, 2 << 20, "tcp://127.0.0.1:19091", 30); };
-    if (mode.rfind("multi-", 0) == 0 || mode == "instance-limit") {
-        auto a = create();
-        void* original = a.workspace();
-        assert(a.instance_id() == 0);
-        assert(deepep_is_only_instance(0) && !deepep_is_only_instance(1));
-        if (mode == "multi-config") {
-            fails([&]() { deepep::Session b(0, 4, expected_bytes, "tcp://127.0.0.1:19100", 30); });
-            assert(deepep_next_instance() == 1 && a.workspace() == original && finalized == 0);
-        } else if (mode == "multi-init-fault") {
-            init_status = -1;
-            fails(create);
-            init_status = 0;
-            assert(deepep_next_instance() == 1 && a.workspace() == original && finalized == 0);
-            a.barrier();
-        } else if (mode == "instance-limit") {
-            std::vector<std::unique_ptr<deepep::Session>> sessions;
-            for (uint32_t id = 1; id < 128; ++id) {
-                sessions.emplace_back(new deepep::Session(0, 2, expected_bytes, "tcp://127.0.0.1:19100", 30));
-                assert(sessions.back()->instance_id() == id);
-            }
-            fails(create);
-            for (auto& session : sessions) session->close();
-        } else {
-            expected_bytes = 4 << 20;
-            deepep::Session b(0, 2, expected_bytes, "tcp://127.0.0.1:19100", 30);
-            assert(b.instance_id() == 1 && b.workspace() != original && a.workspace() == original);
-            assert(!deepep_is_only_instance(0) && !deepep_is_only_instance(1));
-            a.barrier();
-            b.barrier();
-            a.close();
-            assert(!b.closed());
-            assert(!deepep_is_only_instance(0) && deepep_is_only_instance(1));
-            b.barrier();
-            expected_bytes = 2 << 20;
-            auto c = create();
-            assert(c.instance_id() == 0 && c.workspace() != b.workspace());
-            c.close();
-            b.close();
-            assert(!deepep_has_instances() && frees == 3 && finalized == 3);
-            assert(!deepep_is_only_instance(1));
-            return 0;
-        }
-        a.close();
-        assert(!deepep_has_instances());
-    } else if (mode.rfind("huge-", 0) == 0) {
+    if (mode.rfind("huge-", 0) == 0) {
         fault = mode.substr(5);
         if (fault == "rounded") expected_bytes = (1ULL << 30) + (2 << 20);
         if (fault == "exact") expected_bytes = 4ULL << 30;
@@ -319,8 +229,8 @@ int main(int argc, char** argv)
         if (fault == "finalize") finalize_status = -1;
         const uint64_t logical_bytes = fault == "ll-guard" ? 8ULL << 30 : expected_bytes;
         auto create_huge = [&]() {
-            return deepep::Session(0, 2, logical_bytes, "tcp://127.0.0.1:19091", 30, true, false, fault == "mpi", true,
-                                   true);
+            return deepep::Session(0, 2, logical_bytes, "tcp://127.0.0.1:19091", 30, true, false, fault == "mpi",
+                                   true, true);
         };
         const std::vector<std::string> setup{"allocate", "reserve", "map", "access", "register", "translate"};
         if (fault == "normal" || fault == "rounded" || fault == "exact" || fault == "ll-guard" || fault == "mpi" ||
@@ -336,7 +246,7 @@ int main(int argc, char** argv)
                 const auto calls = physical_calls;
                 fails([&]() { session.close(); });
                 fails([&]() { session.barrier(); });
-                assert(deepep_has_instances() && !session.closed() && calls == physical_calls);
+                assert(deepep::Session::busy() && !session.closed() && calls == physical_calls);
                 assert(physical_calls.back() == fault && finalized == 1 && frees == 0);
                 return 0;
             }
@@ -347,16 +257,14 @@ int main(int argc, char** argv)
             assert(physical_calls == expected && frees == 0 && finalized == 1 && !deepep::Session::busy());
         } else {
             fails(create_huge);
-            assert(frees == 0 && allocations == 0 && !deepep::Session::busy());
+            assert(frees == 0 && allocations == 0 && deepep::Session::busy() == (fault == "init"));
             std::vector<std::string> expected;
             if (fault == "allocate") expected = {"allocate"};
             if (fault == "reserve") expected = {"allocate", "reserve", "free-physical"};
             if (fault == "map") expected = {"allocate", "reserve", "map", "release-address", "free-physical"};
             if (fault == "access")
                 expected = {"allocate", "reserve", "map", "access", "unmap", "release-address", "free-physical"};
-            if (fault == "init")
-                expected = {"allocate", "reserve",         "map",          "access", "register",
-                            "unmap",    "release-address", "free-physical"};
+            if (fault == "init") expected = {"allocate", "reserve", "map", "access", "register"};
             if (fault == "translate" || fault == "unaligned" || fault == "memset") {
                 expected = setup;
                 expected.insert(expected.end(), {"finalize", "unmap", "release-address", "free-physical"});
@@ -371,7 +279,7 @@ int main(int argc, char** argv)
         // ownership and logical capacity independently of the EP size.
         deepep::Session session(expected_world - 1, expected_world, logical_bytes, "tcp://xxx.xxx.xxx.xxx:xxxxx", 30,
                                 true);
-        assert(session.capacity() == logical_bytes && session.workspace() == &storage[current_id] && memsets == 1);
+        assert(session.capacity() == logical_bytes && session.workspace() == &storage && memsets == 1);
         assert(session.workspace_allocation_bytes() == expected_bytes);
         assert(uint64_t(expected_world - 1) * 1024U < expected_bytes - logical_bytes);
         session.close();
@@ -382,90 +290,18 @@ int main(int argc, char** argv)
         assert(session.capacity() == (2 << 20));
         session.close();
         assert(frees == 1 && finalized == 1 && !deepep::Session::busy());
+    } else if (mode == "udma-sparse-default" || mode == "udma-sparse-disabled") {
+        if (mode == "udma-sparse-default") unsetenv("DEEPEP_SHMEM_DENSE_QPS");
+        else setenv("DEEPEP_SHMEM_DENSE_QPS", "0", 1);
+        deepep::Session session(0, 2, 2 << 20, "tcp://127.0.0.1:19091", 30, true);
+        assert(session.udma());
+        session.close();
+        assert(!deepep::Session::busy());
     } else if (mode == "udma") {
         deepep::Session session(0, 2, 2 << 20, "tcp://127.0.0.1:19091", 30, true);
-        assert(session.udma() && qp_count == 32);
-        assert(shared_jetty == ACLSHMEM_CONFIG_ENABLED && mask_calls == 1 && peer_masks.empty());
+        assert(session.udma() && qp_count == 32 && !session.sparse_qp_enabled());
         session.close();
         assert(!deepep::Session::busy());
-    } else if (mode == "qp-masks") {
-        for (int world : {128, 256, 512}) {
-            expected_world = world;
-            for (bool dense : {false, true}) {
-                for (bool combine : {true, false}) {
-                    setenv("DEEPEP_SHMEM_DENSE_QPS", dense ? "1" : "0", 1);
-                    const auto previous = mask_calls;
-                    auto make = [&]() {
-                        return deepep::Session(0, world, expected_bytes, "tcp://127.0.0.1:19091", 30, true, false,
-                                               false, combine);
-                    };
-                    auto a = make();
-                    auto b = make();
-                    assert(a.combine_only() == combine && b.combine_only() == combine);
-                    assert(a.sparse_qp_enabled() == !dense && b.sparse_qp_enabled() == !dense);
-                    assert(qp_count == 32 && shared_jetty == ACLSHMEM_CONFIG_ENABLED && mask_calls == previous + 1);
-                    assert(peer_masks.size() == (dense ? 0U : static_cast<uint32_t>(world)));
-                    assert(dense || peer_masks.front() == 0);
-                    for (uint32_t peer = 1; peer < peer_masks.size(); ++peer)
-                        assert(peer_masks[peer] == (combine ? first_hit_schedule::CombineQpMask(0, peer, world)
-                                                            : deepep::udma_admission::PeerMask(0, peer, world)));
-                    b.close();
-                    a.close();
-                    assert(!deepep::Session::busy());
-                }
-            }
-        }
-        setenv("DEEPEP_SHMEM_DENSE_QPS", "invalid", 1);
-        fails([]() { deepep::Session s(0, 2, expected_bytes, "tcp://127.0.0.1:19091", 30, true); });
-        assert(!deepep::Session::busy());
-    } else if (mode == "qp-mask-fault") {
-        unsetenv("DEEPEP_SHMEM_DENSE_QPS");
-        fault = "masks";
-        fails([]() { deepep::Session s(0, 2, expected_bytes, "tcp://127.0.0.1:19091", 30, true); });
-        assert(mask_calls == 1 && allocations == 0 && !deepep_has_instances());
-        fault.clear();
-        deepep::Session session(0, 2, expected_bytes, "tcp://127.0.0.1:19091", 30, true);
-        assert(session.sparse_qp_enabled() && mask_calls == 2);
-        session.close();
-        assert(!deepep::Session::busy());
-    } else if (mode == "megamoe-urma" || mode == "megamoe-urma-elastic") {
-        const bool dedicated = mode == "megamoe-urma";
-        unsetenv("DEEPEP_SHMEM_DENSE_QPS");
-        unsetenv("DEEPEP_MEGAMOE_RESOURCE_MODE");
-        if (!dedicated) setenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "elastic", 1);
-        expected_world = 16;
-        g_state.npes = expected_world;
-        for (int peer = 1; peer < expected_world; ++peer)
-            g_state.topo_list[peer] = ACLSHMEM_TRANSPORT_MTE | ACLSHMEM_TRANSPORT_UDMA;
-        auto session = deepep::megamoe::create_runtime(0, expected_world, expected_bytes, "tcp://127.0.0.1:19091", 30,
-                                                       false, "urma");
-        assert(session->udma() && session->peer_access_error().empty());
-        assert(qp_count == (dedicated ? 1 : 32) && mask_calls == 1);
-        assert(shared_jetty == (dedicated ? ACLSHMEM_CONFIG_DISABLED : ACLSHMEM_CONFIG_ENABLED));
-        assert(session->sparse_qp_enabled() == !dedicated && peer_masks.empty() == dedicated);
-        session->close();
-        g_state.topo_list[1] = ACLSHMEM_TRANSPORT_MTE;
-        auto missing = deepep::megamoe::create_runtime(0, expected_world, expected_bytes, "tcp://127.0.0.1:19091", 30,
-                                                       false, "urma");
-        assert(missing->peer_access_error().find("without UDMA transport: 1") != std::string::npos);
-        missing->close();
-        assert(!deepep::Session::busy());
-    } else if (mode == "megamoe-train") {
-        // Training has its own range/window contract and shares process exclusion.
-        expected_world = 768;
-        expected_bytes = 3ULL << 30;
-        fails([]() {
-            deepep::Session s(0, 2, 2 << 20, "tcp://127.0.0.1:19091", 30, true, false, false, false, false, {}, true);
-        });
-        assert(!deepep::Session::busy());
-        deepep::Session session(767, expected_world, expected_bytes, "tcp://127.0.0.1:19091", 30, false, false, false,
-                                false, false, {}, true);
-        assert(session.capacity() == expected_bytes && !session.udma());
-        assert(session.workspace_address() == reinterpret_cast<uintptr_t>(session.workspace()));
-        fails(create);
-        session.close();
-        session.close();
-        assert(frees == 1 && finalized == 1 && !deepep::Session::busy());
     } else if (mode == "megamoe") {
         fails([]() { deepep::Session s(0, 256, 2 << 20, "tcp://127.0.0.1:19091", 30, false, true); });
         fails([]() { deepep::Session s(0, 2, 2ULL << 30, "tcp://127.0.0.1:19091", 30, false, true); });
@@ -478,18 +314,13 @@ int main(int argc, char** argv)
         session.close();
         fails([&]() { session.workspace_address(); });
         assert(!deepep::Session::busy());
-        auto mte = deepep::megamoe::create_runtime(0, expected_world, expected_bytes, "tcp://127.0.0.1:19091", 30,
-                                                   false, "mte");
-        assert(!mte->udma() && qp_count == 0 && mask_calls == 0);
-        mte->close();
-        assert(!deepep::Session::busy());
     } else if (mode == "invalid") {
         fails([]() { deepep::Session s(0, 2, 3, "x", 0); });
         assert(!deepep::Session::busy() && allocations == 0);
     } else if (mode == "init-fault") {
         init_status = -1;
         fails(create);
-        assert(!deepep_has_instances() && finalized == 0);
+        assert(deepep::Session::busy() && finalized == 0);
     } else if (mode == "allocation-fault" || mode == "memset-fault") {
         allocation_failure = mode == "allocation-fault";
         memset_status = mode == "memset-fault" ? -1 : 0;
@@ -505,9 +336,10 @@ int main(int argc, char** argv)
             auto session = create();
             assert(!session.closed());
         }
-        assert(deepep_has_instances() && finalized == 0 && frees == 0);
+        assert(deepep::Session::busy() && finalized == 0 && frees == 0);
     } else {
         auto session = create();
+        fails(create);
         current_context = &another_context;
         fails([&]() { session.close(); });
         assert(finalized == 0 && frees == 0);
@@ -515,10 +347,18 @@ int main(int argc, char** argv)
         if (mode == "close-fault") {
             finalize_status = -1;
             fails([&]() { session.close(); });
-            assert(!session.closed() && deepep_has_instances() && frees == 1);
+            assert(!session.closed() && deepep::Session::busy() && frees == 1);
             fails([&]() { session.close(); });
             fails([&]() { session.barrier(); });
             assert(finalized == 1 && frees == 1);
+            return 0;
+        }
+        if (mode == "barrier-fault") {
+            barrier_sync_status = -77;
+            fails([&]() { session.barrier(); });
+            assert(barrier_streams == 0 && frees == 0 && finalized == 0);
+            fails([&]() { session.close(); });
+            assert(barrier_streams == 0 && frees == 0 && finalized == 0);
             return 0;
         }
         session.barrier();
