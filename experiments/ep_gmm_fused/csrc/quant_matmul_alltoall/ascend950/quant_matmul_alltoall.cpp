@@ -1,6 +1,5 @@
-/*
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- */
+// Copyright (c) 2026, Lu Lu
+// Modified by Jimsu7 2026
 #include <ATen/ATen.h>
 #include <c10/core/DeviceGuard.h>
 #include <torch/library.h>

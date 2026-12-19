@@ -1,4 +1,5 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# Copyright (c) 2026, Lu Lu
+# Modified by Jimsu7 2026
 
 # 每台机器内的 rank 数(= 一个 UDMA 域内连续的 rank 个数),默认 16。
 # "CACHE STRING" 表示它是 CMake 缓存变量:用户可以用 -DCATCCOS_HIERARCHICAL_GROUP_SIZE=8 覆盖,

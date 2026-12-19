@@ -1,6 +1,5 @@
-/*
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- */
+// Copyright (c) 2026, Lu Lu
+// Modified by Jimsu7 2026
 #ifndef DEEPEP_EP_GMM_FUSED_SHMEM_GROUP_HPP
 #define DEEPEP_EP_GMM_FUSED_SHMEM_GROUP_HPP
 

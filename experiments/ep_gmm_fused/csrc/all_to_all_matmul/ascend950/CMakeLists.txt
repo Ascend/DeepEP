@@ -1,4 +1,5 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# Copyright (c) 2026, Lu Lu
+# Modified by Jimsu7 2026
 
 # The local AllToAllV/GMM overlay is specific to those operators.
 # AllToAll MatMul uses the shared dependency's unmodified library headers.

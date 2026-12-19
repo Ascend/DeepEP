@@ -1,4 +1,5 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# Copyright (c) 2026, Lu Lu
+# Modified by Jimsu7 2026
 """Generate, replay and report AllToAll MatMul device correctness cases."""
 
 import argparse

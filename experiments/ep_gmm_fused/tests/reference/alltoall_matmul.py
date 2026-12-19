@@ -1,4 +1,5 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# Copyright (c) 2026, Lu Lu
+# Modified by Jimsu7 2026
 """Independent CPU AllToAll + FP32 MatMul reference, including MXFP8 scales."""
 
 
