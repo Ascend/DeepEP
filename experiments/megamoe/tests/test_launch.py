@@ -225,3 +225,61 @@ def test_shmem_nested_git_preserves_compiler_environment_and_cleans_up(tmp_path,
     ]
     assert not Path(git_env["PATH"].split(os.pathsep)[0]).exists()
     assert dict(os.environ) == original_environment
+
+
+@pytest.mark.parametrize("local_experts", [6, 7])
+@pytest.mark.parametrize("mode", ["accuracy", "perf"])
+def test_flash_ep64_plan(configuration, monkeypatch, tmp_path, local_experts, mode):
+    from deep_ep_experimental.megamoe.benchmark import load_config
+
+    monkeypatch.setenv("ASCEND_ENV", str(tmp_path / "set_env.sh"))
+    monkeypatch.setenv("CONDA_BASE", str(tmp_path))
+    hosts = [f"192.0.2.{i}" for i in range(1, 9)]
+    Path(configuration[1]).write_text(json.dumps({"hosts": hosts}), encoding="utf-8")
+    name = f"deepseek_v4_1_flash_ep64_e{local_experts}"
+    args = [*configuration[:2], "--ep-size", "64", "--config", name, "--mode", mode]
+    if mode == "perf":
+        args.append("--measure-timer")
+    plan = launcher.make_plan(launcher.parse_args(args))
+    config = load_config(name)
+    assert plan["hosts"] == hosts
+    assert (
+        plan["config"]["model"]
+        == config["model"]
+        == dict(
+            hidden=5120,
+            intermediate_hidden=2304,
+            num_experts=64 * local_experts,
+            num_topk=6,
+            num_shared_experts=1,
+        )
+    )
+    assert config["shared_weight_bits"] == 8
+    assert plan["config"]["bs_values"] == config["bs_values"] == [32, 64, 128, 256, 512, 1024]
+    assert plan["routing"] == "balanced" and plan["input"] == "fp8"
+    assert plan["measure_timer"] == (mode == "perf")
+
+
+def test_paired_timer_rejects_accuracy(configuration):
+    args = launcher.parse_args([*configuration, "--mode", "accuracy", "--measure-timer"])
+    with pytest.raises(ValueError, match="requires --mode perf"):
+        launcher.make_plan(args)
+
+
+def test_paired_timer_summary_requires_full_ep64(tmp_path):
+    from deep_ep_experimental.megamoe.performance import summarize_timer_pair
+
+    case = tmp_path / "bs_32/rank_0/bs_32"
+    case.mkdir(parents=True)
+    path = case / "timer_pair.json"
+    phases = [
+        dict(timer=enabled, duration_us=[101.0 if enabled else 100.0] * 30) for enabled in (False, True, True, False)
+    ]
+    report = summarize_timer_pair([phases] * 64)
+    path.write_text(json.dumps(report), encoding="utf-8")
+    launcher.summarize(tmp_path, [32], 64, measure_timer=True)
+    assert "timer0=100.000us timer1=101.000us" in (tmp_path / "summary.txt").read_text(encoding="utf-8")
+    for invalid in [{"ranks": 63}, {"samples_per_mode": 59}, {"overhead_pct": 0.0}]:
+        path.write_text(json.dumps(report | invalid), encoding="utf-8")
+        with pytest.raises(ValueError, match="Invalid paired timer report"):
+            launcher.summarize(tmp_path, [32], 64, measure_timer=True)

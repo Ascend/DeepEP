@@ -7,7 +7,9 @@
 
 namespace MegaMoeOptimizedImpl {
 struct Aiv1ResidentUbLayout {
-    static constexpr uint32_t ActivationRows = 64U;
+    // Double the activation row span to amortize the UB events for
+    // Flash. Both the launch check and the kernel consume this layout.
+    static constexpr uint32_t ActivationRows = 128U;
     static constexpr uint32_t ActivationColumns = 256U;
     static constexpr uint32_t ActivationBytes =
         ActivationRows * ActivationColumns * 2U * 2U + ActivationRows * 32U + ActivationRows * ActivationColumns / 32U;
@@ -44,7 +46,13 @@ MEGAMOE_UB_PLAN_INLINE Aiv1ResidentUbLayout MakeAiv1ResidentUbLayout(uint32_t hi
 {
     const uint64_t activationBytes = Aiv1ResidentUbLayout::ActivationBytes;
     const uint64_t routeBase = activationBytes + AlignResidentUb(uint64_t(world) * experts * 4U);
-    const uint64_t copyBase = routeBase + AlignResidentUb(uint64_t(routeItems) * 4U);
+    // Round up every capacity below 64 x 16 words. In particular a
+    // 640-token buffer reserves 768 words before this adjustment. The
+    // copy ring would otherwise overwrite records from ranks 48..63. Both the
+    // host capacity check and device pointer arithmetic use this size.
+    const uint32_t residentWords =
+        hidden == 5120U && world == 64U && (experts == 6U || experts == 7U) && routeItems < 1024U ? 1024U : routeItems;
+    const uint64_t copyBase = routeBase + AlignResidentUb(uint64_t(residentWords) * 4U);
     const uint64_t expertBase = copyBase + uint64_t(dispatchSlots) * tokenScaleBytes;
     const uint64_t meta = expertBase + AlignResidentUb(uint64_t(experts) * 4U);
     const uint64_t dispatchEnd = meta + uint64_t(dispatchSlots) * Aiv1ResidentUbLayout::MetaWords * 4U;

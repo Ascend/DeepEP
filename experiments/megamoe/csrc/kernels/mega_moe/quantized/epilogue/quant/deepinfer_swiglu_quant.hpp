@@ -10,7 +10,26 @@
 #include <c_api/asc_simd.h>
 
 namespace MegaMoeOptimizedImpl {
-template <bool ApplyRouteWeight>
+// Evaluate L*tanh(x/L) in FP32 registers. The near-zero path preserves tiny BF16 inputs.
+__simd_callee__ inline void soft_bound(vector_float& x, float limit, vector_bool active)
+{
+    vector_float z, numerator, denominator, magnitude, threshold;
+    vector_bool small;
+    asc_abs(magnitude, x, active);
+    asc_duplicate_scalar(threshold, limit * 0.0009765625f);
+    asc_lt(small, magnitude, threshold, active);
+    asc_mul_scalar(z, x, 2.0f / limit, active);
+    // Beyond |x/L|=10 the FP32 result has already rounded to +/-limit.
+    asc_min_scalar(z, z, 20.0f, active);
+    asc_exp(z, z, active);
+    asc_add_scalar(numerator, z, -1.0f, active);
+    asc_add_scalar(denominator, z, 1.0f, active);
+    asc_div(z, numerator, denominator, active);
+    asc_mul_scalar(z, z, limit, active);
+    asc_select(x, x, z, small);
+}
+
+template <bool Soft, bool ApplyRouteWeight>
 __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __ubuf__ bfloat16_t* upInput,
                                              __ubuf__ uint8_t* output, __ubuf__ int16_t* scales,
                                              __ubuf__ float* routeWeights, uint32_t rows, uint32_t columns,
@@ -29,7 +48,7 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
     for (uint32_t row = 0; row < rows; ++row) {
         vector_float routeWeight;
         if constexpr (ApplyRouteWeight) {
-            auto pointer = routeWeights + row * 8U + 3U;
+            auto pointer = routeWeights + row * 8U + 7U;
             asc_loadalign_brc_postupdate(routeWeight, pointer, 1);
         }
         for (uint32_t col = 0; col < columns; col += 128U) {
@@ -43,13 +62,23 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
                       upBf16);
 #pragma unroll
             for (uint32_t pair = 0; pair < 2; ++pair) {
-                asc_min_scalar(gate[pair], gate[pair], clamp, pairMask);
-                asc_min_scalar(up[pair], up[pair], clamp, pairMask);
-                asc_max_scalar(up[pair], up[pair], -clamp, pairMask);
+                if constexpr (Soft) {
+                    soft_bound(gate[pair], -clamp, pairMask);
+                    soft_bound(up[pair], -clamp, pairMask);
+                } else {
+                    asc_min_scalar(gate[pair], gate[pair], clamp, pairMask);
+                    asc_min_scalar(up[pair], up[pair], clamp, pairMask);
+                    asc_max_scalar(up[pair], up[pair], -clamp, pairMask);
+                }
                 asc_exp_sub(value[pair], reinterpret_cast<vector_float&>(zero), gate[pair], pairMask);
                 asc_add_scalar(value[pair], value[pair], 1.0f, pairMask);
                 asc_div(value[pair], gate[pair], value[pair], pairMask);
                 asc_mul(value[pair], value[pair], up[pair], pairMask);
+                if constexpr (Soft) {
+                    vector_bfloat16_t rounded;
+                    asc_float2bfloat16_rn(rounded, value[pair], pairMask, ASC_POSITION_EVEN);
+                    asc_bfloat162float(value[pair], rounded, pairMask, ASC_POSITION_EVEN);
+                }
                 if constexpr (ApplyRouteWeight) asc_mul(value[pair], value[pair], routeWeight, pairMask);
                 vector_uint32_t bits[2];
                 asc_abs(reinterpret_cast<vector_float&>(bits[0]), value[pair], pairMask);
