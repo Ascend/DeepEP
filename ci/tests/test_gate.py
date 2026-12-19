@@ -1,4 +1,5 @@
 # Copyright (c) 2026, Lu Lu
+from itertools import product
 import json
 from pathlib import Path
 import runpy
@@ -39,6 +40,15 @@ class GateTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "gitlink"):
                     check(source, sdk)
 
+    def test_pure_aot_skips_jit_dependencies(self):
+        prepare = runner["prepare_jit_dependencies"]
+        for env in ({}, {"DEEPEP_BUILD_MEGAMOE": "OFF"}, {"DEEPEP_DISPATCH_JIT": "OFF", "DEEPEP_BUILD_MEGAMOE": "OFF"}):
+            with self.subTest(env=env), mock.patch.object(prepare.__globals__["subprocess"], "check_output") as git:
+                with mock.patch.dict(prepare.__globals__, run=mock.Mock()) as scope:
+                    prepare(Path("/ci/source"), Path("/ci/output"), env)
+                    git.assert_not_called()
+                    scope["run"].assert_not_called()
+
     def test_jit_dependencies_use_trusted_urls_and_pr_gitlinks(self):
         prepare = runner["prepare_jit_dependencies"]
         source, output = Path("/ci/source"), Path("/ci/output")
@@ -66,14 +76,14 @@ class GateTests(unittest.TestCase):
             self.assertEqual(args[2], str(ROOT))
             return f"https://trusted.example/{Path(name).name}.git"
 
-        for reused in (False, True):
+        modes = (("ON", "OFF"), ("OFF", "ON"), ("ON", "ON"))
+        for (jit, megamoe), reused in product(modes, (False, True)):
             calls.clear()
-            with self.subTest(reused=reused), mock.patch.object(Path, "exists", return_value=reused):
+            env = {"PATH": "/usr/bin", "DEEPEP_DISPATCH_JIT": jit, "DEEPEP_BUILD_MEGAMOE": megamoe}
+            with self.subTest(env=env, reused=reused), mock.patch.object(Path, "exists", return_value=reused):
                 with mock.patch.object(prepare.__globals__["subprocess"], "check_output", side_effect=git):
                     with mock.patch.dict(prepare.__globals__, run=mock.Mock()) as scope:
-                        prepare(
-                            source, output, {"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/sdk", "LD_PRELOAD": "/driver"}
-                        )
+                        prepare(source, output, {**env, "LD_LIBRARY_PATH": "/sdk", "LD_PRELOAD": "/driver"})
                         command = scope["run"].call_args.args[0]
                         self.assertEqual(command[-7:], ["submodule", "update", "--init", "--checkout", "--", *names])
                         for name in names:
@@ -82,7 +92,7 @@ class GateTests(unittest.TestCase):
                             )
                         self.assertNotIn("--remote", command)
                         self.assertNotIn("--recursive", command)
-                        self.assertEqual(scope["run"].call_args.kwargs["env"], {"PATH": "/usr/bin"})
+                        self.assertEqual(scope["run"].call_args.kwargs["env"], env)
                         self.assertEqual(scope["run"].call_args.kwargs["log"], output / "jit-dependencies.log")
             self.assertEqual(len(calls), 10 if reused else 4)
 
@@ -91,7 +101,7 @@ class GateTests(unittest.TestCase):
         with mock.patch.object(prepare.__globals__["subprocess"], "check_output", return_value="other/path"):
             with mock.patch.dict(prepare.__globals__, run=mock.Mock()) as scope:
                 with self.assertRaisesRegex(ValueError, "Unexpected JIT dependency path"):
-                    prepare(Path("/ci/source"), Path("/ci/output"), {})
+                    prepare(Path("/ci/source"), Path("/ci/output"), {"DEEPEP_DISPATCH_JIT": "ON"})
                 scope["run"].assert_not_called()
 
     def test_device_and_port_configuration(self):

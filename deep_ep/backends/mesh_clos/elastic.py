@@ -228,8 +228,10 @@ class ElasticBuffer:
         Dispatch and LL require combine_only=False. SDKs with peer-mask support
         use sparse channels; DEEPEP_SHMEM_DENSE_QPS=1 forces dense admission.
         All ranks must agree on configuration and collective call order.
-        With an EP group, the first HT dispatch checks preparation across ranks.
-        debug_collectives=True also checks later HT calls, Notify and Combine.
+        With an EP group, the first JIT HT dispatch per runtime checks preparation
+        across ranks. AOT skips this check by default. Both modes check any
+        pending cross-host routes before HT dispatch.
+        debug_collectives=True checks every HT dispatch, Notify and Combine.
         Without a group, checks are local; the caller handles job-wide failure.
         num_bytes is the entire symmetric workspace, cleared at construction.
         The workspace uses 1 GiB pages by default; allocation failure does not fall back to smaller pages.

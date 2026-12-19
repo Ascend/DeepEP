@@ -301,6 +301,9 @@ def check_shmem_pin(source, sdk):
 
 def prepare_jit_dependencies(source, output, env):
     """Populate source/sdist headers at PR gitlinks using trusted repository URLs."""
+    if env.get("DEEPEP_DISPATCH_JIT") != "ON" and env.get("DEEPEP_BUILD_MEGAMOE") != "ON":
+        return
+
     trusted = Path(__file__).resolve().parents[1]
     names = ("third-party/deep_jit", "third-party/fmt")
     git_env = {key: value for key, value in env.items() if key not in {"LD_LIBRARY_PATH", "LD_PRELOAD"}}
