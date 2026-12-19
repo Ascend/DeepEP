@@ -103,7 +103,7 @@ python -m pytest tests/elastic/test_dispatch.py tests/elastic/test_combine.py -q
 ### 安装
 
 ```bash
-git clone https://github.com/lueelu/DeepEP.git
+git clone https://github.com/Ascend/DeepEP.git
 cd DeepEP
 export DEEPEP_NPU_ARCH=Ascend950
 python -m pip install -r requirements-build.txt

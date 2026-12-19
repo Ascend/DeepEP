@@ -112,7 +112,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and the [test
 ### Installation
 
 ```bash
-git clone https://github.com/lueelu/DeepEP.git
+git clone https://github.com/Ascend/DeepEP.git
 cd DeepEP
 export DEEPEP_NPU_ARCH=Ascend950
 python -m pip install -r requirements-build.txt

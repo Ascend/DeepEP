@@ -195,7 +195,7 @@ B>256 保留 Prefill 输入协议，所有路径保留输出跨卡同步。
 要求 Linux、Python ≥3.11、Ascend950、CANN 9.2.0 及匹配的 Torch/torch_npu；框架环境由使用者准备。
 
 ```bash
-git clone https://github.com/lueelu/DeepEP.git
+git clone https://github.com/Ascend/DeepEP.git
 cd DeepEP
 source /path/to/cann/set_env.sh
 bash experiments/megamoe/scripts/build.sh
