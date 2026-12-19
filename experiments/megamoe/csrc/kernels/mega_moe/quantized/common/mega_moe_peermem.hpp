@@ -115,6 +115,50 @@ HOST_DEVICE bool UseDecodeRailRouting(const MegaMoeOptimizedTilingData* t)
            t->blockAivNum > CalcServerNum(t->epWorldSize);
 }
 
+// Dense rows for exactly the two-destination AIV1 path. No change
+// to window sizes. All sources use the same fixed-width launch shape.
+HOST_DEVICE bool FlashDenseCounts(const MegaMoeOptimizedTilingData* t)
+{
+    return t->epWorldSize == 64U && t->aicNum == 32U && t->blockAivNum == 64U && t->h == 5120U &&
+           t->hiddenDim == 4608U && t->topK == 6U && t->sharedExpertNum == 1U &&
+           (t->moeExpertPerRank == 6U || t->moeExpertPerRank == 7U) && t->variableTokenCounts == 0U && t->bs > 256U &&
+           t->bs <= 1024U && t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 && !UsesCountEpochInputReady(true, t->bs);
+}
+
+HOST_DEVICE bool FlashCompactPair(const MegaMoeOptimizedTilingData* t)
+{
+    return t->epWorldSize == 64U && t->aicNum == 32U && t->blockAivNum == 64U && t->h == 5120U &&
+           t->hiddenDim == 4608U && t->topK == 6U && t->sharedExpertNum == 1U &&
+           (t->moeExpertPerRank == 6U || t->moeExpertPerRank == 7U) && t->variableTokenCounts == 0U && t->bs > 0U &&
+           t->bs <= 256U && t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 && UseDecodeRailRouting(t);
+}
+
+// Each of 64 owners uses the direct path. A 64-byte record spans the
+// count region and 2048 bytes of otherwise idle rail storage. Eligibility
+// must be uniform on all ranks, including those with empty expert lists.
+HOST_DEVICE bool QuadRouteFits(const MegaMoeOptimized::MegaMoeSendMaskBufferConfig& buf, uint32_t bs, uint32_t n)
+{
+    const uint32_t words = ((bs + 63U) & ~63U) * n;
+    return buf.routeItemsPerBatch >= static_cast<int32_t>(bs * 6U) &&
+           (buf.routeItemsPerBatch >= static_cast<int32_t>(words) ||
+            static_cast<uint64_t>(buf.bufferCount) * buf.bufferBytes >= words * 4U);
+}
+HOST_DEVICE bool FlashQuad(const MegaMoeOptimizedTilingData* t)
+{
+    // A buffer can serve alternating 128- and 256-token batches.
+    // Retain one record layout across its compact Decode launches.
+    // Up to two routes per expert on average plus one half route
+    // of capacity headroom: use the 32-byte pair record. This decision
+    // depends on the allocation, never the current number of tokens.
+    return static_cast<uint64_t>(t->numMaxTokensPerRank) * 12U >
+               static_cast<uint64_t>(t->epWorldSize) * t->moeExpertPerRank * 5U &&
+           FlashCompactPair(t) && t->numMaxTokensPerRank >= t->bs &&
+           (t->sendMaskCoreCountWithExtraExpert == 0U ||
+            QuadRouteFits(t->sendMaskConfigForCoreWithExtraExpert, t->bs, t->moeExpertPerRank)) &&
+           (t->sendMaskCoreCountWithExtraExpert >= 64U ||
+            QuadRouteFits(t->sendMaskConfigForCoreWithoutExtraExpert, t->bs, t->moeExpertPerRank));
+}
+
 // Host buffer budgeting and device UB binding must use the same relay bound.
 HOST_DEVICE uint32_t CalcSendMaskExpertCapacity(const MegaMoeOptimizedTilingData* t, uint32_t routeCores)
 {
@@ -208,7 +252,16 @@ struct PeermemInfo {
                                              static_cast<int64_t>(tilingData->epWorldSize));
         }
 
-        expertCountRecvPtr = base + offset;
+        // EP64: the per-AIV 64B counters end at 52 KiB. Keep the final
+        // 4 KiB of the 60 KiB sync reservation for one stable table.
+        // Reusing the decode rail tail for this purpose overlaps the
+        // first input payload when only the larger batch changes modes.
+        constexpr uint32_t countBytes = 64U * 16U * sizeof(uint32_t);
+        constexpr uint32_t fixedTable = PEERMEM_DATA_OFFSET - countBytes;
+        static_assert(RANK_SYNC_COUNTER_OFFSET_BYTES + 64U * RANK_SYNC_COUNTER_SLOT_BYTES <= fixedTable);
+        expertCountRecvPtr =
+            base +
+            ((FlashQuad(tilingData) || FlashDenseCounts(tilingData)) ? static_cast<int64_t>(fixedTable) : offset);
         if (UseDecodeRailRouting(tilingData)) {
             offset += CalcMteExpertCountRecvSize(tilingData->moeExpertPerRank, tilingData->epWorldSize);
             railTopkIdsRecvPtr = base + offset;

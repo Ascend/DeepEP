@@ -2,6 +2,7 @@
 # Modified by SimpleBright_Man 2026
 
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -331,3 +332,86 @@ def test_format_cast_returning_nd_fails_at_preparation(backend, monkeypatch):
     pair = (Tensor(np.zeros((1, 256, 64)), "uint8"), Tensor(np.full((1, 256, 2, 2), 127), "float8_e8m0fnu"))
     with pytest.raises(ValueError, match="l1_weights:.*got format=2"):
         api.transform_weights_for_mega_moe(pair, pair)
+
+
+@pytest.fixture
+def short_pro():
+    buffer = SimpleNamespace(
+        hidden=7168,
+        intermediate_hidden=3072,
+        num_topk=6,
+        num_shared_experts=0,
+        group=SimpleNamespace(size=lambda: 64),
+        variable_token_counts=False,
+        route_weight_before_quant=False,
+    )
+    w1 = SimpleNamespace(_allow_legacy_fallback=True, _legacy_layouts={True: object()})
+    w2 = SimpleNamespace(_allow_legacy_fallback=True, _legacy_layouts={None: object()})
+    return buffer, w1, w2
+
+
+@pytest.mark.parametrize("bs,eligible", [(0, False), (1, True), (255, True), (256, True), (257, False), (512, False)])
+def test_pro_prepacked_mte_boundaries(short_pro, bs, eligible):
+    b, w1, w2 = short_pro
+    assert api._prefer_prepacked_pro(b, bs, w1, w2, True, False, None) is eligible
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"group": SimpleNamespace(size=lambda: 32)},
+        {"hidden": 5120, "intermediate_hidden": 2304},
+        {"num_shared_experts": 1},
+        {"variable_token_counts": True},
+        {"route_weight_before_quant": True},
+        {"num_topk": 8},
+        {"intermediate_hidden": 2304},
+    ],
+)
+def test_pro_prepacked_mte_preserves_other_modes(short_pro, override):
+    b, w1, w2 = short_pro
+    vars(b).update(override)
+    assert not api._prefer_prepacked_pro(b, 96, w1, w2, True, False, None)
+
+
+def test_pro_prepacked_mte_requires_compatible_weights_and_call(short_pro):
+    b, w1, w2 = short_pro
+
+    def prefer(fused=True, replay=False, clamp=None):
+        return api._prefer_prepacked_pro(b, 96, w1, w2, fused, replay, clamp)
+
+    assert prefer()
+    assert not prefer(replay=True)
+    assert not prefer(clamp=10.0)
+    assert not prefer(fused=False)
+    for weight in (w1, w2):
+        weight._allow_legacy_fallback = False
+        assert not prefer()
+        weight._allow_legacy_fallback = True
+        layouts, weight._legacy_layouts = weight._legacy_layouts, None
+        assert not prefer()
+        assert weight._legacy_layouts is None
+        weight._legacy_layouts = layouts
+
+
+@pytest.mark.parametrize("activation,encoded", [("swiglu", 10.0), ("swiglu_soft_clamp", -10.0)])
+def test_clamp_mode_reaches_native_plan(backend, monkeypatch, activation, encoded):
+    b = backend.buffer
+    out = Tensor(np.zeros((17, b.hidden)), "bfloat16")
+    monkeypatch.setattr(backend.ext.Plan, "optimized_available", True, raising=False)
+    calls = []
+
+    def forward(self, *args):
+        calls.append(args)
+        return out, Tensor([2, 3], "int32")
+
+    monkeypatch.setattr(backend.ext.Plan, "forward", forward)
+    raw = weights()
+    for weight, _ in raw:
+        weight.npu_format = 2
+    w1, w2 = api.transform_weights_for_mega_moe(*raw)
+    api.fp8_fp4_mega_moe(out, w1, w2, b, activation=activation, activation_clamp=10.0)
+    assert calls[0][-2:] == (True, encoded)
+    with pytest.raises(ValueError, match="activation_clamp"):
+        api.fp8_fp4_mega_moe(out, w1, w2, b, activation="swiglu_soft_clamp")
+    assert len(calls) == 1

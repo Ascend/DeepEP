@@ -23,7 +23,7 @@ using namespace AscendC;
 // Explicit types replace asc_opc dtype/format/tiling-key specialisation.
 // A8W4's existing matmul prologue continues to interpret weights as NZ/C0_32.
 // Batch scheduling preserves the old ACL schemMode=1 cross-core contract.
-template <bool IsA8W4, bool FuseGateUp = false>
+template <bool IsA8W4, bool FuseGateUp = false, bool LocalEpoch = false>
 __schedmode__(1) __global__
     __mix__(1, 2) void mega_moe_optimized_kernel(GM_ADDR context, GM_ADDR x, GM_ADDR x_scales, GM_ADDR topk_ids,
                                                  GM_ADDR topk_weights, GM_ADDR weight1, GM_ADDR weight2,
@@ -44,7 +44,7 @@ __schedmode__(1) __global__
                 shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
                 workspace, &tiling, nullptr, timer);
         op.SetComputeReplay(compute_replay);
-        op.Process();
+        op.template Process<LocalEpoch>();
     } else {
         MegaMoeOptimizedImpl::MegaMoeA8W8Wave<bfloat16_t, bfloat16_t, float, fp8_e4m3fn_t, kDispatchE4M3> op;
         op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
@@ -83,9 +83,20 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
                                         std::to_string(resident.end) + " available=" + std::to_string(ub_bytes));
         }
     }
-    // 只按权重类型派发；A8W4的BS差异由公共Wave策略处理。
-    if (is_a8w4) {
-        // 所有合法BS均使用配对权重；与host两轮Wave预算、Python权重选择一致。
+    // Treat the input handshake as a compile-time protocol only when its
+    // existing selection is forced by the launch. Other tilings and replay
+    // use the unmodified general path.
+    const bool flash = is_a8w4 && !compute_replay && tiling.bs && tiling.bs <= 256U && tiling.groupedMatmulMode == 1U &&
+                       tiling.topoType == 0U && !tiling.variableTokenCounts && tiling.sharedExpertNum == 1U &&
+                       tiling.h == 5120U && tiling.hiddenDim == 4608U && tiling.topK == 6U &&
+                       tiling.epWorldSize == 64U && tiling.aicNum == 32U && tiling.blockAivNum == 64U &&
+                       (tiling.moeExpertPerRank == 6U || tiling.moeExpertPerRank == 7U);
+    if (flash) {
+        mega_moe_optimized_kernel<true, true, true><<<block_dim, ub_bytes, stream>>>(
+            context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
+            shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
+            workspace, timer, tiling, ffts_addr, compute_replay);
+    } else if (is_a8w4) {
         mega_moe_optimized_kernel<true, true><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
             shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,

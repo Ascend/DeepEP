@@ -91,6 +91,8 @@ def benchmark_command(plan, run_dir, rank, bs):
     ]
     if plan["mode"] == "accuracy":
         command += ["--check-tokens", "0", "--golden-dir", str(Path(plan["root"]) / "benchmark-golden")]
+    if plan.get("measure_timer"):
+        command += ["--measure-timer"]
     if plan["timer"]:
         command += ["--timer", "--timer-ranks", "0-7"]
     return command
@@ -212,7 +214,9 @@ with open(sys.argv[1], "w") as f:
 
             wheel = build(root)
         info = wheel_info(wheel)
-        if not info["megamoe"]["enabled"] or (plan["timer"] and not info["megamoe"]["timer"]):
+        if not info["megamoe"]["enabled"] or (
+            (plan["timer"] or plan.get("measure_timer")) and not info["megamoe"]["timer"]
+        ):
             raise ValueError("Selected wheel does not support the requested MegaMoE/timer mode")
         if info["cann"] != {"version": cann["Version"], "timestamp": cann.get("timestamp", "unknown")}:
             raise ValueError("Selected wheel was built with a different CANN build")
@@ -246,6 +250,11 @@ with open(sys.argv[1], "w") as f:
         if rank != 0:
             raise ValueError("Only the master parses the selected timer ranks")
         for bs in plan["config"]["bs_values"]:
+            directory = run_dir / f"bs_{bs}/bs_{bs}/timer"
+            if (directory / "rank_0_urma_trace.json").is_file():
+                if not all((directory / f"rank_{r}_urma_trace.json").is_file() for r in range(8)):
+                    raise RuntimeError(f"Incomplete URMA traces under {directory}")
+                continue
             run(
                 [
                     sys.executable,

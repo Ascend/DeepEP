@@ -41,9 +41,14 @@ __aicore__ inline CombineTokenRoute LoadCombineTokenRoute(const LocalTensor<int3
                                                           uint32_t recordIdx)
 {
     uint32_t recordBase = recordIdx * META_INFO_SIZE;
-    return {static_cast<uint32_t>(metaInfoTensor.GetValue(recordBase + RANK_ID)),
-            static_cast<uint32_t>(metaInfoTensor.GetValue(recordBase + TOKEN_ID)),
-            static_cast<uint32_t>(metaInfoTensor.GetValue(recordBase + TOPK_INDEX))};
+    const auto rank = static_cast<uint32_t>(metaInfoTensor.GetValue(recordBase + RANK_ID));
+    if ((rank >> 31U) != 0U) {
+        const uint32_t flat = rank & 0xffffU;
+        return {(rank >> 16U) & 63U, flat / 6U, flat % 6U};
+    }
+    const auto token = static_cast<uint32_t>(metaInfoTensor.GetValue(recordBase + TOKEN_ID));
+    if ((token >> 31U) != 0U) return {rank, (token & 0x7fffffffU) >> 3U, token & 7U};
+    return {rank, token, static_cast<uint32_t>(metaInfoTensor.GetValue(recordBase + TOPK_INDEX))};
 }
 
 // wave发送通常每核只有少量行；直接读取三个路由字段，避免为小metadata额外排入MTE2->Scalar完成边界。
@@ -51,9 +56,14 @@ __aicore__ inline CombineTokenRoute LoadCombineTokenRoute(const LocalTensor<int3
 __aicore__ inline CombineTokenRoute LoadGmCombineTokenRoute(const Params& params, uint64_t row)
 {
     auto record = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr) + row * META_INFO_SIZE;
-    return {static_cast<uint32_t>(ReadGmByPassDCache(record + RANK_ID)),
-            static_cast<uint32_t>(ReadGmByPassDCache(record + TOKEN_ID)),
-            static_cast<uint32_t>(ReadGmByPassDCache(record + TOPK_INDEX))};
+    const auto rank = static_cast<uint32_t>(ReadGmByPassDCache(record + RANK_ID));
+    if ((rank >> 31U) != 0U) {
+        const uint32_t flat = rank & 0xffffU;
+        return {(rank >> 16U) & 63U, flat / 6U, flat % 6U};
+    }
+    const auto token = static_cast<uint32_t>(ReadGmByPassDCache(record + TOKEN_ID));
+    if ((token >> 31U) != 0U) return {rank, (token & 0x7fffffffU) >> 3U, token & 7U};
+    return {rank, token, static_cast<uint32_t>(ReadGmByPassDCache(record + TOPK_INDEX))};
 }
 
 // 目标卡 combine 接收区按 (token, topk) 展开的紧凑行号。
