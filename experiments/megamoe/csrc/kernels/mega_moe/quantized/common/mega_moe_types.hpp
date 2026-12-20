@@ -56,6 +56,15 @@ struct GMMAddrInfo {
     OptimizedAscendTimerDevice* timer = nullptr;
     // 仅非量化、非prefetch的routed Wave启用；GM计数此时表示issued而非completed。
     bool gmm1AsyncCompletion = false;
+    bool prefetchWeightScale = false;
+    bool a4TileEvents = false;
+    bool a4SplitRows = false;
+    bool nativeLl = false;
+    bool directGmm1Ub = false;
+    uint32_t batchRows = 0U;
+    GM_ADDR directActivationData = nullptr;
+    GM_ADDR directActivationScales = nullptr;
+    float directClamp = 0.0f;
     // 完整专家行数，不是当前wave/slice的M；0表示未知，缓存策略保持默认。
     uint32_t expertTokenCount = 0U;
 };
@@ -87,6 +96,22 @@ struct Params {
     PeermemInfo peermemInfo;
     MegaMoeOptimizedTilingData* tilingData;
 };
+
+// Only the dedicated A8W4 wave owns the FIX destination in the activation UB.
+// Shared weights are already FP8, so AIV0 can consume its pair locally.
+__aicore__ inline void SetWaveProjection(GMMAddrInfo& addr, const Params& params, bool routedGmm1 = false)
+{
+    const auto* t = params.tilingData;
+    addr.nativeLl = t->nativeLl != 0U && t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4;
+    addr.directGmm1Ub = addr.nativeLl && routedGmm1;
+    if (!addr.nativeLl) return;
+    addr.batchRows = t->bs;
+    addr.directClamp = t->clampLimit;
+    const auto& workspace = params.workspaceInfo;
+    addr.directActivationData = routedGmm1 ? workspace.activationQuantDataPtr : workspace.sharedExpertActivationDataPtr;
+    addr.directActivationScales =
+        routedGmm1 ? workspace.activationQuantScalePtr : workspace.sharedExpertActivationScalePtr;
+}
 
 enum class AddrUpdateMode : int32_t { GMM1, GMM2 };
 

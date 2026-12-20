@@ -1,0 +1,337 @@
+"""Independent EP64 NPU cascade for the W4 acceptance matrix.
+
+Launch once per expert count and precision with torchrun on eight 8-NPU hosts.
+Example arguments: npu_cascade.py --experts 448 --mode a4w4 --output-dir results
+
+The public Wave forward runs first. Only after freeing its SHMEM runtime
+does the reference use HCCL all-to-all, BF16 GEMMs on decoded planar operands,
+FP32 SwiGLU and MX rounding. No Wave kernel, dispatch metadata, transformed
+weights or measured output participates in computing the reference.
+"""
+
+import argparse
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+
+from deep_ep_experimental.megamoe import StoreGroup, SymmBuffer, fp4_fp4_mega_moe, fp8_fp4_mega_moe
+from deep_ep_experimental.megamoe import transform_weights_for_mega_moe
+from deep_ep_experimental.megamoe.benchmark import inputs, load_config
+from deep_ep_experimental.megamoe.reference import dequantize_input, make_weights, quantize_deepgemm, unpack_weight
+from deep_ep_experimental.megamoe.validation import collective_check
+
+BATCHES = (32, 64, 128, 256, 512, 1024)
+MODES = {"a8w4": "fp8xfp4", "a4w4": "fp4xfp4", "a8w8": "fp8xfp8"}
+LIMIT = 0.02
+
+
+def arguments(mixed=False):
+    parser = argparse.ArgumentParser(description="EP64 mixed precision replay" if mixed else __doc__)
+    parser.add_argument("--experts", type=int, required=True, choices=(384, 448))
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--routing", choices=("balanced", "random"), default="balanced")
+    parser.add_argument("--seed", type=int, default=1234)
+    parser.add_argument("--activation-clamp", type=float, default=10.0)
+    if not mixed:
+        parser.add_argument("--mode", choices=("a8w4", "a4w4"), required=True)
+        parser.add_argument("--bs-values", default=",".join(map(str, BATCHES)))
+    args = parser.parse_args()
+    if args.seed < 0 or not np.isfinite(args.activation_clamp) or args.activation_clamp <= 0:
+        parser.error("Use a nonnegative seed and positive finite activation clamp")
+    return args
+
+
+def launch(args, run):
+    import torch
+    import torch.distributed as dist
+    import torch_npu  # noqa: F401
+
+    torch.set_num_threads(1)
+    torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
+    group = StoreGroup.from_env(timeout=600)
+    try:
+        if group.size() != 64 or int(os.environ["LOCAL_WORLD_SIZE"]) != 8:
+            raise ValueError("This acceptance runner requires eight hosts with eight NPUs each")
+        config = load_config("deepseek_v4_1", getattr(args, "bs_values", None) or ",".join(map(str, BATCHES)))
+        if set(config["bs_values"]) - set(BATCHES):
+            raise ValueError(f"Choose one or more of {BATCHES}")
+        config["model"]["num_experts"] = args.experts
+        config["seed"] = args.seed
+        kind = getattr(args, "mode", "mixed")
+        collective_check(group, "acceptance", None, (config, kind, args.routing, args.activation_clamp))
+        root = args.output_dir / f"e{args.experts}_{kind}_{args.routing}"
+        path = root / f"rank_{group.rank()}"
+        path.mkdir(parents=True, exist_ok=False)
+        manifest = dict(config=config, ep=64, kind=kind, routing=args.routing, clamp=args.activation_clamp)
+        (path / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        # Both the mixed and the cascade runners borrow the HCCL rank
+        # graph for LL endpoint discovery. The cascade reuses this group.
+        dist.init_process_group(backend="hccl")
+        dist.barrier()
+        with torch.no_grad():
+            report = run(group, args, config, path)
+        dist.destroy_process_group()
+        (path / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
+        reports = group.all_gather(report, "acceptance reports")
+        passed = all(item["passed"] for item in reports)
+        if group.rank() == 0:
+            summary = dict(passed=passed, **manifest, reports=reports)
+            (root / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
+            print(f"{kind} E{args.experts} passed={passed} {root / 'summary.json'}", flush=True)
+        group.close()
+        if not passed:
+            raise AssertionError("One or more ranks failed acceptance")
+    except BaseException as error:
+        group.abort(f"{type(error).__name__}: {error}")
+        raise
+
+
+@dataclass
+class Batch:
+    x8: tuple
+    x4: tuple
+    ids: np.ndarray
+    weights: np.ndarray
+    histogram: np.ndarray
+    local_counts: np.ndarray
+    remote_rows: int
+
+
+def build_batches(group, config, routing):
+    result = {}
+    rank, world = group.rank(), group.size()
+    experts = config["model"]["num_experts"]
+    for bs in config["bs_values"]:
+        x, ids, probs = inputs(config, rank, bs, routing, world=world)
+        histogram = np.bincount(ids.ravel(), minlength=experts)
+        counts = np.asarray(group.all_gather(histogram.tolist(), f"route histogram BS={bs}"))
+        local = counts.reshape(world, world, -1)[:, rank, :]
+        remote = int(local[np.arange(world) // 8 != rank // 8].sum())
+        result[bs] = Batch(quantize_deepgemm(x), quantize_deepgemm(x, fp4=True), ids, probs,
+                           counts, local.sum(axis=0), remote)
+    return result
+
+
+def raw_weights(config, rank, mode):
+    model = config["model"]
+    h, inner = model["hidden"], model["intermediate_hidden"]
+    seed = config["seed"]
+    routed = make_weights(model["num_experts"] // 64, h, inner, seed + rank, weight_bits=8 if mode == "a8w8" else 4)
+    shared = None if mode == "a8w8" else make_weights(1, h, inner, seed + 100000, weight_bits=8)
+    return routed, shared
+
+
+def prepare_weights(raw, mode):
+    import torch
+
+    def pair(projection, fp8):
+        weight, scale = projection
+        dtype = torch.float8_e4m3fn if fp8 else torch.uint8
+        return torch.from_numpy(weight).npu().view(dtype), torch.from_numpy(scale).npu().view(torch.float8_e8m0fnu)
+
+    routed, shared = raw
+    layout = "a4w4_nd" if mode == "a4w4" else "auto"
+    prepared = transform_weights_for_mega_moe(
+        *(pair(p, mode == "a8w8") for p in routed), layout=layout, keep_planar=False
+    )
+    shared_kw = {}
+    if shared:
+        sw1, sw2 = transform_weights_for_mega_moe(*(pair(p, True) for p in shared), shared=True, layout=layout)
+        shared_kw = dict(shared_l1_weights=sw1, shared_l2_weights=sw2)
+    return prepared, shared_kw
+
+
+def standalone(group, config, mode):
+    peer = mode != "a8w8"
+    model = dict(config["model"], num_shared_experts=int(peer))
+    return SymmBuffer(group, **model, num_max_tokens_per_rank=max(BATCHES), ranks_per_node=8,
+                      mma_type=MODES[mode], route_weight_before_quant=peer, hybrid_ll=peer,
+                      combine_transport="hybrid" if peer else "mte")
+
+
+def forward(view, mode, batch, weights, clamp, *, preflight=True, counter=None, prior=7):
+    import torch
+
+    bs = len(batch.ids)
+
+    def upload(dst, src):
+        dst[:bs].view(torch.uint8).copy_(torch.from_numpy(src).view(torch.uint8))
+
+    upload(view.x, batch.x8[0])
+    upload(view.x_sf, batch.x8[1])
+    if mode == "a4w4":
+        upload(view.x_fp4, batch.x4[0])
+        upload(view.x_fp4_sf, batch.x4[1])
+    view.topk_idx[:bs].copy_(torch.from_numpy(batch.ids))
+    view.topk_weights[:bs].copy_(torch.from_numpy(batch.weights))
+    if preflight:
+        view.validate_inputs(bs)
+        view.prepare(bs)
+    y = torch.full((bs, view.hidden), float("nan"), device="npu", dtype=torch.bfloat16)
+    counts = counter if counter is not None else torch.full((len(batch.local_counts),), 7, device="npu", dtype=torch.int32)
+    fn = fp4_fp4_mega_moe if mode == "a4w4" else fp8_fp4_mega_moe
+    routed, shared = weights
+    fn(y, *routed, view, activation_clamp=clamp, cumulative_local_expert_recv_stats=counts, **shared)
+    actual = y.cpu()
+    observed = counts.cpu().numpy() - prior
+    peer = mode != "a8w8"
+    backend = view.last_launched_backend
+    rows = int(view.ctp_rows) if peer else 0
+    expected = batch.remote_rows if peer else 0
+    correct_path = backend == "hybrid_ll" if peer else backend in ("mte_optimized", "mte_legacy")
+    report = dict(
+        mode=mode, bs=bs, backend=backend, observed=observed.tolist(), expected=batch.local_counts.tolist(),
+        finite=bool(torch.isfinite(actual).all()), ctp_rows=rows, expected_ctp_rows=expected,
+        counts_equal=bool(np.array_equal(observed, batch.local_counts)),
+        backend_equal=correct_path and view.routed_mode == mode,
+    )
+    report["passed"] = report["finite"] and report["counts_equal"] and report["backend_equal"] and rows == expected
+    return actual, report
+
+
+def _operand(array):
+    import torch
+
+    # Decoded MX values (half integers or E4M3 with power-of-two scales)
+    # fit BF16 exactly for this finite input generator.
+    return torch.from_numpy(array).to(device="npu", dtype=torch.bfloat16)
+
+
+def _mx_roundtrip(values, fp4):
+    """Round FP32 groups of 32 on device, independently of the Wave quantizer."""
+    import torch
+
+    groups = values.reshape(-1, 32)
+    peak = groups.abs().amax(dim=1, keepdim=True)
+    target = peak * (1 / 7.25) if fp4 else peak.clamp_min(1e-4) / 448
+    # Compare against a power of two to avoid log2 rounding just above a boundary.
+    scale = torch.exp2(torch.round(torch.log2(target.clamp_min(2.0**-100))))
+    scale = torch.where(scale < target, scale * 2, scale)
+    mag = (groups.abs() / scale).clamp_max(6 if fp4 else 448)
+    if fp4:
+        # E2M1 has steps of 0.5, 1 and 2. torch.round resolves ties to even.
+        step = torch.where(mag >= 4, 2.0, torch.where(mag >= 2, 1.0, 0.5))
+    else:
+        step = torch.exp2(torch.floor(torch.log2(mag.clamp_min(2.0**-6))) - 3)
+    rounded = torch.round(mag / step) * step
+    return (groups.sign() * rounded * scale).reshape_as(values).to(torch.bfloat16)
+
+
+def _expert(x, weights, index, fp4, clamp, prob=None):
+    import torch
+
+    bits = 8 if prob is None else 4
+
+    def matrix(pair):
+        data, scale = pair
+        return _operand(unpack_weight((data[index], scale[index]), weight_bits=bits))
+
+    gate, up = (x @ matrix(weights[0]).T).float().chunk(2, dim=-1)
+    hidden = torch.nn.functional.silu(gate.clamp_max(clamp)) * up.clamp(-clamp, clamp)
+    if prob is not None:
+        hidden = hidden * prob
+    return _mx_roundtrip(hidden, fp4) @ matrix(weights[1]).T
+
+
+def _exchange(tensor):
+    import torch
+    import torch.distributed as dist
+
+    target = torch.empty_like(tensor)
+    dist.all_to_all_single(target, tensor)
+    return target
+
+
+def cascade(batch, raw, mode, rank, clamp):
+    """Use fixed-size pairwise blocks for HCCL, even on empty peer edges."""
+    import torch
+
+    routed, shared = raw
+    bs, topk = batch.ids.shape
+    fp4 = mode == "a4w4"
+    x8 = dequantize_input(*batch.x8)
+    x = unpack_weight(batch.x4) if fp4 else x8
+    h = x.shape[1]
+    world = len(batch.histogram)
+    counts = batch.histogram.reshape(world, world, -1)
+    lengths = counts.sum(axis=2)
+    width = int(lengths.max())
+    # Stable destination/expert order is reversible and does not require
+    # the production kernel's dispatch indices or result layout.
+    order = np.argsort(batch.ids.ravel(), kind="stable")
+    valid = np.arange(width)[None, :] < lengths[rank, :, None]
+    send = np.zeros((world, width, h + 8), dtype=np.float32)
+    send[:, :, :h][valid] = x[order // topk]
+    send[:, :, h][valid] = batch.weights.ravel()[order]
+    recv = _exchange(torch.from_numpy(send).npu()).reshape(-1, h + 8)
+
+    # Each incoming peer block consists of contiguous local expert runs.
+    # Send padding to the end so empty runs never enter a GEMM.
+    local = len(batch.local_counts)
+    expert = np.full((world, width), local, dtype=np.int32)
+    for peer, split in enumerate(counts[:, rank, :]):
+        expert[peer, :int(split.sum())] = np.repeat(np.arange(local), split)
+    permutation = np.argsort(expert.ravel(), kind="stable")
+    grouped = recv.index_select(0, torch.from_numpy(permutation).npu())
+    reply = torch.zeros((world * width, h), dtype=torch.bfloat16, device="npu")
+    start = 0
+    for idx, length in enumerate(batch.local_counts.tolist()):
+        if length:
+            stop = start + length
+            block = grouped[start:stop]
+            reply[start:stop] = _expert(block[:, :h].to(torch.bfloat16), routed, idx, fp4, clamp,
+                                         block[:, h:h + 1])
+            start = stop
+    reply = reply.index_select(0, torch.from_numpy(np.argsort(permutation)).npu())
+    returned = _exchange(reply.reshape(world, width, h))
+    indices = np.flatnonzero(valid)[np.argsort(order)]
+    routes = returned.reshape(-1, h).index_select(0, torch.from_numpy(indices).npu()).reshape(bs, topk, h)
+    result = routes[:, 0].float()
+    for slot in range(1, topk):
+        result.add_(routes[:, slot].float())
+    result.add_(_expert(_operand(x8), shared, 0, False, clamp).float())
+    return result.to(torch.bfloat16).cpu()
+
+
+def relative_errors(actual, expected):
+    a, b = actual.float().numpy(), expected.float().numpy()
+    if not np.isfinite(a).all() or not np.isfinite(b).all():
+        return dict(passed=False, reason="nonfinite output")
+    diff = np.sum((a - b) ** 2, axis=-1, dtype=np.float64)
+    norm = np.sum(b ** 2, axis=-1, dtype=np.float64)
+    tokens = np.sqrt(diff / np.maximum(norm, 1e-30))
+    overall = float(np.sqrt(diff.sum() / max(norm.sum(), 1e-30)))
+    worst = int(np.argmax(tokens))
+    return dict(passed=max(overall, float(tokens[worst])) <= LIMIT, relative_rmse=overall,
+                worst_token=worst, worst_relative_rmse=float(tokens[worst]), threshold=LIMIT)
+
+
+def run_cascade(group, args, config, path):
+    import torch
+
+    batches = build_batches(group, config, args.routing)
+    raw = raw_weights(config, group.rank(), args.mode)
+    prepared = prepare_weights(raw, args.mode)
+    view = standalone(group, config, args.mode)
+    observed = {bs: forward(view, args.mode, batch, prepared, args.activation_clamp)
+                for bs, batch in batches.items()}
+    torch.npu.synchronize()
+    view.destroy()
+    del view, prepared
+    group.barrier("release Wave before reference all-to-all")
+    reports = []
+    for bs, batch in batches.items():
+        actual, item = observed[bs]
+        reference = cascade(batch, raw, args.mode, group.rank(), args.activation_clamp)
+        item["cascade"] = relative_errors(actual, reference)
+        item["passed"] &= item["cascade"]["passed"]
+        reports.append(item)
+        (path / f"bs_{bs}.json").write_text(json.dumps(item, indent=2), encoding="utf-8")
+    return dict(rank=group.rank(), passed=all(x["passed"] for x in reports), cases=reports)
+
+
+if __name__ == "__main__":
+    launch(arguments(), run_cascade)

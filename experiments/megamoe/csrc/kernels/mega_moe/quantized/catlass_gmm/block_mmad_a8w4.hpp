@@ -8,6 +8,7 @@
 #include "a8w4_k_plan.hpp"
 #include "../../catlass_gmm/weight_copy_plan.hpp"
 #include "../common/gmm1_async_completion.hpp"
+#include "../common/mega_moe_aiv1_ub_layout.hpp"
 #include "catlass/catlass.hpp"
 #include "catlass/coord.hpp"
 #include "catlass/numeric_size.hpp"
@@ -335,7 +336,8 @@ public:
     CATLASS_DEVICE void operator()(TensorA& tensorA, TensorC& tensorC, GemmCoord const& actualShape,
                                    TensorMxScaleA const& tensorMxScaleA = {}, TensorMxScaleB const& tensorMxScaleB = {},
                                    bool allowDynamicB = false, TensorBias const& tensorBias = {},
-                                   InputReady inputReady = {})
+                                   InputReady inputReady = {}, GM_ADDR nativeB = nullptr, uint32_t nativeN = 0U,
+                                   uint32_t nativeCol = 0U, bool directGmm1 = false, uint32_t pairColumn = 0U)
     {
         // Check L1TileShape
         if constexpr (HAS_BIAS) {
@@ -386,6 +388,10 @@ public:
         // 最后K衔接：一个N半块完成累加就发FIX，不等另一半的MMAD提交。
         // FP4 位展开需补偿64倍；原生 FP8 不经过展开，FIX 必须保持1倍。
         auto emitHalf = [&](const auto& accumulator, uint32_t column, uint32_t columns) __aicore__ {
+            if (directGmm1) {
+                StoreActivationPair(accumulator, mBlockActual, columns, pairColumn + column);
+                return;
+            }
             auto destination = GetTile(tensorC, tla::MakeCoord(0U, column), tla::MakeShape(mBlockActual, columns));
             typename TileCopy::template CopyL0CToDst<decltype(destination)> copy;
             copy.params.scale = MegaMoeImpl::GmmKernel::WeightFixScale(PackedWeight);
@@ -440,6 +446,12 @@ public:
             }
 
             const uint32_t bChunks = CeilDiv(nL1Actual, kPlan.bColumns);
+            // Slots 0/1 and 2/3 are double-buffered even for N tails.
+            // The first two B events remain reserved for MX scales.
+            // The initial cross-core empty credits are drained by Vector::End.
+            if (!PackedWeight && nativeB != nullptr) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[2U + (l1BListId >> 1U)]);
+            }
             for (uint32_t chunk = 0; chunk < bChunks; ++chunk) {
                 const uint32_t slot = (l1BListId + chunk) % L1B_STAGES;
                 const uint32_t columns = Min(kPlan.bColumns, nL1Actual - chunk * kPlan.bColumns);
@@ -447,7 +459,20 @@ public:
                     l1BTensorList[slot], tla::MakeLayout<ElementB, LayoutTagL1B>(kb, columns), Arch::PositionL1{});
                 // Only an incomplete 64-K MX group needs MTE2 padding after AIV0's store.
                 // Aligned blocks wait on MTE1, leaving MTE2 free to prefetch A/scales.
-                if (kL1Actual % MX_BASEK_FACTOR != 0U) {
+                if (!PackedWeight && nativeB != nullptr) {
+                    // NZ panels are 32 bytes wide in K. All selected K
+                    // sizes divide 64. Each block is a dense column run.
+                    AscendC::GlobalTensor<ElementB> weight;
+                    weight.SetGlobalBuffer(reinterpret_cast<__gm__ ElementB*>(nativeB));
+                    const uint32_t col = nativeCol + chunk * kPlan.bColumns;
+                    const uint64_t byteOffset = static_cast<uint64_t>(kOffset) * nativeN + col * 32U;
+                    AscendC::DataCopyParams copy{};
+                    copy.blockCount = kL1Actual / 32U;
+                    copy.blockLen = columns;
+                    copy.srcStride = nativeN - columns;
+                    copy.dstStride = 0;
+                    AscendC::DataCopy(l1BTensorList[slot], weight[byteOffset], copy);
+                } else if (kL1Actual % MX_BASEK_FACTOR != 0U) {
                     AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE2>(AIV_SYNC_AIC_FLAG + slot);
                     InitZeroInL1B(paddedB, tla::MakeShape(kL1Actual, columns));
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(L1A_STAGES + L1B_STAGES);
@@ -584,11 +609,16 @@ public:
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId]);
                 l1AListId = (l1AListId + 1) % L1A_STAGES;
             }
-            for (uint32_t chunk = 0; chunk < bChunks; ++chunk) {
-                AscendC::CrossCoreSetFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIC_SYNC_AIV_FLAG +
-                                                                        (l1BListId + chunk) % L1B_STAGES);
+            if (!PackedWeight && nativeB != nullptr) {
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[2U + (l1BListId >> 1U)]);
+                l1BListId = (l1BListId + 2U) % L1B_STAGES;
+            } else {
+                for (uint32_t chunk = 0; chunk < bChunks; ++chunk) {
+                    AscendC::CrossCoreSetFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIC_SYNC_AIV_FLAG +
+                                                                            (l1BListId + chunk) % L1B_STAGES);
+                }
+                l1BListId = (l1BListId + bChunks) % L1B_STAGES;
             }
-            l1BListId = (l1BListId + bChunks) % L1B_STAGES;
             if (nextK == kBlockActual || nextK % l1ScaleTileK == 0U) {
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1MxScaleAListId]);
                 l1MxScaleAListId = (l1MxScaleAListId + 1) % Buffers::ScaleStages;
@@ -597,6 +627,10 @@ public:
         }
         if constexpr (ENABLE_UNIT_FLAG) {
             if (mL1Actual <= 128U) return;  // 两个N半块已在最后K中各提交一次FIX。
+        }
+        if (directGmm1) {
+            StoreActivationPair(tensorL0C, mBlockActual, nBlockActual, pairColumn);
+            return;
         }
         // copy block out
         copyL0CToDst.params.scale = MegaMoeImpl::GmmKernel::WeightFixScale(PackedWeight);
@@ -612,6 +646,32 @@ public:
     }
 
 protected:
+    // All projections target a row-major [gate128 | up128] tile at UB byte zero.
+    // The shared FP8 path writes two planar projections, the routed W4 path can
+    // emit either a full pair or two halves. Both use the same physical pitch.
+    static constexpr AscendC::FixpipeConfig ActivationFix{AscendC::CO2Layout::ROW_MAJOR, true};
+
+    template <class Accumulator>
+    CATLASS_DEVICE void StoreActivationPair(const Accumulator& tile, uint32_t rows, uint32_t width, uint32_t column)
+    {
+        using Layout = MegaMoeOptimizedImpl::Aiv1ResidentUbLayout;
+        static_assert(std::is_same_v<typename Accumulator::Element, float>);
+        AscendC::LocalTensor<bfloat16_t> ub(AscendC::TPosition::VECCALC, column * sizeof(bfloat16_t),
+                                            (rows - 1U) * Layout::FixCols + width);
+        AscendC::FixpipeParamsC310<AscendC::CO2Layout::ROW_MAJOR> fix{};
+        fix.dstStride = Layout::FixCols;
+        fix.srcStride = tla::get<1, 1>(tile.stride()) / tla::get<0, 0>(tile.stride());
+        fix.nSize = width;
+        fix.mSize = rows;
+        fix.subBlockId = PackedWeight ? 1U : 0U;
+        fix.dualDstCtl = 0U;
+        fix.unitFlag = 0b11;
+        fix.quantPre = ::QuantMode_t::QF322BF16_PRE;
+        // Match the GM epilogue: W4 expansion restores x64, native FP8 x1.
+        fix.deqScalar = PackedWeight ? 0x42800000ULL : 0x3f800000ULL;
+        AscendC::Fixpipe<bfloat16_t, float, ActivationFix>(ub, tile.data()[tile.layout()(tile.coord())], fix);
+    }
+
     // M<=128 时，32KiB L0A 可容纳 M×256，32KiB L0B 可容纳 256×128。
     // 同一 A 供两个 N 半块使用；只有最后一半消费后才归还 A credit。
     // UnitFlag 是按 L0C 存储单元生效：每个 N 半块各自在最后 K 发布完成，
@@ -632,8 +692,9 @@ protected:
                                tla::MakeShape(m, CeilDiv<MX_SCALE_GROUP_NUM>(kk)));
             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
             copyL1ToL0A(l0a, ta, tsa);
-            for (uint32_t no = 0; no < n; no += 128U) {
-                const uint32_t nn = Min(128U, n - no);
+            // L1 N <= 256. Peel the two B halves so the column, slot and
+            // accumulator offsets are immediate values in the steady-state loop.
+            auto issueHalf = [&](uint32_t no, uint32_t nn) __aicore__ {
                 auto l0b = tla::MakeTensor(l0BTensorList[l0BListId], tla::MakeLayout<ElementB, LayoutTagL0B>(kk, nn),
                                            Arch::PositionL0B{});
                 const uint32_t bSlot = (l1BListId + no / 128U) % L1B_STAGES;
@@ -661,7 +722,9 @@ protected:
                 }
                 AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[l0BListId]);
                 l0BListId = (l0BListId + 1U) % L0B_STAGES;
-            }
+            };
+            if (n != 0U) issueHalf(0U, Min(128U, n));
+            if (n > 128U) issueHalf(128U, n - 128U);
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
             l0AListId = (l0AListId + 1U) % L0A_STAGES;
         }

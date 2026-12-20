@@ -9,6 +9,7 @@
 #include "kernel_operator.h"
 #include "../common/ascend_timer_v2_device.hpp"
 #include "../common/gmm1_async_completion.hpp"
+#include "../common/mega_moe_aiv1_ub_layout.hpp"
 #include "kernel_tiling/kernel_tiling.h"
 #include "kernel_operator_list_tensor_intf.h"
 #include "lib/matmul_intf.h"
@@ -57,7 +58,72 @@ __aicore__ inline void NotifyGmm2InputReady(__gm__ int32_t* flagBase, uint32_t f
     AscendC::AtomicAdd(flagBase, 1);
 }
 
-// AIC executes a CATLASS W4A8 tile; stage-level readiness remains owned by Wave.
+// AIV0 and AIV1 own disjoint UB. The shared FP8 projection leaves AIV0 free to
+// consume FIX output. Reserve two AIV0 flags below the BFull/BEmpty range.
+constexpr uint16_t SharedPairFull = 2U;
+constexpr uint16_t SharedPairFree = 3U;
+static_assert(SharedPairFree < A8W4BufferPlan::BFull);
+
+template <bool Routed>
+__aicore__ inline void ActivateFixedPair(const GMMAddrInfo& addr, uint32_t rows, uint32_t sliceRow, uint32_t outputRow,
+                                         uint32_t column, uint32_t width)
+{
+    using Ub = Aiv1ResidentUbLayout;
+    static_assert(Ub::FixRows == L1_TILE_M_256 && Ub::PairColumns == GMM1_FUSED_TILE_N);
+    static_assert(Ub::MetaWords == META_INFO_SIZE);
+    constexpr uint32_t cols = Ub::PairColumns;
+    constexpr uint32_t scaleCols = cols / MXFP_SCALE_GROUP_NUM;
+    LocalTensor<bfloat16_t> input(TPosition::VECCALC, 0U, Ub::FixRows * Ub::FixCols);
+    LocalTensor<float> weights(TPosition::VECCALC, Ub::PairWeightsOffset, Ub::FixRows * META_INFO_SIZE);
+    LocalTensor<int8_t> output(TPosition::VECCALC, Ub::PairOutputOffset, Ub::FixRows * cols);
+    LocalTensor<int8_t> scales(TPosition::VECCALC, Ub::PairScaleOffset, Ub::FixRows * scaleCols);
+    if constexpr (Routed) {
+        Aiv1ActivationUb::Acquire();
+        GlobalTensor<float> meta;
+        meta.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(addr.metaInfoGlobal) +
+                             static_cast<uint64_t>(sliceRow) * META_INFO_SIZE);
+        DataCopy(weights, meta, rows * META_INFO_SIZE);
+    }
+    // Both consumers enqueue FIX-full on MTE2. This fence includes the weight
+    // copy for routed rows and protects the first vector read of the pair.
+    SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID0>();
+    auto* gate = reinterpret_cast<__ubuf__ bfloat16_t*>(input.GetPhyAddr());
+    AscendC::SetCtrlSpr<60, 60>(0);
+    DeepInferSwiGluQuant<Routed>(gate, gate + cols, reinterpret_cast<__ubuf__ uint8_t*>(output.GetPhyAddr()),
+                                 reinterpret_cast<__ubuf__ int16_t*>(scales.GetPhyAddr()),
+                                 Routed ? reinterpret_cast<__ubuf__ float*>(weights.GetPhyAddr()) : nullptr, rows, cols,
+                                 Ub::FixCols, cols, addr.directClamp);
+    SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID0>();
+    GlobalTensor<int8_t> dataOut;
+    GlobalTensor<int8_t> scaleOut;
+    dataOut.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(addr.directActivationData));
+    scaleOut.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(addr.directActivationScales));
+    const uint64_t offset = static_cast<uint64_t>(outputRow) * width + column;
+    DataCopyExtParams dataCopy{static_cast<uint16_t>(rows), cols, 0U, width - cols, 0U};
+    DataCopyExtParams scaleCopy{static_cast<uint16_t>(rows), scaleCols, 0U, width / MXFP_SCALE_GROUP_NUM - scaleCols,
+                                0U};
+    DataCopyPad(dataOut[offset], output, dataCopy);
+    DataCopyPad<int8_t, AscendC::PaddingMode::Compact>(scaleOut[offset / MXFP_SCALE_GROUP_NUM], scales, scaleCopy);
+    if constexpr (Routed) Aiv1ActivationUb::Release();
+}
+
+template <typename Scheduler, typename Config>
+__aicore__ inline void ConsumeSharedGmm1Ub(const GMMAddrInfo& addr, Scheduler& scheduler, const Config& config,
+                                           uint32_t startLoopIdx, uint32_t tileNum, uint32_t expertIdx)
+{
+    asc_sync_intra_arrive(PIPE_MTE3, SharedPairFree);
+    for (uint32_t loop = startLoopIdx; loop < tileNum; loop += config.blockNum) {
+        const auto coord = scheduler.GetBlockCoord(loop);
+        const auto shape = scheduler.GetBlockShape(coord);
+        const uint32_t m = Get<M_VALUE>(coord);
+        asc_sync_intra_wait(PIPE_MTE2, SharedPairFull);
+        ActivateFixedPair<false>(addr, Get<M_VALUE>(shape), m, expertIdx * config.m + m, Get<N_VALUE>(coord),
+                                 config.outputN);
+        asc_sync_intra_arrive(PIPE_MTE3, SharedPairFree);
+    }
+    // The next AIV0 prologue reuses this address range for packed weights.
+    SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID0>();
+}
 
 // 执行 A8W4 GMM1 AIC tile 循环，并维持 Dispatch/GMM1 和 GMM1/SwiGLU 的同步关系。
 template <typename BlockMmad, bool IsShared, typename Scheduler, typename Config>
@@ -78,18 +144,35 @@ __aicore__ inline void Gmm1AicMmadA8W4(BlockMmad& blockMmad, Scheduler& schedule
                                                         : OptimizedAscendTimer::AIC_GMM1),
             mLoc, nLoc, Get<M_VALUE>(actualShape), config.tileN);
         uint32_t waveIdx = mLoc / config.tileM;
-        if (waveIdx != lastWaveWaited) {
+        const bool waitNow = waveIdx != lastWaveWaited;
+        if (waitNow && !gmmAddrInfo.prefetchWeightScale) {
             WaitForGmm1InputReady<IsShared>(gmmAddrInfo, config, mLoc);
-            lastWaveWaited = waveIdx;
+        }
+        lastWaveWaited = waveIdx;
+
+        // Direct FIX has exactly one physical pair. The GM issued counter
+        // keeps progressing, while its full/empty channel always uses slot 0.
+        const uint32_t completionSlot = gmmAddrInfo.directGmm1Ub ? 0U : gmm1TileReadySequence;
+        if (IsShared && gmmAddrInfo.nativeLl) {
+            asc_sync_intra_wait(PIPE_FIX, SharedPairFree);
+        } else if (gmmAddrInfo.gmm1AsyncCompletion) {
+            Gmm1AsyncCompletion::AcquireProducer(completionSlot);
+        }
+        if (gmmAddrInfo.prefetchWeightScale) {
+            blockMmad.Compute(mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape),
+                [&]() __aicore__ {
+                    if (waitNow) WaitForGmm1InputReady<IsShared>(gmmAddrInfo, config, mLoc);
+                });
+        } else {
+            blockMmad.Compute(mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
         }
 
-        if (gmmAddrInfo.gmm1AsyncCompletion) {
-            Gmm1AsyncCompletion::AcquireProducer(gmm1TileReadySequence);
+        if (IsShared && gmmAddrInfo.nativeLl) {
+            asc_sync_intra_arrive(PIPE_FIX, SharedPairFull);
+            continue;
         }
-        blockMmad.Compute(mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
-
         if (gmmAddrInfo.gmm1AsyncCompletion) {
-            Gmm1AsyncCompletion::PublishCompleted(gmm1TileReadySequence);
+            Gmm1AsyncCompletion::PublishCompleted(completionSlot);
         } else {
             AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
             AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
@@ -98,6 +181,10 @@ __aicore__ inline void Gmm1AicMmadA8W4(BlockMmad& blockMmad, Scheduler& schedule
             // 异步分支这里只发布issued。消费者必须再等FIX full，不能把GM序号当作完成。
             AscendC::WriteGmByPassDCache(gmmAddrInfo.gmmToEpilogueFlag, ++gmm1TileReadySequence);
         }
+    }
+    if (IsShared && gmmAddrInfo.nativeLl) {
+        asc_sync_intra_wait(PIPE_FIX, SharedPairFree);
+        SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
     }
 }
 
@@ -214,7 +301,11 @@ __aicore__ inline void RunGmm1ComputeTiles(CatlassGmm1<Config>& kernel, Schedule
                                                        readySequence, expertIdx);
         if (!addr.gmm1AsyncCompletion) kernel.End(true);  // 同步路径逐tile已排空FIX。
     } else {
-        Gmm1Aiv0PrologueA8W4(kernel, scheduler, config, startLoopIdx, tileNum);
+        if (IsShared && addr.nativeLl) {
+            ConsumeSharedGmm1Ub(addr, scheduler, config, startLoopIdx, tileNum, expertIdx);
+        } else {
+            Gmm1Aiv0PrologueA8W4(kernel, scheduler, config, startLoopIdx, tileNum);
+        }
         if (!addr.gmm1AsyncCompletion) kernel.End();
     }
 }
@@ -264,9 +355,6 @@ __aicore__ inline __gm__ int32_t* RunReadyGmm1ActivationTileA8W4(
     using GmmConfig = GmmKernel::Config<true, ElementA, ElementB, ElementC, ElementMxScaleA, ElementMxScaleB, false,
                                         false, false, true, FuseGateUp>;
     auto config = GmmConfig::BuildGmm1ProblemConfig(problemShape, blockJob, Gmm1TileM);
-    auto layouts = GmmConfig::BuildLayouts(config);
-    auto gmC = Te::MakeTensor(
-        Te::MakeMemPtr<Te::Location::GM>(reinterpret_cast<__gm__ ElementC*>(gmmAddrInfo.gmm1OutGlobal)), layouts.c);
     GmmKernel::BlockScheduler scheduler(
         {config.m, config.outputN, config.k},
         GmmKernel::BlockScheduler::Params{
@@ -275,10 +363,15 @@ __aicore__ inline __gm__ int32_t* RunReadyGmm1ActivationTileA8W4(
     auto shape = scheduler.GetBlockShape(coord);
     uint32_t m = Get<M_VALUE>(coord);
     uint32_t n = Get<N_VALUE>(coord);
-    activationQuantOp.UpdateNextProblem({config.m, config.outputN, config.k, 0});
     OptimizedAscendTimerTileScope timer(gmmAddrInfo.timer, timingType, m, n, Get<M_VALUE>(shape),
                                         decltype(config)::GMM1_TILE_N);
-    {
+    if (gmmAddrInfo.directGmm1Ub) {
+        GmmKernel::ActivateFixedPair<true>(gmmAddrInfo, Get<M_VALUE>(shape), m, expertBeforeCnt + m, n, config.outputN);
+    } else {
+        activationQuantOp.UpdateNextProblem({config.m, config.outputN, config.k, 0});
+        auto layouts = GmmConfig::BuildLayouts(config);
+        auto gmC = Te::MakeTensor(
+            Te::MakeMemPtr<Te::Location::GM>(reinterpret_cast<__gm__ ElementC*>(gmmAddrInfo.gmm1OutGlobal)), layouts.c);
         GmmKernel::Gmm1Aiv1EpilogueTileA8W4<ElementC, typename GmmConfig::MakeLayoutC, true>(
             activationQuantOp, gmC, gmmAddrInfo, config, shape, m, n, deferOutput);
     }
@@ -305,6 +398,13 @@ __aicore__ inline void RunGmm1A8W4(
     using GmmConfig = GmmKernel::Config<true, ElementA, ElementB, ElementC, ElementMxScaleA, ElementMxScaleB, false,
                                         IsShared, false, IsWaveFlagGrained, FuseGateUp>;
     auto config = GmmConfig::BuildGmm1ProblemConfig(problemShape, blockJob, Gmm1TileM);
+    if (IsShared && gmmAddrInfo.nativeLl) {
+        // Each task owns corresponding gate and up panels in the original planar weights.
+        config.sharedPolicy.useSmallBatchTiles = false;
+        config.schedulerN = config.outputN;
+        config.tileN = GMM1_FUSED_TILE_N;
+        config.blockMmadTiling.tileN = config.tileN;
+    }
 
     if constexpr (g_coreType == AIV) {
         activationQuantOp.UpdateNextProblem({config.m, config.outputN, config.k, 0});
@@ -370,7 +470,8 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
     const ExpertContext& expertContext, uint32_t rowOffsetInExpert = 0U, uint32_t gmm1TilesPerMGroup = 0U)
 {
     if constexpr (g_coreType == AIV && !EnableA8W4) {
-        if (GetSubBlockIdx() != 0) {
+        if (GetSubBlockIdx() != 0 && gmmConfig.groupedMatmulMode != GROUPED_MATMUL_MODE_A4W4 &&
+            gmmConfig.groupedMatmulMode != GROUPED_MATMUL_MODE_A4W4_NZ) {
             return;
         }
     }
@@ -386,7 +487,9 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
     int64_t scaleK = Ops::Base::CeilDiv(k, static_cast<int64_t>(MXFP_DIVISOR_SIZE)) * MXFP_MULTI_BASE_SIZE;
 
     if constexpr (EnableA8W4) {
-        gmmAddrInfo.gmm1OutGlobal = workspace.gmm1MmadResPtr + globalTokenStartIndex * n * sizeof(bfloat16_t);
+        gmmAddrInfo.gmm1OutGlobal = workspace.gmm1MmadResPtr
+                                        ? workspace.gmm1MmadResPtr + globalTokenStartIndex * n * sizeof(bfloat16_t)
+                                        : nullptr;
     }
 
     gmmAddrInfo.metaInfoGlobal = workspace.metaInfoPtr + globalTokenStartIndex * META_INFO_SIZE * sizeof(int32_t);
@@ -458,7 +561,9 @@ __aicore__ inline void UpdateSharedExpertGmm1GlobalBuffer(const MoeStageCommonCo
     gmmAddrInfo.aGlobal = workspace.sharedExpertInputDataPtr;
     gmmAddrInfo.aScaleGlobal = workspace.sharedExpertInputScalePtr;
     if constexpr (EnableA8W4) {
-        gmmAddrInfo.gmm1OutGlobal = workspace.sharedExpertGmm1OutPtr + expertIdx * m * n * sizeof(bfloat16_t);
+        gmmAddrInfo.gmm1OutGlobal = workspace.sharedExpertGmm1OutPtr
+                                        ? workspace.sharedExpertGmm1OutPtr + expertIdx * m * n * sizeof(bfloat16_t)
+                                        : nullptr;
     }
     gmmAddrInfo.bGlobal = GetExpertWeightAddr<ActivationType>(weights.weight1, gmmConfig.isSharedPerExpertWeightTensor,
                                                               sharedExpertIdx, expertIdx * n * k / weightElemsPerByte);

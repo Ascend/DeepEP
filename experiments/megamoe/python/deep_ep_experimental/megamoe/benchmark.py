@@ -20,7 +20,10 @@ def load_config(name, bs_values=None):
         path = files(__package__).joinpath("configs", name + ".json")
     config = json.loads(path.read_text(encoding="utf-8"))
     required = {"schema_version", "model", "bs_values", "warmup", "iters", "seed"}
-    supported = required | {"alignment", "shared_weight_bits"}
+    supported = required | {
+        "alignment", "shared_weight_bits", "numerics", "activation", "activation_clamp", "rms_eps",
+        "route_weight_before_quant", "routed_mode",
+    }
     if not required <= set(config) <= supported or config["schema_version"] != 1:
         raise ValueError("Invalid config schema; see the packaged smoke.json")
     config.setdefault("shared_weight_bits", 8)
@@ -99,6 +102,12 @@ def accuracy(
     actual = output.float().cpu().numpy()[selected]
     report = compare(actual, expected)
     report.update(error_metrics(actual, expected))
+    if spec["route_weight_before_quant"] or spec["routed_mode"] != "a8w4":
+        from .reference import row_relative_rmse
+        report["worst_token_relative_rmse"] = row_relative_rmse(actual, expected)
+        report["passed"] &= report["finite"] and report["relative_rmse"] <= 0.02 and report["worst_token_relative_rmse"] <= 0.02
+        if not np.isfinite(report["worst_token_relative_rmse"]):
+            report["worst_token_relative_rmse"] = None
     report.update(
         rank=rank,
         checked_token_count=len(selected),
@@ -137,7 +146,20 @@ def main():
         "--golden-dir", type=Path, default=Path("benchmark-golden"), help="Precomputed CPU Golden cache"
     )
     parser.add_argument("--relative-rmse", type=float, default=0.02, help="Timer on/off output tolerance only")
+    parser.add_argument("--mixed-ll", action="store_true", help="Use the registered EP64 precision views")
+    parser.add_argument("--hybrid-ll", action="store_true", help="Use one registered LL layer")
+    parser.add_argument("--clock-align", choices=(0, 1), type=int, default=0)
+    parser.add_argument("--clock-align-lead-us", type=int, default=200000)
+    parser.add_argument("--combine-transport", choices=("hybrid", "mte", "auto"), default="auto")
+    parser.add_argument("--early-reduce", action="store_true", default=None)
+    for key in ("wave-groups", "dispatch-slots", "hybrid-schedule", "a4-mte-schedule"):
+        parser.add_argument("--" + key, type=lambda value: int(value, 0), default=0)
     args = parser.parse_args()
+    if args.hybrid_ll and args.mixed_ll:
+        parser.error("Select one LL ownership mode")
+    if (args.hybrid_ll or args.mixed_ll) and (args.input != "fp8" or args.combine_transport == "mte"
+            or args.early_reduce or args.wave_groups or args.dispatch_slots or args.hybrid_schedule or args.a4_mte_schedule):
+        parser.error("LL expects buffered MX input (--input fp8) and owns its scheduling policy")
     config = load_config(args.config, args.bs_values)
     if args.check_tokens < 0 or not 0 < args.relative_rmse < 1:
         parser.error("Invalid accuracy sample count or tolerance")
@@ -150,7 +172,13 @@ def main():
     torch.npu.set_device(local_rank)
     group = StoreGroup.from_env()
     try:
+        registered = args.mixed_ll or args.hybrid_ll
+        if registered:
+            torch.distributed.init_process_group("hccl")
+            torch.distributed.barrier()
         run(args, config, group)
+        if registered:
+            torch.distributed.destroy_process_group()
     except BaseException as error:
         group.abort(f"benchmark: {type(error).__name__}: {error}")
         # 异常 rank 不再进入 SHMEM 全体清理屏障；保留根因，由启动器终止本次作业。
@@ -159,11 +187,26 @@ def main():
 
 def run(args, config, group):
     import torch
-    from .api import SymmBuffer, fp8_fp4_mega_moe, transform_weights_for_mega_moe
+    from .api import SymmBuffer, fp4_fp4_mega_moe, fp8_fp4_mega_moe, transform_weights_for_mega_moe
+    from .clock import ClockGate, summarize_aligned
+    from .golden import contract
+    from .reference import quantize_deepgemm, rms_weight_data
     from .reference import make_weights, quantize_input
     from .validation import collective_check
 
     rank, world = group.rank(), group.size()
+    policy = contract(config, world, config["bs_values"][0], args.input, args.routing, args.check_tokens)
+    packed = policy["routed_mode"] == "a4w4"
+    eight = policy["routed_mode"] == "a8w8"
+    pre = policy["route_weight_before_quant"]
+    registered = args.mixed_ll or args.hybrid_ll
+    if registered and (not pre or eight or world != 64 or policy["activation"] != "swiglu" or "rms_eps" in policy):
+        raise ValueError("LL needs EP64 W4 with a hard clamp, pre-quant weighting and no RMSNorm")
+    if pre and args.input != "fp8":
+        raise ValueError("Use --input fp8 for independently quantized FP4 routed and FP8 shared inputs")
+    if eight and (config["model"]["num_shared_experts"] or pre):
+        raise ValueError("A8W8 requires a post-weighted S0 plan")
+    forward = fp4_fp4_mega_moe if packed else fp8_fp4_mega_moe
     collective_check(
         group,
         "benchmark configuration",
@@ -176,7 +219,9 @@ def run(args, config, group):
             args.timer,
             args.timer_ranks,
             args.check_tokens,
-            args.relative_rmse,
+            args.relative_rmse, args.mixed_ll, args.hybrid_ll, args.clock_align, args.clock_align_lead_us,
+            args.combine_transport, args.early_reduce, args.wave_groups, args.dispatch_slots, args.hybrid_schedule,
+            args.a4_mte_schedule,
         ),
     )
     timer_ranks = args.timer_ranks if args.timer_ranks is not None else list(range(min(world, 8)))
@@ -214,22 +259,36 @@ def run(args, config, group):
         local_rank=int(os.environ["LOCAL_RANK"]),
         timer_ranks=timer_ranks,
         host_coordination="tcpstore",
-        device_communication="shmem_mte",
-        api="fp8_fp4_mega_moe",
-        numerical_contract="ascend_post_gmm2_route_weight_v1",
+        device_communication="mte_ctp" if registered else args.combine_transport,
+        api=forward.__name__,
+        numerical_contract=policy["numerical_contract"],
         measurement="full_moe",
-        weight_storage=dict(routed="FP4_E2M1", shared="FP8_E4M3" if config["shared_weight_bits"] == 8 else "FP4_E2M1"),
+        weight_storage=policy["weight_storage"],
+        clock_align=bool(args.clock_align),
+        mixed_ll=args.mixed_ll,
         created_utc=datetime.now(timezone.utc).isoformat(),
         build=json.loads(files("deep_ep").joinpath("_build_info.json").read_text()),
     )
     (rank_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     model = config["model"]
-    buffer = SymmBuffer(
-        group,
-        num_max_tokens_per_rank=max(config["bs_values"]),
-        ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
-        **model,
-    )
+    shape = dict(model, num_max_tokens_per_rank=max(config["bs_values"]),
+                 ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]))
+    if args.mixed_ll:
+        owner = SymmBuffer.mixed_ll(group, **shape)
+        buffer = owner.a4w4 if packed else owner.a8w4
+    else:
+        owner = buffer = SymmBuffer(
+            group, **shape, mma_type="fp4xfp4" if packed else "fp8xfp8" if eight else "fp8xfp4",
+            activation=policy["activation"], route_weight_before_quant=pre, hybrid_ll=args.hybrid_ll,
+            combine_transport="hybrid" if registered else args.combine_transport, early_reduce=args.early_reduce,
+            wave_groups=args.wave_groups, dispatch_slots=args.dispatch_slots, hybrid_schedule=args.hybrid_schedule,
+            a4_mte_schedule=args.a4_mte_schedule,
+        )
+    layout = "a4w4_nd" if packed else "auto"
+    extra = dict(activation=policy["activation"], activation_clamp=policy["activation_clamp"])
+    if "rms_eps" in policy:
+        extra.update(rms_eps=policy["rms_eps"],
+                     rms_weight=torch.from_numpy(rms_weight_data(model["hidden"], config["seed"])).npu())
 
     def device_pair(pair, *, fp8=False):
         data, scale = pair
@@ -241,9 +300,10 @@ def run(args, config, group):
     if args.timer and not buffer.timer_enabled:
         raise RuntimeError("Timer requires a W4A8 wheel built with DEEPEP_MEGAMOE_TIMER=ON")
     raw = make_weights(
-        model["num_experts"] // world, model["hidden"], model["intermediate_hidden"], config["seed"] + rank
+        model["num_experts"] // world, model["hidden"], model["intermediate_hidden"], config["seed"] + rank,
+        weight_bits=8 if eight else 4,
     )
-    prepared = transform_weights_for_mega_moe(*map(device_pair, raw))
+    prepared = transform_weights_for_mega_moe(*(device_pair(p, fp8=eight) for p in raw), layout=layout)
     shared_raw, shared_kwargs = None, {}
     if model["num_shared_experts"]:
         shared_raw = make_weights(
@@ -254,7 +314,7 @@ def run(args, config, group):
             weight_bits=config["shared_weight_bits"],
         )
         shared = transform_weights_for_mega_moe(
-            *(device_pair(pair, fp8=config["shared_weight_bits"] == 8) for pair in shared_raw), shared=True
+            *(device_pair(pair, fp8=config["shared_weight_bits"] == 8) for pair in shared_raw), shared=True, layout=layout
         )
         shared_kwargs = dict(shared_l1_weights=shared[0], shared_l2_weights=shared[1])
     for bs in config["bs_values"]:
@@ -264,19 +324,24 @@ def run(args, config, group):
         if args.input == "bf16":
             activation = torch.from_numpy(x).to(device="npu", dtype=torch.bfloat16)
         else:
-            data, scale = quantize_input(x)
+            data, scale = quantize_deepgemm(x) if pre else quantize_input(x)
+            if packed:
+                encoded, sf4 = quantize_deepgemm(x, fp4=True)
+                buffer.x_fp4[:bs].copy_(torch.from_numpy(encoded))
+                buffer.x_fp4_sf[:bs].copy_(torch.from_numpy(sf4).npu().view(torch.float8_e8m0fnu))
             buffer.x[:bs].copy_(torch.from_numpy(data).npu().view(torch.float8_e4m3fn))
             buffer.x_sf[:bs].copy_(torch.from_numpy(scale).npu().view(torch.float8_e8m0fnu))
             activation = None
         buffer.topk_idx[:bs].copy_(torch.from_numpy(ids))
         buffer.topk_weights[:bs].copy_(torch.from_numpy(weights))
         buffer.validate_inputs(bs, x=activation)
-        buffer.prepare(bs)
+        owner.prepare(bs)
         (case / "resources.json").write_text(
             json.dumps(
                 dict(
                     workspace_bytes=buffer.workspace_bytes,
-                    symmetric_buffer_bytes=buffer.symmetric_buffer_bytes,
+                    symmetric_buffer_bytes=owner.symmetric_buffer_bytes,
+                    schedule=buffer.flash_schedule,
                     prepared_bs=bs,
                     max_tokens=buffer.num_max_tokens_per_rank,
                 ),
@@ -287,18 +352,18 @@ def run(args, config, group):
         result = torch.empty((bs, model["hidden"]), device="npu", dtype=torch.bfloat16)
 
         def call(timer=None, stats=None):
-            fp8_fp4_mega_moe(
+            forward(
                 result,
                 *prepared,
                 buffer,
                 cumulative_local_expert_recv_stats=stats,
                 x=activation,
                 timer=timer,
-                **shared_kwargs,
+                **shared_kwargs, **extra,
             )
 
         prefix = None
-        if args.mode == "perf" or args.timer:
+        if not args.clock_align and (args.mode == "perf" or args.timer):
             error = None
             try:
                 alignment = config["alignment"]
@@ -317,7 +382,10 @@ def run(args, config, group):
         for _ in range(config["warmup"]):
             call()
         torch.npu.synchronize()
+        if registered and buffer.last_launched_backend != "hybrid_ll":
+            raise RuntimeError(f"Expected LL, got {buffer.last_launched_backend}")
         group.barrier(f"warmup BS={bs}")
+        gate = ClockGate(group, torch, case, bs, lead_us=args.clock_align_lead_us) if args.clock_align else None
         if args.mode == "accuracy":
             stats = torch.full((model["num_experts"] // world,), 7, dtype=torch.int32, device="npu")
             call(stats=stats)
@@ -338,6 +406,19 @@ def run(args, config, group):
                 golden_dir=args.golden_dir,
                 input_kind=args.input,
             )
+            if registered:
+                # Actual senders need not be balanced. Reconstruct inbound
+                # cross-host routes from the gathered source histograms.
+                import numpy as np
+                routes = (ids // (model["num_experts"] // world)).reshape(-1)
+                remote = routes[(routes >= 0) & (routes // 8 != rank // 8)]
+                hist = group.all_gather(np.bincount(remote, minlength=world).tolist(), f"routes BS={bs}")
+                sent = group.all_gather(buffer.ctp_rows, f"CTP rows BS={bs}")
+                for row in reports:
+                    r = row["rank"]
+                    row["ctp_rows"] = sent[r]
+                    row["expected_ctp_rows"] = sum(by_source[r] for by_source in hist)
+                    row["passed"] &= row["ctp_rows"] == row["expected_ctp_rows"]
             (case / "accuracy.json").write_text(json.dumps(reports, indent=2), encoding="utf-8")
             if not all(item["passed"] for item in reports):
                 raise AssertionError(f"BS={bs}: accuracy FAILED; see {case / 'accuracy.json'}")
@@ -348,12 +429,13 @@ def run(args, config, group):
                     flush=True,
                 )
         else:
-            samples = collect_profile(call, group, torch, config, prefix, case / "profiler", bs)
+            samples = collect_profile(call, group, torch, config, prefix, case / "profiler", bs, gate=gate)
             (case / "kernel_samples.json").write_text(json.dumps(samples, indent=2), encoding="utf-8")
             timings = [sample["duration_us"] for sample in samples]
             per_rank = group.all_gather(timings, f"profiling BS={bs}")
             report = summarize_rounds(per_rank, int(os.environ["LOCAL_WORLD_SIZE"]))
-            report["alignment"] = config["alignment"]
+            report["rank_max_all_rounds"] = summarize_aligned(per_rank)
+            report["alignment"] = {"device_clock": True} if gate else config["alignment"]
             report["measurement"] = "full_moe"
             report["backend"] = buffer.last_launched_backend
             report["kernel_names"] = sorted({sample["name"] for sample in samples})
@@ -380,8 +462,10 @@ def run(args, config, group):
                 call()
             torch.npu.synchronize()
             group.barrier(f"timer batch BS={bs}")
-            enqueue_batch(call, torch, prefix, config["alignment"], config["iters"], timer)
+            enqueue_batch(call, torch, prefix, config["alignment"], config["iters"], timer, gate=gate)
             torch.npu.synchronize()
+            if gate:
+                gate.finish("timer")
             if uninstrumented is not None:
                 from .reference import error_metrics
 
@@ -411,7 +495,7 @@ def run(args, config, group):
         del prefix
         group.barrier(f"case complete BS={bs}")
     group.barrier("before SHMEM teardown")
-    buffer.destroy()
+    owner.destroy()
     group.close()
 
 

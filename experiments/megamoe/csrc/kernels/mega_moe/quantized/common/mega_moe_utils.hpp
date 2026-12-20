@@ -37,8 +37,9 @@ __simd_vf__ inline void CheckExpertCountEpochVF(__ubuf__ uint32_t* counts, __ubu
 {
     constexpr uint32_t lanes = GetVecLen() / sizeof(uint32_t);
     auto full = AscendC::Reg::CreateMask<uint32_t, AscendC::Reg::MaskPattern::ALL>();
-    AscendC::Reg::RegTensor<uint32_t> values, epochs, lowMask, one, staleLanes, total;
+    AscendC::Reg::RegTensor<uint32_t> values, epochs, lowMask, missing, one, staleLanes, total;
     AscendC::Reg::Duplicate(lowMask, 0x00FFFFFFU, full);
+    AscendC::Reg::Duplicate(missing, UINT32_MAX, full);
     AscendC::Reg::Duplicate(one, 1U, full);
     AscendC::Reg::Duplicate(staleLanes, 0U, full);
     for (uint32_t offset = 0U; offset < elementCount; offset += lanes) {
@@ -50,6 +51,8 @@ __simd_vf__ inline void CheckExpertCountEpochVF(__ubuf__ uint32_t* counts, __ubu
         AscendC::Reg::Compares<uint32_t, AscendC::CMPMODE::NE>(stale, epochs, expectedEpoch, active);
         AscendC::Reg::Add<uint32_t, AscendC::Reg::MaskMergeMode::MERGING>(staleLanes, staleLanes, one, stale);
         AscendC::Reg::And(values, values, lowMask, active);
+        // Counts occupy only 24 bits. Preserve which lanes need an uncached retry.
+        AscendC::Reg::Select(values, missing, values, stale);
         AscendC::Reg::StoreAlign(counts + offset, values, active);
     }
     AscendC::Reg::Reduce<AscendC::Reg::ReduceType::SUM>(total, staleLanes, full);
@@ -468,26 +471,28 @@ __aicore__ inline void UpdateExpertContext(ExpertContext& expertContext, uint32_
 }
 
 // 轮询 GM 中的 int32 ready flag，并在两次读取之间加入短暂退避。
-__aicore__ inline void WaitUntilGmFlagIsNonZero(__gm__ int32_t* flagAddr)
+__aicore__ inline int32_t WaitUntilGmFlagIsNonZero(__gm__ int32_t* flagAddr)
 {
-    while (AscendC::ReadGmByPassDCache(flagAddr) == 0) {
+    int32_t observed;
+    while ((observed = AscendC::ReadGmByPassDCache(flagAddr)) == 0) {
         int64_t startCycle = AscendC::GetSystemCycle();
         while (AscendC::GetSystemCycle() - startCycle < GM_FLAG_POLL_BACKOFF_CYCLES) {
         }
     }
+    return observed;
 }
 
 /*
  * 等待 Dispatch 发布当前 expert/block 的 token 总数。这里只同步专家级元数据；每个 256-row group
  * 的 Dispatch 数据就绪依赖由 WaitForGmm1InputReady 处理。
  */
-__aicore__ inline void WaitForMoeExpertTokenCountReady(GM_ADDR tokenCountReadyFlagWorkspace,
+__aicore__ inline int32_t WaitForMoeExpertTokenCountReady(GM_ADDR tokenCountReadyFlagWorkspace,
                                                        const BlockWorkspaceContext& countWorkspace, uint32_t expertIdx)
 {
     __gm__ int32_t* tokenCountReadyFlag = reinterpret_cast<__gm__ int32_t*>(tokenCountReadyFlagWorkspace) +
                                           static_cast<uint64_t>(expertIdx) * countWorkspace.blockNum * INT_CACHELINE +
                                           static_cast<uint64_t>(countWorkspace.blockIdx) * INT_CACHELINE;
-    WaitUntilGmFlagIsNonZero(tokenCountReadyFlag);
+    return WaitUntilGmFlagIsNonZero(tokenCountReadyFlag);
 }
 
 // 从当前 block 的 [block][expert] workspace 行读取专家 token 数。

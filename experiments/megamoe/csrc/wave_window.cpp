@@ -1,0 +1,201 @@
+// A view owns both of its link planes. No rank-global channel cache here:
+// FP4 and FP8 views may have identical shapes but disjoint registrations.
+#include <torch/extension.h>
+#include <hccl/hccl_comm.h>
+#include <hccl/hccl_rank_graph.h>
+#include "urma_dual_path.hpp"
+#include "kernels/mega_moe/quantized/common/ll_window_layout.hpp"
+
+namespace deepep::megamoe {
+namespace {
+// Hcomm owns device registration. HCCL's borrowed rank graph identifies
+// which local EIDs form cross-host CLOS planes and supplies their weights.
+void ResolveClos(const std::string& name, DirectUrmaContext& context)
+{
+    using Check = DirectUrmaContext;
+    HcclComm comm = nullptr;
+    Check::CheckHcomm(HcclCommGetHandleWithName(name.c_str(), &comm), "HcclCommGetHandleWithName");
+    TORCH_CHECK(comm != nullptr, "Missing LL HCCL communicator");
+    uint32_t rank = 0, size = 0;
+    Check::CheckHcomm(HcclGetRankId(comm, &rank), "HcclGetRankId");
+    Check::CheckHcomm(HcclGetRankSize(comm, &size), "HcclGetRankSize");
+    TORCH_CHECK(rank == context.rank && size == context.world, "LL HCCL and SHMEM ranks must match");
+
+    int32_t device = -1;
+    Check::CheckAcl(aclrtGetDevice(&device), "aclrtGetDevice");
+    uint32_t count = 0;
+    Check::CheckHcomm(HcommEndpointGetDescNum(device, &count), "HcommEndpointGetDescNum");
+    TORCH_CHECK(count, "No Hcomm endpoints for LL");
+    std::vector<EndpointDesc> local(count);
+    Check::CheckHcomm(EndpointDescInit(local.data(), count), "EndpointDescInit");
+    Check::CheckHcomm(HcommEndpointGetDescs(device, &count, local.data()), "HcommEndpointGetDescs");
+    local.resize(count);
+
+    uint32_t* ids = nullptr;
+    Check::CheckHcomm(HcclRankGraphGetLayers(comm, &ids, &count), "HcclRankGraphGetLayers");
+    TORCH_CHECK(ids && count, "HCCL has no LL rank graph");
+    // HCCL can recycle its output buffers on the next call.
+    const std::vector<uint32_t> layers(ids, ids + count);
+    std::vector<std::pair<EndpointAttrBwCoeff, EndpointDesc>> planes;
+    for (auto layer : layers) {
+        CommTopo topology = COMM_TOPO_RESERVED;
+        if (HcclRankGraphGetTopoTypeByLayer(comm, layer, &topology) != HCCL_SUCCESS || topology != COMM_TOPO_CLOS)
+            continue;
+        CommLink* links = nullptr;
+        uint32_t n = 0;
+        Check::CheckHcomm(HcclRankGraphGetLinks(comm, layer, rank, rank ^ 8U, &links, &n), "HcclRankGraphGetLinks");
+        if (!links || !n) continue;
+        for (const auto& link : std::vector<CommLink>(links, links + n)) {
+            const auto& src = link.srcEndpointDesc;
+            if (src.protocol != COMM_PROTOCOL_UBC_CTP) continue;
+            // CANN 9.2 can expose this 128-bit address as IPv6 in a rank
+            // graph and as EID on the device. Preserve both ABI tags.
+            if (src.commAddr.type != COMM_ADDR_TYPE_EID && src.commAddr.type != COMM_ADDR_TYPE_IP_V6) continue;
+            static_assert(sizeof(src.commAddr.addr6) == COMM_ADDR_EID_LEN);
+            const void* address = src.commAddr.type == COMM_ADDR_TYPE_IP_V6
+                                      ? static_cast<const void*>(&src.commAddr.addr6)
+                                      : static_cast<const void*>(src.commAddr.eid);
+            auto same = [&](const EndpointDesc& e) {
+                return e.protocol == src.protocol && e.commAddr.type == COMM_ADDR_TYPE_EID &&
+                       std::memcmp(address, e.commAddr.eid, COMM_ADDR_EID_LEN) == 0;
+            };
+            auto found = std::find_if(local.begin(), local.end(), same);
+            if (found == local.end() ||
+                std::any_of(planes.begin(), planes.end(), [&](const auto& plane) { return same(plane.second); }))
+                continue;
+            EndpointAttrBwCoeff weight{};
+            Check::CheckHcomm(
+                HcclRankGraphGetEndpointInfo(comm, rank, &src, ENDPOINT_ATTR_BW_COEFF, sizeof(weight), &weight),
+                "LL CLOS bandwidth coefficient");
+            planes.emplace_back(weight, *found);
+        }
+    }
+    TORCH_CHECK(planes.size() == 2, "Expected two independent LL CLOS endpoints, found ", planes.size());
+    if (planes[0].first < planes[1].first) std::swap(planes[0], planes[1]);
+    TORCH_CHECK(planes[1].first && planes[0].first == 3ULL * planes[1].first, "Unsupported LL CLOS bandwidth pair ",
+                planes[0].first, ", ", planes[1].first);
+    context.endpoints[0].descriptor = planes[0].second;
+    context.endpoints[1].descriptor = planes[1].second;
+}
+
+class WaveWindow {
+    using Layout = NativeWave::Window;
+    using Target = DirectUrmaContext::PeerTarget;
+    static_assert(sizeof(ChannelHandle) == sizeof(uint64_t), "AIV channel table uses 64-bit entries");
+
+    DirectUrmaContext context_;
+    DirectUrmaContext::ChannelBatch batch_;
+    uint64_t base_;
+    bool fp4_;
+
+public:
+    // Each phase is local. The caller checks every rank's status before
+    // starting the next phase, including failures before any registration.
+    WaveWindow(uint64_t base, int64_t bytes, bool fp4, const std::string& name) : base_(base), fp4_(fp4)
+    {
+        TORCH_CHECK(aclshmem_n_pes() == Layout::Peers && base != 0 && bytes >= Layout::Bytes,
+                    "EP64 LL needs a complete registered window on each rank");
+        context_.world = Layout::Peers;
+        context_.rank = aclshmem_my_pe();
+        context_.use_clos = true;
+        context_.endpoints.resize(2);
+        ResolveClos(name, context_);
+        DirectUrmaContext::CheckAcl(aclrtMemset(reinterpret_cast<void*>(base), bytes, 0, Layout::Results),
+                                    "clear LL directory and completion words");
+        try {
+            context_.RegisterEndpoints(base, bytes, fp4 ? "mw4" : "mw8");
+        } catch (...) {
+            context_.Destroy();
+            throw;
+        }
+    }
+
+    pybind11::bytes target() const
+    {
+        const auto& wide = context_.endpoints.at(0);
+        const auto& narrow = context_.endpoints.at(1);
+        const Target value{wide.descriptor, wide.port, narrow.descriptor, narrow.port};
+        return pybind11::bytes(reinterpret_cast<const char*>(&value), sizeof(value));
+    }
+
+    void post(const std::string& records, const WaveWindow* other)
+    {
+        TORCH_CHECK(context_.endpoints.size() == 2 && batch_.peers.empty(), "Invalid LL post order");
+        std::vector<Target> targets(Layout::Peers);
+        TORCH_CHECK(records.size() == targets.size() * sizeof(Target), "Invalid LL endpoint exchange");
+        std::memcpy(targets.data(), records.data(), records.size());
+        context_.PostChannels(batch_, targets, std::vector<uint32_t>(Layout::Peers, 0U),
+                              std::vector<uint32_t>(Layout::Peers, 1U), false, fp4_ ? 4 : 8);
+        const auto& queues = context_.channels;
+        for (auto it = queues.begin(); it != queues.end(); ++it) {
+            TORCH_CHECK(*it && std::find(queues.begin(), it, *it) == it, "Missing or aliased LL channel");
+            if (other) {
+                const auto& previous = other->context_.channels;
+                TORCH_CHECK(std::find(previous.begin(), previous.end(), *it) == previous.end(),
+                            "LL views cannot share queue ownership");
+            }
+        }
+    }
+
+    void finish()
+    {
+        TORCH_CHECK(!batch_.peers.empty() && !context_.channels.empty() && !channels(), "Invalid LL finish order");
+        context_.FinishChannels(batch_, false);
+    }
+
+    uint64_t channels() const
+    {
+        return reinterpret_cast<uint64_t>(context_.dev_table);
+    }
+
+    torch::Tensor input(torch::Tensor like, bool scale) const
+    {
+        const auto payload = Layout::Width / (fp4_ ? 2U : 1U);
+        const auto width = scale ? Layout::Width / 32U : payload;
+        const auto expected = scale  ? c10::ScalarType::Float8_e8m0fnu
+                              : fp4_ ? c10::ScalarType::Byte
+                                     : c10::ScalarType::Float8_e4m3fn;
+        TORCH_CHECK(channels() && like.dim() == 2 && like.size(0) > 0 && like.size(0) <= Layout::Rows &&
+                        like.scalar_type() == expected && like.size(1) == width && !like.is_cpu(),
+                    "Invalid LL view");
+        auto addr = base_ + Layout::Input + (scale ? payload * Layout::Rows : 0U);
+        return torch::from_blob(reinterpret_cast<void*>(addr), like.sizes(), like.options());
+    }
+
+    int64_t transmitted() const
+    {
+        TORCH_CHECK(channels(), "LL window has been closed");
+        uint32_t counters[32][16]{};
+        DirectUrmaContext::CheckAcl(aclrtMemcpy(counters, sizeof(counters),
+                                                reinterpret_cast<const void*>(base_ + NativeWave::Window::Statistics),
+                                                sizeof(counters), ACL_MEMCPY_DEVICE_TO_HOST),
+                                    "read completion statistics");
+        int64_t sum = 0;
+        for (const auto& line : counters) sum += line[0];
+        return sum;
+    }
+
+    void close()
+    {
+        context_.Destroy();
+    }
+    ~WaveWindow()
+    {
+        close();
+    }
+};
+}  // namespace
+
+void BindWaveWindow(pybind11::module_& mod)
+{
+    pybind11::class_<WaveWindow>(mod, "_WaveWindow")
+        .def(pybind11::init<uint64_t, int64_t, bool, const std::string&>())
+        .def("target", &WaveWindow::target)
+        .def("post", &WaveWindow::post)
+        .def("finish", &WaveWindow::finish)
+        .def("input", &WaveWindow::input)
+        .def("close", &WaveWindow::close)
+        .def("transmitted", &WaveWindow::transmitted)
+        .def_property_readonly("channels", &WaveWindow::channels);
+}
+}  // namespace deepep::megamoe

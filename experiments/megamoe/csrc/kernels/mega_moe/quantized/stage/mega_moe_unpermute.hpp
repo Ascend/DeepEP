@@ -6,7 +6,9 @@
 
 #include "../../common/mega_moe_mxfp8_utils.hpp"
 #include "../common/mega_moe_utils.hpp"
+#include "../common/mega_moe_peer_policy.hpp"
 #include "mega_moe_unpermute_fused.hpp"
+#include "mega_moe_gmm2_combine.hpp"
 
 namespace MegaMoeOptimizedImpl {
 
@@ -345,19 +347,346 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
 }
 #endif
 
+__aicore__ inline void SelectCombineBank(PeermemInfo& mem, const MegaMoeOptimizedTilingData* t, uint32_t core)
+{
+    if constexpr (g_coreType == AIV) {
+        if (!t->earlyReduce) return;
+        const auto epoch = static_cast<uint32_t>(ReadGmByPassDCache(PeerEpochSlot(mem, core)));
+        const uint64_t bank = (epoch >> 1U) & 1U;
+        if (t->nativeLl) {
+            // An all-empty routed wave may bypass queue creation and close.
+            if (GetSubBlockIdx() == 1U) NativeReturns::RecordRows(mem, core / 2U, 0U);
+            // Fixed capacities keep both bank strides independent of the BS
+            // sequence. Exact row epochs invalidate old tokens without a clear.
+            mem.combineSendPtr += bank * NativeWave::Window::BankBytes;
+            mem.llReadyPtr += bank * NativeWave::Window::Rows * NativeReturns::ReadyBytes;
+            return;
+        }
+        mem.combineSendPtr += bank * t->numMaxTokensPerRank * t->topK * t->h * sizeof(bfloat16_t);
+    }
+}
+
+__aicore__ inline void AwaitPeerOutput(const Params& params, const AivJobContext& job)
+{
+    auto* epoch = PeerEpochSlot(params.peermemInfo, job.jobIndex);
+    const int32_t next = ReadGmByPassDCache(epoch) + 1;
+    auto* signals = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr);
+    GmSignalWaitBarrier(signals + job.jobIndex * INT_CACHELINE, next);
+    PipeBarrier<PIPE_ALL>();
+    SyncAll<true>();
+    WriteGmByPassDCache(epoch, next);
+}
+
+struct EarlyReduction {
+    uint32_t count = 0U;
+    uint32_t mask = 0U;
+    bool strided = false;
+};
+
+#if defined(__DAV_C310__)
+static_assert(COMBINE_TOKEN_GROUP_SIZE == L1_TILE_M_256);
+constexpr uint32_t PEER_TOKENS_PER_CORE = 16U;
+constexpr uint32_t PEER_SLOT_ELEMENTS = (FLASH_PEER_TOPK + 1U) * FLASH_PEER_HIDDEN;
+
+__aicore__ inline uint32_t PeerReductionSlots(const Params& params, const MegaMoeUnpermuteBufferConfig& buffers,
+                                              const WorkRange& range)
+{
+    const auto& t = *params.tilingData;
+    // The peer plan already verified H, K, S1 and fixed per-rank capacity.
+    if (!t.peerPutMode || t.sharedExpertNum != 1U || !range.count || range.count > PEER_TOKENS_PER_CORE) return 0U;
+    const uint32_t bytes = (buffers.inputBufferCount + 1U) * (buffers.bf16SlotElementCount * sizeof(bfloat16_t) +
+                                                              buffers.fp32SlotElementCount * sizeof(float));
+    constexpr uint32_t slotBytes = PEER_SLOT_ELEMENTS * sizeof(bfloat16_t);
+    if (range.count >= 3U && bytes >= 3U * slotBytes) return 3U;
+    return bytes >= 2U * slotBytes ? 2U : 0U;
+}
+
+// The output of each peer is immutable after its release marker. Missing
+// markers only delay work until the global wait. No payload value is reserved.
+template <uint32_t ExpertsPerRank>
+__aicore__ inline EarlyReduction MatchPeerEpochs(const LocalTensor<int32_t>& ids, const LocalTensor<int32_t>& signals,
+                                                 int32_t epoch, uint32_t tokens)
+{
+    EarlyReduction ready{};
+    for (uint32_t row = 0; row < tokens; ++row) {
+        uint32_t k = 0U;
+        for (; k < FLASH_PEER_TOPK; ++k) {
+            const uint32_t expert = static_cast<uint32_t>(ids.GetValue(row * FLASH_PEER_TOPK + k));
+            const uint32_t peer = expert / ExpertsPerRank;
+            if (peer >= 64U || signals.GetValue(peer * INT_CACHELINE) != epoch) break;
+        }
+        if (k == FLASH_PEER_TOPK) {
+            ready.mask |= 1U << row;
+            ++ready.count;
+        }
+    }
+    return ready;
+}
+
+__aicore__ inline EarlyReduction SnapshotPeerOutputs(const Params& params, const WorkRange& range, uint32_t core)
+{
+    constexpr uint32_t flagWords = 64U * INT_CACHELINE;
+    LocalTensor<int32_t> signals(TPosition::VECCALC, 0U, flagWords);
+    LocalTensor<int32_t> ids(TPosition::VECCALC, flagWords * sizeof(int32_t), PEER_TOKENS_PER_CORE * FLASH_PEER_TOPK);
+    GlobalTensor<int32_t> routes, flags;
+    routes.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
+    flags.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr));
+    flags.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    DataCopyPad(ids, routes[range.start * FLASH_PEER_TOPK],
+                {1U, static_cast<uint32_t>(range.count * FLASH_PEER_TOPK * sizeof(int32_t)), 0U, 0U, 0U},
+                {false, 0U, 0U, 0U});
+    DataCopy(signals, flags, flagWords);
+    const int32_t epoch = ReadGmByPassDCache(PeerEpochSlot(params.peermemInfo, core)) + 1;
+    SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID0>();
+    const auto ready = params.tilingData->moeExpertPerRank == 6U
+                           ? MatchPeerEpochs<6U>(ids, signals, epoch, range.count)
+                           : MatchPeerEpochs<7U>(ids, signals, epoch, range.count);
+    // The row ring below reuses the very same UB bytes.
+    SyncFuncStatic<HardEvent::S_MTE2, SYNC_EVENT_ID0>();
+    return ready;
+}
+
+__aicore__ inline void StorePeerOutput(LocalTensor<bfloat16_t> tile, GlobalTensor<bfloat16_t>& output, uint32_t token,
+                                       TEventID event)
+{
+    WaitFlag<HardEvent::MTE2_V>(event);
+    WeightedUnpermuteVf<true, FLASH_PEER_TOPK>(reinterpret_cast<__ubuf__ bfloat16_t*>(tile.GetPhyAddr()), nullptr,
+                                               FLASH_PEER_TOPK, FLASH_PEER_HIDDEN);
+    SetFlag<HardEvent::V_MTE3>(event);
+    WaitFlag<HardEvent::V_MTE3>(event);
+    DataCopy(output[token * FLASH_PEER_HIDDEN], tile, FLASH_PEER_HIDDEN);
+    SetFlag<HardEvent::MTE3_MTE2>(event);
+}
+
+// Keep MTE2 one full token ahead of the VF. On long runs a third slot lets
+// MTE3 drain its previous output without holding up the next read. Skipped
+// rows do not advance the ring and unused slots issue no initial events.
+__aicore__ inline void ReducePeerRows(const MoeStageCommonConfig& common, const Params& params, const WorkRange& range,
+                                      uint32_t mask, bool sharedReady, uint32_t depth, uint32_t stride = 1U)
+{
+    if (mask == 0U) return;
+    constexpr uint32_t routed = FLASH_PEER_TOPK * FLASH_PEER_HIDDEN;
+    LocalTensor<bfloat16_t> slots(TPosition::VECCALC, 0U, depth * PEER_SLOT_ELEMENTS);
+    GlobalTensor<bfloat16_t> input, shared, output;
+    input.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.peermemInfo.combineSendPtr));
+    input.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    shared.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.workspaceInfo.sharedExpertResultPtr));
+    output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.y2GmAddr));
+
+    uint32_t group = ~0U;
+    uint32_t pending = 0U;
+    uint32_t previous = 0U;
+    uint32_t issued = 0U;
+    uint32_t slot = 0U;
+    for (uint32_t row = 0; row < range.count; ++row) {
+        if (!(mask & (1U << row))) continue;
+        const uint32_t token = range.start + row * stride;
+        const auto event = static_cast<TEventID>(slot);
+        auto tile = slots[slot * PEER_SLOT_ELEMENTS];
+        if (issued >= depth) WaitFlag<HardEvent::MTE3_MTE2>(event);
+        DataCopy(tile, input[token * routed], routed);
+        if (!sharedReady && group != token / L1_TILE_M_256) {
+            group = token / L1_TILE_M_256;
+            WaitForSharedExpertResult<L1_TILE_M_256>(common, params, group, 0U);
+        }
+        DataCopy(tile[routed], shared[token * FLASH_PEER_HIDDEN], FLASH_PEER_HIDDEN);
+        SetFlag<HardEvent::MTE2_V>(event);
+        if (issued) {
+            StorePeerOutput(slots[previous * PEER_SLOT_ELEMENTS], output, pending, static_cast<TEventID>(previous));
+        }
+        ++issued;
+        pending = token;
+        previous = slot;
+        slot = slot + 1U == depth ? 0U : slot + 1U;
+    }
+    StorePeerOutput(slots[previous * PEER_SLOT_ELEMENTS], output, pending, static_cast<TEventID>(previous));
+    for (uint32_t i = 0; i < Min(issued, depth); ++i) {
+        WaitFlag<HardEvent::MTE3_MTE2>(static_cast<TEventID>(i));
+    }
+}
+
+// The producer gives every route its own 32-bit release word, so payloads
+// need no sentinel values. A single strided copy gathers one worker's tokens
+// (e.g. 10, 74, ...). Pending rows can be bypassed without reordering TopK.
+__aicore__ inline WorkRange NativeTokenRange(uint32_t bs, const AivJobContext& job)
+{
+    if (job.jobIndex >= bs) return {};
+    return {job.jobIndex, 1U + (bs - job.jobIndex - 1U) / job.totalJobs};
+}
+
+__aicore__ inline uint32_t SnapshotNativeRows(const Params& params, const WorkRange& range, uint32_t stride,
+                                              uint64_t pair, uint32_t candidates)
+{
+    constexpr uint32_t bytes = NativeReturns::ReadyBytes;
+    constexpr uint32_t pitch = bytes / sizeof(uint64_t);
+    static_assert(FLASH_PEER_TOPK == 6U && pitch == 4U);
+    GlobalTensor<uint64_t> ready;
+    ready.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(params.peermemInfo.llReadyPtr));
+    ready.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+    LocalTensor<uint64_t> status(TPosition::VECCALC, 0U, PEER_TOKENS_PER_CORE * pitch);
+    DataCopyPad(status, ready[range.start * pitch],
+                {static_cast<uint16_t>(range.count), bytes, (stride - 1U) * bytes, 0U, 0U}, {false, 0U, 0U, 0U});
+    SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID0>();
+    for (uint32_t i = 0U; i < range.count; ++i) {
+        if (!(candidates & (1U << i))) continue;
+        const uint32_t base = pitch * i;
+        if (status.GetValue(base) != pair || status.GetValue(base + 1U) != pair || status.GetValue(base + 2U) != pair) {
+            candidates &= ~(1U << i);
+        }
+    }
+    SyncFuncStatic<HardEvent::S_MTE2, SYNC_EVENT_ID0>();
+    return candidates;
+}
+
+// One token belongs to this worker on the rank-release path. Each
+// observed close certifies every preceding write from that source. Resume
+// from the first missing contributor without a 64-cacheline snapshot.
+__aicore__ inline bool ReadyFromRanks(const Params& params, uint32_t token, uint32_t next, uint32_t& route,
+                                      uint32_t& source)
+{
+    auto* flags = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr);
+    auto* ids = reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr) + token * FLASH_PEER_TOPK;
+    while (route < FLASH_PEER_TOPK) {
+        if (source == NativeWave::Window::Peers) {
+            const auto expert = static_cast<uint32_t>(ReadGmByPassDCache(ids + route));
+            source = expert / params.tilingData->moeExpertPerRank;
+        }
+        if (source >= NativeWave::Window::Peers ||
+            static_cast<uint32_t>(ReadGmByPassDCache(flags + source * INT_CACHELINE)) != next)
+            return false;
+        ++route;
+        source = NativeWave::Window::Peers;
+    }
+    return true;
+}
+
+__aicore__ inline EarlyReduction ReduceNativeRows(const TokenUnpermuteConfig& context,
+                                                  const MoeStageCommonConfig& common, const Params& params,
+                                                  WaveCombineScratch* transport)
+{
+    const auto& job = context.job;
+    const auto range = NativeTokenRange(common.tokenNum, job);
+    const uint32_t depth = PeerReductionSlots(params, context.fullTokenChunkConfig, range);
+    if (!depth) return {};
+
+    // Each group of 256 shared rows covers four adjacent bits of a worker's
+    // mask. Only the first successful check is needed for each such group.
+    constexpr uint32_t perGroup = L1_TILE_M_256 / NativeWave::Window::Peers;
+    constexpr uint32_t groupMask = (1U << perGroup) - 1U;
+    auto* shared = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.sharedExpertGmm2TileCounterPtr);
+    const auto policy =
+        SelectSharedExpertPolicy(params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4, 1U, common.tokenNum);
+    const auto expected = static_cast<int32_t>(Ops::Base::CeilDiv(FLASH_PEER_HIDDEN, policy.gmm2TileN));
+    const auto stamp = static_cast<uint32_t>(ReadGmByPassDCache(PeerEpochSlot(params.peermemInfo, job.jobIndex)));
+    const uint64_t pair = static_cast<uint64_t>(stamp) * 0x100000001ULL;
+    EarlyReduction done{0U, 0U, true};
+    const uint32_t all = (1U << range.count) - 1U;
+    uint32_t sharedReady = 0U;
+    const bool byRank = NativeReturns::RankRelease(params.tilingData->bs);
+    if (byRank && range.count != 1U) return {};
+    uint32_t route = 0U, source = NativeWave::Window::Peers;
+    auto* close =
+        reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr) + job.jobIndex * INT_CACHELINE;
+    // All this worker's sends are posted. Only borrow time from the exact
+    // wait AwaitPeerOutput would do next. Never make a late shared tile or
+    // an absent route a prerequisite for reaching the local barrier.
+    const uint32_t budget = range.count <= 2U ? 1U : 3U;
+    uint32_t idle = 0U;
+    while (done.mask != all) {
+        if (transport && GetSubBlockIdx() == 1U && transport->native.active) transport->native.Poll();
+        for (uint32_t first = 0U; first < range.count; first += perGroup) {
+            if (sharedReady & (1U << first)) continue;
+            if (ReadGmByPassDCache(GetCombineSyncCounterAddress(shared, first / perGroup)) == expected) {
+                sharedReady |= groupMask << first;
+            }
+        }
+        const uint32_t candidates = sharedReady & all & ~done.mask;
+        uint32_t ready = 0U;
+        if (candidates) {
+            if (byRank) {
+                ready = ReadyFromRanks(params, range.start, stamp + 1U, route, source) ? 1U : 0U;
+            } else {
+                ready = SnapshotNativeRows(params, range, job.totalJobs, pair, candidates);
+            }
+        }
+        if (!ready) {
+            if (++idle == budget) {
+                if (static_cast<uint32_t>(ReadGmByPassDCache(close)) == stamp + 1U) break;
+                idle = 0U;
+            }
+            continue;
+        }
+        ReducePeerRows(common, params, range, ready, true, depth, job.totalJobs);
+        done.mask |= ready;
+        for (uint32_t bits = ready; bits; bits &= bits - 1U) ++done.count;
+        idle = 0U;
+    }
+    return done;
+}
+#endif
+
+__aicore__ inline EarlyReduction ReduceReadyPrefix(const TokenUnpermuteConfig& context,
+                                                   const MoeStageCommonConfig& common, const Params& params,
+                                                   WaveCombineScratch* transport = nullptr)
+{
+#if defined(__DAV_C310__)
+    if (params.tilingData->nativeLl) return ReduceNativeRows(context, common, params, transport);
+    // At most four rows per AIV on decode. Do not serialize a speculative
+    // snapshot and a partial drain on the two sides of the AIV barrier.
+    if (!params.tilingData->earlyReduce || common.tokenNum <= 256U) return {};
+    const auto& job = context.job;
+    const auto range = TilingByJobContext(common.tokenNum, job.jobIndex, job.totalJobs, 1U);
+    const auto& buffers =
+        job.jobIndex < context.fullTokenChunkJobCount ? context.fullTokenChunkConfig : context.tailTokenChunkConfig;
+    const uint32_t depth = PeerReductionSlots(params, buffers, range);
+    if (!depth) return {};
+
+    // The routed A4 tile can be 128 rows. Shared GMM2 always publishes by 256.
+    const uint32_t group = range.start / L1_TILE_M_256;
+    if ((range.start + range.count - 1U) / L1_TILE_M_256 != group) return {};
+    auto* shared = GetCombineSyncCounterAddress(
+        reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.sharedExpertGmm2TileCounterPtr), group);
+    const auto policy =
+        SelectSharedExpertPolicy(params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4, 1U, common.tokenNum);
+    const auto expected = Ops::Base::CeilDiv(FLASH_PEER_HIDDEN, policy.gmm2TileN);
+    if (ReadGmByPassDCache(shared) != static_cast<int32_t>(expected)) return {};
+
+    const auto ready = SnapshotPeerOutputs(params, range, job.jobIndex);
+    ReducePeerRows(common, params, range, ready.mask, true, depth);
+    return ready;
+#else
+    return {};
+#endif
+}
+
 // 原型：MegaMoe::Unpermute。执行当前 token 分区的完整 Unpermute 流水。
 template <uint8_t CombineMode, typename TopkWeightsType, bool TopkWeightsPrefetch, uint32_t Gmm1TileM>
 __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, const MoeStageCommonConfig& common,
                                        const Params& params, TokenUnpermuteScratch& scratch,
-                                       const MegaMoeUnpermuteBufferConfig& bufferConfig)
+                                       const MegaMoeUnpermuteBufferConfig& bufferConfig, EarlyReduction completed = {})
 {
     if constexpr (g_coreType == AIC) {
         return;
     }
     WorkRange tokenRange = TilingByJobContext(common.tokenNum, context.job.jobIndex, context.job.totalJobs, 1U);
-    if (tokenRange.count == 0U) {
+#if defined(__DAV_C310__)
+    if (completed.strided) tokenRange = NativeTokenRange(common.tokenNum, context.job);
+#endif
+    if (tokenRange.count == completed.count) {
         return;
     }
+#if defined(__DAV_C310__)
+    if constexpr (CombineMode == COMBINE_NO_QUANT) {
+        const auto& plan = completed.strided ? context.fullTokenChunkConfig : bufferConfig;
+        const uint32_t depth = PeerReductionSlots(params, plan, tokenRange);
+        if (depth) {
+            const uint32_t remaining = ((1U << tokenRange.count) - 1U) & ~completed.mask;
+            ReducePeerRows(common, params, tokenRange, remaining, false, depth,
+                           completed.strided ? context.job.totalJobs : 1U);
+            return;
+        }
+    }
+#endif
     int32_t jobLen = static_cast<int32_t>(tokenRange.count);
     int32_t jobOffset = static_cast<int32_t>(tokenRange.start);
     GlobalTensor<bfloat16_t> expandedX;

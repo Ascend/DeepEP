@@ -11,6 +11,7 @@
 
 // peermem 窗口的布局与尺寸（含 HOST_DEVICE / GM_ADDR 宏与基础 include）。
 #include "mega_moe_peermem.hpp"
+#include "mega_moe_hybrid_schedule.hpp"
 
 namespace MegaMoeOptimizedImpl {
 
@@ -31,6 +32,12 @@ struct WorkspaceInfo {
     GM_ADDR flagSendCntCalToUpdParamsPtr;
     GM_ADDR flagGmmToEpiloguePtr{nullptr};
     GM_ADDR gmm2ReadyPtr{nullptr};
+    // Native LL bounds each expert independently. Only the BF16 result wraps:
+    // activations, route metadata and completion counters keep logical indices.
+    static constexpr uint32_t ResultSlots = 8U;
+    static constexpr uint32_t ResultRows = ResultSlots * L1_TILE_M_256;
+    static_assert(INT_CACHELINE >= 2U);
+    uint32_t resultCounterStride{0U};
     GM_ADDR flagGmm2IssuedPtr{nullptr};
     GM_ADDR gmm2CombineSyncCounterPtr{nullptr};
     GM_ADDR cumsumInfoPtr{nullptr};
@@ -59,13 +66,28 @@ struct WorkspaceInfo {
         InitializeWorkspaceLayout(base, tilingData, serverNum);
     }
 
+    HOST_DEVICE uint64_t ResultRow(uint32_t expert, uint32_t localRow, uint64_t globalRow) const
+    {
+        return resultCounterStride ? expert * ResultRows + localRow % ResultRows : globalRow;
+    }
+
+    HOST_DEVICE GM_ADDR Released(uint32_t expert, uint32_t localRow) const
+    {
+        // Word 0 counts ready producers. Word 1 belongs to the 32 senders.
+        // Use a separate counter for every logical generation, so a sender
+        // with no rows cannot accidentally advance an earlier generation.
+        const uint64_t group = static_cast<uint64_t>(expert) * resultCounterStride + localRow / L1_TILE_M_256;
+        return gmm2ReadyPtr + (group * INT_CACHELINE + 1U) * SIZE_INT_32;
+    }
+
 private:
     HOST_DEVICE void InitializeWorkspaceLayout(GM_ADDR base, const MegaMoeOptimizedTilingData* tilingData,
                                                uint32_t serverNum)
     {
         workspaceSize = 0;
+        const int64_t packing = tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4 ? 2 : 1;
         dispatchRevDataPtr = base;
-        workspaceSize += Ops::Base::CeilAlign(SIZE_INT_8 * tilingData->maxOutputSize * tilingData->h, ALIGN_512);
+        workspaceSize += Ops::Base::CeilAlign(SIZE_INT_8 * tilingData->maxOutputSize * tilingData->h / packing, ALIGN_512);
         dispatchRevScalePtr = base + workspaceSize;
 
         int64_t dispatchScaleElementsPerToken =
@@ -76,7 +98,7 @@ private:
 
         activationQuantDataPtr = base + workspaceSize;
         workspaceSize += Ops::Base::CeilAlign(
-            SIZE_INT_8 * tilingData->maxOutputSize * tilingData->hiddenDim / ACTIVATION_N_HALF, ALIGN_512);
+            SIZE_INT_8 * tilingData->maxOutputSize * tilingData->hiddenDim / ACTIVATION_N_HALF / packing, ALIGN_512);
 
         activationQuantScalePtr = base + workspaceSize;
         workspaceSize += Ops::Base::CeilAlign(
@@ -122,13 +144,17 @@ private:
             workspaceSize += static_cast<int64_t>(tilingData->aicNum) * INT_CACHELINE * SIZE_INT_32;
         }
 
-        if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4) {
-            // A8W4 非量化 Combine：每个 slice 按首 M-group 独占一个 64B 计数槽。
+        if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 ||
+            tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4) {
+            // 两种 W4 路径的整行 Combine 每个 slice 按首 M-group 独占一个 64B 计数槽。
+            // 预留大小不依赖队列选择，保证 max_workspace_bytes 和实际发射使用同一布局。
             // 用最大 M-group 数预留地址，避免跨 wave 复用槽而让快核提前放行旧 slice。
             // 本区位于连续 flag reset 范围内，每次算子调用统一清零。
             gmm2ReadyPtr = base + workspaceSize;
             int64_t readySlotsPerExpert = waveFlagSlotsPerExpert;
             workspaceSize += SIZE_INT_32 * moeExpertCount * readySlotsPerExpert;
+        }
+        if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4) {
             // 每个 AIC 独占 cache line；仅为提交序号，不能替代 FIX 完成。纳入原连续 reset 区。
             flagGmm2IssuedPtr = base + workspaceSize;
             workspaceSize += SIZE_INT_32 * INT_CACHELINE * static_cast<int64_t>(tilingData->aicNum);
@@ -157,6 +183,13 @@ private:
             flagSharedGmm1DonePtr = base + workspaceSize;
             workspaceSize += coreFlagBytes;
         }
+        if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4 && tilingData->sharedExpertNum > 0) {
+            // Reserve at session capacity too, even when only a smaller call uses overlap.
+            // One cache line for each AIV0, including lanes with no shared
+            // gate/up tile. Reset with the other per-launch flags.
+            flagSharedActivationDonePtr = base + workspaceSize;
+            workspaceSize += static_cast<int64_t>(tilingData->aicNum) * INT_CACHELINE * SIZE_INT_32;
+        }
         flagResetElementCount = (workspaceSize - flagRegionBeginOffset) / SIZE_INT_32;
 
         // W4 Dispatch 跨激活保留 cumsum；Activation 会覆盖对应 UB，
@@ -173,24 +206,23 @@ private:
                                                   ALIGN_32) *
                              tilingData->aicNum;
         }
-        if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4) {
+        const bool directPairs = tilingData->nativeLl && tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4;
+        if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 && !directPairs) {
             // gmm1MmadRes：GMM1 matmul 输出，布局为 maxOutputSize × hiddenDim 个 BF16。
             gmm1MmadResPtr = base + workspaceSize;
             workspaceSize += SIZE_BF_16 * tilingData->maxOutputSize * tilingData->hiddenDim;
         }
-        // gmm2MmadRes：GMM2 matmul 输出，布局为 maxOutputSize × h 个 BF16；
-        // 保持原 MTE 布局：W4/A8W8 都预留整段结果容量，不引入新的 ring 复用协议。
+        // Keep compact storage when the entire input fits in less than the ring.
         {
             if (useMteWaveCombine) {
                 workspaceSize = Ops::Base::CeilAlign(workspaceSize, static_cast<int64_t>(ALIGN_512));
             }
             gmm2MmadResPtr = base + workspaceSize;
-            // MTE wave 路径为每个 MoE token 行分配独立的 [H] BF16
-            // 区域，生命周期覆盖整个 kernel。它不是 batch 或 ring slot，
-            // 因此 AIC 推进游标前不需要等待 consumer ACK。
-            int64_t gmm2OutputBytes = static_cast<int64_t>(SIZE_BF_16) *
-                                      static_cast<int64_t>(tilingData->maxOutputSize) *
-                                      static_cast<int64_t>(tilingData->h);
+            const int64_t ringRows = moeExpertCount * ResultRows;
+            const bool recycle = tilingData->nativeLl && ringRows < tilingData->maxOutputSize;
+            resultCounterStride = recycle ? static_cast<uint32_t>(maxWavesPerExpert) : 0U;
+            const int64_t resultRows = recycle ? ringRows : tilingData->maxOutputSize;
+            const int64_t gmm2OutputBytes = SIZE_BF_16 * resultRows * tilingData->h;
             workspaceSize += useMteWaveCombine ? Ops::Base::CeilAlign(gmm2OutputBytes, static_cast<int64_t>(ALIGN_512))
                                                : gmm2OutputBytes;
         }
@@ -202,9 +234,11 @@ private:
             workspaceSize += Ops::Base::CeilAlign(
                 SIZE_BF_16 * tilingData->bs * tilingData->sharedExpertNum * tilingData->h, ALIGN_512);
             // sharedExpertGmm1Out：共享专家 GMM1 输出 [sharedExpertNum × bs × hiddenDim]。
-            sharedExpertGmm1OutPtr = base + workspaceSize;
-            workspaceSize += Ops::Base::CeilAlign(
-                SIZE_BF_16 * tilingData->bs * tilingData->sharedExpertNum * tilingData->hiddenDim, ALIGN_512);
+            if (!directPairs) {
+                sharedExpertGmm1OutPtr = base + workspaceSize;
+                workspaceSize += Ops::Base::CeilAlign(
+                    SIZE_BF_16 * tilingData->bs * tilingData->sharedExpertNum * tilingData->hiddenDim, ALIGN_512);
+            }
             // sharedExpertInputData：GMM1 输入数据 [bs × h]。
             sharedExpertInputDataPtr = base + workspaceSize;
             workspaceSize += Ops::Base::CeilAlign(SIZE_INT_8 * tilingData->bs * tilingData->h, ALIGN_512);

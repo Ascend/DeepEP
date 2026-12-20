@@ -92,11 +92,14 @@ def mte_config_supported(
     mma_type: str,
     num_shared_experts: int,
 ) -> bool:
-    if mma_type not in ("fp8xfp4", "fp8xfp8"):
-        return False
     if not (2 <= world <= 128 and 1 <= max_tokens <= 65536 and 1 <= topk <= 32):
         return False
     if num_experts % world != 0 or not (1 <= num_experts // world <= 128):
+        return False
+    if mma_type == "fp4xfp4":
+        return (num_experts in (384, 448) and max_tokens <= 1024 and topk == 6
+                and hidden == 5120 and intermediate == 2304 and num_shared_experts in (0, 1))
+    if mma_type not in ("fp8xfp4", "fp8xfp8"):
         return False
     if not (1024 <= hidden <= 8192 and hidden % 64 == 0):
         return False
@@ -188,3 +191,55 @@ def select_call_backend(
     if min_bs <= effective_bs <= URMA_MAX_BS:
         return "urma"
     return "mte"
+
+
+def validate_peer_wave(world, ranks_per_node, experts, shared, hidden, intermediate, topk, capacity, mma_type,
+                       preweighted, variable, need_grad):
+    """Only a collective explicit request can allocate the peer queues."""
+    if not (
+        world == 64 and ranks_per_node == 8 and experts in (384, 448) and shared == 1
+        and (hidden, intermediate, topk) == (5120, 2304, 6) and 1 <= capacity <= 1024
+        and mma_type in ("fp8xfp4", "fp4xfp4") and preweighted and not variable and not need_grad
+    ):
+        raise ValueError("Hybrid Wave requires fixed EP64 H5120 I2304 K6 E384/E448 S1 with pre-quantized weighting")
+    if (get_backend_override() is not None or not _board_supports_udma()
+            or os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "") not in ("", "dedicated")):
+        raise ValueError("Hybrid Wave requires the auto backend and dedicated UDMA queues")
+
+def check_wave_options(world, per_host, experts, shared, width, inner, topk, capacity, mma, pre, variable, training,
+                       transport, ll, early, activation, options):
+    """Resolve transport collectively, before constructing any device state."""
+    if transport not in {"mte", "hybrid", "auto"} or type(ll) is not bool or (
+        early is not None and type(early) is not bool
+    ):
+        raise ValueError("Expected auto/mte/hybrid transport and Boolean LL/reduction controls")
+    for option, bound in zip(options, (32, 16, 16383, 15)):
+        if type(option) is not int or not 0 <= option <= bound:
+            raise ValueError(f"Schedule option must be an integer in [0,{bound}]")
+    groups, slots, schedule, packed = options
+    w4 = mma in {"fp4xfp4", "fp8xfp4"}
+    if activation == "swiglu_soft_clamp" and mma != "fp8xfp4":
+        raise ValueError("Soft clamp requires FP8xFP4")
+    if mma == "fp4xfp4" and not pre:
+        raise ValueError("A4W4 requires route_weight_before_quant=True")
+    if (any(options) and (not w4 or variable or training)) or slots == 1:
+        raise ValueError("Invalid Wave policy for this plan")
+    if packed and (mma != "fp4xfp4" or world not in (8, 16, 32) or schedule or transport == "hybrid"):
+        raise ValueError("A4 MTE tuning requires EP8, EP16 or EP32")
+    if ll:
+        if transport != "hybrid" or any(options) or early is not None or activation != "swiglu":
+            raise ValueError("Explicit LL owns its schedule, activation and completion policy")
+        validate_peer_wave(world, per_host, experts, shared, width, inner, topk, capacity, mma, pre, variable, training)
+        return True
+    shape = (world == 64 and per_host == 8 and (width, inner, topk) == (5120, 2304, 6) and experts in (384, 448)
+             and shared <= 1 and capacity <= 1024 and w4 and pre and not variable and not training)
+    if transport == "hybrid" or (shape and transport == "auto" and shared):
+        enabled = (shape and get_backend_override() is None and _board_supports_udma()
+                   and os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "") in ("", "dedicated"))
+        if transport == "hybrid" and not enabled:
+            raise ValueError("No dedicated EP64 Hybrid transport for this shape")
+    else:
+        enabled = False
+    if (schedule or early) and not (enabled and shared):
+        raise ValueError("Wave schedule and early reduction require Hybrid S1")
+    return enabled

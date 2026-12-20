@@ -4,9 +4,12 @@
 #pragma once
 #include "mega_moe_gmm1_activation.hpp"
 
-// A8W8 的 MX 计算实现。W4A8 不包含此文件，不在主路径继续做权重类型分派。
+// Native MX projections use FP8 weights or packed ND FP4 weights.
 namespace MegaMoeOptimizedImpl {
 namespace GmmKernel {
+// NotifyVector(0) targets AIV0. The extra routing bit targets the other
+// sibling while that sibling still waits for, and returns, the local flag.
+constexpr uint16_t FP4_AIV1 = 16U;
 template <typename Scheduler, typename TensorA, typename TensorB, typename TensorScaleA, typename TensorScaleB,
           typename TensorBias, typename TensorC, typename TensorMetaInfo>
 struct Gmm1WorkSet {
@@ -101,7 +104,7 @@ __aicore__ inline void Gmm1AicMmadGeneric(WorkSet& workSet, const GMMAddrInfo& g
     using ElementC = typename KernelConfig::ElementCType;
     using MakeLayoutC = typename KernelConfig::MakeLayoutC;
     uint32_t ubBufSize = config.tileM == L1_TILE_M_128 ? MAX_SINGLE_MN_ALIGN32_NUM_128 : MAX_SINGLE_MN_ALIGN32_NUM_256;
-    int64_t ubOffsetFirst = 0;
+    int64_t ubOffsetFirst = KernelConfig::IS_A4W4 && gmmAddrInfo.a4SplitRows ? MegaMoeImpl::GmmKernel::FP4_PAIR_UB : 0U;
     int64_t ubOffsetSecond = static_cast<int64_t>(ubBufSize) * sizeof(ElementC);
     auto ubLayout = MakeLayoutC{}(config.tileM, L1_TILE_N);
     auto l0cOutUbFirst = Te::MakeTensor(Te::MakeMemPtr<Te::Location::UB, ElementC>(ubOffsetFirst), ubLayout);
@@ -118,30 +121,44 @@ __aicore__ inline void Gmm1AicMmadGeneric(WorkSet& workSet, const GMMAddrInfo& g
                                           Te::MakeShape(Get<M_VALUE>(actualShape), Get<K_VALUE>(actualShape)));
         auto gmBlockScaleA =
             workSet.gmScaleA.Slice(Te::MakeCoord(mLoc, 0), Te::MakeShape(Get<M_VALUE>(actualShape), config.scaleK));
-        uint32_t waveIdx = mLoc / config.tileM;
-        if (waveIdx != lastWaveWaited) {
+        OptimizedAscendTimerTileScope tile(
+            gmmAddrInfo.timer, IsShared ? OptimizedAscendTimer::AIC_SHARED_GMM1 : OptimizedAscendTimer::AIC_GMM1, mLoc,
+            nLoc, Get<M_VALUE>(actualShape));
+        if (mLoc / config.tileM != lastWaveWaited) {
             WaitForGmm1InputReady<IsShared>(gmmAddrInfo, config, mLoc);
-            lastWaveWaited = waveIdx;
+            lastWaveWaited = mLoc / config.tileM;
         }
-        if constexpr (IsGmm1Interleaved) {
+        // A packed pair consumes one full M256 FIX slot. The second address belongs to
+        // routing metadata and compact outputs, never to a second producer.
+        constexpr bool pingPong = IsGmm1Interleaved && !KernelConfig::IS_A4W4;
+        if constexpr (pingPong) {
             if (vecSetSyncCom >= 2) {
                 WaitForVector(pingpongIdx);
             }
         } else if (vecSetSyncCom != 0) {
             WaitForVector();
+            if constexpr (KernelConfig::IS_A4W4) {
+                if (vecSetSyncCom == 2) WaitForVector(FP4_AIV1);
+            }
         }
 
         Gmm1AicMmadTileToUbGeneric<BlockMmad, IsGmm1Interleaved>(
             blockMmad, config, workSet.gmB, workSet.gmScaleB, workSet.gmBias, actualShape, nLoc, kLoc, gmBlockA,
-            gmBlockScaleA, l0cOutUbFirst, l0cOutUbSecond, pingpongIdx);
+            gmBlockScaleA, l0cOutUbFirst, l0cOutUbSecond, pingPong ? pingpongIdx : 0U);
 
-        if constexpr (IsGmm1Interleaved) {
+        if constexpr (pingPong) {
             NotifyVector(pingpongIdx);
             vecSetSyncCom++;
             pingpongIdx = 1U - pingpongIdx;
         } else {
             NotifyVector();
             vecSetSyncCom = 1;
+            if constexpr (KernelConfig::IS_A4W4) {
+                if (gmmAddrInfo.a4SplitRows && Get<M_VALUE>(actualShape) > L1_TILE_M_128) {
+                    NotifyVector(FP4_AIV1);
+                    vecSetSyncCom = 2;
+                }
+            }
         }
     }
 }
@@ -205,7 +222,33 @@ __aicore__ inline void Gmm1Aiv0EpilogueGeneric(WorkSet& workSet, const GMMAddrIn
         auto actualShape = workSet.scheduler.GetBlockShape(blockCoord);
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
-        if constexpr (IsGmm1Interleaved) {
+        using KernelConfig = typename Config::KernelConfig;
+        constexpr auto stage =
+            KernelConfig::IS_SHARED ? OptimizedAscendTimer::AIV_SHARED_SWIGLU : OptimizedAscendTimer::AIV_SWIGLU;
+        uint32_t rows = Get<M_VALUE>(actualShape);
+        if constexpr (KernelConfig::IS_A4W4) {
+            static_assert(IsGmm1Interleaved, "Native FP4 GMM1 requires paired gate/up weights");
+            if (gmmAddrInfo.a4SplitRows) {
+                const uint32_t first = GetSubBlockIdx() * L1_TILE_M_128;
+                if (first >= rows) continue;  // No upper FIX write on a short last tile.
+                rows = rows - first > L1_TILE_M_128 ? L1_TILE_M_128 : rows - first;
+                mLoc += first;
+            }
+        }
+        OptimizedAscendTimerTileScope tile(gmmAddrInfo.timer, stage, mLoc, nLoc, rows);
+        if constexpr (KernelConfig::IS_A4W4) {
+            WaitForCube();
+            // The paired cube has observed dispatch readiness. Forward that dependency
+            // from PIPE_V before MTE2 reads the routing weights in the same rows.
+            SyncFuncStatic<HardEvent::V_MTE2, SYNC_EVENT_ID2>();
+            activationQuantOp.LoadRouteWeights(gmmAddrInfo.metaInfoGlobal, mLoc, rows);
+            SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID2>();
+            AscendC::SetCtrlSpr<60, 60>(0);
+            activationQuantOp.QuantizeFp4Pair(rows);
+            NotifyCube();
+            activationQuantOp.StoreFp4Pair(rows, mLoc, nLoc / ACTIVATION_N_HALF);
+            NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo.activationToGmm2Flag, mLoc / L1_TILE_M_256);
+        } else if constexpr (IsGmm1Interleaved) {
             WaitForCube(pingpongIdx);
             Gmm1Aiv0InterleavedEpilogueTileGeneric<IsWaveFlagGrained>(config, activationQuantOp, gmmAddrInfo,
                                                                       actualShape, mLoc, nLoc, pingpongIdx);
@@ -275,7 +318,7 @@ __aicore__ inline void Gmm1ExecGeneric(Scheduler& scheduler, const Params& param
             }
         }
     } else {
-        // AIV1 在入口处提前退出。
+        // AIV1 joins the native packed epilogue only for a split M tile.
         {
             Gmm1Aiv0EpilogueGeneric<IsGmm1Interleaved, IsWaveFlagGrained>(workSet, gmmAddrInfo, config, startLoopIdx,
                                                                           tileNum, activationQuantOp, pingpongIdx);
@@ -306,7 +349,7 @@ __aicore__ inline void RunGmm1Generic(BlockEpilogueActivationMxQuant<EpilogueEle
                                             static_cast<int64_t>(config.tileM), static_cast<int64_t>(L1_TILE_N))});
     uint32_t tileNum = scheduler.GetTileNum();
 
-    if (GetSubBlockIdx() != 0) {
+    if (GetSubBlockIdx() != 0 && !(GmmConfig::IS_A4W4 && gmmAddrInfo.a4SplitRows)) {
         startBlockIdx = (startBlockIdx + tileNum) % config.blockNum;
         return;
     }
@@ -364,20 +407,21 @@ __aicore__ inline void RunGmm1A8W8(const GmmExecutionConfig& gmmConfig, const Pa
                                    GmmRuntimeState& runtimeState, uint32_t expertIdx,
                                    void* persistentBlockMmadContext = nullptr, bool allowWeightL2Bypass = false)
 {
-    if (gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ ||
-        gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ) {
-        RunGmm1Generic<QuantOutType, ActivationOutType, QuantOutType, bfloat16_t, QuantScaleType, QuantScaleType, true,
-                       Gmm1TileM, EpilogueTileM, IsShared, IsGmm1Interleaved, IsWaveFlagGrained>(
-            epilogueOp, gmmParams, problemShape, gmmAddrInfo, runtimeState.startBlockIdx, runtimeState.vecSetSyncCom,
-            gmmConfig.blockJob, globalTokenStartIndex, expertIdx, runtimeState.pingpongIdx, persistentBlockMmadContext,
-            allowWeightL2Bypass);
-    } else {
-        RunGmm1Generic<QuantOutType, ActivationOutType, QuantOutType, bfloat16_t, QuantScaleType, QuantScaleType, false,
-                       Gmm1TileM, EpilogueTileM, IsShared, IsGmm1Interleaved, IsWaveFlagGrained>(
-            epilogueOp, gmmParams, problemShape, gmmAddrInfo, runtimeState.startBlockIdx, runtimeState.vecSetSyncCom,
-            gmmConfig.blockJob, globalTokenStartIndex, expertIdx, runtimeState.pingpongIdx, persistentBlockMmadContext,
-            allowWeightL2Bypass);
+    if constexpr (PackedElementTraits<QuantOutType>::ELEMENTS_PER_BYTE == 1U) {
+        if (gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ) {
+            RunGmm1Generic<QuantOutType, ActivationOutType, QuantOutType, bfloat16_t, QuantScaleType, QuantScaleType,
+                           true, Gmm1TileM, EpilogueTileM, IsShared, IsGmm1Interleaved, IsWaveFlagGrained>(
+                epilogueOp, gmmParams, problemShape, gmmAddrInfo, runtimeState.startBlockIdx,
+                runtimeState.vecSetSyncCom, gmmConfig.blockJob, globalTokenStartIndex, expertIdx,
+                runtimeState.pingpongIdx, persistentBlockMmadContext, allowWeightL2Bypass);
+            return;
+        }
     }
+    RunGmm1Generic<QuantOutType, ActivationOutType, QuantOutType, bfloat16_t, QuantScaleType, QuantScaleType, false,
+                   Gmm1TileM, EpilogueTileM, IsShared, IsGmm1Interleaved, IsWaveFlagGrained>(
+        epilogueOp, gmmParams, problemShape, gmmAddrInfo, runtimeState.startBlockIdx, runtimeState.vecSetSyncCom,
+        gmmConfig.blockJob, globalTokenStartIndex, expertIdx, runtimeState.pingpongIdx, persistentBlockMmadContext,
+        allowWeightL2Bypass);
 }
 
 template <typename QuantOutType, typename WeightType, typename ActivationOutType, typename QuantScaleType,
@@ -396,7 +440,7 @@ __aicore__ inline void RunSharedExpertGmm1ActivationStage(
                                              runtimeState.startBlockIdx, *gmm1TileReadySequence, gmmConfig.blockJob,
                                              expertBeforeCnt, sharedExpertIdx);
     } else {
-        RunGmm1A8W8<QuantOutType, ActivationOutType, QuantScaleType, Gmm1TileM, L1_TILE_M_256, IsGmm1Interleaved,
+        RunGmm1A8W8<QuantOutType, ActivationOutType, QuantScaleType, Gmm1TileM, Gmm1TileM, IsGmm1Interleaved,
                     IsWaveFlagGrained, true>(gmmConfig, gmmParams, epilogueOp, gmmAddrInfo, problemShape,
                                              expertBeforeCnt, runtimeState, sharedExpertIdx, persistentBlockMmadContext,
                                              allowWeightL2Bypass);

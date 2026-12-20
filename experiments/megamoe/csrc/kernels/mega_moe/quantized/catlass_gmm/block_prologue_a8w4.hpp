@@ -156,7 +156,8 @@ public:
 
     template <class TensorBIn, class ActualBlockShape>
     CATLASS_DEVICE void operator()(const TensorBIn& bGlobal, const ActualBlockShape& actualBlockShape,
-                                   const Params& params, bool allowDynamicB = false, uint32_t weightN = 0U)
+                                   const Params& params, bool allowDynamicB = false, uint32_t weightN = 0U,
+                                   bool interleavedNz = true)
     {
         uint32_t kSize = tla::get<0>(params.layoutPrologueB.originShape());
         const auto kPlan = MegaMoeOptimizedImpl::GmmKernel::MakeA8W4KPlan(actualBlockShape.m());
@@ -176,7 +177,7 @@ public:
                 auto gmTile = GetTile(bGlobal, tla::MakeCoord(kLoopIdx * kL1Size, n), tla::MakeShape(actualK, columns));
                 auto l1Tile = GetTile(tensorL1B, tla::MakeCoord(0, 0), tla::MakeShape(actualK, columns));
                 if constexpr (PACKED_WEIGHT) {
-                    ProcessL1Nz(l1Tile, gmTile, kSize, kLoopIdx * kL1Size, weightN + n);
+                    ProcessL1Nz(l1Tile, gmTile, kSize, kLoopIdx * kL1Size, weightN + n, interleavedNz);
                 } else {
                     CopyFp8NzToL1(l1Tile, gmTile, tla::get<1>(params.layoutPrologueB.originShape()), weightN + n,
                                   kLoopIdx * kL1Size, actualK, columns);
@@ -215,7 +216,7 @@ public:
 
     template <class TensorOut, class TensorIn>
     __aicore__ inline void ProcessL1Nz(const TensorOut& tensorOut, const TensorIn& tensorIn, uint32_t fullK,
-                                       uint32_t startK, uint32_t startN)
+                                       uint32_t startK, uint32_t startN, bool interleavedNz)
     {
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ubInputEventList[ubInputListId]);
         uint32_t shapeN;
@@ -228,25 +229,29 @@ public:
         auto layoutCastOut = tla::MakeLayout<ElementOut, layout::nZ>(shapeK, shapeN);
 
         auto tensorCastIn = tla::MakeTensor(ubCastInTensor[ubInputListId], layoutCastIn, Catlass::Arch::PositionUB{});
-        auto tensorCastOut =
-            tla::MakeTensor(ubCastOutTensor[ubOutputListId], layoutCastOut, Catlass::Arch::PositionUB{});
+        // Full 64-KiB panels can be sent in a single UB -> L1 transfer.
+        // Small decode batches keep the existing interleaved vector layout.
+        const uint32_t slotStride = interleavedNz ? 256U : UB_OUTPUT_BYTES;
+        auto output = ubCastOutTensor[0][ubOutputListId * slotStride];
+        auto tensorCastOut = tla::MakeTensor(output, layoutCastOut, Catlass::Arch::PositionUB{});
 
         CopyNzInWeightTensor(tensorCastIn, tensorIn, fullK, startK, startN, shapeK, shapeN);
 
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ubInputEventList[ubInputListId]);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ubInputEventList[ubInputListId]);
 
-        AscendC::CrossCoreWaitFlag<SYNC_MODE, PIPE_MTE3>(AIC_SYNC_AIV_FLAG + l1BListId);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ubOutputEventList[ubOutputListId]);
 
-        AntiQuantComputeNz(tensorCastOut, tensorCastIn);
+        AntiQuantComputeNz(tensorCastOut, tensorCastIn, interleavedNz);
 
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ubOutputEventList[ubOutputListId]);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ubOutputEventList[ubOutputListId]);
 
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ubInputEventList[ubInputListId]);
 
-        CopyUb2L1(tensorOut, tensorCastOut);
+        // L1 ownership is needed only at store time. UB inputs have their own credit.
+        AscendC::CrossCoreWaitFlag<SYNC_MODE, PIPE_MTE3>(AIC_SYNC_AIV_FLAG + l1BListId);
+        CopyUb2L1(tensorOut, tensorCastOut, interleavedNz);
 
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ubOutputEventList[ubOutputListId]);
     }
@@ -267,7 +272,8 @@ public:
     }
 
     template <class TensorCastOut, class TensorCastIn>
-    __aicore__ inline void AntiQuantComputeNz(const TensorCastOut& tensorCastOut, const TensorCastIn& tensorCastIn)
+    __aicore__ inline void AntiQuantComputeNz(const TensorCastOut& tensorCastOut, const TensorCastIn& tensorCastIn,
+                                              bool interleavedNz)
     {
         VfParamsNz params;
         params.weightInUbAddr = (__ubuf__ ElementIn*)tensorCastIn.data().GetPhyAddr();
@@ -275,7 +281,7 @@ public:
 
         params.loopKNum = tla::get<0, 1>(tensorCastIn.shape());
         params.nRealSizeAlign = tla::get<1, 1>(tensorCastIn.shape()) * AscendC::BLOCK_CUBE;
-        params.innerDstStride = AscendC::GetVecLen() * UB_OUTPUT_STAGES;
+        params.innerDstStride = AscendC::GetVecLen() * (interleavedNz ? UB_OUTPUT_STAGES : 1U);
         params.innerLoopNum = (params.nRealSizeAlign * tla::get<0, 0>(tensorCastIn.shape())) /
                               static_cast<uint64_t>(AscendC::GetVecLen());
         params.loopKDstStride = params.innerLoopNum * params.innerDstStride;
@@ -331,7 +337,7 @@ public:
     }
 
     template <class TensorDst, class TensorSrc>
-    __aicore__ inline void CopyUb2L1(TensorDst const& dstTensor, TensorSrc const& srcTensor)
+    __aicore__ inline void CopyUb2L1(TensorDst const& dstTensor, TensorSrc const& srcTensor, bool interleavedNz)
     {
         // 将交错输出中的当前槽收集为连续 NZ L1；跨过其他 UB 槽的向量。
         constexpr uint32_t VECTOR_BYTES = 256U;
@@ -341,7 +347,11 @@ public:
         AscendC::DataCopyParams dataCopyParams(elements / VECTOR_BYTES, VECTOR_BYTES / BLOCK_BYTES,
                                                (UB_OUTPUT_STAGES - 1U) * VECTOR_BYTES / BLOCK_BYTES, 0);
         auto dstOffset = dstTensor.layout()(dstTensor.coord());
-        AscendC::DataCopy(dstTensor.data()[dstOffset], srcTensor.data(), dataCopyParams);
+        if (interleavedNz) {
+            AscendC::DataCopy(dstTensor.data()[dstOffset], srcTensor.data(), dataCopyParams);
+        } else {
+            AscendC::DataCopy(dstTensor.data()[dstOffset], srcTensor.data(), elements);
+        }
     }
 
     static constexpr int32_t C0_SIZE_B8 = 32;

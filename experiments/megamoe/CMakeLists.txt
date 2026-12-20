@@ -86,6 +86,10 @@ file(GLOB_RECURSE megamoe_headers CONFIGURE_DEPENDS
     "csrc/kernels/mega_moe/*.hpp" "csrc/*.hpp" "${PROJECT_SOURCE_DIR}/csrc/kernels/common/*.hpp")
 list(FILTER megamoe_headers EXCLUDE REGEX "csrc/kernels/mega_moe_urma/|csrc/kernels/mega_moe_common/")
 set(megamoe_objects)
+list(APPEND megamoe_headers
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_urma/common/mega_moe_transport.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_urma/common/mega_moe_compute_contract.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_urma/mega_moe_urma_tiling.hpp")
 set(entry_source "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/mega_moe.cpp")
 set(object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe.o")
 add_custom_command(OUTPUT "${object}"
@@ -100,6 +104,29 @@ add_custom_command(OUTPUT "${optimized_object}"
         -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1 -c "${optimized_entry}" -o "${optimized_object}"
     DEPENDS "${optimized_entry}" ${megamoe_headers} VERBATIM)
 list(APPEND megamoe_objects "${optimized_object}")
+
+# Shape specializations share the source and device flags with the standard
+# Wave entry, but can be built in parallel on a release builder.
+foreach(packed IN ITEMS 0 1)
+    foreach(experts IN ITEMS 6 7)
+        set(ll_object "${CMAKE_CURRENT_BINARY_DIR}/wave_ll_${packed}_${experts}.o")
+        add_custom_command(OUTPUT "${ll_object}"
+            COMMAND "${BISHENG}" ${megamoe_device_flags} -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1
+                --cce-disable-vf-stack-reserved-ubuf -mllvm -enable-hiipu-vf-loop-unroll
+                -mllvm -cce-aicore-dcpreload-args=false
+                -DDEEPEP_LL_LOCAL=${experts} -DDEEPEP_LL_PACKED=${packed}
+                -c "${optimized_entry}" -o "${ll_object}"
+            DEPENDS "${optimized_entry}" ${megamoe_headers} VERBATIM)
+        list(APPEND megamoe_objects "${ll_object}")
+    endforeach()
+endforeach()
+
+set(clock_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/clock.cpp")
+set(clock_object "${CMAKE_CURRENT_BINARY_DIR}/clock.o")
+add_custom_command(OUTPUT "${clock_object}"
+    COMMAND "${BISHENG}" ${megamoe_device_flags} -c "${clock_entry}" -o "${clock_object}"
+    DEPENDS "${clock_entry}" VERBATIM)
+list(APPEND megamoe_objects "${clock_object}")
 
 set(kernel_library "${CMAKE_CURRENT_BINARY_DIR}/libmegamoe_kernel.so")
 add_custom_command(OUTPUT "${kernel_library}"
@@ -143,8 +170,8 @@ endif()
 string(SHA256 DEEPEP_MEGAMOE_JIT_SIGNATURE "${_mega_jit_identity}")
 message(STATUS "MegaMoE URMA runtime kernel source identity: ${DEEPEP_MEGAMOE_JIT_SIGNATURE}")
 
-pybind11_add_module(megamoe_ext csrc/bindings.cpp csrc/plan_quantized.cpp csrc/plan_optimized.cpp csrc/plan_urma.cpp
-    csrc/plan_bf16.cpp csrc/jit/mega_moe_jit.cpp csrc/forward.cpp csrc/backward.cpp)
+pybind11_add_module(megamoe_ext csrc/bindings.cpp csrc/clock.cpp csrc/wave_window.cpp csrc/plan_quantized.cpp csrc/plan_optimized.cpp
+    csrc/plan_urma.cpp csrc/plan_bf16.cpp csrc/jit/mega_moe_jit.cpp csrc/forward.cpp csrc/backward.cpp)
 set_target_properties(megamoe_ext PROPERTIES OUTPUT_NAME _C CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON
     INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LINK_PATH FALSE)
 target_include_directories(megamoe_ext PRIVATE ${quantized_include_dirs} ${bf16_include_dirs}
