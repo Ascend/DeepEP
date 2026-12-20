@@ -4,6 +4,7 @@
 """Host mirror of kernels/mega_moe/common/ascend_timer_v2.hpp."""
 
 from dataclasses import dataclass
+from enum import IntFlag
 
 FIXED_NAMES = [
     "KERNEL_TIMING",
@@ -105,6 +106,28 @@ TASK_METADATA_SIZE = LAYOUT.metadata_size
 WAVE_ID_OFFSET = LAYOUT.wave_id_offset
 WAVE_ID_PER_CORE = LAYOUT.wave_id_per_core
 TOTAL_BUFFER_SIZE = LAYOUT.total
+
+
+class KernelPath(IntFlag):
+    """Optimized A8W4 branch hits, accumulated independently by each physical core."""
+
+    TaggedRoute = 1 << 0
+    PlainRoute = 1 << 1
+    DirectInput = 1 << 2
+    CopiedInput = 1 << 3
+    GroupedGmm1 = 1 << 4
+    ScalarGmm1 = 1 << 5
+    GroupedActivation = 1 << 6
+    ScalarActivation = 1 << 7
+    ResidentPrefix = 1 << 8
+    GlobalCounts = 1 << 9
+
+
+def path_words(raw):
+    """Read the last padding word per core. Older traces have no branch evidence."""
+    if len(raw) != TOTAL_BUFFER_SIZE:
+        raise ValueError("Expected current A8W4 timer layout")
+    return raw[WAVE_ID_OFFSET + WAVE_ID_PER_CORE - 1 :: WAVE_ID_PER_CORE]
 
 
 def layout_for_size(size):

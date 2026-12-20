@@ -5,17 +5,18 @@ Modified by Joyce_An 2026
 
 # MegaMoE
 
-MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。三条路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。 构建和多机批量测试脚本位于 [scripts/](scripts/)。
+MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。各条路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。 构建和多机批量测试脚本位于 [scripts/](scripts/)。
 
 | 路径 | `mma_type` | 公开接口 | 共享专家 |
 | --- | --- | --- | --- |
 | W4A8 推理 | `"fp8xfp4"` | `fp8_fp4_mega_moe` | 每卡 0～8 个 |
+| EP64 A4W4 推理 | `"fp4xfp4"` | `fp4_fp4_mega_moe` | 每卡 1 个 FP8 共享专家 |
 | W8A8 推理 | `"fp8xfp8"` | `fp8_fp4_mega_moe` | 不支持 |
 | BF16 推理与训练 | `"bf16xbf16"` | `bf16_mega_moe` | 不支持 |
 
 ## 1. 输入、输出与公开接口
 
-下文用 `B` 表示每卡输入 token 数，`H` 表示隐藏维度，`I` 表示 SwiGLU 输出宽度（BF16 测试中的 `--ffn`），`K` 表示 TopK。`E` 为全局路由专家数，`L = E / EP` 为每卡路由专家数，`S` 为每卡共享专家数。两个接口均原地写入调用方分配的 BF16 输出 `y[B,H]`，返回 `None`。
+下文用 `B` 表示每卡输入 token 数，`H` 表示隐藏维度，`I` 表示 SwiGLU 输出宽度（BF16 测试中的 `--ffn`），`K` 表示 TopK。`E` 为全局路由专家数，`L = E / EP` 为每卡路由专家数，`S` 为每卡共享专家数。上述接口均原地写入调用方分配的 BF16 输出 `y[B,H]`，返回 `None`。
 
 ### 量化推理接口（W4A8、W8A8）
 
@@ -43,7 +44,7 @@ def fp8_fp4_mega_moe(
 | `cumulative_local_expert_recv_stats` | 可选 int32 `[L]`，在原值上累加专家接收 token 数 |
 | `timer` | 可选，仅 W4A8 支持。单独诊断时传入新分配的 `buffer.allocate_timer()` |
 
-`recipe/activation/activation_clamp/fast_math` 当前仅支持签名中的默认值。所有张量在 buffer 所在 NPU 上。
+`recipe`、`activation` 和 `fast_math` 保持默认值。优化入口的 `activation_clamp` 可为 `None` 或有限的正 FP32 数值。所有张量在 buffer 所在 NPU 上。
 量化输入 buffer 是普通 NPU 存储。传入已有的 FP8 数据和 scale 时，`AIV_QUANT` 负责打包到通信区，不会再次量化。
 
 在测试或推理前调用 `w1, w2 = transform_weights_for_mega_moe(raw_w1, raw_w2)`，从原始 ND 权重准备输入。这一步不计入算子耗时。两种量化格式的原始布局如下。
@@ -60,11 +61,41 @@ def fp8_fp4_mega_moe(
 请完整保留返回的 `w1` 和 `w2`，并将它们作为不可变权重使用。更新权重或更换设备时，从原始 ND 重新转换。W4A8 共享专家将首维 L 换成 S，并传入 `shared=True`，共享 GMM1 使用 planar 布局。
 原生 FP8 共享权重使用 `[S,2I,H]` 和 `[S,H,I]`，通过同一接口从 ND 准备为 NZ。FP4 共享权重继续使用打包维度。
 
-W4A8 在单卡 BS > 256 时将路由 GMM2 延后一波。完成当前波 GMM1 后，矩阵核先推进下一波 GMM1，再执行当前波的 GMM2。
+<a name="a8w4-paths"></a>
+
+#### W4A8 优化内核的五项独立判断
+
+在 `mte_optimized` 的 W4A8 前向中，以下五项分别判断。它们不要求 EP64、特定模型名称或固定的每卡专家数。支持的输入范围仍由现有执行计划校验。`mte_legacy`、URMA、W8A8、原生 A4W4 和 BF16 内核的选路保持不变。
+
+| 阶段 | 启用条件与行为 | 边界与回退 |
+| --- | --- | --- |
+| 分发和归并的回传地址 | 为减少元数据访问，`tag32` 把来源 rank 和 `token_id × K + slot` 放入同一个带标记的 32 位整数。rank 占 7 位，位置占低 16 位。MTE 和 UDMA 共用解码逻辑。 | EP ≤ 128 且每卡缓冲区容量 × K ≤ 65536。按容量判断可覆盖各卡输入长度不同的情况。越界时使用原来的三个字段。两种格式都保留 32 字节步长和独立权重槽。 |
+| 共享专家第一次矩阵乘（GMM1） | S > 0 且输入已经是连续的 FP8 E4M3 数据和 E8M0 缩放因子，H 能组成完整的 64 元素组时，直接读取输入，省去工作区复制。 | BF16 输入仍需先量化再整理共享输入。S=0 时跳过共享阶段。 |
+| 共享专家第二次矩阵乘（GMM2） | 为避免等待没有写入任务的向量核，GMM2 只等待前 `min(矩阵核数, ceil(B/256) × ceil(I/256))` 个负责激活的向量核（AIV1）。 | 每个共享专家都从同一核编号重新分配任务，等待数无需乘 S。激活前仍要等齐所有 GMM1 生产核。 |
+| 共享完成信号 | 每次前向内，GMM1 和共享激活的完成标志一旦就绪就保持有效。每组读取 4 条独立信号，重试从首个未确认的组开始。 | 两处分别按各自的等待数判断。少于 4 条及末尾不足 4 条时逐条读取。未确认的信号不能跳过。 |
+| 路由任务切片 | 为减少重复读取全局内存（GM），AIV1 发布本次分发计数后，从片上缓冲区（UB）常驻的累计计数取得专家结束行，按输出容量截断，再划分每波任务。 | 没有接收行时跳过路由任务。仅重放计算时没有本次分发表，继续使用 GM 中保存的专家计数。 |
+
+例如，I=2304、32 个矩阵核时，B 为 129、256、257、513、1024 分别需要等待 9、9、18、27、32 个共享激活写入核。这些是任务分配结果，不代表测得的加速比。
+
+#### Flash EP64 专用调度
+
+对于 DeepSeek V4.1 Flash，64 卡专家并行（EP64）在每卡输入长度相同、1 ≤ B ≤ 1024、H=5120、I=2304、K=6、E 为 384 或 448、S=1 且使用 32 个矩阵核和 64 个向量核时，W4A8 优化入口自动按以下方式调度。
+
+- B ≤ 256 时，启动器选择专用内核。各向量核先完成输入准备、重置和轮次更新，经过本卡同步再分别处理一个目标 rank。计数记录携带位置，减少单独搬运索引。缓冲区容量超过每卡 160 个 token（E384）或 186 个 token（E448）时，每个来源与专家组合可内联 1～4 个位置，两半记录的轮次均需匹配。较小容量可内联 1～2 个位置，若该对端总共匹配不超过 8 条且每专家至多两条，可直接写计数。超出内联范围时仍传输完整索引。
+- 257 ≤ B ≤ 1024 时，每个负责路由的向量核处理两个对端，路由与共享专家计算并行。接收端逐项核对计数中的轮次编号，省去独立的输入跨卡握手。输出仍需等齐各对端的完成信号。计数表的宽度由容量决定，同一缓冲区切换 B 时保持不变。
+- B ≤ 32 时，跨卡 UDMA 写回将后 32 个对端轮转分配，每卡 6 个专家时轮转 1 位，7 个专家时轮转 2 位。数据、完成通知和队列排空使用同一映射。
+- 两次分组矩阵乘按计算块轮转分配给各矩阵核，减少尾块集中在少数核上的情况。
+- 在支持 UDMA 的板卡上，自动模式为每个对端申请独立通信队列，归并时按目标 rank 批量写回结果，仍使用 MTE 执行计划和缓冲区布局。设置 `DEEPEP_MEGAMOE_BACKEND=mte` 可保留原有写回方式。弹性共享队列模式不启用此项优化。
+
+[EP64 真机回归脚本](tests/w4a8/flash_ep64_smoke.py)覆盖两种专家数、同一缓冲区切换批量以及小容量缓冲区的路由读取。启动命令见脚本开头。
+
+W4A8 一般在 B > 256 时让路由 GMM2 延后一波，即先计算下一波 GMM1，再处理当前波 GMM2。EP64、H=7168 的兼容内核 `mte_legacy` 将此阈值改为 B ≥ 4096，避免中批量下推迟尾部归并。此改动不影响 `mte_optimized` 的阈值。
+
+对 EP64 Pro（H=7168、I=3072、K=6），B ≤ 256 且没有共享专家时，默认权重准备方式会在两份兼容布局均已就绪时优先复用它们。变长、计算重放、量化前乘权、显式限幅或指定 `layout="tiled"` 时保留原选路。兼容内核在 S=1、E=384、32 个矩阵核且 B ≤ 256 时，每批安排 4 个行分组。
 
 W4A8 的 `SymmBuffer` 支持 `variable_token_counts=True`，允许各 rank 的输入 token 数不同。屏蔽位置使用专家编号 `-1` 和权重 `0`。设置 `route_weight_before_quant=True` 时，在中间激活量化前乘路由权重，适用于 TopK 不超过 8 的 W4A8。前向的 `activation_clamp` 参数用于限制激活范围。
 
-量化路径支持 `retain_prepared_plan()` 保留计算图的执行计划和工作区。无共享专家的优化 W4A8 路径在普通完整前向后可调用 `enable_compute_replay()`，让同一 BS 的后续调用重放本地专家计算。重放期间输出缓冲区保持原值。调用 `disable_compute_replay()` 或切换 BS 会清除重放状态；再次启用前需执行一次普通完整前向。保留多个 BS 的图计划会保留各自的工作区。底层本地计算计划通过 `prepare_local_compute(data, scales, counts)` 接收分发后的输入和专家计数，构造时要求 `route_weight_before_quant=False`。
+W4A8 和 W8A8 支持 `retain_prepared_plan()` 保留计算图的执行计划和工作区。无共享专家的优化 W4A8 路径在普通完整前向后可调用 `enable_compute_replay()`，让同一 BS 的后续调用重放本地专家计算。重放期间输出缓冲区保持原值。调用 `disable_compute_replay()` 或切换 BS 会清除重放状态；再次启用前需执行一次普通完整前向。保留多个 BS 的图计划会保留各自的工作区。底层本地计算计划通过 `prepare_local_compute(data, scales, counts)` 接收分发后的输入和专家计数，构造时要求 `route_weight_before_quant=False`。
 
 下面以 W4A8 为例，`SymmBuffer` 中的模型参数与测试 JSON 含义相同。各 rank 在设置本机 NPU 后建立通信组。
 
@@ -85,11 +116,13 @@ buffer = SymmBuffer(
 
 填入输入和路由后，依次调用 `buffer.validate_inputs(B)`、`buffer.prepare(B)` 和 `fp8_fp4_mega_moe(...)`。直接传 BF16 激活时，预检和算子调用都传 `x=x_bf16`。各 rank 按相同顺序、相同 B 调用；切换 B 时在计时前集体调用 `prepare(B)`。它会核对各 rank 的 B，确保使用同一握手策略。所有 rank 使用结束后同序调用 `buffer.destroy()`、`group.close()`。完整调用及异常处理见 [example.py](python/deep_ep_experimental/megamoe/example.py)。
 
-量化推理支持 EP=2～128，E 须能被 EP 整除，每卡最多 128 个路由专家。B=1～65536，H=1024～8192 且为 64 的倍数，I=256～4096 且为 128 的倍数，1≤K≤min(32,E)。默认各 rank 使用相同的 B，W4A8 可选用变长 token。同一缓冲区内的前向与图重放应串行提交。
+W4A8 和 W8A8 推理支持 EP=2～128，E 须能被 EP 整除，每卡最多 128 个路由专家。B=1～65536，H=1024～8192 且为 64 的倍数，I=256～4096 且为 128 的倍数，1≤K≤min(32,E)。默认各 rank 使用相同的 B，W4A8 可选用变长 token。同一缓冲区内的前向与图重放应串行提交。
 
-量化接口签名参照 DeepGEMM `78b6900`。CPU 参考与算子均在 GMM2 后施加路由权重；将乘权移到中间量化前会改变舍入位置，两种结果可能不同。兼容入口 `mega_moe(x, ids, weights, w1, w2, buffer, ...)` 返回 `(y, per_call_counts)`。
+默认 W4A8 与 W8A8 在 GMM2 后乘路由权重，开启 `route_weight_before_quant` 的 W4A8 及原生 A4W4 在中间量化前乘权。舍入位置不同，验证时要选用匹配的 CPU 参考。兼容入口 `mega_moe(x, ids, weights, w1, w2, buffer, ...)` 返回 `(y, per_call_counts)`。
 
 #### 共享专家策略
+
+下表描述常规 W4A8 路径。满足上文 Flash EP64 条件时，输入准备、路由分工和跨卡握手以上文为准。原生 A4W4 使用[独立内核和通信窗口](#flash-ep64)。
 
 W4A8 路由专家沿用 Prefill 的 Wave 调度。当 S>0 时，共享专家按本次实际 B 选择小 BS 或 Prefill 策略，容量 `num_max_tokens_per_rank` 不参与判断。
 
@@ -100,8 +133,8 @@ W4A8 路由专家沿用 Prefill 的 Wave 调度。当 S>0 时，共享专家按�
 | 共享 GMM1 | 完整 gate/up 输出 N192 独立任务 | N256 gate/up 配对任务 |
 | 共享 GMM2 | N224 | N256 |
 
-两条路径均使用 CATLASS 后端、M256 和 N256 共享 SwiGLU。路由专家在 B≤256 使用逻辑 N128/物理 N256 融合；B>256 使用 gate256/up256 配对任务。
-Token Combine 按实际单卡 B 选择：B≤256 使用六槽，B>256 使用两槽，与是否开启共享专家无关。
+常规 W4A8 共享专家使用 CATLASS 后端。优化入口的路由专家以逻辑 N128、物理 N256 的计算块配对处理 gate 和 up。
+优化入口为归并保留两个搬运槽，分发根据可用片上空间使用至多六个搬运槽。
 小 BS 使用逐槽 epoch/count 就绪协议，每个物理 AIV 本地推进一次 epoch，
 输出握手再推进一次；大 BS 使用输入/输出跨卡握手。共享 GMM1 后无需全核屏障。
 共享 SwiGLU 在 AIV1 上优先于 Combine，共享 GMM2 按本核路由完成及共享激活就绪推进。
@@ -109,11 +142,11 @@ S=0 的 W4A8 小 BS 也使用上述量化完成/count 就绪协议；W8A8 使用
 
 W4A8 路由专家（S=0）的接收容量超过 8 个 Wave 时，Dispatch、量化激活及 GMM 输出使用 8 个循环槽。每个槽在该 Wave 的所有 Combine 发送完成后归还。专家计数、路由映射和通信窗口按原容量分配。量化路径的 tiling ABI 为 224 字节。
 
-W4A8 在 B≤256 时使用较小 wave、rail 路由中转和打包 count。
+除上述 Flash EP64 专用分发外，W4A8 在 B≤256 时使用较小 wave、rail 路由中转和打包 count。
 rail 按每8个 rank 一组，EP≤8 或完整8卡分组启用，其余 EP 回退直发路由。
 B>256 保留 Prefill 输入协议，所有路径保留输出跨卡同步。
 
-量化与 BF16 前向共用 Wave 预算公式，各路径按自己的 GMM tile 数确定分组。CATLASS GMM 的布局和同步机制见 [GMM 说明](csrc/kernels/mega_moe/catlass_gmm/README.md)。
+常规量化与 BF16 前向按各自矩阵乘的计算块数确定分组。CATLASS GMM 的布局和同步机制见 [GMM 说明](csrc/kernels/mega_moe/catlass_gmm/README.md)。
 
 <a name="bf16前向与训练"></a>
 
@@ -215,7 +248,7 @@ AIV 写完本块 dO 后发布 ready。AIC 等本块就绪再算 dHp；SwiGLUGrad
 
 ## 2. 编译安装
 
-W4A8、W8A8 和 BF16 使用同一个 wheel，包含一个 MegaMoE Host 扩展和设备库 `libmegamoe_kernel.so`，沿用根仓选定的 SHMEM 运行库。先准备 Linux、Ascend950、CANN 9.2.0、Python ≥3.11 及匹配的 Torch/torch_npu 环境，再在该环境中运行：
+W4A8、A4W4、W8A8 和 BF16 使用同一个 wheel，包含一个 MegaMoE Host 扩展和设备库 `libmegamoe_kernel.so`。常规路径沿用根仓的 SHMEM 运行库，A4W4 依赖 HCCL 拓扑及通信库。先准备 Linux、Ascend950、CANN 9.2.0、Python ≥3.11 及匹配的 Torch/torch_npu 环境，再在该环境中运行：
 
 ```bash
 git clone https://github.com/Ascend/DeepEP.git
@@ -242,9 +275,9 @@ python -m pip install --force-reinstall --no-deps dist/*.whl
 
 `SymmBuffer` 的 `ranks_per_node` 默认为 `0`。同一 EP 组内，各机的 rank 数相同且按机器连续编号时，可填每机参与该组的 rank 数，例如 `8`。
 
-各节点使用同一 wheel，并加载相同的 CANN 和 SHMEM 环境。W4A8 的批量脚本从控制机启动；BF16 的推理和训练使用同一测试脚本，在每个节点运行 `torchrun`。W8A8 可通过量化接口调用，当前批量脚本固定生成 FP4 权重，没有权重 dtype 开关。`--input bf16` 只切换 W4A8 的激活输入。
+各节点使用同一 wheel，并加载相同的 CANN 和 SHMEM 环境。W4A8、A4W4 的批量脚本从控制机启动；BF16 的推理和训练使用同一测试脚本，在每个节点运行 `torchrun`。W8A8 可通过量化接口调用，当前批量脚本固定生成 FP4 权重，没有权重 dtype 开关。`--input bf16` 只切换 W4A8 的激活输入。
 
-### W4A8 批量测试
+### 量化批量测试
 
 控制机通过 SSH 访问各节点，每个节点需要 8 张空闲 NPU。各节点使用相同绝对路径的共享 checkout 和匹配的 Conda/CANN 环境。在仓库外创建机器配置，将示例地址替换为分配到的节点，通过 `--hosts-file` 传入。
 
@@ -278,8 +311,10 @@ python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --
 
 | 参数 | 默认 / 作用 |
 | --- | --- |
-| `--mode perf\|accuracy` | 默认 perf 执行性能测试；accuracy 检查全量输出和专家计数 |
-| `--input fp8\|bf16` | 默认 fp8；只改变输入类型，权重仍为 FP4 |
+| `--mode perf\|accuracy\|mixed` | 默认 perf 测性能。accuracy 检查全量输出和专家计数。mixed 在同一进程组内检查 EP64 三种精度按层切换，需 `--no-timer` |
+| `--input fp8\|bf16` | 默认 fp8。A4W4 使用 fp8 表示预量化输入，启动器同时准备路由 FP4 和共享 FP8 |
+| `--numerics legacy\|deepgemm-a4w4` | 选择默认 W4A8 数值约定或原生 A4W4，后者须配合 `--input fp8 --no-timer` |
+| `--verify-flash` | 检查实际 Flash EP64 后端及调度，测性能时额外核对内核名 |
 | `--config NAME或路径` | 默认 `deepseek_v4_pro`；可传模型 JSON 路径 |
 | `--bs-values 96,4096` | 覆盖 JSON 中 BS 列表；每个 BS 单独启动 |
 | `--routing balanced\|random\|skewed` | 默认 balanced；random/skewed 用于精度压力测试 |
@@ -314,7 +349,7 @@ python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --
 默认模型：H=7168、I=3072（gate+up 总宽6144）、全局384路由专家、TopK=6、S=0。
 EP32/64/128 分别每卡12/6/3个路由专家；共享专家不计入384，`num_shared_experts` 表示**每卡**数量。
 
-已提供两个配置，只有 `num_shared_experts` 不同，其余模型、BS、seed 和轮次一致：
+下列两个 Pro 配置中，只有 `num_shared_experts` 不同，其余模型、BS、seed 和轮次一致：
 
 - [`deepseek_v4_pro`](python/deep_ep_experimental/megamoe/configs/deepseek_v4_pro.json)：无共享专家，默认配置。
 - [`deepseek_v4_pro_shared1`](python/deep_ep_experimental/megamoe/configs/deepseek_v4_pro_shared1.json)：每卡额外1个共享专家，不减少原有路由专家。
@@ -329,6 +364,134 @@ python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --
 
 需要其他数量可复制 JSON、修改 `num_shared_experts` 后使用 `--config /path/to/case.json`。
 脚本按配置生成共享专家权重，算子和 CPU Golden 使用同一组权重。共享专家数由 JSON 的 `num_shared_experts` 指定，命令行没有 `--shared-experts` 开关。warmup、iters 和 seed 也在 JSON 中设置。
+
+其他量化配置及限制如下。每次用 `--config` 选择一份配置。EP64 的原有回归可选两份 Pro 配置的 B=96、4096，以及 `deepseek_v4_1` 的 B=8192、12288。
+
+| 配置 | H / I / K | E / S | 每卡输入与适用条件 |
+| --- | --- | --- | --- |
+| `deepseek_v4_1` | 5120 / 2304 / 6 | 384 / 1 | EP64 用 `--bs-values 8192,12288`。配置中的 16384 档仅输入、缩放因子和 BF16 回传就超过 1 GiB 的 MTE 会话上限 |
+| `model_1` | 4096 / 1536 / 8 | 352 / 1 | B=4096。在多机入口支持的规模中，仅 EP32 能均分专家 |
+| `smoke` | 1024 / 256 / 2 | 8 / 0 | B=1、17、96。使用小规模单机入口，[自动检查](../../docs/ci.md)另行指定 B=32 |
+
+<a name="a8w4-path-checks"></a>
+
+### 非 Flash 的 W4A8 执行路径回归
+
+在仓库根目录执行。主机测试需要 C++17 编译器和 Python 测试依赖。第一条命令编译实际使用的路由编码、共享任务分配、轮询和切片函数，并用模拟记录验证检查程序能拒绝缺失或互相矛盾的分支。
+
+```bash
+python -m pytest -q tests/runtime/test_megamoe_flash.py \
+  experiments/megamoe/tests/w4a8/test_general_paths.py \
+  experiments/megamoe/tests/w4a8/test_timer.py
+```
+
+[设备回归脚本](tests/w4a8/general_paths_smoke.py)使用单机 Ascend950，每卡 32 个矩阵核和 64 个向量核。安装本次构建的 wheel，保留默认的 `DEEPEP_MEGAMOE_TIMER=ON`。测试固定使用 MTE，避免自动选择其他通信后端。下面以 2 卡为例，也可将进程数改成 8。
+
+```bash
+DEEPEP_MEGAMOE_BACKEND=mte OPENBLAS_NUM_THREADS=1 \
+  torchrun --standalone --nproc-per-node=2 experiments/megamoe/tests/w4a8/general_paths_smoke.py
+```
+
+六个用例均使用 H=1024。除最后一项外，K=2，容量等于 B。
+
+| B | I | S | 输入 | 核查重点 |
+| --- | --- | --- | --- | --- |
+| 129 | 768 | 1 | FP8 | 直接读取输入，GMM2 逐条等 3 个写入核 |
+| 256 | 1024 | 1 | BF16 | 复制量化后的共享输入，恰好 4 条完成信号 |
+| 257 | 768 | 2 | FP8 | 两个共享专家共用 6 个写入核，分组后有 2 条尾部信号 |
+| 769 | 2048 | 1 | FP8 | 32 个核全部有任务，仍分组轮询 |
+| 17 | 256 | 1 | FP8 | 全部路由集中到一张卡，未接收路由的卡仍执行共享计算 |
+| 17 | 256 | 0 | FP8 | K=8、容量 8193，回退到三字段地址。随后重放计算，验证读取 GM 计数且不改写输出 |
+
+每个用例先普通执行，再单独开启设备打点。两次都按全部 token 与 CPU 量化参考结果比较，并检查各本地专家的累计接收数。脚本要求实际后端为 `mte_optimized` 且未选择 Flash EP64。打点调用在每个核的 Wave ID 对齐区末尾写一个分支记录，低 16 位标记实际执行的分支，高 16 位记录矩阵核等待的共享激活写入核数。脚本逐核检查分支和回退，允许没有搬运任务的核跳过路由写入。计时缓冲区总长度不变。关闭打点编译时不记录分支。该脚本不计入 Flash 24 个用例，也不用于测量性能。
+
+<a name="flash-ep64"></a>
+
+### DeepSeek V4.1 Flash EP64 标准回归
+
+[统一入口](scripts/run_flash_ep64.py)复用上面的部署流程。每台机器需要 8 张 Ascend950，共 8 台，每台的 8 个 rank 连续。两份模型配置分别对应[每卡 6 个路由专家](python/deep_ep_experimental/megamoe/configs/deepseek_v4_1_flash_ep64_e6.json)和[每卡 7 个路由专家](python/deep_ep_experimental/megamoe/configs/deepseek_v4_1_flash_ep64_e7.json)。均使用 H=5120、I=2304、TopK=6、1 个 FP8 共享专家、均衡路由和每卡 B=32、64、128、256、512、1024。A8W4 和 A4W4 各 12 个用例，精度和性能复用相同的 24 个规格。
+
+```bash
+# 在仓库根目录离线检查 24 个规格，无需机器配置或已安装的 wheel。
+python experiments/megamoe/scripts/run_flash_ep64.py --plan
+
+# 在已配置上述环境变量的 Linux 控制机运行。先测全部精度，再测性能。
+python experiments/megamoe/scripts/run_flash_ep64.py --hosts-file "$HOSTS_FILE"
+
+# 单独验证原生 FP4，或仅测默认 A8W4 性能。
+python experiments/megamoe/scripts/run_flash_ep64.py --hosts-file "$HOSTS_FILE" --precision a4w4 --mode accuracy
+python experiments/megamoe/scripts/run_flash_ep64.py --hosts-file "$HOSTS_FILE" --precision a8w4 --mode perf
+```
+
+- A8W4 即 W4A8，路由激活为 FP8、权重为 FP4。使用本仓默认的第二次矩阵乘后加权，检查 `mte_optimized` 后端及实际 Flash 分块参数，覆盖 `tag32`。
+- A4W4 的两次路由矩阵乘都使用原生 FP4。共享专家独立使用 FP8 激活和权重。为避免二次量化误差，测试从同一份 BF16 输入直接生成两组数据和各自的 E8M0 缩放因子。SwiGLU 的 gate 上限为 10，up 范围为 [-10,10]，路由权重在中间激活量化前相乘。测试检查 `ll_a4w4` 后端。两条路径各自对照对应的 CPU 参考结果。
+- 精度模式按 rank 验证所有输出行、各专家接收计数及两次累加结果。A4W4 在混合误差检查之外，对整卡和每个 token 增加 2% 的相对均方根误差上限，每行的绝对误差下限为 `2^-14`，用于避免接近零的参考值放大相对误差。
+- 性能模式关闭内部打点，每个规格预热 10 轮，再用 profiler 记录完整融合内核的 30 轮时延，排除外部量化和权重准备。检查实际采集的内核名。每轮先取 64 卡中的最大值，排序后以 `(N-1) × p` 线性插值计算 P50、P95、P99，单位为微秒。保留原有后半段统计字段。
+- 所选规格全部完成，且软件版本、安装包、实际后端和报告完整性检查均通过后，写入 `benchmark-runs/flash_ep64_<编号>.json`。单独运行 `--mode perf` 不代表精度通过。运行产物仅保留在本地。
+
+默认 24 个规格逐项运行固定精度的完整前向。[层间切换](#mixed-ll)可单独验证同一进程组内的资源复用和输出一致性。两种测试都直接检查归并后的 BF16 输出，不追加 RMSNorm。
+
+#### 原生 A4W4 接口
+
+构建需要 CANN 的 HCCL 拓扑接口、`hccl` 和 `hccl_fwk` 库。内核通过 HCCL 注册通信窗口，并用两组 CTP 通信通道在主机间回传专家结果，需要匹配的 6 端口和 2 端口网络平面。缺少编译依赖时，安装包可继续提供原有计算路径，A4W4 测试会在运行前报告缺失的能力。
+
+直接调用时，先设置当前 NPU 并初始化 64 卡 HCCL 进程组。用 `SymmBuffer` 指定 `mma_type="fp4xfp4"`、`route_weight_before_quant=True`、`num_shared_experts=1` 和上述模型参数。每卡容量为 1～1024，实际批量在所有 rank 上相同。使用 `transform_weights_for_mega_moe(..., layout="a4w4_nd")` 分别准备路由权重和共享权重，后者还需传 `shared=True`。在已注册的输入视图中原位填入数据，保持视图对象和地址不变。
+
+| 缓冲区 | 数据格式 | 每卡有效形状 |
+| --- | --- | --- |
+| `x_fp4`、`x_fp4_sf` | uint8 打包 E2M1、E8M0 | `[B,2560]`、`[B,160]` |
+| `x`、`x_sf` | FP8 E4M3、E8M0 | `[B,5120]`、`[B,160]` |
+| `topk_idx`、`topk_weights` | int32、FP32 | 均为 `[B,6]` |
+
+调用 `buffer.validate_inputs(B)`、`buffer.prepare(B)` 后，在各 rank 按相同顺序执行 `fp4_fp4_mega_moe(y, *routed, buffer, *shared, activation_clamp=10.0)`，结果写入 BF16 张量 `y[B,5120]`。此入口支持即时执行，结束时所有 rank 在销毁 HCCL 进程组前调用 `buffer.destroy()` 并释放输入视图。已注册的通信窗口由进程保留以便后续复用。
+
+<a name="mixed-ll"></a>
+
+#### Flash EP64 混合精度层间切换
+
+当模型相邻层采用不同精度时，用 `SymmBuffer.mixed_ll()` 一次建立三个常驻视图。`ll` 指低时延推理。每层选择一个视图，复用已准备的通信资源和执行计划。一次前向内所有路由专家使用同一种精度。模型规格和集群要求与上述 EP64 A4W4 一致，E384 和 E448 分开创建。
+
+| 视图 | 每卡共享专家 | 输入与权重 | 前向入口 |
+| --- | --- | --- | --- |
+| `owner.a8w4` | 1 个 FP8 | FP8 输入，FP4 路由权重，保留 Wave 调度与 tag32 | `fp8_fp4_mega_moe` |
+| `owner.a4w4` | 1 个 FP8 | 路由 FP4、共享 FP8 双路输入，权重用 `layout="a4w4_nd"` 准备 | `fp4_fp4_mega_moe` |
+| `owner.a8w8` | 无 | FP8 输入和路由权重，无共享权重 | `fp8_fp4_mega_moe` |
+
+A8W4 和 A8W8 共用一次 SHMEM 初始化，分别使用独立的对称内存分区。A4W4 保留独立的 HCCL 注册窗口和跨机通道。三个视图共用一条工作流和提交锁，各自保留输入、路由状态和执行计划。`owner.symmetric_buffer_bytes` 包含两块 SHMEM 分区和 HCCL 窗口，不含权重或本地临时工作区。
+
+先设置本机 NPU、`DEEPEP_SHMEM_ENDPOINT` 并初始化 HCCL 进程组。下例的 `layers` 由模型提供。`layer.stage_inputs` 将本层输入、缩放因子、专家编号和权重原位填入视图，`layer.routed` 与 `layer.shared` 持有该层提前转换好的权重，A8W8 使用空元组作为 `layer.shared`。
+
+```python
+from deep_ep_experimental.megamoe import SymmBuffer, fp4_fp4_mega_moe, fp8_fp4_mega_moe
+
+owner = SymmBuffer.mixed_ll(
+    group, num_experts=384, num_max_tokens_per_rank=1024,
+    num_topk=6, hidden=5120, intermediate_hidden=2304, ranks_per_node=8,
+)
+try:
+    for bs in (32, 64, 128, 256, 512, 1024):
+        owner.prepare(bs)
+    for layer in layers:
+        view = getattr(owner, layer.mode)  # "a8w4", "a4w4" or "a8w8"
+        layer.stage_inputs(view)
+        view.validate_inputs(layer.y.shape[0])  # 调试时集体验证，计时前移出热路径
+        forward = fp4_fp4_mega_moe if layer.mode == "a4w4" else fp8_fp4_mega_moe
+        forward(layer.y, *layer.routed, view, *layer.shared)
+finally:
+    owner.destroy()
+```
+
+A8W4 默认沿用独立前向的 GMM2 后乘权。如需改为中间量化前乘权，在创建时指定 `a8w4_route_weight_before_quant=True`，并使用对应的参考结果。A4W4 固定量化前乘权，A8W8 固定量化后在归并时乘权。各 rank 必须按相同顺序准备和提交相同精度、相同批量的调用。仅支持串行即时执行。请勿替换已注册视图、并发覆盖输入或单独销毁某个视图。在关闭 HCCL 组前由所有 rank 统一调用 `owner.destroy()`。
+
+```bash
+# 离线查看层间切换计划
+python experiments/megamoe/scripts/run_flash_ep64.py --mode mixed --plan
+
+# 在 Linux 控制机运行 E384、E448 的八机回归
+python experiments/megamoe/scripts/run_flash_ep64.py --mode mixed --hosts-file "$HOSTS_FILE"
+```
+
+[设备检查](python/deep_ep_experimental/megamoe/mixed_check.py)先用各精度独立运行六档批量，保存 18 份对照结果。随后在同一进程组中连续提交 A8W4 → A4W4 → A8W8 → A4W4 → A8W4 → A8W8 → A8W4，每组七层之间不插入主机读回。每种专家配置运行 252 次交替前向，六种有向切换各覆盖 36 次。验证 BF16 输出逐位一致、专家接收数量及执行路径，并检查窗口及计划在切换期间保持不变。结果写入 `benchmark-runs/flash_ep64_mixed_<编号>.json`。此检查关注切换一致性，独立的 CPU 参考精度测试仍用 `--mode accuracy`。
 
 ### BF16 多机测试
 
@@ -350,7 +513,7 @@ torchrun --nnodes=2 --nproc-per-node=8 --node-rank="$NODE_RANK" \
 
 ## 4. 测试与验证范围
 
-组件 [tests/](tests/) 下的公共回归覆盖 Python 接口、运行时生命周期、wheel 和跨 rank 计时统计。W4A8 与 BF16 的专项用例分别位于 [tests/w4a8/](tests/w4a8/) 和 [tests/bf16/](tests/bf16/)。以下 pytest 命令运行 CPU 回归，不启动 NPU kernel。在仓库根目录运行：
+组件 [tests/](tests/) 下的公共回归覆盖 Python 接口、运行时生命周期、wheel 和跨 rank 计时统计。专项用例分别位于 [tests/w4a8/](tests/w4a8/)、[tests/w4a4/](tests/w4a4/) 和 [tests/bf16/](tests/bf16/)。以下 pytest 命令运行 CPU 回归，不启动 NPU kernel。请使用 Linux、Python 3.11 和匹配的 PyTorch 环境，保留根目录开发依赖指定的 NumPy 版本。在仓库根目录运行：
 
 ```bash
 python -m pip install -r experiments/megamoe/tests/requirements.txt
@@ -360,14 +523,15 @@ python -m pytest experiments/megamoe/tests -q
 | 设备验证路径 | 精度对照 | 性能和打点 |
 | --- | --- | --- |
 | W4A8 推理 | 同输入的 CPU Golden，对比全量输出和专家计数，包含配置的共享专家 | profiler 统计前向 kernel 耗时；Timer 单独采集 |
-| W8A8 推理 | W4A8 批量脚本只覆盖 FP4 权重，W8A8 需使用 FP8 权重单独验证 | 当前量化 Timer 仅支持 W4A8 |
+| EP64 A4W4 推理 | 分别量化 FP4 和 FP8 输入，核对路由、共享专家及合并输出 | 完整前向内核，关闭内部 Timer |
+| W8A8 推理 | 量化批量脚本只覆盖路由 FP4 权重，W8A8 需使用 FP8 权重单独验证 | 当前量化 Timer 仅支持 W4A8 |
 | BF16 推理 | CPU FP64 真值和设备小算子，对比后乘权的 Y 和专家计数 | 连续下发前向，统计稳态耗时 |
 | BF16 训练 | CPU FP64 真值和设备小算子，检查 Y、专家计数、dX、dP、dW1、dW2 | 分别测前向、反向和完整前反向，可单独采集训练 Timer |
 
 Ascend950 设备验证按配置分别记录：
 
 - 构建安装检查基础包与 MegaMoE wheel，以及 MegaMoE 启用时 Timer 开、关两种构建。
-- 精度覆盖各路径支持的输入类型、路由分布、接收容量边界和多次调用；共享专家用例只在 W4A8 下运行。
+- 精度覆盖各路径支持的输入类型、路由分布、接收容量边界和多次调用；共享专家用例涵盖 W4A8 和 EP64 A4W4。
 - 生命周期检查同一 buffer 切换 B、多流使用、初始化与销毁，以及多机长时间运行。
 - 各 EP 规模分别核验。性能对照固定输入、软件版本和计时范围，分别记录各测试入口的性能指标。
 
@@ -396,6 +560,8 @@ python -m deep_ep_experimental.megamoe.timer /实际结果目录/bs_96/bs_96/tim
 <a name="bf16测试"></a>
 
 ### BF16 测试
+
+[用例清单](tests/bf16/cases.json)有 39 个独立用例。`model` 与 `priority` 都选择 Flash、Pro、GLM 各 4 个缩减专家数的模型规格。另有 18 个类型和保存模式用例、6 个 Gather 边界用例、3 个 Kimi K3 SiTU-GLU 激活专项。可从根目录运行 `python experiments/megamoe/tests/bf16/test_mega_moe.py --suite all --list-cases` 核对清单。
 
 以下单机八卡示例覆盖训练前向和反向，TopK weight 为 FP32，Gate/Up 保存为 BF16，SwiGLU 不截断。多机使用[同一入口](#bf16-多机测试)。 输入生成、CPU FP64 真值、设备小算子参考和精度评价都在同一测试入口。使用 `--help` 可查看精度、性能和 Timer 参数。
 

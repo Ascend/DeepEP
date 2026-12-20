@@ -139,6 +139,11 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
         const uint64_t gmm1_tasks_per_m_group =
             CeilDiv<uint64_t>(t.hiddenDim / MegaMoeImpl::ACTIVATION_N_HALF, MegaMoeImpl::GMM1_FUSED_TILE_N);
         t.mGroupsPerWave = MegaMoeImpl::WaveGroups(p.aic, gmm1_tasks_per_m_group, 1U, 2U, false);
+        // Keep complete expert rows in a wave on short shared Pro inputs.
+        if (shared_experts == 1 && h == 7168 && hidden_dim == 6144 && topk == 6 && local_experts == 6 && world == 64 &&
+            p.aic == 32U) {
+            t.mGroupsPerWave = 4U;
+        }
     } else {
         // 大 batch 和 A8W8 的预算包括 GMM2 的最低任务量约束。
         const uint64_t gmm1_tiles = CeilDiv<uint64_t>(t.hiddenDim, 256U);

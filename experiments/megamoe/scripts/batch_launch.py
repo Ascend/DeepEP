@@ -10,7 +10,7 @@ import ipaddress
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import signal
@@ -44,9 +44,11 @@ def parse_args(argv=None):
     parser.add_argument("--shared-code", type=Path, default=Path(os.environ.get("SHARED_CODE", ROOT)))
     parser.add_argument("--config", default="deepseek_v4_pro")
     parser.add_argument("--bs-values", default=os.environ.get("BS_VALUES"))
+    parser.add_argument("--numerics", choices=("legacy", "deepgemm-a4w4"), help="Override model numerics")
+    parser.add_argument("--verify-flash", action="store_true", help="Reject a fallback from the requested EP64 kernel")
     parser.add_argument("--input", choices=("fp8", "bf16"), default="fp8")
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
-    parser.add_argument("--mode", choices=("perf", "accuracy"), default="perf")
+    parser.add_argument("--mode", choices=("perf", "accuracy", "mixed"), default="perf")
     parser.add_argument("--no-timer", action="store_true", help="Disable timer collection and parsing")
     timer_parse = parser.add_mutually_exclusive_group()
     timer_parse.add_argument(
@@ -80,6 +82,10 @@ def make_plan(args):
     if not config_path.is_file():
         config_path = root / "experiments/megamoe/python/deep_ep_experimental/megamoe/configs" / (args.config + ".json")
     config = json.loads(config_path.read_text(encoding="utf-8"))
+    if args.numerics is not None:
+        config["numerics"] = args.numerics
+    if args.verify_flash:
+        config["verify_flash"] = True
     if args.bs_values is not None:
         config["bs_values"] = [int(value) for value in args.bs_values.split(",")]
     batches = config["bs_values"]
@@ -89,6 +95,22 @@ def make_plan(args):
         or any(type(b) is not int or not 0 < b <= 65536 for b in batches)
     ):
         raise ValueError("BS values must be distinct integers in [1,65536]")
+    a4 = config.get("numerics") == "deepgemm-a4w4"
+    if args.mode == "mixed" and (args.input != "fp8" or not args.no_timer or args.routing == "skewed" or a4):
+        raise ValueError("Mixed EP64 uses all precisions with --input fp8 --no-timer and balanced or random routing")
+    if a4 or config.get("verify_flash") or args.mode == "mixed":
+        model = config["model"]
+        if (
+            args.ep_size != 64
+            or model["num_experts"] not in (384, 448)
+            or max(batches) > 1024
+            or (model["hidden"], model["intermediate_hidden"], model["num_topk"], model["num_shared_experts"])
+            != (5120, 2304, 6, 1)
+            or config.get("shared_weight_bits", 8) != 8
+        ):
+            raise ValueError("Expected Flash EP64 E384/448 S1 with batches in [1,1024]")
+        if a4 and (args.input != "fp8" or not args.no_timer):
+            raise ValueError("Use --input fp8 --no-timer for prequantized A4W4")
     if config["model"]["num_experts"] % args.ep_size:
         raise ValueError("Global experts must divide EP size")
     if (
@@ -110,7 +132,7 @@ def make_plan(args):
     if missing:
         raise ValueError("Set remote environment explicitly: " + ", ".join(missing))
     for name in ("CONDA_BASE", "ASCEND_ENV"):
-        if not Path(environment[name]).is_absolute():
+        if not PurePosixPath(environment[name]).is_absolute():
             raise ValueError(f"{name} must be an absolute path on each remote host")
     wheel = str(args.wheel.resolve(strict=True)) if args.wheel else None
     return dict(
@@ -140,10 +162,10 @@ def remote_script(plan, run_dir, rank, stage, bs=None):
     q = shlex.quote
     command = '"$PYTHON" -I ' + shlex.join(
         [
-            str(Path(plan["root"]) / "experiments/megamoe/scripts/batch_node.py"),
+            (Path(plan["root"]) / "experiments/megamoe/scripts/batch_node.py").as_posix(),
             stage,
             "--run-dir",
-            str(run_dir),
+            run_dir.as_posix(),
             "--node-rank",
             str(rank),
         ]
@@ -279,6 +301,11 @@ def summarize(run_dir, batches, world):
             f"rounds={rounds}/{recorded_rounds} (last ceil(iters/2)) "
             f"kernel-Duration rank-min-mean timer=off"
         )
+        if "rank_max_p50_us" in report:
+            lines.append(
+                f"  all {recorded_rounds} rounds rank-max P50/P95/P99="
+                f"{report['rank_max_p50_us']:.3f}/{report['rank_max_p95_us']:.3f}/{report['rank_max_p99_us']:.3f}us"
+            )
         breakdown = run_dir / f"bs_{bs}/bs_{bs}/timer/timer_breakdown.txt"
         if breakdown.exists():
             lines.append(breakdown.read_text(encoding="utf-8").rstrip())
@@ -399,6 +426,26 @@ def verify_nodes(run_dir, plan, stage):
             raise RuntimeError("Installed Torch/torch_npu differs from wheel build environment")
 
 
+def validate_mixed(result, plan):
+    config = plan["config"]
+    modes = ("a8w4", "a4w4", "a8w8")
+    expected = {f"{a}->{b}" for a in modes for b in modes if a != b}
+    transitions = result.get("transitions", {})
+    if (
+        result.get("passed") is not True
+        or result.get("bitwise_equal") is not True
+        or result.get("ranks") != 64
+        or result.get("experts") != config["model"]["num_experts"]
+        or result.get("bs") != config["bs_values"]
+        or result.get("routing") != plan["routing"]
+        or result.get("isolated_cases") != 3 * len(config["bs_values"])
+        or result.get("mixed_forwards") != 42 * len(config["bs_values"])
+        or set(transitions) != expected
+        or any(count != 6 * len(config["bs_values"]) for count in transitions.values())
+    ):
+        raise RuntimeError("Incomplete or invalid mixed EP64 layer report")
+
+
 def main(argv=None):
     args = parse_args(argv)
     plan = make_plan(args)
@@ -437,7 +484,12 @@ def main(argv=None):
             call("install", ranks=[rank])
         call("verify")
         verify_nodes(run_dir, plan, "verify")
-        if not args.prepare_only:
+        if not args.prepare_only and plan["mode"] == "mixed":
+            # One process group for the entire sequence, including BS changes.
+            call("run")
+            result = json.loads((run_dir / "mixed.json").read_text(encoding="utf-8"))
+            validate_mixed(result, plan)
+        elif not args.prepare_only:
             completed = []
             for bs in plan["config"]["bs_values"]:
                 try:
@@ -458,6 +510,7 @@ def main(argv=None):
                 print("[TIMER] Parsing master ranks 0-7 automatically; per-rank JSON only, no global merge", flush=True)
                 call("parse", ranks=[0])
         print(f"[DONE] {'prepared' if args.prepare_only else 'all nodes completed'}: {run_dir}", flush=True)
+    return run_dir
 
 
 def interrupt(*_):

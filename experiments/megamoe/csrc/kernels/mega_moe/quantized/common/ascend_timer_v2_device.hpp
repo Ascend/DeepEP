@@ -222,11 +222,37 @@ public:
         }
     }
 
+    // Record branches at their use sites, including both sides of fallbacks.
+    // One word per core in the existing wave-ID padding, flushed only at exit.
+    enum Path : uint32_t {
+        TaggedRoute = 1U << 0,
+        PlainRoute = 1U << 1,
+        DirectInput = 1U << 2,
+        CopiedInput = 1U << 3,
+        GroupedGmm1 = 1U << 4,
+        ScalarGmm1 = 1U << 5,
+        GroupedActivation = 1U << 6,
+        ScalarActivation = 1U << 7,
+        ResidentPrefix = 1U << 8,
+        GlobalCounts = 1U << 9,
+    };
+
+    __aicore__ inline void RecordPath(uint32_t bits)
+    {
+#ifdef DEEPEP_MEGAMOE_TIMER
+        paths_ |= bits;
+#endif
+    }
+
     __aicore__ inline void FlushDynamicCounts()
     {
         if (!Enabled()) {
             return;
         }
+#ifdef DEEPEP_MEGAMOE_TIMER
+        static_assert(OptimizedAscendTimer::N_TIMING_ITEM_PER_CORE < OptimizedAscendTimer::WAVE_ID_PER_CORE_ALIGN);
+        WriteWave(OptimizedAscendTimer::WAVE_ID_PER_CORE_ALIGN - 1, paths_);
+#endif
         for (int typeId = 0; typeId < OptimizedAscendTimer::DYNAMIC_TYPE_COUNT; ++typeId) {
             int32_t index = OptimizedAscendTimer::N_TIMING_COUNTER +
                             coreId_ * OptimizedAscendTimer::DYNAMIC_ITER_PER_CORE_ALIGN + typeId;
@@ -235,6 +261,9 @@ public:
     }
 
 private:
+#ifdef DEEPEP_MEGAMOE_TIMER
+    uint32_t paths_ = 0U;  // bits 16..31 hold the number of shared activation writers on AIC.
+#endif
     GM_ADDR timerAddr_ = nullptr;
     int coreId_ = -1;
     int64_t waveId_ = OptimizedAscendTimer::NO_WAVE;

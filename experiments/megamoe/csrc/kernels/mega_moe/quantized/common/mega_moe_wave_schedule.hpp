@@ -51,8 +51,10 @@ MEGAMOE_WAVE_INLINE constexpr bool HasWaveCapacity(const ExpertTokenPosition& po
 // 前置条件：position 在该专家有效范围内，used <= target，TileM > 0。
 // 一个 slice 不跨专家；尾片不足 TileM 也占一个 M-group，不与下一专家合并。
 template <uint32_t TileM>
-MEGAMOE_WAVE_INLINE uint32_t AdvanceExpertTokenPositionInWave(uint32_t expertTokenCount, uint32_t waveMGroupTarget,
-                                                              uint32_t& waveMGroupCount, ExpertTokenPosition& position)
+MEGAMOE_WAVE_INLINE constexpr uint32_t AdvanceExpertTokenPositionInWave(uint32_t expertTokenCount,
+                                                                        uint32_t waveMGroupTarget,
+                                                                        uint32_t& waveMGroupCount,
+                                                                        ExpertTokenPosition& position)
 {
     static_assert(TileM > 0U);
     const uint32_t remainingRows = expertTokenCount - position.tokenIndexInExpert;
@@ -66,6 +68,29 @@ MEGAMOE_WAVE_INLINE uint32_t AdvanceExpertTokenPositionInWave(uint32_t expertTok
         position.tokenIndexInExpert = 0U;
     }
     return rows;
+}
+
+// The last source in each expert row gives its cumulative end. Match the
+// GM table's output cap even after splitting an expert across several waves.
+template <uint32_t TileM, typename ReadPrefix>
+MEGAMOE_WAVE_INLINE constexpr ExpertTokenRange PlanPrefixRange(uint32_t experts, uint32_t world, uint32_t limit,
+                                                               uint32_t capacity, uint32_t& used,
+                                                               ExpertTokenPosition pos, ReadPrefix readPrefix)
+{
+    while (pos.expertIdx < experts && used < capacity) {
+        const uint32_t last = (pos.expertIdx + 1U) * world - 1U;
+        const uint32_t rawEnd = static_cast<uint32_t>(readPrefix(last));
+        const uint32_t end = rawEnd < limit ? rawEnd : limit;
+        if (end > pos.globalTokenIndex) {
+            const auto begin = pos;
+            const uint32_t rows = end - pos.globalTokenIndex + pos.tokenIndexInExpert;
+            AdvanceExpertTokenPositionInWave<TileM>(rows, capacity, used, pos);
+            return {begin, pos};
+        }
+        ++pos.expertIdx;
+        pos.tokenIndexInExpert = 0U;
+    }
+    return {pos, pos};
 }
 
 // 先保存当前 slice 的身份，再推进下一任务游标；专家尾片也独占一个 M-group。

@@ -31,7 +31,23 @@ def buffer(monkeypatch):
         def prepare(self, *args):
             self.spec = args
 
-        def forward(self, out, x, ids, p, w1, w2, capacity, limit, mode, capture_timer, save_dispatched_x=True):
+        def forward(
+            self,
+            out,
+            x,
+            ids,
+            p,
+            w1,
+            w2,
+            capacity,
+            limit,
+            mode,
+            capture_timer,
+            save_dispatched_x=True,
+            activation="swiglu",
+            beta2=0.0,
+        ):
+            assert (activation, beta2) == self.spec[-2:]
             calls.append((p.dtype, mode, self.before, limit))
             out.copy_(x)
             return SimpleNamespace(
@@ -42,8 +58,24 @@ def buffer(monkeypatch):
                 timer=torch.zeros(1, dtype=torch.int64) if capture_timer else torch.Tensor(),
             )
 
-        def backward(self, dy, p, w1, w2, counts, saved, dispatch, capacity, limit, mode, capture_timer):
-            assert mode == self.spec[-2]
+        def backward(
+            self,
+            dy,
+            p,
+            w1,
+            w2,
+            counts,
+            saved,
+            dispatch,
+            capacity,
+            limit,
+            mode,
+            capture_timer,
+            activation="swiglu",
+            beta2=0.0,
+        ):
+            assert (activation, beta2) == self.spec[-2:]
+            assert mode == self.spec[-4]
             return SimpleNamespace(
                 dx=dy,
                 dtopk_weights=torch.full_like(p, 2),
@@ -259,7 +291,7 @@ def test_inference_is_postweighted_and_rejects_requested_gradient(buffer):
     x, p, w1, w2 = inputs(b, grad=False)
     b.gmm1_save_type = "mxfp8"
     b._prepare(3)
-    assert plans[0].spec[-2] == "none"
+    assert plans[0].spec[-4] == "none"
     y = call(b, w1, w2)
     assert len(plans) == 1
     assert calls[-1][1:3] == ("none", False) and not y.requires_grad
