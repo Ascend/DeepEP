@@ -142,7 +142,14 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     const optimized::WorkspaceInfo layout(nullptr, &t);
     SetSendMaskConfigs(t, layout.flagResetElementCount, platform.ub);
     quantized_buffers::SetUnpermuteConfigs<MegaMoeOptimized::MegaMoeUnpermuteBufferConfig>(t, platform.ub);
-    return {std::move(tiling), layout.workspaceSize};
+    int64_t bytes = layout.workspaceSize;
+    if (t.nativeLl) {
+        // The last incomplete M panel of each expert owns a full slot.
+        const int64_t panels = CeilDiv(static_cast<int64_t>(t.maxOutputSize), int64_t{256}) + local_experts;
+        const int64_t row = (is_a4w4 ? 3712 : 7424) + 160 + 72 + 10240 + 8;
+        bytes = (16LL << 20) + panels * 256 * row;
+    }
+    return {std::move(tiling), bytes};
 }
 
 int64_t OptimizedBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,

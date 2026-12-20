@@ -79,7 +79,7 @@ __simd_callee__ inline void SmoothMxLane(vector_float& x, float limit, vector_bo
     asc_select(x, z, cubic, regular);
 }
 
-template <bool ApplyRouteWeight, bool PackedFp4 = false, bool Smooth = false>
+template <bool ApplyRouteWeight, bool PackedFp4 = false, bool Smooth = false, bool PanelLayout = false>
 __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __ubuf__ bfloat16_t* upInput,
                                              __ubuf__ uint8_t* output, __ubuf__ int16_t* scales,
                                              __ubuf__ float* routeWeights, uint32_t rows, uint32_t columns,
@@ -95,18 +95,29 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
     asc_add_scalar(highGroup, reinterpret_cast<vector_uint32_t&>(arange), 32, groupMask);
     asc_duplicate_scalar(exponentMask, 0x7f800000u);
     asc_duplicate_scalar(invBias, 0x7f000000u);
+    // The native LL FP4 consumer receives one 128-column panel per VF.
+    // Keep the row traversal static even when the VF call is not inlined.
+    constexpr bool FixedPanel = PanelLayout && PackedFp4;
+    const uint32_t rowWidth = FixedPanel ? 128U : columns;
     for (uint32_t row = 0; row < rows; ++row) {
         vector_float routeWeight;
-        if constexpr (ApplyRouteWeight) {
-            auto pointer = routeWeights + row * META_INFO_SIZE + WEIGHT_INDEX;
+        if constexpr (ApplyRouteWeight && FixedPanel) {
+            asc_loadalign_brc_postupdate(routeWeight, routeWeights, 1);
+        } else if constexpr (ApplyRouteWeight) {
+            auto pointer = routeWeights + (PanelLayout ? row : row * META_INFO_SIZE + WEIGHT_INDEX);
             asc_loadalign_brc_postupdate(routeWeight, pointer, 1);
         }
-        for (uint32_t col = 0; col < columns; col += 128U) {
+        for (uint32_t col = 0; col < rowWidth; col += 128U) {
             vector_bfloat16_t gateBf16, upBf16;
             vector_float gate[2], up[2], value[2];
             vector_uint32_t codes[2];
-            asc_loadalign(gateBf16, gateInput + row * inputStride + col);
-            asc_loadalign(upBf16, upInput + row * inputStride + col);
+            if constexpr (FixedPanel) {
+                asc_loadalign_postupdate(gateBf16, gateInput, 256);
+                asc_loadalign_postupdate(upBf16, upInput, 256);
+            } else {
+                asc_loadalign(gateBf16, gateInput + row * inputStride + col);
+                asc_loadalign(upBf16, upInput + row * inputStride + col);
+            }
             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(gate[0]), reinterpret_cast<vector_bfloat16_t&>(gate[1]),
                       zero, gateBf16);
             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(up[0]), reinterpret_cast<vector_bfloat16_t&>(up[1]), zero,
@@ -159,8 +170,10 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
                 vector_uint8_t packed, unused;
                 asc_intlv(packed, unused, reinterpret_cast<vector_uint8_t&>(bits[0]),
                           reinterpret_cast<vector_uint8_t&>(bits[1]));
-                asc_storealign_1st(scales + row * (outputStride / 64U) + col / 64U + pair,
-                                   reinterpret_cast<vector_int16_t&>(packed), 0);
+                // The LL projection consumes the pair plane directly in L1.
+                const uint32_t index = PanelLayout ? pair * 128U + row :
+                    row * (outputStride / 64U) + col / 64U + pair;
+                asc_storealign_1st(scales + index, reinterpret_cast<vector_int16_t&>(packed), 0);
             }
             if constexpr (PackedFp4) {
                 // One contiguous 64-byte store for 128 columns. The low nibble
@@ -169,7 +182,7 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
                 asc_deintlv(even, odd, codes[0], codes[1]);
                 asc_shiftleft_scalar(odd, odd, 4, pairMask);
                 asc_or(even, even, odd, pairMask);
-                auto dst = output + (row * outputStride + col) / 2U;
+                auto dst = output + (FixedPanel ? row * 64U : (row * outputStride + col) / 2U);
                 asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(dst), even, pairMask);
             }
         }

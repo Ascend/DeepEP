@@ -85,6 +85,10 @@ endif()
 file(GLOB_RECURSE megamoe_headers CONFIGURE_DEPENDS
     "csrc/kernels/mega_moe/*.hpp" "csrc/*.hpp" "${PROJECT_SOURCE_DIR}/csrc/kernels/common/*.hpp")
 list(FILTER megamoe_headers EXCLUDE REGEX "csrc/kernels/mega_moe_urma/|csrc/kernels/mega_moe_common/")
+# Dedicated panel helpers do not participate in generic or training entries.
+file(GLOB_RECURSE native_panel_headers CONFIGURE_DEPENDS
+    "csrc/kernels/mega_moe/quantized/ll/*.hpp")
+list(REMOVE_ITEM megamoe_headers ${native_panel_headers})
 set(megamoe_objects)
 list(APPEND megamoe_headers
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_urma/common/mega_moe_transport.hpp"
@@ -107,6 +111,7 @@ list(APPEND megamoe_objects "${optimized_object}")
 
 # Shape specializations share the source and device flags with the standard
 # Wave entry, but can be built in parallel on a release builder.
+set(ll_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/quantized/ll/entry.cpp")
 foreach(packed IN ITEMS 0 1)
     foreach(experts IN ITEMS 6 7)
         set(ll_object "${CMAKE_CURRENT_BINARY_DIR}/wave_ll_${packed}_${experts}.o")
@@ -115,8 +120,8 @@ foreach(packed IN ITEMS 0 1)
                 --cce-disable-vf-stack-reserved-ubuf -mllvm -enable-hiipu-vf-loop-unroll
                 -mllvm -cce-aicore-dcpreload-args=false
                 -DDEEPEP_LL_LOCAL=${experts} -DDEEPEP_LL_PACKED=${packed}
-                -c "${optimized_entry}" -o "${ll_object}"
-            DEPENDS "${optimized_entry}" ${megamoe_headers} VERBATIM)
+                -c "${ll_entry}" -o "${ll_object}"
+            DEPENDS "${ll_entry}" ${native_panel_headers} ${megamoe_headers} VERBATIM)
         list(APPEND megamoe_objects "${ll_object}")
     endforeach()
 endforeach()

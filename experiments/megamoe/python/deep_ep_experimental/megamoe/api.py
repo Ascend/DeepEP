@@ -949,6 +949,7 @@ class SymmBuffer:
             self._runtime.close()
         self._shared_workspace = None
         self._mte_context = None
+        self._ll_panels = None
         self.x = self.x_sf = self.x_fp4 = self.x_fp4_sf = self.topk_idx = self.topk_weights = None
 
     def __del__(self):
@@ -1732,6 +1733,12 @@ def _run(
                     native_args = (use_optimized, activation_clamp, routed_table, shared_table)
                 elif use_optimized or activation_clamp is not None:
                     native_args = (use_optimized, activation_clamp)
+                if ll:
+                    from .ll_weights import streams
+
+                    if routed_table is not None or shared_table is not None or (not native_a4 and not tiled):
+                        raise ValueError("LL requires a direct prepared weight pair")
+                    (w1, w2, s1, s2), call_shared = streams(b, (w1, w2, s1, s2), call_shared, native_a4, capturing)
                 result = b._plan.forward(
                     data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *call_shared, out, *native_args,
                     **({"rms_weight": rms_weight, "rms_eps": rms_eps, "soft_clamp": soft_clamp}

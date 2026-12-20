@@ -102,6 +102,12 @@ public:
         ResolveClos(name, context_);
         DirectUrmaContext::CheckAcl(aclrtMemset(reinterpret_cast<void*>(base), bytes, 0, Layout::Results),
                                     "clear LL directory and completion words");
+        // The first invocation can use either result bank. A finite BF16
+        // segment replaces its reserved marker when its transfer completes.
+        constexpr auto bankBytes = 2U * Layout::BankBytes;
+        DirectUrmaContext::CheckAcl(
+            aclrtMemset(reinterpret_cast<void*>(base + Layout::Results), bankBytes, 0xff, bankBytes),
+            "initialize LL receive banks");
         try {
             context_.RegisterEndpoints(base, bytes, fp4 ? "mw4" : "mw8");
         } catch (...) {
