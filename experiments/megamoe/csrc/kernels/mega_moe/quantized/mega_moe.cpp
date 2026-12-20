@@ -6,9 +6,10 @@
 #include "version/asc_devkit_version.h"
 #endif
 #include "basic_api/kernel_basic_intf.h"
+#include "shmem.h"
 #include "mega_moe_optimized_launch.hpp"
 #include "mega_moe_tiling.hpp"
-#include "common/mega_moe_constants.hpp"
+#include "common/mega_moe_schedule_policy.hpp"
 #include "common/mega_moe_aiv1_ub_layout.hpp"
 #include "common/aiv1_async_events.hpp"
 #include <stdexcept>
@@ -23,7 +24,7 @@ using namespace AscendC;
 // Explicit types replace asc_opc dtype/format/tiling-key specialisation.
 // A8W4's existing matmul prologue continues to interpret weights as NZ/C0_32.
 // Batch scheduling preserves the old ACL schemMode=1 cross-core contract.
-template <bool IsA8W4, bool FuseGateUp = false>
+template <bool IsA8W4, bool FuseGateUp = false, bool LocalEpoch = false>
 __schedmode__(1) __global__
     __mix__(1, 2) void mega_moe_optimized_kernel(GM_ADDR context, GM_ADDR x, GM_ADDR x_scales, GM_ADDR topk_ids,
                                                  GM_ADDR topk_weights, GM_ADDR weight1, GM_ADDR weight2,
@@ -44,7 +45,7 @@ __schedmode__(1) __global__
                 shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
                 workspace, &tiling, nullptr, timer);
         op.SetComputeReplay(compute_replay);
-        op.Process();
+        op.template Process<LocalEpoch>();
     } else {
         MegaMoeOptimizedImpl::MegaMoeA8W8Wave<bfloat16_t, bfloat16_t, float, fp8_e4m3fn_t, kDispatchE4M3> op;
         op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
@@ -73,9 +74,9 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
         const auto resident = MegaMoeOptimizedImpl::MakeAiv1ResidentUbLayout(
             tiling.h, tiling.epWorldSize, tiling.moeExpertPerRank, config.routeItemsPerBatch, config.bufferCount,
             config.copyBufferBytes, slots);
-        // 共享/路由激活使用同一64KiB credit；通信区容量错误在发射NPU前报告。
+        // 共享和路由激活复用同一片缓冲区；通信区容量错误在发射NPU前报告。
         if (!resident.valid || config.bufferCount > MegaMoeOptimizedImpl::Aiv1AsyncEvents::DispatchSlots ||
-            resident.end > ub_bytes || resident.end > 256U * 1024U) {
+            resident.end > ub_bytes || resident.end > Aiv1ResidentUbLayout::MaxBytes) {
             throw std::invalid_argument("AIV1 resident UB unsupported: BS=" + std::to_string(tiling.bs) +
                                         " H=" + std::to_string(tiling.h) + " EP=" + std::to_string(tiling.epWorldSize) +
                                         " local_experts=" + std::to_string(tiling.moeExpertPerRank) +
@@ -83,9 +84,14 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
                                         std::to_string(resident.end) + " available=" + std::to_string(ub_bytes));
         }
     }
-    // 只按权重类型派发；A8W4的BS差异由公共Wave策略处理。
-    if (is_a8w4) {
-        // 所有合法BS均使用配对权重；与host两轮Wave预算、Python权重选择一致。
+    // Decode publishes input readiness in the expert counts. Specialize
+    // only when the shape and the protocol agree across the entire group.
+    if (is_a8w4 && !compute_replay && MegaMoeOptimizedImpl::FlashDecode(&tiling)) {
+        mega_moe_optimized_kernel<true, true, true><<<block_dim, ub_bytes, stream>>>(
+            context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
+            shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
+            workspace, timer, tiling, ffts_addr, compute_replay);
+    } else if (is_a8w4) {
         mega_moe_optimized_kernel<true, true><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
             shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,

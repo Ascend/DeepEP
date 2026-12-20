@@ -12,6 +12,8 @@
 #include <acl/acl.h>
 #include "check.hpp"
 #include "kernels/mega_moe/quantized/mega_moe_optimized_tiling.hpp"
+#include "kernels/mega_moe/quantized/common/aiv1_async_events.hpp"
+#include "kernels/mega_moe/quantized/common/mega_moe_aiv1_ub_layout.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_schedule_policy.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_workspace.hpp"
@@ -91,6 +93,15 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     t.variableTokenCounts = variable_token_counts ? 1U : 0U;
     t.dispatchBufferConfig = quantized_buffers::DispatchConfig<MegaMoeOptimized::MegaMoeDispatchBufferConfig>(
         t, DispatchCopyBytes(t), platform.ub);
+    if (is_a8w4) {
+        auto& dispatch = t.dispatchBufferConfig;
+        const auto capacity =
+            optimized::FitAiv1Dispatch(h, world, local_experts, dispatch.routeItemsPerBatch, dispatch.bufferCount,
+                                       dispatch.copyBufferBytes, optimized::Aiv1AsyncEvents::CombineSlots, platform.ub);
+        dispatch.routeItemsPerBatch = static_cast<int32_t>(capacity.routeItems);
+        dispatch.routeBatchCount = static_cast<int32_t>(CeilDiv(max_tokens, capacity.routeItems));
+        dispatch.bufferCount = static_cast<int32_t>(capacity.slots);
+    }
     const optimized::WorkspaceInfo layout(nullptr, &t);
     SetSendMaskConfigs(t, layout.flagResetElementCount, platform.ub);
     quantized_buffers::SetUnpermuteConfigs<MegaMoeOptimized::MegaMoeUnpermuteBufferConfig>(t, platform.ub);
@@ -101,6 +112,11 @@ int64_t OptimizedBufferSize(int64_t world, int64_t experts, int64_t tokens, int6
 {
     const optimized::PeermemSizeParams params{tokens, topk, hidden, experts, world, 2, 1, true};
     return AlignUp<int64_t>(optimized::EXCEPTION_DUMP_REGION_SIZE + optimized::CalcPeermemLeastSize(params), 2LL << 20);
+}
+
+bool Plan::flash_ep64() const
+{
+    return optimized_tiling_ && !compute_replay_ && optimized::IsFlashEp64(optimized_tiling_.get());
 }
 
 void Plan::enable_compute_replay()

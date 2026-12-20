@@ -68,6 +68,10 @@ LL ST 不直接输出逻辑带宽，也不测量完整专家计算。不得将�
 
 `bandwidth_gbps = effective_bytes / (mean_rank_max_us * 1000)`，使用十进制 GB/s。这不是物理链路带宽、单 rank 带宽或互联利用率。全无效路由可以有零有效字节，但耗时样本仍须为正有限值。
 
+## Flash EP64 量化前向
+
+[标准回归](../experiments/megamoe/README.md#flash-ep64)逐个规格预热 10 轮、正式测量 30 轮，关闭内部打点，统计完整融合前向内核时延。每轮取 64 卡的最大值，对全部正式轮次排序，在零起始位置 `(N-1) × p` 线性插值，得到微秒级 `rank_max_p50_us`、`rank_max_p95_us`、`rank_max_p99_us`。30 轮的 P50 为第 15、16 个值的平均数。原有 `mean_us` 是后半段各轮最快卡的均值，比较前须核对统计字段、精度及执行路径。
+
 ## 比较与发布记录
 
 `require_native()` 首次成功调用时检查扩展文件并验证 native 模块，后续 Dispatch、Combine 等调用复用同一进程内的缓存，减少热路径上的文件系统查询。首次加载失败会保留错误并允许后续重试。更新 wheel 或 native 库后使用新进程；性能预热应覆盖首次加载。此缓存减少 Host 准备开销，前置 barrier 则用于对齐各 rank 的 kernel 启动，两者作用不同。

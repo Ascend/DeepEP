@@ -3,7 +3,7 @@
 
 """Small NumPy oracle; no custom operators and no communication implementation.
 
-Finite test data only. BF16/GMM output rounding and MXFP8 intermediate rounding
+Finite test data only. BF16/GMM output rounding and MXFP4/MXFP8 intermediate rounding
 are modeled; this is not a bitwise emulator of Cube accumulation or exp.
 """
 
@@ -59,6 +59,34 @@ def dequantize_input(codes, scales):
     return fp8_decode(codes) * np.repeat(scale, 32, axis=-1)
 
 
+def quantize_deepgemm(x, *, fp4=False):
+    """DeepGEMM MX activations. Keep FP32 after SwiGLU, with one E8M0 byte per 32 values."""
+    x = np.asarray(x, dtype=np.float32)
+    if x.ndim == 0 or not x.shape[-1] or x.shape[-1] % 32 or not np.isfinite(x).all():
+        raise ValueError("Finite inputs and K divisible by 32 are required")
+    blocks = x.reshape(*x.shape[:-1], x.shape[-1] // 32, 32)
+    peak = np.abs(blocks).max(axis=-1)
+    if not fp4:
+        # ceil_pow2(max(peak, 1e-4) / 448). Carry only for significands above 1.75.
+        bits = np.maximum(peak, np.float32(1e-4)).view(np.uint32)
+        exponent = ((bits + 0x001FFFFF) >> 23).astype(np.int32) - 8
+    else:
+        # MegaMHC input and routed SwiGLU use the rounded FP32 reciprocal product.
+        ratio = (peak * np.float32(1.0 / 7.25)).view(np.uint32)
+        exponent = np.where(ratio < 0x00800000, 0, (ratio + 0x007FFFFF) >> 23).astype(np.int32)
+    scaled = np.ldexp(blocks, (127 - exponent)[..., None]).reshape(x.shape)
+    scales = exponent.astype(np.uint8)
+    if not fp4:
+        return fp8_encode(scaled), scales
+    # E2M1 saturates at 6. At an exact midpoint choose the even code.
+    magnitude = np.abs(scaled)
+    cuts = np.array([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], dtype=np.float32)
+    code = np.searchsorted(cuts, magnitude).astype(np.uint8)
+    code += (magnitude == 0.75) | (magnitude == 1.75) | (magnitude == 3.5)
+    code |= np.signbit(scaled).astype(np.uint8) << 3
+    return code[..., ::2] | (code[..., 1::2] << 4), scales
+
+
 def unpack_weight(pair, *, weight_bits=4):
     packed, scales = pair
     packed = np.asarray(packed, dtype=np.uint8)
@@ -92,12 +120,31 @@ def make_weights(experts, hidden, intermediate, seed, *, weight_bits=4):
     return tuple(result)
 
 
-def expert_forward(x, w1, w2):
+def expert_forward(
+    x, w1, w2, *, route_weight=None, activation_clamp=None, route_weight_before_quant=False, routed_mode="a8w4"
+):
+    """Shared experts have no route weight and always use FP8 intermediate activations."""
+    if routed_mode not in ("a8w4", "a4w4") or (routed_mode == "a4w4" and not route_weight_before_quant):
+        raise ValueError("Expected A8W4 or native A4W4 with pre-quant routing")
     first = bf16(x @ w1.T)
     gate, up = np.split(first, 2, axis=-1)
-    activated = bf16(gate / (1 + np.exp(np.clip(-gate, -80, 80))) * up)
-    quantized = dequantize_input(*quantize_input(activated))
-    return bf16(quantized @ w2.T)
+    if activation_clamp is not None:
+        gate = np.minimum(gate, activation_clamp)
+        up = np.clip(up, -activation_clamp, activation_clamp)
+    activated = gate / (1 + np.exp(np.clip(-gate, -80, 80))) * up
+    if route_weight_before_quant:
+        if route_weight is not None:
+            activated *= route_weight[:, None]
+        if routed_mode == "a4w4" and route_weight is not None:
+            quantized = unpack_weight(quantize_deepgemm(activated, fp4=True))
+        else:
+            quantized = dequantize_input(*quantize_deepgemm(activated))
+    else:
+        quantized = dequantize_input(*quantize_input(activated))
+    result = bf16(quantized @ w2.T)
+    if route_weight is not None and not route_weight_before_quant:
+        result *= route_weight[:, None]
+    return result
 
 
 def local_reference(x, indices, weights, l1, l2, first_expert):

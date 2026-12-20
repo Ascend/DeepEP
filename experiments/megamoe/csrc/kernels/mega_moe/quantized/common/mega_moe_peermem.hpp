@@ -24,15 +24,12 @@
 #include "op_common/op_host/util/math_util.h"
 #endif
 #include "../mega_moe_tiling.hpp"
-#include "mega_moe_constants.hpp"
+#include "mega_moe_schedule_policy.hpp"
 
 namespace MegaMoeOptimizedImpl {
 
 // 窗口首部的跨卡同步区（rankSyncInWorld）字节数，数据区从此偏移起。
 constexpr int64_t PEERMEM_DATA_OFFSET = 1024 * 60LL;
-
-// 当前 MegaMoE 只支持 MTE；tiling 中保留字段以保持 ABI。
-constexpr int64_t TOPO_TYPE_MTE = 0U;  // mte
 
 // 每个 (localExpert, srcRank) 槽直接保存有序 topkIndex。
 // 同一 token 的 topK expert id 不重复，因此单专家从一张源卡最多接收 numMaxTokensPerRank 个 index。
@@ -208,7 +205,12 @@ struct PeermemInfo {
                                              static_cast<int64_t>(tilingData->epWorldSize));
         }
 
-        expertCountRecvPtr = base + offset;
+        // 64 x 64 bytes fit in the unused end of the sync reservation.
+        // Keep the same table for all launches of a wide buffer, including
+        // batches above 1024. A count from 64 launches ago can match the epoch.
+        constexpr int64_t wideOffset = PEERMEM_DATA_OFFSET - 64 * 16 * sizeof(uint32_t);
+        static_assert(RANK_SYNC_COUNTER_OFFSET_BYTES + 64U * RANK_SYNC_COUNTER_SLOT_BYTES <= wideOffset);
+        expertCountRecvPtr = base + (FlashWideCounts(tilingData) ? wideOffset : offset);
         if (UseDecodeRailRouting(tilingData)) {
             offset += CalcMteExpertCountRecvSize(tilingData->moeExpertPerRank, tilingData->epWorldSize);
             railTopkIdsRecvPtr = base + offset;

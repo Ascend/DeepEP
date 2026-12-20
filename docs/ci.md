@@ -122,6 +122,8 @@ Dispatch、Combine 与 MegaMoE 分别启动新进程。设备检查失败后仍�
 MegaMoE 在 quick 和 full 中均运行仓内 `smoke` 配置，使用 BF16 输入、每 rank 32 个 token、
 H1024、I256、8 个路由专家、top-k 2。测试对照 CPU Golden 检查全部 token、专家计数和重复调用的计数累加。
 
+八机 64 卡的 [Flash EP64 标准回归](../experiments/megamoe/README.md#flash-ep64) 需要单独运行。单机 `quick` 和 `full` 的结果仅覆盖上述 smoke，不能代替原生 A4W4、跨机通信和性能验证。
+
 需要单独验证资源和事件生命周期时，可手动为 `scripts/validate_package.py` 指定 `--runtime-ranks`。
 设备脚本从可信 CI checkout 启动，加载隔离环境里的已安装 wheel，工作目录在源码树之外。
 每个命令有超时，Linux subreaper 及进程组清理回收本作业的子进程。

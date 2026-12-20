@@ -20,6 +20,7 @@
 #include "tensor_api/tensor.h"
 #include "adv_api/reduce/reduce.h"
 #include "../common/mega_moe_gmm_common.hpp"
+#include "../common/mega_moe_route_tag.hpp"
 #include "../common/mega_moe_utils.hpp"
 #include "../../common/mega_moe_mxfp8_utils.hpp"
 #include "../../mc2_common/quantize_functions.hpp"
@@ -30,36 +31,23 @@ using namespace AscendC;
 
 namespace CombineImpl {
 
-// Combine 发送路由：dispatch 阶段写入 metaInfo 的 (目标rank, 原token行, topk槽) 三元组。
-struct CombineTokenRoute {
-    uint32_t dstRankId;
-    uint32_t tokenIdx;
-    uint32_t topkIdx;
-};
-
 __aicore__ inline CombineTokenRoute LoadCombineTokenRoute(const LocalTensor<int32_t>& metaInfoTensor,
-                                                          uint32_t recordIdx)
+                                                          uint32_t recordIdx, uint32_t topK)
 {
-    uint32_t recordBase = recordIdx * META_INFO_SIZE;
-    return {static_cast<uint32_t>(metaInfoTensor.GetValue(recordBase + RANK_ID)),
-            static_cast<uint32_t>(metaInfoTensor.GetValue(recordBase + TOKEN_ID)),
-            static_cast<uint32_t>(metaInfoTensor.GetValue(recordBase + TOPK_INDEX))};
+    const uint32_t recordBase = recordIdx * META_INFO_SIZE;
+    return ReadCombineRoute(topK, [&](uint32_t field) __aicore__ {
+        return static_cast<uint32_t>(metaInfoTensor.GetValue(recordBase + field));
+    });
 }
 
-// wave发送通常每核只有少量行；直接读取三个路由字段，避免为小metadata额外排入MTE2->Scalar完成边界。
+// Wave 发送直接读取路由，避免为小 metadata 额外排入 MTE2->Scalar 完成边界。
 // 调用者先观察同一slice的GMM2 ready；Dispatch生成的metadata此时已发布，不改变可见性协议。
 __aicore__ inline CombineTokenRoute LoadGmCombineTokenRoute(const Params& params, uint64_t row)
 {
     auto record = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr) + row * META_INFO_SIZE;
-    return {static_cast<uint32_t>(ReadGmByPassDCache(record + RANK_ID)),
-            static_cast<uint32_t>(ReadGmByPassDCache(record + TOKEN_ID)),
-            static_cast<uint32_t>(ReadGmByPassDCache(record + TOPK_INDEX))};
-}
-
-// 目标卡 combine 接收区按 (token, topk) 展开的紧凑行号。
-__aicore__ inline uint64_t GetCombineDstRowIndex(const CombineTokenRoute& route, const Params& params)
-{
-    return static_cast<uint64_t>(route.tokenIdx) * params.tilingData->topK + route.topkIdx;
+    return ReadCombineRoute(params.tilingData->topK, [&](uint32_t field) __aicore__ {
+        return static_cast<uint32_t>(ReadGmByPassDCache(record + field));
+    });
 }
 
 // 为 tile 内每个 token 行发送一段有效的 GMM2 tile 数据。
@@ -77,10 +65,11 @@ __aicore__ inline void CombineTokens(uint32_t nLoc, uint32_t n, LocalTensor<int3
     ub2GmParams.blockCount = 1;
     ub2GmParams.blockLen = Get<N_VALUE>(actualBlockShape) * sizeof(ElementMMadOut2);
     for (int32_t tileIdx = 0; tileIdx < lenTile; ++tileIdx) {
-        CombineTokenRoute route = LoadCombineTokenRoute(metaInfoTensor, static_cast<uint32_t>(tileIdx));
+        CombineTokenRoute route =
+            LoadCombineTokenRoute(metaInfoTensor, static_cast<uint32_t>(tileIdx), params.tilingData->topK);
         gmRemoteD.SetGlobalBuffer(
             reinterpret_cast<__gm__ ElementMMadOut2*>(GetRankWinAddrWithOffset(route.dstRankId, gmRemoteBaseOffset)));
-        uint64_t gmDstOffset = GetCombineDstRowIndex(route, params) * n + nLoc;
+        uint64_t gmDstOffset = route.dstRow * n + nLoc;
         AscendC::DataCopyPad(gmRemoteD[gmDstOffset], l0cOutUbGMM2[tileIdx * ubTileN], ub2GmParams);
     }
 }
@@ -88,13 +77,12 @@ __aicore__ inline void CombineTokens(uint32_t nLoc, uint32_t n, LocalTensor<int3
 // 发送一行完整的 Combine 数据，BF16 与 FP8 记录复用相同的定长搬运流程。
 template <typename Element>
 __aicore__ inline void SendCombineTokenRow(uint32_t rowElements, uint64_t gmRemoteBaseOffset,
-                                           const CombineTokenRoute& route, LocalTensor<Element>& rowTensor,
-                                           const Params& params)
+                                           const CombineTokenRoute& route, LocalTensor<Element>& rowTensor)
 {
     GlobalTensor<Element> gmRemoteD;
     gmRemoteD.SetGlobalBuffer(
         reinterpret_cast<__gm__ Element*>(GetRankWinAddrWithOffset(route.dstRankId, gmRemoteBaseOffset)));
-    uint64_t gmDstRowOffset = GetCombineDstRowIndex(route, params) * rowElements;
+    uint64_t gmDstRowOffset = route.dstRow * rowElements;
 
     DataCopyExtParams ub2GmParams{1U, static_cast<uint32_t>(rowElements * sizeof(Element)), 0U, 0U, 0U};
     DataCopyPad(gmRemoteD[gmDstRowOffset], rowTensor, ub2GmParams);
@@ -220,9 +208,9 @@ __aicore__ inline void DrainCombineRowBuffers(uint32_t& issuedRowCount, uint32_t
 template <bool IsBufferReuse>
 __aicore__ inline void SendWaveCombineToken(const MoeStageCommonConfig& common,
                                             const WaveCombineBufferConfig& bufferConfig, WaveCombineScratch& scratch,
-                                            const Params& params, GlobalTensor<bfloat16_t>& gmm2OutGm,
-                                            uint64_t gmRemoteBaseOffset, uint32_t tokenLocal,
-                                            const CombineImpl::CombineTokenRoute& route, uint32_t slot)
+                                            GlobalTensor<bfloat16_t>& gmm2OutGm, uint64_t gmRemoteBaseOffset,
+                                            uint32_t tokenLocal, const CombineImpl::CombineTokenRoute& route,
+                                            uint32_t slot)
 {
     TEventID eventId = static_cast<TEventID>(bufferConfig.eventBase + slot);
     if constexpr (IsBufferReuse) {
@@ -236,7 +224,7 @@ __aicore__ inline void SendWaveCombineToken(const MoeStageCommonConfig& common,
     {
         SetFlag<HardEvent::MTE2_MTE3>(eventId);
         WaitFlag<HardEvent::MTE2_MTE3>(eventId);
-        CombineImpl::SendCombineTokenRow<bfloat16_t>(common.tokenHiddenDim, gmRemoteBaseOffset, route, rowUb, params);
+        CombineImpl::SendCombineTokenRow<bfloat16_t>(common.tokenHiddenDim, gmRemoteBaseOffset, route, rowUb);
     }
     SetFlag<HardEvent::MTE3_MTE2>(eventId);
 }
@@ -265,13 +253,13 @@ __aicore__ inline void CombineWaveTokenRange(const MoeStageCommonConfig& common,
     for (; tokenIdxInSlice < firstUseCount; ++tokenIdxInSlice, ++rowSequence) {
         uint32_t slot = rowSequence % rowBufferCount;
         auto route = CombineImpl::LoadGmCombineTokenRoute(params, metaInfoGmRowStart + tokenIdxInSlice);
-        SendWaveCombineToken<false>(common, bufferConfig, scratch, params, gmm2OutGm, gmRemoteBaseOffset,
+        SendWaveCombineToken<false>(common, bufferConfig, scratch, gmm2OutGm, gmRemoteBaseOffset,
                                     tokenStart + tokenIdxInSlice, route, slot);
     }
     for (; tokenIdxInSlice < tokenCount; ++tokenIdxInSlice, ++rowSequence) {
         uint32_t slot = rowSequence % rowBufferCount;
         auto route = CombineImpl::LoadGmCombineTokenRoute(params, metaInfoGmRowStart + tokenIdxInSlice);
-        SendWaveCombineToken<true>(common, bufferConfig, scratch, params, gmm2OutGm, gmRemoteBaseOffset,
+        SendWaveCombineToken<true>(common, bufferConfig, scratch, gmm2OutGm, gmRemoteBaseOffset,
                                    tokenStart + tokenIdxInSlice, route, slot);
     }
 }

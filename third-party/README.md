@@ -49,6 +49,15 @@ EpGmmFused 使用单独准备的固定版本 CatCCOS、其 CATLASS 子模块及 
 
 SDK 提供方声明源码版本，`scripts/record_shmem_sdk.py` 校验固定头文件并记录头文件与库的校验和；运行时核对实际加载的 SHMEM 库。头文件哈希相同不能单独证明二进制来源。依赖更新时同步更新 gitlink、锁文件和验证记录。
 
+## MegaMoE 原生 A4W4
+
+[EP64 设备内核](../experiments/megamoe/csrc/kernels/mega_moe_ht/)和[主机侧通信资源管理](../experiments/megamoe/csrc/ll_transport/)源自
+[DeepGEMM-Ascend-public v0.1.0](https://github.com/baimangmang3/DeepGEMM-Ascend-public/tree/2b14c074b31b6da808688a21b03128c2db9690c8)，
+通过 [DeepEP PR #135 的 ad4ef59](https://github.com/lueelu/DeepEP/commit/ad4ef59d88485329999c03ffd2aba02934bf52a5) 适配。
+此处仅编译 64 卡专家并行的低时延 A4W4 入口，路由专家使用 FP4 激活和权重，共享专家使用 FP8 激活和权重。
+保留 [DeepSeek MIT 版权与许可全文](../experiments/megamoe/csrc/kernels/mega_moe_ht/DeepGEMM.LICENSE)，
+MegaMoE wheel 随附的 [DeepSeek 2026 MIT 许可](deepseek-deepjit.LICENSE) 与该文件内容相同。
+
 ## API 参考来源
 
 公开 EP 接口参考 DeepSeek DeepEP 提交 `a56d6156febcd9976e55adc85b5155bfac9f28f8`，并采用本项目的平台适配命名。所选源文件、签名和 SHA-256 见 [API 契约](../tests/api/api_contract.json)。原始 MIT 版权与许可全文保留在 [deepseek-deepep.LICENSE](deepseek-deepep.LICENSE)。

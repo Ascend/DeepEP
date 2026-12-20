@@ -2,12 +2,88 @@
 # Modified by SimpleBright_Man 2026
 
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from deep_ep_experimental.megamoe import api
 from api_test_support import DTYPES, Tensor, quantized_backend as quantized_backend, weights
+
+
+@pytest.mark.parametrize(
+    "experts, shared, variable, override, mode, udma, expected",
+    [
+        (384, 1, False, "", "", True, "urma"),
+        (448, 1, False, "auto", "dedicated", True, "urma"),
+        (384, 1, False, "mte", "", True, "mte"),
+        (384, 1, False, "", "elastic", True, "mte"),
+        (384, 1, False, "", "", False, "mte"),
+        (384, 1, True, "", "", True, "mte"),
+        (384, 0, False, "", "", True, "mte"),
+        (512, 1, False, "", "", True, "mte"),
+    ],
+)
+def test_flash_peer_queues_keep_mte_plan(
+    backend, monkeypatch, experts, shared, variable, override, mode, udma, expected
+):
+    from deep_ep_experimental.megamoe import backend as policy
+
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", override)
+    monkeypatch.setenv("DEEPEP_MEGAMOE_RESOURCE_MODE", mode)
+    monkeypatch.setattr(policy, "_board_supports_udma", lambda: udma)
+    monkeypatch.setattr(backend.dist, "get_world_size", lambda _: 64)
+
+    def gather(dest, value, **kwargs):
+        dest[:] = [value] * 64
+
+    monkeypatch.setattr(backend.dist, "all_gather_object", gather)
+    group = backend.dist.ProcessGroup()
+    monkeypatch.setattr(group, "size", lambda: 64)
+    runtime = api._MegaRuntime
+    sessions = []
+
+    def capture(*args, **kwargs):
+        sessions.append(kwargs.get("backend", "mte"))
+        return runtime(*args, **kwargs)
+
+    monkeypatch.setattr(api, "_MegaRuntime", capture)
+    b = api.SymmBuffer(group, experts, 1025, 6, 5120, 2304, num_shared_experts=shared, variable_token_counts=variable)
+    try:
+        assert sessions == [expected]
+        assert not b._urma_capable
+        assert policy.select_call_backend(b, 256) == "mte"
+        assert policy.select_call_backend(b, 1025) == "mte"
+        assert b._urma_symm_bytes == 0
+    finally:
+        b.destroy()
+
+
+def test_flash_peer_queues_require_rank_agreement(backend, monkeypatch):
+    from deep_ep_experimental.megamoe import backend as policy
+
+    monkeypatch.delenv("DEEPEP_MEGAMOE_BACKEND", raising=False)
+    monkeypatch.delenv("DEEPEP_MEGAMOE_RESOURCE_MODE", raising=False)
+    monkeypatch.setattr(policy, "_board_supports_udma", lambda: True)
+    monkeypatch.setattr(backend.dist, "get_world_size", lambda _: 64)
+    group = backend.dist.ProcessGroup()
+    monkeypatch.setattr(group, "size", lambda: 64)
+    first = None
+
+    def gather(dest, value, **kwargs):
+        nonlocal first
+        dest[:] = [value] * 64
+        if value[1] is not None:
+            if first is None:
+                first = value
+            dest[0] = first
+
+    monkeypatch.setattr(backend.dist, "all_gather_object", gather)
+    args = (group, 384, 256, 6, 5120, 2304)
+    api.SymmBuffer(*args, num_shared_experts=1).destroy()
+    monkeypatch.setenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "elastic")
+    with pytest.raises(ValueError, match="configuration: ranks disagree"):
+        api.SymmBuffer(*args, num_shared_experts=1)
 
 
 @pytest.mark.parametrize("bf16", [False, True])
@@ -331,3 +407,63 @@ def test_format_cast_returning_nd_fails_at_preparation(backend, monkeypatch):
     pair = (Tensor(np.zeros((1, 256, 64)), "uint8"), Tensor(np.full((1, 256, 2, 2), 127), "float8_e8m0fnu"))
     with pytest.raises(ValueError, match="l1_weights:.*got format=2"):
         api.transform_weights_for_mega_moe(pair, pair)
+
+
+@pytest.fixture
+def short_pro():
+    buffer = SimpleNamespace(
+        hidden=7168,
+        intermediate_hidden=3072,
+        num_topk=6,
+        num_shared_experts=0,
+        group=SimpleNamespace(size=lambda: 64),
+        variable_token_counts=False,
+        route_weight_before_quant=False,
+    )
+    w1 = SimpleNamespace(_allow_legacy_fallback=True, _legacy_layouts={True: object()})
+    w2 = SimpleNamespace(_allow_legacy_fallback=True, _legacy_layouts={None: object()})
+    return buffer, w1, w2
+
+
+@pytest.mark.parametrize("bs,eligible", [(0, False), (1, True), (255, True), (256, True), (257, False), (512, False)])
+def test_pro_prepacked_mte_boundaries(short_pro, bs, eligible):
+    b, w1, w2 = short_pro
+    assert api._prefer_prepacked_pro(b, bs, w1, w2, True, False, None) is eligible
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"group": SimpleNamespace(size=lambda: 32)},
+        {"hidden": 5120, "intermediate_hidden": 2304},
+        {"num_shared_experts": 1},
+        {"variable_token_counts": True},
+        {"route_weight_before_quant": True},
+        {"num_topk": 8},
+        {"intermediate_hidden": 2304},
+    ],
+)
+def test_pro_prepacked_mte_preserves_other_modes(short_pro, override):
+    b, w1, w2 = short_pro
+    vars(b).update(override)
+    assert not api._prefer_prepacked_pro(b, 96, w1, w2, True, False, None)
+
+
+def test_pro_prepacked_mte_requires_compatible_weights_and_call(short_pro):
+    b, w1, w2 = short_pro
+
+    def prefer(fused=True, replay=False, clamp=None):
+        return api._prefer_prepacked_pro(b, 96, w1, w2, fused, replay, clamp)
+
+    assert prefer()
+    assert not prefer(replay=True)
+    assert not prefer(clamp=10.0)
+    assert not prefer(fused=False)
+    for weight in (w1, w2):
+        weight._allow_legacy_fallback = False
+        assert not prefer()
+        weight._allow_legacy_fallback = True
+        layouts, weight._legacy_layouts = weight._legacy_layouts, None
+        assert not prefer()
+        assert weight._legacy_layouts is None
+        weight._legacy_layouts = layouts

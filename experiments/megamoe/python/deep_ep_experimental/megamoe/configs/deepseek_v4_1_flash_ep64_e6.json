@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "model": {
+    "hidden": 5120,
+    "intermediate_hidden": 2304,
+    "num_experts": 384,
+    "num_topk": 6,
+    "num_shared_experts": 1
+  },
+  "bs_values": [
+    32,
+    64,
+    128,
+    256,
+    512,
+    1024
+  ],
+  "alignment": {
+    "rows": 100000,
+    "cols": 30000,
+    "repeats": 20
+  },
+  "warmup": 10,
+  "iters": 30,
+  "seed": 1234,
+  "shared_weight_bits": 8
+}

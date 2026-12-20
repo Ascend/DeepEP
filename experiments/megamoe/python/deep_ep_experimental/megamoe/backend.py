@@ -32,6 +32,32 @@ def _board_supports_udma() -> bool:
     return product != 0x6C
 
 
+def use_flash_peer_combine(
+    world: int,
+    num_experts: int,
+    topk: int,
+    hidden: int,
+    intermediate: int,
+    mma_type: str,
+    num_shared_experts: int,
+    variable_token_counts: bool,
+) -> bool:
+    """Provision peer queues for eligible MTE buffers. The kernel checks the actual batch size."""
+    return (
+        world == 64
+        and num_experts in (384, 448)
+        and topk == 6
+        and hidden == 5120
+        and intermediate == 2304
+        and mma_type == "fp8xfp4"
+        and num_shared_experts == 1
+        and not variable_token_counts
+        and get_backend_override() is None
+        and os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "") in ("", "dedicated")
+        and _board_supports_udma()
+    )
+
+
 def urma_min_bs(world: int, intermediate: int, topk: int, num_shared_experts: int = 0) -> int | None:
     """Roofline-calibrated minimum per-rank BS where URMA outperforms MTE.
 

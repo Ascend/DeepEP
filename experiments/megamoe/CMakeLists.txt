@@ -64,9 +64,22 @@ set(bf16_definitions DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=${DEEPEP_MEGAMOE_BF16_
 # only the BF16 schedule macros the code consumes.
 set(megamoe_device_flags -O2 -std=c++17 -fPIC -xasc --npu-arch=dav-3510
     --cce-auto-infer-kernel-type=false --cce-auto-sync=off -DL2_CACHE_HINT
+    ${DEEPEP_SHMEM_DOORBELL_FLAGS}
     -DASCEND_DEEPEP_DIRECT_TENSOR_INPUT=1
     -DASCEND_DEEPEP_DISABLE_MEGA_MOE_EXCEPTION_DUMP=1 -DENABLE_TENSOR_API
     -DNOT_DYNAMIC_COMPILE -DHIGH_PERFORMANCE=1 -DDETERMINISTIC_MODE=0)
+# The A8W4 Combine kernel now calls SHMEM directly. Dynamic metadata needs
+# a device symbol in this library, independent of the core DeepEP kernels.
+set(megamoe_link_flags -shared --cce-fatobj-link)
+set(megamoe_shmem_archive "")
+if(_deepep_dynamic_meta)
+    set(megamoe_shmem_archive "${SHMEM_ROOT}/lib/libshmem_device.a")
+    if(NOT EXISTS "${megamoe_shmem_archive}")
+        message(FATAL_ERROR "Dynamic SHMEM SDK is missing ${megamoe_shmem_archive}")
+    endif()
+    list(APPEND megamoe_device_flags -dc)
+    list(APPEND megamoe_link_flags --npu-arch=dav-3510)
+endif()
 foreach(definition IN LISTS megamoe_definitions bf16_definitions)
     list(APPEND megamoe_device_flags "-D${definition}")
 endforeach()
@@ -101,14 +114,50 @@ add_custom_command(OUTPUT "${optimized_object}"
     DEPENDS "${optimized_entry}" ${megamoe_headers} VERBATIM)
 list(APPEND megamoe_objects "${optimized_object}")
 
+# EP64 native FP4 needs HCCL rank graphs and the two-plane CTP channel
+# API. SDKs without those libraries can still build the MTE and URMA paths.
+unset(MEGAMOE_HCCL_LIBRARY CACHE)
+unset(MEGAMOE_HCCL_FWK_LIBRARY CACHE)
+unset(MEGAMOE_HCCL_INCLUDE CACHE)
+find_library(MEGAMOE_HCCL_LIBRARY NAMES hccl PATHS ${_cann_library_paths} NO_DEFAULT_PATH)
+find_library(MEGAMOE_HCCL_FWK_LIBRARY NAMES hccl_fwk PATHS ${_cann_library_paths} NO_DEFAULT_PATH)
+find_path(MEGAMOE_HCCL_INCLUDE NAMES hccl/hccl_rank_graph.h
+    PATHS ${quantized_include_dirs} ${bf16_include_dirs} NO_DEFAULT_PATH)
+set(megamoe_ll_a4 OFF)
+if(MEGAMOE_HCCL_LIBRARY AND MEGAMOE_HCCL_FWK_LIBRARY AND MEGAMOE_HCCL_INCLUDE)
+    set(megamoe_ll_a4 ON)
+    set(ll_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_ht/ll_a4.cpp")
+    set(ll_object "${CMAKE_CURRENT_BINARY_DIR}/megamoe_ll_a4.o")
+    # The SIMD/SIMT kernel owns the entire UB. Compile it independently of
+    # CATLASS, but use the same device linking mode as the rest of the DSO.
+    set(ll_flags -O2 -std=c++17 -fPIC -xasc --npu-arch=dav-3510
+        --cce-auto-infer-kernel-type=false --cce-auto-sync=off --cce-disable-vf-stack-reserved-ubuf
+        -mllvm -enable-hiipu-vf-loop-unroll -mllvm -cce-aicore-dcpreload-args=false
+        "-I${ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/asc/include/adv_api"
+        "-I${ASCEND_HOME_PATH}/aarch64-linux/asc/include/adv_api"
+        "-I${ASCEND_HOME_PATH}/include" "-I${ASCEND_HOME_PATH}/pkg_inc")
+    if(DEEPEP_MEGAMOE_TIMER)
+        list(APPEND ll_flags -DDEEPEP_MEGAMOE_TIMER=1)
+    endif()
+    if(_deepep_dynamic_meta)
+        list(APPEND ll_flags -dc)
+    endif()
+    add_custom_command(OUTPUT "${ll_object}"
+        COMMAND "${BISHENG}" ${ll_flags} -c "${ll_entry}" -o "${ll_object}"
+        DEPENDS "${ll_entry}" ${megamoe_headers} VERBATIM)
+    list(APPEND megamoe_objects "${ll_object}")
+else()
+    message(STATUS "MegaMoE EP64 A4W4 disabled: HCCL rank graph headers or hccl/hccl_fwk libraries unavailable")
+endif()
+
 set(kernel_library "${CMAKE_CURRENT_BINARY_DIR}/libmegamoe_kernel.so")
 add_custom_command(OUTPUT "${kernel_library}"
-    COMMAND "${BISHENG}" -shared --cce-fatobj-link ${megamoe_objects}
+    COMMAND "${BISHENG}" ${megamoe_link_flags} ${megamoe_objects} ${megamoe_shmem_archive}
     "-L${ASCEND_HOME_PATH}/lib64" "-L${SHMEM_ROOT}/lib"
     -Wl,--no-as-needed -lruntime -lascendcl -lshmem -lgraph_base -ltiling_api -lplatform -lregister -ldl
     -Wl,--as-needed -lstdc++ -lm "-Wl,-rpath,$ORIGIN"
     -Wl,-soname,libmegamoe_kernel.so -o "${kernel_library}"
-    DEPENDS ${megamoe_objects} VERBATIM)
+    DEPENDS ${megamoe_objects} ${megamoe_shmem_archive} VERBATIM)
 add_custom_target(megamoe_device DEPENDS "${kernel_library}")
 add_library(megamoe_kernel SHARED IMPORTED)
 set_target_properties(megamoe_kernel PROPERTIES IMPORTED_LOCATION "${kernel_library}")
@@ -158,6 +207,11 @@ deepep_apply_deepjit(megamoe_ext)
 target_link_libraries(megamoe_ext PRIVATE ${TORCH_LIBRARIES} "${TORCH_PYTHON_LIBRARY}"
     "${TORCH_NPU_LIBRARY}" megamoe_kernel shmem ascendcl ascend_runtime ${CMAKE_DL_LIBS})
 target_link_directories(megamoe_ext PRIVATE "${ASCEND_HOME_PATH}/lib64")
+if(megamoe_ll_a4)
+    target_compile_definitions(megamoe_ext PRIVATE DEEPEP_MEGAMOE_LL_A4=1)
+    target_include_directories(megamoe_ext BEFORE PRIVATE "${MEGAMOE_HCCL_INCLUDE}")
+    target_link_libraries(megamoe_ext PRIVATE "${MEGAMOE_HCCL_FWK_LIBRARY}" "${MEGAMOE_HCCL_LIBRARY}")
+endif()
 target_link_libraries(megamoe_ext PRIVATE platform tiling_api hcomm c_sec)
 target_link_options(megamoe_ext PRIVATE -Wl,-z,relro,-z,now,-z,noexecstack)
 add_dependencies(megamoe_ext megamoe_device)
