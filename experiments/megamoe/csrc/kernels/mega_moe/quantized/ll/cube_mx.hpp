@@ -39,10 +39,11 @@ struct Projection {
     __gm__ uint8_t* data;
     __gm__ int16_t* scale;
 
-    __aicore__ inline Projection(const Args& a, const Tile& t)
-        : k(t.up ? 5120U : 2304U), index(t.column + (t.shared ? 0U : t.expert * (t.up ? 18U : 20U))),
-          data(t.shared ? (t.up ? a.sw1 : a.sw2) : (t.up ? a.w1 : a.w2)),
-          scale(t.shared ? (t.up ? a.ss1 : a.ss2) : (t.up ? a.s1 : a.s2))
+    __aicore__ inline Projection(const Flow& f, const Tile& t)
+        : k(t.up ? f.width() : f.inner()),
+          index(t.column + (t.shared ? 0U : t.expert * (t.up ? f.upCols() : f.downCols()))),
+          data(t.shared ? (t.up ? f.a.sw1 : f.a.sw2) : (t.up ? f.a.w1 : f.a.w2)),
+          scale(t.shared ? (t.up ? f.a.ss1 : f.a.ss2) : (t.up ? f.a.s1 : f.a.s2))
     {
     }
 
@@ -166,7 +167,7 @@ struct Matrix {
             const uint32_t event = 2U + (serial & 1U);
             auto* dst = f.output(t.shared, t.block) + t.column * Columns + n * N;
             if (!n) take<PIPE_FIX>(1, event);
-            asc_copy_l0c2gm(dst, accum(n), N, t.rows, 5120, aligned,
+            asc_copy_l0c2gm(dst, accum(n), N, t.rows, f.width(), aligned,
                             asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, asc_unit_flag_mode::ENABLE_UPDATE,
                             asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE, false, true, false, false);
             if (n + 1 == Stripes) arrive<PIPE_FIX>(1, event);

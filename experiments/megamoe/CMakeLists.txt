@@ -113,7 +113,7 @@ list(APPEND megamoe_objects "${optimized_object}")
 # Wave entry, but can be built in parallel on a release builder.
 set(ll_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/quantized/ll/entry.cpp")
 foreach(packed IN ITEMS 0 1)
-    foreach(experts IN ITEMS 6 7)
+    foreach(experts IN ITEMS 0 6 7)
         set(ll_object "${CMAKE_CURRENT_BINARY_DIR}/wave_ll_${packed}_${experts}.o")
         add_custom_command(OUTPUT "${ll_object}"
             COMMAND "${BISHENG}" ${megamoe_device_flags} -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1

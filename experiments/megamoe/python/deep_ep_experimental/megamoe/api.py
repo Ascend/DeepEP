@@ -108,7 +108,7 @@ class SymmBuffer:
     @staticmethod
     def mixed_ll(group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
                  num_shared_experts=1, *, ranks_per_node=8, timeout=120):
-        """Create EP64 .a4w4/.a8w4 Hybrid Wave (S1) and .a8w8 MTE (S0) layer buffers.
+        """Create EP64 .a4w4/.a8w4 Hybrid Wave (S0/S1) and .a8w8 MTE (S0) layer buffers.
 
         All ranks must prepare and submit the same modes and sizes in the same
         order. Use the matching public forward with each view. Call destroy()
@@ -185,7 +185,9 @@ class SymmBuffer:
             if bf16:
                 if hidden % 256 or intermediate_hidden % 256:
                     raise ValueError("hidden must be divisible by 256; intermediate_hidden by 256")
-            else:
+            elif not hybrid_ll:
+                # Explicit LL already validated its own geometry. It uses the MTE runtime
+                # for local peers, independently of ordinary MTE and URMA kernel limits.
                 from .backend import mte_config_supported, select_session_backend, urma_config_supported
 
                 ext_probe = _extension()
@@ -244,7 +246,7 @@ class SymmBuffer:
                 raise TypeError("route_weight_before_quant and variable_token_counts must be bool")
             if variable_token_counts and mma_type != "fp8xfp4":
                 raise ValueError("Variable token counts require FP8xFP4")
-            if route_weight_before_quant and (mma_type not in ("fp8xfp4", "fp4xfp4") or num_topk > 8):
+            if not hybrid_ll and route_weight_before_quant and (mma_type not in ("fp8xfp4", "fp4xfp4") or num_topk > 8):
                 raise ValueError("Pre-quantization route weighting requires FP8xFP4 with TopK <= 8")
             if num_experts % size or num_experts // size > (32 if bf16 else 128):
                 raise ValueError(f"Experts must divide EP, with at most {32 if bf16 else 128} local experts")
@@ -472,7 +474,9 @@ class SymmBuffer:
                 raise ValueError("LL host group and HCCL process group must have matching rank order and size")
             comm_name = pg._get_backend(torch.device("npu")).get_hccl_comm_name(pg.rank())
             raw = require_native("MegaMoE").megamoe_workspace_address(self._runtime.native)
-            lane = _extension()._WaveWindow(raw + self._ll_heap_offset, self._mte_symm_bytes, packed, comm_name)
+            lane = _extension()._WaveWindow(
+                raw + self._ll_heap_offset, self._mte_symm_bytes, packed, comm_name, self.hidden, self.num_topk
+            )
             return lane.target().hex()
 
         def post():

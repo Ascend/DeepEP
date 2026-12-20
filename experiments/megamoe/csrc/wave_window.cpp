@@ -87,13 +87,17 @@ class WaveWindow {
     DirectUrmaContext::ChannelBatch batch_;
     uint64_t base_;
     bool fp4_;
+    int64_t hidden_;
 
 public:
     // Each phase is local. The caller checks every rank's status before
     // starting the next phase, including failures before any registration.
-    WaveWindow(uint64_t base, int64_t bytes, bool fp4, const std::string& name) : base_(base), fp4_(fp4)
+    WaveWindow(uint64_t base, int64_t bytes, bool fp4, const std::string& name,
+               int64_t hidden = Layout::Width, int64_t topk = Layout::Routes)
+        : base_(base), fp4_(fp4), hidden_(hidden)
     {
-        TORCH_CHECK(aclshmem_n_pes() == Layout::Peers && base != 0 && bytes >= Layout::Bytes,
+        TORCH_CHECK(Layout::fits(hidden, topk), "Invalid LL window hidden width or top-k");
+        TORCH_CHECK(aclshmem_n_pes() == Layout::Peers && base != 0 && bytes >= Layout::bytes(hidden, topk),
                     "EP64 LL needs a complete registered window on each rank");
         context_.world = Layout::Peers;
         context_.rank = aclshmem_my_pe();
@@ -104,7 +108,7 @@ public:
                                     "clear LL directory and completion words");
         // The first invocation can use either result bank. A finite BF16
         // segment replaces its reserved marker when its transfer completes.
-        constexpr auto bankBytes = 2U * Layout::BankBytes;
+        const auto bankBytes = 2U * Layout::bankBytes(hidden, topk);
         DirectUrmaContext::CheckAcl(
             aclrtMemset(reinterpret_cast<void*>(base + Layout::Results), bankBytes, 0xff, bankBytes),
             "initialize LL receive banks");
@@ -156,8 +160,8 @@ public:
 
     torch::Tensor input(torch::Tensor like, bool scale) const
     {
-        const auto payload = Layout::Width / (fp4_ ? 2U : 1U);
-        const auto width = scale ? Layout::Width / 32U : payload;
+        const auto payload = hidden_ / (fp4_ ? 2U : 1U);
+        const auto width = scale ? hidden_ / 32U : payload;
         const auto expected = scale  ? c10::ScalarType::Float8_e8m0fnu
                               : fp4_ ? c10::ScalarType::Byte
                                      : c10::ScalarType::Float8_e4m3fn;
@@ -195,7 +199,9 @@ public:
 void BindWaveWindow(pybind11::module_& mod)
 {
     pybind11::class_<WaveWindow>(mod, "_WaveWindow")
-        .def(pybind11::init<uint64_t, int64_t, bool, const std::string&>())
+        .def(pybind11::init<uint64_t, int64_t, bool, const std::string&, int64_t, int64_t>(),
+             pybind11::arg("base"), pybind11::arg("bytes"), pybind11::arg("fp4"), pybind11::arg("name"),
+             pybind11::arg("hidden") = NativeWave::Window::Width, pybind11::arg("topk") = NativeWave::Window::Routes)
         .def("target", &WaveWindow::target)
         .def("post", &WaveWindow::post)
         .def("finish", &WaveWindow::finish)

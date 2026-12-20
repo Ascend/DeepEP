@@ -9,6 +9,7 @@
 #include "mega_moe_optimized_launch.hpp"
 #include "mega_moe_tiling.hpp"
 #include "common/mega_moe_constants.hpp"
+#include "common/ll_window_layout.hpp"
 #include "common/mega_moe_aiv1_ub_layout.hpp"
 #include "common/aiv1_async_events.hpp"
 #include <stdexcept>
@@ -127,7 +128,10 @@ template <bool Packed>
 static void SelectNativePlan(uint32_t blocks, uint32_t ub, void* stream, const MegaMoeOptimizedTilingData& t,
                              uint64_t ffts, uint8_t** io)
 {
-    if (t.moeExpertPerRank == 6U) {
+    if (!NativeWave::Window::specialized(t.h, t.hiddenDim / 2U, t.topK, t.moeExpertPerRank, t.sharedExpertNum)) {
+        if (io[16]) LaunchNativePlan<Packed, 0U, true>(blocks, ub, stream, t, ffts, io);
+        else LaunchNativePlan<Packed, 0U, false>(blocks, ub, stream, t, ffts, io);
+    } else if (t.moeExpertPerRank == 6U) {
         if (io[16]) LaunchNativePlan<Packed, 6U, true>(blocks, ub, stream, t, ffts, io);
         else LaunchNativePlan<Packed, 6U, false>(blocks, ub, stream, t, ffts, io);
     } else {
@@ -148,7 +152,11 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
     const bool packed = tiling.groupedMatmulMode == MegaMoeOptimizedImpl::GROUPED_MATMUL_MODE_A4W4;
     if (tiling.nativeLl) {
         if (!tiling.llChannels || compute_replay || !x_scales || (packed && (!x_fp4 || !x_fp4_sf)) ||
-            (tiling.moeExpertPerRank != 6 && tiling.moeExpertPerRank != 7))
+            !NativeWave::Window::fits(tiling.h, tiling.topK, tiling.sharedExpertNum) ||
+            !tiling.moeExpertPerRank || tiling.moeExpertPerRank > NativeWave::Window::MaxLocal ||
+            tiling.hiddenDim < 512 || tiling.hiddenDim > 8192 || tiling.hiddenDim % 512 ||
+            (tiling.sharedExpertNum && (!shared_weight1 || !shared_weight2 ||
+                                         !shared_weight_scales1 || !shared_weight_scales2)))
             throw std::invalid_argument("Incomplete native LL plan");
         uint8_t* io[]{context, packed ? x_fp4 : x, packed ? x_fp4_sf : x_scales, topk_ids, topk_weights,
                       weight1, weight2, weight_scales1, weight_scales2, shared_weight1, shared_weight2,

@@ -197,11 +197,19 @@ def validate_peer_wave(world, ranks_per_node, experts, shared, hidden, intermedi
                        preweighted, variable, need_grad):
     """Only a collective explicit request can allocate the peer queues."""
     if not (
-        world == 64 and ranks_per_node == 8 and experts in (384, 448) and shared == 1
-        and (hidden, intermediate, topk) == (5120, 2304, 6) and 1 <= capacity <= 1024
+        world == 64 and ranks_per_node == 8 and 1 <= capacity <= 1024
+        and experts % world == 0 and 1 <= experts // world <= 16 and shared in (0, 1)
+        and 1024 <= hidden <= 8192 and hidden % 512 == 0
+        and 256 <= intermediate <= 4096 and intermediate % 256 == 0
+        # Final reduction keeps all routed BF16 rows and the optional shared row in UB.
+        and 1 <= topk <= 16 and (topk + shared) * hidden * 2 <= 208 * 1024
         and mma_type in ("fp8xfp4", "fp4xfp4") and preweighted and not variable and not need_grad
     ):
-        raise ValueError("Hybrid Wave requires fixed EP64 H5120 I2304 K6 E384/E448 S1 with pre-quantized weighting")
+        raise ValueError(
+            "Hybrid Wave requires fixed EP64 (8 per host), preweighted A8W4/A4W4 inference, "
+            "capacity 1..1024, 1..16 routed experts per rank, S0/S1, H=1024..8192 in steps of 512, "
+            "I=256..4096 in steps of 256, K=1..16 and 2 * H * (K + S) <= 208 KiB"
+        )
     if (get_backend_override() is not None or not _board_supports_udma()
             or os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "") not in ("", "dedicated")):
         raise ValueError("Hybrid Wave requires the auto backend and dedicated UDMA queues")

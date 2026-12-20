@@ -52,8 +52,8 @@ struct Engine {
         if (t.up) {
             f.wait(Pulled, t.block, t.rows < 32U ? t.rows : 32U);
         } else {
-            f.wait(t.shared ? SharedUp : Up, t.block, 18);
-            if (Packed && t.rows > 128) f.wait(t.shared ? SharedUpper : Upper, t.block, 18);
+            f.wait(t.shared ? SharedUp : Up, t.block, f.upCols());
+            if (Packed && t.rows > 128) f.wait(t.shared ? SharedUpper : Upper, t.block, f.upCols());
         }
         clock.stop(event);
     }
@@ -67,7 +67,7 @@ struct Engine {
         static_assert(!Compact || (Short && Pages == 3 && Slice == 256));
         uint32_t inputPage = page;
         constexpr uint32_t pack = FourBit ? 2U : 1U;
-        const Projection b(f.a, t);
+        const Projection b(f, t);
         const bool supplied = !Packed && !t.shared;
         const auto event = t.shared ? (t.up ? SharedG1 : SharedG2) : (t.up ? G1 : G2);
         auto* x = f.input(t.shared, t.up, t.block);
@@ -79,7 +79,7 @@ struct Engine {
         const uint32_t fixSequence = Packed && t.up ? upSerial++ : serial;
         // Two consecutive FP4 NZ strips share one 64 KiB L1 credit. G2
         // still ends in one K256 strip. FP8 uses the original page cadence.
-        const bool streamPair = FourBit && Local == 7 && (f.a.bs <= 64U || f.a.bs > 512U);
+        const bool streamPair = FourBit && (t.rows <= 64U || f.a.bs * f.routesN() > 2U * 256U * f.locals());
         const uint32_t window = streamPair ? 2U * Slice : Slice;
         static_assert(2U * Slice * Columns / 2U == Page && (64U * ScalePairs) % (2U * Slice) == 0);
         for (uint32_t k = 0; k < b.k; k += window) {
@@ -124,7 +124,7 @@ struct Engine {
                 Op::multiply(f, t, fixSequence, page, exponent, bank, k + step, k + step + Op::K == b.k, inputPage);
                 bank ^= 1U;
             }
-            if constexpr (FourBit && Local == 7) {
+            if constexpr (FourBit) {
                 static_assert(Op::K == Slice);
                 if (pair) {
                     Op::multiply(f, t, fixSequence, page, exponent, bank, k + Slice, k + span == b.k, page, true);
@@ -175,7 +175,10 @@ struct Engine {
                 routed = false;
             }
         }
-        if ((!Packed || Local == 7) && f.a.bs <= 64U && t.rows <= 64U) issue<false, true, true>(f, t, clock);
+        // With a three-page ring the first and last read of a compact
+        // group must own the same credit. Other K tails use separate pages.
+        const uint32_t remainder = (t.up ? f.width() : f.inner()) % (4U * Slice);
+        if (t.rows <= 64U && remainder <= Slice) issue<false, true, true>(f, t, clock);
         else if (t.rows <= 128) issue<false, true>(f, t, clock);
         else issue<false, false>(f, t, clock);
     }

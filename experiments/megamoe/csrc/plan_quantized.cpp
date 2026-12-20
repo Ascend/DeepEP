@@ -18,6 +18,7 @@
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/common/mega_moe_workspace.hpp"
 #include "kernels/mega_moe/mc2_common/mc2_moe_context.hpp"
+#include "kernels/mega_moe/quantized/common/ll_window_layout.hpp"
 #include "plan_quantized_buffers.hpp"
 
 namespace deepep::megamoe {
@@ -26,6 +27,25 @@ namespace {
 // Raw launches allocate the kernel-visible WorkspaceInfo regions,
 // the AscendC system workspace, and a 50 MiB reserve.
 constexpr int64_t kReservedWorkspaceBytes = 50LL * 1024LL * 1024LL;
+
+void CheckLlWindow(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden, int64_t shared)
+{
+    using NativeWave::Window;
+    TORCH_CHECK(world == Window::Peers && experts >= 1 && experts <= Window::MaxLocal &&
+                    tokens >= 1 && tokens <= Window::Rows && Window::fits(hidden, topk, shared),
+                "EP64 LL requires 1..16 local experts, capacity 1..1024, top-k 1..16, S0/S1, "
+                "H=1024..8192 aligned to 512 and (top-k + S) * H * 2 <= 208 KiB");
+}
+
+void CheckLlPlan(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden, int64_t shared,
+                 int64_t intermediate, int64_t ranks_per_node, bool w4, bool peer, bool preweighted, bool variable)
+{
+    CheckLlWindow(world, experts, tokens, topk, hidden, shared);
+    TORCH_CHECK(ranks_per_node == 8 && w4 && peer && preweighted && !variable &&
+                    intermediate >= 256 && intermediate <= 4096 && intermediate % 256 == 0,
+                "EP64 LL requires eight ranks per node, fixed-length preweighted W4 and "
+                "intermediate_hidden=256..4096 aligned to 256");
+}
 
 int64_t LegacyBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden)
 {
@@ -108,7 +128,7 @@ void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub)
 
 MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t topk, int64_t local_experts,
                              int64_t world, int64_t max_tokens, bool is_a8w4, int64_t shared_experts,
-                             const PlatformInfo& p)
+                             const PlatformInfo& p, bool native_ll)
 {
     MegaMoeTilingData t{};
     t.moeExpertPerRank = static_cast<uint32_t>(local_experts);
@@ -134,6 +154,9 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
     t.actSubMode = static_cast<uint8_t>(MegaMoeImpl::MegaMoeActSubMode::DEFAULT);
     t.activationAlpha = 1.0F;
     t.activationBeta = 1.0F;
+    // The registered plan needs these common fields for validation only.
+    // Its direct inputs and return banks do not use legacy UB tiling.
+    if (native_ll) return t;
     // 按本次每卡 BS 选择，不用预分配容量；小 batch 缩短 wave，较早释放 GMM2。
     if (is_a8w4 && t.bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS) {
         const uint64_t gmm1_tasks_per_m_group =
@@ -205,15 +228,19 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE backend: ", backend);
     CheckTensor(example, 2, "plan input");
     const bool ll = options.count("ll_channels") != 0;
-    TORCH_CHECK(!ll || (options.at("ll_channels") && early_reduce && peer_put && shared_experts == 1),
-                "LL requires its own channels, S1 and banked outputs");
+    if (ll) {
+        TORCH_CHECK(options.at("ll_channels") && early_reduce && backend == "mte" && local_rank == -1,
+                    "LL requires registered channels and banked outputs without local replay");
+        CheckLlPlan(world, experts, max_tokens, topk, example.size(1), shared_experts, intermediate, ranks_per_node,
+                    is_a8w4, peer_put, route_weight_before_quant, variable_token_counts);
+    }
     TORCH_CHECK(!early_reduce || peer_put, "Early reduction requires a peer plan");
-    TORCH_CHECK(!is_a4w4 || (backend == "mte" && is_a8w4 && local_rank == -1 && !variable_token_counts &&
+    TORCH_CHECK(ll || !is_a4w4 || (backend == "mte" && is_a8w4 && local_rank == -1 && !variable_token_counts &&
                             example.size(1) == 5120 && intermediate == 2304 && topk == 6 &&
                             world >= 2 && world <= 128 && experts > 0 && experts <= 128 &&
                             (world * experts == 384 || world * experts == 448) && shared_experts <= 1 &&
                             max_tokens <= 1024 && route_weight_before_quant), "Invalid A4W4 Wave shape");
-    TORCH_CHECK(!peer_put || (backend == "mte" && route_weight_before_quant && !variable_token_counts &&
+    TORCH_CHECK(ll || !peer_put || (backend == "mte" && route_weight_before_quant && !variable_token_counts &&
                              is_a8w4 && local_rank == -1 && world == 64 && ranks_per_node == 8 &&
                              topk == 6 && example.size(1) == 5120 && intermediate == 2304 &&
                              (experts == 6 || experts == 7) && max_tokens <= 1024 && shared_experts <= 1),
@@ -243,7 +270,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     TORCH_CHECK(local_rank == -1 || (is_a8w4 && shared_experts == 0),
                 "Local compute requires W4A8 and no shared experts");
     TORCH_CHECK(local_rank < 0 || !route_weight_before_quant, "Local compute does not support pre-quant routing");
-    TORCH_CHECK(!route_weight_before_quant || (is_a8w4 && topk <= MegaMoeImpl::META_INFO_SIZE),
+    TORCH_CHECK(ll || !route_weight_before_quant || (is_a8w4 && topk <= MegaMoeImpl::META_INFO_SIZE),
                 "pre-quant routing requires A8W4 and topK<=8");
     TORCH_CHECK(!variable_token_counts || is_a8w4, "variable_token_counts requires A8W4");
     requires_optimized_ = local_rank >= 0 || route_weight_before_quant || variable_token_counts;
@@ -258,11 +285,10 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                 " bytes, got ", symmetric_bytes);
     platform_ = GetPlatformInfo();
     tiling_ = MakeTiling(example.size(0), example.size(1), intermediate * 2, topk, experts, world, max_tokens, is_a8w4,
-                         shared_experts, platform_);
+                         shared_experts, platform_, ll);
     tiling_.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node);
     static_assert(sizeof(MegaMoeTilingData) == 224, "MegaMoE tiling ABI changed");
-    const MegaMoeImpl::WorkspaceInfo info(nullptr, &tiling_);
-    int64_t workspace_bytes = info.workspaceSize;
+    int64_t workspace_bytes = ll ? 0 : MegaMoeImpl::WorkspaceInfo(nullptr, &tiling_).workspaceSize;
     if (optimized_shape && symmetric_bytes >= optimized_required) {
         auto optimized = MakeOptimizedPlan(
             tiling_.bs, tiling_.h, tiling_.hiddenDim, tiling_.topK, tiling_.moeExpertPerRank, tiling_.epWorldSize,
@@ -318,6 +344,15 @@ int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk
                     bool is_a4w4, bool early_reduce, bool native_ll)
 {
     TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE backend: ", backend);
+    if (native_ll) {
+        TORCH_CHECK(backend == "mte" && early_reduce, "LL requires the registered, banked peer window");
+        // This query precedes plan construction and has no shared count.
+        // Only routed rows occupy the two registered receive banks.
+        CheckLlWindow(world, experts, tokens, topk, hidden, 0);
+        const auto bytes = OptimizedBufferSize(world, experts, tokens, topk, hidden, is_a4w4, true, true);
+        TORCH_CHECK(bytes <= Session::kMegaMoeCapacityLimit, "LL window exceeds symmetric heap capacity");
+        return bytes;
+    }
     if (backend == "urma") {
         return urma_buffer_size(world, experts, tokens, topk, hidden, route_weight_before_quant);
     }
@@ -326,7 +361,7 @@ int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk
                     experts > 0 && experts <= 128 && hidden == 5120 && topk == 6 &&
                     (world * experts == 384 || world * experts == 448) &&
                         tokens >= 1 && tokens <= 1024, "Invalid EP64 peer window");
-        const auto bytes = OptimizedBufferSize(world, experts, tokens, topk, hidden, is_a4w4, early_reduce, native_ll);
+        const auto bytes = OptimizedBufferSize(world, experts, tokens, topk, hidden, is_a4w4, early_reduce);
         TORCH_CHECK(bytes <= Session::kMegaMoeCapacityLimit, "Peer window exceeds symmetric heap capacity");
         return bytes;
     }
@@ -348,15 +383,19 @@ int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, 
 {
     const PlatformInfo platform = GetPlatformInfo();
     int64_t max_bytes = 0;
+    if (native_ll) {
+        TORCH_CHECK(include_mte && !include_urma, "LL needs an independent workspace");
+        CheckLlPlan(world, experts, max_tokens, topk, hidden, shared_experts, intermediate, ranks_per_node,
+                    is_a8w4, peer_put, route_weight_before_quant, variable_token_counts);
+    }
     const bool mte_supported = hidden >= 1024 && hidden <= 8192 && hidden % 64 == 0 && intermediate >= 256 &&
                                intermediate <= 4096 && intermediate % 128 == 0 && shared_experts >= 0 &&
                                shared_experts <= 8 && max_tokens <= 65536;
     if (include_mte && mte_supported) {
         MegaMoeTilingData tiling = MakeTiling(max_tokens, hidden, intermediate * 2, topk, experts, world, max_tokens,
-                                              is_a8w4, shared_experts, platform);
+                                              is_a8w4, shared_experts, platform, native_ll);
         tiling.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node);
-        const MegaMoeImpl::WorkspaceInfo info(nullptr, &tiling);
-        int64_t mte_ws = info.workspaceSize;
+        int64_t mte_ws = native_ll ? 0 : MegaMoeImpl::WorkspaceInfo(nullptr, &tiling).workspaceSize;
         if (!is_a8w4 || hidden % 256 == 0) {
             auto optimized = MakeOptimizedPlan(
                 tiling.bs, tiling.h, tiling.hiddenDim, tiling.topK, tiling.moeExpertPerRank, tiling.epWorldSize,

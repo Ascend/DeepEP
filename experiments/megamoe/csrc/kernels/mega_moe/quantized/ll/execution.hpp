@@ -29,8 +29,8 @@ __aicore__ inline void activate(const Flow& f, const Tile& tile, Clock<Trace>& c
     auto* weights = reinterpret_cast<__ubuf__ float*>(weightOffset);
     const auto rows = tile.rows - offset < 128U ? tile.rows - offset : 128U;
     clock.start(Activate, tile.block, tile.column);
-    // The lower A4 consumer runs independently and has no issue watermark.
-    // Its first FIX also proves that all routing weights are visible.
+    // For the lower A4 consumer, FIX proves routing-weight visibility
+    // even when it can run ahead of the cube issue watermark.
     if constexpr (Packed && Half == 0) take<PIPE_V>(lane, slot.credit());
     if (!tile.shared && (Packed || Half == 0)) {
         // FIX credits cover the payload, not this independently prefetched
@@ -54,13 +54,13 @@ __aicore__ inline void activate(const Flow& f, const Tile& tile, Clock<Trace>& c
     }
     fence<PIPE_V, PIPE_MTE3>(1);
     const uint32_t bytes = Packed && !tile.shared ? 64 : 128;
-    auto* dst = f.input(tile.shared, false, tile.block) + (offset * 18 + tile.column) * bytes;
+    auto* dst = f.input(tile.shared, false, tile.block) + (offset * f.upCols() + tile.column) * bytes;
     auto* sf = reinterpret_cast<__gm__ int16_t*>(f.scales(tile.shared, false, tile.block)) +
                tile.column * 512 + offset;
     // G2 is read across all column owners, not just the preceding FIX owner.
     constexpr auto store = Packed ? static_cast<asc_store_l2_cache_mode>(12)
                                   : asc_store_l2_cache_mode::NORMAL_LAST_VICTIM;
-    asc_copy_ub2gm_align(dst, data, rows, bytes, store, 18 * bytes, bytes);
+    asc_copy_ub2gm_align(dst, data, rows, bytes, store, f.upCols() * bytes, bytes);
     asc_copy_ub2gm_align(sf, exponents, 2, 2 * rows, store, 512, 256);
     arrive<PIPE_MTE3>(lane, slot.credit());
     clock.stop(Activate);
@@ -96,6 +96,32 @@ __aicore__ inline void lower(const Flow& f, Clock<Trace>& clock)
     uint32_t upSerial = 0;
     Schedule tasks{};
     Tile t{};
+    if (Puller::striped(f)) {
+        // The same two FIX credits cover shared and routed tiles. Do not
+        // enqueue a vector wait for an input which this core must pull.
+        // An issue watermark permits waiting; FIX still guards the data.
+        Puller pull{};
+        pull.init(f);
+        uint32_t ordinal = 0;
+        bool valid = false;
+        while (!tasks.done || !pull.done) {
+            if (!pull.done) pull.step(f, clock, true);
+            if (tasks.done) continue;
+            if (!valid) valid = tasks.tryNext(f, t);
+            if (!valid) continue;
+            if (t.up) {
+                if (asc_load_dev(f.issued()) <= ordinal) continue;
+                activate<0>(f, t, clock, upSerial++);
+                publishActivation(f, t, false);
+            }
+            // The issue counter includes G2 even though its FIX is
+            // acknowledged only by sub1. FIX bank rotation counts G1.
+            ++ordinal;
+            valid = false;
+        }
+        pull.finish(f);
+        return;
+    }
     while (tasks.next(f, t)) {
         if (!t.up) continue;
         activate<0>(f, t, clock, upSerial++);
@@ -171,8 +197,8 @@ __aicore__ inline void service(const Flow& f, Clock<Trace>& clock)
         // exists. Leave a credit for shared G1, then take a bounded burst
         // without polling FIX or SQ on each sparse panel. Fall back on
         // the first unavailable ticket or long per-owner interval.
-        if ((!Packed || Local == 7) && f.a.bs <= 64 && !pull.done) {
-            if ((f.core & 15U) < 9U) consumer.step(f, clock);
+        if (f.a.bs <= 64 && !pull.done) {
+            if (f.sharedN() && (f.core & 15U) < f.upCols() / 2U) consumer.step(f, clock);
             for (uint32_t turn = 0; turn < 5 && !pull.done; ++turn) {
                 if (!pull.step(f, clock) || pull.cursor != pull.limit) break;
             }
@@ -210,7 +236,7 @@ __aicore__ inline void retire(const Flow& f, uint32_t sub)
     const Flow previous{f.a, f.core, f.epoch ^ 1U};
     asc_sync_pipe(PIPE_ALL);
     for (uint32_t i = id; i < 4 * extent + 12; i += 64U) {
-        const uint32_t shift = i < 12 ? 4 * Capacity + i : i - 12;
+        const uint32_t shift = i < 12 ? SharedSlots + i : i - 12;
         auto* p = previous.counter(shift);
 #pragma unroll
         for (uint32_t j = 0; j < 4; ++j) asc_store_dev(p + j * 32U, 0U);

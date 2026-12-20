@@ -89,6 +89,33 @@ buffer = SymmBuffer(
 
 量化接口签名参照 DeepGEMM `78b6900`。CPU 参考与算子均在 GMM2 后施加路由权重；将乘权移到中间量化前会改变舍入位置，两种结果可能不同。兼容入口 `mega_moe(x, ids, weights, w1, w2, buffer, ...)` 返回 `(y, per_call_counts)`。
 
+#### EP64 Hybrid LL 推理
+
+单层调用需要初始化 HCCL 进程组，显式设置 `hybrid_ll=True`、`combine_transport="hybrid"` 和
+`route_weight_before_quant=True`。路由权重在中间量化前施加，使用带正限幅的 SwiGLU。
+各 rank 使用相同的 B，路由专家不可重复。仅支持每机 8 卡的 EP64、独占 UDMA 队列和 A8W4/A4W4，
+共享专家可选一个 A8W8。该入口不支持变长、训练、软限幅或融合 RMSNorm。
+
+- 每卡 1～16 个路由专家，K 为 1～16，容量为 1～1024。
+- H 为 1024～8192 的 512 倍数，I 为 256～4096 的 256 倍数。BF16 归并帧须满足
+  `2 * H * (K + S) <= 208 * 1024`。
+- 每个 W4 注册视图占用 `38 MiB + 4 * 1024 * H * K` 字节（含两个回传区）。混跑三视图还须满足
+  总容量限制。首次调用会转换权重，图捕获和计时前应以同一缓冲区、同一组权重预热。
+
+八个节点按常规 torchrun 多机方式设置 `MASTER_ADDR`、`MASTER_PORT` 和各自的 `NODE_RANK`，分别运行
+
+```bash
+torchrun --nnodes=8 --nproc-per-node=8 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+  --module deep_ep_experimental.megamoe.benchmark --config ep64_ll_a8w4_e384 \
+  --mode perf --input fp8 --hybrid-ll --output-dir ./ll-results
+```
+
+批量启动也可传 `--hybrid-ll`。自定义配置可从上述 JSON 修改模型字段，保留
+`numerics` 为 `deepgemm-a8w4` 或 `deepgemm-a4w4`。检查 `last_launched_backend` 为
+`hybrid_ll`。调度信息中 `native_specialized=1` 表示编译期固定参数，0 表示使用运行时形状。
+两者均通过同机 MTE 和跨机 UDMA 回传。比较端到端 P50、P95 时应对每轮取最慢 rank，再对全部轮次求分位数。
+
 #### 共享专家策略
 
 W4A8 路由专家沿用 Prefill 的 Wave 调度。当 S>0 时，共享专家按本次实际 B 选择小 BS 或 Prefill 策略，容量 `num_max_tokens_per_rank` 不参与判断。

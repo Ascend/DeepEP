@@ -9,13 +9,18 @@
 namespace NativeWave::LL {
 constexpr uint32_t Local = DEEPEP_LL_LOCAL;
 constexpr bool Packed = DEEPEP_LL_PACKED;
-constexpr uint32_t Capacity = 1544;  // ceil(64 * 1024 * 6 / 256) + expert tails
-constexpr uint32_t Protocol = (15U << 20) + (128U << 10);
+// Local == 0 is the runtime geometry family. Keep the two common
+// layouts constant-folded without making them admission requirements.
+constexpr bool Dynamic = Local == 0;
+constexpr uint32_t MaxLocal = Dynamic ? 16U : Local;
+constexpr uint32_t Capacity = Dynamic ? 4112U : 1544U;
+constexpr uint32_t Protocol = Window::Statistics + (128U << 10);
 constexpr uint32_t Lines = Protocol + 8192;
 // Four 128-byte sectors per completion group. Place stages that are
 // 32 panels apart into distinct quarters of a sector, keeping the common
 // case (up to 32 live panels) free of unrelated atomic updates.
-constexpr uint32_t ProgressSlots = 4 * Capacity + 12;
+constexpr uint32_t SharedSlots = 4U * 4112U;
+constexpr uint32_t ProgressSlots = SharedSlots + 12;
 constexpr uint32_t ProgressStripes = (ProgressSlots + 511U) / 512U;
 constexpr uint32_t ProgressBytes = ProgressStripes * 128U * 512U;
 static_assert(Lines + ProgressBytes <= Window::Results);
@@ -28,15 +33,15 @@ static_assert(!(Alternate & 511U));
 static_assert(AlternateLines + ProgressBytes <= Window::Input - 2U * Window::Peers * 8U * sizeof(uint64_t));
 
 // A published value always carries panels + 1 in bits [0,10].
-// For seven single-row-per-source experts only, bit 31 selects a
+// For up to seven single-row-per-source experts, bit 31 selects a
 // validated compact directory: base in [25,30], seven deltas in [11,24].
 constexpr uint32_t ExtentMask = (1U << 11) - 1U;
 constexpr uint32_t InlinePanels = 1U << 31;
-static_assert(Capacity + 1 <= ExtentMask && Window::Peers == 64U);
+static_assert((Dynamic || Capacity + 1 <= ExtentMask) && Window::Peers == 64U);
 
 __aicore__ inline uint32_t panelCount(uint32_t encoded)
 {
-    return (Local == 7 ? (encoded & ExtentMask) : encoded) - 1U;
+    return (Dynamic ? encoded : (encoded & ExtentMask)) - 1U;
 }
 
 __aicore__ inline uint32_t inlineRows(uint32_t encoded, uint32_t expert)
@@ -55,6 +60,7 @@ struct Args {
     __gm__ bfloat16_t* y;
     uint64_t channels;
     __gm__ int64_t* timer;
+    uint32_t h, i, k, experts, shared;
 };
 
 // Persistent owner words live outside the banked total and issue words.
@@ -110,51 +116,65 @@ __aicore__ inline void fence(uint32_t id)
 struct Flow {
     const Args& a;
     uint32_t core, epoch;
-    static constexpr uint32_t Activation = Packed ? 2560 : 5120;
-    static constexpr uint32_t Mid = Packed ? 1152 : 2304;
-    static constexpr uint32_t PanelBytes = 256 * (Activation + 160 + Mid + 72 + 10240 + 8);
+    static constexpr uint32_t Packing = Packed ? 2U : 1U;
+    __aicore__ inline uint32_t width() const { return Dynamic ? a.h : Window::Width; }
+    __aicore__ inline uint32_t inner() const { return Dynamic ? a.i : 2304U; }
+    __aicore__ inline uint32_t routesN() const { return Dynamic ? a.k : Window::Routes; }
+    __aicore__ inline uint32_t locals() const { return Dynamic ? a.experts : Local; }
+    __aicore__ inline uint32_t sharedN() const { return Dynamic ? a.shared : 1U; }
+    __aicore__ inline uint32_t upCols() const { return inner() / 128U; }
+    __aicore__ inline uint32_t downCols() const { return width() / 256U; }
+    __aicore__ inline uint32_t inputBytes() const { return width() / Packing; }
+    __aicore__ inline uint32_t activationPitch() const { return inputBytes() + width() / 32U; }
+    __aicore__ inline uint32_t midPitch() const { return inner() / Packing + inner() / 32U; }
+    __aicore__ inline uint32_t panelBytes() const
+    {
+        return 256U * (activationPitch() + midPitch() + 2U * width() + 8U);
+    }
     __aicore__ inline __gm__ uint8_t* sharedBase(uint32_t block) const
     {
-        return a.scratch + (512U << 10) + block * 256 * (2304 + 72 + 10240);
+        return a.scratch + (512U << 10) + block * 256U * (inner() + inner() / 32U + 2U * width());
     }
     __aicore__ inline __gm__ uint8_t* routedBase(uint32_t block) const
     {
-        return a.scratch + (16U << 20) + static_cast<uint64_t>(block) * PanelBytes;
+        return a.scratch + ((Dynamic ? 32U : 16U) << 20) + static_cast<uint64_t>(block) * panelBytes();
     }
     __aicore__ inline __gm__ uint8_t* input(bool shared, bool up, uint32_t block) const
     {
-        if (shared) return up ? a.x + block * 256 * 5120 : sharedBase(block);
-        return routedBase(block) + (up ? 0 : 256 * (Activation + 160));
+        if (shared) return up ? a.x + block * 256U * width() : sharedBase(block);
+        return routedBase(block) + (up ? 0U : 256U * activationPitch());
     }
     __aicore__ inline __gm__ uint8_t* scales(bool shared, bool up, uint32_t block) const
     {
-        if (shared) return up ? a.sx + block * 256 * 160 : sharedBase(block) + 256 * 2304;
-        return routedBase(block) + 256 * (up ? Activation : Activation + 160 + Mid);
+        if (shared) return up ? a.sx + block * 256U * (width() / 32U) : sharedBase(block) + 256U * inner();
+        return routedBase(block) + 256U * (up ? inputBytes() : activationPitch() + inner() / Packing);
     }
     __aicore__ inline __gm__ bfloat16_t* output(bool shared, uint32_t block) const
     {
-        auto* addr = shared ? sharedBase(block) + 256 * (2304 + 72)
-                            : routedBase(block) + 256 * (Activation + 160 + Mid + 72);
+        auto* addr = shared ? sharedBase(block) + 256U * (inner() + inner() / 32U)
+                            : routedBase(block) + 256U * (activationPitch() + midPitch());
         return reinterpret_cast<__gm__ bfloat16_t*>(addr);
     }
     __aicore__ inline __gm__ float* weights(uint32_t block) const
     {
-        return reinterpret_cast<__gm__ float*>(routedBase(block) + PanelBytes - 2048);
+        return reinterpret_cast<__gm__ float*>(routedBase(block) + panelBytes() - 2048);
     }
     __aicore__ inline __gm__ uint32_t* routes(uint32_t block) const
     {
-        return reinterpret_cast<__gm__ uint32_t*>(routedBase(block) + PanelBytes - 1024);
+        return reinterpret_cast<__gm__ uint32_t*>(routedBase(block) + panelBytes() - 1024);
     }
-    // A long seven-expert wave has eight rows or fewer per owner.
+    // A long routed wave has eight rows or fewer per owner.
     // Group four consecutive panels of that owner's tags in one sector.
     // The sparse/skew overflow keeps the original per-panel storage.
-    static constexpr uint32_t StripeStep = 5;
+    static constexpr uint32_t StripeStep = Local == 7 ? 5U : 7U;
     static constexpr uint32_t BookOffset = 64U << 10, BookPanels = 64U;
-    static_assert(32768U + Local * 64U * sizeof(uint32_t) <= BookOffset);
+    static constexpr uint32_t PrefixOffset = Dynamic ? 52U << 10 : 32768U;
+    static_assert(Capacity * sizeof(Panel) <= PrefixOffset);
+    static_assert(PrefixOffset + MaxLocal * 64U * sizeof(uint32_t) <= BookOffset);
     static_assert(BookOffset + BookPanels * 1024U <= (512U << 10));
     __aicore__ inline bool booked(uint32_t block) const
     {
-        return Local == 7 && !Packed && a.bs > 512U && block < BookPanels;
+        return !Packed && a.bs * routesN() > 3U * 256U * locals() && block < BookPanels;
     }
     __aicore__ inline __gm__ uint32_t* returnTag(uint32_t block, uint32_t row) const
     {
@@ -171,7 +191,7 @@ struct Flow {
     }
     __aicore__ inline __gm__ uint32_t* prefix(uint32_t expert) const
     {
-        return reinterpret_cast<__gm__ uint32_t*>(a.scratch + 32768) + expert * 64;
+        return reinterpret_cast<__gm__ uint32_t*>(a.scratch + PrefixOffset) + expert * 64;
     }
     __aicore__ inline __gm__ uint32_t* total() const
     {
@@ -190,7 +210,7 @@ struct Flow {
     }
     __aicore__ inline __gm__ uint32_t* first(uint32_t phase, uint32_t block) const
     {
-        const uint32_t slot = phase < SharedUp ? 4 * block + phase : 4 * Capacity + 3 * block + phase - SharedUp;
+        const uint32_t slot = phase < SharedUp ? 4 * block + phase : SharedSlots + 3 * block + phase - SharedUp;
         return counter(slot);
     }
     __aicore__ inline __gm__ uint32_t* line(uint32_t phase, uint32_t block) const
@@ -227,8 +247,9 @@ struct Schedule {
 
     __aicore__ inline bool tryNext(const Flow& f, Tile& out)
     {
-        const uint32_t groups = (f.a.bs + 255U) >> 8;
-        const uint32_t sharedUp = 9 * groups;
+        const uint32_t groups = f.sharedN() * ((f.a.bs + 255U) >> 8);
+        const uint32_t u = f.upCols() / 2U, d = f.downCols() / 2U;
+        const uint32_t sharedUp = u * groups;
         for (;;) {
             uint32_t base, count, origin, step = 16;
             bool shared, first;
@@ -245,19 +266,17 @@ struct Schedule {
                     asc_sync_data_barrier(DSB_DDR);
                 }
                 const uint32_t blocks = panelCount(encoded);
-                const uint32_t upEnd = blocks * 9U, downEnd = blocks * 10U;
-                const bool shortTail = !Packed && Local == 6 && blocks == 6 && groups == 1;
+                const uint32_t upEnd = blocks * u, downEnd = blocks * d;
+                const bool shortTail = !Packed && groups == 1 && (downEnd & 15U) > d;
                 const uint32_t last = down + 16 < downEnd ? down + 16 : downEnd;
-                // Short seven-expert batches release the first down turn
-                // after two up turns. Keep two panels in reserve for long
-                // waves, including startup, to cover activation backpressure.
-                const uint32_t slack = Local == 7 && f.a.bs <= 128 ? 1U : 2U;
+                // Preserve enough ready up panels to cover each down turn.
+                const uint32_t slack = f.a.bs * f.routesN() < 128U * f.locals() ? 1U : 2U;
                 // During drain, a partial final up turn can hold a complete
                 // down panel behind its slowest activation. Advance it while
                 // at most five down turns are still available to hide FIX.
                 const bool drainUp = !Packed && groups >= 4U && blocks >= 16U &&
                                      up + step >= upEnd && down + 5U * step >= downEnd;
-                if (up < upEnd && (drainUp || down >= downEnd || up < 9U * (slack + (last + 9U) / 10U))) {
+                if (up < upEnd && (drainUp || down >= downEnd || up < u * (slack + (last + d - 1U) / d))) {
                     first = true;
                     shared = false;
                     count = upEnd;
@@ -268,16 +287,16 @@ struct Schedule {
                     shared = first = false;
                     count = downEnd;
                     base = down;
-                    if (shortTail && down >= 48U) step = 10;
+                    if (shortTail && down + 16U >= downEnd) step = d;
                     down += step;
                     origin = sharedUp + upEnd;
-                } else if (tail < groups * 10U) {
+                } else if (tail < groups * d) {
                     first = false;
                     shared = true;
                     base = tail;
                     tail += step;
                     origin = sharedUp + upEnd + (shortTail ? 0 : downEnd);
-                    count = groups * 10U;
+                    count = groups * d;
                 } else {
                     done = true;
                     return false;
@@ -286,13 +305,13 @@ struct Schedule {
             const uint32_t lane = (f.core - origin) & 15U;
             const uint32_t i = lane + base;
             if (lane >= step || i >= count) continue;
-            const uint32_t width = first ? 9 : 10;
+            const uint32_t width = first ? u : d;
             const uint32_t m = i / width;
             const uint32_t n = (f.core >> 4) * width + i % width;
             if (shared) {
                 const uint32_t left = f.a.bs - m * 256U;
                 out = {m, n, 0, left < 256U ? left : 256U, true, first};
-            } else if (Local == 7 && (encoded & InlinePanels)) {
+            } else if (!Dynamic && (encoded & InlinePanels)) {
                 out = {m, n, m, inlineRows(encoded, m), false, first};
             } else {
                 auto* p = f.panels() + m;

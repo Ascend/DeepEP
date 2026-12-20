@@ -44,8 +44,8 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     }
     if (optimized_tiling_ && optimized_tiling_->nativeLl) {
         TORCH_CHECK(use_optimized && !compute_replay_ && !routed_table && !shared_table &&
-                    x_scales && activation_clamp && shared_weight1 && optimized_tiling_->llChannels,
-                    "LL requires prequantized inputs, S1 and direct prepared weights");
+                    x_scales && activation_clamp && optimized_tiling_->llChannels,
+                    "LL requires prequantized inputs and direct prepared weights");
     }
     TORCH_CHECK(x_fp4.has_value() == is_a4w4_ && x_fp4_sf.has_value() == is_a4w4_,
                 "Packed activation and scale must match the plan precision");

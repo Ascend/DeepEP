@@ -16,11 +16,13 @@ constexpr uint32_t Row = Width * sizeof(bfloat16_t);
 constexpr uint32_t Segment = 512U;
 constexpr uint32_t Marker = 32U;
 constexpr uint32_t Cores = 32U;
-constexpr uint32_t Keep = 4U;
+constexpr uint32_t Keep = Dynamic ? 2U : 4U;
+constexpr uint32_t MaxRow = Dynamic ? Window::MaxWidth * sizeof(bfloat16_t) : Row;
+constexpr uint32_t MaxRoutes = Dynamic ? Window::MaxRoutes : Routes;
 constexpr uint32_t Burst = 32U;
 constexpr uint32_t Page = 256U;
 constexpr uint32_t CopyArea = 172U << 10;
-constexpr uint32_t Map = CopyArea + Keep * Row;
+constexpr uint32_t Map = CopyArea + Keep * MaxRow;
 constexpr uint32_t Batch = 216U << 10;
 constexpr uint32_t Panels = 220U << 10;
 constexpr uint32_t Tags = 223U << 10;
@@ -38,8 +40,14 @@ __aicore__ inline __ubuf__ T* ub(uint32_t bytes)
     return reinterpret_cast<__ubuf__ T*>(static_cast<uintptr_t>(bytes));
 }
 
-__aicore__ inline uint32_t bank(uint32_t epoch)
+__aicore__ inline uint32_t bytesPerRow(const Flow& f)
 {
+    return f.width() * sizeof(bfloat16_t);
+}
+
+__aicore__ inline uint32_t bank(const Flow& f, uint32_t epoch)
+{
+    if constexpr (Dynamic) return Window::Results + (epoch & 1U) * Window::bankBytes(f.width(), f.routesN());
     return Window::Results + (epoch & 1U) * Window::BankBytes;
 }
 
@@ -100,7 +108,10 @@ struct Transmitter {
         const uint32_t owner = (f.core + (f.a.rank & 56U) + 8U) & 63U;
         auto* cache = f.a.window + Cache + f.core * CacheStride;
         auto* tag = reinterpret_cast<__gm__ uint64_t*>(cache);
-        const bool hot = asc_load_dev(tag) == f.a.channels;
+        // A registered uint64_t handle table can be reused by plans
+        // selecting different planes. Include the plane in its free low bit.
+        const uint64_t key = f.a.channels | plane;
+        const bool hot = asc_load_dev(tag) == key;
         if (hot) {
             load(ub<uint8_t>(Map), cache + 64U, MapBytes);
             signal<PIPE_MTE2, PIPE_S>(4);
@@ -125,7 +136,7 @@ struct Transmitter {
                                  asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, MapBytes, MapBytes);
             fence<PIPE_MTE3, PIPE_S>(5);
             asc_sync_data_barrier(DSB_DDR);
-            asc_store_dev(tag, f.a.channels);
+            asc_store_dev(tag, key);
         }
     }
 
@@ -213,7 +224,7 @@ struct Transmitter {
         asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(queue.sqDoorbell), queue.head);
     }
 
-    __aicore__ inline void write(__ubuf__ Address* dest, uint32_t offset, __gm__ bfloat16_t* src)
+    __aicore__ inline void write(__ubuf__ Address* dest, uint32_t offset, __gm__ bfloat16_t* src, uint32_t bytes)
     {
         // Keep the last descriptor patchable until another row is ready.
         if (staged == limit) flush(false);
@@ -224,7 +235,7 @@ struct Transmitter {
         w[3] = dest->eidHi;
         w[4] = dest->key;
         w[5] = dest->base + offset;
-        w[6] = Row;
+        w[6] = bytes;
         w[7] = reinterpret_cast<uint64_t>(src);
         ++staged;
     }
@@ -243,8 +254,9 @@ struct Sender {
     {
         // A single short row should already be on the wire when its
         // owner waits for the next G2. The fenced tail stays unchanged.
-        trigger = Local == 7 && f.a.bs <= 32U ? 1U :
-                  f.a.bs <= 64U ? 2U : (f.a.bs <= 256U ? 4U : 12U);
+        const uint32_t work = f.a.bs * f.routesN();
+        const uint32_t stripe = f.locals() * striped::Cores;
+        trigger = work < stripe ? 1U : (work <= 2U * stripe ? 2U : (work <= 8U * stripe ? 4U : 12U));
         tx.init(f);
     }
 
@@ -284,6 +296,21 @@ struct Sender {
         }
     }
 
+    // The preceding panel has released Down. Check the final tag only
+    // when its producer has also released Pulled. Share the acquisition
+    // barrier with loadTags; a miss never waits for the next panel.
+    __aicore__ inline bool acquireShortTail(const Flow& f, uint32_t count, uint32_t lastRows)
+    {
+        const uint32_t next = (cursor + Flow::StripeStep) & 31U;
+        const bool single = next < lastRows && next + striped::Cores >= lastRows;
+        const bool valid = single && f.ready(Pulled, block + 1U, lastRows < 32U ? lastRows : 32U);
+        loadTags(f, count);
+        if (next >= lastRows) return true;
+        if (!valid) return false;
+        const uint32_t peer = asc_load_dev(f.returnTag(block + 1U, next)) >> 16U;
+        return (peer >> 3U) == (f.a.rank >> 3U);
+    }
+
     __aicore__ inline uint32_t tagAt(const Flow& f) const
     {
         auto* tags = striped::ub<volatile uint32_t>(striped::Tags);
@@ -291,16 +318,15 @@ struct Sender {
         return rows > 96U ? tags[cursor] : asc_load_dev(f.routes(block) + cursor);
     }
 
-    __aicore__ inline void copy(__gm__ bfloat16_t* dst, __gm__ bfloat16_t* src)
+    __aicore__ inline void copy(__gm__ bfloat16_t* dst, __gm__ bfloat16_t* src, uint32_t bytes)
     {
         const uint32_t slot = local % striped::Keep;
         const uint32_t event = slot + 4U;
-        auto* row = striped::ub<bfloat16_t>(striped::CopyArea + slot * striped::Row);
+        auto* row = striped::ub<bfloat16_t>(striped::CopyArea + slot * striped::MaxRow);
         if (local++ >= striped::Keep) waitFlag<PIPE_MTE3, PIPE_MTE2>(event);
-        striped::load(row, src, striped::Row);
+        striped::load(row, src, bytes);
         fence<PIPE_MTE2, PIPE_MTE3>(event);
-        asc_copy_ub2gm_align(dst, row, 1U, striped::Row, asc_store_l2_cache_mode::NOTALLOC_CLEAN,
-                             striped::Row, striped::Row);
+        asc_copy_ub2gm_align(dst, row, 1U, bytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN, bytes, bytes);
         signal<PIPE_MTE3, PIPE_MTE2>(event);
     }
 
@@ -313,10 +339,11 @@ struct Sender {
             if (!encoded) return false;
             asc_sync_data_barrier(DSB_DDR);
             blocks = panelCount(encoded);
-            if (blocks && !(Local == 7 && (encoded & InlinePanels))) page(f);
+            if (blocks && !(!Dynamic && (encoded & InlinePanels))) page(f);
             loaded = encoded;
         }
         if (block < blocks) {
+            bool seal = false;
             if (!rows) {
                 auto* p = striped::ub<volatile uint32_t>(striped::Panels) + 3U * (block % striped::Page);
                 // Rotate the partial stripe independently of route order.
@@ -326,16 +353,25 @@ struct Sender {
                     const uint32_t phase = (f.a.rank >> 1) + 2U * (f.a.rank >> 3) + 3U;
                     cursor = (f.core + Flow::StripeStep * block - phase) & 31U;
                 } else {
-                    cursor = (f.core + 7U * block) & 31U;
+                    cursor = (f.core + Flow::StripeStep * block) & 31U;
                 }
-                const uint32_t count = Local == 7 && (loaded & InlinePanels) ? inlineRows(loaded, block) : p[2];
+                const uint32_t count = !Dynamic && (loaded & InlinePanels) ? inlineRows(loaded, block) : p[2];
                 if (cursor < count) {
-                    if (!f.ready(Down, block, 20U)) {
+                    if (!f.ready(Down, block, f.downCols())) {
                         if (tx.staged >= trigger) tx.flush(false);
                         else tx.poll<false>();
                         return false;
                     }
-                    loadTags(f, count);
+                    // Only look forward within a resident directory page.
+                    // A short penultimate stripe retires in this service turn.
+                    if (block + 2U == blocks && count <= 2U * striped::Cores &&
+                        block % striped::Page + 1U < striped::Page) {
+                        const uint32_t lastRows = !Dynamic && (loaded & InlinePanels) ?
+                                                  inlineRows(loaded, block + 1U) : p[5];
+                        seal = acquireShortTail(f, count, lastRows);
+                    } else {
+                        loadTags(f, count);
+                    }
                 }
                 rows = count;
             }
@@ -346,19 +382,23 @@ struct Sender {
                 for (; cursor < rows && cursor < bound; cursor += striped::Cores) {
                     const uint32_t tag = tagAt(f);
                     const uint32_t peer = tag >> 16U;
-                    const uint32_t offset = striped::bank(f.epoch) + (tag & 0xffffU) * striped::Row;
-                    auto* src = f.output(false, block) + cursor * striped::Width;
+                    const uint32_t bytes = striped::bytesPerRow(f);
+                    const uint32_t offset = striped::bank(f, f.epoch) + (tag & 0xffffU) * bytes;
+                    auto* src = f.output(false, block) + cursor * f.width();
                     auto* dst = striped::ub<striped::Address>(striped::Map) + peer;
                     if ((peer >> 3U) == (f.a.rank >> 3U)) {
-                        copy(reinterpret_cast<__gm__ bfloat16_t*>(dst->base + offset), src);
+                        copy(reinterpret_cast<__gm__ bfloat16_t*>(dst->base + offset), src, bytes);
                     } else {
-                        tx.write(dst, offset, src);
+                        tx.write(dst, offset, src, bytes);
                         ++sent;
                     }
                 }
                 clock.stop(Push);
                 if (cursor < rows) return true;
             }
+            // No remote rows remain. The final MTE still needs its Down,
+            // and the ordinary final flush is a no-op after this checkpoint.
+            if (seal) tx.flush(true);
             rows = 0;
             if (++block < blocks) {
                 if (!(block % striped::Page)) page(f);
@@ -384,16 +424,16 @@ struct Sender {
 };
 
 namespace striped {
-constexpr uint32_t Depth = 3;
+constexpr uint32_t Depth = Dynamic ? 1U : 3U;
 constexpr uint32_t State = 256;
 constexpr uint32_t Fill = 512;
 constexpr uint32_t Start = 4096;
-constexpr uint32_t Frame = (Routes + 1U) * Row;
+constexpr uint32_t Frame = Dynamic ? (208U << 10) : (Routes + 1U) * Row;
 constexpr uint32_t Samples = 216U << 10;
 constexpr uint32_t MaxTokens = Window::Rows / Window::Peers;
 static_assert(State + Depth * Marker <= Fill && Fill + Marker <= Start);
-static_assert(Start + Depth * Frame <= Samples && Samples + MaxTokens * Routes * Marker <= (228U << 10));
-static_assert(Window::Ready + Cores * 64U <= Cache && Routes * Window::Rows * (Row / Segment) / Cores < 65536U);
+static_assert(Start + Depth * Frame <= Samples && Samples + MaxTokens * MaxRoutes * Marker <= (228U << 10));
+static_assert(Window::Ready + Cores * 64U <= Cache && MaxRoutes * Window::Rows * (MaxRow / Segment) / Cores < 65536U);
 
 // No rank can send the next contents of this inactive bank until it sees
 // our next invocation's count. Every AIV0 (including idle ones) rearms a
@@ -409,19 +449,35 @@ __aicore__ inline void rearm(const Flow& f)
     auto* stamp = ub<uint64_t>(Fill);
 #pragma unroll
     for (uint32_t i = 0; i < Marker / sizeof(uint64_t); ++i) stamp[i] = ~uint64_t{0};
-    auto* dst = f.a.window + bank(f.epoch ^ 1U) + begin * Routes * Row + Segment - Marker;
-    const uint32_t n = (end - begin) * Routes * (Row / Segment);
+    const uint32_t stride = f.routesN() * bytesPerRow(f);
+    auto* dst = f.a.window + bank(f, f.epoch ^ 1U) + begin * stride + Segment - Marker;
+    uint32_t n = (end - begin) * (stride / Segment);
     fence<PIPE_S, PIPE_MTE3>(5);
+    if constexpr (Dynamic) {
+        // The largest legal frame spans more segments than a single
+        // 12-bit burst count can describe over an owner's token stripe.
+        constexpr uint32_t batch = 4095U;
+        while (n > batch) {
+            asc_copy_ub2gm_align(dst, ub<uint8_t>(Fill), batch, Marker,
+                                 asc_store_l2_cache_mode::NOTALLOC_CLEAN, Segment, 0U);
+            dst += batch * Segment;
+            n -= batch;
+        }
+    }
     asc_copy_ub2gm_align(dst, ub<uint8_t>(Fill), n, Marker, asc_store_l2_cache_mode::NOTALLOC_CLEAN, Segment, 0U);
 }
 
-// Accumulate the exact ordered FP32 sum of six preweighted BF16 rows and
-// the shared row. C310 delivers 512-byte segments. The second vector in
+// Accumulate the ordered FP32 sum of the preweighted BF16 routes, then
+// the optional shared row. C310 delivers 512-byte segments. The second vector in
 // every segment includes its protected 32-byte marker. Inputs are finite,
 // so the reserved 0xffff BF16 NaN cannot arise from a valid routed row.
-__simd_vf__ inline void combine(__ubuf__ bfloat16_t* rows, __ubuf__ uint16_t* status)
+__simd_vf__ inline void combine(__ubuf__ bfloat16_t* rows, __ubuf__ uint16_t* status,
+                                uint32_t hidden, uint32_t topk, uint32_t shared)
 {
     constexpr uint32_t V = Segment / (2U * sizeof(bfloat16_t));
+    const uint32_t width = Dynamic ? hidden : Width;
+    const uint32_t routed = Dynamic ? topk : Routes;
+    const uint32_t total = Dynamic ? topk + shared : Routes + 1U;
     const auto all = asc_create_mask_b16(PAT_ALL);
     const auto wide = asc_create_mask_b32(PAT_ALL);
     vector_bfloat16_t zero;
@@ -429,25 +485,27 @@ __simd_vf__ inline void combine(__ubuf__ bfloat16_t* rows, __ubuf__ uint16_t* st
     asc_duplicate_scalar(zero, 0);
     asc_duplicate_scalar(maximum, uint16_t{0});
     auto* output = rows;
-    for (uint32_t col = 0; col < Width; col += 2U * V) {
+    for (uint32_t col = 0; col < width; col += 2U * V) {
 #pragma unroll
         for (uint32_t half = 0; half < 2; ++half) {
             const uint32_t x = col + half * V;
             vector_float left, right;
+            vector_bfloat16_t first;
+            asc_loadalign(first, rows + x);
+            if (half) asc_max(maximum, maximum, reinterpret_cast<vector_uint16_t&>(first), all);
+            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(left),
+                      reinterpret_cast<vector_bfloat16_t&>(right), zero, first);
+#if DEEPEP_LL_LOCAL != 0
 #pragma unroll
-            for (uint32_t r = 0; r <= Routes; ++r) {
+#endif
+            for (uint32_t r = 1; r < total; ++r) {
                 vector_bfloat16_t val;
-                asc_loadalign(val, rows + r * Width + x);
-                if (half && r < Routes) asc_max(maximum, maximum, reinterpret_cast<vector_uint16_t&>(val), all);
-                if (!r) {
-                    asc_intlv(reinterpret_cast<vector_bfloat16_t&>(left),
-                              reinterpret_cast<vector_bfloat16_t&>(right), zero, val);
-                } else {
-                    vector_float l, h;
-                    asc_intlv(reinterpret_cast<vector_bfloat16_t&>(l), reinterpret_cast<vector_bfloat16_t&>(h), zero, val);
-                    asc_add(left, left, l, wide);
-                    asc_add(right, right, h, wide);
-                }
+                asc_loadalign(val, rows + r * width + x);
+                if (half && r < routed) asc_max(maximum, maximum, reinterpret_cast<vector_uint16_t&>(val), all);
+                vector_float l, h;
+                asc_intlv(reinterpret_cast<vector_bfloat16_t&>(l), reinterpret_cast<vector_bfloat16_t&>(h), zero, val);
+                asc_add(left, left, l, wide);
+                asc_add(right, right, h, wide);
             }
             vector_bfloat16_t a, b, out, unused;
             asc_float2bfloat16_rn(a, left, wide, ASC_POSITION_EVEN);
@@ -467,30 +525,31 @@ __aicore__ inline uint32_t lowest(uint32_t bits)
 
 __aicore__ inline __gm__ uint8_t* input(const Flow& f, uint32_t token)
 {
-    return f.a.window + bank(f.epoch) + token * Routes * Row;
+    return f.a.window + bank(f, f.epoch) + token * f.routesN() * bytesPerRow(f);
 }
 
-// A failed speculative read is only retried once all six row tails have
+// A failed speculative read is only retried once all routed row tails have
 // arrived. These small samples suppress traffic; the full VF check still
 // decides whether the result is allowed to reach GM.
 __aicore__ inline uint32_t resample(const Flow& f, uint32_t first, uint32_t blocked)
 {
+    const uint32_t routes = f.routesN(), bytes = bytesPerRow(f);
     fence<PIPE_S, PIPE_MTE2>(7);
     for (uint32_t bits = blocked; bits; bits &= bits - 1U) {
         const uint32_t i = lowest(bits);
-        auto* tail = input(f, first + i * Window::Peers) + Row - Marker;
-        auto* slot = ub<uint8_t>(Samples + i * Routes * Marker);
-        asc_copy_gm2ub_align(slot, tail, Routes, Marker, 0U, 0U, false,
-                             asc_load_l2_cache_mode::NOTALLOC_KEEP, Row, Marker);
+        auto* tail = input(f, first + i * Window::Peers) + bytes - Marker;
+        auto* slot = ub<uint8_t>(Samples + i * routes * Marker);
+        asc_copy_gm2ub_align(slot, tail, routes, Marker, 0U, 0U, false,
+                             asc_load_l2_cache_mode::NOTALLOC_KEEP, bytes, Marker);
     }
     fence<PIPE_MTE2, PIPE_S>(7);
     uint32_t ready = 0;
     for (uint32_t bits = blocked; bits; bits &= bits - 1U) {
         const uint32_t i = lowest(bits);
-        auto* sample = ub<volatile uint64_t>(Samples + i * Routes * Marker);
+        auto* sample = ub<volatile uint64_t>(Samples + i * routes * Marker);
         uint32_t r = 0;
-        while (r < Routes && sample[4U * r + 3U] != ~uint64_t{0}) ++r;
-        if (r == Routes) ready |= 1U << i;
+        while (r < routes && sample[4U * r + 3U] != ~uint64_t{0}) ++r;
+        if (r == routes) ready |= 1U << i;
     }
     return ready;
 }
@@ -505,10 +564,19 @@ struct Frames {
         const uint32_t id = 4U + tail;
         auto* tile = ub<bfloat16_t>(Start + tail * Frame);
         waitFlag<PIPE_MTE3, PIPE_MTE2>(id);
-        load(tile, reinterpret_cast<__gm__ bfloat16_t*>(input(f, token)), Routes * Row);
-        load(tile + Routes * Width, f.output(true, token / 256U) + (token % 256U) * Width, Row);
+        const uint32_t bytes = bytesPerRow(f);
+        auto* payload = reinterpret_cast<__gm__ bfloat16_t*>(input(f, token));
+        if constexpr (Dynamic) {
+            asc_copy_gm2ub_align(tile, payload, f.routesN(), bytes, 0U, 0U, false,
+                                 asc_load_l2_cache_mode::NOTALLOC_KEEP, bytes, bytes);
+        } else {
+            load(tile, payload, Routes * Row);
+        }
+        if (f.sharedN()) {
+            load(tile + f.routesN() * f.width(), f.output(true, token / 256U) + (token % 256U) * f.width(), bytes);
+        }
         fence<PIPE_MTE2, PIPE_V>(id);
-        combine(tile, ub<uint16_t>(State + tail * Marker));
+        combine(tile, ub<uint16_t>(State + tail * Marker), f.width(), f.routesN(), f.sharedN());
         signal<PIPE_V, PIPE_MTE3>(id);
         signal<PIPE_V, PIPE_S>(id);
         indices[tail] = i;
@@ -525,9 +593,10 @@ struct Frames {
         waitFlag<PIPE_V, PIPE_MTE3>(id);
         const bool retry = *ub<volatile uint16_t>(State + head * Marker) == 0xffffU;
         if (!retry) {
-            auto* output = f.a.y + (first + i * Window::Peers) * Width;
-            asc_copy_ub2gm_align(output, ub<bfloat16_t>(Start + head * Frame), 1U, Row,
-                                 asc_store_l2_cache_mode::NOTALLOC_CLEAN, Row, Row);
+            auto* output = f.a.y + (first + i * Window::Peers) * f.width();
+            const uint32_t bytes = bytesPerRow(f);
+            asc_copy_ub2gm_align(output, ub<bfloat16_t>(Start + head * Frame), 1U, bytes,
+                                 asc_store_l2_cache_mode::NOTALLOC_CLEAN, bytes, bytes);
         }
         signal<PIPE_MTE3, PIPE_MTE2>(id);
         head = head + 1U == Depth ? 0U : head + 1U;
@@ -541,6 +610,36 @@ template<bool Trace, class Tail = void>
 __aicore__ inline void reduce(const Flow& f, Clock<Trace>& clock, uint32_t sub, Tail* tail = nullptr)
 {
     const uint32_t first = 2U * f.core + sub;
+    if (f.a.bs <= Window::Peers) {
+        // At most one token per owner, even when the local expert loads
+        // are skewed. The last Sender and FIX handoff still belong to
+        // service(), including for cores without an output token.
+        if (!sub) striped::rearm(f);
+        if (first >= f.a.bs) return;
+        clock.start(Reduce, first, 1U);
+        if (f.sharedN()) {
+            while (!f.ready(SharedDown, 0, f.downCols())) {
+                if constexpr (!std::is_void_v<Tail>) {
+                    if (!tail->tasks.done && tail->issued(f)) tail->acknowledgeDown(f);
+                }
+            }
+            asc_sync_data_barrier(DSB_DDR);
+        }
+        signal<PIPE_MTE3, PIPE_MTE2>(4);
+        for (;;) {
+            striped::Frames token{};
+            token.launch(f, first, 0);
+            if (!token.retire(f, first)) break;
+            // A sample only decides when to retry. Every contributing
+            // 512-byte segment is rechecked by the vector reduction.
+            while (!striped::resample(f, first, 1U)) {}
+        }
+        waitFlag<PIPE_MTE3, PIPE_MTE2>(4);
+        fence<PIPE_MTE3, PIPE_S>(4);
+        asc_sync_data_barrier(DSB_DDR);
+        clock.stop(Reduce);
+        return;
+    }
 #pragma unroll
     for (uint32_t s = 0; s < striped::Depth; ++s) signal<PIPE_MTE3, PIPE_MTE2>(4U + s);
     if (!sub) striped::rearm(f);
@@ -548,7 +647,7 @@ __aicore__ inline void reduce(const Flow& f, Clock<Trace>& clock, uint32_t sub, 
     const uint32_t n = first < f.a.bs ? 1U + (f.a.bs - first - 1U) / Window::Peers : 0U;
     if (n) clock.start(Reduce, first, n);
     striped::Frames frames{};
-    uint32_t pending = (1U << n) - 1U, blocked = 0U, shared = 0U, delay = 32U;
+    uint32_t pending = (1U << n) - 1U, blocked = 0U, shared = f.sharedN() ? 0U : ~0U, delay = 32U;
     while (pending || blocked || frames.count) {
         if constexpr (!std::is_void_v<Tail>) {
             if (!tail->tasks.done && tail->issued(f)) tail->acknowledgeDown(f);
@@ -556,7 +655,7 @@ __aicore__ inline void reduce(const Flow& f, Clock<Trace>& clock, uint32_t sub, 
         if (pending & ~shared) {
             // Four tokens at stride 64 always share a GMM2 panel.
             for (uint32_t i = 0; i < n; i += 4U) {
-                if (!(shared & (1U << i)) && f.ready(SharedDown, i / 4U, 20U)) shared |= 15U << i;
+                if (!(shared & (1U << i)) && f.ready(SharedDown, i / 4U, f.downCols())) shared |= 15U << i;
             }
         }
         while (frames.count < striped::Depth && (pending & shared)) {

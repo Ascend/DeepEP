@@ -10,9 +10,12 @@ namespace NativeWave::LL {
 namespace routing {
 
 constexpr uint32_t Threads = 512;
-constexpr uint32_t Mask = 8191U;
+constexpr uint32_t IndexBits = Dynamic ? 14U : 13U;
+constexpr uint32_t Mask = (1U << IndexBits) - 1U;
+constexpr uint32_t RankPitch = Dynamic ? Window::MaxLocal : 8U;
 static_assert(Window::Rows * Window::Routes <= Mask && Window::Peers == 64);
-static_assert(Local == 6 || Local == 7);
+static_assert(Dynamic || Local == 6 || Local == 7);
+static_assert(!Dynamic || Window::Rows * Window::MaxRoutes - 1U <= Mask);
 
 // One aligned 64-bit report per expert in the control gap after the CTP
 // counters. All experts publish on every launch, even when empty.
@@ -60,14 +63,14 @@ constexpr __aicore__ __attribute__((always_inline)) uint32_t cut(uint32_t n, uin
 // used entries before releasing the bank, including across a tag wrap.
 constexpr __aicore__ __attribute__((always_inline)) uint32_t ticket(uint32_t epoch)
 {
-    return 0x80000000U | ((epoch & 0x3ffffU) << 13);
+    return 0x80000000U | ((epoch << IndexBits) & 0x7fffffffU);
 }
 
 // Lay out a peer's first 16 records for all experts together. A peer owns a
 // fixed 7-expert region even if the preceding call used another expert count.
 constexpr __aicore__ __attribute__((always_inline)) uint32_t address(uint32_t peer, uint32_t expert, uint32_t ordinal)
 {
-    return (peer * Window::Rows + (ordinal & ~15U)) * 7 + expert * 16 + (ordinal & 15U);
+    return (peer * Window::Rows + (ordinal & ~15U)) * (Dynamic ? MaxLocal : 7U) + expert * 16 + (ordinal & 15U);
 }
 
 __aicore__ inline __gm__ uint64_t* list(__gm__ uint8_t* base, uint32_t epoch)
@@ -75,34 +78,46 @@ __aicore__ inline __gm__ uint64_t* list(__gm__ uint8_t* base, uint32_t epoch)
     return reinterpret_cast<__gm__ uint64_t*>(base + Window::Records + (epoch & 1) * Window::RecordPage);
 }
 
-// Two destination ranks per vector core. The exclusive owner of an expert
+// Bind four destinations to each of the first sixteen publishers when
+// a sender has at most one token per core. A single warp can post the
+// directory for up to eight local experts. No barrier includes the other
+// sixteen cores. They enter expansion as soon as the directory is ready.
+// Longer queues use two destinations to keep their full capacity in UB.
+// The exclusive owner of an expert
 // keeps even a maximally skewed list in UB, without a GM overflow pass.
 // The first Experts cores each assemble one incoming prefix. Only core
 // zero collects the counts and writes the contiguous panel directory.
-template <uint32_t Experts>
+template <uint32_t Experts, bool Grouped>
 __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* ids, __gm__ uint32_t* gates,
                                                                 __gm__ uint64_t* peers, __gm__ uint8_t* window,
                                                                 __gm__ uint32_t* prefix, __gm__ Panel* panels,
                                                                 __gm__ int32_t* counts, __gm__ uint32_t* total,
                                                                 uint32_t items, uint32_t rank, uint32_t core,
-                                                                uint32_t epoch)
+                                                                uint32_t epoch, uint32_t localExperts)
 {
-    constexpr uint32_t Owned = 2 * Experts;
-    constexpr uint32_t Pitch = Window::Rows + 1;  // stagger simultaneous inserts into empty lists
+    constexpr uint32_t Fanout = Grouped ? 4U : 2U;
+    constexpr uint32_t Owned = Fanout * MaxLocal;
+    static_assert(Window::Peers / Fanout >= MaxLocal);
+    static_assert(!Grouped || Owned <= 64U);
+    const uint32_t local = Dynamic ? localExperts : MaxLocal;
+    const uint32_t buckets = Fanout * local;
+    constexpr uint32_t Pitch = (Grouped ? 32U : Window::Rows) + 1U;  // stagger simultaneous inserts into empty lists
     alignas(32) __ubuf__ uint32_t length[Owned];
     alignas(32) __ubuf__ uint32_t queue[Owned * Pitch];
-    alignas(32) __ubuf__ uint64_t destinations[2];
+    alignas(32) __ubuf__ uint64_t destinations[Fanout];
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid / 32, lane = tid % 32;
     const uint32_t page = Window::Directory + (epoch & 1) * Window::CountPage;
     const uint32_t generation = ticket(epoch);
+    const bool small = !Dynamic && items <= Window::Peers * Window::Routes;
+    const bool headsEnabled = Experts == 7 || small;
 
-    if (tid < 2) destinations[tid] = peers[core * 2 + tid];
-    if (tid < Owned) length[tid] = 0;
+    if (tid < Fanout) destinations[tid] = peers[core * Fanout + tid];
+    if (tid < buckets) length[tid] = 0;
     asc_syncthreads();
     for (uint32_t flat = tid; flat < items; flat += Threads) {
-        const uint32_t bucket = static_cast<uint32_t>(ids[flat]) - core * Owned;
-        if (bucket < Owned) {
+        const uint32_t bucket = static_cast<uint32_t>(ids[flat]) - core * buckets;
+        if (bucket < buckets) {
             // Each token visits any one expert at most once.
             const uint32_t i = asc_atomic_add(length + bucket, 1U);
             queue[Pitch * bucket + i] = flat;
@@ -112,10 +127,10 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
 
     // Publish zeroes too. A directory entry admits only the row count;
     // the corresponding gate and flat index arrive together in a 64-bit store.
-    if (tid < Owned) {
-        auto* target = reinterpret_cast<__gm__ uint8_t*>(destinations[tid / Experts]);
-        const uint32_t index = rank * 8 + tid % Experts;
-        if constexpr (Experts == 7) {
+    if (tid < buckets) {
+        auto* target = reinterpret_cast<__gm__ uint8_t*>(destinations[tid / local]);
+        const uint32_t index = rank * RankPitch + tid % local;
+        if (headsEnabled) {
             auto* entry = reinterpret_cast<__gm__ uint64_t*>(target + Heads + (epoch & 1U) * HeadPage);
             const uint32_t n = length[tid];
             uint64_t header = headTag(epoch) | (n << 13);
@@ -129,25 +144,25 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
             asc_stcg(dst + index, generation | length[tid]);
         }
     }
-    if (core < Experts) asc_syncthreads();
-    if (warp < Owned) {
-        auto* target = reinterpret_cast<__gm__ uint8_t*>(destinations[warp / Experts]);
+    if (core < local) asc_syncthreads();
+    // One warp can own multiple buckets. Emit headers for all buckets
+    // before polling any incoming rank, including when local exceeds 8.
+    for (uint32_t id = warp; id < buckets; id += Threads / 32U) {
+        auto* target = reinterpret_cast<__gm__ uint8_t*>(destinations[id / local]);
         auto* records = reinterpret_cast<__gm__ uint64_t*>(target + Window::Records + (epoch & 1) * Window::RecordPage);
-        for (uint32_t i = lane + uint32_t(Experts == 7); i < length[warp]; i += 32) {
-            const uint32_t flat = queue[Pitch * warp + i];
+        for (uint32_t i = lane + uint32_t(headsEnabled); i < length[id]; i += 32) {
+            const uint32_t flat = queue[Pitch * id + i];
             const uint64_t value = (static_cast<uint64_t>(gates[flat]) << 32) | generation | flat;
-            asc_stcg(records + address(rank, warp % Experts, i), value);
+            asc_stcg(records + address(rank, id % local, i), value);
         }
     }
-    if (core >= Experts) return;
+    if (core >= local) return;
 
-    // One receiver per local expert. Its warp is disjoint from all 12/14
-    // senders and has no dependency on the arrival of unrelated experts.
+    // One receiver per local expert. Its warp has posted any outbound rows it owns.
     auto* reports = reinterpret_cast<__gm__ uint64_t*>(window + Reports);
     if (warp == Threads / 32 - 1) {
         auto* incoming = reinterpret_cast<__gm__ volatile uint32_t*>(window + page);
         uint32_t sum = 0, width = 0, mismatch = 0;
-        const bool small = Experts == 7 && items <= 64U * Window::Routes;
         if (small) {
             // Two independent 32-peer scans share one register. A half
             // contains at most 32 * 1024 rows, even with maximal routing skew.
@@ -196,10 +211,10 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
                 // Rotate physical ranks by destination to distribute first-panel
                 // traffic. The fast map and the prefix use the same logical rank.
                 const uint32_t index = half + lane;
-                const uint32_t slot = source(rank, core, index) * 8 + core;
+                const uint32_t slot = source(rank, core, index) * RankPitch + core;
                 uint32_t row;
                 uint64_t header = 0;
-                if constexpr (Experts == 7) {
+                if (headsEnabled) {
                     auto* first = reinterpret_cast<__gm__ volatile uint64_t*>(
                         window + Heads + (epoch & 1U) * HeadPage) + slot;
                     do {
@@ -260,7 +275,7 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
         // complete panel interval of one expert. No CTA-wide rendezvous
         // with the record producers is necessary; rows have their own tags.
         if (core != 0) return;
-        if (lane && lane < Experts) {
+        if (lane && lane < local) {
             auto* other = reinterpret_cast<__gm__ volatile uint64_t*>(reports + lane);
             uint64_t report;
             do {
@@ -270,8 +285,8 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
         }
         const uint32_t n = word & CountMask;
         const uint32_t mode = word >> 24;
-        if constexpr (Experts == 7) {
-            if (items <= 64U * Window::Routes) {
+        if constexpr (!Dynamic) {
+            if (small) {
                 // SingleMode proves 1..64 rows and exactly one panel.
                 // Reduce all rejections above the disjoint seven deltas.
                 const uint32_t base = asc_shfl(n, 0) - 1U;
@@ -291,17 +306,19 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
         const uint32_t count = (n + 255) >> 8;
         uint32_t end = count;
 #pragma unroll
-        for (uint32_t offset = 1; offset < 8; offset *= 2) {
+        for (uint32_t offset = 1; offset < MaxLocal; offset *= 2) {
             const uint32_t left = asc_shfl_up(end, offset);
             if (lane >= offset) end += left;
         }
 
-        // One nibble per expert. The top nibble counts exceptions to the
-        // compact plan. Every count must be equal and every mapping proven.
-        const uint32_t height = asc_shfl(n, 0);
-        const uint32_t reject = lane < Experts && (!mode || mode == SingleMode || n != height);
-        const uint32_t summary = asc_reduce_add((mode << (4 * (lane & 7))) | (reject << 28));
-        if (!lane) asc_stcg(reports + 7, (static_cast<uint64_t>(epoch) << 32) | summary);
+        if constexpr (!Dynamic) {
+            // One nibble per expert. The top nibble counts exceptions to the
+            // compact plan. Every count must be equal and every mapping proven.
+            const uint32_t height = asc_shfl(n, 0);
+            const uint32_t reject = lane < Experts && (!mode || mode == SingleMode || n != height);
+            const uint32_t summary = asc_reduce_add((mode << (4 * (lane & 7))) | (reject << 28));
+            if (!lane) asc_stcg(reports + 7, (static_cast<uint64_t>(epoch) << 32) | summary);
+        }
 
         // Ordinary decode takes one store group per expert. A skewed
         // expert can still span all 256 of its possible panels.
@@ -313,7 +330,7 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
             asc_stcg(&panel->rows, cut(n, count, j + 1) - begin);
         }
         asc_threadfence();
-        const uint32_t all = asc_shfl(end, Experts - 1);
+        const uint32_t all = asc_shfl(end, local - 1U);
         if (!lane) asc_stcg(total, all + 1U);
     }
 }
@@ -328,9 +345,19 @@ __aicore__ inline void publish(const Flow& f, Clock<Trace>& clock)
     // A single shared M panel owns lanes 0..8 in each 16-core group.
     // Leave its FIX destinations available while the receivers poll counts.
     const uint32_t owner = Packed && a.bs <= 256 ? (f.core + 23U) & 31U : f.core;
-    asc_vf_call<routing::exchange<Local>>(
-        dim3(routing::Threads, 1, 1), a.ids, reinterpret_cast<__gm__ uint32_t*>(a.gates), a.peers, a.window,
-        f.prefix(0), f.panels(), a.counts, f.total(), a.bs * Window::Routes, a.rank, owner, f.epoch);
+    if (f.locals() <= 8U && a.bs <= 32U) {
+        if (f.core >= Window::Peers / 4U) {
+            clock.stop(Metadata);
+            return;
+        }
+        asc_vf_call<routing::exchange<Local, true>>(
+            dim3(routing::Threads, 1, 1), a.ids, reinterpret_cast<__gm__ uint32_t*>(a.gates), a.peers, a.window,
+            f.prefix(0), f.panels(), a.counts, f.total(), a.bs * f.routesN(), a.rank, owner & 15U, f.epoch, f.locals());
+    } else {
+        asc_vf_call<routing::exchange<Local, false>>(
+            dim3(routing::Threads, 1, 1), a.ids, reinterpret_cast<__gm__ uint32_t*>(a.gates), a.peers, a.window,
+            f.prefix(0), f.panels(), a.counts, f.total(), a.bs * f.routesN(), a.rank, owner, f.epoch, f.locals());
+    }
     fence<PIPE_V, PIPE_S>(0);
     // Both A8 expand() and A4 lower() reach Schedule::next, which
     // acquires total() before reading any panel. Shared tasks require
@@ -339,14 +366,14 @@ __aicore__ inline void publish(const Flow& f, Clock<Trace>& clock)
 }
 
 struct Puller {
-    static constexpr uint32_t Stages = 4;
-    static constexpr uint32_t Width = Flow::Activation;
-    static constexpr uint32_t SF = Window::Width / 32;
+    static constexpr uint32_t Stages = Dynamic ? 2U : 4U;
+    static constexpr uint32_t MaxWidth = (Dynamic ? Window::MaxWidth : Window::Width) / Flow::Packing;
+    static constexpr uint32_t MaxScale = (Dynamic ? Window::MaxWidth : Window::Width) / 32;
     static constexpr uint32_t Data = 132U << 10;
-    static constexpr uint32_t Scale = Data + Stages * Width;
-    static constexpr uint32_t Bases = Scale + Stages * SF;
+    static constexpr uint32_t Scale = Data + Stages * MaxWidth;
+    static constexpr uint32_t Bases = Scale + Stages * MaxScale;
     static constexpr uint32_t Ends = Bases + 64 * sizeof(uint64_t);
-    static constexpr uint32_t Delta = Ends + Local * 64 * sizeof(uint32_t);
+    static constexpr uint32_t Delta = Ends + MaxLocal * 64 * sizeof(uint32_t);
     static constexpr uint32_t Directory = Delta + 32;
     static constexpr uint32_t Page = 512;
     static_assert(sizeof(Panel) == 12 && Directory + Page * sizeof(Panel) <= (164U << 10));
@@ -394,7 +421,7 @@ struct Puller {
     // until total() is visible. Never speculate past an unpublished count.
     __aicore__ inline bool prime(const Flow& f, uint32_t& rows)
     {
-        if (block >= 2) return false;
+        if (Dynamic || block >= 2) return false;
         uint32_t index = block;
         for (uint32_t e = 0; e < Local; ++e) {
             const uint64_t word = asc_load_dev(reports(f) + e);
@@ -429,12 +456,27 @@ struct Puller {
     __aicore__ inline bool acquire(const Flow& f, uint32_t size)
     {
         asc_sync_data_barrier(DSB_DDR);
-        if (Local == 7 && (size & InlinePanels)) {
+        if (!Dynamic && (size & InlinePanels)) {
             blocks = panelCount(size);
             compact = true;
             modes = size;
             // prime() fences the address copy on its first successful pull.
             if (!block) fence<PIPE_MTE2, PIPE_S>(2);
+            return true;
+        }
+        if constexpr (Dynamic) {
+            // No compact prefix is assumed. Acquire all source counts
+            // after total(), then cache the first page of actual panels.
+            blocks = panelCount(size);
+            done = block == blocks;
+            if (!done) {
+                fence<PIPE_S, PIPE_MTE2>(2);
+                const uint32_t bytes = f.locals() * 64U * sizeof(uint32_t);
+                asc_copy_gm2ub_align(ub<uint32_t>(Ends), f.prefix(0), 1, bytes, 0, 0, false,
+                                     asc_load_l2_cache_mode::NOTALLOC_KEEP, bytes, bytes);
+                readPage(f);
+            }
+            fence<PIPE_MTE2, PIPE_S>(2);
             return true;
         }
         // The first two panels may already have used the four-row stripe
@@ -460,7 +502,8 @@ struct Puller {
             }
             fence<PIPE_S, PIPE_MTE2>(2);
             constexpr uint32_t bytes = Local * 64 * sizeof(uint32_t);
-            if (Local != 7 || (modes & 0x0fffffffU) != 0x0aaaaaaaU) {
+            constexpr uint32_t singles = Local == 7 ? 0x0aaaaaaaU : 0x00aaaaaaU;
+            if ((modes & 0x0fffffffU) != singles) {
                 asc_copy_gm2ub_align(ub<uint32_t>(Ends), f.prefix(0), 1, bytes, 0, 0, false,
                                      asc_load_l2_cache_mode::NOTALLOC_KEEP, bytes, bytes);
             }
@@ -473,14 +516,14 @@ struct Puller {
     __aicore__ inline uint32_t openPanel(const Flow& f)
     {
         if (compact) {
-            if (Local == 7 && (modes & InlinePanels)) {
+            if (!Dynamic && (modes & InlinePanels)) {
                 first = 0;
                 expert = block;
                 mode = routing::SingleMode;
                 return inlineRows(modes, block);
             }
             expert = block >> split;
-            mode = (modes >> (4 * expert)) & 15U;
+            mode = Dynamic ? 0U : (modes >> (4 * expert)) & 15U;
             first = (block - (expert << split)) * 256;
             return mode >= 8 ? 32U : mode >= 3 ? 256U : 32U << mode;
         }
@@ -492,7 +535,7 @@ struct Puller {
         auto* panel = ub<volatile uint32_t>(Directory) + 3 * (block % Page);
         expert = panel[0];
         first = panel[1];
-        mode = (modes >> (4 * expert)) & 15U;
+        mode = Dynamic ? 0U : (modes >> (4 * expert)) & 15U;
         return panel[2];
     }
 
@@ -530,19 +573,21 @@ struct Puller {
 
     __aicore__ inline void transfer(const Flow& f, uint32_t row, uint32_t token, uint32_t n, uint32_t pitch)
     {
+        const uint32_t Width = f.inputBytes(), SF = f.width() / 32U;
+        const uint32_t sfStride = (SF + 31U) & ~31U;
         auto* input = reinterpret_cast<__gm__ uint8_t*>(ub<volatile uint64_t>(Bases)[peer]) + Window::Input;
         auto* data = ub<uint8_t>(Data) + Width * stage;
-        auto* scale = ub<uint8_t>(Scale) + SF * stage;
+        auto* scale = ub<uint8_t>(Scale) + sfStride * stage;
         constexpr auto load = asc_load_l2_cache_mode::NOTALLOC_KEEP;
         constexpr auto store = static_cast<asc_store_l2_cache_mode>(12);  // shared, write-through
         waitFlag<PIPE_MTE3, PIPE_MTE2>(stage);
         if (n == 2) waitFlag<PIPE_MTE3, PIPE_MTE2>(stage + 1);
         asc_copy_gm2ub_align(data, input + token * Width, n, Width, 0, 0, false, load, pitch * Width, Width);
         asc_copy_gm2ub_align(scale, input + Window::Rows * Width + token * SF, n, SF, 0, 0, false, load, pitch * SF,
-                             SF);
+                             sfStride);
         fence<PIPE_MTE2, PIPE_MTE3>(stage);
         asc_copy_ub2gm_align(f.input(false, true, block) + row * Width, data, n, Width, store, Width, Width);
-        asc_copy_ub2gm_align(f.scales(false, true, block) + row * SF, scale, n, SF, store, SF, SF);
+        asc_copy_ub2gm_align(f.scales(false, true, block) + row * SF, scale, n, SF, store, SF, sfStride);
         signal<PIPE_MTE3, PIPE_MTE2>(stage);
         if (n == 2) signal<PIPE_MTE3, PIPE_MTE2>(stage + 1);
         stage = (stage + n) & (Stages - 1);
@@ -558,14 +603,14 @@ struct Puller {
 
     __aicore__ inline bool issue(const Flow& f, uint32_t stop)
     {
-        if constexpr (Local == 7) {
+        if constexpr (!Dynamic) {
             if (mode == routing::SingleMode) {
                 // The report's release fence covers this dense local copy.
                 // The receiving warp has already cleared both headers.
                 auto* tickets = reinterpret_cast<__gm__ uint64_t*>(f.a.window + routing::Singles);
                 const uint64_t value = asc_load_dev(tickets + expert * 64U + cursor);
                 peer = (static_cast<uint32_t>(value) >> 16) & 63U;
-                const uint32_t token = (static_cast<uint32_t>(value) & routing::Mask) / Window::Routes;
+                const uint32_t token = (static_cast<uint32_t>(value) & routing::Mask) / f.routesN();
                 transfer(f, cursor, token, 1, 1);
                 save(f, cursor, value);
                 ++cursor;
@@ -578,15 +623,16 @@ struct Puller {
         auto* ptr = table + routing::address(peer, expert, ordinal);
         const uint32_t tag = routing::ticket(f.epoch);
         auto* item = ptr;
-        if constexpr (Local == 7) {
+        const bool useHead = Local == 7 || (!Dynamic && f.a.bs <= Window::Peers);
+        if (useHead) {
             if (!ordinal) item = reinterpret_cast<__gm__ uint64_t*>(
                 f.a.window + routing::Heads + (f.epoch & 1U) * routing::HeadPage) + peer * 8 + expert;
         }
         uint64_t a = asc_load_dev(item);
         // A nonempty segment is only made visible by reading its header.
         // Later slots carry independent full-length generation tags.
-        if ((Local != 7 || ordinal) && (static_cast<uint32_t>(a) & ~routing::Mask) != tag) return false;
-        uint32_t token = (static_cast<uint32_t>(a) & routing::Mask) / Window::Routes;
+        if ((!useHead || ordinal) && (static_cast<uint32_t>(a) & ~routing::Mask) != tag) return false;
+        uint32_t token = (static_cast<uint32_t>(a) & routing::Mask) / f.routesN();
 
         // Probe once. Both rows belong to the same peer and expert, so
         // a descending pair can travel as one ascending DMA. Swap the
@@ -595,7 +641,7 @@ struct Puller {
         uint64_t b = 0;
         if (cursor + 1 < stop && cursor + 1 < end && stage + 1 < Stages && (ordinal & 15U) != 15U) {
             b = asc_load_dev(ptr + 1);
-            const uint32_t next = (static_cast<uint32_t>(b) & routing::Mask) / Window::Routes;
+            const uint32_t next = (static_cast<uint32_t>(b) & routing::Mask) / f.routesN();
             const uint32_t distance = next < token ? token - next : next - token;
             if ((static_cast<uint32_t>(b) & ~routing::Mask) == tag && distance && distance <= 128) {
                 if (next < token) {
@@ -633,8 +679,15 @@ struct Puller {
         done = ++block == blocks;
     }
 
+    // At long M each subcore can pull entire panels in turn. Their
+    // 32 owner intervals, including the short tails, never overlap.
+    __aicore__ static inline bool striped(const Flow& f)
+    {
+        return Packed && f.a.bs * f.routesN() > 3U * 256U * f.locals();
+    }
+
     template <bool Trace>
-    __aicore__ inline bool step(const Flow& f, Clock<Trace>& clock)
+    __aicore__ inline bool step(const Flow& f, Clock<Trace>& clock, bool lower = false)
     {
         if (done) return false;
         if (cursor == limit) {
@@ -649,6 +702,14 @@ struct Puller {
                 }
             }
             if (blocks) rows = openPanel(f);
+            // Both cursors must acquire the directory and cross its page
+            // boundaries, but only one may consume a panel's route tickets.
+            // Sub1 owns panel zero even if sub0 is still publishing counts.
+            const bool toLower = striped(f) && rows > 128U && (block & 1U);
+            if (toLower != lower) {
+                done = ++block == blocks;
+                return true;
+            }
             cursor = first + ((rows * f.core) >> 5);
             limit = first + ((rows * (f.core + 1)) >> 5);
             end = 0;

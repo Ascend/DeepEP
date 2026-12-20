@@ -147,7 +147,7 @@ def main():
     )
     parser.add_argument("--relative-rmse", type=float, default=0.02, help="Timer on/off output tolerance only")
     parser.add_argument("--mixed-ll", action="store_true", help="Use the registered EP64 precision views")
-    parser.add_argument("--hybrid-ll", action="store_true", help="Use one registered LL layer")
+    parser.add_argument("--hybrid-ll", action="store_true", help="Use one registered EP64 A8W4/A4W4 layer (S0/S1)")
     parser.add_argument("--clock-align", choices=(0, 1), type=int, default=0)
     parser.add_argument("--clock-align-lead-us", type=int, default=200000)
     parser.add_argument("--combine-transport", choices=("hybrid", "mte", "auto"), default="auto")
@@ -266,6 +266,7 @@ def run(args, config, group):
         weight_storage=policy["weight_storage"],
         clock_align=bool(args.clock_align),
         mixed_ll=args.mixed_ll,
+        hybrid_ll=args.hybrid_ll,
         created_utc=datetime.now(timezone.utc).isoformat(),
         build=json.loads(files("deep_ep").joinpath("_build_info.json").read_text()),
     )
@@ -303,7 +304,13 @@ def run(args, config, group):
         model["num_experts"] // world, model["hidden"], model["intermediate_hidden"], config["seed"] + rank,
         weight_bits=8 if eight else 4,
     )
-    prepared = transform_weights_for_mega_moe(*(device_pair(p, fp8=eight) for p in raw), layout=layout)
+    # Registered A8W4 consumes only the tiled projection. Avoid materializing
+    # unused URMA and planar copies, especially for large local expert counts.
+    prepared = transform_weights_for_mega_moe(
+        *(device_pair(p, fp8=eight) for p in raw),
+        layout="tiled" if registered and not packed else layout,
+        keep_planar=not registered,
+    )
     shared_raw, shared_kwargs = None, {}
     if model["num_shared_experts"]:
         shared_raw = make_weights(
@@ -379,7 +386,9 @@ def run(args, config, group):
                     f"batch_iterations={config['iters']}",
                     flush=True,
                 )
-        for _ in range(config["warmup"]):
+        # LL's first call prepares the device weight streams and verifies the actual
+        # launch backend. Keep that one-time work outside profiling, even at warmup=0.
+        for _ in range(max(config["warmup"], int(registered))):
             call()
         torch.npu.synchronize()
         if registered and buffer.last_launched_backend != "hybrid_ll":

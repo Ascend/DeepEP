@@ -1,13 +1,30 @@
 """Convert the native Wave weight handles once per EP64 layer and version."""
 
 
+def _pair_fp4_vectors_(nz):
+    """Pair two consecutive 256-lane vectors in each 256-byte NZ packet."""
+    import torch
+
+    # AIV0 expands all low nibbles, then all high nibbles. Keep the
+    # conversion local to a 2 MiB slice of the private output. Powers of
+    # two and byte values are exact in FP16, avoiding NPU uint8 shifts.
+    for packet in nz.view(-1, 256).split(8192):
+        halves = packet.view(-1, 2, 128).transpose(0, 1).contiguous().to(torch.float16)
+        upper = (halves * 0.0625).floor_()
+        lower = halves - upper * 16
+        even = lower[0] + lower[1] * 16
+        odd = upper[0] + upper[1] * 16
+        packet.copy_(torch.stack((even, odd), dim=-1).reshape(-1, 256).to(torch.uint8))
+
+
 def streams(owner, routed, shared, packed, capturing):
     import torch
     import torch_npu
 
     from .api import _interleave_gate_up_128, _pack_weight_scale_blocks, _untile_fp4_weight
 
-    inputs = (*routed, *shared)
+    has_shared = bool(owner.num_shared_experts)
+    inputs = (*routed, *shared) if has_shared else routed
     versions = tuple(None if x.is_inference() else x._version for x in inputs)
     cached = getattr(owner, "_ll_panels", None)
     if cached is not None:
@@ -42,6 +59,8 @@ def streams(owner, routed, shared, packed, capturing):
         strip = 16 if narrow else 32
         tiles = matrix.view(torch.uint8).reshape(e, n // 256, 256, width // strip, strip)
         weight = tiles.transpose(2, 3).contiguous().reshape(matrix.shape).view(value.dtype)
+        if narrow:
+            _pair_fp4_vectors_(weight)
         return weight, pairs
 
     def layer(items, dense):
@@ -50,6 +69,6 @@ def streams(owner, routed, shared, packed, capturing):
         v, sv = projection(b, sb, dense=dense)
         return u, v, su, sv
 
-    result = (layer(routed, False), layer(shared, True))
+    result = (layer(routed, False), layer(shared, True) if has_shared else shared)
     owner._ll_panels = inputs, versions, result
     return result
