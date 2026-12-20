@@ -159,6 +159,13 @@ struct Engine {
                 page = 0;
 #pragma unroll
                 for (uint32_t i = 0; i < Pages; ++i) arrive<PIPE_MTE1>(0, i);
+            } else if (t.shared && routed) {
+                // Compact routed tiles return a local credit per A group,
+                // while the feeder owns B credits per slice. Restart direct
+                // loads on the last slice: its local credit follows every
+                // routed MTE1 read, including those of the other B pages.
+                page = page ? page - 1U : Pages - 1U;
+                routed = false;
             }
         } else {
             if (!t.shared) {
