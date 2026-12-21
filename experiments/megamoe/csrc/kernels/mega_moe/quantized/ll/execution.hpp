@@ -1,4 +1,4 @@
-// EP64 execution within the native plan. Keep the communication loop
+// LL execution within the native plan. Keep the communication loop
 // independent of the cube task iterator and pay for tracing only on request.
 #pragma once
 #include "../common/mega_moe_constants.hpp"

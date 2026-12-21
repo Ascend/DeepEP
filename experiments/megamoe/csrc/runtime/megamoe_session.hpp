@@ -12,6 +12,7 @@
 namespace deepep::megamoe {
 
 std::unique_ptr<Session> create_runtime(int rank, int size, uint64_t bytes, const std::string& endpoint,
-                                        unsigned timeout, bool bf16 = false, const std::string& backend = "mte");
+                                        unsigned timeout, bool bf16 = false, bool require_udma = false,
+                                        bool reserve_peer_qp = false);
 
 }  // namespace deepep::megamoe

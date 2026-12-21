@@ -25,7 +25,7 @@ using namespace AscendC;
 // Explicit types replace asc_opc dtype/format/tiling-key specialisation.
 // A8W4's existing matmul prologue continues to interpret weights as NZ/C0_32.
 // Batch scheduling preserves the old ACL schemMode=1 cross-core contract.
-template <bool IsA8W4, bool FuseGateUp = false, bool IsA4W4 = false, unsigned LocalExperts = 0,
+template <bool IsA8W4, bool FuseGateUp = false, bool IsA4W4 = false,
           bool WithTrace = true, bool RoutedOnly = false>
 __schedmode__(1) __global__
     __mix__(1, 2) void mega_moe_optimized_kernel(GM_ADDR context, GM_ADDR x, GM_ADDR x_scales, GM_ADDR topk_ids,
@@ -40,55 +40,19 @@ __schedmode__(1) __global__
     InitSocState();
     util_set_ffts_config(ffts_addr);
     constexpr int32_t kDispatchE4M3 = 4;
-#ifdef DEEPEP_LL_LOCAL
-    // The last cache line of the launch packet can also hold arguments
-    // of the next asynchronous operation. Specialize a private copy.
-    auto tiling = launch;
-#else
     // Never write through a pointer into the kernel argument packet.
     using Tiling = std::conditional_t<RoutedOnly, MegaMoeOptimizedTilingData, MegaMoeOptimizedTilingData&>;
     Tiling tiling = launch;
-#endif
     if constexpr (RoutedOnly) {
         // Expose the host-validated communication and epilogue contract to
         // the inlined Wave stages. All dimensions and slot counts stay dynamic.
-        static_assert(!IsA4W4 && !WithTrace && !LocalExperts);
+        static_assert(!IsA4W4 && !WithTrace);
         tiling.sharedExpertNum = 0;
         tiling.nativeLl = tiling.peerPutMode = tiling.earlyReduce = 0;
         tiling.hybridFeatures = tiling.hybridSchedule = 0;
         tiling.topkWeightsPrefetch = tiling.variableTokenCounts = 0;
         tiling.softClamp = tiling.rmsWeight = 0;
         tiling.isPerExpertWeightTensor = tiling.sharedWeightList = false;
-    }
-    if constexpr (LocalExperts != 0) {
-        // These shapes have passed both host and collective validation. Leave
-        // BS, addresses and workspace bounds dynamic. The Wave remains shared.
-        static_assert(LocalExperts == 6U || LocalExperts == 7U);
-#if defined(__DAV_C310_VEC__) && !ACLSHMEM_UDMA_SUPPORTED
-        aclshmemi_kernel_abort("EP64 LL requires AIV UDMA support\n");
-        return;
-#endif
-        tiling.epWorldSize = 64;
-        tiling.aicNum = 32;
-        tiling.blockAivNum = 64;
-        tiling.moeExpertPerRank = LocalExperts;
-        tiling.sharedExpertNum = 1;
-        tiling.h = 5120;
-        tiling.hiddenDim = 4608;
-        tiling.topK = 6;
-        tiling.dispatchRanksPerNode = 8;
-        tiling.numMaxTokensPerRank = 1024;
-        tiling.mGroupsPerWave = 2;
-        tiling.nativeLl = 1;
-        tiling.earlyReduce = 1;
-        tiling.topkWeightsPrefetch = 1;
-        tiling.peerPutMode = 1;
-        tiling.variableTokenCounts = 0;
-        tiling.isPerExpertWeightTensor = false;
-        tiling.sharedWeightList = false;
-        tiling.a4Schedule = IsA4W4 ? 15U : 0U;
-        tiling.rmsWeight = 0;
-        tiling.softClamp = 0;
     }
     const auto traceBuffer = WithTrace ? timer : nullptr;
     if constexpr (IsA4W4) {
@@ -104,7 +68,7 @@ __schedmode__(1) __global__
         op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
                 shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
                 workspace, &tiling, nullptr, traceBuffer);
-        op.SetComputeReplay(!RoutedOnly && LocalExperts == 0U && compute_replay);
+        op.SetComputeReplay(!RoutedOnly && compute_replay);
         op.Process();
     } else {
         MegaMoeOptimizedImpl::MegaMoeA8W8Wave<bfloat16_t, bfloat16_t, float, fp8_e4m3fn_t, kDispatchE4M3> op;
@@ -117,41 +81,16 @@ __schedmode__(1) __global__
 }
 
 // Keep profiling and production variants on the same launch ABI.
-template <bool Packed, unsigned Local, bool Trace>
+template <bool Packed, bool Trace>
 void LaunchNativePlan(uint32_t blocks, uint32_t ub, void* stream,
                              const MegaMoeOptimizedTilingData& t, uint64_t ffts, uint8_t** io);
 
-#ifdef DEEPEP_LL_LOCAL
-template <bool Packed, unsigned Local, bool Trace>
-void LaunchNativePlan(uint32_t blocks, uint32_t ub, void* stream,
-                             const MegaMoeOptimizedTilingData& t, uint64_t ffts, uint8_t** io)
-{
-    mega_moe_optimized_kernel<!Packed, !Packed, Packed, Local, Trace><<<blocks, ub, stream>>>(
-        io[0], io[1], io[2], io[3], io[4], io[5], io[6], io[7], io[8], io[9], io[10], io[11], io[12],
-        io[13], io[14], io[15], io[16], t, ffts, false, io[17], io[18]);
-}
-
-// Keep two trace variants in one translation unit per route shape. Avoid
-// forcing the NPU compiler to serialize all eight specializations.
-template void LaunchNativePlan<DEEPEP_LL_PACKED, DEEPEP_LL_LOCAL, true>(
-    uint32_t, uint32_t, void*, const MegaMoeOptimizedTilingData&, uint64_t, uint8_t**);
-template void LaunchNativePlan<DEEPEP_LL_PACKED, DEEPEP_LL_LOCAL, false>(
-    uint32_t, uint32_t, void*, const MegaMoeOptimizedTilingData&, uint64_t, uint8_t**);
-#else
 template <bool Packed>
 static void SelectNativePlan(uint32_t blocks, uint32_t ub, void* stream, const MegaMoeOptimizedTilingData& t,
                              uint64_t ffts, uint8_t** io)
 {
-    if (!NativeWave::Window::specialized(t.h, t.hiddenDim / 2U, t.topK, t.moeExpertPerRank, t.sharedExpertNum)) {
-        if (io[16]) LaunchNativePlan<Packed, 0U, true>(blocks, ub, stream, t, ffts, io);
-        else LaunchNativePlan<Packed, 0U, false>(blocks, ub, stream, t, ffts, io);
-    } else if (t.moeExpertPerRank == 6U) {
-        if (io[16]) LaunchNativePlan<Packed, 6U, true>(blocks, ub, stream, t, ffts, io);
-        else LaunchNativePlan<Packed, 6U, false>(blocks, ub, stream, t, ffts, io);
-    } else {
-        if (io[16]) LaunchNativePlan<Packed, 7U, true>(blocks, ub, stream, t, ffts, io);
-        else LaunchNativePlan<Packed, 7U, false>(blocks, ub, stream, t, ffts, io);
-    }
+    if (io[16]) LaunchNativePlan<Packed, true>(blocks, ub, stream, t, ffts, io);
+    else LaunchNativePlan<Packed, false>(blocks, ub, stream, t, ffts, io);
 }
 
 extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel_do(
@@ -167,7 +106,7 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
     if (tiling.nativeLl) {
         if (!tiling.llChannels || compute_replay || !x_scales || (packed && (!x_fp4 || !x_fp4_sf)) ||
             !NativeWave::Window::fits(tiling.h, tiling.topK, tiling.sharedExpertNum) ||
-            !tiling.moeExpertPerRank || tiling.moeExpertPerRank > NativeWave::Window::MaxLocal ||
+            !NativeWave::Window::validGroup(tiling.epWorldSize, tiling.moeExpertPerRank) ||
             tiling.hiddenDim < 512 || tiling.hiddenDim > 8192 || tiling.hiddenDim % 512 ||
             (tiling.sharedExpertNum && (!shared_weight1 || !shared_weight2 ||
                                          !shared_weight_scales1 || !shared_weight_scales2)))
@@ -212,12 +151,12 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
         !tiling.variableTokenCounts && !tiling.softClamp && !tiling.rmsWeight &&
         !tiling.isPerExpertWeightTensor && !tiling.sharedWeightList) {
         if (is_a8w4) {
-            mega_moe_optimized_kernel<true, true, false, 0, false, true><<<block_dim, ub_bytes, stream>>>(
+            mega_moe_optimized_kernel<true, true, false, false, true><<<block_dim, ub_bytes, stream>>>(
                 context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
                 shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
                 workspace, nullptr, tiling, ffts_addr, false, nullptr, nullptr);
         } else {
-            mega_moe_optimized_kernel<false, false, false, 0, false, true><<<block_dim, ub_bytes, stream>>>(
+            mega_moe_optimized_kernel<false, false, false, false, true><<<block_dim, ub_bytes, stream>>>(
                 context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
                 shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
                 workspace, nullptr, tiling, ffts_addr, false, nullptr, nullptr);
@@ -237,5 +176,3 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
             workspace, timer, tiling, ffts_addr, compute_replay, nullptr, nullptr);
     }
 }
-
-#endif

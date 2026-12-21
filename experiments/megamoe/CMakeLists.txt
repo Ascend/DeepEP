@@ -109,21 +109,17 @@ add_custom_command(OUTPUT "${optimized_object}"
     DEPENDS "${optimized_entry}" ${megamoe_headers} VERBATIM)
 list(APPEND megamoe_objects "${optimized_object}")
 
-# Shape specializations share the source and device flags with the standard
-# Wave entry, but can be built in parallel on a release builder.
+# Compile each input precision once. Shape and group size are launch arguments.
 set(ll_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/quantized/ll/entry.cpp")
 foreach(packed IN ITEMS 0 1)
-    foreach(experts IN ITEMS 0 6 7)
-        set(ll_object "${CMAKE_CURRENT_BINARY_DIR}/wave_ll_${packed}_${experts}.o")
-        add_custom_command(OUTPUT "${ll_object}"
-            COMMAND "${BISHENG}" ${megamoe_device_flags} -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1
-                --cce-disable-vf-stack-reserved-ubuf -mllvm -enable-hiipu-vf-loop-unroll
-                -mllvm -cce-aicore-dcpreload-args=false
-                -DDEEPEP_LL_LOCAL=${experts} -DDEEPEP_LL_PACKED=${packed}
-                -c "${ll_entry}" -o "${ll_object}"
-            DEPENDS "${ll_entry}" ${native_panel_headers} ${megamoe_headers} VERBATIM)
-        list(APPEND megamoe_objects "${ll_object}")
-    endforeach()
+    set(ll_object "${CMAKE_CURRENT_BINARY_DIR}/wave_ll_${packed}.o")
+    add_custom_command(OUTPUT "${ll_object}"
+        COMMAND "${BISHENG}" ${megamoe_device_flags} -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1
+            --cce-disable-vf-stack-reserved-ubuf -mllvm -enable-hiipu-vf-loop-unroll
+            -mllvm -cce-aicore-dcpreload-args=false
+            -DDEEPEP_LL_PACKED=${packed} -c "${ll_entry}" -o "${ll_object}"
+        DEPENDS "${ll_entry}" ${native_panel_headers} ${megamoe_headers} VERBATIM)
+    list(APPEND megamoe_objects "${ll_object}")
 endforeach()
 
 set(clock_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/clock.cpp")

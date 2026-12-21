@@ -3,6 +3,7 @@
 
 #include <torch/extension.h>
 #include "plan.hpp"
+#include "host_utils.hpp"
 #include "plan_urma.hpp"
 #include "jit/mega_moe_jit.hpp"
 #include "shmem.h"
@@ -18,9 +19,13 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(_C, module)
 {
-    module.attr("api_protocol") = 13;
+    module.attr("api_protocol") = 14;
     deepep::megamoe::BindWaveWindow(module);
     deepep::megamoe::BindClock(module);
+    module.def("ll_device_supported", []() {
+        const auto p = deepep::megamoe::GetPlatformInfo();
+        return p.aic == 32 && p.aiv == 64 && p.block_dim == 32;
+    });
     module.attr("quantized_enabled") = true;
     module.attr("jit_enabled") = true;
     module.def("init_megamoe_jit", &deepep::megamoe::init_mega_moe_jit, py::arg("package_root"),

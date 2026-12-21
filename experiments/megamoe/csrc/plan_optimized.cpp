@@ -114,20 +114,19 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
         // apply the ordinary Wave's packed-prefix and UB constraints here.
         using NativeWave::Window;
         TORCH_CHECK(platform.aic == 32 && platform.aiv == 64 && platform.block_dim == 32,
-                    "EP64 LL requires 32 AIC and 64 AIV");
+                    "LL requires 32 AIC and 64 AIV");
         const uint32_t inner = hidden_dim / 2U;
         const uint32_t pack = is_a4w4 ? 2U : 1U;
-        const bool fixed = Window::specialized(h, inner, topk, local_experts, shared_experts);
         t.maxOutputSize = std::min(max_recv, InferenceMaxRecvTokens(bs, world, topk, local_experts));
         t.numMaxTokensPerRank = Window::Rows;
         t.mGroupsPerWave = 2U;
         t.a4Schedule = is_a4w4 ? 15U : 0U;
-        t.dispatchBufferConfig.bufferCount = fixed ? 4 : 2;
+        t.dispatchBufferConfig.bufferCount = 2;
         t.dispatchBufferConfig.copyBufferBytes = h / pack + h / 32U;
         // A final partial panel for each expert occupies its own M256 slot.
         const int64_t panels = CeilDiv(static_cast<int64_t>(t.maxOutputSize), int64_t{256}) + local_experts;
         const int64_t row = (h + inner) / pack + h / 32U + inner / 32U + 2U * h + 8U;
-        const int64_t routed_base = fixed ? (16LL << 20) : (32LL << 20);
+        const int64_t routed_base = 32LL << 20;
         return {std::move(tiling), routed_base + panels * 256 * row};
     }
     t.mGroupsPerWave = groups ? static_cast<uint32_t>(groups)
@@ -175,9 +174,9 @@ std::map<std::string, int64_t> Plan::flash_schedule() const
     // addresses, count prefix and panel directory on each pulling AIV.
     const auto dispatch = t.nativeLl ? (32U << 10)
                                      : metadata + c.routeItemsPerBatch * 4U + c.bufferCount * (c.copyBufferBytes + 32U);
-    return {{"hybrid_ll", t.nativeLl}, {"ctp_planes", t.nativeLl ? 2 : 0}, {"ctp_owners", t.nativeLl ? 32 : 0},
-            {"native_specialized", t.nativeLl && NativeWave::Window::specialized(
-                t.h, t.hiddenDim / 2U, t.topK, t.moeExpertPerRank, t.sharedExpertNum)},
+    const auto remote = t.nativeLl && t.epWorldSize > 8U ? t.epWorldSize - 8U : 0U;
+    return {{"hybrid_ll", t.nativeLl}, {"ctp_planes", remote ? 2 : 0},
+            {"ctp_owners", std::min(remote, 24U) + std::min(remote, 8U)}, {"native_specialized", 0},
             {"a4_mte_schedule", t.a4Schedule}, {"wave_groups", t.mGroupsPerWave}, {"dispatch_slots", c.bufferCount},
             {"row_bytes", c.copyBufferBytes}, {"dispatch_ub_bytes", dispatch},
             {"ub_capacity_bytes", platform_.ub}, {"peer_put", t.peerPutMode},

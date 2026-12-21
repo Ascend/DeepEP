@@ -1,6 +1,6 @@
-"""Independent EP64 NPU cascade for the W4 acceptance matrix.
+"""Independent NPU cascade for the W4 acceptance matrix.
 
-Launch once per expert count and precision with torchrun on eight 8-NPU hosts.
+Launch once per expert count and precision with torchrun.
 Example arguments: npu_cascade.py --experts 448 --mode a4w4 --output-dir results
 
 The public Wave forward runs first. Only after freeing its SHMEM runtime
@@ -19,7 +19,8 @@ import numpy as np
 
 from deep_ep_experimental.megamoe import StoreGroup, SymmBuffer, fp4_fp4_mega_moe, fp8_fp4_mega_moe
 from deep_ep_experimental.megamoe import transform_weights_for_mega_moe
-from deep_ep_experimental.megamoe.benchmark import inputs, load_config
+from deep_ep_experimental.megamoe.backend import ll_eligible
+from deep_ep_experimental.megamoe.benchmark import expected_ctp_rows, inputs, load_config
 from deep_ep_experimental.megamoe.reference import dequantize_input, make_weights, quantize_deepgemm, unpack_weight
 from deep_ep_experimental.megamoe.validation import collective_check
 
@@ -29,8 +30,11 @@ LIMIT = 0.02
 
 
 def arguments(mixed=False):
-    parser = argparse.ArgumentParser(description="EP64 mixed precision replay" if mixed else __doc__)
-    parser.add_argument("--experts", type=int, required=True, choices=(384, 448))
+    parser = argparse.ArgumentParser(description="LL mixed precision replay" if mixed else __doc__)
+    parser.add_argument("--experts", type=int, required=True)
+    parser.add_argument("--hidden", type=int)
+    parser.add_argument("--intermediate-hidden", type=int)
+    parser.add_argument("--topk", type=int)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--routing", choices=("balanced", "random"), default="balanced")
     parser.add_argument("--seed", type=int, default=1234)
@@ -53,27 +57,36 @@ def launch(args, run):
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     group = StoreGroup.from_env(timeout=600)
     try:
-        if group.size() != 64 or int(os.environ["LOCAL_WORLD_SIZE"]) != 8:
-            raise ValueError("This acceptance runner requires eight hosts with eight NPUs each")
+        world = group.size()
+        per_host = int(os.environ["LOCAL_WORLD_SIZE"])
         config = load_config("deepseek_v4_1", getattr(args, "bs_values", None) or ",".join(map(str, BATCHES)))
         if set(config["bs_values"]) - set(BATCHES):
             raise ValueError(f"Choose one or more of {BATCHES}")
-        config["model"]["num_experts"] = args.experts
+        model = config["model"]
+        model["num_experts"] = args.experts
+        for key, value in (("hidden", args.hidden), ("intermediate_hidden", args.intermediate_hidden),
+                           ("num_topk", args.topk)):
+            if value is not None:
+                model[key] = value
         config["seed"] = args.seed
         kind = getattr(args, "mode", "mixed")
-        collective_check(group, "acceptance", None, (config, kind, args.routing, args.activation_clamp))
+        eligible = ll_eligible(world, per_host, args.experts, model["num_shared_experts"], model["hidden"],
+                               model["intermediate_hidden"], model["num_topk"], max(config["bs_values"]),
+                               MODES.get(kind, MODES["a8w4"]), True)
+        collective_check(group, "acceptance", None if eligible else "Unsupported LL model or topology",
+                         (config, kind, args.routing, args.activation_clamp, per_host))
         root = args.output_dir / f"e{args.experts}_{kind}_{args.routing}"
         path = root / f"rank_{group.rank()}"
         path.mkdir(parents=True, exist_ok=False)
-        manifest = dict(config=config, ep=64, kind=kind, routing=args.routing, clamp=args.activation_clamp)
+        manifest = dict(config=config, ep=world, kind=kind, routing=args.routing, clamp=args.activation_clamp)
         (path / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        # Both the mixed and the cascade runners borrow the HCCL rank
-        # graph for LL endpoint discovery. The cascade reuses this group.
-        dist.init_process_group(backend="hccl")
-        dist.barrier()
+        if world > per_host:
+            dist.init_process_group(backend="hccl")
+            dist.barrier()
         with torch.no_grad():
             report = run(group, args, config, path)
-        dist.destroy_process_group()
+        if dist.is_initialized():
+            dist.destroy_process_group()
         (path / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
         reports = group.all_gather(report, "acceptance reports")
         passed = all(item["passed"] for item in reports)
@@ -97,7 +110,7 @@ class Batch:
     weights: np.ndarray
     histogram: np.ndarray
     local_counts: np.ndarray
-    remote_rows: int
+    ctp_rows: int
 
 
 def build_batches(group, config, routing):
@@ -109,17 +122,17 @@ def build_batches(group, config, routing):
         histogram = np.bincount(ids.ravel(), minlength=experts)
         counts = np.asarray(group.all_gather(histogram.tolist(), f"route histogram BS={bs}"))
         local = counts.reshape(world, world, -1)[:, rank, :]
-        remote = int(local[np.arange(world) // 8 != rank // 8].sum())
+        ctp = expected_ctp_rows(local, rank)
         result[bs] = Batch(quantize_deepgemm(x), quantize_deepgemm(x, fp4=True), ids, probs,
-                           counts, local.sum(axis=0), remote)
+                           counts, local.sum(axis=0), ctp)
     return result
 
 
-def raw_weights(config, rank, mode):
+def raw_weights(config, rank, mode, world):
     model = config["model"]
     h, inner = model["hidden"], model["intermediate_hidden"]
     seed = config["seed"]
-    routed = make_weights(model["num_experts"] // 64, h, inner, seed + rank, weight_bits=8 if mode == "a8w8" else 4)
+    routed = make_weights(model["num_experts"] // world, h, inner, seed + rank, weight_bits=8 if mode == "a8w8" else 4)
     shared = None if mode == "a8w8" else make_weights(1, h, inner, seed + 100000, weight_bits=8)
     return routed, shared
 
@@ -147,7 +160,8 @@ def prepare_weights(raw, mode):
 def standalone(group, config, mode):
     peer = mode != "a8w8"
     model = dict(config["model"], num_shared_experts=int(peer))
-    return SymmBuffer(group, **model, num_max_tokens_per_rank=max(BATCHES), ranks_per_node=8,
+    return SymmBuffer(group, **model, num_max_tokens_per_rank=max(config["bs_values"]),
+                      ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
                       mma_type=MODES[mode], route_weight_before_quant=peer, hybrid_ll=peer,
                       combine_transport="hybrid" if peer else "mte")
 
@@ -180,7 +194,7 @@ def forward(view, mode, batch, weights, clamp, *, preflight=True, counter=None, 
     peer = mode != "a8w8"
     backend = view.last_launched_backend
     rows = int(view.ctp_rows) if peer else 0
-    expected = batch.remote_rows if peer else 0
+    expected = batch.ctp_rows if peer else 0
     correct_path = backend == "hybrid_ll" if peer else backend in ("mte_optimized", "mte_legacy")
     report = dict(
         mode=mode, bs=bs, backend=backend, observed=observed.tolist(), expected=batch.local_counts.tolist(),
@@ -313,7 +327,7 @@ def run_cascade(group, args, config, path):
     import torch
 
     batches = build_batches(group, config, args.routing)
-    raw = raw_weights(config, group.rank(), args.mode)
+    raw = raw_weights(config, group.rank(), args.mode, group.size())
     prepared = prepare_weights(raw, args.mode)
     view = standalone(group, config, args.mode)
     observed = {bs: forward(view, args.mode, batch, prepared, args.activation_clamp)
@@ -322,6 +336,10 @@ def run_cascade(group, args, config, path):
     view.destroy()
     del view, prepared
     group.barrier("release Wave before reference all-to-all")
+    # On one host only the independent reference requires HCCL.
+    if not torch.distributed.is_initialized():
+        torch.distributed.init_process_group(backend="hccl")
+        torch.distributed.barrier()
     reports = []
     for bs, batch in batches.items():
         actual, item = observed[bs]

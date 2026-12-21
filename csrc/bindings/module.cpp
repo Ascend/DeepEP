@@ -122,9 +122,11 @@ PYBIND11_MODULE(_C, module)
         .def_property_readonly("peer_table", &deepep::Session::peer_table)
         .def_property_readonly("peer_access_error", &deepep::Session::peer_access_error);
 #ifdef DEEPEP_BUILD_MEGAMOE
+    module.attr("megamoe_runtime_protocol") = 2;
     module.def("create_megamoe_runtime", &deepep::megamoe::create_runtime, py::arg("rank"), py::arg("size"),
                py::arg("bytes"), py::arg("endpoint"), py::arg("timeout"), py::kw_only(), py::arg("bf16") = false,
-               py::arg("backend") = "mte", py::call_guard<py::gil_scoped_release>());
+               py::arg("require_udma").noconvert() = false, py::arg("reserve_peer_qp").noconvert() = false,
+               py::call_guard<py::gil_scoped_release>());
     module.def("megamoe_workspace_address", &deepep::Session::workspace_address);
 #endif
 #ifdef DEEPEP_BUILD_EP_GMM_FUSED

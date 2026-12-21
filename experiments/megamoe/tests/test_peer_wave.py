@@ -1,4 +1,4 @@
-"""Public EP64 contracts that can be checked without starting a device runtime."""
+"""Public LL contracts that can be checked without starting a device runtime."""
 
 import sys
 from types import SimpleNamespace
@@ -41,9 +41,10 @@ def test_peer_wave(peer, experts, mma):
 @pytest.mark.parametrize(
     "override",
     [
-        {"world": 8},
-        {"world": 16},
-        {"world": 32},
+        {"world": 1},
+        {"world": 12},
+        {"world": 128},
+        {"world": 4, "ranks_per_node": 4, "experts": 516},
         {"ranks_per_node": 4},
         {"capacity": 1025},
         {"capacity": 0},
@@ -67,7 +68,7 @@ def test_peer_wave(peer, experts, mma):
     ],
 )
 def test_non_peer_layouts_do_not_reserve_queues(peer, override):
-    with pytest.raises(ValueError, match="fixed EP64"):
+    with pytest.raises(ValueError, match="LL requires"):
         backend.validate_peer_wave(**{**peer, **override})
 
 
@@ -94,7 +95,7 @@ def test_dedicated_queue_required(peer, monkeypatch):
         (8192, 4096, 13, 1024, 0),
     ],
 )
-def test_extended_shapes_require_explicit_ll(peer, mma, h, inner, k, experts, shared):
+def test_extended_shapes_support_registered_ll_not_legacy_peer_wave(peer, mma, h, inner, k, experts, shared):
     def check(transport, ll):
         return backend.check_wave_options(
             64, 8, experts, shared, h, inner, k, 1, mma, True, False, False,
@@ -108,14 +109,17 @@ def test_extended_shapes_require_explicit_ll(peer, mma, h, inner, k, experts, sh
 
 
 @pytest.mark.parametrize("mma", ["fp8xfp4", "fp4xfp4"])
-def test_ll_window_geometry(peer, backend, monkeypatch, mma):
+@pytest.mark.parametrize("world,experts", [(4, 448), (8, 384), (16, 384), (24, 384), (32, 896), (64, 896)])
+@pytest.mark.parametrize("auto", [True, False])
+def test_ll_window_geometry(peer, backend, monkeypatch, mma, world, experts, auto):
     # Exercise the public constructor, including the native registration ABI.
     dist, ext = backend.dist, backend.ext
+    ext.ll_device_supported = lambda: True
     pg = dist.ProcessGroup()
-    pg.size, pg.rank = lambda: 64, lambda: 0
+    pg.size, pg.rank = lambda: world, lambda: 0
     pg._get_backend = lambda device: SimpleNamespace(get_hccl_comm_name=lambda rank: "ep64")
     dist.get_world_size = lambda group: group.size()
-    dist.is_initialized = lambda: True
+    dist.is_initialized = lambda: world > 8
     dist.get_backend = lambda group: "hccl"
     dist.all_gather_object = lambda rows, value, **kw: rows.__setitem__(slice(None), [value] * len(rows))
     backend.buffer._runtime.stream.synchronize = lambda: None
@@ -126,23 +130,132 @@ def test_ll_window_geometry(peer, backend, monkeypatch, mma):
     def window(*args):
         calls.append(args)
         return SimpleNamespace(
-            channels=42, target=lambda: b"1", post=lambda *args: None, finish=lambda: None,
+            channels=42 if world > 8 else 1, target=lambda: b"1" if world > 8 else b"", post=lambda *args: None, finish=lambda: None,
             input=lambda data, scale: data, close=lambda: None,
         )
 
     ext._WaveWindow = window
     monkeypatch.setattr(type(backend.buffer.x), "data_ptr", lambda t: t.data.ctypes.data, raising=False)
     buf = api.SymmBuffer(
-        pg, 896, 32, 16, 3584, 3072, 0, mma, ranks_per_node=8, route_weight_before_quant=True,
-        hybrid_ll=True, combine_transport="hybrid",
+        pg, experts, 32, 16, 3584, 3072, 0, mma, ranks_per_node=min(8, world), route_weight_before_quant=True,
+        **({} if auto else {"hybrid_ll": True, "combine_transport": "hybrid"}),
     )
     try:
-        assert calls == [(4096, 2 << 20, packed, "ep64", 3584, 16)]
-        assert buf.peer_queues_reserved and buf._wave_options["ll_channels"] == 42
+        assert calls == [(4096, 2 << 20, packed, "ep64" if world > 8 else "", 3584, 16)]
+        assert buf.hybrid_ll and buf._wave_options["ll_channels"] == (42 if world > 8 else 1)
         assert buf.topk_idx.shape == (32, 16)
         assert (buf.x_fp4_sf if packed else buf.x_sf).shape == (32, 112)
     finally:
         buf.destroy()
+
+
+@pytest.mark.parametrize("other_rank", [True, False])
+def test_ll_forward_agreement_is_collective_and_cached(backend, other_rank, monkeypatch):
+    buf = backend.buffer
+    buf._fallback_bytes = 2 << 20
+    probes = []
+    panels = object()
+    monkeypatch.setattr(ll_weights, "streams", lambda *args: panels)
+
+    def gather(rows, value, **kwargs):
+        probes.append(value)
+        rows[:] = [value, (other_rank, None)]
+
+    backend.dist.all_gather_object = gather
+    expected = panels if other_rank else None
+    assert buf._ll_streams(True, (), (), False, False) is expected
+    assert buf._ll_streams(True, (), (), False, True) is expected
+    if other_rank:
+        with pytest.raises(ValueError, match="prepare collectively"):
+            buf._ll_streams(False, (), (), False, False)
+    else:
+        assert buf._ll_streams(False, (), (), False, False) is None
+    assert probes == [(True, None)]
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+def test_ll_conversion_failure_precedes_collective_selection(backend, automatic, monkeypatch):
+    buf = backend.buffer
+    buf._fallback_bytes = (2 << 20) if automatic else 0
+
+    def unavailable(*args):
+        raise ValueError("unrepresentable exponent")
+
+    monkeypatch.setattr(ll_weights, "streams", unavailable)
+    backend.dist.all_gather_object = lambda rows, value, **kw: rows.__setitem__(slice(None), [value, (True, None)])
+    if automatic:
+        assert buf._ll_streams(True, (), (), False, False) is None
+        assert buf._agreed_ll is False
+    else:
+        with pytest.raises(ValueError, match="rank=0: .*unrepresentable exponent"):
+            buf._ll_streams(True, (), (), False, False)
+        assert buf._agreed_ll is None
+
+
+def test_ll_and_wave_use_independent_protocol_state(backend):
+    buf = backend.buffer
+    buf._fallback_bytes = 3 << 20
+    buf._wave_options = {"ll_channels": 1}
+    buf.peer_queues_reserved = buf.early_reduce = buf.hybrid_ll = True
+    plans = []
+    native_plan = backend.ext.Plan
+
+    def plan(example, *args, **kwargs):
+        plans.append((args[9], args[10], kwargs))
+        return native_plan(example, *args)
+
+    backend.ext.Plan = plan
+    buf._prepare(2, capturing=False, call_backend="mte")
+    ll_plan = buf._plan
+    buf._prepare(2, capturing=False, call_backend="wave")
+    assert buf._plan is not ll_plan
+    buf._prepare(2, capturing=False, call_backend="mte")
+    assert buf._plan is ll_plan
+    assert len(plans) == 2
+    assert plans[0][:2] == (4096, 2 << 20)
+    assert plans[0][2]["options"] == {"ll_channels": 1}
+    assert plans[1] == (4096 + (2 << 20), 3 << 20, {})
+
+
+def test_ll_registration_failure_falls_back_before_post(backend):
+    buf = backend.buffer
+    buf.hybrid_ll = buf.peer_queues_reserved = buf.early_reduce = True
+    buf._fallback_bytes = 3 << 20
+    calls = []
+
+    def unavailable(*args):
+        calls.append(args[:2])
+        raise RuntimeError("device registration unavailable")
+
+    backend.ext._WaveWindow = unavailable
+    with pytest.warns(RuntimeWarning, match="registration unavailable"):
+        buf._bind_window()
+    assert calls == [(4096, 2 << 20)]
+    assert not buf.hybrid_ll and not buf.peer_queues_reserved and not buf.early_reduce
+    assert buf._registered is None and buf._fallback_bytes == 0
+    assert (buf._ll_heap_offset, buf._mte_symm_bytes) == (2 << 20, 3 << 20)
+
+
+def test_auto_selection_preserves_urma_crossover(peer, monkeypatch):
+    ext = SimpleNamespace(ll_device_supported=lambda: True, urma_shape_supported=lambda *args: True)
+    monkeypatch.setattr(api, "_extension", lambda: ext)
+
+    def automatic(capacity):
+        return backend.ll_eligible(4, 4, 16, 0, 1024, 256, 4, capacity, "fp8xfp4", True, automatic=True)
+
+    assert automatic(255)
+    assert not automatic(256)
+    assert not automatic(512)
+    ext.ll_device_supported = lambda: False
+    assert not automatic(32)
+
+
+def test_ll_resources_follow_topology(peer, monkeypatch):
+    monkeypatch.setattr(backend, "_board_supports_udma", lambda: False)
+    monkeypatch.setenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "elastic")
+    for ep in (2, 4, 8):
+        assert backend.ll_eligible(ep, ep, 128, 1, 6144, 3072, 4, 1024, "fp8xfp4", True)
+    assert not backend.ll_eligible(16, 8, 128, 1, 6144, 3072, 4, 1024, "fp8xfp4", True)
 
 
 def test_fp4_vector_pairing_preserves_every_code():

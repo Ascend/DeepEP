@@ -20,8 +20,6 @@ constexpr uint32_t ReadyBytes = 32U;
 constexpr uint32_t ListRows = 64U;
 constexpr uint32_t TagsBase = 2U * ListRows;
 constexpr uint32_t RowBytes = FLASH_PEER_HIDDEN * sizeof(bfloat16_t);
-static_assert(NativeWave::Window::Width == FLASH_PEER_HIDDEN && NativeWave::Window::Routes == FLASH_PEER_TOPK);
-
 // At one token per AIV the existing ordered rank close is enough to
 // qualify each of its six contributors. All ranks use the same launch BS.
 __aicore__ inline bool RankRelease(uint32_t bs)

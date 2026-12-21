@@ -110,7 +110,7 @@ def mte_config_supported(
     return True
 
 
-def select_session_backend(
+def needs_urma_resources(
     ext,
     world: int,
     num_experts: int,
@@ -120,33 +120,33 @@ def select_session_backend(
     intermediate: int,
     mma_type: str,
     num_shared_experts: int,
-) -> str:
-    """Decide whether SymmBuffer initializes a URMA-capable session ('urma') or pure MTE ('mte')."""
+) -> bool:
+    """Reserve URMA resources only if this buffer can issue URMA plans."""
     override = get_backend_override()
     if override == "mte":
-        return "mte"
+        return False
     if not urma_config_supported(
         ext, world, num_experts, max_tokens, topk, hidden, intermediate, mma_type, num_shared_experts
     ):
-        return "mte"
+        return False
     if not _board_supports_udma():
-        return "mte"
+        return False
     if override == "urma":
-        return "urma"
+        return True
     min_bs = urma_min_bs(world, intermediate, topk, num_shared_experts)
     if min_bs is not None and min_bs <= URMA_MAX_BS and max_tokens >= min_bs:
-        return "urma"
+        return True
     # If MTE cannot run this shape (e.g. intermediate > 4096, hidden < 1024, or >1GiB SHMEM) while URMA can, use URMA.
     if not mte_config_supported(
         world, num_experts, max_tokens, topk, hidden, intermediate, mma_type, num_shared_experts
     ):
-        return "urma"
+        return True
     if hasattr(ext, "buffer_size"):
         try:
             ext.buffer_size(world, num_experts // world, max_tokens, topk, hidden, False)
         except RuntimeError:
-            return "urma"
-    return "mte"
+            return True
+    return False
 
 
 def select_call_backend(
@@ -193,26 +193,59 @@ def select_call_backend(
     return "mte"
 
 
+def _ll_geometry(world, per_host, experts, shared, width, inner, topk, capacity, mma, pre, variable, training):
+    # The directory holds one list per global expert. The reduction frame
+    # includes every routed BF16 row and the optional shared output.
+    return (
+        2 <= world <= 64 and per_host == min(world, 8) and world % per_host == 0
+        and 1 <= capacity <= 1024 and 1 <= experts <= 1024 and experts % world == 0
+        and experts // world <= 128 and shared in (0, 1)
+        and 1024 <= width <= 8192 and width % 512 == 0
+        and 256 <= inner <= 4096 and inner % 256 == 0
+        and 1 <= topk <= min(16, experts) and (topk + shared) * width * 2 <= 208 * 1024
+        and mma in ("fp8xfp4", "fp4xfp4") and pre and not variable and not training
+    )
+
+
+def _ll_resources(world):
+    if get_backend_override() is not None:
+        return False
+    # Single-host LL publishes directly to SHMEM. It has no CTP queues.
+    return world <= 8 or (
+        _board_supports_udma() and os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "") in ("", "dedicated")
+    )
+
+
+def ll_eligible(world, per_host, experts, shared, width, inner, topk, capacity, mma, pre, variable=False, training=False,
+                *, automatic=False):
+    if not _ll_geometry(world, per_host, experts, shared, width, inner, topk, capacity, mma, pre, variable, training):
+        return False
+    if not _ll_resources(world):
+        return False
+    if automatic:
+        from .api import _extension
+
+        ext = _extension()
+        if not ext.ll_device_supported():
+            return False
+        # Retain the established large-batch URMA crossover and int64 routing.
+        if mma == "fp8xfp4" and topk <= 8 and world in (4, 8):
+            return not needs_urma_resources(ext, world, experts, capacity, topk, width, inner, mma, shared)
+    return True
+
+
 def validate_peer_wave(world, ranks_per_node, experts, shared, hidden, intermediate, topk, capacity, mma_type,
                        preweighted, variable, need_grad):
-    """Only a collective explicit request can allocate the peer queues."""
-    if not (
-        world == 64 and ranks_per_node == 8 and 1 <= capacity <= 1024
-        and experts % world == 0 and 1 <= experts // world <= 16 and shared in (0, 1)
-        and 1024 <= hidden <= 8192 and hidden % 512 == 0
-        and 256 <= intermediate <= 4096 and intermediate % 256 == 0
-        # Final reduction keeps all routed BF16 rows and the optional shared row in UB.
-        and 1 <= topk <= 16 and (topk + shared) * hidden * 2 <= 208 * 1024
-        and mma_type in ("fp8xfp4", "fp4xfp4") and preweighted and not variable and not need_grad
-    ):
+    if not _ll_geometry(world, ranks_per_node, experts, shared, hidden, intermediate, topk, capacity,
+                        mma_type, preweighted, variable, need_grad):
         raise ValueError(
-            "Hybrid Wave requires fixed EP64 (8 per host), preweighted A8W4/A4W4 inference, "
-            "capacity 1..1024, 1..16 routed experts per rank, S0/S1, H=1024..8192 in steps of 512, "
+            "LL requires a single host with 2..8 ranks or 2..8 full 8-rank hosts, fixed preweighted W4, "
+            "capacity 1..1024, <=1024 experts and <=128 per rank, S0/S1, H=1024..8192 in steps of 512, "
             "I=256..4096 in steps of 256, K=1..16 and 2 * H * (K + S) <= 208 KiB"
         )
-    if (get_backend_override() is not None or not _board_supports_udma()
-            or os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "") not in ("", "dedicated")):
-        raise ValueError("Hybrid Wave requires the auto backend and dedicated UDMA queues")
+    if not _ll_resources(world):
+        raise ValueError("LL requires automatic resource selection and dedicated UDMA queues across hosts")
+
 
 def check_wave_options(world, per_host, experts, shared, width, inner, topk, capacity, mma, pre, variable, training,
                        transport, ll, early, activation, options):
@@ -235,10 +268,16 @@ def check_wave_options(world, per_host, experts, shared, width, inner, topk, cap
     if packed and (mma != "fp4xfp4" or world not in (8, 16, 32) or schedule or transport == "hybrid"):
         raise ValueError("A4 MTE tuning requires EP8, EP16 or EP32")
     if ll:
-        if transport != "hybrid" or any(options) or early is not None or activation != "swiglu":
+        if transport == "mte" or any(options) or early is not None or activation != "swiglu":
             raise ValueError("Explicit LL owns its schedule, activation and completion policy")
         validate_peer_wave(world, per_host, experts, shared, width, inner, topk, capacity, mma, pre, variable, training)
         return True
+    # Legacy peer Wave tuning is opt-in. Auto never picks a model by name
+    # or shape; its registered LL eligibility is resolved before allocation.
+    if transport != "hybrid" and not (transport == "auto" and (early or schedule)):
+        if schedule or early:
+            raise ValueError("Wave schedule and early reduction require Hybrid S1")
+        return False
     shape = (world == 64 and per_host == 8 and (width, inner, topk) == (5120, 2304, 6) and experts in (384, 448)
              and shared <= 1 and capacity <= 1024 and w4 and pre and not variable and not training)
     if transport == "hybrid" or (shape and transport == "auto" and shared):

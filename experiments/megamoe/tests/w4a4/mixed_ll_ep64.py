@@ -1,6 +1,6 @@
-"""Verify 613 EP64 precision switches against 18 standalone BF16 outputs.
+"""Verify 613 LL calls against 18 standalone BF16 outputs.
 
-Launch the same torchrun command on each of eight hosts. Script arguments
+Launch the same torchrun command on each host. Script arguments
 are --experts 384 --output-dir results. Repeat with --experts 448.
 All three views share a serial runtime. The W4 views use S1 and Hybrid LL,
 and A8W8 uses S0, post-projection routing weights and MTE.
@@ -9,6 +9,7 @@ and A8W8 uses S0, post-projection routing weights and MTE.
 from collections import Counter
 from itertools import pairwise, permutations
 import json
+import os
 
 import numpy as np
 
@@ -45,7 +46,7 @@ def run_mixed(group, args, config, path):
     calls = schedule()
     reference, layers, cases = {}, {}, []
     for mode in MODES:
-        layers[mode] = prepare_weights(raw_weights(config, group.rank(), mode), mode)
+        layers[mode] = prepare_weights(raw_weights(config, group.rank(), mode, group.size()), mode)
         view = standalone(group, config, mode)
         for bs in BATCHES:
             y, case = forward(view, mode, batches[bs], layers[mode], args.activation_clamp)
@@ -54,7 +55,8 @@ def run_mixed(group, args, config, path):
         view.destroy()
         group.barrier(f"single-mode {mode} released")
     (path / "standalone.json").write_text(json.dumps(cases, indent=2), encoding="utf-8")
-    owner = SymmBuffer.mixed_ll(group, **config["model"], num_max_tokens_per_rank=max(BATCHES))
+    owner = SymmBuffer.mixed_ll(group, **config["model"], num_max_tokens_per_rank=max(BATCHES),
+                                ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]))
     views = {name: getattr(owner, name) for name in MODES}
     identities = {}
     for bs in BATCHES:
@@ -68,8 +70,9 @@ def run_mixed(group, args, config, path):
     isolated = all(not a.intersection(b) for a, b in permutations(workspaces, 2))
     valid = shared_runtime and windows and isolated and all(case["passed"] for case in cases)
     capacity = owner.symmetric_buffer_bytes
-    counters = {mode: torch.full((args.experts // 64,), 7, dtype=torch.int32, device="npu") for mode in MODES}
-    cumulative = {mode: np.full(args.experts // 64, 7, dtype=np.int64) for mode in MODES}
+    local = args.experts // group.size()
+    counters = {mode: torch.full((local,), 7, dtype=torch.int32, device="npu") for mode in MODES}
+    cumulative = {mode: np.full(local, 7, dtype=np.int64) for mode in MODES}
     failed, edges = [], Counter()
     previous = None
     with (path / "calls.jsonl").open("w", encoding="utf-8") as log:

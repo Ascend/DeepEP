@@ -58,29 +58,29 @@ def test_backend_dispatch_ranges_and_fallbacks(monkeypatch):
     assert backend_mod.urma_min_bs(16, 1536, 8, 1) is None
 
     # Session selection follows Roofline thresholds:
-    assert backend_mod.select_session_backend(ext, 4, 352, 4096, 8, 4096, 1536, "fp8xfp4", 1) == "urma"
-    assert backend_mod.select_session_backend(ext, 8, 352, 4096, 8, 4096, 1536, "fp8xfp4", 1) == "urma"
-    assert backend_mod.select_session_backend(ext, 4, 352, 512, 8, 4096, 1536, "fp8xfp4", 1) == "mte"
-    assert backend_mod.select_session_backend(ext, 8, 384, 4096, 6, 7168, 3072, "fp8xfp4", 0) == "mte"
-    assert backend_mod.select_session_backend(ext, 8, 384, 8192, 6, 7168, 3072, "fp8xfp4", 1) == "mte"
-    assert backend_mod.select_session_backend(ext, 4, 384, 1024, 6, 7168, 3072, "fp8xfp4", 0) == "mte"
-    assert backend_mod.select_session_backend(ext, 4, 384, 4096, 6, 7168, 3072, "fp8xfp4", 0) == "urma"
+    assert backend_mod.needs_urma_resources(ext, 4, 352, 4096, 8, 4096, 1536, "fp8xfp4", 1)
+    assert backend_mod.needs_urma_resources(ext, 8, 352, 4096, 8, 4096, 1536, "fp8xfp4", 1)
+    assert not backend_mod.needs_urma_resources(ext, 4, 352, 512, 8, 4096, 1536, "fp8xfp4", 1)
+    assert not backend_mod.needs_urma_resources(ext, 8, 384, 4096, 6, 7168, 3072, "fp8xfp4", 0)
+    assert not backend_mod.needs_urma_resources(ext, 8, 384, 8192, 6, 7168, 3072, "fp8xfp4", 1)
+    assert not backend_mod.needs_urma_resources(ext, 4, 384, 1024, 6, 7168, 3072, "fp8xfp4", 0)
+    assert backend_mod.needs_urma_resources(ext, 4, 384, 4096, 6, 7168, 3072, "fp8xfp4", 0)
 
     # Automatic fallbacks at session level (no error raised):
     # 1. fp8xfp8 routed A8W8
-    assert backend_mod.select_session_backend(ext, 4, 32, 4096, 8, 4096, 1536, "fp8xfp8", 0) == "mte"
+    assert not backend_mod.needs_urma_resources(ext, 4, 32, 4096, 8, 4096, 1536, "fp8xfp8", 0)
     # 2. num_shared_experts > 1
-    assert backend_mod.select_session_backend(ext, 4, 32, 4096, 8, 4096, 1536, "fp8xfp4", 2) == "mte"
+    assert not backend_mod.needs_urma_resources(ext, 4, 32, 4096, 8, 4096, 1536, "fp8xfp4", 2)
     # 3. topk > 8
-    assert backend_mod.select_session_backend(ext, 4, 32, 4096, 10, 4096, 1536, "fp8xfp4", 0) == "mte"
+    assert not backend_mod.needs_urma_resources(ext, 4, 32, 4096, 10, 4096, 1536, "fp8xfp4", 0)
     # 4. max_tokens > 16384
-    assert backend_mod.select_session_backend(ext, 4, 32, 20000, 8, 4096, 1536, "fp8xfp4", 0) == "mte"
+    assert not backend_mod.needs_urma_resources(ext, 4, 32, 20000, 8, 4096, 1536, "fp8xfp4", 0)
     # 5. hidden / intermediate not 256-aligned (e.g. H=1088, I=384)
-    assert backend_mod.select_session_backend(ext, 4, 32, 4096, 8, 1088, 1536, "fp8xfp4", 0) == "mte"
-    assert backend_mod.select_session_backend(ext, 4, 32, 4096, 8, 4096, 384, "fp8xfp4", 0) == "mte"
+    assert not backend_mod.needs_urma_resources(ext, 4, 32, 4096, 8, 1088, 1536, "fp8xfp4", 0)
+    assert not backend_mod.needs_urma_resources(ext, 4, 32, 4096, 8, 4096, 384, "fp8xfp4", 0)
     # 6. world not in {4, 8, 16} (e.g. EP2, EP32)
-    assert backend_mod.select_session_backend(ext, 2, 32, 4096, 8, 4096, 1536, "fp8xfp4", 0) == "mte"
-    assert backend_mod.select_session_backend(ext, 32, 64, 4096, 8, 4096, 1536, "fp8xfp4", 0) == "mte"
+    assert not backend_mod.needs_urma_resources(ext, 2, 32, 4096, 8, 4096, 1536, "fp8xfp4", 0)
+    assert not backend_mod.needs_urma_resources(ext, 32, 64, 4096, 8, 4096, 1536, "fp8xfp4", 0)
 
     # Per-call BS dispatch on an EP4 URMA-capable buffer (model_1: min_bs=884):
     torch = pytest.importorskip("torch")
@@ -126,14 +126,14 @@ def test_backend_dispatch_ranges_and_fallbacks(monkeypatch):
 
     # Piercing overrides:
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "urma")
-    assert backend_mod.select_session_backend(ext, 8, 384, 4096, 6, 7168, 3072, "fp8xfp4", 1) == "urma"
+    assert backend_mod.needs_urma_resources(ext, 8, 384, 4096, 6, 7168, 3072, "fp8xfp4", 1)
     assert backend_mod.select_call_backend(buf, 16) == "urma"
     # Even with DEEPEP_MEGAMOE_BACKEND=urma, unsupported fp8xfp8 or shared uint8 falls back cleanly to MTE:
-    assert backend_mod.select_session_backend(ext, 4, 32, 4096, 8, 4096, 1536, "fp8xfp8", 0) == "mte"
+    assert not backend_mod.needs_urma_resources(ext, 4, 32, 4096, 8, 4096, 1536, "fp8xfp8", 0)
     assert backend_mod.select_call_backend(buf, 1024, shared_dtype=torch.uint8) == "mte"
 
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
-    assert backend_mod.select_session_backend(ext, 4, 352, 4096, 8, 4096, 1536, "fp8xfp4", 1) == "mte"
+    assert not backend_mod.needs_urma_resources(ext, 4, 352, 4096, 8, 4096, 1536, "fp8xfp4", 1)
     assert backend_mod.select_call_backend(buf, 1024) == "mte"
 
     # MTE 1 GiB SHMEM overflow fallback on EP8 deepseek_v4_pro_shared1 in auto mode (while piercing 'mte' stays 'mte'):
@@ -145,7 +145,7 @@ def test_backend_dispatch_ranges_and_fallbacks(monkeypatch):
         return 512 << 20
 
     ext.buffer_size = _mock_buffer_size
-    assert backend_mod.select_session_backend(ext, 8, 384, 16384, 6, 7168, 3072, "fp8xfp4", 1) == "urma"
+    assert backend_mod.needs_urma_resources(ext, 8, 384, 16384, 6, 7168, 3072, "fp8xfp4", 1)
     buf_ep8 = SimpleNamespace(
         _urma_capable=True,
         _mte_capable=True,
@@ -162,7 +162,7 @@ def test_backend_dispatch_ranges_and_fallbacks(monkeypatch):
     assert backend_mod.select_call_backend(buf_ep8, 12288) == "urma"
     assert backend_mod.select_call_backend(buf_ep8, 16384) == "urma"
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
-    assert backend_mod.select_session_backend(ext, 8, 384, 16384, 6, 7168, 3072, "fp8xfp4", 1) == "mte"
+    assert not backend_mod.needs_urma_resources(ext, 8, 384, 16384, 6, 7168, 3072, "fp8xfp4", 1)
     assert backend_mod.select_call_backend(buf_ep8, 16384) == "mte"
 
 

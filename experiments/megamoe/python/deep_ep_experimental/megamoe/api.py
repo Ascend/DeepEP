@@ -9,6 +9,7 @@ from functools import lru_cache
 import importlib
 import math
 import numbers
+import os
 import threading
 from typing import TYPE_CHECKING
 
@@ -33,7 +34,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 13:
+    if getattr(extension, "api_protocol", None) != 14 or getattr(core, "megamoe_runtime_protocol", None) != 2:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     if getattr(extension, "jit_enabled", False):
         import os
@@ -44,13 +45,24 @@ def _extension():
     return extension
 
 
+def _matching_hccl(dist, group):
+    if not dist.is_initialized():
+        return None
+    pg = dist.group.WORLD if isinstance(group, StoreGroup) else group
+    if pg is None or dist.get_backend(pg) != "hccl" or pg.rank() != group.rank() or pg.size() != group.size():
+        return None
+    return pg
+
+
 class _MegaRuntime(Runtime):
     _megamoe = True
 
-    def __init__(self, group, capacity, timeout=120, *, bf16=False, backend="mte", debug_collectives=False, **kwargs):
+    def __init__(self, group, capacity, timeout=120, *, bf16=False, require_udma=False,
+                 reserve_peer_qp=False, debug_collectives=False, **kwargs):
         self._megamoe = not bf16
         self._megamoe_train = bf16
-        self._megamoe_backend = backend
+        self._megamoe_require_udma = require_udma
+        self._megamoe_reserve_peer_qp = reserve_peer_qp
         super().__init__(group, capacity, timeout, debug_collectives=debug_collectives, **kwargs)
 
     def use_bf16_caller_stream(self):
@@ -107,8 +119,8 @@ class SymmBuffer:
 
     @staticmethod
     def mixed_ll(group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
-                 num_shared_experts=1, *, ranks_per_node=8, timeout=120):
-        """Create EP64 .a4w4/.a8w4 Hybrid Wave (S0/S1) and .a8w8 MTE (S0) layer buffers.
+                 num_shared_experts=1, *, ranks_per_node=None, timeout=120):
+        """Create .a4w4/.a8w4 LL (S0/S1) and .a8w8 MTE (S0) layer buffers.
 
         All ranks must prepare and submit the same modes and sizes in the same
         order. Use the matching public forward with each view. Call destroy()
@@ -116,6 +128,8 @@ class SymmBuffer:
         """
         from .mixed_ll import MixedLL
 
+        if ranks_per_node is None:
+            ranks_per_node = min(group.size(), 8)
         return MixedLL(group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
                        num_shared_experts, ranks_per_node, timeout)
 
@@ -142,7 +156,7 @@ class SymmBuffer:
         variable_token_counts: bool = False,
         combine_transport: str = "auto",
         early_reduce: bool | None = None,
-        hybrid_ll: bool = False,
+        hybrid_ll: bool | None = None,
         wave_groups: int = 0,
         dispatch_slots: int = 0,
         hybrid_schedule: int = 0,
@@ -155,11 +169,12 @@ class SymmBuffer:
             raise TypeError("Pass a StoreGroup or an initialized ProcessGroup explicitly")
         size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
         bf16 = mma_type == "bf16xbf16"
-        session_backend = "mte"
         mte_capable = True
         urma_capable = False
         urma_clos = False
         peer_put = False
+        auto_ll = hybrid_ll is None
+        fallback_bytes = 0
         error = None
         try:
             integer("num_experts", num_experts, 1, 2048 if bf16 else 16384)
@@ -173,9 +188,25 @@ class SymmBuffer:
             integer("timeout", timeout, 1, 3600 if bf16 else 300)
             if activation not in ("swiglu", "swiglu_soft_clamp") or mma_type not in {"fp8xfp4", "fp4xfp4", "fp8xfp8", "bf16xbf16"}:
                 raise ValueError("Only SwiGLU with fp8xfp4, fp4xfp4, fp8xfp8 or bf16xbf16 is supported")
-            from .backend import check_wave_options
+            from .backend import check_wave_options, ll_eligible, mte_config_supported, needs_urma_resources
 
             arguments = (wave_groups, dispatch_slots, hybrid_schedule, a4_mte_schedule)
+            if auto_ll and route_weight_before_quant:
+                # A StoreGroup has no device communicator of its own. Never
+                # infer a multi-host rank layout from the number of experts.
+                local = ranks_per_node or int(os.environ.get("LOCAL_WORLD_SIZE") or 0)
+                hybrid_ll = (
+                    combine_transport in ("auto", "hybrid") and not any(arguments)
+                    and early_reduce is None and activation == "swiglu"
+                    and ll_eligible(size, local, num_experts, num_shared_experts, hidden, intermediate_hidden,
+                                    num_topk, num_max_tokens_per_rank, mma_type, route_weight_before_quant,
+                                    variable_token_counts, need_grad, automatic=combine_transport == "auto")
+                    and (size <= 8 or _matching_hccl(dist, group) is not None)
+                )
+                if hybrid_ll:
+                    ranks_per_node = local
+            elif auto_ll:
+                hybrid_ll = False
             peer_put = check_wave_options(
                 size, ranks_per_node, num_experts, num_shared_experts, hidden, intermediate_hidden, num_topk,
                 num_max_tokens_per_rank, mma_type, route_weight_before_quant, variable_token_counts, need_grad,
@@ -186,9 +217,8 @@ class SymmBuffer:
                 if hidden % 256 or intermediate_hidden % 256:
                     raise ValueError("hidden must be divisible by 256; intermediate_hidden by 256")
             elif not hybrid_ll:
-                # Explicit LL already validated its own geometry. It uses the MTE runtime
-                # for local peers, independently of ordinary MTE and URMA kernel limits.
-                from .backend import mte_config_supported, select_session_backend, urma_config_supported
+                # LL has its own geometry and registered input layout.
+                from .backend import urma_config_supported
 
                 ext_probe = _extension()
                 mte_capable = mte_config_supported(
@@ -217,7 +247,7 @@ class SymmBuffer:
                 if not mte_capable and not urma_ok:
                     if hidden < 1024 or intermediate_hidden > 4096:
                         raise ValueError("Shape outside MTE bounds [H>=1024, I<=4096] and unsupported by URMA")
-                session_backend = select_session_backend(
+                urma_capable = needs_urma_resources(
                     ext_probe,
                     size,
                     num_experts,
@@ -231,11 +261,8 @@ class SymmBuffer:
                 if combine_transport != "auto" or peer_put or activation == "swiglu_soft_clamp":
                     if not mte_capable:
                         raise ValueError("The requested transport requires a native MTE plan")
-                    session_backend = "mte"
-                urma_capable = session_backend == "urma"
+                    urma_capable = False
                 if urma_capable:
-                    import os
-
                     raw_urma_clos = os.environ.get("DEEPEP_MEGAMOE_URMA_CLOS", "").strip()
                     if raw_urma_clos not in ("", "0", "1"):
                         raise ValueError("DEEPEP_MEGAMOE_URMA_CLOS must be 0 or 1")
@@ -292,13 +319,13 @@ class SymmBuffer:
             combine_transport, wave_groups, dispatch_slots, hybrid_schedule, a4_mte_schedule,
             early_reduce,
             peer_put,
-            session_backend,
+            urma_capable,
             urma_clos,
         )
         if self._ll_view:
             config += ("mixed_ll",)
         if hybrid_ll:
-            config += ("hybrid_ll",)
+            config += ("hybrid_ll", auto_ll)
         collective_check(group, "configuration", error, config)
         ext = _extension()
         mte_symm_bytes = 0
@@ -360,7 +387,18 @@ class SymmBuffer:
                         route_weight_before_quant,
                     )
                 )
-            capacity = mte_symm_bytes + urma_symm_bytes
+            # In auto mode an ordinary forward may still be requested with
+            # external input, RMSNorm or a different weight layout. Keep its
+            # symmetric address range disjoint from the LL epoch words.
+            if (auto_ll and hybrid_ll and num_topk <= 8 and mte_config_supported(
+                size, num_experts, num_max_tokens_per_rank, num_topk, hidden,
+                intermediate_hidden, mma_type, num_shared_experts
+            )):
+                fallback_bytes = int(ext.buffer_size(
+                    size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden, True,
+                    **({"is_a4w4": True} if mma_type == "fp4xfp4" else {})
+                ))
+            capacity = mte_symm_bytes + urma_symm_bytes + fallback_bytes
         self._lock = threading.Lock()
         self._device = torch.device(f"npu:{npu_api().current_device()}")
         self._plan = self._plan_bs = None
@@ -368,7 +406,6 @@ class SymmBuffer:
         self._retained_replay_bs = set()
         self._shared_workspace = None
         self._mte_context = None
-        self._session_backend = session_backend
         self._mte_capable = mte_capable
         self._mte_max_tokens = mte_max_tokens
         self._urma_capable = urma_capable
@@ -377,6 +414,8 @@ class SymmBuffer:
             ("wave_groups", "dispatch_slots", "hybrid_schedule", "a4_mte_schedule"), arguments
         ) if value}
         self.hybrid_ll = hybrid_ll
+        self._fallback_bytes = fallback_bytes
+        self._agreed_ll = None
         self.activation = activation
         self._registered = None
         self._mte_symm_bytes = mte_symm_bytes
@@ -426,15 +465,15 @@ class SymmBuffer:
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
         collective_check(group, "input allocation", error)
         runtime_kwargs = dict(bf16=bf16, debug_collectives=debug_collectives)
-        if session_backend != "mte":
-            runtime_kwargs["backend"] = session_backend
+        if urma_capable:
+            runtime_kwargs["require_udma"] = True
         self.early_reduce = early_reduce
         self.peer_queues_reserved = peer_put
         if self._ll_view:
             # The owner will partition the symmetric window after collective sizing.
             return
         if peer_put and not hybrid_ll:
-            runtime_kwargs["backend"] = "hybrid"
+            runtime_kwargs["reserve_peer_qp"] = True
         self._runtime = _MegaRuntime(group, capacity, timeout, **runtime_kwargs)
         if hybrid_ll:
             try:
@@ -444,6 +483,47 @@ class SymmBuffer:
                 raise
         if bf16:
             self._runtime.barrier()
+
+    def _ll_streams(self, compatible, routed, shared, packed, capturing):
+        """Select the wire protocol once under the buffer lock, before plan lookup."""
+        from .ll_weights import streams
+
+        if self._agreed_ll is False:
+            return None
+        if self._agreed_ll is True:
+            if not compatible:
+                raise ValueError("LL inputs or epilogue changed; call prepare collectively before switching")
+            return streams(self, routed, shared, packed, capturing)
+        if capturing:
+            raise RuntimeError("Warm up LL selection before graph capture")
+
+        # Conversion can reject a rank's FP4 exponents. Do not let any rank
+        # publish LL tickets until all have successfully prepared their weights.
+        panels = error = None
+        if compatible:
+            try:
+                panels = streams(self, routed, shared, packed, False)
+            except Exception as exc:
+                if not self._fallback_bytes or not isinstance(exc, ValueError):
+                    error = f"{type(exc).__name__}: {exc}"
+        elif not self._fallback_bytes:
+            error = "LL requires registered inputs, direct W4 weights, hard-clamped SwiGLU and no replay or RMSNorm"
+        local = (panels is not None, error)
+        if isinstance(self.group, StoreGroup):
+            choices = self.group.all_gather(local, "LL forward capabilities")
+        else:
+            import torch.distributed as dist
+
+            choices = [None] * self.group.size()
+            dist.all_gather_object(choices, local, group=self.group)
+        failures = [f"rank={rank}: {reason}" for rank, (_, reason) in enumerate(choices) if reason]
+        if failures:
+            raise ValueError("LL warmup failed: " + "; ".join(failures))
+        self._agreed_ll = all(ready for ready, _ in choices)
+        if not self._agreed_ll:
+            self._ll_panels = None
+            return None
+        return panels
 
     def _bind_window(self, *, other=None):
         """Publish the LL view only after every rank can use both planes."""
@@ -467,12 +547,12 @@ class SymmBuffer:
 
         def register():
             nonlocal lane
-            pg = dist.group.WORLD if isinstance(self.group, StoreGroup) else self.group
-            if not dist.is_initialized() or pg is None or dist.get_backend(pg) != "hccl":
-                raise RuntimeError("Initialize the EP64 HCCL process group before creating an LL buffer")
-            if pg.rank() != self.group.rank() or pg.size() != self.group.size():
-                raise ValueError("LL host group and HCCL process group must have matching rank order and size")
-            comm_name = pg._get_backend(torch.device("npu")).get_hccl_comm_name(pg.rank())
+            comm_name = ""
+            if self.group.size() > 8:
+                pg = _matching_hccl(dist, self.group)
+                if pg is None:
+                    raise RuntimeError("Multi-host LL needs an HCCL group with matching rank order and size")
+                comm_name = pg._get_backend(torch.device("npu")).get_hccl_comm_name(pg.rank())
             raw = require_native("MegaMoE").megamoe_workspace_address(self._runtime.native)
             lane = _extension()._WaveWindow(
                 raw + self._ll_heap_offset, self._mte_symm_bytes, packed, comm_name, self.hidden, self.num_topk
@@ -496,7 +576,23 @@ class SymmBuffer:
             return x, sf, (x.data_ptr(), sf.data_ptr()), dict(self._wave_options, ll_channels=lane.channels)
 
         try:
-            target = phase("register", register)
+            try:
+                target = phase("register", register)
+            except ValueError as exc:
+                # Registration is still local. All ranks saw the same failure
+                # before posting a single channel. Later failures must abort.
+                if not self._fallback_bytes:
+                    raise
+                if lane is not None:
+                    lane.close()
+                import warnings
+
+                warnings.warn(f"LL registration unavailable, using ordinary Wave: {exc}", RuntimeWarning)
+                self.hybrid_ll = self.peer_queues_reserved = self.early_reduce = False
+                self._ll_heap_offset = self._mte_symm_bytes
+                self._mte_symm_bytes = self._fallback_bytes
+                self._fallback_bytes = 0
+                return
             phase("post", post)
             x, sf, wire, options = phase("finish", finish)
         except BaseException:
@@ -663,24 +759,29 @@ class SymmBuffer:
                 workspace_hint = previous.workspace_tensor
             runtime = self._runtime
             base_address = require_native("MegaMoE").megamoe_workspace_address(runtime.native)
-            if call_backend == "urma":
+            fallback = call_backend == "wave"
+            if fallback:
+                symm_addr = base_address + self._mte_symm_bytes
+                symm_bytes = self._fallback_bytes
+                plan_max_tokens = self.num_max_tokens_per_rank
+            elif call_backend == "urma":
                 symm_addr = base_address + self._mte_symm_bytes
                 symm_bytes = self._urma_symm_bytes
                 plan_max_tokens = self.num_max_tokens_per_rank
             else:
                 symm_addr = base_address + self._ll_heap_offset
-                symm_bytes = self._mte_symm_bytes if self._ll_view or self._urma_capable else runtime.native.capacity
+                symm_bytes = self._mte_symm_bytes
                 plan_max_tokens = min(
                     self.num_max_tokens_per_rank, getattr(self, "_mte_max_tokens", self.num_max_tokens_per_rank)
                 )
             extra_kwargs = {}
-            if getattr(self, "_wave_options", None):
+            if not fallback and getattr(self, "_wave_options", None):
                 extra_kwargs["options"] = self._wave_options
             if self.mma_type == "fp4xfp4":
                 extra_kwargs["is_a4w4"] = True
-            if getattr(self, "peer_queues_reserved", False):
+            if not fallback and getattr(self, "peer_queues_reserved", False):
                 extra_kwargs.update(peer_put=True, is_a4w4=self.mma_type == "fp4xfp4", early_reduce=self.early_reduce)
-            if call_backend != "mte":
+            if call_backend == "urma":
                 extra_kwargs["backend"] = call_backend
                 if shared_intermediate > 0:
                     extra_kwargs["shared_intermediate"] = shared_intermediate
@@ -752,6 +853,7 @@ class SymmBuffer:
                 error = str(failure)
             stage = "prepare complete" if self.variable_token_counts else f"prepare BS={bs}"
             collective_check(self.group, stage, error)
+            self._agreed_ll = None
         return self
 
     @staticmethod
@@ -762,7 +864,8 @@ class SymmBuffer:
         """Keep a prepared quantized plan alive for graph replay on its work stream."""
         with self._lock:
             self._runtime.ensure_alive()
-            if getattr(self, "peer_queues_reserved", False):
+            fallback = getattr(self, "_plan_key", None) is not None and self._plan_key[1] == "wave"
+            if getattr(self, "peer_queues_reserved", False) and not fallback:
                 raise RuntimeError("Peer wave plans require a live routing step")
             if self.mma_type == "bf16xbf16" or self._plan is None:
                 raise RuntimeError("Prepare a quantized MegaMoE plan before retaining it")
@@ -776,7 +879,8 @@ class SymmBuffer:
                     if p is not self._plan and getattr(p, "workspace_tensor", None) is retained_ws
                 ]:
                     del self._plans_by_key[k]
-            self._graph_plans[self._plan_bs] = self._plan
+            if not fallback:
+                self._graph_plans[self._plan_bs] = self._plan
             self._retained_replay_bs.add(self._plan_bs)
 
     def enable_compute_replay(self):
@@ -1407,12 +1511,6 @@ def _run(
 
     b = sym_buffer
     ll = getattr(b, "hybrid_ll", False)
-    if ll:
-        actual = (b.x_fp4, b.x_fp4_sf) if native_a4 else _pair(x, "LL input")
-        if tuple(z.data_ptr() for z in actual) != b._wire_pair:
-            raise ValueError("LL input must be written in-place to the registered view")
-        if soft_clamp or rms_weight is not None or activation_clamp is None:
-            raise ValueError("LL accepts a positive hard clamp and no RMSNorm")
     if soft_clamp and (activation_clamp is None or native_a4):
         raise ValueError("Soft SwiGLU needs an A8W4 plan and a positive limit")
     if rms_weight is not None:
@@ -1509,8 +1607,6 @@ def _run(
         if replay_active or not b._mte_capable or data.shape[0] > b._mte_max_tokens:
             raise ValueError("The requested epilogue requires a complete Wave forward")
         call_backend = "mte"
-    if ll and (replay_active or routed_owner is not None or shared_owner is not None):
-        raise ValueError("LL uses static prepared weights and does not support compute replay")
     urma = call_backend == "urma"
     fused = urma or data.shape[0] <= _extension().small_batch_max_tokens
 
@@ -1657,6 +1753,18 @@ def _run(
         runtime.stream.wait_stream(caller)
         # 同一 owner 的调用串行进入专属流，禁止不同流覆盖仍在使用的对称空间。
         with npu_api().stream(runtime.stream):
+            if ll:
+                view = (b.x_fp4, b.x_fp4_sf) if native_a4 else (data, scales)
+                compatible = (
+                    (native_a4 or tiled) and routed_owner is None and shared_owner is None
+                    and not replay_active and not soft_clamp and rms_weight is None
+                    and activation_clamp is not None and shared_probe_dtype in (None, torch.float8_e4m3fn)
+                    and view[1] is not None and (view[0].data_ptr(), view[1].data_ptr()) == b._wire_pair
+                )
+                panels = b._ll_streams(compatible, (w1, w2, s1, s2), shared, native_a4, capturing)
+                if panels is None:
+                    # A fallback must not inherit LL channel or graph state.
+                    call_backend, ll = "wave", False
             urma_shared_mode = 1 if shared_is_bf16 else (2 if shared_is_nz else 0)
             force_s0_mte = (not urma) and shared_is_bf16
             call_shared_i = int(shared[0].shape[1]) // 2 if urma and shared[0] is not None else 0
@@ -1721,7 +1829,7 @@ def _run(
                     tiled = False
                 use_optimized = optimized and (native_a4 or tiled or w1.dtype == torch.float8_e4m3fn)
                 call_shared = (None, None, None, None) if force_s0_mte else shared
-                if getattr(b, "peer_queues_reserved", False) and (
+                if call_backend != "wave" and getattr(b, "peer_queues_reserved", False) and (
                     not use_optimized or force_s0_mte or scales is None or activation_clamp is None
                     or (b.num_shared_experts and (shared[0] is None or shared[0].dtype != torch.float8_e4m3fn))
                 ):
@@ -1738,11 +1846,7 @@ def _run(
                 elif use_optimized or activation_clamp is not None:
                     native_args = (use_optimized, activation_clamp)
                 if ll:
-                    from .ll_weights import streams
-
-                    if routed_table is not None or shared_table is not None or (not native_a4 and not tiled):
-                        raise ValueError("LL requires a direct prepared weight pair")
-                    (w1, w2, s1, s2), call_shared = streams(b, (w1, w2, s1, s2), call_shared, native_a4, capturing)
+                    (w1, w2, s1, s2), call_shared = panels
                 result = b._plan.forward(
                     data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *call_shared, out, *native_args,
                     **({"rms_weight": rms_weight, "rms_eps": rms_eps, "soft_clamp": soft_clamp}

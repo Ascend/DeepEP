@@ -89,32 +89,26 @@ buffer = SymmBuffer(
 
 量化接口签名参照 DeepGEMM `78b6900`。CPU 参考与算子均在 GMM2 后施加路由权重；将乘权移到中间量化前会改变舍入位置，两种结果可能不同。兼容入口 `mega_moe(x, ids, weights, w1, w2, buffer, ...)` 返回 `(y, per_call_counts)`。
 
-#### EP64 Hybrid LL 推理
+#### W4 低时延推理
 
-单层调用需要初始化 HCCL 进程组，显式设置 `hybrid_ll=True`、`combine_transport="hybrid"` 和
-`route_weight_before_quant=True`。路由权重在中间量化前施加，使用带正限幅的 SwiGLU。
-各 rank 使用相同的 B，路由专家不可重复。仅支持每机 8 卡的 EP64、独占 UDMA 队列和 A8W4/A4W4，
-共享专家可选一个 A8W8。该入口不支持变长、训练、软限幅或融合 RMSNorm。
+默认按输入、拓扑和资源选择执行路径。无需指定 Runtime 后端。LL 的两个精度内核在运行时读取 EP、H、I、K、专家数和 BS。单机通过 MTE 回传，多机在可用的独占 UDMA 队列与 MTE 之间分配回传任务。EP4/8 仍保留原有大批量 URMA 选择条件。
 
-- 每卡 1～16 个路由专家，K 为 1～16，容量为 1～1024。
-- H 为 1024～8192 的 512 倍数，I 为 256～4096 的 256 倍数。BF16 归并帧须满足
-  `2 * H * (K + S) <= 208 * 1024`。
-- 每个 W4 注册视图占用 `38 MiB + 4 * 1024 * H * K` 字节（含两个回传区）。混跑三视图还须满足
-  总容量限制。首次调用会转换权重，图捕获和计时前应以同一缓冲区、同一组权重预热。
+- 单机支持 2～8 个 rank，多机支持 2～8 个完整的 8 卡节点。按节点连续排列 rank，通过 `ranks_per_node` 或 torchrun 的 `LOCAL_WORLD_SIZE` 提供每机卡数。多机 LL 需要同序 HCCL 进程组和两条带宽比为 3∶1 的 CLOS 平面。计算侧需要 32 个 AIC 和 64 个 AIV。
+- 路由专家均匀切分，总数不超过 1024，每卡 1～128 个，K 为 1～16，S 为 0 或 1。所有 rank 的 BS 相同，容量为 1～1024。每个 token 的路由专家不重复。
+- H 为 1024～8192 的 512 倍数，I 为 256～4096 的 256 倍数。BF16 归并帧满足 `2 * H * (K + S) <= 208 * 1024`。
+- LL 要求 A8W4 或 A4W4，量化前乘权（`route_weight_before_quant=True`）、带正限幅的 SwiGLU、缓冲区内的量化输入、直接预处理的权重及可选的同宽 A8W8 共享专家。自动选择不改写乘权顺序或增加限幅。变长、训练、软限幅、融合 RMSNorm 等场景使用各自支持的路径。
+- 每个 LL 窗口占用 `38 MiB + 4 * 1024 * H * K` 字节，包含两个回传区。自动模式下，若普通 Wave 也支持该配置，会为其保留独立的对称缓冲区。首次预热时各 rank 先检查输入和权重转换结果，再由全组共同确定调用路径。更换权重、改变输入与注册区的别名关系、激活参数或融合操作前，各 rank 同序执行 `prepare(B)` 并重新预热。图捕获与计时期间复用同一组权重和缓冲区。
+- `hybrid_ll=True` 要求使用 LL，`False` 禁用 LL，默认 `None` 自动选择。需要保留普通 Wave 的计算回放时请禁用 LL。无等价实现的参数组合会报错。
 
-八个节点按常规 torchrun 多机方式设置 `MASTER_ADDR`、`MASTER_PORT` 和各自的 `NODE_RANK`，分别运行
+例如，以下命令在单机四卡上执行动态 W4 内核。预先设置 `DEEPEP_SHMEM_ENDPOINT` 为所有参与 rank 可达的空闲 TCP 端口。
 
 ```bash
-torchrun --nnodes=8 --nproc-per-node=8 --node-rank="$NODE_RANK" \
-  --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+torchrun --standalone --nproc-per-node=4 \
   --module deep_ep_experimental.megamoe.benchmark --config ep64_ll_a8w4_e384 \
-  --mode perf --input fp8 --hybrid-ll --output-dir ./ll-results
+  --mode perf --input fp8 --bs-values 32,96 --output-dir ./ll-results
 ```
 
-批量启动也可传 `--hybrid-ll`。自定义配置可从上述 JSON 修改模型字段，保留
-`numerics` 为 `deepgemm-a8w4` 或 `deepgemm-a4w4`。检查 `last_launched_backend` 为
-`hybrid_ll`。调度信息中 `native_specialized=1` 表示编译期固定参数，0 表示使用运行时形状。
-两者均通过同机 MTE 和跨机 UDMA 回传。比较端到端 P50、P95 时应对每轮取最慢 rank，再对全部轮次求分位数。
+多机使用 torchrun 的 `--nnodes`、`--node-rank`、`--master-addr` 和 `--master-port`，每机 `--nproc-per-node=8`。配置中的 `numerics` 可选 `deepgemm-a8w4` 或 `deepgemm-a4w4`。通过 `last_launched_backend` 检查实际执行路径。LL 保留 `hybrid_ll` 作为诊断名称，`native_specialized` 恒为 0。性能统计先取每轮最慢 rank 的时延，再计算 P50、P95。
 
 #### 共享专家策略
 

@@ -1,4 +1,4 @@
-// EP64 low-latency schedule for native optimized Wave plans.
+// Low-latency schedule for native optimized Wave plans.
 // Projection tiling follows the DeepEP feat/ep64-ll-optimization study.
 // See LICENSE for the DeepSeek MIT notice for adapted C310 primitives.
 #pragma once
@@ -7,46 +7,30 @@
 #include <c_api/asc_simd.h>
 
 namespace NativeWave::LL {
-constexpr uint32_t Local = DEEPEP_LL_LOCAL;
 constexpr bool Packed = DEEPEP_LL_PACKED;
-// Local == 0 is the runtime geometry family. Keep the two common
-// layouts constant-folded without making them admission requirements.
-constexpr bool Dynamic = Local == 0;
-constexpr uint32_t MaxLocal = Dynamic ? 16U : Local;
-constexpr uint32_t Capacity = Dynamic ? 4112U : 1544U;
+constexpr uint32_t MaxLocal = Window::MaxLocal;
+// Each expert contributes at most one partial M256 panel. Bound the
+// number of full panels by both the EP fan-in and the expert directory.
+constexpr uint32_t Capacity = Window::Rows * Window::MaxExperts / 256U + Window::MaxLocal;
 constexpr uint32_t Protocol = Window::Statistics + (128U << 10);
 constexpr uint32_t Lines = Protocol + 8192;
 // Four 128-byte sectors per completion group. Place stages that are
 // 32 panels apart into distinct quarters of a sector, keeping the common
 // case (up to 32 live panels) free of unrelated atomic updates.
-constexpr uint32_t SharedSlots = 4U * 4112U;
+constexpr uint32_t SharedSlots = 4U * Capacity;
 constexpr uint32_t ProgressSlots = SharedSlots + 12;
 constexpr uint32_t ProgressStripes = (ProgressSlots + 511U) / 512U;
 constexpr uint32_t ProgressBytes = ProgressStripes * 128U * 512U;
 static_assert(Lines + ProgressBytes <= Window::Results);
-// The record pages have a fixed seven-expert pitch. The remainder before
-// the two head pages fits a second private copy of the progress directory.
-// WaveWindow zeroes both regions when the registration is created.
+// Keep two independent progress directories, one for each result bank.
 constexpr uint32_t Alternate = Window::Records + 2 * Window::RecordPage;
 constexpr uint32_t AlternateLines = Alternate + (Lines - Protocol);
 static_assert(!(Alternate & 511U));
-static_assert(AlternateLines + ProgressBytes <= Window::Input - 2U * Window::Peers * 8U * sizeof(uint64_t));
-
-// A published value always carries panels + 1 in bits [0,10].
-// For up to seven single-row-per-source experts, bit 31 selects a
-// validated compact directory: base in [25,30], seven deltas in [11,24].
-constexpr uint32_t ExtentMask = (1U << 11) - 1U;
-constexpr uint32_t InlinePanels = 1U << 31;
-static_assert((Dynamic || Capacity + 1 <= ExtentMask) && Window::Peers == 64U);
+static_assert(AlternateLines + ProgressBytes <= Window::Input);
 
 __aicore__ inline uint32_t panelCount(uint32_t encoded)
 {
-    return (Dynamic ? encoded : (encoded & ExtentMask)) - 1U;
-}
-
-__aicore__ inline uint32_t inlineRows(uint32_t encoded, uint32_t expert)
-{
-    return ((encoded >> 25) & 63U) + ((encoded >> (11U + 2U * expert)) & 3U);
+    return encoded - 1U;
 }
 
 struct Args {
@@ -60,7 +44,7 @@ struct Args {
     __gm__ bfloat16_t* y;
     uint64_t channels;
     __gm__ int64_t* timer;
-    uint32_t h, i, k, experts, shared;
+    uint32_t h, i, k, experts, shared, world;
 };
 
 // Persistent owner words live outside the banked total and issue words.
@@ -117,11 +101,11 @@ struct Flow {
     const Args& a;
     uint32_t core, epoch;
     static constexpr uint32_t Packing = Packed ? 2U : 1U;
-    __aicore__ inline uint32_t width() const { return Dynamic ? a.h : Window::Width; }
-    __aicore__ inline uint32_t inner() const { return Dynamic ? a.i : 2304U; }
-    __aicore__ inline uint32_t routesN() const { return Dynamic ? a.k : Window::Routes; }
-    __aicore__ inline uint32_t locals() const { return Dynamic ? a.experts : Local; }
-    __aicore__ inline uint32_t sharedN() const { return Dynamic ? a.shared : 1U; }
+    __aicore__ inline uint32_t width() const { return a.h; }
+    __aicore__ inline uint32_t inner() const { return a.i; }
+    __aicore__ inline uint32_t routesN() const { return a.k; }
+    __aicore__ inline uint32_t locals() const { return a.experts; }
+    __aicore__ inline uint32_t sharedN() const { return a.shared; }
     __aicore__ inline uint32_t upCols() const { return inner() / 128U; }
     __aicore__ inline uint32_t downCols() const { return width() / 256U; }
     __aicore__ inline uint32_t inputBytes() const { return width() / Packing; }
@@ -137,7 +121,7 @@ struct Flow {
     }
     __aicore__ inline __gm__ uint8_t* routedBase(uint32_t block) const
     {
-        return a.scratch + ((Dynamic ? 32U : 16U) << 20) + static_cast<uint64_t>(block) * panelBytes();
+        return a.scratch + (32U << 20) + static_cast<uint64_t>(block) * panelBytes();
     }
     __aicore__ inline __gm__ uint8_t* input(bool shared, bool up, uint32_t block) const
     {
@@ -166,11 +150,11 @@ struct Flow {
     // A long routed wave has eight rows or fewer per owner.
     // Group four consecutive panels of that owner's tags in one sector.
     // The sparse/skew overflow keeps the original per-panel storage.
-    static constexpr uint32_t StripeStep = Local == 7 ? 5U : 7U;
+    static constexpr uint32_t StripeStep = 7U;
     static constexpr uint32_t BookOffset = 64U << 10, BookPanels = 64U;
-    static constexpr uint32_t PrefixOffset = Dynamic ? 52U << 10 : 32768U;
+    static constexpr uint32_t PrefixOffset = 52U << 10;
     static_assert(Capacity * sizeof(Panel) <= PrefixOffset);
-    static_assert(PrefixOffset + MaxLocal * 64U * sizeof(uint32_t) <= BookOffset);
+    static_assert(PrefixOffset + 2U * Window::MaxExperts * sizeof(uint32_t) <= BookOffset);
     static_assert(BookOffset + BookPanels * 1024U <= (512U << 10));
     __aicore__ inline bool booked(uint32_t block) const
     {
@@ -191,7 +175,7 @@ struct Flow {
     }
     __aicore__ inline __gm__ uint32_t* prefix(uint32_t expert) const
     {
-        return reinterpret_cast<__gm__ uint32_t*>(a.scratch + PrefixOffset) + expert * 64;
+        return reinterpret_cast<__gm__ uint32_t*>(a.scratch + PrefixOffset) + expert * ((a.world + 7U) & ~7U);
     }
     __aicore__ inline __gm__ uint32_t* total() const
     {
@@ -311,8 +295,6 @@ struct Schedule {
             if (shared) {
                 const uint32_t left = f.a.bs - m * 256U;
                 out = {m, n, 0, left < 256U ? left : 256U, true, first};
-            } else if (!Dynamic && (encoded & InlinePanels)) {
-                out = {m, n, m, inlineRows(encoded, m), false, first};
             } else {
                 auto* p = f.panels() + m;
                 out = {m, n, asc_load_dev(&p->expert), asc_load_dev(&p->rows), false, first};

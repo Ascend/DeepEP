@@ -1,4 +1,4 @@
-"""Convert the native Wave weight handles once per EP64 layer and version."""
+"""Convert the native Wave weight handles once per LL layer and version."""
 
 
 def _pair_fp4_vectors_(nz):

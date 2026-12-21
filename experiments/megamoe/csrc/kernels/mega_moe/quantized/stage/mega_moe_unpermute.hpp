@@ -358,7 +358,7 @@ __aicore__ inline void SelectCombineBank(PeermemInfo& mem, const MegaMoeOptimize
             if (GetSubBlockIdx() == 1U) NativeReturns::RecordRows(mem, core / 2U, 0U);
             // Fixed capacities keep both bank strides independent of the BS
             // sequence. Exact row epochs invalidate old tokens without a clear.
-            mem.combineSendPtr += bank * NativeWave::Window::BankBytes;
+            mem.combineSendPtr += bank * NativeWave::Window::bankBytes(t->h, t->topK);
             mem.llReadyPtr += bank * NativeWave::Window::Rows * NativeReturns::ReadyBytes;
             return;
         }

@@ -1,4 +1,4 @@
-// Native EP64 matrix pipeline. C310 FP4 expansion draws on the DeepEP LL
+// LL matrix pipeline. C310 FP4 expansion draws on the DeepEP LL
 // implementation and DeepGEMM-Ascend-public, Copyright (c) 2026 DeepSeek (MIT).
 #pragma once
 

@@ -43,7 +43,9 @@ void ResolveClos(const std::string& name, DirectUrmaContext& context)
             continue;
         CommLink* links = nullptr;
         uint32_t n = 0;
-        Check::CheckHcomm(HcclRankGraphGetLinks(comm, layer, rank, rank ^ 8U, &links, &n), "HcclRankGraphGetLinks");
+        // Use a different host even when the final host has no paired neighbour.
+        const uint32_t peer = (rank ^ 8U) < size ? (rank ^ 8U) : (rank & 7U);
+        Check::CheckHcomm(HcclRankGraphGetLinks(comm, layer, rank, peer, &links, &n), "HcclRankGraphGetLinks");
         if (!links || !n) continue;
         for (const auto& link : std::vector<CommLink>(links, links + n)) {
             const auto& src = link.srcEndpointDesc;
@@ -88,22 +90,22 @@ class WaveWindow {
     uint64_t base_;
     bool fp4_;
     int64_t hidden_;
+    bool localReady_ = false;
 
 public:
     // Each phase is local. The caller checks every rank's status before
     // starting the next phase, including failures before any registration.
-    WaveWindow(uint64_t base, int64_t bytes, bool fp4, const std::string& name,
-               int64_t hidden = Layout::Width, int64_t topk = Layout::Routes)
+    WaveWindow(uint64_t base, int64_t bytes, bool fp4, const std::string& name, int64_t hidden, int64_t topk)
         : base_(base), fp4_(fp4), hidden_(hidden)
     {
         TORCH_CHECK(Layout::fits(hidden, topk), "Invalid LL window hidden width or top-k");
-        TORCH_CHECK(aclshmem_n_pes() == Layout::Peers && base != 0 && bytes >= Layout::bytes(hidden, topk),
-                    "EP64 LL needs a complete registered window on each rank");
-        context_.world = Layout::Peers;
+        context_.world = aclshmem_n_pes();
         context_.rank = aclshmem_my_pe();
-        context_.use_clos = true;
-        context_.endpoints.resize(2);
-        ResolveClos(name, context_);
+        TORCH_CHECK(context_.world >= 2U && context_.world <= Layout::Peers && context_.rank < context_.world &&
+                        (context_.world <= 8U || context_.world % 8U == 0U) &&
+                        base != 0 && bytes >= Layout::bytes(hidden, topk),
+                    "LL requires a complete window and either one host or full eight-rank hosts");
+        context_.use_clos = context_.world > 8U;
         DirectUrmaContext::CheckAcl(aclrtMemset(reinterpret_cast<void*>(base), bytes, 0, Layout::Results),
                                     "clear LL directory and completion words");
         // The first invocation can use either result bank. A finite BF16
@@ -112,6 +114,9 @@ public:
         DirectUrmaContext::CheckAcl(
             aclrtMemset(reinterpret_cast<void*>(base + Layout::Results), bankBytes, 0xff, bankBytes),
             "initialize LL receive banks");
+        if (!context_.use_clos) return;
+        context_.endpoints.resize(2);
+        ResolveClos(name, context_);
         try {
             context_.RegisterEndpoints(base, bytes, fp4 ? "mw4" : "mw8");
         } catch (...) {
@@ -122,6 +127,7 @@ public:
 
     pybind11::bytes target() const
     {
+        if (!context_.use_clos) return pybind11::bytes("");
         const auto& wide = context_.endpoints.at(0);
         const auto& narrow = context_.endpoints.at(1);
         const Target value{wide.descriptor, wide.port, narrow.descriptor, narrow.port};
@@ -130,12 +136,16 @@ public:
 
     void post(const std::string& records, const WaveWindow* other)
     {
+        if (!context_.use_clos) {
+            TORCH_CHECK(base_ && records.empty() && !localReady_, "Unexpected local LL channel exchange");
+            return;
+        }
         TORCH_CHECK(context_.endpoints.size() == 2 && batch_.peers.empty(), "Invalid LL post order");
-        std::vector<Target> targets(Layout::Peers);
+        std::vector<Target> targets(context_.world);
         TORCH_CHECK(records.size() == targets.size() * sizeof(Target), "Invalid LL endpoint exchange");
         std::memcpy(targets.data(), records.data(), records.size());
-        context_.PostChannels(batch_, targets, std::vector<uint32_t>(Layout::Peers, 0U),
-                              std::vector<uint32_t>(Layout::Peers, 1U), false, fp4_ ? 4 : 8);
+        context_.PostChannels(batch_, targets, std::vector<uint32_t>(context_.world, 0U),
+                              std::vector<uint32_t>(context_.world, 1U), false, fp4_ ? 4 : 8);
         const auto& queues = context_.channels;
         for (auto it = queues.begin(); it != queues.end(); ++it) {
             TORCH_CHECK(*it && std::find(queues.begin(), it, *it) == it, "Missing or aliased LL channel");
@@ -149,12 +159,19 @@ public:
 
     void finish()
     {
+        if (!context_.use_clos) {
+            TORCH_CHECK(base_ && !localReady_, "Invalid local LL finish order");
+            localReady_ = true;
+            return;
+        }
         TORCH_CHECK(!batch_.peers.empty() && !context_.channels.empty() && !channels(), "Invalid LL finish order");
         context_.FinishChannels(batch_, false);
     }
 
     uint64_t channels() const
     {
+        // Local senders skip queue setup. A nonzero sentinel marks a live MTE view.
+        if (!context_.use_clos) return localReady_ ? 1U : 0U;
         return reinterpret_cast<uint64_t>(context_.dev_table);
     }
 
@@ -175,6 +192,7 @@ public:
     int64_t transmitted() const
     {
         TORCH_CHECK(channels(), "LL window has been closed");
+        if (!context_.use_clos) return 0;
         uint32_t counters[32][16]{};
         DirectUrmaContext::CheckAcl(aclrtMemcpy(counters, sizeof(counters),
                                                 reinterpret_cast<const void*>(base_ + NativeWave::Window::Statistics),
@@ -187,7 +205,9 @@ public:
 
     void close()
     {
+        localReady_ = false;
         context_.Destroy();
+        base_ = 0;
     }
     ~WaveWindow()
     {
@@ -201,7 +221,7 @@ void BindWaveWindow(pybind11::module_& mod)
     pybind11::class_<WaveWindow>(mod, "_WaveWindow")
         .def(pybind11::init<uint64_t, int64_t, bool, const std::string&, int64_t, int64_t>(),
              pybind11::arg("base"), pybind11::arg("bytes"), pybind11::arg("fp4"), pybind11::arg("name"),
-             pybind11::arg("hidden") = NativeWave::Window::Width, pybind11::arg("topk") = NativeWave::Window::Routes)
+             pybind11::arg("hidden"), pybind11::arg("topk"))
         .def("target", &WaveWindow::target)
         .def("post", &WaveWindow::post)
         .def("finish", &WaveWindow::finish)

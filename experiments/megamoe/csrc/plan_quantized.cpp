@@ -31,9 +31,9 @@ constexpr int64_t kReservedWorkspaceBytes = 50LL * 1024LL * 1024LL;
 void CheckLlWindow(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden, int64_t shared)
 {
     using NativeWave::Window;
-    TORCH_CHECK(world == Window::Peers && experts >= 1 && experts <= Window::MaxLocal &&
+    TORCH_CHECK(Window::validGroup(world, experts) && topk <= world * experts &&
                     tokens >= 1 && tokens <= Window::Rows && Window::fits(hidden, topk, shared),
-                "EP64 LL requires 1..16 local experts, capacity 1..1024, top-k 1..16, S0/S1, "
+                "LL requires 2..8 ranks or up to 8 full nodes, <=128 local and <=1024 total experts, capacity 1..1024, top-k 1..16, S0/S1, "
                 "H=1024..8192 aligned to 512 and (top-k + S) * H * 2 <= 208 KiB");
 }
 
@@ -41,9 +41,9 @@ void CheckLlPlan(int64_t world, int64_t experts, int64_t tokens, int64_t topk, i
                  int64_t intermediate, int64_t ranks_per_node, bool w4, bool peer, bool preweighted, bool variable)
 {
     CheckLlWindow(world, experts, tokens, topk, hidden, shared);
-    TORCH_CHECK(ranks_per_node == 8 && w4 && peer && preweighted && !variable &&
+    TORCH_CHECK(ranks_per_node == std::min<int64_t>(world, 8) && w4 && peer && preweighted && !variable &&
                     intermediate >= 256 && intermediate <= 4096 && intermediate % 256 == 0,
-                "EP64 LL requires eight ranks per node, fixed-length preweighted W4 and "
+                "LL requires one local group or eight ranks per node, fixed-length preweighted W4 and "
                 "intermediate_hidden=256..4096 aligned to 256");
 }
 
