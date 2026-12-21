@@ -71,7 +71,7 @@ V1 `Buffer` 和 V2 `ElasticBuffer` 共用这套策略，无需设置环境变量
 - Dispatch 仍按实际 peer 查询前缀及输出地址，直接写入接收张量。
   紧凑 Combine 使用原回传槽位，按 `token_capacity × min(EP, 预留 topk)` 分配。
   QP 编号不参与行偏移计算。原有 UB 窗口、WQE 批次、完成信号和屏障顺序保持不变，辅助核仍参与同步。
-- 本仓锁定的 SHMEM `789cf315` 提供 `aclshmemx_set_udma_explicit_qp_masks`。
+- 本仓锁定的 SHMEM `f3a381ac` 提供 `aclshmemx_set_udma_explicit_qp_masks`。
   self 掩码必须为零，每个远端掩码必须非空，且两端一致。未建立的 QP 没有可用的队列上下文。
   发送、完成标记和 quiet 都要使用选定的 QP。对未建 QP0 的 peer，不能使用依赖默认 QP 的 UDMA 操作。
   修改同步后端或增加控制通信时，需要重新检查是否依赖 QP0。
