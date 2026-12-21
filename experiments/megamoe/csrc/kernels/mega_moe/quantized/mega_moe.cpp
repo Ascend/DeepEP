@@ -14,6 +14,7 @@
 #include "common/aiv1_async_events.hpp"
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #if defined(__NPU_DEVICE__)
 #include "mega_moe_wave_a8w8.hpp"
 #include "mega_moe_wave_a8w4.hpp"
@@ -25,7 +26,7 @@ using namespace AscendC;
 // A8W4's existing matmul prologue continues to interpret weights as NZ/C0_32.
 // Batch scheduling preserves the old ACL schemMode=1 cross-core contract.
 template <bool IsA8W4, bool FuseGateUp = false, bool IsA4W4 = false, unsigned LocalExperts = 0,
-          bool WithTrace = true>
+          bool WithTrace = true, bool RoutedOnly = false>
 __schedmode__(1) __global__
     __mix__(1, 2) void mega_moe_optimized_kernel(GM_ADDR context, GM_ADDR x, GM_ADDR x_scales, GM_ADDR topk_ids,
                                                  GM_ADDR topk_weights, GM_ADDR weight1, GM_ADDR weight2,
@@ -44,8 +45,21 @@ __schedmode__(1) __global__
     // of the next asynchronous operation. Specialize a private copy.
     auto tiling = launch;
 #else
-    auto& tiling = launch;
+    // Never write through a pointer into the kernel argument packet.
+    using Tiling = std::conditional_t<RoutedOnly, MegaMoeOptimizedTilingData, MegaMoeOptimizedTilingData&>;
+    Tiling tiling = launch;
 #endif
+    if constexpr (RoutedOnly) {
+        // Expose the host-validated communication and epilogue contract to
+        // the inlined Wave stages. All dimensions and slot counts stay dynamic.
+        static_assert(!IsA4W4 && !WithTrace && !LocalExperts);
+        tiling.sharedExpertNum = 0;
+        tiling.nativeLl = tiling.peerPutMode = tiling.earlyReduce = 0;
+        tiling.hybridFeatures = tiling.hybridSchedule = 0;
+        tiling.topkWeightsPrefetch = tiling.variableTokenCounts = 0;
+        tiling.softClamp = tiling.rmsWeight = 0;
+        tiling.isPerExpertWeightTensor = tiling.sharedWeightList = false;
+    }
     if constexpr (LocalExperts != 0) {
         // These shapes have passed both host and collective validation. Leave
         // BS, addresses and workspace bounds dynamic. The Wave remains shared.
@@ -90,7 +104,7 @@ __schedmode__(1) __global__
         op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
                 shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
                 workspace, &tiling, nullptr, traceBuffer);
-        op.SetComputeReplay(LocalExperts == 0U && compute_replay);
+        op.SetComputeReplay(!RoutedOnly && LocalExperts == 0U && compute_replay);
         op.Process();
     } else {
         MegaMoeOptimizedImpl::MegaMoeA8W8Wave<bfloat16_t, bfloat16_t, float, fp8_e4m3fn_t, kDispatchE4M3> op;
@@ -193,7 +207,23 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
                                         std::to_string(resident.end) + " available=" + std::to_string(ub_bytes));
         }
     }
-    // 只按权重类型派发；A8W4的BS差异由公共Wave策略处理。
+    if (!timer && !compute_replay && !tiling.sharedExpertNum && !tiling.peerPutMode && !tiling.earlyReduce &&
+        !tiling.hybridFeatures && !tiling.hybridSchedule && !tiling.topkWeightsPrefetch &&
+        !tiling.variableTokenCounts && !tiling.softClamp && !tiling.rmsWeight &&
+        !tiling.isPerExpertWeightTensor && !tiling.sharedWeightList) {
+        if (is_a8w4) {
+            mega_moe_optimized_kernel<true, true, false, 0, false, true><<<block_dim, ub_bytes, stream>>>(
+                context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
+                shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
+                workspace, nullptr, tiling, ffts_addr, false, nullptr, nullptr);
+        } else {
+            mega_moe_optimized_kernel<false, false, false, 0, false, true><<<block_dim, ub_bytes, stream>>>(
+                context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
+                shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
+                workspace, nullptr, tiling, ffts_addr, false, nullptr, nullptr);
+        }
+        return;
+    }
     if (is_a8w4) {
         // 所有合法BS均使用配对权重；与host两轮Wave预算、Python权重选择一致。
         mega_moe_optimized_kernel<true, true><<<block_dim, ub_bytes, stream>>>(
