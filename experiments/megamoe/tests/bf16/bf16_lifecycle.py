@@ -26,6 +26,19 @@ def expect_error(action, message):
         raise AssertionError(f"Expected rejection: {message}")
 
 
+def boundary_mask(routes, rank, experts_per_rank, rows):
+    """Two ranks each send and receive exactly rows routes across the 128-row boundary."""
+    mask = torch.ones_like(routes, dtype=torch.bool)
+    for owner in range(2):
+        # Only the first expert on each rank is active. Split odd totals across local and peer inputs.
+        slots = (routes == owner * experts_per_rank).nonzero()
+        take = rows // 2 + (rows % 2 if owner == rank else 0)
+        assert len(slots) >= take
+        mask[slots[:take, 0], slots[:take, 1]] = False
+    assert (~mask).sum().item() == rows
+    return mask
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stress-iterations", type=int, default=0, help="Additional sequential reuse iterations")
@@ -176,9 +189,14 @@ def main():
         # One rank publishes no routes while its experts still receive peer tokens.
         asymmetric = torch.ones_like(dropped) if rank == 0 else torch.zeros_like(dropped)
         asymmetric[:, -2:] = True
-        for mask in (dropped, asymmetric, torch.ones_like(dropped)):
+        cases = [(dropped, None), (asymmetric, None), (torch.ones_like(dropped), None)]
+        if size == 2:
+            cases.extend((boundary_mask(routes, rank, e, rows), rows) for rows in (127, 128, 129))
+        for mask, boundary_rows in cases:
             expected_counts = torch.bincount(routes[~mask].long(), minlength=e * size).to(torch.int32)
             dist.all_reduce(expected_counts, group=group)
+            if boundary_rows is not None:
+                assert expected_counts.tolist() == [boundary_rows, 0, 0] * size, (index, boundary_rows, expected_counts)
             padded = routes.masked_fill(mask, -1).to(device)
             actual = backward(index, forward(op, index, routes_override=padded))
             # MA zeroes unused weights. An ignored weight must not change any result.
