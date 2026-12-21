@@ -4,11 +4,11 @@
   "shmem": {
     "repository": "https://gitcode.com/lishaoxun/shmem",
     "ref": "refs/heads/udma-on-demand-qp0",
-    "revision": "ea8f263a524a8307641b3cb00ae26dab9e92981a",
+    "revision": "789cf31579d44a66223212ae619d8d0a4d36433d",
     "distribution": "pinned third-party/shmem submodule or external SDK; headers and library recorded by record_shmem_sdk.py",
     "header_sha256_lf": {
       "host/shmem_host_def.h": "de13ba52326865a595b1bd9062be65583001e515227af85fa6d15d596478569e",
-      "host/init/shmem_host_init.h": "12495a64d0c5b85aeb7e7f948a4711dd98be1764f521568c038fbbc9e83a7363",
+      "host/init/shmem_host_init.h": "e72d3b563eeb1566c19e862fda7d2806717df47f69ecefa59533e497bf504728",
       "host/mem/shmem_host_heap.h": "5ef864fd9c6c812169de6e1dfbbb6b55481cd9cb67e543a681c3e19d5ce627b4",
       "host/data_plane/shmem_host_cc.h": "dc8704f0d3fe00abe99ad5c9fa0bb74a79f7cda8c2af9242dc717cdd9f45ceb6",
       "host_device/shmem_common_types.h": "ac3f6d3a897e4ff680db84f480f378341cbfb11e87a41830fecddf1a61e6ab47",
