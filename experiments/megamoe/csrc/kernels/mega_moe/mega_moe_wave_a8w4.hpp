@@ -951,6 +951,11 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunGmm2
                 // AIV1 stays in the nonblocking scheduler. Only AIV0 reaches this final prologue.
                 if (TakeLastCombine(expertIdx, downDone_, sliceTokenCount)) {
                     gmm1CatlassContext_.End(true);
+#ifdef DEEPEP_EP32_N256
+                    // Combine's MTE2 row loads reuse the expanded-weight UB. Even a core without a
+                    // final GMM2 tile must wait for MTE3 to finish reading the previous expert's weights.
+                    SyncFuncStatic<HardEvent::MTE3_MTE2, SYNC_EVENT_ID2>();
+#endif
                     const auto job = waveCombineJob_;
                     WaitUntilGmFlagAtLeast(GetTokenCombineReadyCounter(params_, expertIdx, sliceTokenStartIndexInExpert),
                                            GetTokenCombineProducerCount(commonConfig_, job, sliceTokenCount));
