@@ -18,7 +18,7 @@ class DirectTests(unittest.TestCase):
         (self.output / "_build_info.json").write_text('{"source_sha256": "test-build"}')
         self.report = self.output / "rank-1.json"
 
-    def run_case(self, machine, check, actual_machine, transport):
+    def run_case(self, machine, check, actual_machine, transport, source, *, fp8_source=None):
         torch = mock.MagicMock()
         torch.testing.assert_close = mock.Mock()
         torch.tensor.return_value.item.return_value = 10  # HCCL sum of 1..4
@@ -29,6 +29,13 @@ class DirectTests(unittest.TestCase):
         self.create = package.ElasticBuffer
         self.buffer = self.create.return_value
         self.buffer.machine_type, self.buffer.transport = actual_machine, transport
+
+        def create_buffer(*, use_fp8_dispatch, **kwargs):
+            selected = fp8_source if use_fp8_dispatch and fp8_source is not None else source
+            self.buffer.machine_selection = {"source": selected}
+            return self.buffer
+
+        self.create.side_effect = create_buffer
         self.buffer.dispatch.side_effect = lambda x, **kw: (x, mock.Mock(), kw["topk_weights"], None, mock.Mock())
         self.buffer.combine.side_effect = lambda x, handle, **kw: (x, kw["topk_weights"], mock.Mock())
         modules = {"torch": torch, "torch.distributed": self.dist, "torch_npu": mock.Mock(), "deep_ep": package}
@@ -42,15 +49,19 @@ class DirectTests(unittest.TestCase):
             runpy.run_path(str(RUNNER), run_name="__main__")
 
     def test_direct_reports(self):
-        for machine, transport, sms in (("mesh_pcie", "mte", 8), ("global_clos", "udma", 32)):
+        for machine, requested, source, transport, sms in (
+            ("mesh_pcie", "auto", "rootinfo", "mte", 8),
+            ("mesh_pcie", "auto", "dcmi_board_rule", "mte", 8),
+            ("global_clos", "global_clos", "explicit", "udma", 32),
+        ):
             for check in ("dispatch", "combine"):
-                with self.subTest(machine=machine, check=check):
-                    self.run_case(machine, check, machine, transport)
+                with self.subTest(machine=machine, check=check, source=source):
+                    self.run_case(machine, check, machine, transport, source)
                     self.dist.init_process_group.assert_called_once_with("hccl", timeout=mock.ANY)
                     self.dist.all_reduce.assert_called_once()
                     self.dist.destroy_process_group.assert_called_once()
                     calls = [c.kwargs for c in self.create.call_args_list]
-                    self.assertEqual([c["machine_type"] for c in calls], [machine] * 2)
+                    self.assertEqual([c["machine_type"] for c in calls], [requested] * 2)
                     self.assertEqual([c["use_fp8_dispatch"] for c in calls], [False, True])
                     self.assertEqual(self.buffer.destroy.call_count, 2)
                     combine_cases = 4 if check == "combine" else 0
@@ -64,6 +75,7 @@ class DirectTests(unittest.TestCase):
                     self.assertEqual(report["tokens"], 32)
                     self.assertEqual(report["machine_type"], machine)
                     self.assertEqual(report["transport"], transport)
+                    self.assertEqual(report["selection_source"], source)
                     self.assertEqual(report["check"], check)
                     self.assertEqual(report["source_sha256"], "test-build")
                     self.assertEqual(report["checks"], 4)
@@ -71,11 +83,31 @@ class DirectTests(unittest.TestCase):
                     self.report.unlink()
 
     def test_mismatched_backend_releases_buffer_without_publishing(self):
-        for machine, transport in (("mesh_pcie", "udma"), ("global_clos", "mte")):
-            with self.subTest(machine=machine, transport=transport):
-                with self.assertRaisesRegex(RuntimeError, "Expected global_clos/udma"):
-                    self.run_case("global_clos", "dispatch", machine, transport)
+        for expected, machine, transport, source in (
+            ("mesh_pcie", "global_clos", "mte", "rootinfo"),
+            ("mesh_pcie", "mesh_pcie", "udma", "rootinfo"),
+            ("global_clos", "mesh_pcie", "udma", "explicit"),
+            ("global_clos", "global_clos", "mte", "explicit"),
+        ):
+            with self.subTest(expected=expected, machine=machine, transport=transport):
+                with self.assertRaisesRegex(RuntimeError, f"Expected {expected}/"):
+                    self.run_case(expected, "dispatch", machine, transport, source)
                 self.buffer.dispatch.assert_not_called()
                 self.buffer.destroy.assert_called_once()
                 self.dist.destroy_process_group.assert_called_once()
                 self.assertFalse(self.report.exists())
+
+    def test_invalid_selection_source_rejected_for_each_dtype(self):
+        for machine, transport, valid, invalid in (
+            ("mesh_pcie", "mte", "rootinfo", "explicit"),
+            ("global_clos", "udma", "explicit", "rootinfo"),
+        ):
+            for fp8 in (False, True):
+                with self.subTest(machine=machine, fp8=fp8):
+                    bf16_source, fp8_source = (valid, invalid) if fp8 else (invalid, valid)
+                    with self.assertRaisesRegex(RuntimeError, "selection source"):
+                        self.run_case(machine, "dispatch", machine, transport, bf16_source, fp8_source=fp8_source)
+                    self.assertEqual(self.buffer.dispatch.call_count, 2 if fp8 else 0)
+                    self.assertEqual(self.buffer.destroy.call_count, 2 if fp8 else 1)
+                    self.dist.destroy_process_group.assert_called_once()
+                    self.assertFalse(self.report.exists())

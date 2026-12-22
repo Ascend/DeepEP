@@ -203,6 +203,7 @@ def verify_ranks(directory, world, source_hash, check, tokens, *, machine):
     paths = sorted(directory.glob("rank-*.json"))
     if {p.name for p in paths} != {f"rank-{r}.json" for r in range(world)}:
         raise ValueError("Missing or unexpected rank reports")
+    expected_sources = ("explicit",) if machine == "global_clos" else ("rootinfo", "dcmi_board_rule")
     for rank in range(world):
         data = json.loads((directory / f"rank-{rank}.json").read_text())
         if (
@@ -215,15 +216,15 @@ def verify_ranks(directory, world, source_hash, check, tokens, *, machine):
             or data["checks"] < 1
             or data.get("source_sha256") != source_hash
             or data.get("tokens") != tokens
+            or data.get("machine_type") != machine
+            or data.get("selection_source") not in expected_sources
         ):
             raise ValueError(f"Invalid {check} rank report: {rank}")
         if machine == "mesh_clos":
             op, dedup, *_ = check.split("-")
             weighted = not check.endswith("-no-weights")
             if (
-                data.get("machine_type") != machine
-                or data.get("selection_source") not in ("rootinfo", "dcmi_board_rule")
-                or data.get("deduplication") != dedup
+                data.get("deduplication") != dedup
                 or data.get("route") != "all"
                 or (data.get("hidden"), data.get("topk"), data.get("experts")) != (7168, 6, 256)
             ):
@@ -243,7 +244,6 @@ def verify_ranks(directory, world, source_hash, check, tokens, *, machine):
                 raise ValueError(f"Invalid HT Combine or missing Dispatch/Notify checks for {check}: {rank}")
         elif (
             data["checks"] != 4
-            or data.get("machine_type") != machine
             or data.get("transport") != {"mesh_pcie": "mte", "global_clos": "udma"}[machine]
             or data.get("check") != check
         ):

@@ -14,12 +14,16 @@ import torch_npu  # noqa: F401
 
 import deep_ep
 
-_BACKENDS = {"mesh_pcie": ("mte", 8), "global_clos": ("udma", 32)}
+# The CLI names the expected backend. A5 must discover Mesh PCIe automatically.
+_BACKENDS = {
+    "mesh_pcie": ("auto", ("rootinfo", "dcmi_board_rule"), "mte", 8),
+    "global_clos": ("global_clos", ("explicit",), "udma", 32),
+}
 
 
 def run_check(check, tokens, machine_type):
     rank, world = dist.get_rank(), dist.get_world_size()
-    expected_transport, num_sms = _BACKENDS[machine_type]
+    requested_machine, expected_sources, expected_transport, num_sms = _BACKENDS[machine_type]
     hidden, topk, experts = 7168, 6, 256
     local_experts = experts // world
     warmup = torch.tensor([rank + 1], dtype=torch.int32, device="npu")
@@ -43,13 +47,18 @@ def run_check(check, tokens, machine_type):
             hidden=hidden,
             num_topk=topk,
             use_fp8_dispatch=fp8,
-            machine_type=machine_type,
+            machine_type=requested_machine,
             explicitly_destroy=True,
         )
         try:
             actual_machine, transport = buffer.machine_type, buffer.transport
             if actual_machine != machine_type or transport != expected_transport:
                 raise RuntimeError(f"Expected {machine_type}/{expected_transport}, got {actual_machine}/{transport}")
+            selection_source = buffer.machine_selection["source"]
+            if selection_source not in expected_sources:
+                raise RuntimeError(
+                    f"Expected {machine_type} selection source in {expected_sources}, got {selection_source}"
+                )
             payload = outgoing.npu()
             if fp8:
                 # Transfer FP8 as raw bytes so exact comparisons do not depend on a cast kernel.
@@ -103,7 +112,7 @@ def run_check(check, tokens, machine_type):
                 checks += 1
         finally:
             buffer.destroy()
-    return checks, actual_machine, transport
+    return checks, actual_machine, transport, selection_source
 
 
 def main():
@@ -120,7 +129,7 @@ def main():
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("hccl", timeout=timedelta(seconds=120))
     try:
-        checks, machine_type, transport = run_check(args.check, args.tokens, args.machine_type)
+        checks, machine_type, transport, selection_source = run_check(args.check, args.tokens, args.machine_type)
         torch.npu.synchronize()
     finally:
         dist.destroy_process_group()
@@ -132,6 +141,7 @@ def main():
         tokens=args.tokens,
         machine_type=machine_type,
         transport=transport,
+        selection_source=selection_source,
         checks=checks,
         source_sha256=build["source_sha256"],
         passed=True,

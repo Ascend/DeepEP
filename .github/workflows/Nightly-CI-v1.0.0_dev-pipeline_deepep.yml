@@ -8,13 +8,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: deepep-daily-npu
+  group: deepep-daily-direct
   cancel-in-progress: false
 
 env:
   CI_HEAD_SHA: ${{ github.sha }}
   CI_BASE_SHA: ${{ github.sha }}
   CI_TRUSTED_SHA: ${{ github.workflow_sha }}
+  CI_MODE: direct
   CI_PR: ''
 
 jobs:
@@ -33,24 +34,12 @@ jobs:
           script: |
             await require('./ci/github.cjs').prepareDaily({ github, context, env: process.env });
 
-  a5:
+  direct:
     needs: prepare
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [direct, auto]
-    env:
-      CI_MODE: ${{ matrix.suite }}
-    runs-on: >-
-      ${{ fromJSON(matrix.suite == 'auto' &&
-      '["self-hosted","linux","ascend950","deepep-ci","deepep-auto-ht"]' ||
-      '["linux-amd64-a5-4"]') }}
-    container: >-
-      ${{ matrix.suite != 'auto' &&
-      'swr.cn-south-1.myhuaweicloud.com/ascendhub/torch-npu:2.12.0.post3-cann9.2.0-950-ubuntu22.04-py3.12' || '' }}
+    runs-on: linux-amd64-a5-4
+    container:
+      image: swr.cn-south-1.myhuaweicloud.com/ascendhub/torch-npu:2.12.0.post3-cann9.2.0-950-ubuntu22.04-py3.12
     timeout-minutes: 300
-    permissions:
-      contents: read
     steps:
       - name: Check out trusted CI
         uses: actions/checkout@v6
@@ -65,19 +54,14 @@ jobs:
           path: source
           persist-credentials: false
       - name: Build and install wheel, then run device checks
-        shell: bash
-        run: |
-          if [[ "$CI_MODE" == auto ]]; then
-            exec bash trusted-ci/ci/run_a5.sh "$GITHUB_WORKSPACE/source" "$RUNNER_TEMP/deepep-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          fi
-          bash trusted-ci/ci/run_a5_container.sh
+        run: bash trusted-ci/ci/run_a5_container.sh
       - name: Preserve reports and logs
         if: always()
         uses: actions/upload-artifact@v6
         env:
-          REPORTS: ${{ matrix.suite == 'auto' && runner.temp || '.' }}/deepep-${{ github.run_id }}-${{ github.run_attempt }}
+          REPORTS: deepep-${{ github.run_id }}-${{ github.run_attempt }}
         with:
-          name: deepep-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.suite }}
+          name: deepep-${{ github.run_id }}-${{ github.run_attempt }}-direct
           path: |
             ${{ env.REPORTS }}/result.json
             ${{ env.REPORTS }}/*.log
@@ -85,13 +69,12 @@ jobs:
             ${{ env.REPORTS }}/package/*tests.xml
             ${{ env.REPORTS }}/package/dist/*
             ${{ env.REPORTS }}/direct/**/*.json
-            ${{ env.REPORTS }}/auto/**/*.json
             ${{ env.REPORTS }}/megamoe/**/*.json
           if-no-files-found: error
           retention-days: 7
 
   summarize:
-    needs: [prepare, a5]
+    needs: [prepare, direct]
     if: always() && needs.prepare.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -107,12 +90,12 @@ jobs:
         id: reports
         continue-on-error: true
         with:
-          pattern: deepep-${{ github.run_id }}-${{ github.run_attempt }}-*
+          name: deepep-${{ github.run_id }}-${{ github.run_attempt }}-direct
           path: reports
       - name: Validate results
         uses: actions/github-script@v8
         env:
-          CI_A5_RESULT: ${{ needs.a5.result }}
+          CI_A5_RESULT: ${{ needs.direct.result }}
           CI_DOWNLOAD_RESULT: ${{ steps.reports.outcome }}
         with:
           script: |

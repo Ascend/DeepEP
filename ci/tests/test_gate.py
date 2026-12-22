@@ -532,6 +532,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
                 checks=4,
                 source_sha256="sha",
                 machine_type="mesh_pcie",
+                selection_source="dcmi_board_rule",
                 transport="mte",
                 check="combine",
                 tokens=32,
@@ -549,6 +550,8 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
                 {"checks": 3},
                 {"source_sha256": "old"},
                 {"machine_type": "mesh_clos"},
+                {"selection_source": "explicit"},
+                {"selection_source": None},
                 {"transport": "udma"},
                 {"check": "dispatch"},
                 {"tokens": 33},
@@ -563,13 +566,14 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
             with self.assertRaisesRegex(ValueError, "Missing or unexpected rank reports"):
                 verify(directory, 2, "sha", "combine", 32, machine="mesh_pcie")
 
-            udma = dict(data, machine_type="global_clos", transport="udma", tokens=257)
+            udma = dict(data, machine_type="global_clos", selection_source="explicit", transport="udma", tokens=257)
             first.write_text(json.dumps(udma | {"rank": 0}))
             second.write_text(json.dumps(udma | {"rank": 1}))
             verify(directory, 2, "sha", "combine", 257, machine="global_clos")
-            second.write_text(json.dumps(udma | {"rank": 1, "transport": "mte"}))
-            with self.assertRaises(ValueError):
-                verify(directory, 2, "sha", "combine", 257, machine="global_clos")
+            for mutation in ({"transport": "mte"}, {"selection_source": "rootinfo"}, {"selection_source": None}):
+                second.write_text(json.dumps(udma | {"rank": 1} | mutation))
+                with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                    verify(directory, 2, "sha", "combine", 257, machine="global_clos")
 
     def test_cleanup_finds_nested_and_adopted_children(self):
         self.assertEqual(runner["descendants"]({2: 1, 3: 2, 4: 1, 5: 99, 6: 3}, 1), {2, 3, 4, 6})
@@ -597,23 +601,27 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(workflow["name"], "DeepEP Single-host NPU CI")
         self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
         inputs = workflow["on"]["workflow_dispatch"]["inputs"]
-        self.assertEqual(set(inputs), {"pr_number", "requested_by"})
+        self.assertEqual(set(inputs), {"pr_number", "ci_mode", "requested_by"})
+        self.assertEqual(inputs["ci_mode"]["options"], ["direct", "auto"])
+        self.assertEqual(inputs["ci_mode"]["default"], "direct")
         self.assertEqual(inputs["pr_number"]["required"], "true")
-        self.assertEqual(workflow["concurrency"]["group"], "deepep-npu-pr-${{ inputs.pr_number }}")
+        self.assertEqual(
+            workflow["concurrency"]["group"], "deepep-npu-pr-${{ inputs.pr_number }}-${{ inputs.ci_mode }}"
+        )
         self.assertEqual(workflow["concurrency"]["cancel-in-progress"], "false")
         jobs = workflow["jobs"]
         a5 = jobs["a5"]
         self.assertEqual(a5["needs"], "prepare")
-        self.assertEqual(a5["strategy"], {"fail-fast": "false", "matrix": {"suite": ["direct", "auto"]}})
-        self.assertEqual(a5["env"]["CI_MODE"], "${{ matrix.suite }}")
+        self.assertNotIn("strategy", a5)
+        self.assertEqual(jobs["prepare"]["steps"][1]["env"]["CI_MODE"], "${{ inputs.ci_mode }}")
         self.assertEqual(a5["permissions"], {"contents": "read"})
         default_labels = json.dumps([MESH_PCIE_RUNNER])
         auto_labels = json.dumps([*NPU_RUNNER_LABELS, "deepep-auto-ht"], separators=(",", ":"))
         self.assertEqual(
             a5["runs-on"],
-            f"${{{{ fromJSON(matrix.suite == 'auto' && '{auto_labels}' || '{default_labels}') }}}}",
+            f"${{{{ fromJSON(inputs.ci_mode == 'auto' && '{auto_labels}' || '{default_labels}') }}}}",
         )
-        self.assertEqual(a5["container"], f"${{{{ matrix.suite != 'auto' && '{MESH_PCIE_IMAGE}' || '' }}}}")
+        self.assertEqual(a5["container"], f"${{{{ inputs.ci_mode != 'auto' && '{MESH_PCIE_IMAGE}' || '' }}}}")
         trusted, source, build, upload = a5["steps"]
         self.assertEqual(trusted["with"]["path"], "trusted-ci")
         self.assertEqual(source["with"]["path"], "source")
@@ -621,13 +629,14 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(source["with"]["ref"], "${{ needs.prepare.outputs.head_sha }}")
         self.assertEqual(source["with"]["fetch-depth"], "0")
         self.assertEqual(build["shell"], "bash")
+        self.assertEqual(build["env"]["CI_MODE"], "${{ inputs.ci_mode }}")
         self.assertIn('if [[ "$CI_MODE" == auto ]]', build["run"])
         self.assertIn("exec bash trusted-ci/ci/run_a5.sh", build["run"])
         self.assertIn("bash trusted-ci/ci/run_a5_container.sh", build["run"])
         attempt = "deepep-${{ github.run_id }}-${{ github.run_attempt }}"
         self.assertEqual(upload["if"], "always()")
-        self.assertEqual(upload["env"]["REPORTS"], "${{ matrix.suite == 'auto' && runner.temp || '.' }}/" + attempt)
-        self.assertEqual(upload["with"]["name"], attempt + "-${{ matrix.suite }}")
+        self.assertEqual(upload["env"]["REPORTS"], "${{ inputs.ci_mode == 'auto' && runner.temp || '.' }}/" + attempt)
+        self.assertEqual(upload["with"]["name"], attempt + "-${{ inputs.ci_mode }}")
         self.assertEqual(upload["with"]["if-no-files-found"], "error")
         for path in (
             "result.json",
@@ -645,10 +654,11 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(finalize["if"], "always() && needs.prepare.result == 'success'")
         self.assertEqual(finalize["runs-on"], "ubuntu-24.04")
         download, publish = finalize["steps"][1:]
-        self.assertEqual(download["with"], {"pattern": attempt + "-*", "path": "reports"})
+        self.assertEqual(download["with"], {"name": upload["with"]["name"], "path": "reports"})
         self.assertEqual(download["id"], "reports")
         self.assertEqual(download["continue-on-error"], "true")
         self.assertEqual(publish["if"], "always()")
+        self.assertEqual(publish["env"]["CI_MODE"], "${{ inputs.ci_mode }}")
         self.assertEqual(publish["env"]["CI_A5_RESULT"], "${{ needs.a5.result }}")
         self.assertEqual(publish["env"]["CI_DOWNLOAD_RESULT"], "${{ steps.reports.outcome }}")
         self.assertIn("require('./ci/github.cjs').finalize(", publish["with"]["script"])
@@ -674,12 +684,13 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
                 any("paths" in trigger for trigger in automatic["on"].values() if isinstance(trigger, dict))
             )
 
-    def test_daily_workflow_runs_both_suites_only_on_the_default_branch(self):
+    def test_daily_workflow_runs_direct_without_a_pod_runner(self):
         workflow = ROOT / ".github/workflows/Nightly-CI-v1.0.0_dev-pipeline_deepep.yml"
         daily = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(daily["name"], "DeepEP Nightly CI")
         self.assertEqual(set(daily["on"]), {"workflow_dispatch"})
         self.assertFalse(daily["on"]["workflow_dispatch"])
+        self.assertEqual(daily["env"]["CI_MODE"], "direct")
         self.assertEqual(daily["env"]["CI_PR"], "")
         self.assertEqual(daily["env"]["CI_HEAD_SHA"], "${{ github.sha }}")
         self.assertEqual(daily["env"]["CI_BASE_SHA"], daily["env"]["CI_HEAD_SHA"])
@@ -687,26 +698,27 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(daily["permissions"], {"contents": "read"})
         jobs = daily["jobs"]
         self.assertIn("require('./ci/github.cjs').prepareDaily(", jobs["prepare"]["steps"][1]["with"]["script"])
-        # Nightly runs the same matrix and retains separate suite artifacts, without publishing PR statuses.
-        pr = yaml.load(workflow.with_name("npu-ci.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]
-        a5 = jobs["a5"]
+        self.assertEqual(set(jobs), {"prepare", "direct", "summarize"})
+        a5 = jobs["direct"]
         self.assertEqual(a5["needs"], "prepare")
-        for key in ("strategy", "env", "runs-on", "container", "permissions"):
-            self.assertEqual(a5[key], pr["a5"][key])
+        self.assertEqual(a5["runs-on"], MESH_PCIE_RUNNER)
+        self.assertEqual(a5["container"], {"image": MESH_PCIE_IMAGE})
         trusted, source, build, upload = a5["steps"]
         self.assertEqual(trusted["with"]["path"], "trusted-ci")
         self.assertEqual(source["with"]["path"], "source")
         self.assertEqual(source["with"]["ref"], "${{ github.sha }}")
         self.assertNotIn("repository", source["with"])
-        self.assertEqual(build["run"], pr["a5"]["steps"][2]["run"])
-        self.assertEqual(upload, pr["a5"]["steps"][3])
+        self.assertEqual(build["run"], "bash trusted-ci/ci/run_a5_container.sh")
+        self.assertEqual(upload["with"]["name"], "deepep-${{ github.run_id }}-${{ github.run_attempt }}-direct")
+        self.assertIn("/direct/**/*.json", upload["with"]["path"])
         summary = jobs["summarize"]
         self.assertEqual(summary["permissions"], {"contents": "read", "actions": "read"})
-        for key in ("needs", "if", "runs-on"):
-            self.assertEqual(summary[key], pr["finalize"][key])
+        self.assertEqual(summary["needs"], ["prepare", "direct"])
+        self.assertEqual(summary["if"], "always() && needs.prepare.result == 'success'")
+        self.assertEqual(summary["runs-on"], "ubuntu-24.04")
         download, validate = summary["steps"][1:]
-        self.assertEqual(download, pr["finalize"]["steps"][1])
-        self.assertEqual(validate["env"]["CI_A5_RESULT"], "${{ needs.a5.result }}")
+        self.assertEqual(download["with"], {"name": upload["with"]["name"], "path": "reports"})
+        self.assertEqual(validate["env"]["CI_A5_RESULT"], "${{ needs.direct.result }}")
         self.assertEqual(validate["env"]["CI_DOWNLOAD_RESULT"], "${{ steps.reports.outcome }}")
         self.assertIn("require('./ci/github.cjs').finalizeDaily(", validate["with"]["script"])
         for job in jobs.values():

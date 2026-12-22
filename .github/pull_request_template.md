@@ -11,6 +11,6 @@
 ## 合入检查
 
 - PR 自动运行 `DeepEP / Lint`、`DeepEP / CPU` 和 `DeepEP / CI Contract`。
-- 更新提交后，具有仓库写权限的协作者可在本 PR 评论一次 `/run-npu-ci`。
-- `DeepEP / A5 HT` 汇总 Direct MTE、Direct UDMA、MegaMoE 和自动识别的 Mesh+Clos HT 检查。
+- 更新提交后，具有仓库写权限的协作者可评论 `/run-npu-ci`。默认门禁 `DeepEP / A5 HT` 覆盖 Direct MTE 和 Direct UDMA 的 T32、T257，以及一次 MegaMoE 检查。
+- 如需在专用 runner 上验证 Mesh+Clos HT，另行评论 `/run-npu-ci auto`。这项可选检查由 `DeepEP / Auto HT` 独立汇总，不影响默认门禁。
 - Runner 部署、触发方式和分支保护见 `docs/ci.md`。
