@@ -539,7 +539,7 @@ __aicore__ inline void LoadMteExpertCounts(const MoeStageCommonConfig& common, c
             DataCopyPad(snapshot, global, {1U, static_cast<uint32_t>(wireWords * sizeof(int32_t)), 0U, 0U, 0U},
                         {false, 0U, 0U, 0U});
             SyncFuncStatic<AscendC::HardEvent::MTE2_V, SYNC_EVENT_ID2>();
-            asc_vf_call<CheckTransposeExpertCountsVF>(
+            asc_vf_call<CheckTransposeExpertCountsVF<false>>(
                 reinterpret_cast<__ubuf__ uint32_t*>(snapshot.GetPhyAddr()),
                 reinterpret_cast<__ubuf__ uint32_t*>(scratch.cumsumInfoTensor.GetPhyAddr()),
                 reinterpret_cast<__ubuf__ uint32_t*>(scratch.expertTokenNumsOutTensor.GetPhyAddr()), common.worldSize,

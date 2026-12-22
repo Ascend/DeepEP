@@ -21,6 +21,14 @@ HT 的精确整数用例不代表任意浮点分布均无误差；LL ST 也没�
 
 HT 模型侧应用 gate，LL combine 内部应用 gate；均只应用一次。具体返回布局和有效区域见 [Elastic 接口](elastic.md)。padding、容量尾部和未定义槽位不进入数值比较。
 
+## Flash EP64 量化前向
+
+[24 个标准用例](../experiments/megamoe/README.md#flash-ep64)检查各卡完整输出、每个专家的接收计数及两次累加结果。W4A8 默认在第二次矩阵乘后乘权。A4W4 在中间量化前乘权，从同一份 BF16 数据独立生成路由 FP4 和共享 FP8 输入，按各自的数值约定缓存 CPU 参考。
+
+两种精度均要求结果有限，混合误差超过 0.01 的元素比例不超过 5%，最大混合误差不超过 0.1。A4W4 另要求整卡相对均方根误差不超过 2%，每行均方根误差不超过 `max(2^-14, 0.02 × 参考行均方根)`，以识别少量丢失的路由行。见 [benchmark.py](../experiments/megamoe/python/deep_ep_experimental/megamoe/benchmark.py)。
+
+[混合精度层间切换检查](../experiments/megamoe/README.md#mixed-ll)将每层的 BF16 输出与同一精度、同一输入和权重的独立运行结果逐位比较，并按所有 rank 的实际路由统计专家接收量。它能发现层间状态污染；各精度的数值误差仍需独立对照 CPU 参考。
+
 ## 双标杆指标
 
 实现位于 [tests/utils/precision.py](../tests/utils/precision.py)。设实际输出为 a、FP64 Golden 为 g，独立 dtype 路径结果为 b。第二标杆来自 CPU 模拟时，报告明确标记其来源，不称为设备实采结果。

@@ -64,6 +64,8 @@ public:
     void prepare_local_compute(torch::Tensor data, torch::Tensor scales, torch::Tensor counts);
     torch::Tensor local_compute_output();
 
+    bool flash_ep64() const;
+
     bool optimized_available() const
     {
         return static_cast<bool>(optimized_tiling_);

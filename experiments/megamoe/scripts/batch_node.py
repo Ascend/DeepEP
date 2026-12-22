@@ -75,6 +75,18 @@ def benchmark_command(plan, run_dir, rank, bs):
         "--max-restarts",
         "0",
         "--module",
+    ]
+    if plan["mode"] == "mixed":
+        return command + [
+            "deep_ep_experimental.megamoe.mixed_check",
+            "--config",
+            str(run_dir / "case.json"),
+            "--routing",
+            plan["routing"],
+            "--output-dir",
+            str(run_dir),
+        ]
+    command += [
         "deep_ep_experimental.megamoe.benchmark",
         "--config",
         str(run_dir / "case.json"),
@@ -152,10 +164,12 @@ def main(argv=None):
 from importlib.resources import files
 from deep_ep._native import require_native
 require_native("cluster preflight")
-import deep_ep_experimental.megamoe._C
+from deep_ep_experimental.megamoe import SymmBuffer
+import deep_ep_experimental.megamoe._C as ext
 info = json.loads(files("deep_ep").joinpath("_build_info.json").read_text())
 with open(sys.argv[1], "w") as f:
-    json.dump(dict(build=info, torch=torch.__version__, torch_npu=torch_npu.__version__,
+    json.dump(dict(mixed_ll=hasattr(SymmBuffer, "mixed_ll"), ll_a4=hasattr(ext, "ll_a4_forward"), flash_ep64=hasattr(ext.Plan, "flash_ep64"),
+                   build=info, torch=torch.__version__, torch_npu=torch_npu.__version__,
                    python=list(sys.version_info[:2])), f)
 """
         run([sys.executable, "-I", "-c", code, str(target)])
@@ -232,11 +246,24 @@ with open(sys.argv[1], "w") as f:
         run([sys.executable, "-m", "pip", "install", "--force-reinstall", "--no-deps", str(wheel)])
     elif args.stage == "verify":
         result = probe()
+        if plan["mode"] == "mixed":
+            if not (result["ll_a4"] and result["mixed_ll"] and result["flash_ep64"]):
+                raise RuntimeError("Install a mixed_ll wheel with A4W4 and Flash EP64 support")
+        elif plan["config"].get("numerics") == "deepgemm-a4w4":
+            if not result["ll_a4"]:
+                raise RuntimeError("A4W4 requires a wheel built with the HCCL rank graph and CTP support")
+        elif plan["config"].get("verify_flash") and not result["flash_ep64"]:
+            raise RuntimeError("Rebuild with support for Flash EP64 scheduling")
         if result["build"] != artifacts["build"]:
             raise RuntimeError("Installed package does not match selected wheel")
     elif args.stage in ("golden", "run"):
-        if args.bs not in plan["config"]["bs_values"]:
+        if plan["mode"] == "mixed":
+            if args.stage != "run" or args.bs is not None:
+                raise ValueError("Mixed EP64 must run all sizes in one process group")
+        elif args.bs not in plan["config"]["bs_values"]:
             raise ValueError("BS not in launch plan")
+        if plan["mode"] == "mixed" or plan["config"].get("numerics") == "deepgemm-a4w4":
+            os.environ.setdefault("HCCL_SOCKET_IFNAME", interface)
         factory = golden_command if args.stage == "golden" else benchmark_command
         command = factory(plan, run_dir, rank, args.bs)
         print(f"[{args.stage.upper()}] node={rank} BS={args.bs} ifname={interface}", flush=True)

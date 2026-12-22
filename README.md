@@ -27,6 +27,9 @@ Modified by Joyce_An 2026
 - **低时延 Decode：** 通过同一 V2 接口提供小批量 dispatch/combine，覆盖 EP64/128。
 - **MegaMoE Prefill（实验性）：** W4A8 通信与专家计算融合，覆盖 EP32/64/128。
 - **MegaMoE Decode（实验性）：** 小批量 W4A8 融合推理，覆盖 EP64/128，与 Prefill 共用同一个 MegaMoE 前向入口。
+- **[MegaMoE W4A8 优化](experiments/megamoe/README.md#a8w4-paths)** 根据路由地址范围、输入布局、共享激活任务量、完成信号数和片上计数表的可用性分别启用，支持[非 Flash 路径回归](experiments/megamoe/README.md#a8w4-path-checks)。
+- **MegaMoE Flash EP64（实验性）** 在八机 64 卡上支持原生 A4W4，两次路由专家矩阵乘均使用 FP4，共享专家使用 FP8。见 [24 个精度及性能用例](experiments/megamoe/README.md#flash-ep64)。
+- **[EP64 混合精度层间切换](experiments/megamoe/README.md#mixed-ll)** 通过 `SymmBuffer.mixed_ll()` 预先建立 A8W4、A4W4 和 A8W8 视图，按层串行提交，复用通信资源。
 - **MegaMoE BF16 推理与训练（实验性）：** Ascend950 上的推理和训练共用 BF16 前向接口，训练支持 PyTorch autograd。
 
 ### 架构
@@ -131,7 +134,7 @@ export DEEPEP_DISPATCH_JIT=ON
 bash experiments/megamoe/scripts/build.sh
 ```
 
-脚本准备依赖并安装包含 W4A8、W8A8、BF16 和 Timer 支持的 MegaMoE wheel。再次构建时会复用已校验的 SHMEM。手动构建时设置 `DEEPEP_BUILD_MEGAMOE=ON`，多机配置和验证步骤见 [MegaMoE 使用说明](experiments/megamoe/README.md)。
+脚本准备依赖并安装包含 W4A8、W8A8、BF16 和 Timer 支持的 MegaMoE wheel。原生 A4W4 入口还依赖 HCCL 拓扑头文件及 `hccl` 和 `hccl_fwk` 库。再次构建时会复用已校验的 SHMEM。手动构建时设置 `DEEPEP_BUILD_MEGAMOE=ON`，多机配置和验证步骤见 [MegaMoE 使用说明](experiments/megamoe/README.md)。
 
 ## 接口与示例
 
@@ -141,6 +144,7 @@ bash experiments/megamoe/scripts/build.sh
 | --- | --- |
 | DeepEP Prefill / Decode | `deep_ep.ElasticBuffer.dispatch()` / `combine()` |
 | MegaMoE Prefill / Decode（实验性） | `deep_ep_experimental.megamoe.fp8_fp4_mega_moe()` |
+| MegaMoE Flash EP64 A4W4（实验性） | `deep_ep_experimental.megamoe.fp4_fp4_mega_moe()` |
 | MegaMoE BF16 推理与训练（实验性） | `deep_ep_experimental.megamoe.bf16_mega_moe()` |
 
 ### Buffer 初始化
@@ -343,7 +347,7 @@ buffer.destroy()
 
 ### MegaMoE
 
-量化推理支持 W4A8 Prefill 和 Decode。BF16 推理与训练共用前向接口。配置及使用方法见 [MegaMoE 使用说明](experiments/megamoe/README.md)。
+量化推理支持 W4A8 Prefill 和 Decode，以及各卡等长的 Flash EP64 原生 A4W4。BF16 推理与训练共用前向接口。配置及使用方法见 [MegaMoE 使用说明](experiments/megamoe/README.md)。
 
 ## 致谢
 

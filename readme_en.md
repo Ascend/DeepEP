@@ -37,6 +37,9 @@ The HT/LL/MegaMoE descriptions below apply to the Mesh+Clos backend.
 - **Low-latency decode:** small-batch dispatch and combine through the same V2 interface for EP64/128.
 - **MegaMoE prefill (experimental):** W4A8 fused communication and expert computation for EP32/64/128.
 - **MegaMoE decode (experimental):** small-batch W4A8 fused inference for EP64/128, using the same MegaMoE forward entry as prefill.
+- **[MegaMoE W4A8 optimizations](experiments/megamoe/README.md#a8w4-paths)** select compact return addresses, direct shared inputs, activation writers, grouped polling and on-chip expert counts independently. See the [non-Flash device checks](experiments/megamoe/README.md#a8w4-path-checks).
+- **MegaMoE Flash EP64 (experimental)** runs both routed projections in FP4 with an independent FP8 shared expert on eight 8-device hosts. See the [24-case accuracy and performance suite](experiments/megamoe/README.md#flash-ep64).
+- **[EP64 mixed-precision layers](experiments/megamoe/README.md#mixed-ll)** use `SymmBuffer.mixed_ll()` to switch between resident A8W4, A4W4 and A8W8 views on a single work stream.
 - **MegaMoE BF16 inference and training (experimental):** inference and training on Ascend950 share one BF16 forward interface, with PyTorch autograd support for training.
 
 ### Architecture
@@ -142,7 +145,7 @@ With matching Torch/torch_npu and CANN 9.2.0, run:
 bash experiments/megamoe/scripts/build.sh
 ```
 
-The script prepares the dependencies and installs a MegaMoE wheel with W4A8, W8A8, BF16, and timer support. Subsequent builds reuse the validated SHMEM SDK. For manual builds, set `DEEPEP_BUILD_MEGAMOE=ON`. See the [MegaMoE guide](experiments/megamoe/README.md) for multi-node setup and validation.
+The script prepares the dependencies and installs a MegaMoE wheel with W4A8, W8A8, BF16, and timer support. The native A4W4 entry also requires HCCL rank graph headers and the `hccl` and `hccl_fwk` libraries. Subsequent builds reuse the validated SHMEM SDK. For manual builds, set `DEEPEP_BUILD_MEGAMOE=ON`. See the [MegaMoE guide](experiments/megamoe/README.md) for multi-node setup and validation.
 
 ## Interfaces and examples
 
@@ -152,6 +155,7 @@ The script prepares the dependencies and installs a MegaMoE wheel with W4A8, W8A
 | --- | --- |
 | DeepEP prefill / decode | `deep_ep.ElasticBuffer.dispatch()` / `combine()` |
 | MegaMoE prefill / decode (experimental) | `deep_ep_experimental.megamoe.fp8_fp4_mega_moe()` |
+| MegaMoE Flash EP64 A4W4 (experimental) | `deep_ep_experimental.megamoe.fp4_fp4_mega_moe()` |
 | MegaMoE BF16 inference and training (experimental) | `deep_ep_experimental.megamoe.bf16_mega_moe()` |
 
 ### Buffer initialization
@@ -354,7 +358,7 @@ Each EP group uses a shared SHMEM initialization endpoint and an explicit rank-t
 
 ### MegaMoE
 
-W4A8 supports prefill and decode. BF16 inference and training share a forward interface. See the [MegaMoE guide](experiments/megamoe/README.md) for configuration and usage.
+W4A8 supports prefill and decode. Native A4W4 supports fixed-length Flash EP64 inference. BF16 inference and training share a forward interface. See the [MegaMoE guide](experiments/megamoe/README.md) for configuration and usage.
 
 ## Acknowledgement
 

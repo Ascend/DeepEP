@@ -14,13 +14,44 @@ from .timer.w4a8.__main__ import parse_ranks
 from .performance import alignment_config, collect_profile, enqueue_batch, summarize_rounds
 
 
-def load_config(name, bs_values=None):
+NUMERICS = ("legacy", "deepgemm-a4w4")
+# Initial rank and token thresholds, pending full EP64 NPU calibration.
+DEEPGEMM_RELATIVE_RMSE_LIMIT = 0.02
+# Reuse the absolute floor in golden.compare for near-zero token rows.
+DEEPGEMM_TOKEN_RMSE_ATOL = 2.0**-14
+
+
+def numerical_settings(config):
+    """Resolve a single preset for the CPU oracle, kernel arguments and reports."""
+    preset = config.get("numerics", "legacy")
+    if preset not in NUMERICS:
+        raise ValueError(f"Unknown MegaMoE numerics: {preset}")
+    pre = preset != "legacy"
+    if pre and config["model"]["num_shared_experts"] and config.get("shared_weight_bits", 8) != 8:
+        raise ValueError("DeepGEMM requires A8W8 shared experts")
+    return dict(
+        numerical_contract=(preset.replace("-", "_") + "_pre_quant_v1" if pre else "ascend_post_gmm2_route_weight_v1"),
+        routed_mode="a4w4" if preset == "deepgemm-a4w4" else "a8w4",
+        route_weight_before_quant=pre,
+        activation_clamp=10.0 if pre else None,
+    )
+
+
+def resolve_input(config, requested):
+    if config.get("numerics") == "deepgemm-a4w4":
+        if requested not in (None, "fp8"):
+            raise ValueError("A4W4 requires --input fp8 (prequantized FP4 routed and FP8 shared inputs)")
+        return "fp8"
+    return requested or "bf16"
+
+
+def load_config(name, bs_values=None, *, numerics=None):
     path = Path(name)
     if not path.is_file():
         path = files(__package__).joinpath("configs", name + ".json")
     config = json.loads(path.read_text(encoding="utf-8"))
     required = {"schema_version", "model", "bs_values", "warmup", "iters", "seed"}
-    supported = required | {"alignment", "shared_weight_bits"}
+    supported = required | {"alignment", "shared_weight_bits", "numerics", "verify_flash"}
     if not required <= set(config) <= supported or config["schema_version"] != 1:
         raise ValueError("Invalid config schema; see the packaged smoke.json")
     config.setdefault("shared_weight_bits", 8)
@@ -28,6 +59,11 @@ def load_config(name, bs_values=None):
         raise ValueError("shared_weight_bits must be 4 or 8")
     if set(config["model"]) != {"hidden", "intermediate_hidden", "num_experts", "num_topk", "num_shared_experts"}:
         raise ValueError("Model must specify H, intermediate width, global experts, top-k and shared experts")
+    if numerics is not None:
+        config["numerics"] = numerics
+    numerical_settings(config)
+    if type(config.get("verify_flash", False)) is not bool:
+        raise ValueError("verify_flash must be bool")
     if bs_values is not None:
         config["bs_values"] = [int(part) for part in bs_values.split(",")]
     batches = config["bs_values"]
@@ -75,6 +111,21 @@ def inputs(config, rank, bs, routing="balanced", *, world):
     return x, ids.astype(np.int32), weights
 
 
+def _worst_token_error(actual, expected, selected):
+    """Return the worst checked token using its original index within the rank."""
+    import numpy as np
+
+    def rms(rows):
+        return np.sqrt(np.einsum("ij,ij->i", rows, rows, dtype=np.float64) / rows.shape[1])
+
+    # A token fails only when its RMSE exceeds both the absolute floor and
+    # the relative tolerance times its reference RMS. Keep the rank test intact.
+    floor = DEEPGEMM_TOKEN_RMSE_ATOL / DEEPGEMM_RELATIVE_RMSE_LIMIT
+    errors = rms(np.subtract(actual, expected, dtype=np.float64)) / np.maximum(rms(expected), floor)
+    worst = int(np.argmax(errors))
+    return int(selected[worst]), float(errors[worst])
+
+
 def accuracy(
     config,
     rank,
@@ -89,6 +140,7 @@ def accuracy(
     group,
     golden_dir,
     input_kind,
+    execution=None,
 ):
     import numpy as np
     from .golden import cache_path, compare, contract, load
@@ -99,16 +151,52 @@ def accuracy(
     actual = output.float().cpu().numpy()[selected]
     report = compare(actual, expected)
     report.update(error_metrics(actual, expected))
+    # Shared-only rows can pass the mixed check with correct receive counts.
+    # A single missing routed row can also be diluted by the rest of the rank.
+    if spec["route_weight_before_quant"]:
+        if report["finite"]:
+            token, token_error = _worst_token_error(actual, expected, selected)
+        else:
+            token, token_error = (
+                int(selected[np.argmax(~np.isfinite(actual).all(axis=1) | ~np.isfinite(expected).all(axis=1))]),
+                None,
+            )
+        report.update(
+            relative_rmse_limit=DEEPGEMM_RELATIVE_RMSE_LIMIT,
+            token_relative_rmse_limit=DEEPGEMM_RELATIVE_RMSE_LIMIT,
+            token_rmse_atol=DEEPGEMM_TOKEN_RMSE_ATOL,
+            max_token_relative_rmse=token_error,
+            worst_token_index=token,
+        )
+        if report["finite"] and report["relative_rmse"] > DEEPGEMM_RELATIVE_RMSE_LIMIT:
+            report.update(
+                passed=False,
+                reason=(
+                    f"relative RMSE {report['relative_rmse']:.4%} exceeds initial "
+                    f"DeepGEMM threshold {DEEPGEMM_RELATIVE_RMSE_LIMIT:.2%}"
+                ),
+            )
+        elif token_error is not None and token_error > DEEPGEMM_RELATIVE_RMSE_LIMIT:
+            report.update(
+                passed=False,
+                reason=(
+                    f"token {token} relative RMSE {token_error:.4%} exceeds initial "
+                    f"DeepGEMM threshold {DEEPGEMM_RELATIVE_RMSE_LIMIT:.2%}"
+                ),
+            )
     report.update(
         rank=rank,
         checked_token_count=len(selected),
         total_tokens=bs,
         check_tokens=check_tokens,
+        numerical_contract=spec["numerical_contract"],
         golden_path=str(cache_path(golden_dir, spec, rank)),
         counts_equal=bool(np.array_equal(counts.cpu().numpy(), expected_local)),
         policy="cpu_mixed_error",
         reference="cached_numpy_quantization_aware_not_bitwise",
     )
+    if execution is not None:
+        report.update(execution)
     report["passed"] &= report["counts_equal"]
     if cumulative_stats is not None:
         report["cumulative_counts_equal"] = bool(np.array_equal(cumulative_stats.cpu().numpy(), 7 + 2 * expected_local))
@@ -122,7 +210,8 @@ def main():
     parser.add_argument("--config", default="smoke", help="Packaged name or JSON path")
     parser.add_argument("--bs-values", help="Only model config override, e.g. 96,4096")
     parser.add_argument("--mode", choices=("accuracy", "perf"), default="accuracy")
-    parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
+    parser.add_argument("--input", choices=("bf16", "fp8"), help="A4W4 uses prequantized FP4 and FP8 views")
+    parser.add_argument("--numerics", choices=NUMERICS)
     parser.add_argument(
         "--routing",
         choices=("balanced", "random", "skewed"),
@@ -138,7 +227,8 @@ def main():
     )
     parser.add_argument("--relative-rmse", type=float, default=0.02, help="Timer on/off output tolerance only")
     args = parser.parse_args()
-    config = load_config(args.config, args.bs_values)
+    config = load_config(args.config, args.bs_values, numerics=args.numerics)
+    args.input = resolve_input(config, args.input)
     if args.check_tokens < 0 or not 0 < args.relative_rmse < 1:
         parser.error("Invalid accuracy sample count or tolerance")
     import torch
@@ -157,10 +247,33 @@ def main():
         raise
 
 
+def check_execution(buffer, routed_mode, verify_flash, samples=None, *, bs=None):
+    """Check what was launched, including the actual device names in a profiled run."""
+    backend = buffer.last_launched_backend
+    a4 = routed_mode == "a4w4"
+    if verify_flash or a4:
+        required = "ll_a4w4" if a4 else "mte_optimized"
+        if backend != required or (not a4 and not getattr(buffer._plan, "flash_ep64", False)):
+            raise RuntimeError(f"Flash {routed_mode} expected {required} with EP64 scheduling, got {backend!r}")
+        if samples is not None:
+            kernel = "megamoella4kernel" if a4 else "megamoeoptimizedkernel"
+            if not samples or any(kernel not in row["name"].replace("_", "").lower() for row in samples):
+                raise RuntimeError(
+                    f"Expected {routed_mode} kernel {kernel}, got {sorted({s['name'] for s in samples})}"
+                )
+    return dict(
+        backend=backend,
+        routed_mode=routed_mode,
+        flash_verified=verify_flash or a4,
+        bs=bs if bs is not None else buffer._plan_bs,
+        num_experts=buffer.num_experts,
+    )
+
+
 def run(args, config, group):
     import torch
-    from .api import SymmBuffer, fp8_fp4_mega_moe, transform_weights_for_mega_moe
-    from .reference import make_weights, quantize_input
+    from .api import SymmBuffer, fp4_fp4_mega_moe, fp8_fp4_mega_moe, transform_weights_for_mega_moe
+    from .reference import make_weights, quantize_deepgemm, quantize_input
     from .validation import collective_check
 
     rank, world = group.rank(), group.size()
@@ -179,6 +292,14 @@ def run(args, config, group):
             args.relative_rmse,
         ),
     )
+    numerical = numerical_settings(config)
+    routed_mode = numerical["routed_mode"]
+    a4 = routed_mode == "a4w4"
+    verify_flash = config.get("verify_flash", False)
+    if a4 and args.timer:
+        raise ValueError("Native A4W4 requires the standard timer-off benchmark")
+    if (a4 or verify_flash) and (world != 64 or int(os.environ["LOCAL_WORLD_SIZE"]) != 8):
+        raise ValueError("Flash EP64 requires eight hosts with eight contiguous ranks each")
     timer_ranks = args.timer_ranks if args.timer_ranks is not None else list(range(min(world, 8)))
     if any(value >= world for value in timer_ranks):
         raise ValueError("timer rank exceeds EP world size")
@@ -214,9 +335,9 @@ def run(args, config, group):
         local_rank=int(os.environ["LOCAL_RANK"]),
         timer_ranks=timer_ranks,
         host_coordination="tcpstore",
-        device_communication="shmem_mte",
-        api="fp8_fp4_mega_moe",
-        numerical_contract="ascend_post_gmm2_route_weight_v1",
+        device_communication="hccl_ctp" if a4 else "shmem",
+        api="fp4_fp4_mega_moe" if a4 else "fp8_fp4_mega_moe",
+        **numerical,
         measurement="full_moe",
         weight_storage=dict(routed="FP4_E2M1", shared="FP8_E4M3" if config["shared_weight_bits"] == 8 else "FP4_E2M1"),
         created_utc=datetime.now(timezone.utc).isoformat(),
@@ -224,8 +345,13 @@ def run(args, config, group):
     )
     (rank_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     model = config["model"]
+    if a4:
+        torch.distributed.init_process_group("hccl")
+    layout = "a4w4_nd" if a4 else "auto"
     buffer = SymmBuffer(
         group,
+        mma_type="fp4xfp4" if a4 else "fp8xfp4",
+        route_weight_before_quant=numerical["route_weight_before_quant"],
         num_max_tokens_per_rank=max(config["bs_values"]),
         ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
         **model,
@@ -243,7 +369,7 @@ def run(args, config, group):
     raw = make_weights(
         model["num_experts"] // world, model["hidden"], model["intermediate_hidden"], config["seed"] + rank
     )
-    prepared = transform_weights_for_mega_moe(*map(device_pair, raw))
+    prepared = transform_weights_for_mega_moe(*map(device_pair, raw), layout=layout)
     shared_raw, shared_kwargs = None, {}
     if model["num_shared_experts"]:
         shared_raw = make_weights(
@@ -254,7 +380,9 @@ def run(args, config, group):
             weight_bits=config["shared_weight_bits"],
         )
         shared = transform_weights_for_mega_moe(
-            *(device_pair(pair, fp8=config["shared_weight_bits"] == 8) for pair in shared_raw), shared=True
+            *(device_pair(pair, fp8=config["shared_weight_bits"] == 8) for pair in shared_raw),
+            shared=True,
+            layout=layout,
         )
         shared_kwargs = dict(shared_l1_weights=shared[0], shared_l2_weights=shared[1])
     for bs in config["bs_values"]:
@@ -264,9 +392,16 @@ def run(args, config, group):
         if args.input == "bf16":
             activation = torch.from_numpy(x).to(device="npu", dtype=torch.bfloat16)
         else:
-            data, scale = quantize_input(x)
-            buffer.x[:bs].copy_(torch.from_numpy(data).npu().view(torch.float8_e4m3fn))
-            buffer.x_sf[:bs].copy_(torch.from_numpy(scale).npu().view(torch.float8_e8m0fnu))
+            # A4W4 uses two independent quantizations of the same BF16 input.
+            # Deriving one from the other changes both values and exponents.
+            if a4:
+                data, scale = device_pair(quantize_deepgemm(x, fp4=True))
+                buffer.x_fp4[:bs].copy_(data)
+                buffer.x_fp4_sf[:bs].copy_(scale)
+            fp8 = quantize_deepgemm if a4 else quantize_input
+            data, scale = device_pair(fp8(x), fp8=True)
+            buffer.x[:bs].copy_(data)
+            buffer.x_sf[:bs].copy_(scale)
             activation = None
         buffer.topk_idx[:bs].copy_(torch.from_numpy(ids))
         buffer.topk_weights[:bs].copy_(torch.from_numpy(weights))
@@ -287,6 +422,16 @@ def run(args, config, group):
         result = torch.empty((bs, model["hidden"]), device="npu", dtype=torch.bfloat16)
 
         def call(timer=None, stats=None):
+            if a4:
+                fp4_fp4_mega_moe(
+                    result,
+                    *prepared,
+                    buffer,
+                    cumulative_local_expert_recv_stats=stats,
+                    activation_clamp=numerical["activation_clamp"],
+                    **shared_kwargs,
+                )
+                return
             fp8_fp4_mega_moe(
                 result,
                 *prepared,
@@ -337,6 +482,7 @@ def run(args, config, group):
                 group=group,
                 golden_dir=args.golden_dir,
                 input_kind=args.input,
+                execution=check_execution(buffer, routed_mode, verify_flash, bs=bs),
             )
             (case / "accuracy.json").write_text(json.dumps(reports, indent=2), encoding="utf-8")
             if not all(item["passed"] for item in reports):
@@ -350,17 +496,23 @@ def run(args, config, group):
         else:
             samples = collect_profile(call, group, torch, config, prefix, case / "profiler", bs)
             (case / "kernel_samples.json").write_text(json.dumps(samples, indent=2), encoding="utf-8")
+            execution = check_execution(buffer, routed_mode, verify_flash, samples, bs=bs)
+            if execution["flash_verified"]:
+                collective_check(group, f"Flash execution BS={bs}", None, execution)
             timings = [sample["duration_us"] for sample in samples]
             per_rank = group.all_gather(timings, f"profiling BS={bs}")
             report = summarize_rounds(per_rank, int(os.environ["LOCAL_WORLD_SIZE"]))
             report["alignment"] = config["alignment"]
             report["measurement"] = "full_moe"
-            report["backend"] = buffer.last_launched_backend
+            report.update(execution)
+            report["numerical_contract"] = numerical["numerical_contract"]
             report["kernel_names"] = sorted({sample["name"] for sample in samples})
             (case / "profiling.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
             if rank == 0:
                 print(
                     f"[PERF] BS={bs} backend={buffer.last_launched_backend} MegaMoe E2E={report['mean_us']:.3f}us "
+                    f"all-round rank-max P50/P95/P99={report['rank_max_p50_us']:.3f}/"
+                    f"{report['rank_max_p95_us']:.3f}/{report['rank_max_p99_us']:.3f}us "
                     f"rank-max-mean={report['rank_max_mean_us']:.3f}us "
                     f"rounds={report['rounds']}/{report['recorded_rounds']} "
                     f"(last ceil(iters/2); kernel Duration; rank-min mean; timer off)",
@@ -410,8 +562,10 @@ def run(args, config, group):
             del timer
         del prefix
         group.barrier(f"case complete BS={bs}")
-    group.barrier("before SHMEM teardown")
+    group.barrier("before transport teardown")
     buffer.destroy()
+    if a4:
+        torch.distributed.destroy_process_group()
     group.close()
 
 

@@ -20,6 +20,9 @@ Modified by Joyce_An 2026
 | `elastic/test_low_latency_host.py`、`elastic/test_ll_st_contract.py` | LL Host 分支、计数通信、启动参数、测试参考及统计 |
 | `integration/` | CPU/NPU 测试适配器、安装检查和结果校验 |
 | `../experiments/megamoe/tests/` | MegaMoE 接口、Golden、主机协调、打包与计时解析；设备入口见 [MegaMoE 文档](../experiments/megamoe/README.md) |
+| [W4A8 非 Flash 回归](../experiments/megamoe/README.md#a8w4-path-checks) | 6 个用例核对逐核分支、全部 token 的精度和专家计数，覆盖三字段地址回退与本地计算重放 |
+| [Flash EP64](../experiments/megamoe/README.md#flash-ep64) | `python experiments/megamoe/scripts/run_flash_ep64.py --plan` 离线核对 24 个规格。八机运行时检查精度、实际后端、内核名和完整报告 |
+| [EP64 层间切换](../experiments/megamoe/README.md#mixed-ll) | `run_flash_ep64.py --mode mixed --plan` 检查计划。设备回归覆盖 A8W4、A4W4、A8W8 的六个切换方向 |
 | `../experiments/megamoe/tests/bf16/` | BF16 推理前向、训练保存状态与 autograd 梯度验证。见[测试命令](../experiments/megamoe/README.md#bf16测试)和[BF16 接口说明](../experiments/megamoe/README.md#bf16前向与训练)。 |
 | `../experiments/ep_gmm_fused/tests/` | 通信计算融合算子的路由参考、精度、性能与 profiler；命令见[组件测试说明](../experiments/ep_gmm_fused/tests/README.md) |
 | `test_reference.py`、`test_precision.py`、`utils/` | 独立路由参考、Golden、dtype 模拟和精度比较器 |

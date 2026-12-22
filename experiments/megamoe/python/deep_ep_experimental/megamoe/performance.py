@@ -71,7 +71,7 @@ def read_kernel_samples(directory, iterations):
 
 
 def summarize_rounds(per_rank, ranks_per_node=None):
-    """Aggregate only the last ceil(formal rounds / 2) samples."""
+    """Keep the tail-half summaries and compute rank-max percentiles over all measured rounds."""
     if not per_rank or not per_rank[0] or any(len(row) != len(per_rank[0]) for row in per_rank):
         raise ValueError("Missing ranks or mismatched profiling rounds")
     if any(not 0 < value < float("inf") for row in per_rank for value in row):
@@ -79,6 +79,16 @@ def summarize_rounds(per_rank, ranks_per_node=None):
     # Validate the complete capture before selection; malformed early samples
     # must not silently pass. Raw kernel_samples.json keeps every formal round.
     recorded_rounds = len(per_rank[0])
+    # Match the EP64 DeepGEMM runner: take the slowest rank in each
+    # measured round, then linearly interpolate percentiles at (N-1)*p.
+    all_maxima = [max(round_) for round_ in zip(*per_rank)]
+    ordered = sorted(all_maxima)
+
+    def percentile(p):
+        index = (recorded_rounds - 1) * p
+        lo = math.floor(index)
+        return ordered[lo] + (index - lo) * (ordered[math.ceil(index)] - ordered[lo])
+
     first_selected_iteration = recorded_rounds // 2
     per_rank = [row[first_selected_iteration:] for row in per_rank]
     minimum = [min(values) for values in zip(*per_rank)]
@@ -95,6 +105,11 @@ def summarize_rounds(per_rank, ranks_per_node=None):
         min_us=min(minimum),
         max_us=max(minimum),
         rank_max_mean_us=statistics.mean(maximum),
+        rank_max_all_rounds_us=all_maxima,
+        rank_max_p50_us=percentile(0.50),
+        rank_max_p95_us=percentile(0.95),
+        rank_max_p99_us=percentile(0.99),
+        rank_max_percentile_selection="all_formal_rounds_linear",
         rank_min_rounds_us=minimum,
         rank_max_rounds_us=maximum,
         per_rank_rounds_us=per_rank,

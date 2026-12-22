@@ -7,7 +7,10 @@
 
 namespace MegaMoeOptimizedImpl {
 struct Aiv1ResidentUbLayout {
-    static constexpr uint32_t ActivationRows = 64U;
+    static constexpr uint32_t MaxBytes = 256U * 1024U;
+    // Double the activation row span to amortize the UB events for
+    // Flash. Both the launch check and the kernel consume this layout.
+    static constexpr uint32_t ActivationRows = 128U;
     static constexpr uint32_t ActivationColumns = 256U;
     static constexpr uint32_t ActivationBytes =
         ActivationRows * ActivationColumns * 2U * 2U + ActivationRows * 32U + ActivationRows * ActivationColumns / 32U;
@@ -44,7 +47,10 @@ MEGAMOE_UB_PLAN_INLINE Aiv1ResidentUbLayout MakeAiv1ResidentUbLayout(uint32_t hi
 {
     const uint64_t activationBytes = Aiv1ResidentUbLayout::ActivationBytes;
     const uint64_t routeBase = activationBytes + AlignResidentUb(uint64_t(world) * experts * 4U);
-    const uint64_t copyBase = routeBase + AlignResidentUb(uint64_t(routeItems) * 4U);
+    // A wide EP64 count snapshot must remain live during all token copies.
+    const bool flash = hidden == 5120U && world == 64U && (experts == 6U || experts == 7U);
+    const uint32_t residentWords = flash && routeItems < 1024U ? 1024U : routeItems;
+    const uint64_t copyBase = routeBase + AlignResidentUb(uint64_t(residentWords) * 4U);
     const uint64_t expertBase = copyBase + uint64_t(dispatchSlots) * tokenScaleBytes;
     const uint64_t meta = expertBase + AlignResidentUb(uint64_t(experts) * 4U);
     const uint64_t dispatchEnd = meta + uint64_t(dispatchSlots) * Aiv1ResidentUbLayout::MetaWords * 4U;
@@ -62,6 +68,34 @@ MEGAMOE_UB_PLAN_INLINE Aiv1ResidentUbLayout MakeAiv1ResidentUbLayout(uint32_t hi
             combineSlots,
             hidden != 0U && world != 0U && experts != 0U && routeItems != 0U && dispatchSlots >= 1U &&
                 dispatchSlots <= 6U && combineSlots >= 1U && combineSlots <= 6U && tokenScaleBytes >= hidden};
+}
+
+// Keep the dispatch ring as deep as possible. The route reader can split a
+// peer at any batch boundary, so trim its scratch before dropping copy slots.
+struct Aiv1DispatchCapacity {
+    uint32_t routeItems;
+    uint32_t slots;
+};
+
+MEGAMOE_UB_PLAN_INLINE Aiv1DispatchCapacity FitAiv1Dispatch(uint32_t hidden, uint32_t world, uint32_t experts,
+                                                            uint32_t routeItems, uint32_t dispatchSlots,
+                                                            uint32_t tokenScaleBytes, uint32_t combineSlots,
+                                                            uint32_t ubBytes)
+{
+    constexpr uint32_t batch = 256U;
+    const uint32_t limit = ubBytes < Aiv1ResidentUbLayout::MaxBytes ? ubBytes : Aiv1ResidentUbLayout::MaxBytes;
+    for (uint32_t slots = dispatchSlots; slots > 0U; --slots) {
+        const auto layout =
+            MakeAiv1ResidentUbLayout(hidden, world, experts, batch, slots, tokenScaleBytes, combineSlots);
+        if (layout.end <= limit) {
+            const uint32_t extra = (limit - layout.end) / (batch * sizeof(int32_t));
+            const uint32_t reserved = (layout.dispatchCopyBase - layout.routeIndicesBase) / sizeof(int32_t);
+            const uint32_t capacity = reserved + extra * batch;
+            return {routeItems < capacity ? routeItems : capacity, slots};
+        }
+    }
+    // The launcher reports the required and available bytes if even one slot cannot fit.
+    return {batch, 1U};
 }
 #undef MEGAMOE_UB_PLAN_INLINE
 }  // namespace MegaMoeOptimizedImpl
