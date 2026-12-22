@@ -2,7 +2,8 @@
 #pragma once
 #include <c_api/sync/sync.h>
 #include <ubx/kernels/combine_ep16_codec.h>
-namespace UbxCombine::Pair8Codec {
+
+namespace UbxCombine::Ep16::Packed {
 inline constexpr uint32_t encodedCountOffset = 512U - sizeof(uint32_t);
 static_assert(WaveCodec::body + 4096U <= WaveCodec::scratch);
 // A pair of 32-bit words at byte 504 in each 512-byte frame.
@@ -139,14 +140,14 @@ constexpr uint32_t flagsBase = tmp, readyBase = flagsBase + 4U * 9U * 17U * 32U;
 constexpr uint32_t stateReserve = 2048U;
 constexpr uint32_t localState = ubBytes - stateReserve, scan = localState + 256U;
 constexpr uint64_t control = deep_ep::kEp16CombineMemBase + (256ULL << 10U);
-constexpr uint64_t planePitch = deep_ep::kPair8ShapeStripe;
-constexpr uint64_t plane = Pair8Layout::BankOffset(0U) + 2U * planePitch;
+constexpr uint64_t planePitch = Layout::stripeBytes;
+constexpr uint64_t plane = Layout::BankOffset(0U) + 2U * planePitch;
 static_assert(control + 56U * 32U <= deep_ep::kEp16CombineMemBase + deep_ep::kEpServerDedupControlBytes);
 static_assert(uint64_t(subtotalBase + cap) * slotBytes <= planePitch);
-static_assert(plane + 2U * planePitch + deep_ep::kEp16MaxPeerBiasBytes <= Pair8Layout::BankOffset(1U));
+static_assert(plane + 2U * planePitch + deep_ep::kEp16MaxPeerBiasBytes <= Layout::BankOffset(1U));
 static_assert(readyBase + 256U <= localState && maskBase + tileRows * classes <= localState);
 static_assert(scan + 3U * 32U <= ubBytes);
-static_assert(DEEPEP_PAIR8_ROW_HIDDEN == width && !DEEPEP_PAIR8_FP16);
+static_assert(EP16_HIDDEN == width && !EP16_FP16);
 __aicore__ inline void PrefetchEpoch(GM_ADDR local, uint32_t core)
 {
     LocalTensor<uint8_t> state(TPosition::VECCALC, localState, 32U);
@@ -270,7 +271,7 @@ __simd_vf__ inline void ReadyLengths(__ubuf__ uint32_t* out, __ubuf__ uint32_t* 
     asc_storealign(out, lengths, live);
 }
 template <bool hasNic>
-class CodecKernel {
+class Kernel {
     const __gm__ UbxDispatch::CommArgs* comm_;
     LocalTensor<uint8_t> mem_;
     uint32_t rank_, core_, epoch_;
@@ -280,7 +281,7 @@ class CodecKernel {
     GM_ADDR weights_;
     static constexpr uint32_t halfExperts = EP16_EXPERTS / 2U;
     uint32_t weightBase_;
-    Pair8Reduce::InputQueue<rxSlots> inputs_;
+    Reduction::InputQueue<rxSlots> inputs_;
     uint32_t inputBase_ = rxBase;
     __aicore__ inline GM_ADDR Ptr(uint32_t peer, uint64_t offset) const
     {
@@ -324,7 +325,7 @@ class CodecKernel {
         const uint32_t lane = core_ - mteSenders, peer = rank_ ^ (4U + lane);
         constexpr uint32_t queues = 4U / peersPerCore, stride = (peerRows / queues) * 128U + 512U;
         static_assert(peerRows % queues == 0 && scratchAt + 4U * stride <= localState);
-        constexpr uint64_t storage = Pair8Layout::BankOffset(1U) + 2U * planePitch;
+        constexpr uint64_t storage = Layout::BankOffset(1U) + 2U * planePitch;
         static_assert(storage + 2ULL * peersPerCore * cap * slotBytes + deep_ep::kEp16MaxPeerBiasBytes <
                       deep_ep::kEp16CombineUrmaBase);
         auto table = mem_[tableAt].template ReinterpretCast<uint32_t>();
@@ -503,7 +504,7 @@ class CodecKernel {
         Sender q{};
         q.total = end;
         auto masks = mem_[maskBase].template ReinterpretCast<uint32_t>();
-        const uint32_t bands = 2U * Pair8Layout::WaveCount(high);
+        const uint32_t bands = 2U * Layout::WaveCount(high);
         for (uint32_t tile = 0U; tile < end; tile += tileRows) {
             const uint32_t n = end - tile < tileRows ? end - tile : tileRows;
             if (tile) UbxTransport::Sync<HardEvent::S_MTE2>(7);
@@ -755,14 +756,14 @@ class CodecKernel {
         auto packet = mem_[inputBase_ + rxSlots * rxStride + slot * txStride];
         if (relay) {
             auto local = mem_[tmp];
-            Cast(local.template ReinterpretCast<Pair8Reduce::Element>(), accum, RoundMode::CAST_RINT, width);
+            Cast(local.template ReinterpretCast<Reduction::Element>(), accum, RoundMode::CAST_RINT, width);
             PipeBarrier<PIPE_V>();
             EncodeStart(local, packet, epoch_);
             SetFlag<HardEvent::V_S>(6);
             SetFlag<HardEvent::V_MTE3>(6);
             pendingToken_ = t;
         } else {
-            Cast(packet.template ReinterpretCast<Pair8Reduce::Element>(), accum, RoundMode::CAST_RINT, width);
+            Cast(packet.template ReinterpretCast<Reduction::Element>(), accum, RoundMode::CAST_RINT, width);
             UbxTransport::Sync<HardEvent::V_MTE3>(7);
             DataCopy(UbxTransport::Tensor(dest + uint64_t(t) * 8192U), packet, 8192U);
             if (hasNic && (x.net & 64U))
@@ -976,4 +977,4 @@ public:
         PipeBarrier<PIPE_ALL>();
     }
 };
-}  // namespace UbxCombine::Pair8Codec
+}  // namespace UbxCombine::Ep16::Packed

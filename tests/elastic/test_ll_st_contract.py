@@ -298,11 +298,11 @@ def test_ep16_gm_partition_and_urma_addresses(tmp_path):
     source.write_text(
         "#include <cassert>\n#include <algorithm>\n#include <initializer_list>\n"
         "#include <utility>\n#include <vector>\n"
-        "#include <ubx/kernels/combine_ep16_mailbox.h>\n" + r"""
+        "#include <ubx/kernels/combine_ep16_layout.h>\n" + r"""
 int main() {
     using namespace deep_ep;
-    namespace Mem = UbxCombine::Pair8Layout;
-    namespace U = UbxCombine::Pair8Urma;
+    namespace Mem = UbxCombine::Ep16::Layout;
+    namespace U = UbxCombine::Ep16::Urma;
     using A = U::Mailbox;
     constexpr uint64_t mib = 1ULL << 20U;
     static_assert(kEp16DispatchBankBytes == 256U * mib);
@@ -393,11 +393,11 @@ int main() {
         }
         for (uint32_t b : {0U, 1U}) {
             const uint64_t limit = kEp16CombineMemBase + (b + 1ULL) * kEp16CombineMemBankBytes;
-            assert(Mem::BankOffset(b) + bias + 2U * kPair8ShapeStripe <= limit);
+            assert(Mem::BankOffset(b) + bias + 2U * Mem::stripeBytes <= limit);
             for (uint32_t tile : {0U, 1U}) {
-                const uint64_t begin = Mem::BankOffset(b) + bias + tile * kPair8ShapeStripe;
+                const uint64_t begin = Mem::BankOffset(b) + bias + tile * Mem::stripeBytes;
                 const uint64_t end = begin + uint64_t(Mem::rowsPerStripe) * Mem::mailboxBytes;
-                assert(end <= begin + kPair8ShapeStripe);
+                assert(end <= begin + Mem::stripeBytes);
             }
         }
     }
@@ -411,39 +411,39 @@ int main() {
     };
     std::vector<Range> data, control, scans;
     for (uint32_t b : {0U, 1U}) {
-        data.push_back({A::DirectOff(b, 0U, 0U), A::DirectOff(b, 511U, 7U) + U::kRowBytes});
-        data.push_back({A::RelayOff(b, 0U, 0U), A::RelayOff(b, 511U, 7U) + U::kRowBytes});
-        data.push_back({A::StageOff(b, 0U), A::StageOff(b, 511U) + U::kRowBytes});
-        data.push_back({A::RetOff(b, 0U), A::RetOff(b, 511U) + U::kRowBytes});
-        data.push_back({A::ExpertStageOff(b, 0U, 0U),
-                        A::ExpertStageOff(b, 6U, 2047U) + U::kRowBytes});
+        data.push_back({A::DirectOffset(b, 0U, 0U), A::DirectOffset(b, 511U, 7U) + U::kRowBytes});
+        data.push_back({A::RelayOffset(b, 0U, 0U), A::RelayOffset(b, 511U, 7U) + U::kRowBytes});
+        data.push_back({A::StageOffset(b, 0U), A::StageOffset(b, 511U) + U::kRowBytes});
+        data.push_back({A::ReturnOffset(b, 0U), A::ReturnOffset(b, 511U) + U::kRowBytes});
+        data.push_back({A::ExpertStageOffset(b, 0U, 0U),
+                        A::ExpertStageOffset(b, 6U, 2047U) + U::kRowBytes});
     }
-    control.push_back({A::EpochOff(0U), A::EpochOff(55U) + U::kLine});
-    static_assert(A::EpochOff(1U) - A::EpochOff(0U) == U::kLine);
-    control.push_back({A::WaveRelayOff(0U, 0U, 0U), A::WaveRelayOff(1U, 15U, 7U) + U::kLine});
-    control.push_back({A::WaveDirectOff(0U, 0U, 0U), A::WaveDirectOff(1U, 15U, 7U) + U::kLine});
-    control.push_back({A::WaveStage1Off(0U, 0U), A::WaveStage1Off(1U, 7U) + U::kLine});
-    control.push_back({A::PartialDoneOff(0U, 0U, 0U), A::PartialDoneOff(1U, 31U, 7U) + U::kLine});
-    control.push_back({A::PartialWaveReadyOff(0U, 0U), A::PartialWaveReadyOff(1U, 7U) + U::kLine});
-    control.push_back({A::WaveRelayReadyOff(0U, 0U, 0U), A::WaveRelayReadyOff(1U, 7U, 31U) + U::kLine});
+    control.push_back({A::EpochOffset(0U), A::EpochOffset(55U) + U::kLine});
+    static_assert(A::EpochOffset(1U) - A::EpochOffset(0U) == U::kLine);
+    control.push_back({A::WaveRelayOffset(0U, 0U, 0U), A::WaveRelayOffset(1U, 15U, 7U) + U::kLine});
+    control.push_back({A::WaveDirectOffset(0U, 0U, 0U), A::WaveDirectOffset(1U, 15U, 7U) + U::kLine});
+    control.push_back({A::SubtotalReadyOffset(0U, 0U), A::SubtotalReadyOffset(1U, 7U) + U::kLine});
+    control.push_back({A::PartialDoneOffset(0U, 0U, 0U), A::PartialDoneOffset(1U, 31U, 7U) + U::kLine});
+    control.push_back({A::PartialWaveReadyOffset(0U, 0U), A::PartialWaveReadyOffset(1U, 7U) + U::kLine});
+    control.push_back({A::WaveRelayReadyOffset(0U, 0U, 0U), A::WaveRelayReadyOffset(1U, 7U, 31U) + U::kLine});
     for (uint32_t b : {0U, 1U})
         for (uint32_t r = 0U; r < U::kReducers; ++r)
             for (uint32_t w = 0U; w < U::kMaxWaves; ++w) {
-                const auto direct = A::WaveFinalReadyOff(b, w, r);
+                const auto direct = A::WaveFinalReadyOffset(b, w, r);
                 control.push_back({direct - U::kLine, direct + U::kLine});
             }
-    control.push_back({A::ScanMetaOff(0U, 0U), A::ScanMetaOff(1U, 31U) + 64U});
+    control.push_back({A::ScanMetaOffset(0U, 0U), A::ScanMetaOffset(1U, 31U) + 64U});
     disjoint(data, 0U, U::kControlOffset);
     disjoint(control, U::kControlOffset, U::kScanDataOffset);
     for (uint32_t b : {0U, 1U}) {
-        scans.push_back({A::ScanDataOff(b, 0U, 0U),
-                         A::ScanDataOff(b, 15U, 31U) + 2048U * sizeof(uint32_t)});
-        scans.push_back({A::ScanCompactOff(b, 0U, 0U),
-                         A::ScanCompactOff(b, 15U, 31U) + 32U * sizeof(uint32_t)});
+        scans.push_back({A::ScanDataOffset(b, 0U, 0U),
+                         A::ScanDataOffset(b, 15U, 31U) + 2048U * sizeof(uint32_t)});
+        scans.push_back({A::ScanCompactOffset(b, 0U, 0U),
+                         A::ScanCompactOffset(b, 15U, 31U) + 32U * sizeof(uint32_t)});
     }
     disjoint(scans, U::kScanDataOffset, kEp16CombineUrmaBytes);
-    assert(A::ScanCompactOff(1U, 15U, 31U) + 128U == 492U * mib + 128U * 1024U);
-    assert(U::kUrmaBase + A::ScanCompactOff(1U, 15U, 31U) + 128U <
+    assert(A::ScanCompactOffset(1U, 15U, 31U) + 128U == 492U * mib + 128U * 1024U);
+    assert(U::kUrmaBase + A::ScanCompactOffset(1U, 15U, 31U) + 128U <
            kEpServerDedupPeerBytes - kEp16FlagTailBytes);
 }
 """)

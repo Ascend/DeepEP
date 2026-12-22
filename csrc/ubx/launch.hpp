@@ -5,7 +5,7 @@
 #include <deep_ep/layout/ep/dispatch_ep16.hpp>
 #include "kernels/ep/dispatch.hpp"
 #include "v2.hpp"
-#include "kernels/combine_pair8_layout.h"
+#include "kernels/combine_ep16_layout.h"
 
 namespace deep_ep {
 inline void launch_combine_put(void* stream, uint32_t cores, uint32_t world, uint32_t bs, uint32_t ub_bytes,
@@ -23,13 +23,13 @@ inline void launch_combine_put(void* stream, uint32_t cores, uint32_t world, uin
         // Other shapes use the general tiled kernel.
         if (bf16 && h == 4096 && k == 8 && ub_bytes >= 192U * 1024U) {
             defines += "#define EP16_STRIPED 1\n";
-            if (pitch > UbxCombine::Pair8Layout::stripTokens) defines += "#define EP16_PACKED 1\n";
+            if (pitch > UbxCombine::Ep16::Layout::maxStripedTokens) defines += "#define EP16_PACKED 1\n";
             if (pitch > 384U) defines += "#define EP16_NETWORK 1\n";
         }
         source = std::format(R"(
-{}#define DEEPEP_PAIR8_ROW_HIDDEN {}
-#define DEEPEP_PAIR8_WAVES {}
-#define DEEPEP_PAIR8_FP16 {}
+{}#define EP16_HIDDEN {}
+#define EP16_MAX_WAVES {}
+#define EP16_FP16 {}
 #define EP16_TOPK {}
 #define EP16_EXPERTS {}
 #include <ubx/kernels/combine_ep16.h>
@@ -37,7 +37,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void combine_put_
     GM_ADDR comm, GM_ADDR expert, GM_ADDR destination, GM_ADDR counts, GM_ADDR ids, GM_ADDR weights, GM_ADDR output,
     uint32_t bs, uint32_t rowLimit, uint32_t pitch, GM_ADDR lengths)
 {{
-    UbxCombine::Pair8::RunDevice(comm, expert, destination, counts, ids, weights, output, bs, rowLimit, pitch, lengths);
+    UbxCombine::Ep16::Run(comm, expert, destination, counts, ids, weights, output, bs, rowLimit, pitch, lengths);
 }}
 static void __instantiate_kernel() {{ (void)&combine_put_jit; }}
 )", defines, h, waves, int(!bf16), k, e);

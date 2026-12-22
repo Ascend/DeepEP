@@ -2,9 +2,11 @@
 #pragma once
 
 #include <ubx/kernels/ll_transport.h>
-#include <ubx/kernels/combine_pair8_layout.h>
+#include <ubx/kernels/combine_ep16_layout.h>
 #include <deep_ep/common/compiled.hpp>
 #include <c_api/defs/defs.h>
+#include <c_api/reg_compute/reg_convert.h>
+#include <c_api/sync/sync.h>
 #include <c_api/reg_compute/compute/reg_arith.h>
 #include <c_api/reg_compute/compute/reg_broadcast.h>
 #include <c_api/reg_compute/compute/reg_compare.h>
@@ -17,12 +19,12 @@
 #include <c_api/reg_compute/scatter/ub_scatter.h>
 #include <c_api/reg_compute/store/storealign.h>
 
-namespace UbxCombine::PayloadProbe {
-constexpr uint32_t fragmentBytes = Pair8Layout::blockBytes;
-constexpr uint32_t tileWidth = Pair8Layout::TileWidth(DEEPEP_PAIR8_ROW_HIDDEN);
+namespace UbxCombine::Ep16::PayloadProbe {
+constexpr uint32_t fragmentBytes = Layout::blockBytes;
+constexpr uint32_t tileWidth = Layout::TileWidth(EP16_HIDDEN);
 constexpr uint32_t payloadBytes = 2U * tileWidth, fragments = payloadBytes / fragmentBytes;
-constexpr uint32_t witness = 480, blocksPerSlot = Pair8Layout::mailboxBlocks;
-constexpr uint32_t stride = Pair8Layout::mailboxBytes, footerBlock = blocksPerSlot - 1U;
+constexpr uint32_t witness = 480, blocksPerSlot = Layout::mailboxBlocks;
+constexpr uint32_t stride = Layout::mailboxBytes, footerBlock = blocksPerSlot - 1U;
 constexpr uint32_t escapeReady = 1U << fragments, footer = footerBlock * fragmentBytes + witness;
 static_assert(fragments > 0 && fragments <= footerBlock);
 
@@ -93,7 +95,7 @@ __aicore__ inline void Put(const __gm__ UbxDispatch::CommArgs* args, uint32_t pe
 
 __aicore__ inline void PadTile(AscendC::LocalTensor<uint8_t> packet, uint32_t elements)
 {
-    if constexpr (DEEPEP_PAIR8_ROW_HIDDEN % tileWidth != 0U) {
+    if constexpr (EP16_HIDDEN % tileWidth != 0U) {
         if (elements < tileWidth) {
             AscendC::Duplicate(packet[elements * 2U].ReinterpretCast<float>(), 0.0f, (tileWidth - elements) / 2U);
             AscendC::PipeBarrier<PIPE_V>();
@@ -128,4 +130,130 @@ __aicore__ inline void Load(AscendC::LocalTensor<uint16_t> input, AscendC::Globa
         PipeBarrier<PIPE_V>();
     }
 }
-}  // namespace UbxCombine::PayloadProbe
+}  // namespace UbxCombine::Ep16::PayloadProbe
+
+namespace UbxCombine::Ep16::Reduction {
+
+#if EP16_FP16
+using Element = half;
+using VectorElement = vector_half;
+#else
+using Element = bfloat16_t;
+using VectorElement = vector_bfloat16_t;
+#endif
+
+__simd_callee__ inline void ToFloat(vector_float& out, VectorElement in, vector_bool mask)
+{
+#if EP16_FP16
+    asc_half2float(out, in, mask, ASC_POSITION_EVEN);
+#else
+    asc_bfloat162float(out, in, mask, ASC_POSITION_EVEN);
+#endif
+}
+
+// One VF per snapshot. A vector lane represents one TopK slot. In each lane,
+// a zero witness, or an escaped witness with no recovery record, blocks the row.
+__simd_vf__ inline void ReadyRows(__ubuf__ uint32_t* result, __ubuf__ uint32_t* snapshot, uint32_t rows)
+{
+    using namespace PayloadProbe;
+    const auto live = asc_update_mask_b32(rows);
+    vector_int32_t lane = asc_arange(0);
+    vector_uint32_t offsets, ones, bits, sum;
+    asc_mul_scalar(offsets, reinterpret_cast<vector_uint32_t&>(lane), uint32_t(blocksPerSlot * 8U), live);
+    auto records = asc_gather(snapshot + footerBlock * 8U, offsets, live);
+    const auto noRecord = asc_eq_scalar(records, 0U, live);
+    vector_uint32_t blocked;
+    asc_duplicate_scalar(blocked, 0U, live);
+    for (uint16_t f = 0; f < fragments; ++f) {
+        auto w = asc_gather(snapshot + uint32_t(f) * 8U, offsets, live);
+        auto missing = asc_or(asc_eq_scalar(w, 0U, live), asc_and(asc_eq_scalar(w, 1U, live), noRecord, live), live);
+        asc_duplicate_scalar_merge(blocked, 1U, missing);
+    }
+    const auto missingRow = asc_ne_scalar(blocked, 0U, live);
+    asc_duplicate_scalar(ones, 1U, live);
+    asc_shiftleft(bits, ones, lane, live);
+    asc_duplicate_scalar_merge(bits, 0U, missingRow);
+    asc_reduce_sum(sum, bits, live);
+    uint32_t one = 1U;
+    asc_storealign(result, sum, asc_update_mask_b32(one));
+}
+
+template <bool First = false>
+__simd_vf__ inline void WeightedAdd(__ubuf__ float* dst, __ubuf__ Element* src, float weight)
+{
+    const auto mask = asc_create_mask_b32(PAT_ALL);
+    for (uint16_t i = 0; i < PayloadProbe::tileWidth / 64U; ++i) {
+        VectorElement packed;
+        vector_float x, sum, product, result;
+        asc_loadalign_unpack(packed, src + 64U * i);
+        ToFloat(x, packed, mask);
+        if constexpr (First)
+            asc_duplicate_scalar(sum, 0.0f, mask);
+        else
+            asc_loadalign(sum, dst + 64U * i);
+        asc_mul_scalar(product, x, weight, mask);
+        asc_add(result, sum, product, mask);
+        asc_storealign(dst + 64U * i, result, mask);
+    }
+}
+
+// With a two-slot queue, both rows are resident. Preserve the original FP32
+// addition order, including the subtotal calculated before these two rows.
+template <bool First = false>
+__simd_vf__ inline void AddTwo(__ubuf__ float* accum, __ubuf__ Element* a, __ubuf__ Element* b, float wa, float wb)
+{
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    for (uint16_t i = 0; i < PayloadProbe::tileWidth / 64; ++i) {
+        const uint32_t offset = uint32_t(i) * 64U;
+        VectorElement av, bv;
+        vector_float sum, x, y, wx, wy, first, total;
+        if constexpr (First)
+            asc_duplicate_scalar(sum, 0.0f, all);
+        else
+            asc_loadalign(sum, accum + offset);
+        asc_loadalign_unpack(av, a + offset);
+        asc_loadalign_unpack(bv, b + offset);
+        ToFloat(x, av, all);
+        ToFloat(y, bv, all);
+        asc_mul_scalar(wx, x, wa, all);
+        asc_mul_scalar(wy, y, wb, all);
+        asc_add(first, sum, wx, all);
+        asc_add(total, first, wy, all);
+        asc_storealign(accum + offset, total, all);
+    }
+}
+
+template <uint32_t Depth>
+class InputQueue {
+    static_assert(Depth == 2U || Depth == 4U);
+    uint32_t used_ = 0;
+
+public:
+    __aicore__ inline uint32_t Acquire()
+    {
+        const uint32_t lane = used_ & (Depth - 1U);
+        if (used_ >= Depth) asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(lane));
+        ++used_;
+        return lane;
+    }
+    __aicore__ inline void Loaded(uint32_t lane)
+    {
+        asc_sync_notify(PIPE_MTE2, PIPE_V, static_cast<event_t>(lane));
+    }
+    __aicore__ inline void WaitLoaded(uint32_t lane)
+    {
+        asc_sync_wait(PIPE_MTE2, PIPE_V, static_cast<event_t>(lane));
+    }
+    __aicore__ inline void Release(uint32_t lane)
+    {
+        asc_sync_notify(PIPE_V, PIPE_MTE2, static_cast<event_t>(lane));
+    }
+    __aicore__ inline void Drain()
+    {
+        for (uint32_t lane = 0; lane < Depth && lane < used_; ++lane)
+            asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(lane));
+        used_ = 0;
+    }
+};
+using RowQueue = InputQueue<2U>;
+}  // namespace UbxCombine::Ep16::Reduction

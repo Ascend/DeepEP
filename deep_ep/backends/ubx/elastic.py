@@ -1,5 +1,5 @@
 # Copyright (c) 2026, Lu Lu
-"""Tensor/handle adapter for the isolated UBX route-plan kernel."""
+"""Tensor and handle adapter for UBX Combine."""
 
 from ..._native import npu_api, require_native
 from ..._runtime import _PUT_ROUTE_TAG, runtime_of

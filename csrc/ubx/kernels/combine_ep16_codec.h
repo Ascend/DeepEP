@@ -2,7 +2,8 @@
 // URMA carries its format in the wave notification and uses all twelve frames.
 #pragma once
 #include <c_api/reg_compute/reg_compute.h>
-namespace UbxCombine::WaveCodec {
+
+namespace UbxCombine::Ep16::WaveCodec {
 constexpr uint32_t wireBytes = 12U * 512U;
 constexpr uint32_t rawBytes = 8192U;
 constexpr uint32_t body = 5704U;  // low bytes, three bitplanes, palette, 16 prefix counts
@@ -304,4 +305,4 @@ __simd_vf__ inline void FinishPacked(__ubuf__ uint8_t* subtotal, __ubuf__ float*
         Finish128<WithDirect>(sum + col + 128U, out + col + 128U, dr, right, weight, oddLane);
     }
 }
-}  // namespace UbxCombine::WaveCodec
+}  // namespace UbxCombine::Ep16::WaveCodec

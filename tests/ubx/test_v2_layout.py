@@ -93,7 +93,7 @@ std::vector<uint64_t> dispatch() {
 #include <vector>
 #include "ubx/v2.hpp"
 #include "ubx/kernels/combine_layout.h"
-#include "ubx/kernels/combine_pair8_layout.h"
+#include "ubx/kernels/combine_ep16_layout.h"
 #include "ubx/kernels/combine_return_schedule.h"
 #include "ubx/kernels/ep_memory_server_dedup_combine_tiling.h"
 std::vector<uint64_t> dispatch();
@@ -124,7 +124,7 @@ int main() {
     for (unsigned budgetKiB : {200U, 216U, 240U}) {
         const unsigned ub = deepep::ubx::combine_ub_bytes(budgetKiB * 1024);
         assert(ub == budgetKiB * 1024);
-        using namespace UbxCombine::Pair8Layout;
+        using namespace UbxCombine::Ep16::Layout;
         for (unsigned h = 32; h <= 8192; h += 32) {
             const auto width = TileWidth(h);
             assert(width % 256U == 0 && width <= maxTile && width * Tiles(h) >= h);

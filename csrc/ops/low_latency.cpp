@@ -593,10 +593,10 @@ void bind_low_latency(py::module_& module)
                                          const std::string& dtype, uintptr_t stream_address) {
         if (session.combine_only()) throw std::invalid_argument("LL requires a dense-channel Session");
         ubx::PutLaunchPlan put_plan{};
-        const bool pair8 = session.ll_rdma() && session.world() == 16;
-        const int pitch = pair8 ? capacity : b;
+        const bool ep16 = session.ll_rdma() && session.world() == 16;
+        const int pitch = ep16 ? capacity : b;
         if (!stream_address || session.capacity() != deep_ep::kEpServerDedupPeerBytes ||
-            (dtype != "bfloat16" && dtype != "float16") || b < 0 || (!pair8 && !b) || capacity < b) {
+            (dtype != "bfloat16" && dtype != "float16") || b < 0 || (!ep16 && !b) || capacity < b) {
             throw std::invalid_argument("Invalid LL combine dtype, shape, workspace or stream");
         }
         const auto input_shape = tensors["input"].attr("shape").cast<Shape>();
@@ -641,7 +641,7 @@ void bind_low_latency(py::module_& module)
         args.sendCounts = get("send_counts", {e}, "int32");
         args.yOut = get("output", {b, h}, dtype.c_str());
         uint8_t* lengths = nullptr;
-        if (pair8) {
+        if (ep16) {
             args.relayReadIndex = get("raw_ids", {b, k}, "int64");
             args.expertScales = get("raw_weights", {b, k}, "float32");
             lengths = get("num_tokens_per_rank", {16}, "int32");
