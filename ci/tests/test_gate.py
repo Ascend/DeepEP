@@ -2,6 +2,7 @@
 import hashlib
 from itertools import product
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -109,9 +110,17 @@ class GateTests(unittest.TestCase):
                 scope["run"].assert_not_called()
 
     def test_mesh_ht_capacity_checks_every_visible_card_before_launch(self):
-        with tempfile.TemporaryDirectory() as location:
+        check = runner["check_mesh_ht"]
+        with tempfile.TemporaryDirectory() as location, mock.patch.dict(check.__globals__, stop_children=mock.Mock()):
             output = Path(location)
-            stubs = output / "acl_stubs.hpp"
+            # Exercise the runner's compile, link and launch commands with a two-device ACL stub.
+            header = output / "include/acl/acl.h"
+            header.parent.mkdir(parents=True)
+            header.write_text(
+                (ROOT / "tests/runtime/stubs/acl/acl.h").read_text()
+                + "\nint aclInit(const char*);\nint aclFinalize();\nint aclrtGetDeviceCount(uint32_t*);\n"
+            )
+            stubs = output / "acl_stubs.cpp"
             stubs.write_text(
                 """#include <acl/acl.h>
 #include <cstdlib>
@@ -125,34 +134,28 @@ int aclrtGetDeviceInfo(int device, aclDeviceInfo attr, int64_t* value) {
 }
 """
             )
-            binary = output / "check-mesh-ht"
+            library = output / "lib64/libascendcl.so"
+            library.parent.mkdir()
             subprocess.run(
-                [
-                    "g++",
-                    "-std=c++17",
-                    "-I",
-                    ROOT / "tests/runtime/stubs",
-                    "-I",
-                    ROOT / "csrc",
-                    "-include",
-                    stubs,
-                    ROOT / "ci/check_mesh_ht.cpp",
-                    "-o",
-                    binary,
-                ],
+                ["g++", "-std=c++17", "-shared", "-fPIC", "-I", output / "include", stubs, "-o", library],
                 check=True,
             )
+            env = {"PATH": os.environ["PATH"], "ASCEND_HOME_PATH": location, "LD_LIBRARY_PATH": str(library.parent)}
+            log = output / "mesh-ht-capacity.log"
             for expected, second, error in ((2, 64, ""), (2, 56, "at least 64"), (4, 64, "expected 4")):
                 with self.subTest(expected=expected, second=second):
-                    result = subprocess.run(
-                        [binary, str(expected)], env={"SECOND_AIV": str(second)}, capture_output=True, text=True
-                    )
-                    self.assertEqual(result.returncode, int(bool(error)), result.stderr)
-                    self.assertIn(error, result.stderr)
+                    env["SECOND_AIV"] = str(second)
+                    if error:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            check(expected, output, env)
+                        self.assertIn(error, log.read_text())
+                    else:
+                        check(expected, output, env)
+                        self.assertIn("logical device 1: 64 available AIVs", log.read_text())
 
     def test_device_and_port_configuration(self):
         good = dict(
-            DEEPEP_CI_DEVICES="0,1", DEEPEP_CI_MASTER_PORT="19090", DEEPEP_CI_SHMEM_PORT="19091", CI_MODE="direct"
+            DEEPEP_CI_DEVICES="0,1", DEEPEP_CI_MASTER_PORT="19090", DEEPEP_CI_SHMEM_PORT="19091", CI_MODE="default"
         )
         self.assertEqual(runner["configuration"](good), (2, [19090, 19091]))
         self.assertEqual(runner["configuration"](good | {"CI_MODE": "auto"}), (2, [19090, 19091]))
@@ -163,6 +166,7 @@ int aclrtGetDeviceInfo(int device, aclDeviceInfo attr, int64_t* value) {
             ("DEEPEP_CI_DEVICES", "0,x"),
             ("DEEPEP_CI_MASTER_PORT", "19091"),
             ("DEEPEP_CI_MASTER_PORT", "1"),
+            ("CI_MODE", "direct"),
             ("CI_MODE", "quick"),
             ("CI_MODE", "full"),
             ("CI_MODE", "scoped"),
@@ -197,6 +201,8 @@ int aclrtGetDeviceInfo(int device, aclDeviceInfo attr, int64_t* value) {
             launcher.parent.mkdir(parents=True)
             launcher.write_text(
                 'source "$HOME/deepep-ci/runner.env"\necho "$DEEPEP_CI_ASSIGNED_DEVICES $DEEPEP_CI_DEVICES"\n'
+                'mkdir -p "$2/default/mesh_pcie-dispatch-t32"\n'
+                'echo "{}" > "$2/default/mesh_pcie-dispatch-t32/rank-0.json"\n'
             )
             output = subprocess.check_output(
                 [
@@ -218,6 +224,7 @@ int aclrtGetDeviceInfo(int device, aclDeviceInfo attr, int64_t* value) {
             )
             self.assertEqual(output.strip(), "4,5,6,7 6,7")
             self.assertEqual(config.read_text(), "DEEPEP_CI_DEVICES=6,7\n")
+            self.assertTrue((root / "deepep-1-1/default/mesh_pcie-dispatch-t32/rank-0.json").is_file())
 
     def test_discovers_idle_healthy_pair_across_all_runner_devices(self):
         topology = """\
@@ -373,10 +380,10 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
             with self.subTest(matrix=matrix), self.assertRaises(ValueError):
                 runner[matrix](3)
 
-    def test_direct_failure_keeps_later_results_but_fails_the_job(self):
+    def run_default_failure(self, case, error, expected_error, message):
         main = runner["main"]
         env = dict(
-            CI_MODE="direct",
+            CI_MODE="default",
             CI_HEAD_SHA="a" * 40,
             CI_BASE_SHA="b" * 40,
             SHMEM_ROOT="/sdk",
@@ -401,23 +408,23 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
                         "build_info": info,
                     }
                     (package / "validation.json").write_text(json.dumps(data))
-                if log.name.startswith("mesh_pcie-dispatch-t32-"):
-                    raise subprocess.CalledProcessError(1, command)
                 if log.name.startswith("global_clos-"):
                     tokens = command[command.index("--tokens") + 1]
                     hidden = command[command.index("--hidden") + 1]
                     self.assertIn(f"-t{tokens}-h{hidden}-", log.name)
+                if log.name.startswith(f"{case}-attempt-"):
+                    self.assertEqual(command[command.index("--output") + 1], output / "default" / case)
+                    log.write_text("failed")
+                    raise error
 
-            git = mock.Mock()
-            git.check_output.return_value = env["CI_HEAD_SHA"]
-            git.run.return_value.returncode = 0
             with (
                 mock.patch.dict("os.environ", env, clear=True),
                 mock.patch("sys.argv", args),
                 mock.patch("builtins.print"),
+                mock.patch.object(subprocess, "check_output", return_value=env["CI_HEAD_SHA"]),
+                mock.patch.object(subprocess, "run", return_value=mock.Mock(returncode=0)),
                 mock.patch.dict(
                     main.__globals__,
-                    subprocess=git,
                     signal=mock.Mock(),
                     ctypes=mock.Mock(),
                     run=run,
@@ -426,14 +433,34 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
                 ),
             ):
                 main.__globals__["ctypes"].CDLL.return_value.prctl.return_value = 0
-                with self.assertRaisesRegex(RuntimeError, "Failed NPU cases: mesh_pcie-dispatch-t32$"):
+                with self.assertRaisesRegex(expected_error, message):
                     main()
+            self.assertEqual(len(list(output.glob(f"{case}-attempt-*.log"))), 4)
             report = json.loads((output / "result.json").read_text())
-            stages = {s["name"]: s["status"] for s in report["stages"]}
             self.assertEqual(report["status"], "failure")
-            self.assertEqual(stages["mesh_pcie-dispatch-t32"], "failure")
-            self.assertEqual(stages["global_clos-combine-t16384-h7168"], "success")
-            self.assertEqual(stages["megamoe"], "success")
+            self.assertRegex(report["error"], message)
+            return {s["name"]: s["status"] for s in report["stages"]}
+
+    def test_direct_failure_keeps_later_results_but_fails_the_job(self):
+        case = "mesh_pcie-dispatch-t32"
+        stages = self.run_default_failure(
+            case, subprocess.CalledProcessError(1, "torchrun"), RuntimeError, f"Failed NPU cases: {case}$"
+        )
+        self.assertEqual(stages[case], "failure")
+        self.assertEqual(stages["global_clos-combine-t16384-h7168"], "success")
+        self.assertEqual(stages["megamoe"], "success")
+
+    def test_device_timeout_stops_after_retries_and_saves_partial_results(self):
+        case = "global_clos-dispatch-t8192-h2816"
+        stages = self.run_default_failure(
+            case,
+            subprocess.TimeoutExpired("torchrun", 1200),
+            TimeoutError,
+            f"{case} timed out after 1200s on attempt 4",
+        )
+        self.assertEqual(stages["mesh_pcie-combine-t257"], "success")
+        self.assertEqual(stages[case], "failure")
+        self.assertEqual(list(stages)[-1], case)
 
     def test_auto_uses_the_original_scripts_at_32_tokens(self):
         for world in (2, 4, 8):
@@ -542,6 +569,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
                 transport="mte",
                 check="combine",
                 tokens=32,
+                hidden=7168,
             )
             first = directory / "rank-0.json"
             second = directory / "rank-1.json"
@@ -561,6 +589,8 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
                 {"transport": "udma"},
                 {"check": "dispatch"},
                 {"tokens": 33},
+                {"hidden": 2816},
+                {"hidden": None},
                 {"rank": 1},
                 {"world_size": 4},
             ):
@@ -621,8 +651,8 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
         inputs = workflow["on"]["workflow_dispatch"]["inputs"]
         self.assertEqual(set(inputs), {"pr_number", "ci_mode", "requested_by"})
-        self.assertEqual(inputs["ci_mode"]["options"], ["direct", "auto"])
-        self.assertEqual(inputs["ci_mode"]["default"], "direct")
+        self.assertEqual(inputs["ci_mode"]["options"], ["default", "auto"])
+        self.assertEqual(inputs["ci_mode"]["default"], "default")
         self.assertEqual(inputs["pr_number"]["required"], "true")
         self.assertEqual(
             workflow["concurrency"]["group"], "deepep-npu-pr-${{ inputs.pr_number }}-${{ inputs.ci_mode }}"
@@ -663,7 +693,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
             "package/validation.json",
             "package/*tests.xml",
             "package/dist/*",
-            "direct/**/*.json",
+            "default/**/*.json",
             "auto/**/*.json",
             "megamoe/**/*.json",
         ):
@@ -703,13 +733,13 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
                 any("paths" in trigger for trigger in automatic["on"].values() if isinstance(trigger, dict))
             )
 
-    def test_daily_workflow_runs_direct_without_a_pod_runner(self):
+    def test_daily_workflow_runs_default_suite_without_a_pod_runner(self):
         workflow = ROOT / ".github/workflows/Nightly-CI-v1.0.0_dev-pipeline_deepep.yml"
         daily = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(daily["name"], "DeepEP Nightly CI")
         self.assertEqual(set(daily["on"]), {"workflow_dispatch"})
         self.assertFalse(daily["on"]["workflow_dispatch"])
-        self.assertEqual(daily["env"]["CI_MODE"], "direct")
+        self.assertEqual(daily["env"]["CI_MODE"], "default")
         self.assertEqual(daily["env"]["CI_PR"], "")
         self.assertEqual(daily["env"]["CI_HEAD_SHA"], "${{ github.sha }}")
         self.assertEqual(daily["env"]["CI_BASE_SHA"], daily["env"]["CI_HEAD_SHA"])
@@ -717,8 +747,8 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(daily["permissions"], {"contents": "read"})
         jobs = daily["jobs"]
         self.assertIn("require('./ci/github.cjs').prepareDaily(", jobs["prepare"]["steps"][1]["with"]["script"])
-        self.assertEqual(set(jobs), {"prepare", "direct", "summarize"})
-        a5 = jobs["direct"]
+        self.assertEqual(set(jobs), {"prepare", "a5", "summarize"})
+        a5 = jobs["a5"]
         self.assertEqual(a5["needs"], "prepare")
         self.assertEqual(a5["runs-on"], MESH_PCIE_RUNNER)
         self.assertEqual(a5["container"], {"image": MESH_PCIE_IMAGE})
@@ -728,16 +758,16 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(source["with"]["ref"], "${{ github.sha }}")
         self.assertNotIn("repository", source["with"])
         self.assertEqual(build["run"], "bash trusted-ci/ci/run_a5_container.sh")
-        self.assertEqual(upload["with"]["name"], "deepep-${{ github.run_id }}-${{ github.run_attempt }}-direct")
-        self.assertIn("/direct/**/*.json", upload["with"]["path"])
+        self.assertEqual(upload["with"]["name"], "deepep-${{ github.run_id }}-${{ github.run_attempt }}-default")
+        self.assertIn("/default/**/*.json", upload["with"]["path"])
         summary = jobs["summarize"]
         self.assertEqual(summary["permissions"], {"contents": "read", "actions": "read"})
-        self.assertEqual(summary["needs"], ["prepare", "direct"])
+        self.assertEqual(summary["needs"], ["prepare", "a5"])
         self.assertEqual(summary["if"], "always() && needs.prepare.result == 'success'")
         self.assertEqual(summary["runs-on"], "ubuntu-24.04")
         download, validate = summary["steps"][1:]
         self.assertEqual(download["with"], {"name": upload["with"]["name"], "path": "reports"})
-        self.assertEqual(validate["env"]["CI_A5_RESULT"], "${{ needs.direct.result }}")
+        self.assertEqual(validate["env"]["CI_A5_RESULT"], "${{ needs.a5.result }}")
         self.assertEqual(validate["env"]["CI_DOWNLOAD_RESULT"], "${{ steps.reports.outcome }}")
         self.assertIn("require('./ci/github.cjs').finalizeDaily(", validate["with"]["script"])
         for job in jobs.values():

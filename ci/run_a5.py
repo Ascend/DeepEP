@@ -25,8 +25,8 @@ def configuration(env):
     ports = [int(env[name]) for name in ("DEEPEP_CI_MASTER_PORT", "DEEPEP_CI_SHMEM_PORT")]
     if any(not 1024 <= p <= 65535 for p in ports) or len(set(ports)) != 2:
         raise ValueError("Use two different reserved ports in 1024..65535")
-    if env.get("CI_MODE") not in ("direct", "auto"):
-        raise ValueError("Expected a Direct or automatic Mesh HT job")
+    if env.get("CI_MODE") not in ("default", "auto"):
+        raise ValueError("CI_MODE must be default or auto")
     return len(devices), ports
 
 
@@ -250,7 +250,7 @@ def verify_ranks(directory, world, source_hash, check, tokens, *, machine, hidde
             data["checks"] != 4
             or data.get("transport") != {"mesh_pcie": "mte", "global_clos": "udma"}[machine]
             or data.get("check") != check
-            or (machine == "global_clos" and data.get("hidden") != hidden)
+            or data.get("hidden") != hidden
         ):
             raise ValueError(f"Invalid {check} rank report: {rank}")
 
@@ -350,6 +350,9 @@ def retry_device_case(name, directory, action):
             raise
         except Exception as error:
             if attempt == max_attempts:
+                # Stop before repeated timeouts consume the job budget and prevent artifact upload.
+                if isinstance(error, subprocess.TimeoutExpired):
+                    raise TimeoutError(f"{name} timed out after {error.timeout}s on attempt {attempt}") from error
                 raise RuntimeError(f"{name} failed after {attempt} attempts: {error}") from error
             # Keep partial evidence separate so the next attempt starts with a fresh result directory.
             if directory.exists():
@@ -460,7 +463,7 @@ def main():
         except CIInterrupted:
             raise
         except RuntimeError as error:
-            if mode != "direct":
+            if mode != "default":
                 raise
             # Direct cases launch independent process groups. Collect the remaining reports.
             print(f"::error::{error}", flush=True)
@@ -586,7 +589,7 @@ def main():
             name = f"{machine}-{op}-t{tokens}"
             if machine == "global_clos":
                 name += f"-h{hidden}"
-            directory = output / "direct" / name
+            directory = output / mode / name
 
             def check(attempt, name=name, tokens=tokens, hidden=hidden, directory=directory, machine=machine, op=op):
                 directory.mkdir(parents=True)

@@ -3,6 +3,7 @@
 #include <acl/acl.h>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 #include "kernels/dispatch/core_policy.hpp"
 
 // AOT uses the same fixed block count as JIT. Check every visible device

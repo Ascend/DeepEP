@@ -8,10 +8,10 @@ on:
         description: Pull request number
         required: true
       ci_mode:
-        description: Direct MTE, UDMA and MegaMoE, or optional Mesh+Clos HT
+        description: "default (Mesh+PCIe, Global Clos, MegaMoE) or auto (Mesh+Clos HT)"
         type: choice
-        options: [direct, auto]
-        default: direct
+        options: [default, auto]
+        default: default
       requested_by:
         description: Original requester for comment dispatch
         default: ''
@@ -106,7 +106,7 @@ jobs:
             ${{ env.REPORTS }}/package/validation.json
             ${{ env.REPORTS }}/package/*tests.xml
             ${{ env.REPORTS }}/package/dist/*
-            ${{ env.REPORTS }}/direct/**/*.json
+            ${{ env.REPORTS }}/default/**/*.json
             ${{ env.REPORTS }}/auto/**/*.json
             ${{ env.REPORTS }}/megamoe/**/*.json
           if-no-files-found: error

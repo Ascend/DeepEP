@@ -35,7 +35,7 @@ function request(env) {
   if (!/^[1-9][0-9]*$/.test(env.CI_PR || '') || !Number.isSafeInteger(Number(env.CI_PR))) {
     throw new Error('Invalid PR number');
   }
-  if (!['direct', 'auto'].includes(env.CI_MODE)) throw new Error('Invalid CI mode');
+  if (!['default', 'auto'].includes(env.CI_MODE)) throw new Error('Invalid CI mode');
   return { pull_number: Number(env.CI_PR), mode: env.CI_MODE };
 }
 
@@ -47,7 +47,7 @@ function expectedStages(world, mode) {
       `dispatch-${dedup}`, `combine-${dedup}-bf16`, `combine-${dedup}-fp8`, `combine-${dedup}-no-weights`,
     ])];
   }
-  if (mode !== 'direct') throw new Error('Unknown NPU suite');
+  if (mode !== 'default') throw new Error('Unknown NPU suite');
   const ops = ['dispatch', 'combine'];
   const mte = [32, 257].flatMap(t => ops.map(op => `mesh_pcie-${op}-t${t}`));
   const udma = [8192, 16384].flatMap(t =>
@@ -99,17 +99,19 @@ function validateRanks(root, report, check) {
   const machine = auto ? 'mesh_clos' : parts[0];
   const expectedSources = machine === 'global_clos' ? ['explicit'] : ['rootinfo', 'dcmi_board_rule'];
   const tokens = auto ? 32 : Number(parts[2].slice(1));
+  const hidden = machine === 'global_clos' ? Number(parts[3].slice(1)) : 7168;
   for (let rank = 0; rank < report.world; rank++) {
     const data = readReport(`${directory}/rank-${rank}.json`);
     if (data.rank !== rank || data.world_size !== report.world || data.passed !== true ||
         !Number.isInteger(data.checks) || data.checks < 1 || data.source_sha256 !== report.source_sha256 ||
-        data.tokens !== tokens || data.machine_type !== machine || !expectedSources.includes(data.selection_source)) {
+        data.tokens !== tokens || data.hidden !== hidden || data.machine_type !== machine ||
+        !expectedSources.includes(data.selection_source)) {
       throw new Error(`Invalid rank evidence for ${check}, rank ${rank}`);
     }
     if (auto) {
       const [op, dedup] = parts;
       const dispatch = op === 'dispatch';
-      if (data.deduplication !== dedup || data.hidden !== 7168 || data.topk !== 6 || data.experts !== 256 ||
+      if (data.deduplication !== dedup || data.topk !== 6 || data.experts !== 256 ||
           data.route !== 'all' || data.checks !== (dispatch ? 72 : 21) ||
           (dispatch ? data.dtype !== 'both' :
             data.dispatch_checked !== true || data.notify_checked !== true ||
@@ -118,7 +120,6 @@ function validateRanks(root, report, check) {
         throw new Error(`Incomplete automatic Mesh+Clos evidence for ${check}, rank ${rank}`);
       }
     } else if (data.checks !== 4 || data.check !== parts[1] ||
-               (machine === 'global_clos' && data.hidden !== Number(parts[3].slice(1))) ||
                data.transport !== (machine === 'mesh_pcie' ? 'mte' : 'udma')) {
       throw new Error(`Invalid rank evidence for ${check}, rank ${rank}`);
     }
@@ -169,7 +170,7 @@ async function markPending({ github, context }) {
     ...context.repo, ref: pr.head.sha, per_page: 100,
   });
   const initialized = new Set(data.statuses.map(status => status.context));
-  for (const name of contextsFor('direct').filter(name => !initialized.has(name))) {
+  for (const name of contextsFor('default').filter(name => !initialized.has(name))) {
     await github.rest.repos.createCommitStatus({
       ...context.repo, sha: pr.head.sha, context: name, state: 'pending', target_url: pr.html_url,
       description: 'Awaiting a collaborator to run /run-npu-ci',
@@ -199,7 +200,7 @@ async function getReadyPullRequest(github, repo, pull_number, defaultBranch) {
 }
 
 async function dispatchFromComment({ github, context }) {
-  const match = context.payload.comment.body.trim().match(/^\/run-npu-ci(?:\s+(quick|full|auto))?$/);
+  const match = context.payload.comment.body.trim().match(/^\/run-npu-ci(?:\s+(auto))?$/);
   if (!match) return;
 
   const { actor, issue, repo } = context;
@@ -208,7 +209,7 @@ async function dispatchFromComment({ github, context }) {
   await getReadyPullRequest(github, repo, issue.number, data.default_branch);
   await github.rest.actions.createWorkflowDispatch({
     ...repo, workflow_id: 'npu-ci.yml', ref: data.default_branch,
-    inputs: { pr_number: String(issue.number), ci_mode: match[1] === 'auto' ? 'auto' : 'direct', requested_by: actor },
+    inputs: { pr_number: String(issue.number), ci_mode: match[1] || 'default', requested_by: actor },
   });
 }
 
@@ -242,7 +243,7 @@ async function prepare({ github, context, core, env }) {
 }
 
 function requireDailyMode(env) {
-  if (env.CI_MODE !== 'direct') throw new Error('DeepEP Nightly CI supports only direct');
+  if (env.CI_MODE !== 'default') throw new Error('DeepEP Nightly CI runs only the default suite');
 }
 
 async function prepareDaily({ github, context, env }) {
@@ -318,7 +319,7 @@ async function summarizeRun({ core, env, title, checkRevision }) {
     state = 'success';
     description = report.mode === 'auto'
       ? `Auto HT EP${report.world}: package, dispatch and combine passed`
-      : `Direct EP${report.world}: package, Mesh PCIe, Global Clos and MegaMoE passed`;
+      : `Default suite EP${report.world}: package, Mesh PCIe, Global Clos and MegaMoE passed`;
   } catch (error) {
     description = error.message;
     core.setFailed(description);

@@ -83,6 +83,7 @@ class DirectTests(unittest.TestCase):
                     self.assertEqual(report["rank"], 1)
                     self.assertEqual(report["world_size"], 4)
                     self.assertEqual(report["tokens"], 32)
+                    self.assertEqual(report["hidden"], 7168)
                     self.assertEqual(report["machine_type"], machine)
                     self.assertEqual(report["transport"], transport)
                     self.assertEqual(report["selection_source"], source)

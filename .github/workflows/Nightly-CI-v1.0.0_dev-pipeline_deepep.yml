@@ -8,14 +8,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: deepep-daily-direct
+  group: deepep-daily-default
   cancel-in-progress: false
 
 env:
   CI_HEAD_SHA: ${{ github.sha }}
   CI_BASE_SHA: ${{ github.sha }}
   CI_TRUSTED_SHA: ${{ github.workflow_sha }}
-  CI_MODE: direct
+  CI_MODE: default
   CI_PR: ''
 
 jobs:
@@ -34,7 +34,7 @@ jobs:
           script: |
             await require('./ci/github.cjs').prepareDaily({ github, context, env: process.env });
 
-  direct:
+  a5:
     needs: prepare
     runs-on: linux-amd64-a5-4
     container:
@@ -61,20 +61,20 @@ jobs:
         env:
           REPORTS: deepep-${{ github.run_id }}-${{ github.run_attempt }}
         with:
-          name: deepep-${{ github.run_id }}-${{ github.run_attempt }}-direct
+          name: deepep-${{ github.run_id }}-${{ github.run_attempt }}-default
           path: |
             ${{ env.REPORTS }}/result.json
             ${{ env.REPORTS }}/*.log
             ${{ env.REPORTS }}/package/validation.json
             ${{ env.REPORTS }}/package/*tests.xml
             ${{ env.REPORTS }}/package/dist/*
-            ${{ env.REPORTS }}/direct/**/*.json
+            ${{ env.REPORTS }}/default/**/*.json
             ${{ env.REPORTS }}/megamoe/**/*.json
           if-no-files-found: error
           retention-days: 7
 
   summarize:
-    needs: [prepare, direct]
+    needs: [prepare, a5]
     if: always() && needs.prepare.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -90,12 +90,12 @@ jobs:
         id: reports
         continue-on-error: true
         with:
-          name: deepep-${{ github.run_id }}-${{ github.run_attempt }}-direct
+          name: deepep-${{ github.run_id }}-${{ github.run_attempt }}-default
           path: reports
       - name: Validate results
         uses: actions/github-script@v8
         env:
-          CI_A5_RESULT: ${{ needs.direct.result }}
+          CI_A5_RESULT: ${{ needs.a5.result }}
           CI_DOWNLOAD_RESULT: ${{ steps.reports.outcome }}
         with:
           script: |
