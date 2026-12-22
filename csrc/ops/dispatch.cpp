@@ -51,6 +51,41 @@ uint8_t* pointer(py::handle tensor, const Shape& shape, const char* dtype, int d
     }
     return reinterpret_cast<uint8_t*>(obj.attr("data_ptr")().cast<uintptr_t>());
 }
+void ensure_dispatch_controls(Session& session, const ascend_deepep::DispatchTiling& t,
+                              uint8_t* workspace, uint8_t* weights, aclrtStream stream)
+{
+    const Session::DispatchControlLayout controls{t.sync,
+                                                  t.inbox,
+                                                  t.inbox_stride,
+                                                  t.peer_book,
+                                                  t.done,
+                                                  t.weight_inbox,
+                                                  t.weight_inbox_stride,
+                                                  t.world,
+                                                  t.fp8,
+                                                  uint64_t(weights != nullptr)};
+    if (!session.dispatch_controls_match(controls)) {
+        // Cold start / shape switch / Notify or LL reuse. No sender can run
+        // until every receiver has completed this initialization.
+        notify_dispatch_barrier_kernel_do(stream, 64U, session.instance_id());
+        session.invalidate_dispatch_controls();
+        auto clear = [&](uint64_t offset, uint64_t bytes) {
+            if (offset > session.capacity() / 2U || bytes > session.capacity() / 2U - offset)
+                throw std::invalid_argument("Dispatch controls exceed workspace");
+            if (aclrtMemsetAsync(workspace + offset, bytes, 0, bytes, stream) != 0)
+                throw std::runtime_error("Cannot initialize dispatch controls");
+        };
+        clear(t.sync, uint64_t(t.world) * 49152U + 65536U);
+        clear(t.peer_book, uint64_t(t.world) * 512U);
+        clear(t.done, uint64_t(t.world) * ascend_deepep::kDispatchCompletionLanes * 512U);
+        for (uint32_t peer = 0; peer < t.world; ++peer) {
+            if (t.fp8) clear(t.inbox + uint64_t(peer) * t.inbox_stride, t.inbox_stride);
+            if (weights) clear(t.weight_inbox + uint64_t(peer) * t.weight_inbox_stride, t.weight_inbox_stride);
+        }
+        notify_dispatch_barrier_kernel_do(stream, 64U, session.instance_id());
+        session.remember_dispatch_controls(controls);
+    }
+}
 }  // namespace
 
 void bind_dispatch(py::module_& module)
@@ -169,43 +204,7 @@ void bind_dispatch(py::module_& module)
 #endif
         py::gil_scoped_release release;
         DevicePhaseTiming timing(measure);
-        const Session::DispatchControlLayout controls{t.sync,
-                                                      t.inbox,
-                                                      t.inbox_stride,
-                                                      t.peer_book,
-                                                      t.done,
-                                                      t.weight_inbox,
-                                                      t.weight_inbox_stride,
-                                                      t.world,
-                                                      t.fp8,
-                                                      uint64_t(weights != nullptr)};
-        if (!session.dispatch_controls_match(controls)) {
-            // Cold start / shape switch / Notify or LL reuse. No sender can run
-            // until every receiver has completed this initialization. Initialize
-            // all packet flags, not only headers: untouched heap bytes must never
-            // masquerade as this Session's first generation. Cached calls retain
-            // older generations and skip this untimed full-inbox clear.
-            // This is lazy initialization, not per-call synchronization.
-            if (aclrtSynchronizeStream(stream) != 0) throw std::runtime_error("Dispatch reuse sync failed");
-            session.barrier();
-            session.invalidate_dispatch_controls();
-            auto clear = [&](uint64_t offset, uint64_t bytes) {
-                if (offset > session.capacity() / 2U || bytes > session.capacity() / 2U - offset)
-                    throw std::invalid_argument("Dispatch controls exceed workspace");
-                if (aclrtMemsetAsync(workspace + offset, bytes, 0, bytes, stream) != 0)
-                    throw std::runtime_error("Cannot initialize dispatch controls");
-            };
-            clear(t.sync, uint64_t(t.world) * 49152U + 65536U);
-            clear(t.peer_book, uint64_t(t.world) * 512U);
-            clear(t.done, uint64_t(t.world) * ascend_deepep::kDispatchCompletionLanes * 512U);
-            for (uint32_t peer = 0; peer < t.world; ++peer) {
-                if (t.fp8) clear(t.inbox + uint64_t(peer) * t.inbox_stride, t.inbox_stride);
-                if (weights) clear(t.weight_inbox + uint64_t(peer) * t.weight_inbox_stride, t.weight_inbox_stride);
-            }
-            if (aclrtSynchronizeStream(stream) != 0) throw std::runtime_error("Dispatch control initialization failed");
-            session.barrier();
-            session.remember_dispatch_controls(controls);
-        }
+        ensure_dispatch_controls(session, t, workspace, weights, stream);
         timing.mark(0, stream);
         if (benchmark_entry_barrier) notify_dispatch_barrier_kernel_do(stream, 64U, session.instance_id());
         timing.mark(1, stream);
@@ -221,5 +220,65 @@ void bind_dispatch(py::module_& module)
         timing.mark(3, stream);
         return timing.finish(stream);
     });
+    module.def(
+        "dispatch_fast",
+        [](Session& session, uintptr_t input_ptr, uintptr_t output_ptr, uintptr_t dst_ptr, uintptr_t forward_ptr,
+           uintptr_t counts_ptr, bool with_weights, uintptr_t weights_ptr, uintptr_t out_weights_ptr,
+           uintptr_t scales_ptr, uintptr_t out_scales_ptr, uintptr_t plan_ptr, uint32_t dedup_group_size, int tokens,
+           int topk, int experts, int rows, int local_rows, int hidden, bool fp8, uintptr_t comm_stream_addr,
+           py::object jit_prepared) {
+            if (session.combine_only()) throw std::invalid_argument("Dispatch requires combine_only=False");
+            if (!session.peer_table() || !plan_ptr) throw std::invalid_argument("Dispatch requires a prepared peer table");
+            if (dedup_group_size != 1U && dedup_group_size != 8U)
+                throw std::invalid_argument("Dispatch dedup_group_size must be 1 or 8");
+            auto t = layout(session.rank(), session.world(), tokens, topk, experts, rows, fp8, with_weights, hidden);
+            t.instance_id = session.instance_id();
+            auto* workspace = static_cast<uint8_t*>(session.workspace());
+            if (!session.udma() || t.workspace_bytes > session.capacity() / 2U || !comm_stream_addr ||
+                local_rows < 0 || local_rows > rows || !input_ptr || (local_rows > 0 && !output_ptr) || !dst_ptr ||
+                !forward_ptr || !counts_ptr) {
+                throw std::invalid_argument("Dispatch fast needs valid MTE+URMA session, pointers, stream and rows");
+            }
+            if (with_weights && (!weights_ptr || (local_rows > 0 && !out_weights_ptr))) {
+                throw std::invalid_argument("Dispatch weight pointer is null");
+            }
+            if (fp8 && (!scales_ptr || (local_rows > 0 && !out_scales_ptr))) {
+                throw std::invalid_argument("Dispatch FP8 scale pointer is null");
+            }
+#ifndef DEEPEP_DISPATCH_AOT
+            const auto prepared = jit_prepared.cast<dispatch_jit::Prepared>();
+#else
+            (void)jit_prepared;
+#endif
+            auto config = t;
+            config.dedup_group_size = dedup_group_size;
+            config.input_address = uint64_t(input_ptr);
+            config.output_address = uint64_t(output_ptr);
+            config.output_weights_address = with_weights ? uint64_t(out_weights_ptr) : 0ULL;
+            config.output_scales_address = fp8 ? uint64_t(out_scales_ptr) : 0ULL;
+            config.output_rows = local_rows;
+            config.peer_table = uint64_t(plan_ptr);
+            config.generation = session.next_generation();
+            auto comm_stream = reinterpret_cast<aclrtStream>(comm_stream_addr);
+            auto* destinations = reinterpret_cast<uint8_t*>(dst_ptr);
+            auto* forward = reinterpret_cast<uint8_t*>(forward_ptr);
+            auto* counts = reinterpret_cast<uint8_t*>(counts_ptr);
+            auto* weights = with_weights ? reinterpret_cast<uint8_t*>(weights_ptr) : nullptr;
+            auto* scales = fp8 ? reinterpret_cast<uint8_t*>(scales_ptr) : nullptr;
+            py::gil_scoped_release release;
+            ensure_dispatch_controls(session, t, workspace, weights, comm_stream);
+#ifdef DEEPEP_DISPATCH_AOT
+            dispatch_kernel_do(comm_stream, workspace, destinations, forward, counts, weights, scales,
+                               reinterpret_cast<uint8_t*>(&config));
+#else
+            dispatch_jit::launch(prepared, comm_stream, workspace, destinations, forward, counts, weights, scales,
+                                 config);
+#endif
+        },
+        py::arg("session"), py::arg("input_ptr"), py::arg("output_ptr"), py::arg("dst_ptr"), py::arg("forward_ptr"),
+        py::arg("counts_ptr"), py::arg("with_weights"), py::arg("weights_ptr"), py::arg("out_weights_ptr"),
+        py::arg("scales_ptr"), py::arg("out_scales_ptr"), py::arg("plan_ptr"), py::arg("dedup_group_size"),
+        py::arg("tokens"), py::arg("topk"), py::arg("experts"), py::arg("rows"), py::arg("local_rows"),
+        py::arg("hidden"), py::arg("fp8"), py::arg("comm_stream_addr"), py::arg("jit_prepared") = py::none());
 }
 }  // namespace deepep
