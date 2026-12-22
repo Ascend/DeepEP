@@ -62,7 +62,9 @@ LL 通过同一组 dispatch/combine 方法进入独立 kernel。fresh dispatch �
 
 ## MegaMoE 融合流程
 
-MegaMoE 将 Dispatch、GMM1、SwiGLU、GMM2 和 Combine 融合到一次前向调用中。量化推理使用 `fp8_fp4_mega_moe()`，BF16 推理与训练使用 `bf16_mega_moe()`。两者共用 `SymmBuffer`、Host 扩展和 SHMEM 运行时。MegaMoE 的缓冲容量与初始化约束见[模块 README](../experiments/megamoe/README.md)。
+MegaMoE 将 Dispatch、GMM1、SwiGLU、GMM2 和 Combine 融合到一次前向调用中。W4A8、W8A8 使用 `fp8_fp4_mega_moe()`，BF16 推理与训练使用 `bf16_mega_moe()`，这些路径使用 SHMEM。原生 EP64 A4W4 使用 `fp4_fp4_mega_moe()`，由 HCCL 注册缓冲区并通过 CTP 通道跨机回传。各入口共用 `SymmBuffer` 接口，创建时选择计算精度和对应资源。MegaMoE 的缓冲容量与初始化约束见[模块 README](../experiments/megamoe/README.md)。
+
+[EP64 层间切换](../experiments/megamoe/README.md#mixed-ll)用一个 `SymmBuffer.mixed_ll()` 管理三个常驻视图。两条 FP8 激活路径复用同一 SHMEM 会话，各自保留独立分区和路由计数。A4W4 单独注册 HCCL 窗口。所有提交在同一工作流上串行执行，切层时沿用已有通信资源，最后由持有者统一释放。
 
 BF16 推理在源 rank 归并时乘路由权重。训练在 GMM2 前乘权，并通过 PyTorch autograd 计算输入、路由权重和专家权重的梯度。每次训练前向独立持有反向所需状态，Plan 可跨调用复用临时 workspace。两种乘权方式和保存配置见 [BF16 接口](../experiments/megamoe/README.md#bf16-接口)。
 

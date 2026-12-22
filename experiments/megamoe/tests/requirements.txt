@@ -2,4 +2,3 @@
 # Modified by SimpleBright_Man 2026
 
 -r ../../../requirements-dev.txt
-numpy==1.26.4

@@ -10,6 +10,7 @@ namespace MegaMoeImpl {
 // Gather the source-major wire table into the expert-major prefix input.
 // Every count includes its own epoch; padded experts must never participate.
 // A snapshot with any stale word is rejected, even when the last word arrived first.
+template <bool Wide>
 __simd_vf__ inline void CheckTransposeExpertCountsVF(__ubuf__ uint32_t* sourceCounts, __ubuf__ uint32_t* expertCounts,
                                                      __ubuf__ uint32_t* staleCount, uint32_t worldSize,
                                                      uint32_t expertCount, uint32_t sourceStride,
@@ -18,7 +19,9 @@ __simd_vf__ inline void CheckTransposeExpertCountsVF(__ubuf__ uint32_t* sourceCo
     constexpr uint32_t LANES = AscendC::GetVecLen() / sizeof(uint32_t);
     auto full = AscendC::Reg::CreateMask<uint32_t, AscendC::Reg::MaskPattern::ALL>();
     AscendC::Reg::RegTensor<uint32_t> values, epochs, lowMask, one, staleLanes, total;
-    AscendC::Reg::RegTensor<int32_t> indices;
+    AscendC::Reg::RegTensor<int32_t> laneOffsets, indices;
+    AscendC::Reg::Arange(laneOffsets, int32_t{0});
+    AscendC::Reg::Muls(laneOffsets, laneOffsets, static_cast<int32_t>(sourceStride), full);
     AscendC::Reg::Duplicate(lowMask, 0x00FFFFFFU, full);
     AscendC::Reg::Duplicate(one, 1U, full);
     AscendC::Reg::Duplicate(staleLanes, 0U, full);
@@ -30,9 +33,7 @@ __simd_vf__ inline void CheckTransposeExpertCountsVF(__ubuf__ uint32_t* sourceCo
             count = count < LANES ? count : LANES;
             uint32_t remaining = count;
             auto active = AscendC::Reg::UpdateMask<uint32_t>(remaining);
-            AscendC::Reg::Arange(indices, static_cast<int32_t>(source));
-            AscendC::Reg::Muls(indices, indices, static_cast<int32_t>(sourceStride), full);
-            AscendC::Reg::Adds(indices, indices, static_cast<int32_t>(expert), full);
+            AscendC::Reg::Adds(indices, laneOffsets, static_cast<int32_t>(source * sourceStride + expert), full);
             AscendC::Reg::Gather(values, sourceCounts, reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(indices),
                                  active);
             AscendC::Reg::ShiftRights(epochs, values, static_cast<int16_t>(24), active);
@@ -40,6 +41,21 @@ __simd_vf__ inline void CheckTransposeExpertCountsVF(__ubuf__ uint32_t* sourceCo
             AscendC::Reg::Compares<uint32_t, AscendC::CMPMODE::NE>(stale, epochs, expectedEpoch, active);
             AscendC::Reg::Add<uint32_t, AscendC::Reg::MaskMergeMode::MERGING>(staleLanes, staleLanes, one, stale);
             AscendC::Reg::And(values, values, lowMask, active);
+            if constexpr (Wide) {
+                // A partial EP64 record cannot authorize a route. Check the
+                // second epoch even for empty or separately transferred lists.
+                AscendC::Reg::RegTensor<uint32_t> second, size;
+                AscendC::Reg::Gather(second, sourceCounts + 8U,
+                                     reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(indices), active);
+                AscendC::Reg::ShiftRights(epochs, second, static_cast<int16_t>(24), active);
+                AscendC::Reg::Compares<uint32_t, AscendC::CMPMODE::NE>(stale, epochs, expectedEpoch, active);
+                AscendC::Reg::Add<uint32_t, AscendC::Reg::MaskMergeMode::MERGING>(staleLanes, staleLanes, one, stale);
+                AscendC::Reg::MaskReg inlined;
+                AscendC::Reg::Compares<uint32_t, AscendC::CMPMODE::GE>(inlined, values, 0x200000U, active);
+                AscendC::Reg::ShiftRights(size, values, static_cast<int16_t>(22), active);
+                AscendC::Reg::Add(size, size, one, active);
+                AscendC::Reg::Select(values, size, values, inlined);
+            }
             AscendC::Reg::StoreUnAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(dst, values, packedStore,
                                                                                               count);
         }

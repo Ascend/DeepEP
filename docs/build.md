@@ -143,6 +143,8 @@ MegaMoE 的构建和多机测试入口位于 `experiments/megamoe/scripts/`，
 命令、依赖和环境配置见 [MegaMoE 使用说明](../experiments/megamoe/README.md#2-编译安装)。
 Ascend950 的 W4A8、W8A8 和 BF16 前反向统一通过 `DEEPEP_BUILD_MEGAMOE=ON` 构建。
 使用根仓锁定的 CATLASS/SHMEM、兼容的 PyTorch/torch_npu，并通过 wheel 安装。
+启用 MegaMoE 后，构建系统检测 `hccl/hccl_rank_graph.h`、`libhccl.so` 和 `libhccl_fwk.so`。三者齐全时会编译 EP64 原生 A4W4 入口。若配置日志显示 `MegaMoE EP64 A4W4 disabled`，其他入口仍可构建。在安装环境中运行 `python -c "import torch, torch_npu, deep_ep_experimental.megamoe._C as ext; print(hasattr(ext, 'll_a4_forward'))"` 检查绑定是否存在。网络和输入要求见 [Flash EP64 回归](../experiments/megamoe/README.md#flash-ep64)。
+
 BF16 的调用方式见 [MegaMoE BF16 推理与训练](../experiments/megamoe/README.md#bf16前向与训练)。
 EpGmmFused 通过 `DEEPEP_BUILD_EP_GMM_FUSED=ON` 构建 AllToAllV → GMM 和 GMM → AllToAllV，
 需要单独准备 CatCCOS、其 CATLASS 依赖及 SHMEM SDK，见 [EpGmmFused 使用说明](../experiments/ep_gmm_fused/README.md#构建)。

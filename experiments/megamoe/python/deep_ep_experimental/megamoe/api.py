@@ -102,6 +102,48 @@ class SymmBuffer:
     Differentiable BF16 forwards retain independent states for their backwards.
     """
 
+    _mixed_view = False
+    _heap_offset = 0
+
+    @staticmethod
+    def mixed_ll(
+        group: ProcessGroup | StoreGroup,
+        num_experts: int,
+        num_max_tokens_per_rank: int,
+        num_topk: int,
+        hidden: int,
+        intermediate_hidden: int,
+        num_shared_experts: int = 1,
+        *,
+        ranks_per_node: int = 8,
+        timeout: int = 120,
+        a8w4_route_weight_before_quant: bool = False,
+    ):
+        """Create resident .a8w4, .a4w4 and .a8w8 buffers for serial EP64 inference.
+
+        Use the same layer order and batch sizes on all ranks. The W4 layers
+        have one FP8 shared expert; A8W8 has none. Prepare on the owner and
+        call owner.destroy() before tearing down the HCCL process group.
+        """
+        from .mixed_ll import MixedLL
+
+        return MixedLL(
+            group,
+            num_experts,
+            num_max_tokens_per_rank,
+            num_topk,
+            hidden,
+            intermediate_hidden,
+            num_shared_experts,
+            ranks_per_node,
+            timeout,
+            a8w4_route_weight_before_quant,
+        )
+
+    @property
+    def _a4_runtime(self):
+        return self._runtime
+
     def __init__(
         self,
         group: ProcessGroup | StoreGroup,
@@ -131,10 +173,12 @@ class SymmBuffer:
             raise TypeError("Pass a StoreGroup or an initialized ProcessGroup explicitly")
         size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
         bf16 = mma_type == "bf16xbf16"
+        native_a4 = mma_type == "fp4xfp4"
         session_backend = "mte"
         mte_capable = True
         urma_capable = False
         urma_clos = False
+        flash_peer_combine = False
         error = None
         try:
             integer("num_experts", num_experts, 1, 2048 if bf16 else 16384)
@@ -146,13 +190,35 @@ class SymmBuffer:
             integer("world_size", size, 2, 1024 if bf16 else 128)
             integer("ranks_per_node", ranks_per_node, 0, size)
             integer("timeout", timeout, 1, 3600 if bf16 else 300)
-            if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
-                raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8 or bf16xbf16 is supported")
+            if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp4xfp4", "fp8xfp8", "bf16xbf16"}:
+                raise ValueError("Only SwiGLU with fp8xfp4, fp4xfp4, fp8xfp8 or bf16xbf16 is supported")
             if bf16:
                 if hidden % 256 or intermediate_hidden % 256:
                     raise ValueError("hidden must be divisible by 256; intermediate_hidden by 256")
+            elif native_a4:
+                if (
+                    size != 64
+                    or ranks_per_node not in (0, 8)
+                    or num_experts not in (384, 448)
+                    or (hidden, intermediate_hidden, num_topk, num_shared_experts) != (5120, 2304, 6, 1)
+                    or num_max_tokens_per_rank > 1024
+                    or variable_token_counts
+                    or not route_weight_before_quant
+                ):
+                    raise ValueError(
+                        "Native A4W4 requires fixed EP64 Flash E384/448 S1, capacity <=1024, and pre-quant routing"
+                    )
+                if not dist.is_initialized() or not hasattr(_extension(), "ll_a4_forward"):
+                    raise RuntimeError("Native A4W4 requires an initialized HCCL group and an EP64 LL-enabled wheel")
+                session_backend = "ll_a4w4"
+                mte_capable = False
             else:
-                from .backend import mte_config_supported, select_session_backend, urma_config_supported
+                from .backend import (
+                    mte_config_supported,
+                    select_session_backend,
+                    urma_config_supported,
+                    use_flash_peer_combine,
+                )
 
                 ext_probe = _extension()
                 mte_capable = mte_config_supported(
@@ -193,6 +259,18 @@ class SymmBuffer:
                     num_shared_experts,
                 )
                 urma_capable = session_backend == "urma"
+                # Keep the MTE plan, workspace and symmetric offsets. Only the
+                # SHMEM session needs a dedicated UDMA queue per destination.
+                flash_peer_combine = session_backend == "mte" and use_flash_peer_combine(
+                    size,
+                    num_experts,
+                    num_topk,
+                    hidden,
+                    intermediate_hidden,
+                    mma_type,
+                    num_shared_experts,
+                    variable_token_counts,
+                )
                 if urma_capable:
                     import os
 
@@ -200,14 +278,14 @@ class SymmBuffer:
                     if raw_urma_clos not in ("", "0", "1"):
                         raise ValueError("DEEPEP_MEGAMOE_URMA_CLOS must be 0 or 1")
                     urma_clos = raw_urma_clos == "1"
-            if mma_type != "fp8xfp4" and num_shared_experts:
-                raise ValueError("Shared experts currently require FP8xFP4 weights")
+            if mma_type not in ("fp8xfp4", "fp4xfp4") and num_shared_experts:
+                raise ValueError("Shared experts require FP8xFP4 or FP4xFP4 routed projections")
             if type(route_weight_before_quant) is not bool or type(variable_token_counts) is not bool:
                 raise TypeError("route_weight_before_quant and variable_token_counts must be bool")
             if variable_token_counts and mma_type != "fp8xfp4":
                 raise ValueError("Variable token counts require FP8xFP4")
-            if route_weight_before_quant and (mma_type != "fp8xfp4" or num_topk > 8):
-                raise ValueError("Pre-quantization route weighting requires FP8xFP4 with TopK <= 8")
+            if route_weight_before_quant and (mma_type not in ("fp8xfp4", "fp4xfp4") or num_topk > 8):
+                raise ValueError("Pre-quantization route weighting requires W4 with TopK <= 8")
             if num_experts % size or num_experts // size > (32 if bf16 else 128):
                 raise ValueError(f"Experts must divide EP, with at most {32 if bf16 else 128} local experts")
             if (
@@ -249,9 +327,12 @@ class SymmBuffer:
             save_dispatched_x,
             route_weight_before_quant,
             variable_token_counts,
+            flash_peer_combine,
             session_backend,
             urma_clos,
         )
+        if self._mixed_view:
+            config += ("mixed_ll",)
         collective_check(group, "configuration", error, config)
         ext = _extension()
         mte_symm_bytes = 0
@@ -323,6 +404,7 @@ class SymmBuffer:
         self._mte_max_tokens = mte_max_tokens
         self._urma_capable = urma_capable
         self._urma_clos = urma_clos
+        self._flash_peer_combine = flash_peer_combine
         self._mte_symm_bytes = mte_symm_bytes
         self._urma_symm_bytes = urma_symm_bytes
         self.group, self.num_experts = group, num_experts
@@ -339,6 +421,13 @@ class SymmBuffer:
         self._plan_key = None
         self._graph_plans = {}
         self.x = self.x_sf = self.topk_idx = self.topk_weights = None
+        if native_a4:
+            if self._mixed_view:
+                return  # The owner registers the window on its shared stream.
+            from .native_a4 import NativeA4Runtime
+
+            self._runtime = NativeA4Runtime(self, ext)
+            return
         error = None
         try:
             self.allocate_inputs()
@@ -366,9 +455,11 @@ class SymmBuffer:
             error = str(failure)
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
         collective_check(group, "input allocation", error)
+        if self._mixed_view:
+            return  # Allocate SHMEM only after both partition sizes are known.
         runtime_kwargs = dict(bf16=bf16, debug_collectives=debug_collectives)
-        if session_backend != "mte":
-            runtime_kwargs["backend"] = session_backend
+        if flash_peer_combine or session_backend == "urma":
+            runtime_kwargs["backend"] = "urma"
         self._runtime = _MegaRuntime(group, capacity, timeout, **runtime_kwargs)
         if bf16:
             self._runtime.barrier()
@@ -416,7 +507,7 @@ class SymmBuffer:
             from ._bf16 import prepare_plan, validate_buffer_inputs
 
             validate_buffer_inputs(self, bs)
-            return prepare_plan(self, bs, limit, save_type)
+            return prepare_plan(self, bs, "swiglu", limit, 0.0, save_type)
         if capturing is None:
             capturing = self._stream_is_capturing()
         if call_backend is None:
@@ -492,8 +583,8 @@ class SymmBuffer:
                 symm_bytes = self._urma_symm_bytes
                 plan_max_tokens = self.num_max_tokens_per_rank
             else:
-                symm_addr = base_address
-                symm_bytes = self._mte_symm_bytes if self._urma_capable else runtime.native.capacity
+                symm_addr = base_address + self._heap_offset
+                symm_bytes = self._mte_symm_bytes if self._mixed_view or self._urma_capable else runtime.native.capacity
                 plan_max_tokens = min(
                     self.num_max_tokens_per_rank, getattr(self, "_mte_max_tokens", self.num_max_tokens_per_rank)
                 )
@@ -555,10 +646,16 @@ class SymmBuffer:
                 integer("BS", bs, 1, self.num_max_tokens_per_rank)
             except Exception as failure:
                 error = str(failure)
-            collective_check(self.group, "prepare", error, None if self.variable_token_counts else bs)
+            signature = (self.mma_type, bs) if self._mixed_view else bs
+            collective_check(self.group, "prepare", error, None if self.variable_token_counts else signature)
             try:
                 runtime = self._runtime
-                if self.mma_type == "bf16xbf16":
+                if self.mma_type == "fp4xfp4":
+                    # The native kernel accepts the batch size at launch. Its
+                    # projection and window geometry are fixed at construction.
+                    self._a4_runtime.validate_views(self)
+                    self._plan_bs = bs
+                elif self.mma_type == "bf16xbf16":
                     runtime.use_bf16_caller_stream()
                     self._prepare(bs)
                 else:
@@ -619,10 +716,14 @@ class SymmBuffer:
 
     @property
     def symmetric_buffer_bytes(self) -> int:
-        return self._runtime.native.capacity
+        if self.mma_type == "fp4xfp4":
+            return self._a4_runtime.capacity
+        return self._mte_symm_bytes if self._mixed_view else self._runtime.native.capacity
 
     @property
     def last_launched_backend(self) -> str:
+        if self.mma_type == "fp4xfp4":
+            return self._a4_runtime.last_launched_backend
         if self._plan is None or not hasattr(self._plan, "last_launched_backend"):
             return ""
         return self._plan.last_launched_backend
@@ -677,6 +778,10 @@ class SymmBuffer:
 
             self._runtime.ensure_alive()
             integer("BS", bs, 1, self.num_max_tokens_per_rank)
+            if self.mma_type == "fp4xfp4":
+                if x is not None:
+                    raise ValueError("Populate both FP4 and FP8 input views for A4W4")
+                self._a4_runtime.validate_views(self)
             for name, tensor, dtype, shape in (
                 ("topk_idx", self.topk_idx, torch.int32, (self.num_max_tokens_per_rank, self.num_topk)),
                 ("topk_weights", self.topk_weights, torch.float32, (self.num_max_tokens_per_rank, self.num_topk)),
@@ -708,39 +813,51 @@ class SymmBuffer:
             )
         except Exception as failure:
             error = str(failure)
-        collective_check(
-            self.group, "input preflight", error, (None if self.variable_token_counts else bs, x is not None)
-        )
+        signature = (None if self.variable_token_counts else bs, x is not None)
+        if self._mixed_view:
+            signature += (self.mma_type,)
+        collective_check(self.group, "input preflight", error, signature)
 
     def _check_ready(self):
         self._runtime.ensure_alive()
 
     def destroy(self):
         with self._lock:
-            seen = set()
-            plans = []
-            if self._plan is not None:
-                plans.append(self._plan)
-            if hasattr(self, "_plans_by_key"):
-                plans.extend(self._plans_by_key.values())
-            if hasattr(self, "_graph_plans"):
-                plans.extend(self._graph_plans.values())
-            for p in plans:
-                if id(p) not in seen:
-                    seen.add(id(p))
-                    if hasattr(p, "release_urma_channels"):
-                        p.release_urma_channels()
-            self._plan = self._plan_bs = self._plan_key = None
-            if hasattr(self, "_plans_by_key"):
-                self._plans_by_key.clear()
-            if hasattr(self, "_retained_replay_bs"):
-                self._retained_replay_bs.clear()
-            if hasattr(self, "_graph_plans"):
-                self._graph_plans.clear()
+            plans = self._release_plans()
             self._runtime.close()
-            self._shared_workspace = None
-            self._mte_context = None
-            self.x = self.x_sf = self.topk_idx = self.topk_weights = None
+            # Keep the workspace and context references until the stream drains.
+            del plans
+            self._clear_inputs()
+
+    def _release_plans(self):
+        seen = set()
+        plans = []
+        if self._plan is not None:
+            plans.append(self._plan)
+        if hasattr(self, "_plans_by_key"):
+            plans.extend(self._plans_by_key.values())
+        if hasattr(self, "_graph_plans"):
+            plans.extend(self._graph_plans.values())
+        for p in plans:
+            if id(p) not in seen:
+                seen.add(id(p))
+                if hasattr(p, "release_urma_channels"):
+                    p.release_urma_channels()
+        self._plan = self._plan_bs = self._plan_key = None
+        if hasattr(self, "_plans_by_key"):
+            self._plans_by_key.clear()
+        if hasattr(self, "_retained_replay_bs"):
+            self._retained_replay_bs.clear()
+        if hasattr(self, "_graph_plans"):
+            self._graph_plans.clear()
+        return plans
+
+    def _clear_inputs(self):
+        if getattr(self, "mma_type", None) == "fp4xfp4":
+            self.x_fp4 = self.x_fp4_sf = None
+        self._shared_workspace = None
+        self._mte_context = None
+        self.x = self.x_sf = self.topk_idx = self.topk_weights = None
 
     def __del__(self):
         warn_unclosed(self)
@@ -928,8 +1045,15 @@ def transform_weights_for_mega_moe(
 
     if activation != "swiglu":
         raise NotImplementedError("Only SwiGLU is supported")
+    if layout == "a4w4_nd":
+        from .native_a4 import prepare_projection
+
+        return (
+            prepare_projection(_pair(l1_weights, "l1_weights"), shared, True),
+            prepare_projection(_pair(l2_weights, "l2_weights"), shared, False),
+        )
     if layout not in ("auto", "tiled", "legacy") or type(keep_planar) is not bool:
-        raise ValueError("layout must be auto, tiled or legacy and keep_planar must be bool")
+        raise ValueError("layout must be auto, tiled, legacy or a4w4_nd and keep_planar must be bool")
     integer("legacy_batch_size", legacy_batch_size, 1, 65536)
     from .weights import _expert_group, prepare_weights_for_mega_moe
 
@@ -1105,6 +1229,26 @@ def mega_moe(
     )
 
 
+def _prefer_prepacked_pro(b, bs, l1, l2, fused, replay_active, activation_clamp):
+    """Only reuse existing MTE layouts. Never repack weights on the forward path."""
+    return (
+        0 < bs <= 256
+        and b.hidden == 7168
+        and b.intermediate_hidden == 3072
+        and b.num_topk == 6
+        and b.num_shared_experts == 0
+        and not b.variable_token_counts
+        and not b.route_weight_before_quant
+        and not replay_active
+        and activation_clamp is None
+        and b.group.size() == 64
+        and getattr(l1, "_allow_legacy_fallback", False)
+        and getattr(l2, "_allow_legacy_fallback", False)
+        and (l1._legacy_layouts or {}).get(fused) is not None
+        and (l2._legacy_layouts or {}).get(None) is not None
+    )
+
+
 def _run(
     x,
     topk_idx,
@@ -1137,6 +1281,8 @@ def _run(
     from .weights import WeightHandle
 
     b = sym_buffer
+    if b.mma_type == "fp4xfp4":
+        raise ValueError("Use fp4_fp4_mega_moe with an fp4xfp4 buffer")
     data, scales = _pair(x, "x") if isinstance(x, tuple) else (x, None)
     real_torch = hasattr(torch, "Tensor") and isinstance(getattr(torch, "Tensor", None), type)
     if (
@@ -1303,6 +1449,8 @@ def _run(
         import torch_npu
 
         sw1, sw2 = shared[:2]
+        if b._mixed_view and sw1.dtype != torch.float8_e4m3fn:
+            raise ValueError("Mixed A8W4 requires an FP8 shared expert")
         if sw1.dtype != sw2.dtype:
             raise TypeError("Shared L1 and L2 weights must use the same dtype")
         if real_torch and sw1.dtype == torch.bfloat16:
@@ -1347,6 +1495,8 @@ def _run(
         runtime.ensure_alive()
         caller = npu_api().current_stream(runtime.device)
         capturing = b._stream_is_capturing()
+        if b._mixed_view and capturing:
+            raise RuntimeError("Mixed precision layers require eager execution")
         runtime.stream.wait_stream(caller)
         # 同一 owner 的调用串行进入专属流，禁止不同流覆盖仍在使用的对称空间。
         with npu_api().stream(runtime.stream):
@@ -1386,6 +1536,15 @@ def _run(
             else:
                 native_args = ()
                 optimized = getattr(b._plan, "optimized_available", False)
+                if (
+                    optimized
+                    and tiled
+                    and routed_owner is None
+                    and _prefer_prepacked_pro(
+                        b, data.shape[0], l1_weights, l2_weights, fused, replay_active, activation_clamp
+                    )
+                ):
+                    optimized = False
                 if activation_clamp is not None and not optimized:
                     raise ValueError("Activation clamp requires an optimized MegaMoE plan")
                 if (
@@ -1452,6 +1611,41 @@ def _run(
         for tensor in result:
             tensor.record_stream(caller)
         return result
+
+
+def fp4_fp4_mega_moe(
+    y: Tensor,
+    l1_weights: WeightPair,
+    l2_weights: WeightPair,
+    sym_buffer: SymmBuffer,
+    shared_l1_weights: WeightPair,
+    shared_l2_weights: WeightPair,
+    cumulative_local_expert_recv_stats: Tensor | None = None,
+    *,
+    activation_clamp: float = 10.0,
+) -> None:
+    """Run both routed projections in MXFP4 and the shared expert in MXFP8.
+
+    Fill x_fp4/x_fp4_sf and x/x_sf from the same input before calling.
+    Use layout="a4w4_nd" to prepare both routed and shared weights.
+    """
+    if not isinstance(sym_buffer, SymmBuffer) or sym_buffer.mma_type != "fp4xfp4":
+        raise ValueError("Native A4W4 requires an fp4xfp4 SymmBuffer")
+    if (
+        isinstance(activation_clamp, bool)
+        or not isinstance(activation_clamp, numbers.Real)
+        or not 0 < activation_clamp <= 3.4028234663852886e38
+    ):
+        raise ValueError("A4W4 requires a finite positive FP32 clamp")
+    with sym_buffer._lock:
+        sym_buffer._runtime.ensure_alive()
+        sym_buffer._a4_runtime.launch(
+            sym_buffer,
+            (l1_weights, l2_weights, shared_l1_weights, shared_l2_weights),
+            y,
+            cumulative_local_expert_recv_stats,
+            float(activation_clamp),
+        )
 
 
 def fp8_fp4_mega_moe(

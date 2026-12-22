@@ -1,6 +1,10 @@
 // Copyright (c) 2026, Lu Lu
 // Modified by SimpleBright_Man 2026
 
+// Resolve the CANN declarations before torch_npu's HCCL compatibility header.
+#ifdef DEEPEP_MEGAMOE_LL_A4
+#include <hccl/hccl.h>
+#endif
 #include <torch/extension.h>
 #include "plan.hpp"
 #include "plan_urma.hpp"
@@ -10,6 +14,10 @@
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_constants.hpp"
 
+#ifdef DEEPEP_MEGAMOE_LL_A4
+#include "ll_binding.hpp"
+#endif
+
 namespace py = pybind11;
 
 PYBIND11_MODULE(_C, module)
@@ -17,6 +25,14 @@ PYBIND11_MODULE(_C, module)
     module.attr("api_protocol") = 9;
     module.attr("quantized_enabled") = true;
     module.attr("jit_enabled") = true;
+#ifdef DEEPEP_MEGAMOE_LL_A4
+    deepep::megamoe::bind_ll_transport(module);
+    module.def("ll_a4_forward", &deepep::megamoe::ll_a4_forward, py::arg("transport"), py::arg("bs"),
+               py::arg("weights"), py::arg("out"), py::arg("counts"), py::arg("timer"), py::arg("clamp"));
+#ifdef DEEPEP_MEGAMOE_TIMER
+    module.attr("ll_a4_timer_numel") = HtPipelineTiming::TOTAL_BUFFER_SIZE;
+#endif
+#endif
     module.def("init_megamoe_jit", &deepep::megamoe::init_mega_moe_jit, py::arg("package_root"),
                py::arg("ascend_home") = "");
     using deepep::megamoe::Plan;
@@ -59,6 +75,7 @@ PYBIND11_MODULE(_C, module)
         .def("prepare_local_compute", &Plan::prepare_local_compute, py::arg("data"), py::arg("scales"),
              py::arg("counts"))
         .def("local_compute_output", &Plan::local_compute_output)
+        .def_property_readonly("flash_ep64", &Plan::flash_ep64)
         .def_property_readonly("optimized_available", &Plan::optimized_available)
         .def_property_readonly("workspace_bytes", &Plan::workspace_bytes)
         .def_property_readonly("workspace_tensor", &Plan::workspace_tensor)
