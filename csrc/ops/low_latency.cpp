@@ -640,13 +640,12 @@ void bind_low_latency(py::module_& module)
         args.destinationIndex = get("destination_index", {c, 3}, "int32");
         args.sendCounts = get("send_counts", {e}, "int32");
         args.yOut = get("output", {b, h}, dtype.c_str());
+        args.expertScales = get("source_weights", {capacity, k}, "float32");
         uint8_t* lengths = nullptr;
         if (ep16) {
             args.relayReadIndex = get("raw_ids", {b, k}, "int64");
-            args.expertScales = get("raw_weights", {b, k}, "float32");
             lengths = get("num_tokens_per_rank", {16}, "int32");
         } else {
-            args.expertScales = get("source_weights", {capacity, k}, "float32");
             args.tokenType = get("token_type", {c}, "int32");
             args.relayReadIndex = get("relay_read_index", {c, k, 2}, "int32");
             args.sourceMask = get("source_mask", {capacity}, "int32");

@@ -16,6 +16,7 @@
 #include <c_api/reg_compute/compute/reg_permute_sel.h>
 #include <c_api/reg_compute/compute/reg_reduce.h>
 #include <c_api/reg_compute/gather/ub_gather.h>
+#include <c_api/reg_compute/load/loadalign.h>
 #include <c_api/reg_compute/scatter/ub_scatter.h>
 #include <c_api/reg_compute/store/storealign.h>
 

@@ -225,8 +225,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
 #ifdef DEEPEP_LL_RDMA
         if (cross_host_roce) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, ll_rdma_qps_), "ROCE QP configuration");
 #endif
-<<<<<<< HEAD
-        if (ep16_pair8_urma) {
+        if (ep16_combine) {
             // EP16 Dispatch and Combine share the 24-QP layout for the
             // same-device URMA transport. Each physical SQ has one writer.
             constexpr uint32_t kEp16QpCount = 24U;
@@ -236,13 +235,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
             }
             check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, kEp16QpCount),
                   "aclshmemx_set_qp_num(EP16 URMA)");
-=======
-        if (ep16_combine) {
-            // Keep QP 0 reserved. Each RoCE peer has four independent writers.
-            if (ll_rdma_) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, 5U), "EP16 Combine RoCE QPs");
-            // Shared UDMA queues use 0..3 for Clos, 4 for subtotals and 5..7 for FM.
-            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, 8U), "EP16 Combine UDMA QPs");
->>>>>>> 5876d23 (refactor(ep16): organize Combine by transport and keep its weights on the handle)
+        }
         }
         if (megamoe_roce_) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, options.roce_qps), "MegaMoE RoCE QPs");
         if (options.dedicated_peer_qp) {
@@ -295,13 +288,8 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
             runtime_started = true;
             // Peer-table aggregate packets require physical 512B boundaries.
             init_trace(rank, "workspace allocation enter");
-<<<<<<< HEAD
-            workspace_ = (udma || ll_rdma_ || megamoe_roce_ || ep16_pair8_urma) ? aclshmem_align(512U, allocation_bytes)
-                                                                                : aclshmem_malloc(allocation_bytes);
-=======
             workspace_ = (udma || ll_rdma_ || megamoe_roce_ || ep16_combine) ? aclshmem_align(512U, allocation_bytes)
-                                                                               : aclshmem_malloc(allocation_bytes);
->>>>>>> 5876d23 (refactor(ep16): organize Combine by transport and keep its weights on the handle)
+                                                                                : aclshmem_malloc(allocation_bytes);
             init_trace(rank, "workspace allocation return");
         }
         if (workspace_ == nullptr) {

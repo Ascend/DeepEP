@@ -154,16 +154,19 @@ def test_ep16_uses_original_routes_and_row_identity(setup, bs, h, k, e, rows):
     with pytest.raises(ValueError, match="original routes"):
         s.buffer.combine(s.x, s.handle)
     s.handle.topk_idx = s.Tensor((bs, k), "torch.int64")
-    s.handle._combine_weights = s.Tensor((bs, k), "torch.float32")
     s.handle.num_tokens_per_rank = s.Tensor((16,), "torch.int32")
+    s.handle.source_weights = None
+    with pytest.raises(ValueError, match="source_weights"):
+        s.buffer.combine(s.x, s.handle)
+    s.handle.source_weights = s.Tensor((s.handle.num_max_tokens_per_rank, k), "torch.float32")
     output, _, _ = s.buffer.combine(s.x, s.handle)
     assert output.shape == (bs, h)
     tensors = next(entry[1] for entry in s.log if entry[0] == "launch")
-    assert (tensors["raw_ids"], tensors["raw_weights"]) == (s.handle.topk_idx, s.handle._combine_weights)
+    assert (tensors["raw_ids"], tensors["source_weights"]) == (s.handle.topk_idx, s.handle.source_weights)
     assert tensors["destination_index"] is s.handle.destination_index
     assert tensors["num_tokens_per_rank"] is s.handle.num_tokens_per_rank
     assert set(tensors) == {
-        "input", "output", "comm_args", "destination_index", "send_counts", "raw_ids", "raw_weights", "num_tokens_per_rank",
+        "input", "output", "comm_args", "destination_index", "send_counts", "raw_ids", "source_weights", "num_tokens_per_rank",
     }
 
 
@@ -177,7 +180,7 @@ def test_ep16_reads_dispatch_counts_without_host_transfers(setup, local_bs, capa
     s.handle.num_tokens, s.handle.num_max_tokens_per_rank = local_bs, capacity
     shape = (local_bs, s.handle.num_topk)
     s.handle.topk_idx = s.Tensor(shape, "torch.int64")
-    s.handle._combine_weights = s.Tensor(shape, "torch.float32")
+    s.handle.source_weights = s.Tensor((capacity, s.handle.num_topk), "torch.float32")
     s.buffer._upload_low_latency = lambda *args: pytest.fail("EP16 tiling H2D")
     for _ in range(2):
         # Mock tensors have no .cpu(), .item(), .tolist() or indexing.
@@ -187,8 +190,9 @@ def test_ep16_reads_dispatch_counts_without_host_transfers(setup, local_bs, capa
         assert out.shape == (local_bs, s.handle.hidden)
         tensors = next(entry[1] for entry in reversed(s.log) if entry[0] == "launch")
         assert tensors["num_tokens_per_rank"] is lengths
-        assert (tensors["raw_ids"], tensors["raw_weights"]) == (s.handle.topk_idx, s.handle._combine_weights)
+        assert (tensors["raw_ids"], tensors["source_weights"]) == (s.handle.topk_idx, s.handle.source_weights)
         assert ("use", lengths, s.comm) in s.log
+        assert ("use", s.handle.source_weights, s.comm) in s.log
     assert not any(entry[0] == "tiling" for entry in s.log)
 
 

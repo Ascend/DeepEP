@@ -27,8 +27,8 @@ def combine(
         raise ValueError("UBX Combine requires this buffer's successful LL Dispatch handle")
     ep16 = runtime.world_size == 16
     if ep16:
-        if getattr(handle, "_combine_weights", None) is None or not hasattr(handle, "num_tokens_per_rank"):
-            raise ValueError("EP16 Combine requires original routes, weights and per-rank lengths")
+        if getattr(handle, "source_weights", None) is None or not hasattr(handle, "num_tokens_per_rank"):
+            raise ValueError("EP16 Combine requires original routes, FP32 source_weights and per-rank lengths")
     elif getattr(handle, "_put_route_tag", None) != _PUT_ROUTE_TAG:
         raise ValueError("RoCE Combine requires a matching PUT1 Dispatch handle and wheel")
     if not handle.do_expand or handle.expert_alignment != 1:
@@ -93,11 +93,12 @@ def combine(
                     "output": output,
                     "destination_index": handle.destination_index,
                     "send_counts": handle.send_counts,
+                    # EP16 uses the original gate for each valid source slot.
+                    "source_weights": handle.source_weights,
                     "comm_args": runtime.low_latency_comm_args,
                 }
                 if ep16:
                     tensors["raw_ids"] = handle.topk_idx
-                    tensors["raw_weights"] = handle._combine_weights
                     tensors["num_tokens_per_rank"] = handle.num_tokens_per_rank
                 else:
                     # Only the multi-host kernel accepts a tiling tensor.
@@ -108,7 +109,7 @@ def combine(
                         cached = (key, buffer._upload_low_latency(tiling, x.device))
                         handle._ubx_combine_tiling = cached
                     tensors["tiling"] = cached[1]
-                    for name in ("source_weights", "token_type", "relay_read_index", "source_mask"):
+                    for name in ("token_type", "relay_read_index", "source_mask"):
                         tensors[name] = getattr(handle, name)
                 retained = (*tensors.values(), *biases, handle)
                 runtime.notify_inflight = retained
