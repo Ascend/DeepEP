@@ -235,6 +235,54 @@ def resolve_component_paths(env, source):
         env[name] = str(Path(env.get(name, default)).resolve())
 
 
+def probe_mesh_clos(python, output, env):
+    """Exercise the installed wheel on the devices reserved for this diagnostic PR."""
+    world = len(env["ASCEND_RT_VISIBLE_DEVICES"].split(","))
+    print(f"URMA probe: EP{world}, assigned={env['DEEPEP_CI_ASSIGNED_DEVICES']}", flush=True)
+    common = [
+        "--ep-size",
+        str(world),
+        "--nproc-per-node",
+        str(world),
+        "--tokens",
+        "32",
+        "--topk",
+        "6",
+        "--experts",
+        "256",
+        "--hidden",
+        "7168",
+        "--route",
+        "normal",
+        "--repeat",
+        "3",
+        "--server-dedup",
+        "--probe-mesh-clos",
+    ]
+    for op, dtype in (("dispatch", "both"), ("combine", "bf16"), ("combine", "fp8")):
+        case = f"{op}-{dtype}"
+        directory = output / f"urma-{case}"
+        flags = (
+            ["--dtype", dtype]
+            if op == "dispatch"
+            else ["--with-dispatch", "--with-weights", "--dispatch-dtype", dtype, "--no-use-1g-huge-pages"]
+        )
+        print(f"URMA probe: starting {case}", flush=True)
+        run(
+            [python, output / f"tests/elastic/test_{op}.py", *common, *flags, "--output", directory],
+            output,
+            env,
+            timeout=360,
+        )
+        for rank in range(world):
+            report = json.loads((directory / f"rank-{rank}.json").read_text())
+            if not report["passed"] or report["checks"] != (12 if op == "dispatch" else 3):
+                raise RuntimeError(f"Unexpected URMA report for {case} on rank {rank}")
+            if op == "combine" and not (report["dispatch_checked"] and report["notify_checked"]):
+                raise RuntimeError(f"Missing Dispatch/Notify evidence for {case} on rank {rank}")
+            print(f"URMA probe: {case} rank={rank} checks={report['checks']} passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="New, dedicated artifact directory")
@@ -484,6 +532,8 @@ def main():
         output,
         env,
     )
+    if env.get("CI_PR") and env.get("CI_MODE") == "quick" and env.get("DEEPEP_CI_ASSIGNED_DEVICES"):
+        probe_mesh_clos(python, output, env)
     if args.runtime_ranks:
         run(
             [

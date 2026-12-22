@@ -1744,6 +1744,35 @@ def notify_profile_call(buffer, handle, experts):
     return invoke, validate
 
 
+def log_mesh_qps(buffer, rank, world, log):
+    """Read the pinned SHMEM SDK's per-peer UDMA QP0 layer without changing routes."""
+    import ctypes
+    from deep_ep._native import require_native
+
+    session = buffer._runtime.native
+    log(f"URMA selected={buffer.machine_selection} peer_table={session.peer_table} sparse={session.sparse_qp_enabled}")
+    if buffer.machine_type != "mesh_clos" or not session.peer_table:
+        raise RuntimeError("Expected Mesh+Clos HT with UDMA")
+    sdk = ctypes.CDLL(require_native("URMA probe").shmem_library_path())
+    current = sdk.aclshmemx_instance_ctx_set
+    current.argtypes = [ctypes.c_uint64]
+    current.restype = ctypes.c_int
+    if current(session.instance_id) != 0:
+        raise RuntimeError("Cannot select the current SHMEM instance")
+    layer_for = getattr(sdk, "aclshmemx_get_qp_net_layer", None)
+    if layer_for is None:
+        log("URMA QP layer query unavailable in this SDK")
+        return
+    layer_for.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+    layer_for.restype = ctypes.c_int
+    for peer in range(world):
+        if peer != rank:
+            layer = ctypes.c_uint32(0xFFFFFFFF)
+            # ACLSHMEM_DATA_OP_UDMA in the pinned SDK.
+            status = layer_for(0x08, peer, 0, ctypes.byref(layer))
+            log(f"URMA QP0 {rank}->{peer} status={status} layer={layer.value}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     _add_launch_args(parser)
@@ -1752,6 +1781,7 @@ def main():
     parser.add_argument("--topk", type=int, default=6)
     parser.add_argument("--experts", type=int, default=1024)
     parser.add_argument("--dtype", choices=("bf16", "fp8", "both"), default="both")
+    parser.add_argument("--probe-mesh-clos", action="store_true")
     parser.add_argument("--route", choices=(*_ROUTES, "all"), default="all")
     _profile["add_random_route_args"](parser)
     _profile["add_dedup_args"](parser)
@@ -1820,6 +1850,19 @@ def worker(local_rank, args):
         for fp8 in dtypes
     )
     log(f"buffer.init.begin bytes={capacity}")
+    probe = getattr(args, "probe_mesh_clos", False)
+    if probe:
+        from deep_ep import _machine
+
+        try:
+            device = _machine.physical_device()
+            log(f"URMA physical={device} board={_machine.board_id(device):#x}")
+        except Exception as exc:
+            log(f"URMA optional board query failed: {exc}")
+        if rank == 0:
+            log(f"URMA device nodes: {[p.name for p in Path('/dev').glob('*urma*')]}")
+            log(f"URMA sysfs devices: {[p.name for p in Path('/sys/class/ubcore').glob('*')]}")
+        log("URMA requesting explicit mesh_clos with standard SHMEM pages")
     buffer = deep_ep.ElasticBuffer(
         rank=rank,
         world_size=world,
@@ -1828,11 +1871,14 @@ def worker(local_rank, args):
         hidden=args.hidden,
         num_topk=args.topk,
         explicitly_destroy=True,
+        **({"machine_type": "mesh_clos", "use_1g_huge_pages": False} if probe else {}),
     )
     log("buffer.init.done")
     buffer._notify_rank_dedup = args.rank_dedup
     checks, previous_output = 0, None
     try:
+        if probe:
+            log_mesh_qps(buffer, rank, world, log)
         for mode in modes:
             log(f"route={mode} routes_and_notify_golden.begin (CPU)")
             routes = (
@@ -1874,6 +1920,10 @@ def worker(local_rank, args):
                             )
                             before = buffer.capture()
                         old_handle = handle
+                        if probe and not with_weights and generation == 2:
+                            with torch.npu.stream(buffer._runtime.stream):
+                                profile = torch.zeros((64, 32), dtype=torch.int64, device="npu")
+                            buffer._dispatch_diagnostics = {"profile": profile, "kernel_timing": False}
                         log(f"{iteration} dispatch.enter mode={'fresh' if handle is None else 'cached'}")
                         output, index, weights, handle, event = buffer.dispatch(
                             x,
@@ -1902,6 +1952,17 @@ def worker(local_rank, args):
                         log(f"{iteration} payload_golden.done")
                         data = output[0] if fp8 else output
                         assert_bytes(data, expected, f"{iteration} dispatch hidden", progress=log)
+                        if probe and not with_weights and generation == 2:
+                            # Intra-Mesh primary senders record both UDMA ranges in columns 20 and 21.
+                            records = profile.cpu()[: world - 1]
+                            if not (records[:, 26] == 0x44504550).all() or not (records[:, 27] == rank).all():
+                                raise AssertionError("Missing or invalid Dispatch profile records")
+                            counts = records[:, 20:22].sum(dim=1).tolist()
+                            rows_by_peer = {(rank + 1 + lane) % world: n for lane, n in enumerate(counts)}
+                            log(f"URMA {context} QP0 rows_by_peer={rows_by_peer}")
+                            del buffer._dispatch_diagnostics
+                            if not all(counts):
+                                raise AssertionError("Expected traffic to every remote peer for the normal route")
                         log(f"{iteration} remaining_checks.begin")
                         if fp8:
                             assert_bytes(output[1], expected_scales, "scales")
