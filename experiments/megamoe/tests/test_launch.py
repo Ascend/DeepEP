@@ -90,20 +90,15 @@ def test_worker_ranks_follow_launch_plan(configuration, tmp_path, monkeypatch, w
     local = min(8, world)
     hosts = [f"192.0.2.{i + 1}" for i in range(world // local)]
     Path(configuration[1]).write_text(json.dumps({"hosts": hosts}))
-    flags = [*configuration[:3], str(world)]
-    overrides = [[], ["--no-hybrid-ll"]]
-    if world <= 64:
-        overrides.append(["--hybrid-ll"])
-    for override in overrides:
-        plan = launcher.make_plan(launcher.parse_args([*flags, *override]))
-        rank = len(hosts) - 1
-        command = worker.benchmark_command(plan, tmp_path, rank, 32)
-        golden = worker.golden_command(plan, tmp_path, rank, 32)
-        assert int(command[command.index("--nproc-per-node") + 1]) == local
-        assert command[command.index("--timer-ranks") + 1] == f"0-{local - 1}"
-        assert int(golden[golden.index("--ep-size") + 1]) == world
-        assert golden[golden.index("--ranks") + 1] == f"{world - local}-{world - 1}"
-        assert [arg for arg in command if arg.endswith("hybrid-ll")] == override
+    plan = launcher.make_plan(launcher.parse_args([*configuration[:3], str(world)]))
+    rank = len(hosts) - 1
+    command = worker.benchmark_command(plan, tmp_path, rank, 32)
+    golden = worker.golden_command(plan, tmp_path, rank, 32)
+    assert int(command[command.index("--nproc-per-node") + 1]) == local
+    assert command[command.index("--timer-ranks") + 1] == f"0-{local - 1}"
+    assert int(golden[golden.index("--ep-size") + 1]) == world
+    assert golden[golden.index("--ranks") + 1] == f"{world - local}-{world - 1}"
+    assert command[command.index("--bs-values") + 1] == "32"
 
 
 @pytest.mark.parametrize("world,expected", [(4, 0), (8, 0), (16, 16), (24, 24), (32, 32), (64, 32)])
@@ -120,7 +115,7 @@ def test_ctp_rows_follow_available_sender_queues(world, expected):
 
 @pytest.mark.parametrize("world", [4, 8, 16, 32, 64])
 @pytest.mark.parametrize("mode", ["a8w4", "a4w4"])
-def test_auto_ll_preserves_requested_numerics_and_transport(monkeypatch, world, mode):
+def test_benchmark_only_provisions_hccl_for_capable_cross_host_w4(monkeypatch, world, mode):
     from types import SimpleNamespace
     from deep_ep_experimental.megamoe import api, backend, benchmark
 
@@ -128,29 +123,21 @@ def test_auto_ll_preserves_requested_numerics_and_transport(monkeypatch, world, 
     monkeypatch.setattr(backend, "_board_supports_udma", lambda: True)
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "auto")
     monkeypatch.setenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "dedicated")
-    args = SimpleNamespace(hybrid_ll=None, mixed_ll=False, combine_transport="auto", input="fp8",
-                           early_reduce=None, wave_groups=0, dispatch_slots=0, hybrid_schedule=0, a4_mte_schedule=0)
-    policy = dict(model=dict(hidden=3072, intermediate_hidden=1536, num_topk=8,
-                             num_experts=256, num_shared_experts=0),
+    policy = dict(model=dict(hidden=2560, intermediate_hidden=640, num_topk=10,
+                             num_experts=512, num_shared_experts=1),
                   routed_mode=mode, activation="swiglu", activation_clamp=10.0, route_weight_before_quant=True)
 
-    def choose(**changes):
-        return benchmark._use_ll(args, {**policy, **changes}, world, min(8, world), 1024)
+    def needs_hccl(**changes):
+        return benchmark._needs_hccl({**policy, **changes}, world, min(8, world), 1024)
 
-    assert choose()
-    assert not choose(route_weight_before_quant=False)
-    assert not choose(activation_clamp=None)
-    assert not choose(activation="swiglu_soft_clamp")
-    assert not choose(rms_eps=1e-6)
-    args.combine_transport = "mte"
-    assert not choose()
-    args.combine_transport = "hybrid"
-    assert choose()
-    args.hybrid_ll = False
-    assert not choose()
-    args.hybrid_ll = True
-    with pytest.raises(ValueError, match="LL requires"):
-        choose(rms_eps=1e-6)
+    assert needs_hccl() == (world > 8)
+    assert not needs_hccl(route_weight_before_quant=False)
+    assert needs_hccl(activation_clamp=None) == (world > 8)
+    assert not benchmark._needs_hccl(policy, world, min(8, world), 4096)
+    assert not needs_hccl(activation="swiglu_soft_clamp")
+    assert not needs_hccl(rms_eps=1e-6)
+    monkeypatch.setattr(api, "_extension", lambda: SimpleNamespace(ll_device_supported=lambda: False))
+    assert not needs_hccl()
 
 
 def test_build_isolates_git_libraries_and_preserves_framework_environment(tmp_path, monkeypatch):

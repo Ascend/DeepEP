@@ -62,7 +62,7 @@ def fp8_fp4_mega_moe(
 
 W4A8 在单卡 BS > 256 时将路由 GMM2 延后一波。完成当前波 GMM1 后，矩阵核先推进下一波 GMM1，再执行当前波的 GMM2。
 
-W4A8 的 `SymmBuffer` 支持 `variable_token_counts=True`，允许各 rank 的输入 token 数不同。屏蔽位置使用专家编号 `-1` 和权重 `0`。设置 `route_weight_before_quant=True` 时，在中间激活量化前乘路由权重，适用于 TopK 不超过 8 的 W4A8。前向的 `activation_clamp` 参数用于限制激活范围。
+W4A8 的 `SymmBuffer` 支持 `variable_token_counts=True`，允许各 rank 的输入 token 数不同。屏蔽位置使用专家编号 `-1` 和权重 `0`。设置 `route_weight_before_quant=True` 时，在中间激活量化前乘路由权重。普通 MTE 的预乘权和变长 A8W4 要求 H 按 256 对齐。预乘权按 K 个 FP32 权重分配传输空间，按 32 字节对齐。K 范围为 1～min(32,E)，实际容量受 SHMEM 和片上缓存限制。前向的 `activation_clamp` 参数用于限制激活范围。
 
 量化路径支持 `retain_prepared_plan()` 保留计算图的执行计划和工作区。无共享专家的优化 W4A8 路径在普通完整前向后可调用 `enable_compute_replay()`，让同一 BS 的后续调用重放本地专家计算。重放期间输出缓冲区保持原值。调用 `disable_compute_replay()` 或切换 BS 会清除重放状态；再次启用前需执行一次普通完整前向。保留多个 BS 的图计划会保留各自的工作区。底层本地计算计划通过 `prepare_local_compute(data, scales, counts)` 接收分发后的输入和专家计数，构造时要求 `route_weight_before_quant=False`。
 
@@ -87,18 +87,18 @@ buffer = SymmBuffer(
 
 量化推理支持 EP=2～128，E 须能被 EP 整除，每卡最多 128 个路由专家。B=1～65536，H=1024～8192 且为 64 的倍数，I=256～4096 且为 128 的倍数，1≤K≤min(32,E)。默认各 rank 使用相同的 B，W4A8 可选用变长 token。同一缓冲区内的前向与图重放应串行提交。
 
-量化接口签名参照 DeepGEMM `78b6900`。CPU 参考与算子均在 GMM2 后施加路由权重；将乘权移到中间量化前会改变舍入位置，两种结果可能不同。兼容入口 `mega_moe(x, ids, weights, w1, w2, buffer, ...)` 返回 `(y, per_call_counts)`。
+量化接口签名参照 DeepGEMM `78b6900`。CPU 参考与算子默认在 GMM2 后施加路由权重。改成量化前乘权会改变舍入位置，验证时须保持一致。兼容入口 `mega_moe(x, ids, weights, w1, w2, buffer, ...)` 返回 `(y, per_call_counts)`。
 
 #### W4 低时延推理
 
-默认按输入、拓扑和资源选择执行路径。无需指定 Runtime 后端。LL 的两个精度内核在运行时读取 EP、H、I、K、专家数和 BS。单机通过 MTE 回传，多机在可用的独占 UDMA 队列与 MTE 之间分配回传任务。EP4/8 仍保留原有大批量 URMA 选择条件。
+`SymmBuffer` 沿用主干的 MTE 和 URMA Runtime。LL 是 MTE 内部的低时延执行路径，按实际输入、拓扑和资源自动选择。单机用 MTE 回传，多机可同时使用独占 UDMA 队列。EP4/8 沿用主干的大批量 URMA 选择条件。
 
 - 单机支持 2～8 个 rank，多机支持 2～8 个完整的 8 卡节点。按节点连续排列 rank，通过 `ranks_per_node` 或 torchrun 的 `LOCAL_WORLD_SIZE` 提供每机卡数。多机 LL 需要同序 HCCL 进程组和两条带宽比为 3∶1 的 CLOS 平面。计算侧需要 32 个 AIC 和 64 个 AIV。
-- 路由专家均匀切分，总数不超过 1024，每卡 1～128 个，K 为 1～16，S 为 0 或 1。所有 rank 的 BS 相同，容量为 1～1024。每个 token 的路由专家不重复。
-- H 为 1024～8192 的 512 倍数，I 为 256～4096 的 256 倍数。BF16 归并帧满足 `2 * H * (K + S) <= 208 * 1024`。
-- LL 要求 A8W4 或 A4W4，量化前乘权（`route_weight_before_quant=True`）、带正限幅的 SwiGLU、缓冲区内的量化输入、直接预处理的权重及可选的同宽 A8W8 共享专家。自动选择不改写乘权顺序或增加限幅。变长、训练、软限幅、融合 RMSNorm 等场景使用各自支持的路径。
-- 每个 LL 窗口占用 `38 MiB + 4 * 1024 * H * K` 字节，包含两个回传区。自动模式下，若普通 Wave 也支持该配置，会为其保留独立的对称缓冲区。首次预热时各 rank 先检查输入和权重转换结果，再由全组共同确定调用路径。更换权重、改变输入与注册区的别名关系、激活参数或融合操作前，各 rank 同序执行 `prepare(B)` 并重新预热。图捕获与计时期间复用同一组权重和缓冲区。
-- `hybrid_ll=True` 要求使用 LL，`False` 禁用 LL，默认 `None` 自动选择。需要保留普通 Wave 的计算回放时请禁用 LL。无等价实现的参数组合会报错。
+- 路由专家均匀切分，总数不超过 1024，每卡 1～128 个，K 为 1～16，S 为 0 或 1。所有 rank 的 BS 相同，缓冲区容量为 1～1024。每个 token 的路由专家不重复。
+- H 为 1024～8192 的 512 倍数，I 为 256～4096 的 128 倍数。BF16 归并帧满足 `2 * H * (K + S) <= 208 * 1024`。I 未按 256 对齐时，首次预热在私有权重副本中补齐 Gate、Up、Down 和量化尺度。调用方仍传原始 I。
+- LL 支持量化前乘权的 A8W4 和 A4W4、标准 SwiGLU（可选正限幅）、缓冲区内的量化输入和同宽 A8W8 共享专家。权重可用连续的预处理张量或 A8W4 连续 `PreparedWeights`。默认后乘权、TensorList、变长、训练、软限幅和融合 RMSNorm 继续按各自的能力选路。
+- LL 窗口占用 `38 MiB + 4 * 1024 * H * K` 字节，包含两个回传区。普通 Wave 支持同一配置时，单精度缓冲区为其保留独立地址。各 rank 在预热时共同确定执行路径。更换权重、输入来源或融合操作后，同序执行 `prepare(B)` 并重新预热。图捕获与计时期间复用同一组权重和缓冲区。LL 需要实时路由，计算回放使用普通 MTE。
+- 普通 MTE 的 A4W4 支持 EP2～128、每卡 1～128 个专家、S0/S1、固定容量 1～1024、H 按 256 对齐、I 按 128 对齐。使用 `mma_type="fp4xfp4"` 和 `route_weight_before_quant=True`，按 `layout="a4w4_nd"` 准备权重，调用 `fp4_fp4_mega_moe`。
 
 例如，以下命令在单机四卡上执行动态 W4 内核。预先设置 `DEEPEP_SHMEM_ENDPOINT` 为所有参与 rank 可达的空闲 TCP 端口。
 
@@ -108,7 +108,7 @@ torchrun --standalone --nproc-per-node=4 \
   --mode perf --input fp8 --bs-values 32,96 --output-dir ./ll-results
 ```
 
-多机使用 torchrun 的 `--nnodes`、`--node-rank`、`--master-addr` 和 `--master-port`，每机 `--nproc-per-node=8`。配置中的 `numerics` 可选 `deepgemm-a8w4` 或 `deepgemm-a4w4`。通过 `last_launched_backend` 检查实际执行路径。LL 保留 `hybrid_ll` 作为诊断名称，`native_specialized` 恒为 0。性能统计先取每轮最慢 rank 的时延，再计算 P50、P95。
+多机使用 torchrun 的 `--nnodes`、`--node-rank`、`--master-addr` 和 `--master-port`，每机 `--nproc-per-node=8`。配置中的 `numerics` 可选 `deepgemm-a8w4` 或 `deepgemm-a4w4`。`last_launched_backend` 沿用主干的 `mte_legacy`、`mte_optimized` 和 `urma`。`uses_ll` 表示已注册窗口，`last_launched_ll` 表示最近的前向实际使用了 LL。性能统计先取每轮最慢 rank 的时延，再计算 P50、P95。
 
 #### 共享专家策略
 

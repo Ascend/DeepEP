@@ -38,13 +38,31 @@ void CheckLlWindow(int64_t world, int64_t experts, int64_t tokens, int64_t topk,
 }
 
 void CheckLlPlan(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden, int64_t shared,
-                 int64_t intermediate, int64_t ranks_per_node, bool w4, bool peer, bool preweighted, bool variable)
+                 int64_t intermediate, int64_t ranks_per_node, bool w4, bool preweighted, bool variable)
 {
     CheckLlWindow(world, experts, tokens, topk, hidden, shared);
-    TORCH_CHECK(ranks_per_node == std::min<int64_t>(world, 8) && w4 && peer && preweighted && !variable &&
-                    intermediate >= 256 && intermediate <= 4096 && intermediate % 256 == 0,
+    TORCH_CHECK(ranks_per_node == std::min<int64_t>(world, 8) && w4 && preweighted && !variable &&
+                    intermediate >= 256 && intermediate <= 4096 && intermediate % 128 == 0,
                 "LL requires one local group or eight ranks per node, fixed-length preweighted W4 and "
-                "intermediate_hidden=256..4096 aligned to 256");
+                "intermediate_hidden=256..4096 aligned to 128");
+}
+
+void CheckA4MteWindow(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden)
+{
+    TORCH_CHECK(world >= 2 && world <= 128 && experts >= 1 && experts <= 128 && tokens >= 1 && tokens <= 1024 &&
+                    topk >= 1 && topk <= 32 && topk <= world * experts &&
+                    hidden >= 1024 && hidden <= 8192 && hidden % 256 == 0,
+                "A4W4 MTE requires EP=2..128, 1..128 local experts, capacity 1..1024, "
+                "top-k 1..min(32,E) and H=1024..8192 aligned to 256");
+}
+
+void CheckA4MtePlan(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden, int64_t shared,
+                    int64_t intermediate, bool w4, bool preweighted, bool variable)
+{
+    CheckA4MteWindow(world, experts, tokens, topk, hidden);
+    TORCH_CHECK(w4 && preweighted && !variable && shared >= 0 && shared <= 1 &&
+                    intermediate >= 256 && intermediate <= 4096 && intermediate % 128 == 0,
+                "A4W4 MTE requires fixed-length preweighted W4, S0/S1 and I=256..4096 aligned to 128");
 }
 
 int64_t LegacyBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden)
@@ -156,7 +174,12 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
     t.activationBeta = 1.0F;
     // The registered plan needs these common fields for validation only.
     // Its direct inputs and return banks do not use legacy UB tiling.
-    if (native_ll) return t;
+    if (native_ll) {
+        // LL streams pad I to a complete K256 strip. Both workspace sizing
+        // and the actual launch must use the same physical gate/up width.
+        t.hiddenDim = CeilDiv(t.hiddenDim, 512U) * 512U;
+        return t;
+    }
     // 按本次每卡 BS 选择，不用预分配容量；小 batch 缩短 wave，较早释放 GMM2。
     if (is_a8w4 && t.bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS) {
         const uint64_t gmm1_tasks_per_m_group =
@@ -222,29 +245,22 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
            uint64_t symmetric_address, int64_t symmetric_bytes, int64_t local_rank, bool route_weight_before_quant,
            bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint, const std::string& backend,
            c10::optional<torch::Tensor> context_hint, int64_t shared_intermediate, bool is_a4w4,
-           bool peer_put, bool early_reduce, const WaveOptions& options)
+           uint64_t ll_channels)
     : backend_name_(backend), ffts_(ffts)
 {
     TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE backend: ", backend);
     CheckTensor(example, 2, "plan input");
-    const bool ll = options.count("ll_channels") != 0;
+    const bool ll = ll_channels != 0;
     if (ll) {
-        TORCH_CHECK(options.at("ll_channels") && early_reduce && backend == "mte" && local_rank == -1,
+        TORCH_CHECK(backend == "mte" && local_rank == -1,
                     "LL requires registered channels and banked outputs without local replay");
         CheckLlPlan(world, experts, max_tokens, topk, example.size(1), shared_experts, intermediate, ranks_per_node,
-                    is_a8w4, peer_put, route_weight_before_quant, variable_token_counts);
+                    is_a8w4, route_weight_before_quant, variable_token_counts);
+    } else if (is_a4w4) {
+        TORCH_CHECK(backend == "mte" && local_rank == -1, "A4W4 requires MTE without local replay");
+        CheckA4MtePlan(world, experts, max_tokens, topk, example.size(1), shared_experts, intermediate,
+                       is_a8w4, route_weight_before_quant, variable_token_counts);
     }
-    TORCH_CHECK(!early_reduce || peer_put, "Early reduction requires a peer plan");
-    TORCH_CHECK(ll || !is_a4w4 || (backend == "mte" && is_a8w4 && local_rank == -1 && !variable_token_counts &&
-                            example.size(1) == 5120 && intermediate == 2304 && topk == 6 &&
-                            world >= 2 && world <= 128 && experts > 0 && experts <= 128 &&
-                            (world * experts == 384 || world * experts == 448) && shared_experts <= 1 &&
-                            max_tokens <= 1024 && route_weight_before_quant), "Invalid A4W4 Wave shape");
-    TORCH_CHECK(ll || !peer_put || (backend == "mte" && route_weight_before_quant && !variable_token_counts &&
-                             is_a8w4 && local_rank == -1 && world == 64 && ranks_per_node == 8 &&
-                             topk == 6 && example.size(1) == 5120 && intermediate == 2304 &&
-                             (experts == 6 || experts == 7) && max_tokens <= 1024 && shared_experts <= 1),
-                "Peer wave requires fixed EP64 W4, H5120 I2304 K6 S1 and six or seven local experts");
     is_a4w4_ = is_a4w4;
     if (backend == "urma") {
         TORCH_CHECK(local_rank == -1, "URMA does not support local compute replay");
@@ -264,14 +280,13 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     TORCH_CHECK(ranks_per_node == 0 || (ranks_per_node > 0 && ranks_per_node <= world && world % ranks_per_node == 0),
                 "Plan ranks_per_node must divide EP");
     const auto optimized_required = OptimizedBufferSize(world, experts, max_tokens, topk, example.size(1),
-                                                        is_a4w4, early_reduce, ll);
-    const auto required = (peer_put || is_a4w4) ? optimized_required : LegacyBufferSize(world, experts, max_tokens, topk, example.size(1));
+                                                        is_a4w4, ll, route_weight_before_quant);
+    const auto required = (ll || is_a4w4) ? optimized_required : LegacyBufferSize(world, experts, max_tokens, topk, example.size(1));
     TORCH_CHECK(local_rank >= -1 && local_rank < world, "Local rank must be -1 or a valid virtual EP rank");
     TORCH_CHECK(local_rank == -1 || (is_a8w4 && shared_experts == 0),
                 "Local compute requires W4A8 and no shared experts");
     TORCH_CHECK(local_rank < 0 || !route_weight_before_quant, "Local compute does not support pre-quant routing");
-    TORCH_CHECK(ll || !route_weight_before_quant || (is_a8w4 && topk <= MegaMoeImpl::META_INFO_SIZE),
-                "pre-quant routing requires A8W4 and topK<=8");
+    TORCH_CHECK(!route_weight_before_quant || is_a8w4, "Pre-quant routing requires W4");
     TORCH_CHECK(!variable_token_counts || is_a8w4, "variable_token_counts requires A8W4");
     requires_optimized_ = local_rank >= 0 || route_weight_before_quant || variable_token_counts;
     const bool optimized_shape = !is_a8w4 || example.size(1) % 256 == 0;
@@ -294,8 +309,8 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
             tiling_.bs, tiling_.h, tiling_.hiddenDim, tiling_.topK, tiling_.moeExpertPerRank, tiling_.epWorldSize,
             tiling_.numMaxTokensPerRank, tiling_.maxOutputSize, is_a8w4, tiling_.sharedExpertNum,
             tiling_.dispatchRanksPerNode, platform_, route_weight_before_quant, variable_token_counts,
-            is_a4w4, peer_put, early_reduce, options);
-        workspace_bytes = (peer_put || is_a4w4) ? optimized.workspace_bytes : std::max(workspace_bytes, optimized.workspace_bytes);
+            is_a4w4, ll_channels);
+        workspace_bytes = (ll || is_a4w4) ? optimized.workspace_bytes : std::max(workspace_bytes, optimized.workspace_bytes);
         optimized_tiling_ = std::move(optimized.tiling);
     }
     TORCH_CHECK(!requires_optimized_ || optimized_available(),
@@ -341,34 +356,33 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
 
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
                     bool require_optimized, const std::string& backend, bool route_weight_before_quant,
-                    bool is_a4w4, bool early_reduce, bool native_ll)
+                    bool is_a4w4, bool native_ll)
 {
     TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE backend: ", backend);
     if (native_ll) {
-        TORCH_CHECK(backend == "mte" && early_reduce, "LL requires the registered, banked peer window");
+        TORCH_CHECK(backend == "mte", "LL requires the registered, banked peer window");
         // This query precedes plan construction and has no shared count.
         // Only routed rows occupy the two registered receive banks.
         CheckLlWindow(world, experts, tokens, topk, hidden, 0);
-        const auto bytes = OptimizedBufferSize(world, experts, tokens, topk, hidden, is_a4w4, true, true);
+        const auto bytes = OptimizedBufferSize(world, experts, tokens, topk, hidden, is_a4w4, true);
         TORCH_CHECK(bytes <= Session::kMegaMoeCapacityLimit, "LL window exceeds symmetric heap capacity");
+        return bytes;
+    }
+    if (is_a4w4) {
+        TORCH_CHECK(backend == "mte", "A4W4 requires MTE");
+        CheckA4MteWindow(world, experts, tokens, topk, hidden);
+        const auto bytes = OptimizedBufferSize(world, experts, tokens, topk, hidden, true);
+        TORCH_CHECK(bytes <= Session::kMegaMoeCapacityLimit, "Wave window exceeds symmetric heap capacity");
         return bytes;
     }
     if (backend == "urma") {
         return urma_buffer_size(world, experts, tokens, topk, hidden, route_weight_before_quant);
     }
-    if (is_a4w4 || early_reduce) {
-        TORCH_CHECK((!early_reduce || world == 64) && world >= 2 && world <= 128 &&
-                    experts > 0 && experts <= 128 && hidden == 5120 && topk == 6 &&
-                    (world * experts == 384 || world * experts == 448) &&
-                        tokens >= 1 && tokens <= 1024, "Invalid EP64 peer window");
-        const auto bytes = OptimizedBufferSize(world, experts, tokens, topk, hidden, is_a4w4, early_reduce);
-        TORCH_CHECK(bytes <= Session::kMegaMoeCapacityLimit, "Peer window exceeds symmetric heap capacity");
-        return bytes;
-    }
     const auto legacy_bytes = LegacyBufferSize(world, experts, tokens, topk, hidden);
     const auto limit = Session::kMegaMoeCapacityLimit;
     TORCH_CHECK(legacy_bytes <= limit, "MegaMoE legacy SHMEM needs ", legacy_bytes, " bytes, limit is ", limit);
-    const auto optimized_bytes = OptimizedBufferSize(world, experts, tokens, topk, hidden);
+    const auto optimized_bytes = OptimizedBufferSize(world, experts, tokens, topk, hidden, false, false,
+                                                    require_optimized || route_weight_before_quant);
     if (optimized_bytes <= limit) {
         return std::max(legacy_bytes, optimized_bytes);
     }
@@ -379,14 +393,18 @@ int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk
 int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
                             int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node,
                             bool route_weight_before_quant, bool variable_token_counts, bool include_urma,
-                            int64_t shared_intermediate, bool include_mte, bool is_a4w4, bool peer_put, bool native_ll)
+                            int64_t shared_intermediate, bool include_mte, bool is_a4w4, bool native_ll)
 {
     const PlatformInfo platform = GetPlatformInfo();
     int64_t max_bytes = 0;
     if (native_ll) {
         TORCH_CHECK(include_mte && !include_urma, "LL needs an independent workspace");
         CheckLlPlan(world, experts, max_tokens, topk, hidden, shared_experts, intermediate, ranks_per_node,
-                    is_a8w4, peer_put, route_weight_before_quant, variable_token_counts);
+                    is_a8w4, route_weight_before_quant, variable_token_counts);
+    } else if (is_a4w4) {
+        TORCH_CHECK(include_mte && !include_urma, "A4W4 requires an MTE workspace");
+        CheckA4MtePlan(world, experts, max_tokens, topk, hidden, shared_experts, intermediate,
+                       is_a8w4, route_weight_before_quant, variable_token_counts);
     }
     const bool mte_supported = hidden >= 1024 && hidden <= 8192 && hidden % 64 == 0 && intermediate >= 256 &&
                                intermediate <= 4096 && intermediate % 128 == 0 && shared_experts >= 0 &&
@@ -400,9 +418,8 @@ int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, 
             auto optimized = MakeOptimizedPlan(
                 tiling.bs, tiling.h, tiling.hiddenDim, tiling.topK, tiling.moeExpertPerRank, tiling.epWorldSize,
                 tiling.numMaxTokensPerRank, tiling.maxOutputSize, is_a8w4, tiling.sharedExpertNum,
-                tiling.dispatchRanksPerNode, platform, route_weight_before_quant, variable_token_counts, is_a4w4, peer_put,
-                native_ll, native_ll ? WaveOptions{{"ll_channels", 1}} : WaveOptions{});
-            mte_ws = (peer_put || is_a4w4) ? optimized.workspace_bytes : std::max(mte_ws, optimized.workspace_bytes);
+                tiling.dispatchRanksPerNode, platform, route_weight_before_quant, variable_token_counts, is_a4w4, native_ll);
+            mte_ws = (native_ll || is_a4w4) ? optimized.workspace_bytes : std::max(mte_ws, optimized.workspace_bytes);
         }
         const int64_t reserve = static_cast<int64_t>(platform.system_workspace) + kReservedWorkspaceBytes;
         max_bytes = std::max(max_bytes, mte_ws + reserve);

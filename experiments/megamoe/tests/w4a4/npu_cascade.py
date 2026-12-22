@@ -60,8 +60,6 @@ def launch(args, run):
         world = group.size()
         per_host = int(os.environ["LOCAL_WORLD_SIZE"])
         config = load_config("deepseek_v4_1", getattr(args, "bs_values", None) or ",".join(map(str, BATCHES)))
-        if set(config["bs_values"]) - set(BATCHES):
-            raise ValueError(f"Choose one or more of {BATCHES}")
         model = config["model"]
         model["num_experts"] = args.experts
         for key, value in (("hidden", args.hidden), ("intermediate_hidden", args.intermediate_hidden),
@@ -70,17 +68,20 @@ def launch(args, run):
                 model[key] = value
         config["seed"] = args.seed
         kind = getattr(args, "mode", "mixed")
-        eligible = ll_eligible(world, per_host, args.experts, model["num_shared_experts"], model["hidden"],
-                               model["intermediate_hidden"], model["num_topk"], max(config["bs_values"]),
-                               MODES.get(kind, MODES["a8w4"]), True)
-        collective_check(group, "acceptance", None if eligible else "Unsupported LL model or topology",
-                         (config, kind, args.routing, args.activation_clamp, per_host))
+        hccl = world > per_host and ll_eligible(
+            world, per_host, args.experts, model["num_shared_experts"], model["hidden"],
+            model["intermediate_hidden"], model["num_topk"], max(config["bs_values"]),
+            MODES.get(kind, MODES["a8w4"]), True,
+        )
+        collective_check(group, "acceptance", None, (config, kind, args.routing, args.activation_clamp, per_host, hccl))
+        if args.experts <= 0 or args.experts % world:
+            raise ValueError("Positive expert count must divide evenly across ranks")
         root = args.output_dir / f"e{args.experts}_{kind}_{args.routing}"
         path = root / f"rank_{group.rank()}"
         path.mkdir(parents=True, exist_ok=False)
         manifest = dict(config=config, ep=world, kind=kind, routing=args.routing, clamp=args.activation_clamp)
         (path / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        if world > per_host:
+        if hccl:
             dist.init_process_group(backend="hccl")
             dist.barrier()
         with torch.no_grad():
@@ -158,12 +159,11 @@ def prepare_weights(raw, mode):
 
 
 def standalone(group, config, mode):
-    peer = mode != "a8w8"
-    model = dict(config["model"], num_shared_experts=int(peer))
+    pre = mode != "a8w8"
+    model = dict(config["model"], num_shared_experts=int(pre))
     return SymmBuffer(group, **model, num_max_tokens_per_rank=max(config["bs_values"]),
                       ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
-                      mma_type=MODES[mode], route_weight_before_quant=peer, hybrid_ll=peer,
-                      combine_transport="hybrid" if peer else "mte")
+                      mma_type=MODES[mode], route_weight_before_quant=pre)
 
 
 def forward(view, mode, batch, weights, clamp, *, preflight=True, counter=None, prior=7):
@@ -191,13 +191,16 @@ def forward(view, mode, batch, weights, clamp, *, preflight=True, counter=None, 
     fn(y, *routed, view, activation_clamp=clamp, cumulative_local_expert_recv_stats=counts, **shared)
     actual = y.cpu()
     observed = counts.cpu().numpy() - prior
-    peer = mode != "a8w8"
     backend = view.last_launched_backend
-    rows = int(view.ctp_rows) if peer else 0
-    expected = batch.ctp_rows if peer else 0
-    correct_path = backend == "hybrid_ll" if peer else backend in ("mte_optimized", "mte_legacy")
+    ll = view.last_launched_ll
+    rows = int(view.ctp_rows) if ll else 0
+    expected = batch.ctp_rows if ll else 0
+    correct_path = backend in ("mte_optimized", "mte_legacy") or (mode == "a8w4" and backend == "urma")
+    if ll:
+        correct_path = mode != "a8w8" and backend == "mte_optimized"
     report = dict(
-        mode=mode, bs=bs, backend=backend, observed=observed.tolist(), expected=batch.local_counts.tolist(),
+        mode=mode, bs=bs, backend=backend, uses_ll=view.uses_ll, last_launched_ll=ll,
+        observed=observed.tolist(), expected=batch.local_counts.tolist(),
         finite=bool(torch.isfinite(actual).all()), ctp_rows=rows, expected_ctp_rows=expected,
         counts_equal=bool(np.array_equal(observed, batch.local_counts)),
         backend_equal=correct_path and view.routed_mode == mode,
@@ -336,7 +339,7 @@ def run_cascade(group, args, config, path):
     view.destroy()
     del view, prepared
     group.barrier("release Wave before reference all-to-all")
-    # On one host only the independent reference requires HCCL.
+    # The independent reference always uses HCCL, including on a single host.
     if not torch.distributed.is_initialized():
         torch.distributed.init_process_group(backend="hccl")
         torch.distributed.barrier()

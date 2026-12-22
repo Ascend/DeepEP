@@ -19,7 +19,7 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(_C, module)
 {
-    module.attr("api_protocol") = 14;
+    module.attr("api_protocol") = 15;
     deepep::megamoe::BindWaveWindow(module);
     deepep::megamoe::BindClock(module);
     module.def("ll_device_supported", []() {
@@ -39,26 +39,25 @@ PYBIND11_MODULE(_C, module)
     module.def("buffer_size", &deepep::megamoe::buffer_size, py::arg("world"), py::arg("experts"), py::arg("tokens"),
                py::arg("topk"), py::arg("hidden"), py::arg("require_optimized") = false, py::arg("backend") = "mte",
                py::arg("route_weight_before_quant") = false, py::arg("is_a4w4") = false,
-               py::arg("early_reduce") = false, py::arg("native_ll") = false);
+               py::arg("native_ll") = false);
     module.def("max_workspace_bytes", &deepep::megamoe::max_workspace_bytes, py::arg("hidden"), py::arg("intermediate"),
                py::arg("topk"), py::arg("experts"), py::arg("world"), py::arg("max_tokens"), py::arg("is_a8w4"),
                py::arg("shared_experts"), py::arg("ranks_per_node"), py::arg("route_weight_before_quant") = false,
                py::arg("variable_token_counts") = false, py::arg("include_urma") = false,
                py::arg("shared_intermediate") = 0, py::arg("include_mte") = true, py::arg("is_a4w4") = false,
-               py::arg("peer_put") = false, py::arg("native_ll") = false);
+               py::arg("native_ll") = false);
     module.def("allocate_timer", &deepep::megamoe::allocate_timer, py::arg("example"), py::arg("backend") = "mte");
     module.def("_inference_max_recv_tokens", &deepep::megamoe::InferenceMaxRecvTokens);
     py::class_<Plan>(module, "Plan")
         .def(py::init<torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, uint64_t,
                       uint64_t, int64_t, int64_t, bool, bool, c10::optional<torch::Tensor>, const std::string&,
-                      c10::optional<torch::Tensor>, int64_t, bool, bool, bool, const std::map<std::string, int64_t>&>(),
+                      c10::optional<torch::Tensor>, int64_t, bool, uint64_t>(),
              py::arg("example"), py::arg("intermediate"), py::arg("topk"), py::arg("experts"), py::arg("world"),
              py::arg("max_tokens"), py::arg("is_a8w4"), py::arg("shared_experts"), py::arg("ranks_per_node"),
              py::arg("ffts"), py::arg("symmetric_address"), py::arg("symmetric_bytes"), py::arg("local_rank") = -1,
              py::arg("route_weight_before_quant") = false, py::arg("variable_token_counts") = false,
              py::arg("workspace_hint") = py::none(), py::arg("backend") = "mte", py::arg("context_hint") = py::none(),
-             py::arg("shared_intermediate") = 0, py::arg("is_a4w4") = false, py::arg("peer_put") = false,
-             py::arg("early_reduce") = false, py::arg("options") = std::map<std::string, int64_t>{})
+             py::arg("shared_intermediate") = 0, py::arg("is_a4w4") = false, py::arg("ll_channels") = 0)
         .def_property_readonly("flash_schedule", &Plan::flash_schedule)
         .def("forward", &Plan::forward, py::arg("x"), py::arg("x_scales"), py::arg("topk_ids"), py::arg("topk_weights"),
              py::arg("weight1"), py::arg("weight2"), py::arg("weight_scales1"), py::arg("weight_scales2"),

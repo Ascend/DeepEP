@@ -18,7 +18,7 @@ __aicore__ inline QuantProcessConfig CreateQuantProcessConfig(uint32_t tokenHidd
 {
     static_assert(sizeof(ActivationType) == 1 && sizeof(QuantScaleOutType) == 1);
     static_assert(AElemsPerByte == 1U || AElemsPerByte == 2U);
-    return MakeMxDispatchRecord(tokenHiddenDim, AElemsPerByte, params.tilingData->topkWeightsPrefetch != 0);
+    return MakeMxDispatchRecord(tokenHiddenDim, AElemsPerByte, RouteWeightCount(*params.tilingData));
 }
 
 template <typename ActivationType>
@@ -68,6 +68,7 @@ __aicore__ inline void PackMxLocalTokens(const WorkRange& range, const Params& p
     const uint32_t scaleGap =
         (config.quantTokenScaleAlignBytes - Ops::Base::CeilAlign(scaleBytes, static_cast<uint32_t>(ALIGN_32))) /
         ALIGN_32;
+    const uint32_t weightGap = (config.quantTokenAlignBytes + config.quantScaleAlignBytes) / ALIGN_32;
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
     uint32_t sequence = 0U;
@@ -93,7 +94,7 @@ __aicore__ inline void PackMxLocalTokens(const WorkRange& range, const Params& p
             DataCopyPad(buffer[config.quantTokenAlignBytes + config.quantScaleAlignBytes],
                         weights[row * params.tilingData->topK * sizeof(float)],
                         {static_cast<uint16_t>(count), params.tilingData->topK * static_cast<uint32_t>(sizeof(float)),
-                         0U, (config.quantTokenScaleAlignBytes - ALIGN_32) / ALIGN_32, 0U},
+                         0U, weightGap, 0U},
                         {false, 0U, 0U, 0U});
         }
         SetFlag<HardEvent::MTE2_MTE3>(event);

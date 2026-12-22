@@ -386,7 +386,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::DispatchBuffInit()
     const auto resident = MakeAiv1ResidentUbLayout(
         commonConfig_.tokenHiddenDim, commonConfig_.worldSize, commonConfig_.moeExpertPerRank,
         bufferConfig.routeItemsPerBatch, bufferConfig.bufferCount, context.quantTokenScaleAlignBytes, combineSlots,
-        A_ELEMS_PER_BYTE, params_.tilingData->topkWeightsPrefetch != 0, params_.tilingData->nativeLl != 0);
+        A_ELEMS_PER_BYTE, RouteWeightCount(*params_.tilingData), params_.tilingData->nativeLl != 0);
     uint32_t cumsumInfoTensorAddr = static_cast<uint32_t>(resident.dispatchBase);
     scratch.cumsumInfoTensor =
         LocalTensor<int32_t>(TPosition::VECCALC, cumsumInfoTensorAddr, cumsumInfoTensorSize / sizeof(int32_t));

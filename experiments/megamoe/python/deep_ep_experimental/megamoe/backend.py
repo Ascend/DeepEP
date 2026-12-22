@@ -96,21 +96,21 @@ def mte_config_supported(
         return False
     if num_experts % world != 0 or not (1 <= num_experts // world <= 128):
         return False
-    if mma_type == "fp4xfp4":
-        return (num_experts in (384, 448) and max_tokens <= 1024 and topk == 6
-                and hidden == 5120 and intermediate == 2304 and num_shared_experts in (0, 1))
-    if mma_type not in ("fp8xfp4", "fp8xfp8"):
+    if mma_type not in ("fp4xfp4", "fp8xfp4", "fp8xfp8"):
         return False
     if not (1024 <= hidden <= 8192 and hidden % 64 == 0):
         return False
     if not (256 <= intermediate <= 4096 and intermediate % 128 == 0):
         return False
+    if mma_type == "fp4xfp4":
+        return (hidden % 256 == 0 and max_tokens <= 1024 and topk <= num_experts
+                and num_shared_experts in (0, 1))
     if not (0 <= num_shared_experts <= 8) or (num_shared_experts > 0 and mma_type != "fp8xfp4"):
         return False
     return True
 
 
-def needs_urma_resources(
+def select_session_backend(
     ext,
     world: int,
     num_experts: int,
@@ -120,33 +120,33 @@ def needs_urma_resources(
     intermediate: int,
     mma_type: str,
     num_shared_experts: int,
-) -> bool:
-    """Reserve URMA resources only if this buffer can issue URMA plans."""
+) -> str:
+    """Decide whether SymmBuffer initializes a URMA-capable session ('urma') or pure MTE ('mte')."""
     override = get_backend_override()
     if override == "mte":
-        return False
+        return "mte"
     if not urma_config_supported(
         ext, world, num_experts, max_tokens, topk, hidden, intermediate, mma_type, num_shared_experts
     ):
-        return False
+        return "mte"
     if not _board_supports_udma():
-        return False
+        return "mte"
     if override == "urma":
-        return True
+        return "urma"
     min_bs = urma_min_bs(world, intermediate, topk, num_shared_experts)
     if min_bs is not None and min_bs <= URMA_MAX_BS and max_tokens >= min_bs:
-        return True
+        return "urma"
     # If MTE cannot run this shape (e.g. intermediate > 4096, hidden < 1024, or >1GiB SHMEM) while URMA can, use URMA.
     if not mte_config_supported(
         world, num_experts, max_tokens, topk, hidden, intermediate, mma_type, num_shared_experts
     ):
-        return True
+        return "urma"
     if hasattr(ext, "buffer_size"):
         try:
             ext.buffer_size(world, num_experts // world, max_tokens, topk, hidden, False)
         except RuntimeError:
-            return True
-    return False
+            return "urma"
+    return "mte"
 
 
 def select_call_backend(
@@ -201,7 +201,7 @@ def _ll_geometry(world, per_host, experts, shared, width, inner, topk, capacity,
         and 1 <= capacity <= 1024 and 1 <= experts <= 1024 and experts % world == 0
         and experts // world <= 128 and shared in (0, 1)
         and 1024 <= width <= 8192 and width % 512 == 0
-        and 256 <= inner <= 4096 and inner % 256 == 0
+        and 256 <= inner <= 4096 and inner % 128 == 0
         and 1 <= topk <= min(16, experts) and (topk + shared) * width * 2 <= 208 * 1024
         and mma in ("fp8xfp4", "fp4xfp4") and pre and not variable and not training
     )
@@ -216,77 +216,21 @@ def _ll_resources(world):
     )
 
 
-def ll_eligible(world, per_host, experts, shared, width, inner, topk, capacity, mma, pre, variable=False, training=False,
-                *, automatic=False):
-    if not _ll_geometry(world, per_host, experts, shared, width, inner, topk, capacity, mma, pre, variable, training):
-        return False
-    if not _ll_resources(world):
-        return False
-    if automatic:
-        from .api import _extension
-
-        ext = _extension()
-        if not ext.ll_device_supported():
-            return False
-        # Retain the established large-batch URMA crossover and int64 routing.
-        if mma == "fp8xfp4" and topk <= 8 and world in (4, 8):
-            return not needs_urma_resources(ext, world, experts, capacity, topk, width, inner, mma, shared)
-    return True
-
-
-def validate_peer_wave(world, ranks_per_node, experts, shared, hidden, intermediate, topk, capacity, mma_type,
-                       preweighted, variable, need_grad):
+def ll_eligible(world, ranks_per_node, experts, shared, hidden, intermediate, topk, capacity, mma_type,
+                preweighted, variable=False, need_grad=False):
     if not _ll_geometry(world, ranks_per_node, experts, shared, hidden, intermediate, topk, capacity,
                         mma_type, preweighted, variable, need_grad):
-        raise ValueError(
-            "LL requires a single host with 2..8 ranks or 2..8 full 8-rank hosts, fixed preweighted W4, "
-            "capacity 1..1024, <=1024 experts and <=128 per rank, S0/S1, H=1024..8192 in steps of 512, "
-            "I=256..4096 in steps of 256, K=1..16 and 2 * H * (K + S) <= 208 KiB"
-        )
-    if not _ll_resources(world):
-        raise ValueError("LL requires automatic resource selection and dedicated UDMA queues across hosts")
-
-
-def check_wave_options(world, per_host, experts, shared, width, inner, topk, capacity, mma, pre, variable, training,
-                       transport, ll, early, activation, options):
-    """Resolve transport collectively, before constructing any device state."""
-    if transport not in {"mte", "hybrid", "auto"} or type(ll) is not bool or (
-        early is not None and type(early) is not bool
-    ):
-        raise ValueError("Expected auto/mte/hybrid transport and Boolean LL/reduction controls")
-    for option, bound in zip(options, (32, 16, 16383, 15)):
-        if type(option) is not int or not 0 <= option <= bound:
-            raise ValueError(f"Schedule option must be an integer in [0,{bound}]")
-    groups, slots, schedule, packed = options
-    w4 = mma in {"fp4xfp4", "fp8xfp4"}
-    if activation == "swiglu_soft_clamp" and mma != "fp8xfp4":
-        raise ValueError("Soft clamp requires FP8xFP4")
-    if mma == "fp4xfp4" and not pre:
-        raise ValueError("A4W4 requires route_weight_before_quant=True")
-    if (any(options) and (not w4 or variable or training)) or slots == 1:
-        raise ValueError("Invalid Wave policy for this plan")
-    if packed and (mma != "fp4xfp4" or world not in (8, 16, 32) or schedule or transport == "hybrid"):
-        raise ValueError("A4 MTE tuning requires EP8, EP16 or EP32")
-    if ll:
-        if transport == "mte" or any(options) or early is not None or activation != "swiglu":
-            raise ValueError("Explicit LL owns its schedule, activation and completion policy")
-        validate_peer_wave(world, per_host, experts, shared, width, inner, topk, capacity, mma, pre, variable, training)
-        return True
-    # Legacy peer Wave tuning is opt-in. Auto never picks a model by name
-    # or shape; its registered LL eligibility is resolved before allocation.
-    if transport != "hybrid" and not (transport == "auto" and (early or schedule)):
-        if schedule or early:
-            raise ValueError("Wave schedule and early reduction require Hybrid S1")
         return False
-    shape = (world == 64 and per_host == 8 and (width, inner, topk) == (5120, 2304, 6) and experts in (384, 448)
-             and shared <= 1 and capacity <= 1024 and w4 and pre and not variable and not training)
-    if transport == "hybrid" or (shape and transport == "auto" and shared):
-        enabled = (shape and get_backend_override() is None and _board_supports_udma()
-                   and os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "") in ("", "dedicated"))
-        if transport == "hybrid" and not enabled:
-            raise ValueError("No dedicated EP64 Hybrid transport for this shape")
-    else:
-        enabled = False
-    if (schedule or early) and not (enabled and shared):
-        raise ValueError("Wave schedule and early reduction require Hybrid S1")
-    return enabled
+    if not _ll_resources(world):
+        return False
+    from .api import _extension
+
+    ext = _extension()
+    if not ext.ll_device_supported():
+        return False
+    # Keep the main URMA crossover and its int64 routing.
+    if mma_type == "fp8xfp4" and topk <= 8 and world in (4, 8):
+        return select_session_backend(
+            ext, world, experts, capacity, topk, hidden, intermediate, mma_type, shared
+        ) == "mte"
+    return True

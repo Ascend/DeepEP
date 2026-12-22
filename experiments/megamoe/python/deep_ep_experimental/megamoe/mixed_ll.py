@@ -20,7 +20,6 @@ class MixedLL:
             return _View(
                 group, experts, capacity, topk, hidden, intermediate, shared if peer else 0, mma,
                 ranks_per_node=ranks_per_node, timeout=timeout, route_weight_before_quant=peer,
-                combine_transport="hybrid" if peer else "mte", hybrid_ll=peer,
             )
 
         self.a8w4 = layer("fp8xfp4")
@@ -40,7 +39,7 @@ class MixedLL:
                 view._runtime = self._runtime
                 view._lock = self._lock
                 view._ll_heap_offset = offset
-                if view.hybrid_ll:
+                if view.uses_ll:
                     view._bind_window(other=bound[0]._registered if bound else None)
                     bound.append(view)
                 offset += length

@@ -84,8 +84,6 @@ class Runtime:
 
     _megamoe = False
     _megamoe_train = False
-    _megamoe_require_udma = False
-    _megamoe_reserve_peer_qp = False
 
     def __init__(
         self,
@@ -103,13 +101,8 @@ class Runtime:
     ):
         global _OWNERS
         native = require_native("Runtime.__init__")
-        require_udma = self._megamoe_require_udma
-        reserve_peer_qp = self._megamoe_reserve_peer_qp
-        if type(require_udma) is not bool or type(reserve_peer_qp) is not bool:
-            raise TypeError("require_udma and reserve_peer_qp must be bool")
-        if (require_udma or reserve_peer_qp) and not self._megamoe:
-            raise ValueError("Only MegaMoE inference can request peer UDMA resources")
-        max_capacity = ((32 << 30) if require_udma else (1 << 30)) if self._megamoe else (1 << 63) - 1
+        megamoe_backend = getattr(self, "_megamoe_backend", "mte")
+        max_capacity = ((32 << 30) if megamoe_backend == "urma" else (1 << 30)) if self._megamoe else (1 << 63) - 1
         integer("capacity", capacity, 2 << 20, max_capacity)
         if capacity % (2 << 20):
             raise ValueError("capacity must be aligned to 2 MiB")
@@ -146,7 +139,7 @@ class Runtime:
         megamoe = self._megamoe or self._megamoe_train
         store_group = megamoe and isinstance(group, StoreGroup)
         if self._megamoe and (group is None or udma):
-            raise ValueError("MegaMoE requires a ProcessGroup or StoreGroup and its own runtime")
+            raise ValueError("MegaMoE requires a ProcessGroup or StoreGroup and the MTE runtime")
         if self._megamoe_train and (udma or bootstrap != "default"):
             raise ValueError("MegaMoE training requires the MTE/default runtime")
         if store_group:
@@ -164,14 +157,10 @@ class Runtime:
             factory = getattr(native, "create_megamoe_runtime", None)
             if factory is None:
                 raise RuntimeError("Rebuild with DEEPEP_BUILD_MEGAMOE=ON")
-            if hasattr(native, "runtime_protocol") and getattr(native, "megamoe_runtime_protocol", None) != 2:
-                raise RuntimeError("MegaMoE runtime version mismatch. Rebuild and reinstall the complete wheel")
             if self._megamoe_train:
                 factory = partial(factory, bf16=True)
-            if require_udma:
-                factory = partial(factory, require_udma=True)
-            if reserve_peer_qp:
-                factory = partial(factory, reserve_peer_qp=True)
+            elif megamoe_backend != "mte":
+                factory = partial(factory, backend=megamoe_backend)
         else:
             from .buffers._elastic_layout import WORLD_SIZES
 
@@ -240,24 +229,18 @@ class Runtime:
                             _physical_device_id(self.device, visible_devices),
                         ]
                     )
-                # Only MegaMoE needs extra bits for the QP reservation and resource mode.
-                # Compare them before entering collective SHMEM initialization.
-                resource_mode = 0
-                if require_udma or reserve_peer_qp:
-                    mode = os.environ.get("DEEPEP_MEGAMOE_RESOURCE_MODE", "")
-                    resource_mode = {"": 0, "dedicated": 0, "elastic": 1}.get(mode, 2)
+                # Reserve eight flag bits: MegaMoE URMA and SHMEM metadata
+                # mode must not alias each other or the runtime instance ID.
                 local_values.append(
-                    (2048 if megamoe else 256) * instance_id
+                    256 * instance_id
                     + int(udma)
                     + 2 * int(combine_only)
                     + 4 * int(dense_qps)
                     + 8 * int(use_1g_huge_pages)
                     + 16 * int(debug_collectives)
                     + 32 * int(self._megamoe_train)
-                    + 64 * int(require_udma)
+                    + 64 * int(self._megamoe and megamoe_backend == "urma")
                     + 128 * int(dynamic_meta)
-                    + 256 * int(reserve_peer_qp)
-                    + 512 * resource_mode
                 )
                 if store_group:
                     values = group.all_gather(local_values, "runtime configuration")

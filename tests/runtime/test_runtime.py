@@ -636,7 +636,7 @@ assert callable(deep_ep.permute) and callable(deep_ep.unpermute)
         "dispatch_mode",
         "metadata_mode",
         "instance",
-        "require_udma",
+        "megamoe_backend",
     ],
 )
 @pytest.mark.parametrize("debug", [False, True])
@@ -687,7 +687,7 @@ def test_bootstrap_without_host_device_checks(monkeypatch, mismatch, debug, inst
                     "dispatch_mode": 3,
                     "metadata_mode": 4,
                     "instance": 4,
-                    "require_udma": 4,
+                    "megamoe_backend": 4,
                 }[mismatch]
                 peers[1][index] ^= {
                     "debug": 16,
@@ -695,7 +695,7 @@ def test_bootstrap_without_host_device_checks(monkeypatch, mismatch, debug, inst
                     "dispatch_mode": 4,
                     "metadata_mode": 128,
                     "instance": 256,
-                    "require_udma": 64,
+                    "megamoe_backend": 64,
                 }.get(mismatch, 1)
 
     monkeypatch.setattr(dist, "all_gather", gather)
@@ -714,7 +714,7 @@ def test_bootstrap_without_host_device_checks(monkeypatch, mismatch, debug, inst
             "dispatch_mode": "Dispatch JIT build mode",
             "metadata_mode": "SHMEM metadata mode",
             "instance": "runtime engines",
-            "require_udma": "runtime engines",
+            "megamoe_backend": "runtime engines",
         }[mismatch]
         with torch.inference_mode(), pytest.raises((ValueError, RuntimeError), match=message):
             _runtime.Runtime(object(), 2 << 20, debug_collectives=debug)

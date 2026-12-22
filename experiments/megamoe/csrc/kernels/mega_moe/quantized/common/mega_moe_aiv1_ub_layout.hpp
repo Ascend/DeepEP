@@ -54,10 +54,10 @@ MEGAMOE_UB_PLAN_INLINE uint64_t AlignResidentUb(uint64_t n)
 MEGAMOE_UB_PLAN_INLINE Aiv1ResidentUbLayout MakeAiv1ResidentUbLayout(uint32_t hidden, uint32_t world, uint32_t experts,
                                                                      uint32_t routeItems, uint32_t dispatchSlots,
                                                                      uint32_t tokenScaleBytes, uint32_t combineSlots,
-                                                                     uint32_t elemsPerByte = 1U,
-                                                                     bool withWeights = true, bool nativeLl = false)
+                                                                     uint32_t elemsPerByte, uint32_t weightCount,
+                                                                     bool nativeLl)
 {
-    const auto record = MakeMxDispatchRecord(hidden, elemsPerByte, withWeights);
+    const auto record = MakeMxDispatchRecord(hidden, elemsPerByte, weightCount);
     const uint64_t activationBytes =
         nativeLl ? Aiv1ResidentUbLayout::NativeActivationBytes : Aiv1ResidentUbLayout::ActivationBytes;
     const uint64_t routeBase = activationBytes + AlignResidentUb(uint64_t(world) * experts * 4U);
@@ -86,7 +86,7 @@ MEGAMOE_UB_PLAN_INLINE Aiv1ResidentUbLayout MakeAiv1ResidentUbLayout(uint32_t hi
 // Preserve the slot count whenever a single aligned route batch still fits.
 template <typename Tiling>
 constexpr void FitAiv1Dispatch(Tiling& t, uint32_t ubBytes, int32_t minSlots, uint32_t combineSlots,
-                              uint32_t elemsPerByte = 1U, bool withWeights = true)
+                              uint32_t elemsPerByte = 1U)
 {
     constexpr uint32_t step = 256U;
     const uint32_t limit = ubBytes < 256U * 1024U ? ubBytes : 256U * 1024U;
@@ -94,7 +94,7 @@ constexpr void FitAiv1Dispatch(Tiling& t, uint32_t ubBytes, int32_t minSlots, ui
     for (int32_t slots = config.bufferCount; slots >= minSlots; --slots) {
         const auto layout =
             MakeAiv1ResidentUbLayout(t.h, t.epWorldSize, t.moeExpertPerRank, step, slots, config.copyBufferBytes,
-                                     combineSlots, elemsPerByte, withWeights, t.nativeLl != 0U);
+                                     combineSlots, elemsPerByte, RouteWeightCount(t), t.nativeLl != 0U);
         if (!layout.valid || layout.end > limit) continue;
         const auto capacity = step + (limit - layout.end) / (step * sizeof(int32_t)) * step;
         config.bufferCount = slots;

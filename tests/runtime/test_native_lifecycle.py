@@ -75,7 +75,6 @@ def _build_lifecycle(tmp_path_factory, *options):
         "megamoe-train",
         "megamoe-urma",
         "megamoe-urma-elastic",
-        "megamoe-reserved-qp",
         "low-latency",
         "ll-rank-bias-16",
         "ll-rank-bias-32",

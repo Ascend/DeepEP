@@ -625,7 +625,7 @@ int main(int argc, char** argv)
         if (!dedicated) setenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "elastic", 1);
         expected_world = 16;
         auto session = deepep::megamoe::create_runtime(0, expected_world, expected_bytes, "tcp://127.0.0.1:19091", 30,
-                                                       false, true);
+                                                       false, "urma");
         assert(session->udma() && session->peer_access_error().empty());
         assert(qp_count == (dedicated ? 1 : 32) && mask_calls == 1);
         assert(shared_jetty == (dedicated ? ACLSHMEM_CONFIG_DISABLED : ACLSHMEM_CONFIG_ENABLED));
@@ -633,37 +633,20 @@ int main(int argc, char** argv)
         session->close();
         fault = "no-udma";
         auto missing = deepep::megamoe::create_runtime(0, expected_world, expected_bytes, "tcp://127.0.0.1:19091", 30,
-                                                       false, true);
+                                                       false, "urma");
         assert(missing->peer_access_error().find("without UDMA transport: 1") != std::string::npos);
         missing->close();
-        assert(!deepep::Session::busy());
-    } else if (mode == "megamoe-reserved-qp") {
-        expected_world = 16;
-        const auto reserve = []() {
-            return deepep::megamoe::create_runtime(0, expected_world, expected_bytes, "tcp://127.0.0.1:19091", 30,
-                                                   false, false, true);
-        };
-        setenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "elastic", 1);
-        fails(reserve);
-        unsetenv("DEEPEP_MEGAMOE_RESOURCE_MODE");
-        assert(!deepep::Session::busy() && !allocations);
-        fault = "no-udma";
-        auto fallback = reserve();
-        assert(fallback->udma() && fallback->peer_access_error().empty());
-        assert(qp_count == 1 && mask_calls == 1 && peer_masks.empty() && !fallback->sparse_qp_enabled());
-        assert(shared_jetty == ACLSHMEM_CONFIG_DISABLED);
-        fallback->close();
         fault = "no-mapping";
-        auto missing = reserve();
-        assert(missing->peer_access_error().find("without MTE mappings: 1") != std::string::npos);
-        missing->close();
+        auto unmapped = deepep::megamoe::create_runtime(0, expected_world, expected_bytes, "tcp://127.0.0.1:19091", 30,
+                                                        false, "urma");
+        assert(unmapped->peer_access_error().find("without MTE mappings: 1") != std::string::npos);
+        unmapped->close();
         assert(!deepep::Session::busy());
     } else if (mode == "megamoe-train") {
         // Training has its own range/window contract and shares process exclusion.
         expected_world = 768;
         expected_bytes = 3ULL << 30;
-        fails([]() { deepep::megamoe::create_runtime(0, 2, 2 << 20, "tcp://127.0.0.1:19091", 30, true, true); });
-        fails([]() { deepep::megamoe::create_runtime(0, 2, 2 << 20, "tcp://127.0.0.1:19091", 30, true, false, true); });
+        fails([]() { deepep::megamoe::create_runtime(0, 2, 2 << 20, "tcp://127.0.0.1:19091", 30, true, "urma"); });
         fails([]() {
             deepep::Session s(0, 2, 2 << 20, "tcp://127.0.0.1:19091", 30, true, false, false, false, false, {}, true);
         });
@@ -688,7 +671,8 @@ int main(int argc, char** argv)
         session.close();
         fails([&]() { session.workspace_address(); });
         assert(!deepep::Session::busy());
-        auto mte = deepep::megamoe::create_runtime(0, expected_world, expected_bytes, "tcp://127.0.0.1:19091", 30);
+        auto mte = deepep::megamoe::create_runtime(0, expected_world, expected_bytes, "tcp://127.0.0.1:19091", 30,
+                                                   false, "mte");
         assert(!mte->udma() && qp_count == 0 && mask_calls == 0);
         mte->close();
         assert(!deepep::Session::busy());

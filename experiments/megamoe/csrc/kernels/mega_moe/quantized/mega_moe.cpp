@@ -135,7 +135,7 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
         const auto& config = tiling.dispatchBufferConfig;
         const auto resident = MegaMoeOptimizedImpl::MakeAiv1ResidentUbLayout(
             tiling.h, tiling.epWorldSize, tiling.moeExpertPerRank, config.routeItemsPerBatch, config.bufferCount,
-            config.copyBufferBytes, slots, 1U, tiling.topkWeightsPrefetch != 0, tiling.nativeLl != 0);
+            config.copyBufferBytes, slots, 1U, MegaMoeOptimizedImpl::RouteWeightCount(tiling), tiling.nativeLl != 0);
         // 共享和路由激活复用同一块 UB，发射前检查它与通信区的总容量。
         if (!resident.valid || config.bufferCount > MegaMoeOptimizedImpl::Aiv1AsyncEvents::DispatchSlots ||
             resident.end > ub_bytes || resident.end > 256U * 1024U) {

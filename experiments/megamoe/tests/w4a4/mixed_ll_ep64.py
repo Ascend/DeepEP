@@ -86,7 +86,7 @@ def run_mixed(group, args, config, path):
             bitwise = torch.equal(y.view(torch.int16), reference[mode, bs])
             reused = identity(view) == identities[mode, bs]
             report.update(step=step, previous=previous, bitwise=bitwise, reused=reused)
-            report["passed"] &= bitwise and reused
+            report["passed"] &= bitwise and reused and report["last_launched_ll"] == (mode != "a8w8")
             if not report["passed"]:
                 failed.append(step)
             log.write(json.dumps(report) + "\n")

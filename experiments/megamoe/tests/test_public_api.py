@@ -1,6 +1,7 @@
 # Copyright (c) 2026, Lu Lu
 # Modified by SimpleBright_Man 2026
 
+from contextlib import nullcontext
 from unittest.mock import Mock
 
 import numpy as np
@@ -59,6 +60,70 @@ def test_fp8_weights_remain_nd_without_fp4_format_cast(backend):
         assert weight is pair[0]
         np.testing.assert_array_equal(scale.data, pair[1].data)
     assert not any(isinstance(event, tuple) and event[0] == "format_cast" for event in backend.events)
+
+
+@pytest.mark.parametrize("table", [None, "routed", "shared"])
+def test_ll_prepared_weight_layout(backend, monkeypatch, table):
+    import torch
+    from deep_ep_experimental.megamoe import ll_weights, prepare_weights_for_mega_moe
+
+    monkeypatch.setattr(torch, "Tensor", Tensor, raising=False)
+    monkeypatch.setattr(torch, "int16", "int16", raising=False)
+    monkeypatch.setattr(Tensor, "data_ptr", lambda t: t.data.ctypes.data, raising=False)
+    monkeypatch.setattr(api.npu_api(), "device", nullcontext, raising=False)
+    b = backend.buffer
+    b._use_ll, b._ll_channels, b.num_shared_experts, b._fallback_bytes = True, 1, 1, 4096
+    b._wire_pair = (b.x.data_ptr(), b.x_sf.data_ptr())
+    y = Tensor(np.zeros((17, 1024)), "bfloat16")
+    forward = Mock(return_value=(y,))
+    backend.ext.Plan.optimized_available = True
+    backend.ext.Plan.forward = forward
+    backend.ext.Plan.last_launched_backend = "mte_optimized"
+    plan = backend.ext.Plan
+    backend.ext.Plan = lambda example, *args, **kwargs: plan(example, *args)
+
+    def raw(e, n, k, shared=False):
+        w = Tensor(np.zeros((e, n, k if shared else k // 2)), "float8_e4m3fn" if shared else "uint8")
+        return w, Tensor(np.full((e, n, k // 64, 2), 127), "float8_e8m0fnu")
+
+    routed = prepare_weights_for_mega_moe(raw(2, 512, 1024), raw(2, 1024, 256))
+    shared = prepare_weights_for_mega_moe(raw(1, 512, 1024, True), raw(1, 1024, 256, True), shared=True)
+    args = (y, routed.l1, routed.l2, b, shared.l1, shared.l2)
+    panels = tuple(object() for _ in range(4)), tuple(object() for _ in range(4))
+    convert = Mock(return_value=panels)
+    monkeypatch.setattr(ll_weights, "streams", convert)
+    if table:
+        # A TensorList provides only the first expert and a pointer table to all entries.
+        owner = routed if table == "routed" else shared
+        p1, p2, _ = owner.select_for_call("tiled")
+        for w, s in (p1, p2):
+            w.data, s.data = w.data[:1], s.data[:1]
+        pointers = Tensor(np.zeros((4, owner.count)), "int64")
+        owner.select_for_call = Mock(return_value=(p1, p2, pointers))
+        api.fp8_fp4_mega_moe(*args, activation_clamp=10)
+        convert.assert_not_called()
+        assert b.last_launched_backend == "mte_optimized" and not b.last_launched_ll
+        assert forward.call_args.args[-2 if table == "routed" else -1] is pointers
+        return
+
+    api.fp8_fp4_mega_moe(*args)
+    assert b.last_launched_ll
+    (w1, s1), (w2, s2), _ = routed.select_for_call("tiled")
+    (u1, t1), (u2, t2), _ = shared.select_for_call("tiled")
+    convert.assert_called_once_with(b, (w1, w2, s1, s2), (u1, u2, t1, t2), False, False)
+    assert forward.call_args.args[4:8] == panels[0] and forward.call_args.args[9:13] == panels[1]
+    with monkeypatch.context() as patch:
+        patch.setattr(y, "untyped_storage", routed._continuous[0]._planar[0].untyped_storage)
+        with pytest.raises(ValueError, match="overlap"):
+            api.fp8_fp4_mega_moe(*args, activation_clamp=10)
+    with monkeypatch.context() as patch:
+        patch.setattr(b, "mma_type", "fp4xfp4")
+        with pytest.raises(ValueError, match="a4w4_nd"):
+            api.fp4_fp4_mega_moe(*args)
+    s2.add_(s2)
+    with pytest.raises(ValueError, match="modified in-place"):
+        api.fp8_fp4_mega_moe(*args, activation_clamp=10)
+    forward.assert_called_once()
 
 
 def test_store_group_public_configuration_and_prepare_without_process_group(backend, monkeypatch):

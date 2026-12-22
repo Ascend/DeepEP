@@ -89,8 +89,6 @@ def benchmark_command(plan, run_dir, rank, bs):
         "--output-dir",
         str(run_dir / f"bs_{bs}"),
     ]
-    if plan.get("hybrid_ll") is not None:
-        command.append("--hybrid-ll" if plan["hybrid_ll"] else "--no-hybrid-ll")
     if plan["mode"] == "accuracy":
         command += ["--check-tokens", "0", "--golden-dir", str(Path(plan["root"]) / "benchmark-golden")]
     if plan["timer"]:

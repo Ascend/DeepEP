@@ -44,7 +44,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     }
     if (optimized_tiling_ && optimized_tiling_->nativeLl) {
         TORCH_CHECK(use_optimized && !compute_replay_ && !routed_table && !shared_table &&
-                    x_scales && activation_clamp && optimized_tiling_->llChannels,
+                    x_scales && optimized_tiling_->llChannels,
                     "LL requires prequantized inputs and direct prepared weights");
     }
     TORCH_CHECK(x_fp4.has_value() == is_a4w4_ && x_fp4_sf.has_value() == is_a4w4_,
@@ -213,11 +213,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     const auto stream = c10_npu::getCurrentNPUStream();
     auto ptr = [](const torch::Tensor& tensor) { return static_cast<uint8_t*>(tensor.data_ptr()); };
     auto opt = [&](const c10::optional<torch::Tensor>& tensor) { return tensor ? ptr(*tensor) : nullptr; };
-    last_launched_backend_ = !use_optimized ? "mte_legacy" :
-                             optimized_tiling_->nativeLl ? "hybrid_ll" :
-                             optimized_tiling_->peerPutMode ? "hybrid_wave" :
-                             is_a4w4_ && optimized_tiling_->epWorldSize == 8 && optimized_tiling_->a4Schedule == 15 ?
-                                 "ht_a4" : "mte_optimized";
+    last_launched_backend_ = use_optimized ? "mte_optimized" : "mte_legacy";
     const auto* tiling = use_optimized ? reinterpret_cast<const uint8_t*>(optimized_tiling_.get())
                                        : reinterpret_cast<const uint8_t*>(&tiling_);
     MegaMoeTilingData local_legacy_tiling;

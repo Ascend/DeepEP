@@ -11,6 +11,7 @@ from deep_ep_experimental.megamoe import api, backend, ll_weights
 
 @pytest.fixture
 def peer(monkeypatch):
+    monkeypatch.setattr(api, "_extension", lambda: SimpleNamespace(ll_device_supported=lambda: True))
     monkeypatch.setattr(backend, "_board_supports_udma", lambda: True)
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "auto")
     monkeypatch.setenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "dedicated")
@@ -34,7 +35,7 @@ def peer(monkeypatch):
 @pytest.mark.parametrize("mma", ["fp8xfp4", "fp4xfp4"])
 def test_peer_wave(peer, experts, mma):
     peer.update(experts=experts, mma_type=mma)
-    backend.validate_peer_wave(**peer)
+    assert backend.ll_eligible(**peer)
     assert backend.mte_config_supported(64, experts, 1024, 6, 5120, 2304, mma, 1)
 
 
@@ -56,7 +57,7 @@ def test_peer_wave(peer, experts, mma):
         {"hidden": 1280},
         {"hidden": 8704},
         {"intermediate": 0},
-        {"intermediate": 384},
+        {"intermediate": 320},
         {"intermediate": 4352},
         {"topk": 0},
         {"topk": 17},
@@ -68,24 +69,42 @@ def test_peer_wave(peer, experts, mma):
     ],
 )
 def test_non_peer_layouts_do_not_reserve_queues(peer, override):
-    with pytest.raises(ValueError, match="LL requires"):
-        backend.validate_peer_wave(**{**peer, **override})
+    assert not backend.ll_eligible(**{**peer, **override})
+
+
+@pytest.mark.parametrize(
+    "ep,experts,h,inner,k,shared",
+    [
+        (4, 8, 1024, 256, 2, 0),
+        (8, 128, 6144, 3072, 4, 1),
+        (16, 512, 2560, 640, 10, 0),
+        (32, 288, 4096, 2048, 8, 1),
+        (64, 256, 6144, 2048, 8, 1),
+        (64, 896, 3584, 3072, 16, 0),
+        (64, 512, 1536, 1536, 16, 1),
+        (128, 384, 7168, 3072, 6, 0),
+    ],
+)
+def test_a4_mte_layout_is_independent_of_ll(ep, experts, h, inner, k, shared):
+    assert backend.mte_config_supported(ep, experts, 1024, k, h, inner, "fp4xfp4", shared)
+    assert not backend.mte_config_supported(ep, experts, 1024, 33, h, inner, "fp4xfp4", shared)
+    assert not backend.mte_config_supported(ep, experts, 1024, k, h + 64, inner, "fp4xfp4", shared)
 
 
 def test_dedicated_queue_required(peer, monkeypatch):
     monkeypatch.setenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "elastic")
-    with pytest.raises(ValueError, match="dedicated"):
-        backend.validate_peer_wave(**peer)
+    assert not backend.ll_eligible(**peer)
     monkeypatch.setenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "dedicated")
     monkeypatch.setattr(backend, "_board_supports_udma", lambda: False)
-    with pytest.raises(ValueError, match="dedicated"):
-        backend.validate_peer_wave(**peer)
+    assert not backend.ll_eligible(**peer)
 
 
 @pytest.mark.parametrize("mma", ["fp8xfp4", "fp4xfp4"])
 @pytest.mark.parametrize(
     "h,inner,k,experts,shared",
     [
+        (2560, 640, 10, 512, 1),
+        (1536, 1536, 16, 512, 1),
         (3072, 1536, 8, 256, 0),
         (4096, 1536, 8, 128, 0),
         (6144, 2048, 8, 256, 1),
@@ -95,23 +114,33 @@ def test_dedicated_queue_required(peer, monkeypatch):
         (8192, 4096, 13, 1024, 0),
     ],
 )
-def test_extended_shapes_support_registered_ll_not_legacy_peer_wave(peer, mma, h, inner, k, experts, shared):
-    def check(transport, ll):
-        return backend.check_wave_options(
-            64, 8, experts, shared, h, inner, k, 1, mma, True, False, False,
-            transport, ll, None, "swiglu", (0, 0, 0, 0),
-        )
-
-    assert check("hybrid", True)
-    assert not check("auto", False)
-    with pytest.raises(ValueError, match="No dedicated"):
-        check("hybrid", False)
+def test_extended_shapes_support_registered_ll(peer, mma, h, inner, k, experts, shared):
+    assert backend.ll_eligible(64, 8, experts, shared, h, inner, k, 1, mma, True)
 
 
 @pytest.mark.parametrize("mma", ["fp8xfp4", "fp4xfp4"])
-@pytest.mark.parametrize("world,experts", [(4, 448), (8, 384), (16, 384), (24, 384), (32, 896), (64, 896)])
-@pytest.mark.parametrize("auto", [True, False])
-def test_ll_window_geometry(peer, backend, monkeypatch, mma, world, experts, auto):
+@pytest.mark.parametrize(
+    "world,experts,h,inner,k,shared",
+    [
+        (4, 448, 5120, 2304, 6, 1),
+        (8, 8, 1024, 256, 2, 0),
+        (16, 512, 2560, 640, 10, 1),
+        (24, 384, 5120, 2304, 6, 1),
+        (32, 288, 4096, 2048, 8, 1),
+        (32, 352, 4096, 1536, 8, 1),
+        (64, 384, 5120, 2304, 6, 1),
+        (64, 448, 5120, 2304, 6, 1),
+        (64, 256, 6144, 2048, 8, 1),
+        (64, 512, 8192, 2048, 10, 1),
+        (64, 256, 2048, 512, 8, 1),
+        (64, 128, 6144, 3072, 4, 1),
+        (64, 896, 3584, 3072, 16, 0),  # routed projection only
+        (64, 512, 1536, 1536, 16, 1),
+        (64, 384, 7168, 3072, 6, 0),
+        (64, 384, 7168, 3072, 6, 1),
+    ],
+)
+def test_ll_window_geometry(peer, backend, monkeypatch, mma, world, experts, h, inner, k, shared):
     # Exercise the public constructor, including the native registration ABI.
     dist, ext = backend.dist, backend.ext
     ext.ll_device_supported = lambda: True
@@ -137,14 +166,13 @@ def test_ll_window_geometry(peer, backend, monkeypatch, mma, world, experts, aut
     ext._WaveWindow = window
     monkeypatch.setattr(type(backend.buffer.x), "data_ptr", lambda t: t.data.ctypes.data, raising=False)
     buf = api.SymmBuffer(
-        pg, experts, 32, 16, 3584, 3072, 0, mma, ranks_per_node=min(8, world), route_weight_before_quant=True,
-        **({} if auto else {"hybrid_ll": True, "combine_transport": "hybrid"}),
+        pg, experts, 32, k, h, inner, shared, mma, ranks_per_node=min(8, world), route_weight_before_quant=True,
     )
     try:
-        assert calls == [(4096, 2 << 20, packed, "ep64" if world > 8 else "", 3584, 16)]
-        assert buf.hybrid_ll and buf._wave_options["ll_channels"] == (42 if world > 8 else 1)
-        assert buf.topk_idx.shape == (32, 16)
-        assert (buf.x_fp4_sf if packed else buf.x_sf).shape == (32, 112)
+        assert calls == [(4096, 2 << 20, packed, "ep64" if world > 8 else "", h, k)]
+        assert buf._session_backend == "mte" and buf.uses_ll and buf._ll_channels == (42 if world > 8 else 1)
+        assert buf.topk_idx.shape == (32, k)
+        assert (buf.x_fp4_sf if packed else buf.x_sf).shape == (32, h // 32)
     finally:
         buf.destroy()
 
@@ -192,34 +220,76 @@ def test_ll_conversion_failure_precedes_collective_selection(backend, automatic,
         assert buf._agreed_ll is None
 
 
+@pytest.mark.parametrize("mma,shared", [("fp8xfp4", 2), ("fp4xfp4", 1)])
+def test_preweighted_mte_without_registered_window(backend, mma, shared):
+    backend.ext.ll_device_supported = lambda: False
+    backend.ext.buffer_size = lambda *args, **kwargs: 2 << 20
+    buf = api.SymmBuffer(
+        backend.buffer.group, 128, 32, 16, 3584, 3072, shared, mma, ranks_per_node=2, route_weight_before_quant=True,
+    )
+    try:
+        assert not buf.uses_ll and buf._session_backend == "mte"
+        assert buf.route_weight_before_quant and buf.topk_weights.shape == (32, 16)
+    finally:
+        buf.destroy()
+
+
+def test_mte_keeps_legacy_hidden_alignment_for_post_weighting(backend):
+    group = backend.buffer.group
+    buf = api.SymmBuffer(group, 128, 32, 16, 1152, 3072)
+    buf.destroy()
+    with pytest.raises(ValueError, match="H aligned to 256"):
+        api.SymmBuffer(group, 128, 32, 16, 1152, 3072, route_weight_before_quant=True)
+
+
+def test_mixed_views_share_main_mte_runtime_without_ll(backend):
+    backend.ext.ll_device_supported = lambda: False
+    backend.ext.buffer_size = lambda *args, **kwargs: 2 << 20
+    owner = api.SymmBuffer.mixed_ll(backend.buffer.group, 4, 32, 2, 1024, 384)
+    try:
+        for i, view in enumerate((owner.a8w4, owner.a4w4, owner.a8w8)):
+            assert view._runtime is owner._runtime and view._session_backend == "mte"
+            assert not view.uses_ll and view._ll_heap_offset == i * (2 << 20)
+        assert owner.symmetric_buffer_bytes == 6 << 20
+    finally:
+        owner.destroy()
+
+
 def test_ll_and_wave_use_independent_protocol_state(backend):
     buf = backend.buffer
     buf._fallback_bytes = 3 << 20
-    buf._wave_options = {"ll_channels": 1}
-    buf.peer_queues_reserved = buf.early_reduce = buf.hybrid_ll = True
+    buf._ll_channels = 1
+    buf._use_ll = True
     plans = []
     native_plan = backend.ext.Plan
 
     def plan(example, *args, **kwargs):
         plans.append((args[9], args[10], kwargs))
-        return native_plan(example, *args)
+        result = native_plan(example, *args)
+        result.context_tensor = object()
+        return result
 
     backend.ext.Plan = plan
     buf._prepare(2, capturing=False, call_backend="mte")
     ll_plan = buf._plan
-    buf._prepare(2, capturing=False, call_backend="wave")
+    buf._prepare(2, capturing=False, call_backend="mte", fallback=True)
     assert buf._plan is not ll_plan
     buf._prepare(2, capturing=False, call_backend="mte")
     assert buf._plan is ll_plan
+    assert buf._mte_context is ll_plan.context_tensor
     assert len(plans) == 2
     assert plans[0][:2] == (4096, 2 << 20)
-    assert plans[0][2]["options"] == {"ll_channels": 1}
+    assert plans[0][2] == {"ll_channels": 1}
     assert plans[1] == (4096 + (2 << 20), 3 << 20, {})
+    buf.retain_prepared_plan()
+    assert buf._graph_plans[2] is ll_plan
+    with pytest.raises(RuntimeError, match="live dispatch"):
+        buf.enable_compute_replay()
 
 
 def test_ll_registration_failure_falls_back_before_post(backend):
     buf = backend.buffer
-    buf.hybrid_ll = buf.peer_queues_reserved = buf.early_reduce = True
+    buf._use_ll = True
     buf._fallback_bytes = 3 << 20
     calls = []
 
@@ -231,7 +301,7 @@ def test_ll_registration_failure_falls_back_before_post(backend):
     with pytest.warns(RuntimeWarning, match="registration unavailable"):
         buf._bind_window()
     assert calls == [(4096, 2 << 20)]
-    assert not buf.hybrid_ll and not buf.peer_queues_reserved and not buf.early_reduce
+    assert not buf.uses_ll
     assert buf._registered is None and buf._fallback_bytes == 0
     assert (buf._ll_heap_offset, buf._mte_symm_bytes) == (2 << 20, 3 << 20)
 
@@ -241,7 +311,7 @@ def test_auto_selection_preserves_urma_crossover(peer, monkeypatch):
     monkeypatch.setattr(api, "_extension", lambda: ext)
 
     def automatic(capacity):
-        return backend.ll_eligible(4, 4, 16, 0, 1024, 256, 4, capacity, "fp8xfp4", True, automatic=True)
+        return backend.ll_eligible(4, 4, 16, 0, 1024, 256, 4, capacity, "fp8xfp4", True)
 
     assert automatic(255)
     assert not automatic(256)
@@ -293,3 +363,54 @@ def test_s0_ll_streams_and_cache(monkeypatch, packed):
     v.add_(1)
     with pytest.raises(RuntimeError, match="Warm up"):
         ll_weights.streams(owner, routed, empty, packed, True)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_ll_pads_gate_up_and_down_as_one_layer(monkeypatch, packed):
+    torch = pytest.importorskip("torch")
+    if not hasattr(torch, "float8_e8m0fnu"):
+        pytest.skip("CPU torch lacks E8M0")
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_format_cast=lambda x, fmt: x))
+    inner, hidden = 640, 1024
+
+    def projection(up, dense, padded):
+        n, k = (inner * 2, hidden) if up else (hidden, inner)
+        packing = 1 if dense else 2
+        data = torch.arange(n * k // packing, dtype=torch.uint8).view(1, n, -1)
+        scale = (torch.arange(n * k // 32, dtype=torch.uint8) % 57 + 80).view(1, n, -1, 2)
+        if padded:
+            # Independent reference: pad planar gate and up *before* interleaving.
+            def extend(x, fill):
+                if up:
+                    halves = x.reshape(2, inner, -1)
+                    return torch.nn.functional.pad(halves, (0, 0, 0, 128), value=fill).reshape(1, -1, *x.shape[2:])
+                return torch.nn.functional.pad(x.flatten(2), (0, 128 * x.flatten(2).size(2) // inner), value=fill).reshape(
+                    1, n, -1, *x.shape[3:])
+            data = extend(data, 0)
+            scale = extend(scale, 127 if dense or packed else 121)
+        if not dense and up:
+            data = api._interleave_gate_up_128(data)
+            scale = api._interleave_gate_up_128(scale)
+        scale = scale.view(torch.float8_e8m0fnu)
+        if dense:
+            data = data.view(torch.float8_e4m3fn)
+        elif not packed:
+            data = api._tilepack_fp4_for_nz_cast(data)
+            scale = api._pack_weight_scale_blocks(scale)
+        return data, scale
+
+    def layer(dense, padded):
+        u, su = projection(True, dense, padded)
+        v, sv = projection(False, dense, padded)
+        return u, v, su, sv
+
+    def convert(padded):
+        owner = SimpleNamespace(num_shared_experts=1)
+        routed, shared = layer(False, padded), layer(True, padded)
+        panels = ll_weights.streams(owner, routed, shared, packed, False)
+        assert ll_weights.streams(owner, routed, shared, packed, True) is panels
+        return panels[0] + panels[1]
+
+    for actual, expected in zip(convert(False), convert(True)):
+        assert actual.dtype == expected.dtype
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))

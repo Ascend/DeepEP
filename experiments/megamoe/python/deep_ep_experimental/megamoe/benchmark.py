@@ -92,6 +92,7 @@ def accuracy(
     group,
     golden_dir,
     input_kind,
+    buffer=None,
 ):
     import numpy as np
     from .golden import cache_path, compare, contract, load
@@ -119,6 +120,8 @@ def accuracy(
         reference="cached_numpy_quantization_aware_not_bitwise",
     )
     report["passed"] &= report["counts_equal"]
+    if buffer is not None:
+        report.update(backend=buffer.last_launched_backend, last_launched_ll=buffer.last_launched_ll)
     if cumulative_stats is not None:
         report["cumulative_counts_equal"] = bool(np.array_equal(cumulative_stats.cpu().numpy(), 7 + 2 * expected_local))
         report["passed"] &= report["cumulative_counts_equal"]
@@ -126,28 +129,19 @@ def accuracy(
     return group.all_gather(report, f"accuracy reports BS={bs}")
 
 
-def _use_ll(args, policy, world, per_host, capacity):
-    """Resolve benchmark-only constraints before any rank enters HCCL."""
+def _needs_hccl(policy, world, per_host, capacity):
+    """Only provision the cross-host communicator. SymmBuffer chooses the execution path."""
     from .backend import ll_eligible
 
-    required = args.hybrid_ll or args.mixed_ll
-    if args.hybrid_ll is False or args.combine_transport == "mte":
-        return False
     model = policy["model"]
     mode = policy["routed_mode"]
-    supported = (
-        args.input == "fp8" and policy["route_weight_before_quant"] and mode in ("a8w4", "a4w4")
-        and policy["activation"] == "swiglu" and policy["activation_clamp"] is not None
-        and "rms_eps" not in policy and args.early_reduce is None
-        and not (args.wave_groups or args.dispatch_slots or args.hybrid_schedule or args.a4_mte_schedule)
+    return (
+        world > per_host and policy["route_weight_before_quant"] and mode in ("a8w4", "a4w4")
+        and policy["activation"] == "swiglu" and "rms_eps" not in policy
         and ll_eligible(world, per_host, model["num_experts"], model["num_shared_experts"],
                         model["hidden"], model["intermediate_hidden"], model["num_topk"], capacity,
-                        "fp4xfp4" if mode == "a4w4" else "fp8xfp4", True,
-                        automatic=not required and args.combine_transport == "auto")
+                        "fp4xfp4" if mode == "a4w4" else "fp8xfp4", True)
     )
-    if required and not supported:
-        raise ValueError("LL requires a supported topology, buffered W4, hard-clamped pre-quant SwiGLU and no RMSNorm")
-    return supported
 
 
 def expected_ctp_rows(incoming, rank):
@@ -204,24 +198,13 @@ def main():
         "--golden-dir", type=Path, default=Path("benchmark-golden"), help="Precomputed CPU Golden cache"
     )
     parser.add_argument("--relative-rmse", type=float, default=0.02, help="Timer on/off output tolerance only")
-    ll = parser.add_mutually_exclusive_group()
-    ll.add_argument("--mixed-ll", action="store_true", help="Use the registered mixed-precision views")
-    ll.add_argument("--hybrid-ll", action=argparse.BooleanOptionalAction,
-                    help="Require or disable LL for W4 (default: auto)")
     parser.add_argument("--clock-align", choices=(0, 1), type=int, default=0)
     parser.add_argument("--clock-align-lead-us", type=int, default=200000)
-    parser.add_argument("--combine-transport", choices=("hybrid", "mte", "auto"), default="auto")
-    parser.add_argument("--early-reduce", action="store_true", default=None)
-    for key in ("wave-groups", "dispatch-slots", "hybrid-schedule", "a4-mte-schedule"):
-        parser.add_argument("--" + key, type=lambda value: int(value, 0), default=0)
     args = parser.parse_args()
     config = load_config(args.config, args.bs_values)
     if args.input is None:
         pre = config.get("route_weight_before_quant", config.get("numerics", "").startswith("deepgemm-"))
         args.input = "fp8" if pre else "bf16"
-    if (args.hybrid_ll or args.mixed_ll) and (args.input != "fp8" or args.combine_transport == "mte"
-            or args.early_reduce or args.wave_groups or args.dispatch_slots or args.hybrid_schedule or args.a4_mte_schedule):
-        parser.error("LL expects buffered MX input (--input fp8) and owns its scheduling policy")
     if args.check_tokens < 0 or not 0 < args.relative_rmse < 1:
         parser.error("Invalid accuracy sample count or tolerance")
     import torch
@@ -255,8 +238,10 @@ def run(args, config, group):
     eight = policy["routed_mode"] == "a8w8"
     pre = policy["route_weight_before_quant"]
     per_host = int(os.environ["LOCAL_WORLD_SIZE"])
-    registered = _use_ll(args, policy, world, per_host, max(config["bs_values"]))
-    hccl = registered and world > per_host
+    # As in main, a direct multi-BS run reuses one buffer. The batch launcher
+    # runs each BS separately when capacity-specific measurements are wanted.
+    capacity = max(config["bs_values"])
+    hccl = _needs_hccl(policy, world, per_host, capacity)
     if pre and args.input != "fp8":
         raise ValueError("Use --input fp8 for independently quantized FP4 routed and FP8 shared inputs")
     if eight and (config["model"]["num_shared_experts"] or pre):
@@ -274,9 +259,7 @@ def run(args, config, group):
             args.timer,
             args.timer_ranks,
             args.check_tokens,
-            args.relative_rmse, args.mixed_ll, args.hybrid_ll, args.clock_align, args.clock_align_lead_us,
-            args.combine_transport, args.early_reduce, args.wave_groups, args.dispatch_slots, args.hybrid_schedule,
-            args.a4_mte_schedule, registered, per_host,
+            args.relative_rmse, args.clock_align, args.clock_align_lead_us, hccl, per_host,
         ),
     )
     timer_ranks = args.timer_ranks if args.timer_ranks is not None else list(range(min(world, 8)))
@@ -314,40 +297,25 @@ def run(args, config, group):
         local_rank=int(os.environ["LOCAL_RANK"]),
         timer_ranks=timer_ranks,
         host_coordination="tcpstore",
-        device_communication=("mte_ctp" if hccl else "mte") if registered else args.combine_transport,
+        device_communication="auto",
         api=forward.__name__,
         numerical_contract=policy["numerical_contract"],
         measurement="full_moe",
         weight_storage=policy["weight_storage"],
         clock_align=bool(args.clock_align),
-        mixed_ll=args.mixed_ll,
-        hybrid_ll=registered and not args.mixed_ll,
-        hybrid_ll_requested=args.hybrid_ll,
         created_utc=datetime.now(timezone.utc).isoformat(),
         build=json.loads(files("deep_ep").joinpath("_build_info.json").read_text()),
     )
     (rank_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     model = config["model"]
-    shape = dict(model, num_max_tokens_per_rank=max(config["bs_values"]), ranks_per_node=per_host)
     if hccl:
         torch.distributed.init_process_group("hccl")
         torch.distributed.barrier()
-    if args.mixed_ll:
-        owner = SymmBuffer.mixed_ll(group, **shape)
-        buffer = owner.a4w4 if packed else owner.a8w4
-    else:
-        owner = buffer = SymmBuffer(
-            group, **shape, mma_type="fp4xfp4" if packed else "fp8xfp8" if eight else "fp8xfp4",
-            activation=policy["activation"], route_weight_before_quant=pre,
-            hybrid_ll=args.hybrid_ll if registered else False,
-            combine_transport=args.combine_transport, early_reduce=args.early_reduce,
-            wave_groups=args.wave_groups, dispatch_slots=args.dispatch_slots, hybrid_schedule=args.hybrid_schedule,
-            a4_mte_schedule=args.a4_mte_schedule,
-        )
-    if registered and not buffer.hybrid_ll:
-        registered = False
-        manifest.update(hybrid_ll=False, device_communication="mte")
-        (rank_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    buffer = SymmBuffer(
+        group, **model, num_max_tokens_per_rank=capacity, ranks_per_node=per_host,
+        mma_type="fp4xfp4" if packed else "fp8xfp8" if eight else "fp8xfp4",
+        activation=policy["activation"], route_weight_before_quant=pre,
+    )
     layout = "a4w4_nd" if packed else "auto"
     extra = dict(activation=policy["activation"], activation_clamp=policy["activation_clamp"])
     if "rms_eps" in policy:
@@ -371,8 +339,8 @@ def run(args, config, group):
     # unused URMA and planar copies, especially for large local expert counts.
     prepared = transform_weights_for_mega_moe(
         *(device_pair(p, fp8=eight) for p in raw),
-        layout="tiled" if registered and not packed else layout,
-        keep_planar=not registered,
+        layout="tiled" if buffer.uses_ll and not packed else layout,
+        keep_planar=not buffer.uses_ll,
     )
     shared_raw, shared_kwargs = None, {}
     if model["num_shared_experts"]:
@@ -405,20 +373,7 @@ def run(args, config, group):
         buffer.topk_idx[:bs].copy_(torch.from_numpy(ids))
         buffer.topk_weights[:bs].copy_(torch.from_numpy(weights))
         buffer.validate_inputs(bs, x=activation)
-        owner.prepare(bs)
-        (case / "resources.json").write_text(
-            json.dumps(
-                dict(
-                    workspace_bytes=buffer.workspace_bytes,
-                    symmetric_buffer_bytes=owner.symmetric_buffer_bytes,
-                    schedule=buffer.flash_schedule,
-                    prepared_bs=bs,
-                    max_tokens=buffer.num_max_tokens_per_rank,
-                ),
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
+        buffer.prepare(bs)
         result = torch.empty((bs, model["hidden"]), device="npu", dtype=torch.bfloat16)
 
         def call(timer=None, stats=None):
@@ -449,13 +404,20 @@ def run(args, config, group):
                     f"batch_iterations={config['iters']}",
                     flush=True,
                 )
-        # LL's first call prepares the device weight streams and verifies the actual
-        # launch backend. Keep that one-time work outside profiling, even at warmup=0.
-        for _ in range(max(config["warmup"], int(registered))):
+        # Keep collective layout selection and panel preparation outside profiling.
+        for _ in range(max(config["warmup"], int(buffer.uses_ll))):
             call()
         torch.npu.synchronize()
-        if registered and buffer.last_launched_backend != "hybrid_ll":
-            raise RuntimeError(f"Expected LL, got {buffer.last_launched_backend}")
+        # The collective warmup may have selected a fallback plan.
+        resources = dict(
+            workspace_bytes=buffer.workspace_bytes,
+            symmetric_buffer_bytes=buffer.symmetric_buffer_bytes,
+            uses_ll=buffer.uses_ll,
+            schedule=buffer.flash_schedule,
+            prepared_bs=bs,
+            max_tokens=buffer.num_max_tokens_per_rank,
+        )
+        (case / "resources.json").write_text(json.dumps(resources, indent=2), encoding="utf-8")
         group.barrier(f"warmup BS={bs}")
         gate = ClockGate(group, torch, case, bs, lead_us=args.clock_align_lead_us) if args.clock_align else None
         if args.mode == "accuracy":
@@ -477,8 +439,11 @@ def run(args, config, group):
                 group=group,
                 golden_dir=args.golden_dir,
                 input_kind=args.input,
+                buffer=buffer,
             )
-            if registered:
+            if any(row["last_launched_ll"] != buffer.last_launched_ll for row in reports):
+                raise RuntimeError("Ranks disagree on the executed communication path")
+            if buffer.last_launched_ll:
                 # Preserve per-expert counts for the partial CTP planes.
                 import numpy as np
                 hist = np.bincount(ids.ravel(), minlength=model["num_experts"])
@@ -493,7 +458,7 @@ def run(args, config, group):
                 raise AssertionError(f"BS={bs}: accuracy FAILED; see {case / 'accuracy.json'}")
             if rank == 0:
                 print(
-                    f"[ACCURACY] BS={bs} backend={buffer.last_launched_backend} "
+                    f"[ACCURACY] BS={bs} backend={buffer.last_launched_backend} ll={buffer.last_launched_ll} "
                     f"all {world} ranks passed ({args.input}, sampled={args.check_tokens})",
                     flush=True,
                 )
@@ -507,11 +472,13 @@ def run(args, config, group):
             report["alignment"] = {"device_clock": True} if gate else config["alignment"]
             report["measurement"] = "full_moe"
             report["backend"] = buffer.last_launched_backend
+            report["last_launched_ll"] = buffer.last_launched_ll
             report["kernel_names"] = sorted({sample["name"] for sample in samples})
             (case / "profiling.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
             if rank == 0:
                 print(
-                    f"[PERF] BS={bs} backend={buffer.last_launched_backend} MegaMoe E2E={report['mean_us']:.3f}us "
+                    f"[PERF] BS={bs} backend={buffer.last_launched_backend} ll={buffer.last_launched_ll} "
+                    f"MegaMoe E2E={report['mean_us']:.3f}us "
                     f"rank-max-mean={report['rank_max_mean_us']:.3f}us "
                     f"rounds={report['rounds']}/{report['recorded_rounds']} "
                     f"(last ceil(iters/2); kernel Duration; rank-min mean; timer off)",
@@ -564,7 +531,7 @@ def run(args, config, group):
         del prefix
         group.barrier(f"case complete BS={bs}")
     group.barrier("before SHMEM teardown")
-    owner.destroy()
+    buffer.destroy()
     if hccl:
         torch.distributed.destroy_process_group()
     group.close()

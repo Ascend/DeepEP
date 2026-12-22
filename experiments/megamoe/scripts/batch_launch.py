@@ -48,8 +48,6 @@ def parse_args(argv=None):
     parser.add_argument("--input", choices=("fp8", "bf16"), default="fp8")
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
     parser.add_argument("--mode", choices=("perf", "accuracy"), default="perf")
-    parser.add_argument("--hybrid-ll", action=argparse.BooleanOptionalAction,
-                        help="Require or disable LL for W4 (default: auto)")
     parser.add_argument("--no-timer", action="store_true", help="Disable timer collection and parsing")
     timer_parse = parser.add_mutually_exclusive_group()
     timer_parse.add_argument(
@@ -125,7 +123,6 @@ def make_plan(args):
         input=args.input,
         routing=args.routing,
         mode=args.mode,
-        hybrid_ll=args.hybrid_ll,
         timer=not args.no_timer,
         parse_timer=not args.no_timer and args.parse_timer is not False,
         wheel=wheel,

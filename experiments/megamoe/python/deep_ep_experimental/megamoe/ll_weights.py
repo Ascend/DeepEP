@@ -34,9 +34,10 @@ def streams(owner, routed, shared, packed, capturing):
     if capturing:
         raise RuntimeError("Warm up these LL weights with the same buffer before capture")
 
-    def projection(value, exponent, *, dense, gate=False):
-        # Input axes remain unchanged for the plan's shape checks. In memory
-        # each N256 panel is a stream of K strips in issue order.
+    inner = routed[0].shape[1] // 2
+
+    def projection(value, exponent, *, dense, up):
+        # Each N256 panel is a stream of K strips in issue order.
         narrow = not dense and not packed
         matrix = value if packed else torch_npu.npu_format_cast(value, 2)
         if narrow:
@@ -51,11 +52,26 @@ def streams(owner, routed, shared, packed, capturing):
         else:
             # Routed ND GMM1 is paired by _native_nd_pair. Shared weights
             # retain their two planar halves until this conversion.
-            if gate:
+            if dense and up:
                 matrix = _interleave_gate_up_128(matrix.view(torch.uint8)).view(value.dtype)
                 exponent = _interleave_gate_up_128(exponent.view(torch.uint8)).view(exponent.dtype)
             pairs = _pack_weight_scale_blocks(exponent)
         e, n, width = matrix.shape
+        if inner % 256:
+            # The last 128 channels form one extra gate/up panel and two
+            # scale pairs per down panel. Pad only the private cached copy.
+            pad = torch.nn.functional.pad
+            if up:
+                matrix = pad(matrix.view(torch.uint8), (0, 0, 0, 256))
+                pairs = pad(pairs.view(torch.uint8), (0, 0, 0, 0, 0, 256), value=127)
+                n += 256
+            else:
+                tail = 128 if dense else 64
+                matrix = pad(matrix.view(torch.uint8), (0, tail))
+                blocks = pairs.view(torch.uint8).reshape(e, n // 256, inner // 64, 256, 2)
+                pairs = pad(blocks, (0, 0, 0, 0, 0, 2), value=127).reshape(e, n, -1, 2)
+                width += tail
+            pairs = pairs.view(exponent.dtype)
         strip = 16 if narrow else 32
         tiles = matrix.view(torch.uint8).reshape(e, n // 256, 256, width // strip, strip)
         weight = tiles.transpose(2, 3).contiguous().reshape(matrix.shape).view(value.dtype)
@@ -65,8 +81,10 @@ def streams(owner, routed, shared, packed, capturing):
 
     def layer(items, dense):
         a, b, sa, sb = items
-        u, su = projection(a, sa, dense=dense, gate=dense)
-        v, sv = projection(b, sb, dense=dense)
+        if a.shape[1] != 2 * inner or b.shape[2] * (1 if dense else 2) != inner:
+            raise ValueError("LL projections must use the same intermediate width")
+        u, su = projection(a, sa, dense=dense, up=True)
+        v, sv = projection(b, sb, dense=dense, up=False)
         return u, v, su, sv
 
     result = (layer(routed, False), layer(shared, True) if has_shared else shared)

@@ -147,9 +147,9 @@ HOST_DEVICE uint32_t CalcSendMaskExpertCapacity(const MegaMoeOptimizedTilingData
 }
 
 // 对称窗口中的行步长必须与 Dispatch 拷贝槽一致。
-HOST_DEVICE int64_t CalcQuantTokenScaleBytes(int64_t h, uint32_t elemsPerByte, bool withWeights = true)
+HOST_DEVICE int64_t CalcQuantTokenScaleBytes(int64_t h, uint32_t elemsPerByte, uint32_t weightCount)
 {
-    return MakeMxDispatchRecord(static_cast<uint32_t>(h), elemsPerByte, withWeights).quantTokenScaleAlignBytes;
+    return MakeMxDispatchRecord(static_cast<uint32_t>(h), elemsPerByte, weightCount).quantTokenScaleAlignBytes;
 }
 
 // Combine 回传一行 BF16，不附带量化 scale。
@@ -167,6 +167,7 @@ struct PeermemSizeParams {
     int64_t epWorldSize;
     int64_t yDtypeSize;
     uint32_t elemsPerByte;
+    uint32_t weightCount;
 };
 
 /*
@@ -184,7 +185,7 @@ HOST_DEVICE int64_t CalcPeermemLeastSize(const PeermemSizeParams& params)
     const int64_t railBytes =
         CalcServerNum(params.epWorldSize) * CalcRailTopkIdsSlotDataBytes(params.numMaxTokensPerRank, params.topK);
 
-    int64_t tokenScaleBytes = CalcQuantTokenScaleBytes(params.h, params.elemsPerByte);
+    int64_t tokenScaleBytes = CalcQuantTokenScaleBytes(params.h, params.elemsPerByte, params.weightCount);
     int64_t quantTokenScaleSize = Ops::Base::CeilAlign(params.numMaxTokensPerRank * tokenScaleBytes, ALIGN_512);
     int64_t combineTokenBytes = CalcCombineTokenBytes(params.h, params.yDtypeSize);
     int64_t combineSendSize =
@@ -237,7 +238,7 @@ struct PeermemInfo {
         offset += CalcRailTopkIdsRecvSize(tilingData);
 
         const int64_t tokenScaleBytes =
-            CalcQuantTokenScaleBytes(tilingData->h, elemsPerByte, tilingData->topkWeightsPrefetch != 0);
+            CalcQuantTokenScaleBytes(tilingData->h, elemsPerByte, RouteWeightCount(*tilingData));
         {
             quantTokenScalePtr = base + offset;
             offset += Ops::Base::CeilAlign(static_cast<int64_t>(tilingData->numMaxTokensPerRank) * tokenScaleBytes,

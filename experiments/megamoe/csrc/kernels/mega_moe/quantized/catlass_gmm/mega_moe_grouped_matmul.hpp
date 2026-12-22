@@ -317,9 +317,9 @@ protected:
     __aicore__ inline bool NativeSharedB() const
     {
         if (nativeLl_ && !PACKED_WEIGHT && !AivWriteback) return true;
-        return !IsGmm2 && !PACKED_WEIGHT && !AivWriteback &&
-               ((config_.k == 5120U && config_.n == 4608U) ||
-                (config_.k == 2304U && config_.n == 5120U));
+        // NZ loads need complete MX groups and a representable DMA stride.
+        return !IsGmm2 && C::IS_SHARED && std::is_same_v<W, __fp8e4m3> && !AivWriteback &&
+               config_.k % 64U == 0 && config_.n % 256U == 0 && config_.n <= 0xffffU;
     }
     template <class InputReady = Catlass::EmptyClass>
     __aicore__ inline void ComputeProjection(uint32_t m, uint32_t weightN, uint32_t rows, uint32_t cols,
