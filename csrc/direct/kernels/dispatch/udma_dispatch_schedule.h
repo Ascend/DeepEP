@@ -1,5 +1,9 @@
 #pragma once
 
+#ifdef DEEPEP_TEST_STOP_DEVICE
+#include "kernels/common/recovery.h"
+#endif
+
 #include "kernels/dispatch/dispatch_device_trace.h"
 #include "kernels/dispatch/dispatch_diagnostics.h"
 #include "kernels/dispatch/dispatch_scale_pack.h"
@@ -409,6 +413,11 @@ __aicore__ inline void DispatchRemoteImpl(
     trace.Mark(DispatchDeviceTrace::IncomingBegin);
     WaitIncoming<true>(workspace, td, core, cores, td.udma_workers_per_peer * Qps);
     trace.Mark(DispatchDeviceTrace::IncomingDone);
+#ifdef DEEPEP_TEST_STOP_DEVICE
+    // Publish has released WQE staging. Quiet uses only the SQ state.
+    if (core == 0)
+        TestStopWindow(td.recovery, StopPoint::DispatchQuiet, resource.template GetBufferByByte<uint64_t>(0));
+#endif
     sender.Quiet();
     trace.Mark(DispatchDeviceTrace::QuietDone);
     // Default SO markers cover payload only; channel_metadata also covers the

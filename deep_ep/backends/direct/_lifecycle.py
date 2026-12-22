@@ -13,6 +13,7 @@ def remember_init(method):
     def wrapped(self, *args, **kwargs):
         self._lifecycle_lock = RLock()
         self._host_wait_aborted = False
+        self._recovery = None
         method(self, *args, **kwargs)
         self._reinitialize_args = args
         self._reinitialize_kwargs = kwargs.copy()
@@ -48,15 +49,78 @@ def raise_if_notify_aborted(buffer, error):
 
 
 class BufferLifecycle:
+    # Only V2 has a device barrier after creating its new runtime.
+    _sync_rebuilt_runtime = None
+
+    @property
+    def enable_fast_recovery(self) -> bool:
+        return getattr(self, "_recovery", None) is not None
+
+    def _enable_recovery(self):
+        from ._recovery import Recovery
+
+        recovery = Recovery(self)
+        recovery.enable_at_construction(self)
+        self._recovery = recovery
+        self._handle_token = object()
+
+    def _require_recovery(self):
+        if self._destroyed or self._native is None:
+            raise RuntimeError("Buffer is destroyed")
+        if not self.enable_fast_recovery:
+            raise RuntimeError("construct the Buffer with enable_fast_recovery=True")
+        return self._recovery
+
+    @exclusive
+    def _abort_for_recovery(self) -> None:
+        self._require_recovery().stop(self)
+
+    @exclusive
+    def _get_recovery_state(self) -> dict:
+        """Diagnostic snapshot for tests after quiescence. Does not authorize reuse."""
+        return self._require_recovery().snapshot(self)
+
+    @exclusive
+    def resume(self, control_group=None) -> bool:
+        """Resume this Buffer in place, rebuilding interrupted communication if needed.
+
+        Omit control_group to reuse an idle Gloo EP group. For HCCL and
+        other EP backends, pass an explicit group supporting CPU int64
+        all_gather. All ranks must select the same group in EP rank order.
+        The original EP group must also be operational for a new bootstrap.
+
+        Matching completed boundaries reuse the runtime after one vote. A gap
+        or divergent progress triggers local teardown and collective construction
+        of a new runtime in the same Python object. Both paths return True and
+        invalidate old handles. Unsafe votes or rebuild failures raise and
+        leave the Buffer closed. Discard old device pointers, events and graphs.
+
+        Every rank must first call abort_host_wait(), even if idle.
+        All ranks must agree to enter before calling. Join old host calls and use
+        only a recovery mode that fences old accesses and preserves the original
+        device and transport resources. Resume checks communication progress.
+        It cannot fence remote DMA or verify link health. If the prerequisites
+        are uncertain, skip this call on every rank. Keep submissions closed
+        until all ranks have returned True.
+        """
+        return self._require_recovery().resume(self, control_group)
+
     def abort_host_wait(self) -> None:
         """Cancel mapped notify-count polling from another host thread.
 
-        This is local and sticky until replacement. It does not stop device
+        Stop producers first. With fast recovery enabled this also freezes
+        communication submission and starts one local recovery round. Repeated
+        calls before a successful resume do not advance the round.
+
+        This is sticky until successful coordinated resume or replacement. It does not stop device
         kernels, abort transfers, or interrupt SDK calls such as a blocking
         count readback. It takes no operation/bootstrap lock.
         Returning from the host wait does not establish device completion or
         guarantee that collective teardown can finish on every rank.
         """
+        if self.enable_fast_recovery:
+            self._abort_for_recovery()
+            return
         native = getattr(self, "_native", None)
         if getattr(self, "_destroyed", True) or native is None:
             raise RuntimeError("Buffer is destroyed")
@@ -120,6 +184,8 @@ class BufferLifecycle:
             raise RuntimeError("reinitialize Buffer outside NPU graph capture")
         if getattr(self, "_locally_aborted", False):
             raise RuntimeError("After local abort, construct a new Buffer on the recovered group")
+        if self.enable_fast_recovery and self._recovery.frozen:
+            raise RuntimeError("cannot collectively reinitialize a frozen Buffer")
         if getattr(self, "_replacement_created", False):
             raise RuntimeError("Buffer was already replaced; use the returned Buffer")
         with _BOOTSTRAP_LOCK:

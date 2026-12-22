@@ -12,7 +12,7 @@
 
 namespace ascend_deepep::runtime {
 
-// Cancellation is sticky for this runtime. It never clears publication slots or
+// Cancellation stays set until coordinated resume. Abort never clears slots or
 // frees memory: the device may still be writing after the host wait returns.
 class NotifyHostWait {
 public:
@@ -23,12 +23,15 @@ public:
         aborted_.store(true, std::memory_order_release);
     }
 
+    // Only after the owner joined the cancelled call and fenced old writers.
+    void ResetAfterQuiescence() noexcept { aborted_.store(false, std::memory_order_release); }
+
     void Check() const
     {
         if (aborted_.load(std::memory_order_acquire)) {
             throw std::runtime_error(
                 "[DEEPEP_NOTIFY_WAIT_ABORTED] Notify host-count wait cancelled; "
-                "quiesce device work and reinitialize the Buffer before reuse");
+                "quiesce device work and coordinate Buffer recovery before reuse");
         }
     }
 

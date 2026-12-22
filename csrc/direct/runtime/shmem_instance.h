@@ -11,6 +11,7 @@
 #include <torch/custom_class.h>
 #include "runtime/udma_qp_reservation.h"
 #include "runtime/notify_host_wait.h"
+#include "runtime/recovery.h"
 
 std::vector<int64_t> GetShmemUniqueId();
 std::tuple<int64_t, std::vector<int64_t>> GetShmemBootstrap(const std::string& key);
@@ -50,6 +51,15 @@ public:
     {
         return notify_host_wait_;
     }
+    void EnableFastRecovery(int64_t generation);
+#ifdef DEEPEP_TEST_STOP_DEVICE
+    std::vector<int64_t> TestStopProbe(int64_t point);
+#endif
+    ascend_deepep::runtime::RecoveryProgress* Recovery() const { return recovery_.get(); }
+    std::vector<int64_t> ReadRecoveryState() const;
+    void PrepareResume(int64_t generation, int64_t sequence);
+    void CommitResume();
+
     // Serialized fresh dispatches may publish counts before Notify finishes.
     void* PrepareNotifyHostCounts(std::size_t count);
     std::vector<int32_t> WaitNotifyHostCounts(std::size_t count, int64_t* total_observed_ns = nullptr);
@@ -135,6 +145,13 @@ private:
     void AllocateHugePageWorkspace();
     void ReleaseHugePageWorkspace();
     void ReleaseNotifyHostCounts();
+    void ReleaseRecovery();
+    std::unique_ptr<ascend_deepep::runtime::RecoveryProgress> recovery_;
+#ifdef DEEPEP_TEST_STOP_DEVICE
+    void* stop_probe_host_ = nullptr;
+    void* stop_probe_device_ = nullptr;
+#endif
+    bool resume_prepared_ = false;
     bool local_abort_started_ = false;
     bool sdk_released_ = false;
     void DestroyImpl(bool synchronize);

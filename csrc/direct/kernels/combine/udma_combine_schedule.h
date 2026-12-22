@@ -1,5 +1,9 @@
 #pragma once
 
+#ifdef DEEPEP_TEST_STOP_DEVICE
+#include "kernels/common/recovery.h"
+#endif
+
 #include "kernels/combine/udma_combine_sender.h"
 #include "kernels/combine/udma_combine_self_copy.h"
 #include "common/platform.h"
@@ -177,6 +181,11 @@ __aicore__ inline void CombineRemoteImpl(
         trace.Mark(Trace::IncomingBegin);
         WaitIncoming<false>(workspace, td, core, td.block_dim, td.udma_workers_per_peer * Qps);
         trace.Mark(Trace::IncomingDone);
+#ifdef DEEPEP_TEST_STOP_DEVICE
+        // Publish has released WQE staging. Quiet uses only the SQ state.
+        if (core == 0)
+            TestStopWindow(td.recovery, StopPoint::CombineQuiet, resource.template GetBufferByByte<uint64_t>(0));
+#endif
         sender.Quiet();
         trace.Mark(Trace::QuietDone);
         // UDMA SO markers do not cover SIMT stores issued by other AIVs.

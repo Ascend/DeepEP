@@ -6,6 +6,10 @@
 
 #include "common/types.h"
 
+namespace ascend_deepep::runtime {
+class RecoveryProgress;
+}
+
 namespace ascend_deepep::trace {
 class KernelTrace;
 }
@@ -49,7 +53,7 @@ void LaunchCombineKernel(torch::Tensor x, const c10::optional<torch::Tensor>& to
                          const c10::optional<torch::Tensor>& recv_topk_weights,
                          const ascend_deepep::CombineTilingData& tiling, void* symmetric_buffer, uint64_t ffts_addr,
                          bool use_udma, CombinePhase phase, bool separate_notify,
-                         ascend_deepep::trace::KernelTrace* trace_sink);
+                         ascend_deepep::trace::KernelTrace* trace_sink, ascend_deepep::runtime::RecoveryProgress* recovery);
 
 void LaunchPermuteKernel(torch::Tensor x, const c10::optional<torch::Tensor>& x_scales,
                          const c10::optional<torch::Tensor>& topk_idx, const c10::optional<torch::Tensor>& topk_weights,
@@ -64,4 +68,5 @@ void LaunchUnpermuteKernel(torch::Tensor x, const c10::optional<torch::Tensor>& 
                            torch::Tensor unpermuted_x, const c10::optional<torch::Tensor>& unpermuted_values,
                            const ascend_deepep::UnpermuteTilingData& tiling, uint64_t ffts_addr);
 
-void LaunchElasticBarrierKernel(int64_t block_dim, uint64_t ffts_addr, uint32_t instance_id);
+void LaunchElasticBarrierKernel(int64_t block_dim, uint64_t ffts_addr, uint32_t instance_id,
+                                ascend_deepep::runtime::RecoveryProgress* recovery);

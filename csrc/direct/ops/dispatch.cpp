@@ -18,6 +18,7 @@
 #include "ops/dispatch_channel_metadata.h"
 #include "common/dispatch_channel_metadata.h"
 #include "torch_npu/csrc/core/npu/NPUGraphsUtils.h"
+#include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "runtime/kernel_trace.h"
 #include "runtime/shmem_instance.h"
 
@@ -861,6 +862,17 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
             tiling.packed_scale_ready = self + padding;
     }
 
+    auto* recovery = shmem.Recovery();
+    uintptr_t recovery_stream = 0;
+    if (recovery) {
+        TORCH_CHECK(!capturing && use_udma && !tiling.udma_token_schedule && tiling.udma_peer_order == 0,
+                    "fast recovery requires eager rank UDMA dispatch");
+        recovery_stream = reinterpret_cast<uintptr_t>(c10_npu::getCurrentNPUStream().stream());
+        using Phase = ascend_deepep::runtime::RecoveryPhase;
+        const auto mode = uint64_t(tiling.needs_notify_entry_barrier) | (uint64_t(tiling.fused_layout_notify) << 1) |
+                          (uint64_t(tiling.num_channels) << 32);
+        tiling.recovery = recovery->Issue(cached_mode ? Phase::CachedNotify : Phase::Notify, mode, recovery_stream);
+    }
     const char* host_poll = std::getenv("DEEPEP_CLOS_NOTIFY_HOST_POLL");
     if (!cached_mode && num_worst_tokens == 0 && !capturing && use_udma &&
         (!host_poll || std::strcmp(host_poll, "1") == 0)) {
@@ -980,6 +992,15 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     host_timing.Mark(OutputReady);
     host_timing.Mark(CommSubmitBegin);
     probe.Mark(ProbePoint::DispatchBegin);
+    if (recovery) {
+        const auto mode = (uint64_t(tiling.block_dim) << 32) | (uint64_t(tiling.udma_workers_per_peer) << 16) |
+                          (uint64_t(tiling.udma_qps_per_worker) << 8) | uint64_t(cached_mode);
+        tiling.recovery = recovery->Issue(ascend_deepep::runtime::RecoveryPhase::Dispatch, mode, recovery_stream);
+#ifdef DEEPEP_TEST_RECOVERY_INJECTION
+        // Skip only the device acknowledgement, never the real collective.
+        if (std::getenv("DEEPEP_TEST_DROP_DISPATCH_ACK")) tiling.recovery = {};
+#endif
+    }
     LaunchDispatchKernel(x, x_scales, topk_idx, topk_weights, num_tokens_per_rank, is_token_in_rank,
                          num_tokens_per_expert, recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights,
                          rank_prefix_matrix, channel_prefix_matrix, recv_channel_prefix_matrix, recv_src_idx, send_head,

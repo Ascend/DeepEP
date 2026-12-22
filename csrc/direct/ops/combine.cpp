@@ -510,6 +510,13 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
                            static_cast<uint32_t>(reduce_aivs),
                            tiling.combine_compact_weights,
                            tiling.combine_direct_self};
+    auto* recovery = shmem.Recovery();
+    if (recovery) {
+        TORCH_CHECK(use_udma && !tiling.udma_token_schedule && tiling.udma_peer_order == 0 &&
+                        !pipeline_chunk_tokens && !unpermute &&
+                        c10_npu::currentStreamCaptureStatusMayInitCtx() == c10_npu::CaptureStatus::None,
+                    "fast recovery requires eager rank UDMA combine without split sends or pipelining");
+    }
     const bool separate_notify = shmem.CombineNotify();
     if (trace_sink && (!use_udma || c10_npu::currentStreamCaptureStatusMayInitCtx() != c10_npu::CaptureStatus::None)) {
         trace_sink = nullptr;
@@ -540,7 +547,8 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
         trace::ScopedTraceMetadata trace_scope(std::move(phase_trace_metadata));
         LaunchCombineKernel(x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix,
                             send_head, recv_x, recv_topk_weights, phase_tiling, symmetric_buffer, ffts_addr, use_udma,
-                            phase, separate_notify, phase_trace_sink);
+                            phase, separate_notify, phase_trace_sink,
+                            phase == CombinePhase::Reduction ? nullptr : recovery);
 
         return CombineResult{recv_x, recv_topk_weights};
     };

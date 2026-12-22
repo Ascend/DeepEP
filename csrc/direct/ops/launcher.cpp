@@ -4,6 +4,8 @@
 #include <chrono>
 
 #include "runtime/kernel_trace.h"
+#include "runtime/recovery.h"
+#include "torch_npu/csrc/core/npu/NPUGraphsUtils.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 
 #include "common/launch.h"
@@ -158,11 +160,12 @@ void LaunchCombineKernel(torch::Tensor x, const c10::optional<torch::Tensor>& to
                          const c10::optional<torch::Tensor>& recv_topk_weights,
                          const ascend_deepep::CombineTilingData& tiling, void* symmetric_buffer, uint64_t ffts_addr,
                          bool use_udma, CombinePhase phase, bool separate_notify,
-                         ascend_deepep::trace::KernelTrace* trace_sink)
+                         ascend_deepep::trace::KernelTrace* trace_sink, ascend_deepep::runtime::RecoveryProgress* recovery)
 {
     TORCH_CHECK(symmetric_buffer != nullptr, "symmetric_buffer must not be null");
 
     aclrtStream stream = GetCurrentAclStream();
+    using Phase = ascend_deepep::runtime::RecoveryPhase;
     // The Buffer fixes this all-rank/all-AIV rendezvous at initialization.
     // Begin retains its control-header reset and synchronization either way.
     const bool has_udma_begin =
@@ -170,9 +173,13 @@ void LaunchCombineKernel(torch::Tensor x, const c10::optional<torch::Tensor>& to
     if (!has_udma_begin && phase != CombinePhase::Reduction && phase != CombinePhase::Remaining) {
         TraceLaunch(use_udma ? trace_sink : nullptr, tiling, "cached_notify_combine", "cached_notify_combine_kernel",
                     [&](auto& td) {
-                        if (td.kernel_trace_slot) {
+                        if (recovery) {
+                            td.recovery = recovery->Issue(Phase::CombineNotify, td.block_dim,
+                                                          reinterpret_cast<uintptr_t>(stream));
+                        }
+                        if (td.kernel_trace_slot || td.recovery.address) {
                             cached_notify_combine_trace_kernel_do(td.block_dim, stream, ffts_addr, td.instance_id,
-                                                                  td.kernel_trace_slot, td.kernel_trace_seq);
+                                                                  td.kernel_trace_slot, td.kernel_trace_seq, td.recovery);
                         } else {
                             cached_notify_combine_kernel_do(td.block_dim, stream, ffts_addr, td.instance_id);
                         }
@@ -204,6 +211,12 @@ void LaunchCombineKernel(torch::Tensor x, const c10::optional<torch::Tensor>& to
     TraceLaunch(
         use_udma ? trace_sink : nullptr, tiling, "combine", kernel_name,
         [&](auto& td) {
+            if (recovery) {
+                const auto mode = uint64_t(td.block_dim) << 32 | uint64_t(td.udma_workers_per_peer) << 24 |
+                                  uint64_t(td.udma_qps_per_worker) << 16 | uint64_t(td.has_topk_weights) << 8 |
+                                  uint64_t(td.combine_compact_weights) << 4 | uint64_t(td.udma_weight_mode);
+                td.recovery = recovery->Issue(Phase::Combine, mode, reinterpret_cast<uintptr_t>(stream));
+            }
             combine_kernel_do(td.block_dim, stream, BytePtr(x.data_ptr()), OptionalTensorPtr(topk_weights),
                               OptionalTensorPtr(bias_0), OptionalTensorPtr(bias_1), BytePtr(src_idx.data_ptr()),
                               BytePtr(rank_prefix_matrix.data_ptr()), BytePtr(channel_prefix_matrix.data_ptr()),
@@ -243,8 +256,19 @@ void LaunchUnpermuteKernel(torch::Tensor x, const c10::optional<torch::Tensor>& 
                         ffts_addr);
 }
 
-void LaunchElasticBarrierKernel(int64_t block_dim, uint64_t ffts_addr, uint32_t instance_id)
+void LaunchElasticBarrierKernel(int64_t block_dim, uint64_t ffts_addr, uint32_t instance_id,
+                                ascend_deepep::runtime::RecoveryProgress* recovery)
 {
     TORCH_CHECK(block_dim > 0, "elastic barrier block_dim must be positive");
+    if (recovery) {
+        TORCH_CHECK(c10_npu::currentStreamCaptureStatusMayInitCtx() == c10_npu::CaptureStatus::None,
+                    "fast recovery does not support captured barriers");
+        auto stream = GetCurrentAclStream();
+        auto ticket = recovery->Issue(ascend_deepep::runtime::RecoveryPhase::Barrier, block_dim,
+                                      reinterpret_cast<uintptr_t>(stream));
+        cached_notify_combine_trace_kernel_do(static_cast<uint32_t>(block_dim), stream, ffts_addr, instance_id,
+                                              0, 0, ticket);
+        return;
+    }
     cached_notify_combine_kernel_do(static_cast<uint32_t>(block_dim), GetCurrentAclStream(), ffts_addr, instance_id);
 }

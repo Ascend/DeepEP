@@ -57,6 +57,14 @@ static auto buffer_runtime_registry =
         .def("destroy", &BufferRuntime::Destroy)
         .def("abort_initialization", &BufferRuntime::AbortInitialization)
         .def("abort_host_wait", &BufferRuntime::AbortHostWait)
+        .def("_enable_fast_recovery", &BufferRuntime::EnableFastRecovery)
+#ifdef DEEPEP_TEST_STOP_DEVICE
+        .def("_test_stop_probe", &BufferRuntime::TestStopProbe)
+#endif
+        .def("_freeze", &BufferRuntime::Freeze)
+        .def("_recovery_state", &BufferRuntime::RecoveryState)
+        .def("_prepare_resume", &BufferRuntime::PrepareResume)
+        .def("_commit_resume", &BufferRuntime::CommitResume)
         .def("abort_local", &BufferRuntime::AbortLocal)
         .def("local_abort_started", &BufferRuntime::LocalAbortStarted)
         .def("mte_mapping_errors", &BufferRuntime::MteMappingErrors)

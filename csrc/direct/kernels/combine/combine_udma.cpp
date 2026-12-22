@@ -1,4 +1,5 @@
 #include "kernels/common/kernel_trace.h"
+#include "kernels/common/recovery.h"
 #include <cstdint>
 
 #include "kernels/common/ub_workspace.h"
@@ -157,6 +158,15 @@ __aicore__ inline void CombineUdmaImpl(
                 channel_prefix_matrix, symmetric_buffer, tiling, core_idx, trace);
         }
 
+        // All sending AIVs have drained their queues. A reduction-only or
+        // early (Flush-only) launch must never publish a completion.
+        if (tiling.recovery.address && core_idx == 0)
+            ascend_deepep::PublishRecovery(tiling.recovery, resource.template GetBufferByByte<uint64_t>(0));
+#ifdef DEEPEP_TEST_STOP_DEVICE
+        if (core_idx == 0)
+            ascend_deepep::TestStopWindow(tiling.recovery, ascend_deepep::StopPoint::CombineTail,
+                                          resource.template GetBufferByByte<uint64_t>(0));
+#endif
     }
 
     if constexpr (Trace::enabled) {

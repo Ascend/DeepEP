@@ -42,6 +42,14 @@ public:
     void Destroy();
     void AbortInitialization();
     void AbortHostWait();
+    void EnableFastRecovery(int64_t generation);
+#ifdef DEEPEP_TEST_STOP_DEVICE
+    std::vector<int64_t> TestStopProbe(int64_t point) { return RequireShmem().TestStopProbe(point); }
+#endif
+    void Freeze();
+    std::vector<int64_t> RecoveryState() const;
+    void PrepareResume(int64_t generation, int64_t sequence);
+    void CommitResume();
     void AbortLocal();
     bool LocalAbortStarted() const;
     std::vector<std::string> MteMappingErrors() const;

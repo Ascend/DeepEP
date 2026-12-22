@@ -3,9 +3,11 @@ direct/common/dispatch_output.h
 direct/common/kernel_trace_layout.h
 direct/common/launch.h
 direct/common/platform.h
+direct/common/recovery.h
 direct/common/types.h
 direct/common/udma_schedule.h
 direct/kernels/common/kernel_trace.h
+direct/kernels/common/recovery.h
 direct/kernels/common/ub_workspace.h
 direct/kernels/common/udma_shared_sender.h
 direct/kernels/common/v2_handle.h

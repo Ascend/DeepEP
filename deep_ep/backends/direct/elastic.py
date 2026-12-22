@@ -161,7 +161,10 @@ class ElasticBuffer(BufferLifecycle):
         shmem_init_timeout_secs: int = 600,
         combine_notify: bool = False,
         fused_layout_notify: bool = False,
+        enable_fast_recovery: bool = False,
     ) -> None:
+        if type(enable_fast_recovery) is not bool:
+            raise TypeError("enable_fast_recovery must be a bool")
         _validate_shmem_init_timeout(shmem_init_timeout_secs)
         self._shmem_init_timeout_secs = shmem_init_timeout_secs
         if type(combine_notify) is not bool:
@@ -206,6 +209,8 @@ class ElasticBuffer(BufferLifecycle):
         udma_schedule = "peer" if udma_schedule is None else udma_schedule
         udma_dispatch_peer_order = "rank" if udma_dispatch_peer_order is None else udma_dispatch_peer_order
         udma_combine_peer_order = "rank" if udma_combine_peer_order is None else udma_combine_peer_order
+        if enable_fast_recovery and (transport != "udma" or udma_schedule != "peer"):
+            raise ValueError("fast recovery requires a Global Clos rank UDMA process group")
         if fused_layout_notify and transport != "udma":
             raise ValueError("fused_layout_notify requires UDMA transport")
         if udma_schedule not in ("peer", "token"):
@@ -322,10 +327,13 @@ class ElasticBuffer(BufferLifecycle):
         self._unpermute_pipeline_chunk_tokens = 0
         _validate_group_consensus(resolved_group, "udma_peers_per_worker", udma_peers_per_worker)
         _validate_group_consensus(resolved_group, "udma_wqes_per_visit", udma_wqes_per_visit)
-        from ...utils.kernel_trace import _recorder_enabled, attach_trace_session
+        from ...utils.kernel_trace import _recorder_enabled
 
         trace_enabled = transport == "udma" and _recorder_enabled()
-        with _BOOTSTRAP_LOCK:
+        auto_policy = self._udma_auto_policy
+
+        # Capture the resolved configuration, never the old SHMEM UID or runtime.
+        def create_native():
             unique_id, bootstrap_key = _prepare_shmem_bootstrap(
                 resolved_group,
                 None,
@@ -342,14 +350,11 @@ class ElasticBuffer(BufferLifecycle):
                 shmem_init_timeout_secs=shmem_init_timeout_secs,
                 fused_layout_notify=fused_layout_notify,
                 trace_enabled=trace_enabled,
-                **(
-                    {"udma_auto_options": self._udma_auto_policy.signature()}
-                    if self._udma_auto_policy is not None
-                    else {}
-                ),
+                enable_fast_recovery=enable_fast_recovery,
+                **({"udma_auto_options": auto_policy.signature()} if auto_policy is not None else {}),
             )
             native_type = get_native_class("BufferRuntime")
-            self._native = native_type(
+            return native_type(
                 rank,
                 num_ranks,
                 num_bytes,
@@ -363,29 +368,47 @@ class ElasticBuffer(BufferLifecycle):
                 udma_schedule == "token",
                 # Keep the appended flag after all six native peer fields.
                 *(peer_options + (0, 0, 0, 0, 1, 1)[len(peer_options) :]),
-                self._udma_auto_policy is not None,
-                self._udma_auto_policy.reservation_spec() if self._udma_auto_policy is not None else "",
+                auto_policy is not None,
+                auto_policy.reservation_spec() if auto_policy is not None else "",
                 combine_notify,
                 fused_layout_notify,
                 shmem_init_timeout_secs,
             )
+
+        with _BOOTSTRAP_LOCK:
+            self._native = create_native()
+            if enable_fast_recovery:
+                self._runtime_factory = create_native
+                self._trace_enabled = trace_enabled
+                self._enable_recovery()
             mapping_check = getattr(self, "_validate_native_mappings", None)
             if mapping_check is not None:
                 mapping_check(resolved_group)
+        self._bind_runtime()
+
+        # Match the V2 initialization visibility contract on the communication
+        # stream. The native barrier kernel is shared by the direct resource layer.
+        self.barrier(use_comm_stream=True, with_cpu_sync=True)
+        if trace_enabled:
+            self._attach_runtime_trace()
+        initialize_api_statistics()
+
+    def _bind_runtime(self):
         self.num_device_aiv = int(self._native.num_device_aiv())
         if self.num_device_aiv < 2:
             raise RuntimeError("V2 elastic communication requires at least 2 AIVs")
         self.runtime = self._native
         self._communication_stream = get_global_comm_stream()
 
-        # Match the V2 initialization visibility contract on the communication
-        # stream. The native barrier kernel is shared by the direct resource layer.
-        self.barrier(use_comm_stream=True, with_cpu_sync=True)
-        if trace_enabled:
-            self._kernel_trace, self._trace_session = attach_trace_session(
-                load_native_module(), resolved_group, rank, num_ranks, _bootstrap_all_gather
-            )
-        initialize_api_statistics()
+    def _sync_rebuilt_runtime(self):
+        self._barrier_impl(use_comm_stream=True, with_cpu_sync=True)
+
+    def _attach_runtime_trace(self):
+        from ...utils.kernel_trace import attach_trace_session
+
+        self._kernel_trace, self._trace_session = attach_trace_session(
+            load_native_module(), self.group, self.rank, self.num_ranks, _bootstrap_all_gather
+        )
 
     @property
     def udma_auto_policy(self):
@@ -524,10 +547,15 @@ class ElasticBuffer(BufferLifecycle):
 
         self._ensure_alive(allow_aborted=True)
         _validate_bool("use_comm_stream", use_comm_stream)
+        if not use_comm_stream and self.enable_fast_recovery:
+            raise ValueError("fast recovery requires barrier(use_comm_stream=True)")
         _validate_bool("with_cpu_sync", with_cpu_sync)
         _validate_bool("sequential", sequential)
         del sequential  # There is only one intra-node scale-up domain.
+        self._barrier_impl(use_comm_stream, with_cpu_sync)
 
+    def _barrier_impl(self, use_comm_stream, with_cpu_sync):
+        # Also used for a new SHMEM instance while public operations are closed.
         compute_stream = _current_npu_stream()
         stream = self._communication_stream if use_comm_stream else compute_stream
         barrier_complete = None
@@ -1442,8 +1470,10 @@ class ElasticBuffer(BufferLifecycle):
     def _ensure_alive(self, *, allow_aborted: bool = False) -> None:
         if self._destroyed or self._native is None:
             raise RuntimeError("ElasticBuffer has been destroyed")
+        if getattr(self, "_recovery", None) and self._recovery.frozen:
+            raise NotifyWaitAborted("Buffer is frozen for recovery")
         if not allow_aborted and getattr(self, "_host_wait_aborted", False):
-            raise NotifyWaitAborted("Notify wait was aborted; reinitialize the Buffer before reuse")
+            raise NotifyWaitAborted("Notify wait was aborted; coordinate Buffer recovery before reuse")
 
     def __del__(self) -> None:
         try:
