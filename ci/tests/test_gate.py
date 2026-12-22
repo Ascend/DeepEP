@@ -414,6 +414,65 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         group.assert_called_once_with(process)
         children.assert_called_once_with()
 
+    def test_issue_check_uses_trusted_code_on_description_edits_without_polling(self):
+        path = ROOT / ".github/workflows/issue-link.yml"
+        workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+        triggers = workflow["on"]
+        self.assertEqual(set(triggers), {"pull_request_target", "issue_comment", "workflow_dispatch"})
+        self.assertEqual(triggers["workflow_dispatch"]["inputs"]["pr_number"]["required"], "true")
+        self.assertNotIn("branches", triggers["pull_request_target"])
+        self.assertNotIn("branches-ignore", triggers["pull_request_target"])
+        self.assertTrue(
+            {"opened", "edited", "synchronize", "reopened", "ready_for_review"}
+            <= set(triggers["pull_request_target"]["types"])
+        )
+        job = workflow["jobs"]["verify"]
+        self.assertEqual(
+            job["permissions"],
+            {"contents": "read", "issues": "read", "pull-requests": "read", "statuses": "write"},
+        )
+        self.assertIn("github.ref == format('refs/heads/{0}', github.event.repository.default_branch)", job["if"])
+        self.assertIn("!cancelled()", job["if"])
+        self.assertIn("github.event_name == 'workflow_dispatch'", job["if"])
+        self.assertIn("github.event_name == 'pull_request_target'", job["if"])
+        checkout, check = job["steps"]
+        self.assertEqual(checkout["with"]["ref"], "${{ github.workflow_sha }}")
+        self.assertEqual(checkout["with"]["persist-credentials"], "false")
+        # Keep retries in the script to avoid multiplying attempts at the action level.
+        self.assertEqual(check["with"].get("retries", "0"), "0")
+        self.assertIn("checkLinkedIssues", check["with"]["script"])
+
+    def test_issue_comment_requires_authorization_before_entering_the_pr_queue(self):
+        path = ROOT / ".github/workflows/issue-link.yml"
+        workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(workflow["on"]["issue_comment"]["types"], ["created"])
+        self.assertNotIn("concurrency", workflow)
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        auth = workflow["jobs"]["authorize_comment"]
+        self.assertNotIn("permissions", auth)
+        self.assertIn("github.ref == format('refs/heads/{0}', github.event.repository.default_branch)", auth["if"])
+        self.assertIn("github.event.issue.pull_request", auth["if"])
+        self.assertIn("github.event.issue.state == 'open'", auth["if"])
+        self.assertIn("contains(github.event.comment.body, '/check-issue')", auth["if"])
+        checkout, access = auth["steps"]
+        self.assertEqual(checkout["with"]["ref"], "${{ github.workflow_sha }}")
+        self.assertEqual(checkout["with"]["persist-credentials"], "false")
+        self.assertIn("canRecheckFromComment", access["with"]["script"])
+        self.assertIn("core", access["with"]["script"])
+        self.assertNotIn("${{", access["with"]["script"])
+        self.assertEqual(access["id"], "access")
+        self.assertEqual(auth["outputs"]["allowed"], "${{ steps.access.outputs.result }}")
+        job = workflow["jobs"]["verify"]
+        self.assertEqual(job["needs"], "authorize_comment")
+        self.assertIn("github.event_name == 'issue_comment'", job["if"])
+        self.assertIn("needs.authorize_comment.result == 'success'", job["if"])
+        self.assertIn("needs.authorize_comment.outputs.allowed == 'true'", job["if"])
+        self.assertEqual(job["concurrency"]["cancel-in-progress"], "false")
+        self.assertEqual(
+            job["concurrency"]["group"],
+            "linked-issue-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}",
+        )
+
     def test_workflow_trust_and_finalization(self):
         workflows = ROOT / ".github/workflows"
 
