@@ -14,6 +14,42 @@
 CPU 版 PyTorch 用于运行 CPU tensor 和 runtime mock 测试。NPU package 阶段使用匹配的 Torch/torch_npu
 执行安装后的框架检查，设备精度与通信由后续设备检查验证。
 
+## PR 关联 Issue 检查
+
+每次检查先看 **PR 要合入的目标分支** 上是否有 `.github/workflows/ci-contract.yml`。
+判断依据是目标分支已有的文件，PR 自己新增或删除该文件不会改变本次要求。
+
+| 目标分支 | `DeepEP / Linked Issue` 的要求 |
+| --- | --- |
+| 有该文件，且为默认分支（当前为 `main`） | 在描述中使用关闭关键词，或在 **Development** 侧栏关联本仓库 Issue。 |
+| 有该文件，且为其他分支 | 请在 **Development** 侧栏关联本仓库 Issue。GitHub 会忽略描述中的关闭关键词。 |
+| 没有该文件 | 跳过检查，不写入任何提交状态。 |
+
+需要检查的 PR 至少关联一个本仓库 Issue。描述中可写 `Closes #123`、`Fixes #123` 或 `Resolves #123`，
+将 `123` 换成实际编号。仅提及编号、填写不存在的编号或仅关联外仓 Issue 都无法通过。
+合入默认分支后，GitHub 会关闭关联的 Issue。详见 [GitHub 的关联规则](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue)。
+
+工作流只执行默认分支上的检查脚本。创建、重开、编辑 PR（包括更换目标分支）、推送提交或结束草稿时自动检查。
+GitHub 没有专门触发此工作流的侧栏关联事件。仅在侧栏绑定或解绑后，页面可能仍显示上一次的结果。
+有仓库写权限的协作者可通过以下任一方式刷新检查结果。
+
+- 在该 PR 的 **Conversation** 页新发一条评论，内容只写 `/check-issue`，无需填写 PR 编号。
+  编辑旧评论、在代码行下评论或在普通 Issue 中评论均不会触发重检。
+- 在 **Actions → DeepEP Linked Issue → Run workflow** 选择默认分支，填写 PR 编号并运行。
+  即使 PR 要合入其他分支，也在默认分支启动检查。
+
+两种方式都只重新检查当前关联。命令本身不会绑定或解绑 Issue。
+评论重检只处理开放 PR。评论者缺少写权限时，Actions 日志会说明跳过原因。
+是否通过以 PR 最新提交的 `DeepEP / Linked Issue` 状态为准。若移除最后一个关联后工作流报错，
+请在 GitHub 服务恢复后重新检查，确认状态已更新为 `failure`。
+GitHub 按提交保存状态。多个开放 PR 共用同一提交时，只有目标分支包含该文件的 PR 参与判定，
+这些 PR 都关联本仓库 Issue 后才能通过。查询目标分支失败时会报告错误，请恢复后重检。
+
+管理员先将工作流合入默认分支，手动检查一个目标分支有该文件且已关联 Issue 的开放 PR，确认出现成功状态。
+如需强制通过才能合入，在 **Settings → Rules → Rulesets** 中为相应目标分支启用 **Require status checks to pass**，
+添加 `DeepEP / Linked Issue` 并选择 **GitHub Actions** 作为来源。仅对有该文件的分支设为必检，
+否则 GitHub 会等待一个不会写入的状态。增删该文件后请同步调整规则，并对已打开的 PR 手动重检。
+
 ## 单机 NPU runner 的准备
 
 PR 和 Nightly 的 NPU 作业按测试模式选择 runner。
