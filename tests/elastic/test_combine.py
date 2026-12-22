@@ -996,7 +996,6 @@ def worker(local_rank, args):
         bootstrap=args.bootstrap,
         combine_only=not args.check_dispatch and not args.dense_channels,
         use_1g_huge_pages=getattr(args, "use_1g_huge_pages", True),
-        **({"machine_type": "mesh_clos"} if getattr(args, "probe_mesh_clos", False) else {}),
     )
     init_seconds = time.monotonic() - started
     workspace_allocation_bytes = buffer._runtime.native.workspace_allocation_bytes
@@ -3147,7 +3146,6 @@ def main():
     _notify["_add_launch_args"](parser)
     _notify["add_notify_args"](parser)
     parser.add_argument("--bootstrap", choices=("default", "mpi"), default="default")
-    parser.add_argument("--probe-mesh-clos", action="store_true")
     parser.add_argument(
         "--use-1g-huge-pages",
         action=argparse.BooleanOptionalAction,

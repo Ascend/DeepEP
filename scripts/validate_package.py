@@ -235,97 +235,58 @@ def resolve_component_paths(env, source):
         env[name] = str(Path(env.get(name, default)).resolve())
 
 
-def probe_mesh_clos(python, output, env):
-    """Exercise the installed wheel on the devices reserved for this diagnostic PR."""
+def probe_direct_matrix(python, output, env):
+    """Run the proposed Direct suite against the installed wheel, outside the checkout."""
     world = len(env["ASCEND_RT_VISIBLE_DEVICES"].split(","))
-    print(f"URMA probe: EP{world}, assigned={env['DEEPEP_CI_ASSIGNED_DEVICES']}", flush=True)
-    # Use the same ACL device attribute as the Mesh HT JIT capacity guard.
-    source = Path(__file__).resolve().parents[1]
-    cann = Path(env["ASCEND_HOME_PATH"])
-    run(
-        [
-            "c++",
-            "-std=c++17",
-            "-shared",
-            "-fPIC",
-            "-I",
-            source / "csrc",
-            "-I",
-            cann / "include",
-            output / "tests/elastic/probe_aiv.cpp",
-            "-L",
-            cann / "lib64",
-            "-lascendcl",
-            "-o",
-            output / "probe_aiv.so",
-        ],
-        output,
-        env,
-    )
-    print("URMA probe: independent Direct UDMA ring", flush=True)
-    direct_error = None
-    try:
-        run(
-            [
-                python,
-                "-m",
-                "torch.distributed.run",
-                "--standalone",
-                "--nproc-per-node",
-                str(world),
-                output / "tests/elastic/probe_direct_urma.py",
-            ],
-            output,
-            env,
-            timeout=180,
-        )
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        print(f"URMA Direct failed: {exc}", flush=True)
-        direct_error = exc
-    common = [
-        "--ep-size",
-        str(world),
-        "--nproc-per-node",
-        str(world),
-        "--tokens",
-        "32",
-        "--topk",
-        "6",
-        "--experts",
-        "256",
-        "--hidden",
-        "7168",
-        "--route",
-        "normal",
-        "--repeat",
-        "3",
-        "--server-dedup",
-        "--probe-mesh-clos",
-    ]
-    for op, dtype in (("dispatch", "both"), ("combine", "bf16"), ("combine", "fp8")):
-        case = f"{op}-{dtype}"
-        directory = output / f"urma-{case}"
-        flags = (
-            ["--dtype", dtype]
-            if op == "dispatch"
-            else ["--with-dispatch", "--with-weights", "--dispatch-dtype", dtype, "--no-use-1g-huge-pages"]
-        )
-        print(f"URMA probe: starting {case}", flush=True)
-        run(
-            [python, output / f"tests/elastic/test_{op}.py", *common, *flags, "--output", directory],
-            output,
-            env,
-            timeout=150,
-        )
-        for rank in range(world):
-            report = json.loads((directory / f"rank-{rank}.json").read_text())
-            if not report["passed"] or report["checks"] != (12 if op == "dispatch" else 3):
-                raise RuntimeError(f"Unexpected URMA report for {case} on rank {rank}")
-            if op == "combine" and not (report["dispatch_checked"] and report["notify_checked"]):
-                raise RuntimeError(f"Missing Dispatch/Notify evidence for {case} on rank {rank}")
-            print(f"URMA probe: {case} rank={rank} checks={report['checks']} passed", flush=True)
-    if direct_error is not None:
-        raise direct_error
+    print(f"Direct validation EP{world}, assigned={env['DEEPEP_CI_ASSIGNED_DEVICES']}", flush=True)
+    for machine, transport in (("mesh_pcie", "mte"), ("global_clos", "udma")):
+        for tokens in (32, 257):
+            for op in ("dispatch", "combine"):
+                name = f"{machine}-{op}-t{tokens}"
+                directory = output / name
+                directory.mkdir()
+                print(f"Direct validation {name} begin", flush=True)
+                run(
+                    [
+                        python,
+                        "-m",
+                        "torch.distributed.run",
+                        "--nnodes",
+                        "1",
+                        "--nproc-per-node",
+                        str(world),
+                        "--master-addr",
+                        "127.0.0.1",
+                        "--master-port",
+                        env["DEEPEP_CI_MASTER_PORT"],
+                        output / "tests/elastic/probe_direct.py",
+                        "--machine-type",
+                        machine,
+                        "--tokens",
+                        str(tokens),
+                        "--check",
+                        op,
+                        "--output",
+                        directory,
+                    ],
+                    output,
+                    env,
+                    timeout=180,
+                )
+                for rank in range(world):
+                    report = json.loads((directory / f"rank-{rank}.json").read_text())
+                    if (
+                        report["machine_type"] != machine
+                        or report["transport"] != transport
+                        or report["check"] != op
+                        or report["tokens"] != tokens
+                        or report["rank"] != rank
+                        or report["world_size"] != world
+                        or report["passed"] is not True
+                        or report["checks"] != 4
+                    ):
+                        raise RuntimeError(f"Invalid {name} report on rank {rank}")
+                print(f"Direct validation {name} passed on {world} ranks, 4 checks each", flush=True)
 
 
 def main():
@@ -578,7 +539,7 @@ def main():
         env,
     )
     if env.get("CI_PR") and env.get("CI_MODE") == "quick" and env.get("DEEPEP_CI_ASSIGNED_DEVICES"):
-        probe_mesh_clos(python, output, env)
+        probe_direct_matrix(python, output, env)
     if args.runtime_ranks:
         run(
             [
