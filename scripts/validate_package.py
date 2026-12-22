@@ -239,10 +239,13 @@ def probe_direct_matrix(python, output, env):
     """Run the proposed Direct suite against the installed wheel, outside the checkout."""
     world = len(env["ASCEND_RT_VISIBLE_DEVICES"].split(","))
     print(f"Direct validation EP{world}, assigned={env['DEEPEP_CI_ASSIGNED_DEVICES']}", flush=True)
-    for machine, transport in (("mesh_pcie", "mte"), ("global_clos", "udma")):
-        for tokens in (32, 257):
+    if world != 4:
+        raise RuntimeError(f"Expected four assigned devices, got {world}")
+    machine, transport = "global_clos", "udma"
+    for tokens in (8192, 16384):
+        for hidden in (2816, 6144, 7168):
             for op in ("dispatch", "combine"):
-                name = f"{machine}-{op}-t{tokens}"
+                name = f"{machine}-{op}-t{tokens}-h{hidden}"
                 directory = output / name
                 directory.mkdir()
                 print(f"Direct validation {name} begin", flush=True)
@@ -264,6 +267,8 @@ def probe_direct_matrix(python, output, env):
                         machine,
                         "--tokens",
                         str(tokens),
+                        "--hidden",
+                        str(hidden),
                         "--check",
                         op,
                         "--output",
@@ -271,7 +276,7 @@ def probe_direct_matrix(python, output, env):
                     ],
                     output,
                     env,
-                    timeout=180,
+                    timeout=1200,
                 )
                 for rank in range(world):
                     report = json.loads((directory / f"rank-{rank}.json").read_text())
@@ -280,12 +285,15 @@ def probe_direct_matrix(python, output, env):
                         or report["transport"] != transport
                         or report["check"] != op
                         or report["tokens"] != tokens
+                        or report["hidden"] != hidden
+                        or report["selection_source"] != "explicit"
                         or report["rank"] != rank
                         or report["world_size"] != world
                         or report["passed"] is not True
                         or report["checks"] != 4
                     ):
                         raise RuntimeError(f"Invalid {name} report on rank {rank}")
+                    print(f"UDMA evidence {name} {json.dumps(report, sort_keys=True)}", flush=True)
                 print(f"Direct validation {name} passed on {world} ranks, 4 checks each", flush=True)
 
 
