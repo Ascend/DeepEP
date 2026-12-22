@@ -8,8 +8,10 @@ extern "C" {
 std::recursive_mutex* deepep_instance_mutex();
 uint32_t deepep_next_instance();
 uint32_t deepep_reserve_instance(const char* configuration);
+uint32_t deepep_reserve_independent_instance();
 void deepep_release_instance(uint32_t id);
 bool deepep_has_instances();
+bool deepep_has_any_instances();
 bool deepep_is_only_instance(uint32_t id);
 }
 

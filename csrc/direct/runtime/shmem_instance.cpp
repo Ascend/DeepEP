@@ -87,7 +87,7 @@ std::tuple<int64_t, std::vector<int64_t>> GetShmemBootstrap(const std::string& k
     deepep::InstanceLock lock(deepep::instance_mutex());
     if (deepep_has_instances()) {
         if (bootstrap_keys.empty() || bootstrap_keys.begin()->second != key) return {-1, {}};
-    } else if (aclshmemx_init_status() != ACLSHMEM_STATUS_NOT_INITIALIZED) {
+    } else if (!deepep_has_any_instances() && aclshmemx_init_status() != ACLSHMEM_STATUS_NOT_INITIALIZED) {
         return {-1, {}};
     }
     try {
