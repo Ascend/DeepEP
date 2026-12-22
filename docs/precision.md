@@ -21,6 +21,12 @@ HT 的精确整数用例不代表任意浮点分布均无误差；LL ST 也没�
 
 HT 模型侧应用 gate，LL combine 内部应用 gate；均只应用一次。具体返回布局和有效区域见 [Elastic 接口](elastic.md)。padding、容量尾部和未定义槽位不进入数值比较。
 
+## Engram 分布式查表
+
+[Engram 标准基准](../benchmarks/engram/README.md)与 [Host 单元测试](../tests/engram/test_engram_fetch.py)采用 **0-ULP 逐字节精确比对**：每个 rank 按所属 Scale-Up 域 `[domain_start × N_l, (domain_start + num_scaleup_ranks) × N_l)` 构造确定性 CPU Golden，校验全部有效槽位（`indices >= 0`）的输出数据与 FP8 16-bit Scale Factor 逐字节完全一致。
+
+校验覆盖 `T=0` 空批、全 `-1` 空洞、50% 混合空洞、跨全 rank row-0 的 `NaN / ±Inf / ±0 / subnormal / extrema` 特殊位保留，以及 FP8 SF 视图步长（`T > 1` 时列主序 `(1, T)`、行主序 `(E × num_sf_packs, 1)`）。负索引表示跳过该位置，只读取和比对 `indices >= 0` 的有效槽位；负索引位置的 FP8 缩放因子未定义，全负索引场景记录固定 `all_holes` 标记（基准精度预检不校验空洞槽位是否保留旧值）。基线与候选对比通过 `--compare` 额外核对 rank 0 有效槽位输出的 SHA-256 摘要，任何 1 bit 偏差均判定失败。
+
 ## 双标杆指标
 
 实现位于 [tests/utils/precision.py](../tests/utils/precision.py)。设实际输出为 a、FP64 Golden 为 g，独立 dtype 路径结果为 b。第二标杆来自 CPU 模拟时，报告明确标记其来源，不称为设备实采结果。

@@ -64,6 +64,8 @@ def _build_lifecycle(tmp_path_factory, *options):
         "normal",
         "multi-buffer",
         "multi-config",
+        "multi-independent",
+        "udma-qp-freeze",
         "multi-init-fault",
         "multi-init-rollback",
         "instance-limit",

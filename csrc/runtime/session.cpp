@@ -107,7 +107,7 @@ SessionOptions make_legacy_options(bool udma, bool megamoe, bool mpi, bool combi
 bool Session::busy()
 {
     InstanceLock guard(instance_mutex());
-    return !deepep_has_instances() && aclshmemx_init_status() != ACLSHMEM_STATUS_NOT_INITIALIZED;
+    return !deepep_has_any_instances() && aclshmemx_init_status() != ACLSHMEM_STATUS_NOT_INITIALIZED;
 }
 
 Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool udma,
@@ -215,16 +215,14 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
            << ':' << megamoe << ':' << mpi << ':' << megamoe_train << ':' << options.dedicated_peer_qp;
     if (!shared_jetty_)
         for (uint32_t host : host_ids) config << ':' << host;
-    const bool first = !deepep_has_instances();
     instance_id_ = deepep_reserve_instance(config.str().c_str());
     attr.instance_id = instance_id_;
     bool runtime_started = false;
     try {
         sparse_qp_enabled_ = udma && !options.dedicated_peer_qp && dense != "1";
-        if (udma && first) {
+        if (udma) {
             // MegaMoE dedicated mode uses one independent QP per remote peer.
             const uint32_t qp_count = options.dedicated_peer_qp ? 1U : ascend_deepep::udma_layout::kQpCount;
-            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, qp_count), "aclshmemx_set_qp_num");
             std::vector<uint64_t> masks;
             if (sparse_qp_enabled_) {
                 masks.resize(size);
@@ -232,8 +230,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
                     masks[peer] = combine_only ? first_hit_schedule::CombineQpMask(rank, peer, size)
                                                : udma_admission::PeerMask(rank, peer, size);
             }
-            check(aclshmemx_set_udma_peer_qp_masks(masks.empty() ? nullptr : masks.data(), masks.size()),
-                  "aclshmemx_set_udma_peer_qp_masks");
+            configure_udma_qps(qp_count, masks.empty() ? nullptr : masks.data(), masks.size());
         }
         auto mode = mpi ? ACLSHMEMX_INIT_WITH_MPI : ACLSHMEMX_INIT_WITH_DEFAULT;
         if (!uid_bytes.empty()) {
@@ -254,12 +251,14 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
             attr.local_mem_size = 0;
             check(aclshmemx_init_attr_with_buffers(mode, &attr, &descriptor, 1), "aclshmemx_init_attr_with_buffers");
             runtime_started = true;
+            deepep_mark_shmem_qp_frozen();
             workspace_ = aclshmemx_get_buffer_ptr(huge_page_source_);
             if (reinterpret_cast<uintptr_t>(workspace_) % 512U != 0)
                 throw std::runtime_error("SHMEM returned an unaligned 1 GiB workspace");
         } else {
             check(aclshmemx_init_attr(mode, &attr), "aclshmemx_init_attr");
             runtime_started = true;
+            deepep_mark_shmem_qp_frozen();
             // Peer-table aggregate packets require physical 512B boundaries.
             workspace_ = udma ? aclshmem_align(512U, allocation_bytes) : aclshmem_malloc(allocation_bytes);
         }
@@ -375,7 +374,7 @@ std::unique_ptr<Session> Session::create_udma(int rank, int size, uint64_t heap_
         throw std::invalid_argument("Invalid UDMA rank, heap, workspace, bootstrap endpoint or unique ID");
     }
     InstanceLock guard(instance_mutex());
-    if (deepep_has_instances() || aclshmemx_init_status() != ACLSHMEM_STATUS_NOT_INITIALIZED) {
+    if (deepep_has_any_instances() || aclshmemx_init_status() != ACLSHMEM_STATUS_NOT_INITIALIZED) {
         throw std::runtime_error("A SHMEM runtime already exists in this process");
     }
     std::unique_ptr<Session> session(new Session());
@@ -412,6 +411,7 @@ std::unique_ptr<Session> Session::create_udma(int rank, int size, uint64_t heap_
     try {
         check(aclshmemx_init_attr(mode, &attr), "aclshmemx_init_attr");
         runtime_started = true;
+        deepep_mark_shmem_qp_frozen();
         session->workspace_ = aclshmem_malloc(workspace_bytes);
         if (session->workspace_ == nullptr) {
             throw std::runtime_error("aclshmem_malloc failed");

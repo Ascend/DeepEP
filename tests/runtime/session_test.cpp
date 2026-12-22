@@ -25,6 +25,7 @@ int initialized = 0, allocations = 0, frees = 0, finalized = 0, barriers = 0, me
 int init_status = 0, memset_status = 0, finalize_status = 0;
 bool allocation_failure = false;
 int qp_count = 0;
+int qp_num_calls = 0;
 int mask_calls = 0;
 std::vector<uint64_t> peer_masks;
 aclshmem_config_state_t shared_jetty = ACLSHMEM_CONFIG_DEFAULT;
@@ -33,6 +34,13 @@ uint64_t expected_bytes = 2 << 20;
 int storage[128]{}, context_token = 0, another_context = 0;
 uint32_t current_id = 0;
 std::array<int, 128> states{};
+bool any_shmem_active()
+{
+    if (initialized != 0) return true;
+    for (size_t i = 0; i < states.size(); ++i)
+        if (i != current_id && states[i] != 0) return true;
+    return false;
+}
 void* current_context = &context_token;
 void* source_address = reinterpret_cast<void*>(0x100000000ULL);
 void* symmetric_address = reinterpret_cast<void*>(0x200000000ULL);
@@ -198,12 +206,15 @@ extern "C" int aclshmemx_get_qp_net_layer(data_op_engine_type_t engine, int peer
 }
 int aclshmemx_set_qp_num(data_op_engine_type_t engine, uint32_t count)
 {
+    if (any_shmem_active()) return -2;
     assert(engine == ACLSHMEM_DATA_OP_UDMA && (count == 1 || count == 32) && initialized == 0);
+    ++qp_num_calls;
     qp_count = count;
     return 0;
 }
 int aclshmemx_set_udma_peer_qp_masks(const uint64_t* masks, uint32_t count)
 {
+    if (any_shmem_active()) return -2;
     assert(initialized == 0 && qp_count > 0);
     assert((masks == nullptr) == (count == 0));
     ++mask_calls;
@@ -440,11 +451,154 @@ void test_split_ll()
     ht_only.close();
 }
 
+void test_udma_qp_freeze()
+{
+    const char* addr = "tcp://127.0.0.1:19091";
+    // Case A: UDMA Session initializes first -> independent EngramBuffer keeps
+    // SHMEM active (frozen) -> UDMA Session closes -> recreating Session or
+    // Direct with matching UDMA QP settings reuses frozen config without
+    // re-calling aclshmemx_set_qp_num / aclshmemx_set_udma_peer_qp_masks.
+    {
+        auto s1 = deepep::Session(0, 2, expected_bytes, addr, 30, true);
+        assert(s1.instance_id() == 0 && qp_num_calls == 1 && mask_calls == 1);
+
+        // Simulate EngramBuffer holding an active MTE-only SHMEM instance.
+        const uint32_t indep_id = deepep_reserve_independent_instance();
+        assert(indep_id == 127);
+        states[indep_id] = 2;
+        deepep_mark_shmem_qp_frozen();
+
+        s1.close();
+        assert(!deepep_has_instances() && deepep_has_any_instances() && any_shmem_active());
+
+        // Recreating UDMA Session with identical dense QP settings succeeds with 0 extra SDK calls.
+        auto s2 = deepep::Session(0, 2, expected_bytes, addr, 30, true);
+        assert(s2.instance_id() == 0 && qp_num_calls == 1 && mask_calls == 1);
+
+        // Direct path shares deepep::configure_udma_qps: identical config succeeds while frozen.
+        {
+            deepep::InstanceLock lock(deepep::instance_mutex());
+            deepep::configure_udma_qps(32, nullptr, 0);
+            assert(qp_num_calls == 1 && mask_calls == 1);
+            // Conflicting QP count or peer mask must fail explicitly while frozen.
+            bool caught_count = false;
+            try {
+                deepep::configure_udma_qps(1, nullptr, 0);
+            } catch (const std::runtime_error& e) {
+                caught_count = std::string(e.what()).find("frozen") != std::string::npos;
+            }
+            assert(caught_count);
+            const uint64_t sparse_masks[2] = {0, 1};
+            bool caught_masks = false;
+            try {
+                deepep::configure_udma_qps(32, sparse_masks, 2);
+            } catch (const std::runtime_error& e) {
+                caught_masks = std::string(e.what()).find("EngramBuffer") != std::string::npos;
+            }
+            assert(caught_masks);
+        }
+
+        // Switching to sparse QPs on Session while EngramBuffer keeps SHMEM frozen must fail cleanly.
+        s2.close();
+        unsetenv("DEEPEP_SHMEM_DENSE_QPS");
+        fails([&]() { deepep::Session bad(0, 2, expected_bytes, addr, 30, true); });
+        assert(!deepep_has_instances() && deepep_has_any_instances() && qp_num_calls == 1 && mask_calls == 1);
+
+        // Releasing the last SHMEM instance (EngramBuffer) unfreezes QP settings.
+        states[indep_id] = 0;
+        deepep_release_instance(indep_id);
+        assert(!deepep_has_any_instances() && !any_shmem_active());
+
+        // Sparse QP UDMA Session now succeeds and re-applies SDK QP settings.
+        auto s3 = deepep::Session(0, 2, expected_bytes, addr, 30, true);
+        assert(s3.instance_id() == 0 && s3.sparse_qp_enabled() && qp_num_calls == 2 && mask_calls == 2);
+        s3.close();
+        assert(!deepep_has_any_instances() && !any_shmem_active());
+    }
+
+    // Case B: MTE-only EngramBuffer initializes FIRST (freezing SHMEM without
+    // UDMA QP setup) -> UDMA Session / Direct fails cleanly with conflict ->
+    // releasing EngramBuffer allows subsequent UDMA Session to initialize.
+    {
+        setenv("DEEPEP_SHMEM_DENSE_QPS", "1", 1);
+        const uint32_t indep_id = deepep_reserve_independent_instance();
+        assert(indep_id == 127);
+        states[indep_id] = 2;
+        deepep_mark_shmem_qp_frozen();
+        assert(!deepep_has_instances() && deepep_has_any_instances() && any_shmem_active());
+
+        fails([&]() { deepep::Session bad(0, 2, expected_bytes, addr, 30, true); });
+        assert(!deepep_has_instances() && deepep_has_any_instances() && qp_num_calls == 2);
+
+        {
+            deepep::InstanceLock lock(deepep::instance_mutex());
+            fails([&]() { deepep::configure_udma_qps(32, nullptr, 0); });
+        }
+
+        states[indep_id] = 0;
+        deepep_release_instance(indep_id);
+        assert(!deepep_has_any_instances() && !any_shmem_active());
+
+        auto s4 = deepep::Session(0, 2, expected_bytes, addr, 30, true);
+        assert(s4.instance_id() == 0 && qp_num_calls == 3 && mask_calls == 3);
+        s4.close();
+        assert(!deepep_has_any_instances() && !any_shmem_active());
+    }
+
+    // Case C: Partial configure_udma_qps failure (set_qp_num succeeds,
+    // set_udma_peer_qp_masks fails) must invalidate any previously cached UDMA QP
+    // config, leave QP configuration uncommitted, and retry cleanly.
+    {
+        // First commit dense QP count 32 while unfrozen, then partially fail while
+        // switching to sparse QP count 1: stale cache (32) MUST be cleared so a
+        // subsequent freeze rejects configure_udma_qps(32, nullptr, 0).
+        {
+            deepep::InstanceLock lock(deepep::instance_mutex());
+            deepep::configure_udma_qps(32, nullptr, 0);
+        }
+        assert(qp_num_calls == 4 && mask_calls == 4);
+        fault = "masks";
+        {
+            deepep::InstanceLock lock(deepep::instance_mutex());
+            const uint64_t sparse_masks[2] = {0, 1};
+            fails([&]() { deepep::configure_udma_qps(1, sparse_masks, 2); });
+        }
+        assert(qp_num_calls == 5 && mask_calls == 5);
+        fault.clear();
+
+        const uint32_t indep_id = deepep_reserve_independent_instance();
+        assert(indep_id == 127);
+        states[indep_id] = 2;
+        deepep_mark_shmem_qp_frozen();
+        {
+            deepep::InstanceLock lock(deepep::instance_mutex());
+            fails([&]() { deepep::configure_udma_qps(32, nullptr, 0); });
+        }
+        states[indep_id] = 0;
+        deepep_release_instance(indep_id);
+        assert(!deepep_has_any_instances() && !any_shmem_active());
+
+        {
+            deepep::InstanceLock lock(deepep::instance_mutex());
+            deepep::configure_udma_qps(32, nullptr, 0);
+        }
+        assert(qp_num_calls == 6 && mask_calls == 6 && peer_masks.empty());
+        auto s5 = deepep::Session(0, 2, expected_bytes, addr, 30, true);
+        assert(s5.instance_id() == 0 && qp_num_calls == 7 && mask_calls == 7);
+        s5.close();
+        assert(!deepep_has_any_instances() && !any_shmem_active());
+    }
+}
+
 int main(int argc, char** argv)
 {
     assert(argc == 2);
     setenv("DEEPEP_SHMEM_DENSE_QPS", "1", 1);
     const std::string mode = argv[1];
+    if (mode == "udma-qp-freeze") {
+        test_udma_qp_freeze();
+        return 0;
+    }
     if (mode == "split-ll") {
         test_split_ll();
         return 0;
@@ -462,6 +616,47 @@ int main(int argc, char** argv)
         if (mode == "multi-config") {
             fails([&]() { deepep::Session b(0, 4, expected_bytes, "tcp://127.0.0.1:19100", 30); });
             assert(deepep_next_instance() == 1 && a.workspace() == original && finalized == 0);
+        } else if (mode == "multi-independent") {
+            // Independent SHMEM instances (e.g. EngramBuffer on a subgroup) allocate
+            // top-down (127..0) so subgroup occupancy never skews EP-group
+            // deepep_next_instance() allocation order (0..127).
+            const uint32_t indep_a = deepep_reserve_independent_instance();
+            assert(indep_a == 127 && deepep_has_instances() && deepep_has_any_instances());
+            assert(!deepep_is_only_instance(0) && !deepep_is_only_instance(127));
+            assert(!deepep::Session::busy());
+            // Next EP-group instance ID stays 1 (matching peers that did not create EngramBuffer).
+            assert(deepep_next_instance() == 1);
+
+            uint64_t free_lo = 0, free_hi = 0;
+            deepep_free_instance_mask(&free_lo, &free_hi);
+            assert((free_lo & 1ULL) == 0 && (free_lo & 2ULL) != 0);
+            assert((free_hi & (1ULL << 63)) == 0 && (free_hi & (1ULL << 62)) != 0);
+
+            // Domain-negotiated explicit independent ID reservation and collision guard.
+            assert(deepep_reserve_independent_instance_id(126) == 126);
+            fails([]() { deepep_reserve_independent_instance_id(126); });
+            fails([]() { deepep_reserve_independent_instance_id(0); });
+            fails([]() { deepep_reserve_independent_instance_id(128); });
+
+            // Another managed Session with matching configuration still lands on slot 1.
+            auto b = create();
+            assert(b.instance_id() == 1);
+            b.close();
+            a.close();
+            // Managed configuration clears while independent instances stay reserved.
+            assert(!deepep_has_instances() && deepep_has_any_instances() && !deepep::Session::busy());
+            // A managed Session with a different EP size can now initialize alongside the independent instances.
+            expected_world = 4;
+            deepep::Session c(0, 4, expected_bytes, "tcp://127.0.0.1:19100", 30);
+            assert(c.instance_id() == 0);
+            // Out-of-order release of independent and managed instances restores the full free mask.
+            deepep_release_instance(indep_a);
+            c.close();
+            deepep_release_instance(126);
+            deepep_free_instance_mask(&free_lo, &free_hi);
+            assert(free_lo == ~uint64_t{0} && free_hi == ~uint64_t{0});
+            assert(!deepep_has_instances() && !deepep_has_any_instances() && !deepep::Session::busy());
+            return 0;
         } else if (mode == "multi-init-fault") {
             init_status = -1;
             fails(create);

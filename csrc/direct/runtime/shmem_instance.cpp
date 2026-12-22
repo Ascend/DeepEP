@@ -107,7 +107,7 @@ std::tuple<int64_t, std::vector<int64_t>> GetShmemBootstrap(const std::string& k
     deepep::InstanceLock lock(deepep::instance_mutex());
     if (deepep_has_instances()) {
         if (bootstrap_keys.empty() || bootstrap_keys.begin()->second != key) return {-1, {}};
-    } else if (aclshmemx_init_status() != ACLSHMEM_STATUS_NOT_INITIALIZED) {
+    } else if (!deepep_has_any_instances() && aclshmemx_init_status() != ACLSHMEM_STATUS_NOT_INITIALIZED) {
         return {-1, {}};
     }
     try {
@@ -456,13 +456,12 @@ void ShmemInstance::InitRuntime()
            << ':' << ranks_per_group_ << ':' << peers_per_group_per_worker_ << ':' << workers_per_peer_ << ':'
            << qps_per_worker_ << ':' << tuning_session_ << ':' << auto_resources_ << ':' << bootstrap_key_
            << ":qp_plans=" << qp_plan_spec_;
-    const bool first = !deepep_has_instances();
     TORCH_CHECK(!LocalAbortStarted(), "locally aborted instance cannot be reinitialized");
     instance_id_ = deepep_reserve_instance(config.str().c_str());
     sdk_state_ = SdkState::Reserved;
     try {
         const bool udma = (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0;
-        if (first && shared_jetty_ && world_size_ > static_cast<int>(ascend_deepep::udma::kQpCount * 8 + 1))
+        if (shared_jetty_ && world_size_ > static_cast<int>(ascend_deepep::udma::kQpCount * 8 + 1))
             throw std::invalid_argument("shared Jetty supports at most 257 ranks");
         InitArgs local;
         auto& args = rebuild_ ? *rebuild_ : local;
@@ -475,12 +474,10 @@ void ShmemInstance::InitRuntime()
         }
 
         // SHMEM copies the masks and freezes process-wide QP settings on first init.
-        if (first && udma) {
+        if (udma) {
             const auto qp_count = shared_jetty_ ? ascend_deepep::udma::kQpCount : kUdmaQpCount;
-            ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, qp_count));
             const auto masks = shared_jetty_ ? PeerQpMasks() : std::vector<uint64_t>{};
-            ASCEND_DEEPEP_CHECK_SHMEM(
-                aclshmemx_set_udma_peer_qp_masks(masks.empty() ? nullptr : masks.data(), masks.size()));
+            deepep::configure_udma_qps(qp_count, masks.empty() ? nullptr : masks.data(), masks.size());
         }
         if (use_1g_huge_pages_) AllocateHugePageWorkspace();
         if (Rebuilding()) return;  // Local preparation only. All ranks vote before SDK initialization.
@@ -529,6 +526,7 @@ void ShmemInstance::ConnectRuntime(InitArgs& args)
         ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_init_attr(init_flags, &attributes));
     }
     sdk_state_ = SdkState::Active;
+    deepep_mark_shmem_qp_frozen();
     if (use_1g_huge_pages_) {
         workspace_ptr_ = aclshmemx_get_buffer_ptr(workspace_source_ptr_);
         TORCH_CHECK(workspace_ptr_, "CANN SHMEM failed to translate the 1 GiB huge-page workspace");

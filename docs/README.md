@@ -13,6 +13,7 @@ Modified by Joyce_An 2026
 | 创建 Buffer、管理事件与资源、了解上游兼容范围 | [API 指南](api.md) |
 | 中断 Notify 等待、恢复 Global Clos 通信或单边释放实例 | [快速恢复指南](fast_recovery.md) |
 | 使用 dispatch/combine，核对 HT/LL 的输入、权重和容量约束 | [Elastic 接口](elastic.md) |
+| 使用 Ascend 950 UBMEM Engram 分布式查表及标准基准 | [Engram 指南](engram.md)、[Engram 基准](../benchmarks/engram/README.md) |
 | 使用 AllToAllV → GMM 和 GMM → AllToAllV 融合算子 | [EpGmmFused](../experiments/ep_gmm_fused/README.md) |
 | 了解 MegaMoE 融合计算流程 | [MegaMoE](../experiments/megamoe/README.md) |
 | 使用 MegaMoE BF16 进行推理或训练 | [BF16 接口与用法](../experiments/megamoe/README.md#bf16前向与训练) |
