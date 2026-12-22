@@ -44,7 +44,10 @@ public:
     void AbortHostWait();
     void EnableFastRecovery(int64_t generation);
 #ifdef DEEPEP_TEST_STOP_DEVICE
-    std::vector<int64_t> TestStopProbe(int64_t point) { return RequireShmem().TestStopProbe(point); }
+    std::vector<int64_t> TestStopProbe(int64_t point)
+    {
+        return RequireShmem().TestStopProbe(point);
+    }
 #endif
     void Freeze();
     std::vector<int64_t> RecoveryState() const;

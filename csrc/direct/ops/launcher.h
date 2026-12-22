@@ -53,7 +53,8 @@ void LaunchCombineKernel(torch::Tensor x, const c10::optional<torch::Tensor>& to
                          const c10::optional<torch::Tensor>& recv_topk_weights,
                          const ascend_deepep::CombineTilingData& tiling, void* symmetric_buffer, uint64_t ffts_addr,
                          bool use_udma, CombinePhase phase, bool separate_notify,
-                         ascend_deepep::trace::KernelTrace* trace_sink, ascend_deepep::runtime::RecoveryProgress* recovery);
+                         ascend_deepep::trace::KernelTrace* trace_sink,
+                         ascend_deepep::runtime::RecoveryProgress* recovery);
 
 void LaunchPermuteKernel(torch::Tensor x, const c10::optional<torch::Tensor>& x_scales,
                          const c10::optional<torch::Tensor>& topk_idx, const c10::optional<torch::Tensor>& topk_weights,

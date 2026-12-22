@@ -55,7 +55,10 @@ public:
 #ifdef DEEPEP_TEST_STOP_DEVICE
     std::vector<int64_t> TestStopProbe(int64_t point);
 #endif
-    ascend_deepep::runtime::RecoveryProgress* Recovery() const { return recovery_.get(); }
+    ascend_deepep::runtime::RecoveryProgress* Recovery() const
+    {
+        return recovery_.get();
+    }
     std::vector<int64_t> ReadRecoveryState() const;
     void PrepareResume(int64_t generation, int64_t sequence);
     void CommitResume();

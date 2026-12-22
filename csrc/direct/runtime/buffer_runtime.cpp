@@ -315,8 +315,7 @@ void BufferRuntime::ReleaseResources(bool synchronize)
 {
     if (shmem_ == nullptr) return;
     TORCH_CHECK(!shmem_->LocalAbortStarted(), "cannot collectively release a locally aborted Buffer");
-    TORCH_CHECK(!shmem_->Recovery() || !shmem_->Recovery()->Frozen(),
-                "cannot collectively release a frozen Buffer");
+    TORCH_CHECK(!shmem_->Recovery() || !shmem_->Recovery()->Frozen(), "cannot collectively release a frozen Buffer");
     if (initialized_) {
         if (synchronize) shmem_->Barrier();
         kernel_trace_.reset();

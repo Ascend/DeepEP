@@ -568,7 +568,8 @@ void ShmemInstance::EnableFastRecovery(int64_t generation)
     try {
         auto recovery = std::make_unique<ascend_deepep::runtime::RecoveryProgress>(generation, page);
         const auto initial = recovery->Initial();
-        ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpy(page, sizeof(initial), &initial, sizeof(initial), ACL_MEMCPY_HOST_TO_DEVICE));
+        ASCEND_DEEPEP_CHECK_ACL(
+            aclrtMemcpy(page, sizeof(initial), &initial, sizeof(initial), ACL_MEMCPY_HOST_TO_DEVICE));
         recovery_ = std::move(recovery);
     } catch (...) {
         (void)aclrtFree(page);
@@ -585,11 +586,12 @@ std::vector<int64_t> ShmemInstance::TestStopProbe(int64_t point)
     TORCH_CHECK(recovery_, "test stop probe requires fast recovery");
     if (point != 0) {
         TORCH_CHECK(!stop_probe_host_ && !recovery_->Frozen() && point > 0 &&
-                    point <= static_cast<int64_t>(ascend_deepep::StopPoint::BarrierPeer), "invalid stop probe");
+                        point <= static_cast<int64_t>(ascend_deepep::StopPoint::BarrierPeer),
+                    "invalid stop probe");
         ASCEND_DEEPEP_CHECK_ACL(aclrtMallocHost(&stop_probe_host_, bytes));
         std::memset(stop_probe_host_, 0, bytes);
-        ASCEND_DEEPEP_CHECK_ACL(aclrtHostRegister(stop_probe_host_, bytes, ACL_HOST_REGISTER_MAPPED,
-                                                  &stop_probe_device_));
+        ASCEND_DEEPEP_CHECK_ACL(
+            aclrtHostRegister(stop_probe_host_, bytes, ACL_HOST_REGISTER_MAPPED, &stop_probe_device_));
         TORCH_CHECK(stop_probe_device_ && !(reinterpret_cast<uintptr_t>(stop_probe_device_) % 32),
                     "stop probe requires an aligned Host mapping");
         recovery_->ArmStopProbe(stop_probe_device_, point);
@@ -626,8 +628,8 @@ std::vector<int64_t> ShmemInstance::ReadRecoveryState() const
     ASCEND_DEEPEP_CHECK_ACL(aclrtGetCurrentContext(&current));
     TORCH_CHECK(current && current == device_context_, "recovery requires the original device context");
     ascend_deepep::RecoveryRecord record{};
-    ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpy(&record, sizeof(record), recovery_->Address(), sizeof(record),
-                                      ACL_MEMCPY_DEVICE_TO_HOST));
+    ASCEND_DEEPEP_CHECK_ACL(
+        aclrtMemcpy(&record, sizeof(record), recovery_->Address(), sizeof(record), ACL_MEMCPY_DEVICE_TO_HOST));
     auto result = recovery_->Snapshot(record);
     result.push_back(notify_host_pending_);
     return result;

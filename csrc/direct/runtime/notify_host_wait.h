@@ -24,7 +24,10 @@ public:
     }
 
     // Only after the owner joined the cancelled call and fenced old writers.
-    void ResetAfterQuiescence() noexcept { aborted_.store(false, std::memory_order_release); }
+    void ResetAfterQuiescence() noexcept
+    {
+        aborted_.store(false, std::memory_order_release);
+    }
 
     void Check() const
     {

@@ -160,7 +160,8 @@ void LaunchCombineKernel(torch::Tensor x, const c10::optional<torch::Tensor>& to
                          const c10::optional<torch::Tensor>& recv_topk_weights,
                          const ascend_deepep::CombineTilingData& tiling, void* symmetric_buffer, uint64_t ffts_addr,
                          bool use_udma, CombinePhase phase, bool separate_notify,
-                         ascend_deepep::trace::KernelTrace* trace_sink, ascend_deepep::runtime::RecoveryProgress* recovery)
+                         ascend_deepep::trace::KernelTrace* trace_sink,
+                         ascend_deepep::runtime::RecoveryProgress* recovery)
 {
     TORCH_CHECK(symmetric_buffer != nullptr, "symmetric_buffer must not be null");
 
@@ -171,19 +172,20 @@ void LaunchCombineKernel(torch::Tensor x, const c10::optional<torch::Tensor>& to
     const bool has_udma_begin =
         use_udma && (phase == CombinePhase::Fused || phase == CombinePhase::Communication) && !separate_notify;
     if (!has_udma_begin && phase != CombinePhase::Reduction && phase != CombinePhase::Remaining) {
-        TraceLaunch(use_udma ? trace_sink : nullptr, tiling, "cached_notify_combine", "cached_notify_combine_kernel",
-                    [&](auto& td) {
-                        if (recovery) {
-                            td.recovery = recovery->Issue(Phase::CombineNotify, td.block_dim,
-                                                          reinterpret_cast<uintptr_t>(stream));
-                        }
-                        if (td.kernel_trace_slot || td.recovery.address) {
-                            cached_notify_combine_trace_kernel_do(td.block_dim, stream, ffts_addr, td.instance_id,
-                                                                  td.kernel_trace_slot, td.kernel_trace_seq, td.recovery);
-                        } else {
-                            cached_notify_combine_kernel_do(td.block_dim, stream, ffts_addr, td.instance_id);
-                        }
-                    });
+        TraceLaunch(
+            use_udma ? trace_sink : nullptr, tiling, "cached_notify_combine", "cached_notify_combine_kernel",
+            [&](auto& td) {
+                if (recovery) {
+                    td.recovery =
+                        recovery->Issue(Phase::CombineNotify, td.block_dim, reinterpret_cast<uintptr_t>(stream));
+                }
+                if (td.kernel_trace_slot || td.recovery.address) {
+                    cached_notify_combine_trace_kernel_do(td.block_dim, stream, ffts_addr, td.instance_id,
+                                                          td.kernel_trace_slot, td.kernel_trace_seq, td.recovery);
+                } else {
+                    cached_notify_combine_kernel_do(td.block_dim, stream, ffts_addr, td.instance_id);
+                }
+            });
     }
     const char* kernel_name = "direct_combine_udma_kernel";
     auto* combine_kernel_do = use_udma ? &direct_combine_udma_kernel_do : &direct_combine_kernel_do;
@@ -266,8 +268,8 @@ void LaunchElasticBarrierKernel(int64_t block_dim, uint64_t ffts_addr, uint32_t 
         auto stream = GetCurrentAclStream();
         auto ticket = recovery->Issue(ascend_deepep::runtime::RecoveryPhase::Barrier, block_dim,
                                       reinterpret_cast<uintptr_t>(stream));
-        cached_notify_combine_trace_kernel_do(static_cast<uint32_t>(block_dim), stream, ffts_addr, instance_id,
-                                              0, 0, ticket);
+        cached_notify_combine_trace_kernel_do(static_cast<uint32_t>(block_dim), stream, ffts_addr, instance_id, 0, 0,
+                                              ticket);
         return;
     }
     cached_notify_combine_kernel_do(static_cast<uint32_t>(block_dim), GetCurrentAclStream(), ffts_addr, instance_id);

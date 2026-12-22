@@ -512,9 +512,8 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
                            tiling.combine_direct_self};
     auto* recovery = shmem.Recovery();
     if (recovery) {
-        TORCH_CHECK(use_udma && !tiling.udma_token_schedule && tiling.udma_peer_order == 0 &&
-                        !pipeline_chunk_tokens && !unpermute &&
-                        c10_npu::currentStreamCaptureStatusMayInitCtx() == c10_npu::CaptureStatus::None,
+        TORCH_CHECK(use_udma && !tiling.udma_token_schedule && tiling.udma_peer_order == 0 && !pipeline_chunk_tokens &&
+                        !unpermute && c10_npu::currentStreamCaptureStatusMayInitCtx() == c10_npu::CaptureStatus::None,
                     "fast recovery requires eager rank UDMA combine without split sends or pipelining");
     }
     const bool separate_notify = shmem.CombineNotify();

@@ -22,9 +22,18 @@ public:
         if (generation <= 0 || !address) throw std::invalid_argument("invalid recovery record");
     }
 
-    RecoveryRecord Initial() const { return {generation_, ~generation_, 0, ~uint64_t{0}}; }
-    void* Address() const { return address_; }
-    bool Frozen() const { return (state_.load(std::memory_order_acquire) & kClosed) != 0; }
+    RecoveryRecord Initial() const
+    {
+        return {generation_, ~generation_, 0, ~uint64_t{0}};
+    }
+    void* Address() const
+    {
+        return address_;
+    }
+    bool Frozen() const
+    {
+        return (state_.load(std::memory_order_acquire) & kClosed) != 0;
+    }
 
     RecoveryTicket Issue(RecoveryPhase phase, uint64_t mode, uintptr_t stream)
     {
@@ -49,7 +58,10 @@ public:
         return ticket;
     }
 
-    void Freeze() { state_.fetch_or(kClosed, std::memory_order_acq_rel); }
+    void Freeze()
+    {
+        state_.fetch_or(kClosed, std::memory_order_acq_rel);
+    }
 
     std::vector<int64_t> Snapshot(const RecoveryRecord& record) const
     {
