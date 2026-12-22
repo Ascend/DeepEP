@@ -197,6 +197,9 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         (udma || ep16_pair8_urma) ? static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA)
                                   : ACLSHMEM_DATA_OP_MTE;
 #ifdef DEEPEP_LL_RDMA
+    if (ep16_pair8_urma && ll_rdma_)
+        attr.option_attr.data_op_engine_type = static_cast<data_op_engine_type_t>(
+            ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA | ACLSHMEM_DATA_OP_ROCE);
     if (cross_host_roce)
         attr.option_attr.data_op_engine_type =
             static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE);
@@ -224,14 +227,17 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         if (cross_host_roce) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, ll_rdma_qps_), "ROCE QP configuration");
 #endif
         if (ep16_pair8_urma) {
-            // Dispatch uses Sender QPs 0..7 and Relay QPs 8..23. Same-zone
-            // peers expose all 24 QPs; the paired endpoint reserves 0..11.
-            // Serialized Pair8 Combine reuses QPs 0..7.
+            // EP16 Dispatch and Combine share the 24-QP layout for the
+            // same-device URMA transport.  Each physical SQ has one writer.
             constexpr uint32_t kEp16QpCount = 24U;
             constexpr uint64_t kSenderQpMask = (1ULL << 12U) - 1ULL;
             constexpr uint64_t kRelayQpMask = kSenderQpMask << 12U;
+            if (ll_rdma_) {
+                check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, 5U),
+                      "EP16 Combine RoCE QPs");
+            }
             check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, kEp16QpCount),
-                  "aclshmemx_set_qp_num(EP16 Pair8/Dispatch URMA)");
+                  "aclshmemx_set_qp_num(EP16 URMA)");
             if (set_masks) {
                 std::vector<uint64_t> masks(size, 0ULL);
                 for (int peer = 0; peer < size; ++peer) {
@@ -243,7 +249,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
                                   (same_zone ? kRelayQpMask : 0ULL);
                 }
                 check(set_masks(masks.data(), masks.size()),
-                      "aclshmemx_set_udma_peer_qp_masks(EP16 Pair8/Dispatch URMA)");
+                      "aclshmemx_set_udma_peer_qp_masks(EP16 URMA)");
                 sparse_qp_enabled_ = true;
             }
         }

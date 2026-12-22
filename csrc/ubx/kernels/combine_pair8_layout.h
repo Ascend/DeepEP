@@ -3,33 +3,37 @@
 #include <deep_ep/layout/ep/dispatch_ep16.hpp>
 
 namespace UbxCombine::Pair8Layout {
-constexpr uint32_t udmaScratchBytes = 256U;  // Up to three 64 B WQEs in the data-as-flag batch.
 // Subtotal staging follows the wave mailbox control and scan areas.
 constexpr uint64_t dafStageOffset = deep_ep::kEp16CombineUrmaBytes - (16ULL << 20U);
 constexpr uint32_t maxTile = 4096, slots = 8, contexts = 4;
 constexpr uint32_t txLanes = 4U;
-constexpr uint32_t compactTokenLimit = 13U * 32U;
-constexpr uint32_t waveTokens = 64U;
+constexpr uint32_t stripTokens = 8U, waveTokens = 64U;
 
 __aicore__ inline constexpr uint32_t WaveCount(uint32_t tokens)
 {
     return (tokens + waveTokens - 1U) / waveTokens;
 }
 
+enum class Transport { Raw, Packed, Network };
+
+// The largest valid source determines the schedule on every rank.
+// Neither local output capacity nor the number of expert rows selects a wire format.
+__aicore__ inline constexpr Transport SelectTransport(uint32_t high, bool packed, bool network)
+{
+    if (!packed || high <= stripTokens) return Transport::Raw;
+    if (network && high > 384U) return Transport::Network;
+    return Transport::Packed;
+}
+
 struct Schedule {
     uint32_t waves, relays;
-    bool waveMailbox, prefetch, stripe;
+    bool prefetch;
 };
 
-// Only group-wide inputs may select the mailbox. Each rank may tune the
-// division of its 32 receive workers independently within the compact layout.
-__aicore__ inline constexpr Schedule MakeSchedule(uint32_t bs, uint32_t peer, uint32_t low, uint32_t high,
-                                                  bool fullArena)
+// Receiver work is split locally only after all ranks agree on a transport.
+__aicore__ inline constexpr Schedule MakeSchedule(uint32_t bs, uint32_t peer, uint32_t low, uint32_t high)
 {
-    // Every source has the same number of nonempty 64-token ranges.
-    // Only the number of valid records in the final range can differ.
-    const bool wave = fullArena && low > compactTokenLimit && WaveCount(low) == WaveCount(high);
-    const bool prefetch = !wave && low != high && high > 256U;
+    const bool prefetch = low != high && high > 256U;
     const bool skew = prefetch && low * 2U <= high;
     uint32_t relays = 16U;
     if (skew) {
@@ -39,7 +43,7 @@ __aicore__ inline constexpr Schedule MakeSchedule(uint32_t bs, uint32_t peer, ui
         // keep the even split rather than fetching records on every retry.
         else if (bs >= 256U && bs <= 12U * 32U && peer >= 256U) relays = 20U;
     }
-    return {high <= 1U ? 0U : (high + 31U) / 32U, relays, wave, prefetch, skew && bs > 256U && fullArena};
+    return {high <= 1U ? 0U : (high + 31U) / 32U, relays, prefetch};
 }
 
 constexpr uint32_t blockBytes = 512, markerBytes = 32, tileRows = 128;

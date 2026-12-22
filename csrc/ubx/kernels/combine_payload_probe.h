@@ -82,11 +82,12 @@ __aicore__ inline void Put(const __gm__ UbxDispatch::CommArgs* args, uint32_t pe
     auto record = packet[payloadBytes].ReinterpretCast<uint32_t>();
     Encode(reinterpret_cast<__ubuf__ uint32_t*>(packet[witness].GetPhyAddr()),
            reinterpret_cast<__ubuf__ uint32_t*>(record.GetPhyAddr()));
+    // Payload is unconditional. Issue it while Scalar reads the escape bitmap.
+    auto dst = UbxTransport::Tensor(args->peerMems[peer] + offset, true);
+    UbxTransport::Sync<HardEvent::V_MTE3>(7U);
+    DataCopy(dst, packet, payloadBytes);
     UbxTransport::Sync<HardEvent::V_S>(7U);
     const bool escaped = record.GetValue(0U) != 0U;
-    UbxTransport::Sync<HardEvent::S_MTE3>(7U);
-    auto dst = UbxTransport::Tensor(args->peerMems[peer] + offset, true);
-    DataCopy(dst, packet, payloadBytes);
     if (escaped) DataCopy(dst[footer], packet[payloadBytes], 32U);
 }
 

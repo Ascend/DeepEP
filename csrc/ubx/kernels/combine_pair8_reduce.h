@@ -51,8 +51,26 @@ __simd_vf__ inline void ReadyRows(__ubuf__ uint32_t* result, __ubuf__ uint32_t* 
     asc_storealign(result, sum, asc_update_mask_b32(one));
 }
 
+template<bool First = false>
+__simd_vf__ inline void WeightedAdd(__ubuf__ float* dst, __ubuf__ Element* src, float weight)
+{
+    const auto mask = asc_create_mask_b32(PAT_ALL);
+    for (uint16_t i = 0; i < PayloadProbe::tileWidth / 64U; ++i) {
+        VectorElement packed;
+        vector_float x, sum, product, result;
+        asc_loadalign_unpack(packed, src + 64U * i);
+        ToFloat(x, packed, mask);
+        if constexpr (First) asc_duplicate_scalar(sum, 0.0f, mask);
+        else asc_loadalign(sum, dst + 64U * i);
+        asc_mul_scalar(product, x, weight, mask);
+        asc_add(result, sum, product, mask);
+        asc_storealign(dst + 64U * i, result, mask);
+    }
+}
+
 // With a two-slot queue, both rows are resident. Preserve the original FP32
 // addition order, including the subtotal calculated before these two rows.
+template<bool First = false>
 __simd_vf__ inline void AddTwo(__ubuf__ float* accum, __ubuf__ Element* a, __ubuf__ Element* b,
                                float wa, float wb)
 {
@@ -61,7 +79,8 @@ __simd_vf__ inline void AddTwo(__ubuf__ float* accum, __ubuf__ Element* a, __ubu
         const uint32_t offset = uint32_t(i) * 64U;
         VectorElement av, bv;
         vector_float sum, x, y, wx, wy, first, total;
-        asc_loadalign(sum, accum + offset);
+        if constexpr (First) asc_duplicate_scalar(sum, 0.0f, all);
+        else asc_loadalign(sum, accum + offset);
         asc_loadalign_unpack(av, a + offset);
         asc_loadalign_unpack(bv, b + offset);
         ToFloat(x, av, all);
@@ -74,12 +93,14 @@ __simd_vf__ inline void AddTwo(__ubuf__ float* accum, __ubuf__ Element* a, __ubu
     }
 }
 
-class RowQueue {
+template <uint32_t Depth>
+class InputQueue {
+    static_assert(Depth == 2U || Depth == 4U);
     uint32_t used_ = 0;
 public:
     __aicore__ inline uint32_t Acquire() {
-        const uint32_t lane = used_ & 1U;
-        if (used_ >= 2) asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(lane));
+        const uint32_t lane = used_ & (Depth - 1U);
+        if (used_ >= Depth) asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(lane));
         ++used_;
         return lane;
     }
@@ -93,9 +114,10 @@ public:
         asc_sync_notify(PIPE_V, PIPE_MTE2, static_cast<event_t>(lane));
     }
     __aicore__ inline void Drain() {
-        for (uint32_t lane = 0; lane < 2 && lane < used_; ++lane)
+        for (uint32_t lane = 0; lane < Depth && lane < used_; ++lane)
             asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(lane));
         used_ = 0;
     }
 };
+using RowQueue = InputQueue<2U>;
 }  // namespace UbxCombine::Pair8Reduce

@@ -2,7 +2,7 @@
 """Tensor/handle adapter for the isolated UBX route-plan kernel."""
 
 from ..._native import npu_api, require_native
-from ..._runtime import _PAIR8_ROUTE_TAG, _PUT_ROUTE_TAG, runtime_of
+from ..._runtime import _PUT_ROUTE_TAG, runtime_of
 from ...utils.event import EventHandle, EventOverlap
 
 
@@ -25,9 +25,12 @@ def combine(
     runtime.ensure_alive()
     if handle._buffer_token is not buffer._handle_token or handle.metadata_only:
         raise ValueError("UBX Combine requires this buffer's successful LL Dispatch handle")
-    pair8 = runtime.world_size == 16
-    if getattr(handle, "_put_route_tag", None) != (_PAIR8_ROUTE_TAG if pair8 else _PUT_ROUTE_TAG):
-        raise ValueError(f"RoCE Combine requires a matching {'pair8' if pair8 else 'PUT1'} Dispatch handle and wheel")
+    ep16 = runtime.world_size == 16
+    if ep16:
+        if getattr(handle, "_combine_weights", None) is None or not hasattr(handle, "num_tokens_per_rank"):
+            raise ValueError("EP16 Combine requires original routes, weights and per-rank lengths")
+    elif getattr(handle, "_put_route_tag", None) != _PUT_ROUTE_TAG:
+        raise ValueError("RoCE Combine requires a matching PUT1 Dispatch handle and wheel")
     if not handle.do_expand or handle.expert_alignment != 1:
         raise NotImplementedError("UBX Combine requires expanded, unpadded LL rows")
     if topk_weights is not None:
@@ -92,8 +95,9 @@ def combine(
                     "send_counts": handle.send_counts,
                     "comm_args": runtime.low_latency_comm_args,
                 }
-                if pair8:
-                    tensors["pair8_plan"] = handle.pair8_plan
+                if ep16:
+                    tensors["raw_ids"] = handle.topk_idx
+                    tensors["raw_weights"] = handle._combine_weights
                     tensors["num_tokens_per_rank"] = handle.num_tokens_per_rank
                 else:
                     # Only the multi-host kernel accepts a tiling tensor.

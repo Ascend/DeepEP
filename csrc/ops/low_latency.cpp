@@ -642,7 +642,8 @@ void bind_low_latency(py::module_& module)
         args.yOut = get("output", {b, h}, dtype.c_str());
         uint8_t* lengths = nullptr;
         if (pair8) {
-            args.relayReadIndex = get("pair8_plan", {2, capacity, 16}, "int32");
+            args.relayReadIndex = get("raw_ids", {b, k}, "int64");
+            args.expertScales = get("raw_weights", {b, k}, "float32");
             lengths = get("num_tokens_per_rank", {16}, "int32");
         } else {
             args.expertScales = get("source_weights", {capacity, k}, "float32");
