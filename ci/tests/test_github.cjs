@@ -45,11 +45,16 @@ test('reject malformed dispatch parameters', () => {
   }
 });
 
-test('direct always checks both token counts on both transports plus MegaMoE', () => {
+test('direct checks two MTE shapes and six UDMA shapes plus MegaMoE', () => {
   assert.deepEqual(expectedStages(2, 'direct'), [
     'environment', 'package',
     'mesh_pcie-dispatch-t32', 'mesh_pcie-combine-t32', 'mesh_pcie-dispatch-t257', 'mesh_pcie-combine-t257',
-    'global_clos-dispatch-t32', 'global_clos-combine-t32', 'global_clos-dispatch-t257', 'global_clos-combine-t257',
+    'global_clos-dispatch-t8192-h2816', 'global_clos-combine-t8192-h2816',
+    'global_clos-dispatch-t8192-h6144', 'global_clos-combine-t8192-h6144',
+    'global_clos-dispatch-t8192-h7168', 'global_clos-combine-t8192-h7168',
+    'global_clos-dispatch-t16384-h2816', 'global_clos-combine-t16384-h2816',
+    'global_clos-dispatch-t16384-h6144', 'global_clos-combine-t16384-h6144',
+    'global_clos-dispatch-t16384-h7168', 'global_clos-combine-t16384-h7168',
     'megamoe',
   ]);
 });
@@ -233,7 +238,7 @@ function writeArtifacts(workspace, result) {
     const stageDir = path.join(directory, result.mode, stage);
     fs.mkdirSync(stageDir, { recursive: true });
     for (let rank = 0; rank < result.world; rank++) {
-      const [machine, op, size] = stage.split('-');
+      const [machine, op, size, width] = stage.split('-');
       const dispatch = stage.startsWith('dispatch-');
       fs.writeFileSync(path.join(stageDir, `rank-${rank}.json`), JSON.stringify({
         rank, world_size: result.world, passed: true, source_sha256: result.source_sha256,
@@ -244,6 +249,7 @@ function writeArtifacts(workspace, result) {
           with_weights: !stage.endsWith('no-weights'),
         } : {
           tokens: Number(size.slice(1)), checks: 4, machine_type: machine,
+          hidden: width && Number(width.slice(1)),
           transport: machine === 'mesh_pcie' ? 'mte' : 'udma', check: op,
           selection_source: machine === 'mesh_pcie' ? 'rootinfo' : 'explicit',
         }),
@@ -470,10 +476,10 @@ test('Direct validates selection source, machine, transport and token count for 
     m.env = { ...env, GITHUB_WORKSPACE: workspace };
     writeArtifacts(workspace, report('direct', 4));
     const direct = path.join(workspace, 'reports/direct');
-    for (const [machine, validSource, wrongSource] of [
-      ['mesh_pcie', 'dcmi_board_rule', 'explicit'], ['global_clos', 'explicit', 'rootinfo'],
+    for (const [stage, validSource, wrongSource] of [
+      ['mesh_pcie-combine-t32', 'dcmi_board_rule', 'explicit'],
+      ['global_clos-combine-t8192-h2816', 'explicit', 'rootinfo'],
     ]) {
-      const stage = `${machine}-combine-t32`;
       const file = path.join(direct, stage, 'rank-3.json');
       const rank = JSON.parse(fs.readFileSync(file, 'utf8'));
       for (const selection_source of [undefined, wrongSource]) {
@@ -486,11 +492,11 @@ test('Direct validates selection source, machine, transport and token count for 
       await finalize(m);
       assert.equal(m.statuses.at(-1).state, 'success');
     }
-    const target = path.join(direct, 'global_clos-dispatch-t257/rank-0.json');
-    for (const wrong of ['mesh_pcie-dispatch-t257', 'global_clos-dispatch-t32']) {
+    const target = path.join(direct, 'global_clos-dispatch-t16384-h7168/rank-0.json');
+    for (const wrong of ['mesh_pcie-dispatch-t257', 'global_clos-dispatch-t8192-h7168', 'global_clos-dispatch-t16384-h2816']) {
       fs.copyFileSync(path.join(direct, wrong, 'rank-0.json'), target);
       await finalize(m);
-      assert.match(m.statuses.at(-1).description, /global_clos-dispatch-t257/);
+      assert.match(m.statuses.at(-1).description, /global_clos-dispatch-t16384-h7168/);
     }
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });

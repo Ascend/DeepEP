@@ -48,9 +48,11 @@ function expectedStages(world, mode) {
     ])];
   }
   if (mode !== 'direct') throw new Error('Unknown NPU suite');
-  const cases = ['mesh_pcie', 'global_clos'].flatMap(machine =>
-    [32, 257].flatMap(tokens => ['dispatch', 'combine'].map(op => `${machine}-${op}-t${tokens}`)));
-  return [...setup, ...cases, 'megamoe'];
+  const ops = ['dispatch', 'combine'];
+  const mte = [32, 257].flatMap(t => ops.map(op => `mesh_pcie-${op}-t${t}`));
+  const udma = [8192, 16384].flatMap(t =>
+    [2816, 6144, 7168].flatMap(h => ops.map(op => `global_clos-${op}-t${t}-h${h}`)));
+  return [...setup, ...mte, ...udma, 'megamoe'];
 }
 
 function validateProgress(report, env) {
@@ -116,6 +118,7 @@ function validateRanks(root, report, check) {
         throw new Error(`Incomplete automatic Mesh+Clos evidence for ${check}, rank ${rank}`);
       }
     } else if (data.checks !== 4 || data.check !== parts[1] ||
+               (machine === 'global_clos' && data.hidden !== Number(parts[3].slice(1))) ||
                data.transport !== (machine === 'mesh_pcie' ? 'mte' : 'udma')) {
       throw new Error(`Invalid rank evidence for ${check}, rank ${rank}`);
     }

@@ -136,11 +136,12 @@ Mesh+Clos HT 和容器内的 Direct 作业均使用配置指定的卡，包括 E
 | 模式 | 入口与规格 | 通过条件 |
 | --- | --- | --- |
 | `direct` | Mesh+PCIe，MTE，T32 和 T257 | 每种规模分别验证 Dispatch 和 Combine，各覆盖 BF16/FP8、带权重和不带权重 |
-| `direct` | Global Clos，UDMA，T32 和 T257 | 用相同的输入和参考值检查 Dispatch 和 Combine，并核对实际通信方式 |
+| `direct` | Global Clos，UDMA，T8192、T16384 分别搭配 H2816、H6144、H7168 | 六组规格分别验证 Dispatch 和 Combine，各覆盖 BF16/FP8、带权重和不带权重 |
 | `direct` | MegaMoE，W4A8，T32 | 与 CPU Golden 逐 token 比较，核对专家计数及重复调用后的累计计数 |
 | `auto` | Mesh+Clos HT，T32 | 自动选中后端，验证 Notify、首次与缓存路由 Dispatch、Combine 和去重结果 |
 
-T 表示每个 rank 的 token 数。三条通信路径均使用 H7168、TopK 6、256 个专家。
+T 表示每个 rank 的 token 数，H 表示隐藏维度。Mesh+PCIe 和 Mesh+Clos 使用 H7168。
+三条通信路径均使用 TopK 6、256 个专家。
 
 ### Direct 通信和 MegaMoE
 
@@ -152,7 +153,7 @@ T 表示每个 rank 的 token 数。三条通信路径均使用 H7168、TopK 6�
   报告中的选择来源必须为 `explicit`。该用例只验证单机软件路径，无法验证真实的跨组 Clos 网络或跨机通信。
 
 每个 rank 把数据发给下一个 rank，从前一个 rank 接收。Dispatch 核对特征、本地专家索引、权重和 FP8 scale。
-Combine 先执行 Dispatch，再核对专家输出回传和权重。两条路径都使用非展开布局。每种后端、操作和 T 的组合各有独立进程和报告。
+Combine 先执行 Dispatch，再核对专家输出回传和权重。两条路径都使用非展开布局。每种后端、操作和输入规格的组合各有独立进程和报告。
 
 MegaMoE 在 Direct 作业中执行一次 `smoke` 配置，使用 BF16 输入、每 rank 32 个 token、H1024、I256、
 8 个路由专家和 TopK 2。需要单独验证资源和事件生命周期时，可手动为
@@ -180,7 +181,7 @@ Dispatch 测试沿用默认的 1 GiB 大页配置，请为专用 runner 预留�
 | --- | --- | --- |
 | `direct` | `DeepEP / NPU / Environment and Package` | Direct 环境与打包 |
 | `direct` | `DeepEP / Mesh PCIe / Dispatch`、`DeepEP / Mesh PCIe / Combine` | 每个操作都要通过 T32 和 T257 |
-| `direct` | `DeepEP / Global Clos / Dispatch`、`DeepEP / Global Clos / Combine` | 每个操作都要通过 T32 和 T257 |
+| `direct` | `DeepEP / Global Clos / Dispatch`、`DeepEP / Global Clos / Combine` | 每个操作都要通过全部六组 T 和 H 的组合 |
 | `direct` | `DeepEP / MegaMoE` | 单机 W4A8 精度及专家计数 |
 | `direct` | `DeepEP / A5 HT` | 默认门禁，汇总上述六个分项 |
 | `auto` | `DeepEP / Auto / Environment and Package` | Mesh+Clos HT 环境与打包 |

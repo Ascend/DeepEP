@@ -18,7 +18,7 @@ class DirectTests(unittest.TestCase):
         (self.output / "_build_info.json").write_text('{"source_sha256": "test-build"}')
         self.report = self.output / "rank-1.json"
 
-    def run_case(self, machine, check, actual_machine, transport, source, *, fp8_source=None):
+    def run_case(self, machine, check, actual_machine, transport, source, *, fp8_source=None, tokens=32, hidden=7168):
         torch = mock.MagicMock()
         torch.testing.assert_close = mock.Mock()
         torch.tensor.return_value.item.return_value = 10  # HCCL sum of 1..4
@@ -39,7 +39,17 @@ class DirectTests(unittest.TestCase):
         self.buffer.dispatch.side_effect = lambda x, **kw: (x, mock.Mock(), kw["topk_weights"], None, mock.Mock())
         self.buffer.combine.side_effect = lambda x, handle, **kw: (x, kw["topk_weights"], mock.Mock())
         modules = {"torch": torch, "torch.distributed": self.dist, "torch_npu": mock.Mock(), "deep_ep": package}
-        argv = [str(RUNNER), "--machine-type", machine, "--check", check, "--tokens=32", "--output", str(self.output)]
+        argv = [
+            str(RUNNER),
+            "--machine-type",
+            machine,
+            "--check",
+            check,
+            f"--tokens={tokens}",
+            f"--hidden={hidden}",
+            "--output",
+            str(self.output),
+        ]
         with (
             mock.patch.dict("sys.modules", modules),
             mock.patch.dict("os.environ", RANK="1", LOCAL_RANK="1", WORLD_SIZE="4", LOCAL_WORLD_SIZE="4"),
@@ -80,6 +90,24 @@ class DirectTests(unittest.TestCase):
                     self.assertEqual(report["source_sha256"], "test-build")
                     self.assertEqual(report["checks"], 4)
                     self.assertIs(report["passed"], True)
+                    self.report.unlink()
+
+    def test_global_clos_shapes_reach_both_buffers_and_reports(self):
+        for tokens in (8192, 16384):
+            for hidden in (2816, 6144, 7168):
+                with self.subTest(tokens=tokens, hidden=hidden):
+                    self.run_case(
+                        "global_clos", "combine", "global_clos", "udma", "explicit", tokens=tokens, hidden=hidden
+                    )
+                    report = json.loads(self.report.read_text())
+                    self.assertEqual((report["tokens"], report["hidden"]), (tokens, hidden))
+                    self.assertEqual(self.create.call_count, 2)
+                    for call in self.create.call_args_list:
+                        self.assertEqual(call.kwargs["num_max_tokens_per_rank"], tokens)
+                        self.assertEqual(call.kwargs["hidden"], hidden)
+                        self.assertEqual(call.kwargs["num_topk"], 6)
+                    for call in self.buffer.dispatch.call_args_list:
+                        self.assertEqual(call.kwargs["num_experts"], 256)
                     self.report.unlink()
 
     def test_mismatched_backend_releases_buffer_without_publishing(self):

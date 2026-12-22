@@ -21,10 +21,10 @@ _BACKENDS = {
 }
 
 
-def run_check(check, tokens, machine_type):
+def run_check(check, tokens, hidden, machine_type):
     rank, world = dist.get_rank(), dist.get_world_size()
     requested_machine, expected_sources, expected_transport, num_sms = _BACKENDS[machine_type]
-    hidden, topk, experts = 7168, 6, 256
+    topk, experts = 6, 256
     local_experts = experts // world
     warmup = torch.tensor([rank + 1], dtype=torch.int32, device="npu")
     dist.all_reduce(warmup)
@@ -120,6 +120,7 @@ def main():
     parser.add_argument("--machine-type", choices=tuple(_BACKENDS), required=True)
     parser.add_argument("--check", choices=("dispatch", "combine"), required=True)
     parser.add_argument("--tokens", type=int, required=True)
+    parser.add_argument("--hidden", type=int, choices=(2816, 6144, 7168), default=7168)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     rank = int(os.environ["RANK"])
@@ -129,7 +130,9 @@ def main():
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("hccl", timeout=timedelta(seconds=120))
     try:
-        checks, machine_type, transport, selection_source = run_check(args.check, args.tokens, args.machine_type)
+        checks, machine_type, transport, selection_source = run_check(
+            args.check, args.tokens, args.hidden, args.machine_type
+        )
         torch.npu.synchronize()
     finally:
         dist.destroy_process_group()
@@ -146,6 +149,8 @@ def main():
         source_sha256=build["source_sha256"],
         passed=True,
     )
+    if machine_type == "global_clos":
+        report["hidden"] = args.hidden
     with (args.output / f"rank-{rank}.json").open("x", encoding="utf-8") as stream:
         json.dump(report, stream)
     print(f"EP{world} {machine_type}/{transport} {args.check}: rank {rank}, {checks} cases passed", flush=True)

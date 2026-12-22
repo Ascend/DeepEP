@@ -4,7 +4,7 @@
 import argparse
 import ctypes
 import hashlib
-from itertools import combinations
+from itertools import combinations, product
 import json
 import os
 from pathlib import Path
@@ -118,10 +118,14 @@ def select_device_pair(*, wait_seconds=300):
 def direct_cases(world):
     if world not in (2, 4, 8):
         raise ValueError("Unsupported Direct test matrix")
+    shapes = {
+        "mesh_pcie": ((32, 7168), (257, 7168)),
+        "global_clos": product((8192, 16384), (2816, 6144, 7168)),
+    }
     return [
-        (machine, check, tokens)
-        for machine in ("mesh_pcie", "global_clos")
-        for tokens in (32, 257)
+        (machine, check, tokens, hidden)
+        for machine, sizes in shapes.items()
+        for tokens, hidden in sizes
         for check in ("dispatch", "combine")
     ]
 
@@ -199,7 +203,7 @@ def auto_cases(world):
     return result
 
 
-def verify_ranks(directory, world, source_hash, check, tokens, *, machine):
+def verify_ranks(directory, world, source_hash, check, tokens, *, machine, hidden=7168):
     paths = sorted(directory.glob("rank-*.json"))
     if {p.name for p in paths} != {f"rank-{r}.json" for r in range(world)}:
         raise ValueError("Missing or unexpected rank reports")
@@ -246,6 +250,7 @@ def verify_ranks(directory, world, source_hash, check, tokens, *, machine):
             data["checks"] != 4
             or data.get("transport") != {"mesh_pcie": "mte", "global_clos": "udma"}[machine]
             or data.get("check") != check
+            or (machine == "global_clos" and data.get("hidden") != hidden)
         ):
             raise ValueError(f"Invalid {check} rank report: {rank}")
 
@@ -577,11 +582,13 @@ def main():
             "--master-port",
             str(master_port),
         ]
-        for machine, op, tokens in direct_cases(world):
+        for machine, op, tokens, hidden in direct_cases(world):
             name = f"{machine}-{op}-t{tokens}"
+            if machine == "global_clos":
+                name += f"-h{hidden}"
             directory = output / "direct" / name
 
-            def check(attempt, name=name, tokens=tokens, directory=directory, machine=machine, op=op):
+            def check(attempt, name=name, tokens=tokens, hidden=hidden, directory=directory, machine=machine, op=op):
                 directory.mkdir(parents=True)
                 run(
                     [
@@ -593,6 +600,8 @@ def main():
                         op,
                         "--tokens",
                         str(tokens),
+                        "--hidden",
+                        str(hidden),
                         "--output",
                         directory,
                     ],
@@ -601,7 +610,7 @@ def main():
                     log=output / f"{name}-attempt-{attempt}.log",
                     timeout=1200,
                 )
-                verify_ranks(directory, world, report["source_sha256"], op, tokens, machine=machine)
+                verify_ranks(directory, world, report["source_sha256"], op, tokens, machine=machine, hidden=hidden)
 
             device_stage(name, directory, check)
 

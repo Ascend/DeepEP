@@ -363,8 +363,10 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
             action.assert_called_once_with(1)
             self.assertEqual(warning.call_count, 3)
 
-    def test_direct_checks_both_backends_at_both_token_counts(self):
-        expected = list(product(("mesh_pcie", "global_clos"), ("dispatch", "combine"), (32, 257)))
+    def test_direct_uses_backend_specific_shapes(self):
+        ops = ("dispatch", "combine")
+        expected = list(product(("mesh_pcie",), ops, (32, 257), (7168,)))
+        expected.extend(product(("global_clos",), ops, (8192, 16384), (2816, 6144, 7168)))
         for world in (2, 4, 8):
             self.assertCountEqual(runner["direct_cases"](world), expected)
         for matrix in ("direct_cases", "auto_cases"):
@@ -401,6 +403,10 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
                     (package / "validation.json").write_text(json.dumps(data))
                 if log.name.startswith("mesh_pcie-dispatch-t32-"):
                     raise subprocess.CalledProcessError(1, command)
+                if log.name.startswith("global_clos-"):
+                    tokens = command[command.index("--tokens") + 1]
+                    hidden = command[command.index("--hidden") + 1]
+                    self.assertIn(f"-t{tokens}-h{hidden}-", log.name)
 
             git = mock.Mock()
             git.check_output.return_value = env["CI_HEAD_SHA"]
@@ -426,7 +432,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
             stages = {s["name"]: s["status"] for s in report["stages"]}
             self.assertEqual(report["status"], "failure")
             self.assertEqual(stages["mesh_pcie-dispatch-t32"], "failure")
-            self.assertEqual(stages["global_clos-combine-t257"], "success")
+            self.assertEqual(stages["global_clos-combine-t16384-h7168"], "success")
             self.assertEqual(stages["megamoe"], "success")
 
     def test_auto_uses_the_original_scripts_at_32_tokens(self):
@@ -566,14 +572,27 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
             with self.assertRaisesRegex(ValueError, "Missing or unexpected rank reports"):
                 verify(directory, 2, "sha", "combine", 32, machine="mesh_pcie")
 
-            udma = dict(data, machine_type="global_clos", selection_source="explicit", transport="udma", tokens=257)
+            udma = dict(
+                data,
+                machine_type="global_clos",
+                selection_source="explicit",
+                transport="udma",
+                tokens=8192,
+                hidden=2816,
+            )
             first.write_text(json.dumps(udma | {"rank": 0}))
             second.write_text(json.dumps(udma | {"rank": 1}))
-            verify(directory, 2, "sha", "combine", 257, machine="global_clos")
-            for mutation in ({"transport": "mte"}, {"selection_source": "rootinfo"}, {"selection_source": None}):
+            verify(directory, 2, "sha", "combine", 8192, machine="global_clos", hidden=2816)
+            for mutation in (
+                {"transport": "mte"},
+                {"selection_source": "rootinfo"},
+                {"selection_source": None},
+                {"hidden": 6144},
+                {"hidden": None},
+            ):
                 second.write_text(json.dumps(udma | {"rank": 1} | mutation))
                 with self.subTest(mutation=mutation), self.assertRaises(ValueError):
-                    verify(directory, 2, "sha", "combine", 257, machine="global_clos")
+                    verify(directory, 2, "sha", "combine", 8192, machine="global_clos", hidden=2816)
 
     def test_cleanup_finds_nested_and_adopted_children(self):
         self.assertEqual(runner["descendants"]({2: 1, 3: 2, 4: 1, 5: 99, 6: 3}, 1), {2, 3, 4, 6})
