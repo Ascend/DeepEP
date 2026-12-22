@@ -1,5 +1,5 @@
 name: DeepEP Single-host NPU CI
-run-name: 'Single-host NPU PR #${{ inputs.pr_number }} (${{ inputs.ci_mode }})'
+run-name: 'Single-host NPU PR #${{ inputs.pr_number }}'
 
 on:
   workflow_dispatch:
@@ -7,11 +7,6 @@ on:
       pr_number:
         description: Pull request number
         required: true
-      ci_mode:
-        description: Correctness matrix for mesh_pcie with MegaMoE or standalone Auto HT
-        type: choice
-        options: [quick, full, auto]
-        default: quick
       requested_by:
         description: Original requester for comment dispatch
         default: ''
@@ -20,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: deepep-npu-pr-${{ inputs.pr_number }}-${{ inputs.ci_mode == 'auto' && 'auto' || 'mesh-pcie' }}
+  group: deepep-npu-pr-${{ inputs.pr_number }}
   cancel-in-progress: false
 
 jobs:
@@ -45,7 +40,6 @@ jobs:
         id: prepare
         env:
           CI_PR: ${{ inputs.pr_number }}
-          CI_MODE: ${{ inputs.ci_mode }}
           CI_REQUESTED_BY: ${{ inputs.requested_by }}
           CI_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           CI_TRUSTED_SHA: ${{ github.workflow_sha }}
@@ -55,12 +49,18 @@ jobs:
 
   a5:
     needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [direct, auto]
+    env:
+      CI_MODE: ${{ matrix.suite }}
     runs-on: >-
-      ${{ fromJSON(inputs.ci_mode == 'auto' &&
+      ${{ fromJSON(matrix.suite == 'auto' &&
       '["self-hosted","linux","ascend950","deepep-ci","deepep-auto-ht"]' ||
       '["linux-amd64-a5-4"]') }}
     container: >-
-      ${{ inputs.ci_mode != 'auto' &&
+      ${{ matrix.suite != 'auto' &&
       'swr.cn-south-1.myhuaweicloud.com/ascendhub/torch-npu:2.12.0.post3-cann9.2.0-950-ubuntu22.04-py3.12' || '' }}
     timeout-minutes: 300
     permissions:
@@ -85,7 +85,6 @@ jobs:
           CI_HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
           CI_BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
           CI_TRUSTED_SHA: ${{ github.workflow_sha }}
-          CI_MODE: ${{ inputs.ci_mode }}
           CI_PR: ${{ inputs.pr_number }}
         shell: bash
         run: |
@@ -97,16 +96,16 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         env:
-          REPORTS: ${{ inputs.ci_mode == 'auto' && runner.temp || '.' }}/deepep-${{ github.run_id }}-${{ github.run_attempt }}
+          REPORTS: ${{ matrix.suite == 'auto' && runner.temp || '.' }}/deepep-${{ github.run_id }}-${{ github.run_attempt }}
         with:
-          name: a5-ht-${{ github.run_id }}-${{ github.run_attempt }}
+          name: deepep-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.suite }}
           path: |
             ${{ env.REPORTS }}/result.json
             ${{ env.REPORTS }}/*.log
             ${{ env.REPORTS }}/package/validation.json
             ${{ env.REPORTS }}/package/*tests.xml
             ${{ env.REPORTS }}/package/dist/*
-            ${{ env.REPORTS }}/mesh-pcie/**/*.json
+            ${{ env.REPORTS }}/direct/**/*.json
             ${{ env.REPORTS }}/auto/**/*.json
             ${{ env.REPORTS }}/megamoe/**/*.json
           if-no-files-found: error
@@ -131,7 +130,7 @@ jobs:
         id: reports
         continue-on-error: true
         with:
-          name: a5-ht-${{ github.run_id }}-${{ github.run_attempt }}
+          pattern: deepep-${{ github.run_id }}-${{ github.run_attempt }}-*
           path: reports
       - name: Validate and publish gate
         if: always()
@@ -141,7 +140,6 @@ jobs:
           CI_BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
           CI_TRUSTED_SHA: ${{ github.workflow_sha }}
           CI_PR: ${{ inputs.pr_number }}
-          CI_MODE: ${{ inputs.ci_mode }}
           CI_BASE_REF: ${{ needs.prepare.outputs.base_ref }}
           CI_A5_RESULT: ${{ needs.a5.result }}
           CI_DOWNLOAD_RESULT: ${{ steps.reports.outcome }}

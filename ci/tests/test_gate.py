@@ -1,4 +1,5 @@
 # Copyright (c) 2026, Lu Lu
+import hashlib
 from itertools import product
 import json
 from pathlib import Path
@@ -107,9 +108,51 @@ class GateTests(unittest.TestCase):
                     prepare(Path("/ci/source"), Path("/ci/output"), {"DEEPEP_DISPATCH_JIT": "ON"})
                 scope["run"].assert_not_called()
 
+    def test_mesh_ht_capacity_checks_every_visible_card_before_launch(self):
+        with tempfile.TemporaryDirectory() as location:
+            output = Path(location)
+            stubs = output / "acl_stubs.hpp"
+            stubs.write_text(
+                """#include <acl/acl.h>
+#include <cstdlib>
+int aclInit(const char*) { return ACL_SUCCESS; }
+int aclFinalize() { return ACL_SUCCESS; }
+int aclrtGetDeviceCount(uint32_t* count) { *count = 2; return ACL_SUCCESS; }
+int aclrtGetDeviceInfo(int device, aclDeviceInfo attr, int64_t* value) {
+    if (attr != ACL_DEV_ATTR_VECTOR_CORE_NUM || device < 0 || device > 1) return 1;
+    *value = device == 0 ? 64 : std::atoi(std::getenv("SECOND_AIV"));
+    return ACL_SUCCESS;
+}
+"""
+            )
+            binary = output / "check-mesh-ht"
+            subprocess.run(
+                [
+                    "g++",
+                    "-std=c++17",
+                    "-I",
+                    ROOT / "tests/runtime/stubs",
+                    "-I",
+                    ROOT / "csrc",
+                    "-include",
+                    stubs,
+                    ROOT / "ci/check_mesh_ht.cpp",
+                    "-o",
+                    binary,
+                ],
+                check=True,
+            )
+            for expected, second, error in ((2, 64, ""), (2, 56, "at least 64"), (4, 64, "expected 4")):
+                with self.subTest(expected=expected, second=second):
+                    result = subprocess.run(
+                        [binary, str(expected)], env={"SECOND_AIV": str(second)}, capture_output=True, text=True
+                    )
+                    self.assertEqual(result.returncode, int(bool(error)), result.stderr)
+                    self.assertIn(error, result.stderr)
+
     def test_device_and_port_configuration(self):
         good = dict(
-            DEEPEP_CI_DEVICES="0,1", DEEPEP_CI_MASTER_PORT="19090", DEEPEP_CI_SHMEM_PORT="19091", CI_MODE="quick"
+            DEEPEP_CI_DEVICES="0,1", DEEPEP_CI_MASTER_PORT="19090", DEEPEP_CI_SHMEM_PORT="19091", CI_MODE="direct"
         )
         self.assertEqual(runner["configuration"](good), (2, [19090, 19091]))
         self.assertEqual(runner["configuration"](good | {"CI_MODE": "auto"}), (2, [19090, 19091]))
@@ -120,6 +163,8 @@ class GateTests(unittest.TestCase):
             ("DEEPEP_CI_DEVICES", "0,x"),
             ("DEEPEP_CI_MASTER_PORT", "19091"),
             ("DEEPEP_CI_MASTER_PORT", "1"),
+            ("CI_MODE", "quick"),
+            ("CI_MODE", "full"),
             ("CI_MODE", "scoped"),
         ):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
@@ -318,46 +363,165 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
             action.assert_called_once_with(1)
             self.assertEqual(warning.call_count, 3)
 
-    def test_matrix_runs_independent_dispatch_and_combine_checks(self):
+    def test_direct_checks_both_backends_at_both_token_counts(self):
+        expected = list(product(("mesh_pcie", "global_clos"), ("dispatch", "combine"), (32, 257)))
         for world in (2, 4, 8):
-            for mode, tokens in (("quick", 32), ("full", 257)):
-                self.assertEqual(runner["cases"](world, mode), [("dispatch", tokens), ("combine", tokens)])
+            self.assertCountEqual(runner["direct_cases"](world), expected)
+        for matrix in ("direct_cases", "auto_cases"):
+            with self.subTest(matrix=matrix), self.assertRaises(ValueError):
+                runner[matrix](3)
+
+    def test_direct_failure_keeps_later_results_but_fails_the_job(self):
+        main = runner["main"]
+        env = dict(
+            CI_MODE="direct",
+            CI_HEAD_SHA="a" * 40,
+            CI_BASE_SHA="b" * 40,
+            SHMEM_ROOT="/sdk",
+            DEEPEP_CI_DEVICES="0,1,2,3",
+            DEEPEP_CI_MASTER_PORT="19090",
+            DEEPEP_CI_SHMEM_PORT="19091",
+        )
+        with tempfile.TemporaryDirectory() as location:
+            root = Path(location)
+            output = root / "out"
+            args = ["run_a5.py", "--source", str(root / "src"), "--output", str(output)]
+
+            def run(command, *, log, **kwargs):
+                if log.name == "package.log":
+                    package = output / "package"
+                    (package / "dist").mkdir(parents=True)
+                    (package / "dist/test.whl").write_bytes(b"wheel")
+                    info = {"shmem": {"revision": "pin"}, "megamoe": {"enabled": True}, "source_sha256": "src"}
+                    data = {
+                        "wheel_sha256": hashlib.sha256(b"wheel").hexdigest(),
+                        "runtime_ranks": 0,
+                        "build_info": info,
+                    }
+                    (package / "validation.json").write_text(json.dumps(data))
+                if log.name.startswith("mesh_pcie-dispatch-t32-"):
+                    raise subprocess.CalledProcessError(1, command)
+
+            git = mock.Mock()
+            git.check_output.return_value = env["CI_HEAD_SHA"]
+            git.run.return_value.returncode = 0
+            with (
+                mock.patch.dict("os.environ", env, clear=True),
+                mock.patch("sys.argv", args),
+                mock.patch("builtins.print"),
+                mock.patch.dict(
+                    main.__globals__,
+                    subprocess=git,
+                    signal=mock.Mock(),
+                    ctypes=mock.Mock(),
+                    run=run,
+                    verify_ranks=mock.Mock(),
+                    check_shmem_pin=mock.Mock(return_value="pin"),
+                ),
+            ):
+                main.__globals__["ctypes"].CDLL.return_value.prctl.return_value = 0
+                with self.assertRaisesRegex(RuntimeError, "Failed NPU cases: mesh_pcie-dispatch-t32$"):
+                    main()
+            report = json.loads((output / "result.json").read_text())
+            stages = {s["name"]: s["status"] for s in report["stages"]}
+            self.assertEqual(report["status"], "failure")
+            self.assertEqual(stages["mesh_pcie-dispatch-t32"], "failure")
+            self.assertEqual(stages["global_clos-combine-t257"], "success")
+            self.assertEqual(stages["megamoe"], "success")
 
     def test_auto_uses_the_original_scripts_at_32_tokens(self):
         for world in (2, 4, 8):
             cases = runner["auto_cases"](world)
-            self.assertEqual(len(cases), 8 if world == 8 else 4)
+            dedups = ["server", "rank"] if world == 8 else ["server"]
+            self.assertCountEqual(
+                [name for name, _, _ in cases],
+                [f"dispatch-{d}" for d in dedups]
+                + [f"combine-{d}-{variant}" for d in dedups for variant in ("bf16", "fp8", "no-weights")],
+            )
             for name, script, flags in cases:
+                self.assertIn(f"--{name.split('-')[1]}-dedup", flags)
                 self.assertEqual(flags[flags.index("--tokens") + 1], "32")
+                self.assertEqual(flags[flags.index("--route") + 1], "all")
+                self.assertEqual(flags[flags.index("--repeat") + 1], "3")
                 self.assertNotIn("--machine-type", flags)
                 if name.startswith("dispatch-"):
                     self.assertEqual(script, "test_dispatch.py")
-                    self.assertIn("both", flags)
+                    self.assertEqual(flags[flags.index("--dtype") + 1], "both")
                 else:
                     self.assertEqual(script, "test_combine.py")
                     self.assertIn("--with-dispatch", flags)
                     self.assertIn("--no-use-1g-huge-pages", flags)
+                    if name.endswith("-no-weights"):
+                        self.assertIn("--without-weights", flags)
+                    else:
+                        self.assertIn("--with-weights", flags)
+                        self.assertEqual(flags[flags.index("--dispatch-dtype") + 1], name.split("-")[-1])
 
-    def test_auto_combine_requires_real_dispatch_and_notify_evidence(self):
+    def test_auto_reports_require_discovered_backend_and_full_coverage(self):
         with tempfile.TemporaryDirectory() as location:
             directory = Path(location)
-            rank_paths = [directory / f"rank-{rank}.json" for rank in range(2)]
-            data = dict(
+            verify = runner["verify_ranks"]
+            common = dict(
                 world_size=2,
                 tokens=32,
-                checks=1,
                 passed=True,
                 source_sha256="sha",
+                machine_type="mesh_clos",
+                selection_source="rootinfo",
+                hidden=7168,
+                topk=6,
+                experts=256,
+                route="all",
+                deduplication="server",
+            )
+
+            def check_reports(name, data, mutations):
+                for rank in range(2):
+                    (directory / f"rank-{rank}.json").write_text(json.dumps(data | {"rank": rank}))
+                verify(directory, 2, "sha", name, 32, machine="mesh_clos")
+                for mutation in mutations:
+                    with self.subTest(name=name, mutation=mutation), self.assertRaises(ValueError):
+                        (directory / "rank-1.json").write_text(json.dumps(data | {"rank": 1} | mutation))
+                        verify(directory, 2, "sha", name, 32, machine="mesh_clos")
+
+            check_reports(
+                "dispatch-server",
+                dict(common, dtype="both", checks=72),
+                [
+                    {"machine_type": "global_clos"},
+                    {"selection_source": "explicit"},
+                    {"deduplication": "rank"},
+                    {"route": "normal"},
+                    {"hidden": 128},
+                    {"topk": 1},
+                    {"experts": 128},
+                    {"dtype": "bf16"},
+                    {"checks": 71},
+                ],
+            )
+            combine = dict(
+                common,
+                selection_source="dcmi_board_rule",
+                checks=21,
                 dispatch_checked=True,
                 notify_checked=True,
             )
-            for rank, path in enumerate(rank_paths):
-                path.write_text(json.dumps(data | {"rank": rank}))
-            verify = runner["verify_ranks"]
-            verify(directory, 2, "sha", "combine-server-bf16", 32, auto=True)
-            rank_paths[0].write_text(json.dumps(data | {"rank": 0, "notify_checked": False}))
-            with self.assertRaisesRegex(ValueError, "Auto Combine did not validate"):
-                verify(directory, 2, "sha", "combine-server-bf16", 32, auto=True)
+            for variant, dtype, weighted in (
+                ("bf16", "bf16", True),
+                ("fp8", "fp8", True),
+                ("no-weights", "bf16", False),
+            ):
+                check_reports(
+                    f"combine-server-{variant}",
+                    dict(combine, dispatch_dtype=dtype, with_weights=weighted),
+                    [
+                        {"notify_checked": False},
+                        {"dispatch_checked": False},
+                        {"dispatch_dtype": "bf16" if dtype == "fp8" else "fp8"},
+                        {"with_weights": not weighted},
+                        {"checks": 20},
+                    ],
+                )
 
     def test_rank_reports_fail_closed(self):
         with tempfile.TemporaryDirectory() as location:
@@ -377,11 +541,12 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
             first.write_text(json.dumps(data | {"rank": 0}))
             second.write_text(json.dumps(data | {"rank": 1}))
             verify = runner["verify_ranks"]
-            verify(directory, 2, "sha", "combine", 32)
+            verify(directory, 2, "sha", "combine", 32, machine="mesh_pcie")
             for mutation in (
                 {"passed": False},
                 {"checks": 0},
                 {"checks": True},
+                {"checks": 3},
                 {"source_sha256": "old"},
                 {"machine_type": "mesh_clos"},
                 {"transport": "udma"},
@@ -392,11 +557,19 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
             ):
                 with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                     first.write_text(json.dumps(data | {"rank": 0} | mutation))
-                    verify(directory, 2, "sha", "combine", 32)
+                    verify(directory, 2, "sha", "combine", 32, machine="mesh_pcie")
             first.write_text(json.dumps(data | {"rank": 0}))
             second.unlink()
             with self.assertRaisesRegex(ValueError, "Missing or unexpected rank reports"):
-                verify(directory, 2, "sha", "combine", 32)
+                verify(directory, 2, "sha", "combine", 32, machine="mesh_pcie")
+
+            udma = dict(data, machine_type="global_clos", transport="udma", tokens=257)
+            first.write_text(json.dumps(udma | {"rank": 0}))
+            second.write_text(json.dumps(udma | {"rank": 1}))
+            verify(directory, 2, "sha", "combine", 257, machine="global_clos")
+            second.write_text(json.dumps(udma | {"rank": 1, "transport": "mte"}))
+            with self.assertRaises(ValueError):
+                verify(directory, 2, "sha", "combine", 257, machine="global_clos")
 
     def test_cleanup_finds_nested_and_adopted_children(self):
         self.assertEqual(runner["descendants"]({2: 1, 3: 2, 4: 1, 5: 99, 6: 3}, 1), {2, 3, 4, 6})
@@ -424,32 +597,67 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(workflow["name"], "DeepEP Single-host NPU CI")
         self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
         inputs = workflow["on"]["workflow_dispatch"]["inputs"]
-        self.assertEqual(inputs["ci_mode"]["options"], ["quick", "full", "auto"])
+        self.assertEqual(set(inputs), {"pr_number", "requested_by"})
         self.assertEqual(inputs["pr_number"]["required"], "true")
-        self.assertIn("inputs.ci_mode == 'auto'", workflow["concurrency"]["group"])
+        self.assertEqual(workflow["concurrency"]["group"], "deepep-npu-pr-${{ inputs.pr_number }}")
+        self.assertEqual(workflow["concurrency"]["cancel-in-progress"], "false")
         jobs = workflow["jobs"]
+        a5 = jobs["a5"]
+        self.assertEqual(a5["needs"], "prepare")
+        self.assertEqual(a5["strategy"], {"fail-fast": "false", "matrix": {"suite": ["direct", "auto"]}})
+        self.assertEqual(a5["env"]["CI_MODE"], "${{ matrix.suite }}")
+        self.assertEqual(a5["permissions"], {"contents": "read"})
         default_labels = json.dumps([MESH_PCIE_RUNNER])
         auto_labels = json.dumps([*NPU_RUNNER_LABELS, "deepep-auto-ht"], separators=(",", ":"))
         self.assertEqual(
-            jobs["a5"]["runs-on"],
-            f"${{{{ fromJSON(inputs.ci_mode == 'auto' && '{auto_labels}' || '{default_labels}') }}}}",
+            a5["runs-on"],
+            f"${{{{ fromJSON(matrix.suite == 'auto' && '{auto_labels}' || '{default_labels}') }}}}",
         )
-        self.assertEqual(jobs["a5"]["container"], f"${{{{ inputs.ci_mode != 'auto' && '{MESH_PCIE_IMAGE}' || '' }}}}")
-        build = jobs["a5"]["steps"][2]
+        self.assertEqual(a5["container"], f"${{{{ matrix.suite != 'auto' && '{MESH_PCIE_IMAGE}' || '' }}}}")
+        trusted, source, build, upload = a5["steps"]
+        self.assertEqual(trusted["with"]["path"], "trusted-ci")
+        self.assertEqual(source["with"]["path"], "source")
+        self.assertEqual(source["with"]["repository"], "${{ needs.prepare.outputs.head_repo }}")
+        self.assertEqual(source["with"]["ref"], "${{ needs.prepare.outputs.head_sha }}")
+        self.assertEqual(source["with"]["fetch-depth"], "0")
         self.assertEqual(build["shell"], "bash")
         self.assertIn('if [[ "$CI_MODE" == auto ]]', build["run"])
         self.assertIn("exec bash trusted-ci/ci/run_a5.sh", build["run"])
         self.assertIn("bash trusted-ci/ci/run_a5_container.sh", build["run"])
-        self.assertIn("/auto/**/*.json", jobs["a5"]["steps"][3]["with"]["path"])
-        self.assertEqual(jobs["a5"]["permissions"], {"contents": "read"})
-        self.assertIn("always()", jobs["finalize"]["if"])
-        self.assertEqual(jobs["finalize"]["runs-on"], "ubuntu-24.04")
-        self.assertEqual(workflow["concurrency"]["cancel-in-progress"], "false")
-        self.assertEqual(jobs["a5"]["steps"][1]["with"]["fetch-depth"], "0")
+        attempt = "deepep-${{ github.run_id }}-${{ github.run_attempt }}"
+        self.assertEqual(upload["if"], "always()")
+        self.assertEqual(upload["env"]["REPORTS"], "${{ matrix.suite == 'auto' && runner.temp || '.' }}/" + attempt)
+        self.assertEqual(upload["with"]["name"], attempt + "-${{ matrix.suite }}")
+        self.assertEqual(upload["with"]["if-no-files-found"], "error")
+        for path in (
+            "result.json",
+            "*.log",
+            "package/validation.json",
+            "package/*tests.xml",
+            "package/dist/*",
+            "direct/**/*.json",
+            "auto/**/*.json",
+            "megamoe/**/*.json",
+        ):
+            self.assertIn("${{ env.REPORTS }}/" + path, upload["with"]["path"].splitlines())
+        finalize = jobs["finalize"]
+        self.assertEqual(finalize["needs"], ["prepare", "a5"])
+        self.assertEqual(finalize["if"], "always() && needs.prepare.result == 'success'")
+        self.assertEqual(finalize["runs-on"], "ubuntu-24.04")
+        download, publish = finalize["steps"][1:]
+        self.assertEqual(download["with"], {"pattern": attempt + "-*", "path": "reports"})
+        self.assertEqual(download["id"], "reports")
+        self.assertEqual(download["continue-on-error"], "true")
+        self.assertEqual(publish["if"], "always()")
+        self.assertEqual(publish["env"]["CI_A5_RESULT"], "${{ needs.a5.result }}")
+        self.assertEqual(publish["env"]["CI_DOWNLOAD_RESULT"], "${{ steps.reports.outcome }}")
+        self.assertIn("require('./ci/github.cjs').finalize(", publish["with"]["script"])
         for job in jobs.values():
             for step in job["steps"]:
                 if step.get("uses", "").startswith("actions/checkout"):
                     self.assertEqual(step["with"]["persist-credentials"], "false")
+                    if step is not source:
+                        self.assertEqual(step["with"]["ref"], "${{ github.workflow_sha }}")
         pending = read("npu-status.yml")
         self.assertIn("pull_request_target", pending["on"])
         self.assertIn("default_branch", pending["jobs"]["pending"]["if"])
@@ -466,29 +674,47 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
                 any("paths" in trigger for trigger in automatic["on"].values() if isinstance(trigger, dict))
             )
 
-    def test_daily_workflow_targets_only_the_default_branch_mesh_pcie_run(self):
+    def test_daily_workflow_runs_both_suites_only_on_the_default_branch(self):
         workflow = ROOT / ".github/workflows/Nightly-CI-v1.0.0_dev-pipeline_deepep.yml"
         daily = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(daily["name"], "DeepEP Nightly CI")
         self.assertEqual(set(daily["on"]), {"workflow_dispatch"})
-        inputs = daily["on"]["workflow_dispatch"]["inputs"]
-        self.assertEqual(set(inputs), {"ci_mode"})
-        self.assertEqual(inputs["ci_mode"]["options"], ["quick", "full"])
+        self.assertFalse(daily["on"]["workflow_dispatch"])
         self.assertEqual(daily["env"]["CI_PR"], "")
         self.assertEqual(daily["env"]["CI_HEAD_SHA"], "${{ github.sha }}")
         self.assertEqual(daily["env"]["CI_BASE_SHA"], daily["env"]["CI_HEAD_SHA"])
         self.assertEqual(daily["env"]["CI_TRUSTED_SHA"], "${{ github.workflow_sha }}")
         self.assertEqual(daily["permissions"], {"contents": "read"})
         jobs = daily["jobs"]
-        self.assertEqual(jobs["mesh-pcie"]["needs"], "prepare")
-        self.assertEqual(jobs["mesh-pcie"]["runs-on"], MESH_PCIE_RUNNER)
-        self.assertEqual(jobs["mesh-pcie"]["container"], {"image": MESH_PCIE_IMAGE})
-        self.assertEqual(jobs["mesh-pcie"]["steps"][2]["run"], "bash trusted-ci/ci/run_a5_container.sh")
-        self.assertEqual(jobs["summarize"]["permissions"], {"contents": "read", "actions": "read"})
+        self.assertIn("require('./ci/github.cjs').prepareDaily(", jobs["prepare"]["steps"][1]["with"]["script"])
+        # Nightly runs the same matrix and retains separate suite artifacts, without publishing PR statuses.
+        pr = yaml.load(workflow.with_name("npu-ci.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]
+        a5 = jobs["a5"]
+        self.assertEqual(a5["needs"], "prepare")
+        for key in ("strategy", "env", "runs-on", "container", "permissions"):
+            self.assertEqual(a5[key], pr["a5"][key])
+        trusted, source, build, upload = a5["steps"]
+        self.assertEqual(trusted["with"]["path"], "trusted-ci")
+        self.assertEqual(source["with"]["path"], "source")
+        self.assertEqual(source["with"]["ref"], "${{ github.sha }}")
+        self.assertNotIn("repository", source["with"])
+        self.assertEqual(build["run"], pr["a5"]["steps"][2]["run"])
+        self.assertEqual(upload, pr["a5"]["steps"][3])
+        summary = jobs["summarize"]
+        self.assertEqual(summary["permissions"], {"contents": "read", "actions": "read"})
+        for key in ("needs", "if", "runs-on"):
+            self.assertEqual(summary[key], pr["finalize"][key])
+        download, validate = summary["steps"][1:]
+        self.assertEqual(download, pr["finalize"]["steps"][1])
+        self.assertEqual(validate["env"]["CI_A5_RESULT"], "${{ needs.a5.result }}")
+        self.assertEqual(validate["env"]["CI_DOWNLOAD_RESULT"], "${{ steps.reports.outcome }}")
+        self.assertIn("require('./ci/github.cjs').finalizeDaily(", validate["with"]["script"])
         for job in jobs.values():
             for step in job["steps"]:
                 if step.get("uses", "").startswith("actions/checkout"):
                     self.assertEqual(step["with"]["persist-credentials"], "false")
+                    if step is not source:
+                        self.assertEqual(step["with"]["ref"], "${{ github.workflow_sha }}")
 
 
 if __name__ == "__main__":

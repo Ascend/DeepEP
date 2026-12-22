@@ -40,7 +40,7 @@ if [[ -d results ]]; then
     mkdir -p "$reports"
     cd results
     find . -type f \( -path './result.json' -o -name '*.log' -o -path './package/validation.json' \
-        -o -path './package/*tests.xml' -o -path './package/dist/*' -o -path './mesh-pcie/*.json' \
+        -o -path './package/*tests.xml' -o -path './package/dist/*' -o -path './direct/*.json' \
         -o -path './megamoe/*.json' \) -exec cp --parents -t "$reports" -- {} +
 fi
 exit "$status"

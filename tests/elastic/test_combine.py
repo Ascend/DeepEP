@@ -1296,6 +1296,8 @@ def run_case(buffer, args, rank, world, info, log, references):
                 world_size=world,
                 checks=checks,
                 passed=True,
+                machine_type=buffer.machine_type,
+                selection_source=buffer.machine_selection["source"],
                 bootstrap=args.bootstrap,
                 tokens=args.tokens,
                 case_id=args.case_id,
