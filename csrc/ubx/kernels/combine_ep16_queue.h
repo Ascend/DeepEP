@@ -120,13 +120,15 @@ __simt_vf__ __launch_bounds__(32) inline void PackFmStatus(__ubuf__ uint64_t* li
 }
 
 class WaveQueue {
+    static constexpr uint32_t kRowsPerPut = 32U;
+
 public:
     __aicore__ inline WaveQueue(uint64_t base, uint32_t peer, uint32_t qp, LocalTensor<uint8_t> storage)
         : base_(base), peer_(peer), qp_(qp), scratch_(reinterpret_cast<__ubuf__ uint8_t*>(storage.GetPhyAddr()))
     {
     }
 
-    // The packed plane uses contiguous groups of up to eight rows. A bucket
+    // Consecutive packed rows share a PUT. A bucket
     // that fails compression reads the original expert rows without staging.
     template <bool HasMap = false>
     __aicore__ inline void Experts(__ubuf__ const uint32_t* rows, uint32_t n, uint64_t expert, uint64_t dst,
@@ -134,8 +136,8 @@ public:
     {
         aclshmemx_submit_state_t batch{};
         if (HasMap && packedSrc) {
-            for (uint32_t i = 0; i < n; i += 8U) {
-                const uint32_t len = n - i < 8U ? n - i : 8U;
+            for (uint32_t i = 0; i < n; i += kRowsPerPut) {
+                const uint32_t len = n - i < kRowsPerPut ? n - i : kRowsPerPut;
                 const uint64_t off = uint64_t(i) * WaveCodec::wireBytes;
                 Append(batch, packedSrc + off, packedDst + off, len * WaveCodec::wireBytes);
             }
@@ -175,12 +177,12 @@ public:
     }
 
 private:
-    // Stop at a format change or the next eight-row boundary.
+    // Stop at a format change or the next contiguous group boundary.
     __aicore__ static inline uint32_t DenseRun(uint64_t raw, uint32_t token)
     {
-        const uint32_t span = 8U - (token & 7U);
-        const uint32_t bits = uint32_t(raw >> token);
-        return __builtin_ctz((bits ^ (0U - (bits & 1U))) | (1U << span));
+        const uint32_t span = kRowsPerPut - (token & (kRowsPerPut - 1U));
+        const uint64_t bits = raw >> token;
+        return __builtin_ctzll((bits ^ (0ULL - (bits & 1ULL))) | (1ULL << span));
     }
 
     __aicore__ inline void Append(aclshmemx_submit_state_t& batch, uint64_t src, uint64_t dst, uint32_t bytes)

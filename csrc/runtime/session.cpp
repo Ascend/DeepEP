@@ -211,9 +211,8 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     attr.option_attr.shm_create_timeout = timeout;
     attr.option_attr.control_operation_timeout = timeout;
     using SetPeerQpMasks = int (*)(const uint64_t*, uint32_t);
-    auto set_masks = (udma || ep16_pair8_urma)
-                         ? reinterpret_cast<SetPeerQpMasks>(dlsym(RTLD_DEFAULT, "aclshmemx_set_udma_peer_qp_masks"))
-                         : nullptr;
+    auto set_masks = udma ? reinterpret_cast<SetPeerQpMasks>(dlsym(RTLD_DEFAULT, "aclshmemx_set_udma_peer_qp_masks"))
+                          : nullptr;
     // Preserve option_attr.version from attr{}: the SDK uses it to recognize
     // the appended runtime_config layout.
     if (udma || ep16_pair8_urma) attr.runtime_config.udma_shared_jetty = ACLSHMEM_CONFIG_ENABLED;
@@ -228,30 +227,14 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
 #endif
         if (ep16_pair8_urma) {
             // EP16 Dispatch and Combine share the 24-QP layout for the
-            // same-device URMA transport.  Each physical SQ has one writer.
+            // same-device URMA transport. Each physical SQ has one writer.
             constexpr uint32_t kEp16QpCount = 24U;
-            constexpr uint64_t kSenderQpMask = (1ULL << 12U) - 1ULL;
-            constexpr uint64_t kRelayQpMask = kSenderQpMask << 12U;
             if (ll_rdma_) {
                 check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, 5U),
                       "EP16 Combine RoCE QPs");
             }
             check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, kEp16QpCount),
                   "aclshmemx_set_qp_num(EP16 URMA)");
-            if (set_masks) {
-                std::vector<uint64_t> masks(size, 0ULL);
-                for (int peer = 0; peer < size; ++peer) {
-                    if (peer == rank) continue;
-                    const uint64_t combine_mask = ((rank >> 2) == (peer >> 2)) ? 1ULL : 0xffULL;
-                    const bool same_zone = ((rank ^ peer) & 8) == 0;
-                    const bool paired_relay = peer == (rank ^ 8);
-                    masks[peer] = combine_mask | (same_zone || paired_relay ? kSenderQpMask : 0ULL) |
-                                  (same_zone ? kRelayQpMask : 0ULL);
-                }
-                check(set_masks(masks.data(), masks.size()),
-                      "aclshmemx_set_udma_peer_qp_masks(EP16 URMA)");
-                sparse_qp_enabled_ = true;
-            }
         }
         if (megamoe_roce_) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, options.roce_qps), "MegaMoE RoCE QPs");
         if (options.dedicated_peer_qp) {
