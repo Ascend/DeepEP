@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "suite": "dsv4_1_standard",
+  "description": "DeepSeek V4.1 Ascend 950DT EngramBuffer 27-case standard Decode (MTP=6, B=1..64) + Prefill (1K/4K/16K) benchmark suite.",
+  "model": {
+    "entries_per_layer": [
+      524288,
+      524309
+    ],
+    "hidden": 256,
+    "entries_per_token": 24,
+    "num_max_tokens": 16384
+  },
+  "configs": [
+    {
+      "name": "fp8_col",
+      "dtype": "float8_e4m3fn",
+      "num_sf_packs": 4,
+      "col_major_sf": true
+    },
+    {
+      "name": "fp8_row",
+      "dtype": "float8_e4m3fn",
+      "num_sf_packs": 4,
+      "col_major_sf": false
+    },
+    {
+      "name": "bf16",
+      "dtype": "bfloat16",
+      "num_sf_packs": 0,
+      "col_major_sf": false
+    }
+  ],
+  "cases": [
+    {
+      "name": "decode_mtp6_B1",
+      "num_tokens": 6,
+      "pattern": "uniform"
+    },
+    {
+      "name": "decode_mtp6_B16",
+      "num_tokens": 96,
+      "pattern": "uniform"
+    },
+    {
+      "name": "decode_mtp6_B22",
+      "num_tokens": 132,
+      "pattern": "uniform"
+    },
+    {
+      "name": "decode_mtp6_B32",
+      "num_tokens": 192,
+      "pattern": "uniform"
+    },
+    {
+      "name": "decode_mtp6_B48",
+      "num_tokens": 288,
+      "pattern": "uniform"
+    },
+    {
+      "name": "decode_mtp6_B64",
+      "num_tokens": 384,
+      "pattern": "uniform"
+    },
+    {
+      "name": "prefill_1k",
+      "num_tokens": 1024,
+      "pattern": "uniform"
+    },
+    {
+      "name": "prefill_4k",
+      "num_tokens": 4096,
+      "pattern": "uniform"
+    },
+    {
+      "name": "prefill_16k",
+      "num_tokens": 16384,
+      "pattern": "uniform"
+    }
+  ],
+  "protocol": {
+    "rotating_indices": 25,
+    "alignment_prefix_iters": 12,
+    "alignment_matrix_dim": 8192,
+    "hot_warmup": 5,
+    "hot_iters": 20,
+    "cold_warmup": 5,
+    "cold_iters": 15,
+    "l2_flush_mib": 256,
+    "seed": 20261222
+  }
+}

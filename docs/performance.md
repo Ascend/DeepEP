@@ -68,6 +68,14 @@ LL ST 不直接输出逻辑带宽，也不测量完整专家计算。不得将�
 
 `bandwidth_gbps = effective_bytes / (mean_rank_max_us * 1000)`，使用十进制 GB/s。这不是物理链路带宽、单 rank 带宽或互联利用率。全无效路由可以有零有效字节，但耗时样本仍须为正有限值。
 
+## Engram 分布式查表
+
+[Engram 标准基准](../benchmarks/engram/README.md)通过 `benchmarks/engram/bench_engram.py` 维护 27 个标准规格（`dsv4_1_standard.json`：Decode MTP=6 `B=1/16/22/32/48/64` 与 Prefill `1K/4K/16K` × `fp8_col/fp8_row/bf16`）和 18 个负载专项（`dsv4_1_workloads.json`：半满图 `pad50`、`zipf_1.1`、100% `cross_host_only`、`holes_50pct`），支持单机 1P/2P/4P/8P 与跨机多节点零共享存储运行。测量前默认执行全 rank 0-ULP 精度校验（跳过校验会标记 `accuracy_checked=false`）：
+
+- **Hot-L2**：使用 25 组轮换随机 `indices`（避免重复索引伪造 L2 命中），每次采集前在 `dist.barrier` 后插入固定对齐前缀（12 次 `8192 × 8192` FP32 `exp`），执行 5 轮预热 + 20 轮正式采样（Level1 + `PipeUtilization`），记录 `aiv_mte2_ratio` 及全正式轮次的逐轮最慢卡均值 `rank_max_mean_us`。
+- **Cold-L2**：全 rank 对称启用 Level0 profiler，每轮发射前执行 `256 MiB` L2 冲刷与 `dist.barrier` 同步并发争用，执行 5 轮预热 + 15 轮正式采样；`rank_max_mean_us` 为去掉 1 个最高值与 1 个最低值的截尾均值（`rank_max_untrimmed_mean_us` 同步保留）。
+- **分位数、逐卡分布与带宽**：Hot/Cold-L2 均对全部正式轮次的每轮最慢卡耗时排序，按零起始位置 `(N-1) × p` 线性插值计算 `rank_max_p50_us`、`rank_max_p95_us`、`rank_max_p99_us`，并保留各 rank 均值、标准差与极差 `per_rank_spread_us`。逻辑带宽按 `L × T × E × H × elem_bytes / (rank_max_mean_us × 1000)`（十进制 GB/s）计算；HBM 占用通过 `aclrtGetMemInfo` 记录。`--compare` 用于同口径比较基线与候选版本的时延变化率、加速比与 SHA-256 逐位一致性。
+
 ## 比较与发布记录
 
 `require_native()` 首次成功调用时检查扩展文件并验证 native 模块，后续 Dispatch、Combine 等调用复用同一进程内的缓存，减少热路径上的文件系统查询。首次加载失败会保留错误并允许后续重试。更新 wheel 或 native 库后使用新进程；性能预热应覆盖首次加载。此缓存减少 Host 准备开销，前置 barrier 则用于对齐各 rank 的 kernel 启动，两者作用不同。

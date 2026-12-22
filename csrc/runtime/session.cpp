@@ -107,7 +107,7 @@ SessionOptions make_legacy_options(bool udma, bool megamoe, bool mpi, bool combi
 bool Session::busy()
 {
     InstanceLock guard(instance_mutex());
-    return !deepep_has_instances() && aclshmemx_init_status() != ACLSHMEM_STATUS_NOT_INITIALIZED;
+    return !deepep_has_any_instances() && aclshmemx_init_status() != ACLSHMEM_STATUS_NOT_INITIALIZED;
 }
 
 Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool udma,
@@ -375,7 +375,7 @@ std::unique_ptr<Session> Session::create_udma(int rank, int size, uint64_t heap_
         throw std::invalid_argument("Invalid UDMA rank, heap, workspace, bootstrap endpoint or unique ID");
     }
     InstanceLock guard(instance_mutex());
-    if (deepep_has_instances() || aclshmemx_init_status() != ACLSHMEM_STATUS_NOT_INITIALIZED) {
+    if (deepep_has_any_instances() || aclshmemx_init_status() != ACLSHMEM_STATUS_NOT_INITIALIZED) {
         throw std::runtime_error("A SHMEM runtime already exists in this process");
     }
     std::unique_ptr<Session> session(new Session());
