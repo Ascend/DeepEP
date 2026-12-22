@@ -9,6 +9,7 @@ of complete dependency isolation. CANN remains external; the wheel carries SHMEM
 
 import argparse
 import hashlib
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -235,17 +236,21 @@ def resolve_component_paths(env, source):
         env[name] = str(Path(env.get(name, default)).resolve())
 
 
-def probe_direct_matrix(python, output, env):
+def probe_direct_matrix(python, output, env, source_hash):
     """Run the proposed Direct suite against the installed wheel, outside the checkout."""
     world = len(env["ASCEND_RT_VISIBLE_DEVICES"].split(","))
     print(f"Direct validation EP{world}, assigned={env['DEEPEP_CI_ASSIGNED_DEVICES']}", flush=True)
-    if world != 4:
-        raise RuntimeError(f"Expected four assigned devices, got {world}")
-    machine, transport = "global_clos", "udma"
-    for tokens in (8192, 16384):
-        for hidden in (2816, 6144, 7168):
+    if world not in (2, 4, 8):
+        raise RuntimeError(f"Unsupported Direct validation group size {world}")
+    for machine, transport, sources, shapes in (
+        ("mesh_pcie", "mte", ("rootinfo", "dcmi_board_rule"), ((32, 7168), (257, 7168))),
+        ("global_clos", "udma", ("explicit",), product((8192, 16384), (2816, 6144, 7168))),
+    ):
+        for tokens, hidden in shapes:
             for op in ("dispatch", "combine"):
-                name = f"{machine}-{op}-t{tokens}-h{hidden}"
+                name = f"{machine}-{op}-t{tokens}"
+                if machine == "global_clos":
+                    name += f"-h{hidden}"
                 directory = output / name
                 directory.mkdir()
                 print(f"Direct validation {name} begin", flush=True)
@@ -286,14 +291,15 @@ def probe_direct_matrix(python, output, env):
                         or report["check"] != op
                         or report["tokens"] != tokens
                         or report["hidden"] != hidden
-                        or report["selection_source"] != "explicit"
+                        or report["selection_source"] not in sources
+                        or report["source_sha256"] != source_hash
                         or report["rank"] != rank
                         or report["world_size"] != world
                         or report["passed"] is not True
                         or report["checks"] != 4
                     ):
                         raise RuntimeError(f"Invalid {name} report on rank {rank}")
-                    print(f"UDMA evidence {name} {json.dumps(report, sort_keys=True)}", flush=True)
+                    print(f"Direct evidence {name} {json.dumps(report, sort_keys=True)}", flush=True)
                 print(f"Direct validation {name} passed on {world} ranks, 4 checks each", flush=True)
 
 
@@ -547,7 +553,7 @@ def main():
         env,
     )
     if env.get("CI_PR") and env.get("CI_MODE") == "quick" and env.get("DEEPEP_CI_ASSIGNED_DEVICES"):
-        probe_direct_matrix(python, output, env)
+        probe_direct_matrix(python, output, env, info["source_sha256"])
     if args.runtime_ranks:
         run(
             [

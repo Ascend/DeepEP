@@ -38,6 +38,13 @@ def run_check(check, tokens, hidden, machine_type):
     columns = torch.arange(hidden, dtype=torch.float32).remainder(16)
     outgoing = (rows + columns + 32 * rank).bfloat16()
     incoming = (rows + columns + 32 * ((rank - 1) % world)).bfloat16()
+    if machine_type == "global_clos":
+        # Tag each row with the token ID. Hex digits stay exact after division by 16 and FP8 conversion.
+        ids = torch.arange(tokens)
+        for column, shift in enumerate(range(0, (tokens - 1).bit_length(), 4)):
+            digit = (ids >> shift) & 0xF
+            outgoing[:, column] = digit
+            incoming[:, column] = digit
 
     checks = 0
     for fp8 in (False, True):
@@ -142,6 +149,7 @@ def main():
         world_size=world,
         check=args.check,
         tokens=args.tokens,
+        hidden=args.hidden,
         machine_type=machine_type,
         transport=transport,
         selection_source=selection_source,
@@ -149,8 +157,6 @@ def main():
         source_sha256=build["source_sha256"],
         passed=True,
     )
-    if machine_type == "global_clos":
-        report["hidden"] = args.hidden
     with (args.output / f"rank-{rank}.json").open("x", encoding="utf-8") as stream:
         json.dump(report, stream)
     print(f"EP{world} {machine_type}/{transport} {args.check}: rank {rank}, {checks} cases passed", flush=True)
