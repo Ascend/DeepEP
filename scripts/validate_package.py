@@ -239,6 +239,49 @@ def probe_mesh_clos(python, output, env):
     """Exercise the installed wheel on the devices reserved for this diagnostic PR."""
     world = len(env["ASCEND_RT_VISIBLE_DEVICES"].split(","))
     print(f"URMA probe: EP{world}, assigned={env['DEEPEP_CI_ASSIGNED_DEVICES']}", flush=True)
+    # Use the same ACL device attribute as the Mesh HT JIT capacity guard.
+    source = Path(__file__).resolve().parents[1]
+    cann = Path(env["ASCEND_HOME_PATH"])
+    run(
+        [
+            "c++",
+            "-std=c++17",
+            "-shared",
+            "-fPIC",
+            "-I",
+            source / "csrc",
+            "-I",
+            cann / "include",
+            output / "tests/elastic/probe_aiv.cpp",
+            "-L",
+            cann / "lib64",
+            "-lascendcl",
+            "-o",
+            output / "probe_aiv.so",
+        ],
+        output,
+        env,
+    )
+    print("URMA probe: independent Direct UDMA ring", flush=True)
+    direct_error = None
+    try:
+        run(
+            [
+                python,
+                "-m",
+                "torch.distributed.run",
+                "--standalone",
+                "--nproc-per-node",
+                str(world),
+                output / "tests/elastic/probe_direct_urma.py",
+            ],
+            output,
+            env,
+            timeout=180,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        print(f"URMA Direct failed: {exc}", flush=True)
+        direct_error = exc
     common = [
         "--ep-size",
         str(world),
@@ -272,7 +315,7 @@ def probe_mesh_clos(python, output, env):
             [python, output / f"tests/elastic/test_{op}.py", *common, *flags, "--output", directory],
             output,
             env,
-            timeout=360,
+            timeout=150,
         )
         for rank in range(world):
             report = json.loads((directory / f"rank-{rank}.json").read_text())
@@ -281,6 +324,8 @@ def probe_mesh_clos(python, output, env):
             if op == "combine" and not (report["dispatch_checked"] and report["notify_checked"]):
                 raise RuntimeError(f"Missing Dispatch/Notify evidence for {case} on rank {rank}")
             print(f"URMA probe: {case} rank={rank} checks={report['checks']} passed", flush=True)
+    if direct_error is not None:
+        raise direct_error
 
 
 def main():

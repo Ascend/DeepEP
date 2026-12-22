@@ -1773,6 +1773,52 @@ def log_mesh_qps(buffer, rank, world, log):
             log(f"URMA QP0 {rank}->{peer} status={status} layer={layer.value}")
 
 
+def check_mesh_capacity(buffer, rank, routes, golden, args, log):
+    import ctypes
+    import faulthandler
+    import torch
+
+    available = ctypes.CDLL(str(Path.cwd() / "probe_aiv.so")).probe_aiv()
+    log(f"URMA Mesh HT available AIV={available}, required=64")
+    if available < 32:
+        raise RuntimeError("Cannot establish capacity for a 32-core Notify")
+    faulthandler.dump_traceback_later(45)
+    if available >= 64:
+        # The diagnostic timing hook waits for Notify completion before Dispatch.
+        buffer._routing_diagnostics = {}
+        return
+    log("URMA HT skipped below 64 AIV. Testing standalone 32-core MTE Notify")
+    x = torch.zeros((args.tokens, args.hidden), dtype=torch.bfloat16, device="npu")
+    indices = torch.tensor(routes[rank], dtype=torch.int64, device="npu")
+    _, _, _, handle, _ = buffer._notify(
+        x,
+        indices,
+        topk_weights=None,
+        stats=None,
+        num_experts=args.experts,
+        capacity=args.tokens,
+        alignment=1,
+        cores=32,
+        qps=0,
+        previous_event=None,
+        previous_epilogue=None,
+        async_with_compute=False,
+        allocate_on_comm=False,
+        handle=None,
+        copy_handle=True,
+        cpu_sync=True,
+        expand=True,
+        zero_padding=False,
+        aligned_sf=False,
+    )
+    for key in ("rank_rows", "gather_rows"):
+        actual = getattr(handle, key).cpu()
+        expected = torch.tensor(golden["plans"][rank][key], dtype=actual.dtype).reshape(actual.shape)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    log("URMA separate MTE Notify with 32 AIV passed CPU reference")
+    raise RuntimeError(f"Mesh HT requires 64 AIV, device {rank} has {available}. No HT payload launched")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     _add_launch_args(parser)
@@ -1898,6 +1944,8 @@ def worker(local_rank, args):
             notify_golden = build_notify_golden(routes, args.experts, 256, rank_dedup=args.rank_dedup)
             entries = expert_rows(routes, args.experts, rank)
             log(f"route={mode} routes_and_notify_golden.done")
+            if probe:
+                check_mesh_capacity(buffer, rank, routes, notify_golden, args, log)
             for fp8 in dtypes:
                 context = f"dtype={'fp8' if fp8 else 'bf16'} route={mode}"
                 for with_weights in (False, True):
