@@ -20,6 +20,10 @@
 #include <c_api/reg_compute/scatter/ub_scatter.h>
 #include <c_api/reg_compute/store/storealign.h>
 
+namespace UbxCombine::Ep16 {
+using Row = Layout::RowLayout<EP16_HIDDEN>;
+}
+
 namespace UbxCombine::Ep16::PayloadProbe {
 constexpr uint32_t fragmentBytes = Layout::blockBytes;
 constexpr uint32_t tileWidth = Layout::TileWidth(EP16_HIDDEN);

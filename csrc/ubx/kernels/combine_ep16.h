@@ -110,20 +110,26 @@ __aicore__ inline void Run(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinations, G
         case Layout::Transport::Network: {
             const uint64_t prev = epoch.GetValue(0U);
             UbxTransport::Sync<HardEvent::S_MTE2>(7);
-            Urma::Kernel wave(prev, rows);
-            wave.Run(comm, expert, destinations, ids, weights, output, own, peer, high);
+            for (uint32_t tile = 0; tile < Row::tiles; ++tile) {
+                Urma::Kernel wave(prev, rows);
+                const uint32_t off = tile * Row::payload;
+                wave.Run(comm, expert + off, destinations, ids, weights, output + off, own, peer, high, tile);
+            }
             break;
         }
 #endif
 #ifdef EP16_PACKED
         case Layout::Transport::Packed: {
             UbxTransport::Sync<HardEvent::S_MTE2>(7);
-            if (high > Packed::tailFirst) {
-                Packed::Kernel<true> kernel;
-                kernel.Run(comm, expert, destinations, ids, output, own, peer, high, rows, weights);
-            } else {
-                Packed::Kernel<false> kernel;
-                kernel.Run(comm, expert, destinations, ids, output, own, peer, high, rows, weights);
+            for (uint32_t tile = 0; tile < Row::tiles; ++tile) {
+                const uint32_t off = tile * Row::payload;
+                if (high > Packed::tailFirst) {
+                    Packed::Kernel<true> kernel;
+                    kernel.Run(comm, expert + off, destinations, ids, output + off, own, peer, high, rows, weights, tile);
+                } else {
+                    Packed::Kernel<false> kernel;
+                    kernel.Run(comm, expert + off, destinations, ids, output + off, own, peer, high, rows, weights, tile);
+                }
             }
             break;
         }

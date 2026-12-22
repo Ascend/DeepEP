@@ -20,8 +20,7 @@ inline void launch_combine_put(void* stream, uint32_t cores, uint32_t world, uin
         // lengths select the same transport on every rank at replay time.
         const uint32_t waves = pitch <= 16U ? 1U : pitch <= 384U ? 12U : 16U;
         std::string defines;
-        // Other shapes use the general tiled kernel.
-        if (bf16 && h == 4096 && k == 8 && ub_bytes >= 192U * 1024U) {
+        if (bf16 && k == 8 && ub_bytes >= 192U * 1024U) {
             defines += "#define EP16_STRIPED 1\n";
             if (pitch > UbxCombine::Ep16::Layout::maxStripedTokens) defines += "#define EP16_PACKED 1\n";
             if (pitch > 384U) defines += "#define EP16_NETWORK 1\n";

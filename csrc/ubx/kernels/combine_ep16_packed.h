@@ -5,7 +5,9 @@
 
 namespace UbxCombine::Ep16::Packed {
 inline constexpr uint32_t encodedCountOffset = 512U - sizeof(uint32_t);
-static_assert(WaveCodec::body + 4096U <= WaveCodec::scratch);
+constexpr uint32_t minFrames = Row::minFrames, rawFrames = Row::rawFrames;
+constexpr uint32_t rawStride = Layout::maxTile * 2U;
+constexpr uint32_t nicRow = Layout::mailboxBlocks + 1U;
 // A pair of 32-bit words at byte 504 in each 512-byte frame.
 __simd_callee__ inline vector_uint32_t FrameTailOffsets(vector_uint32_t lane, vector_bool all)
 {
@@ -43,18 +45,28 @@ __simd_callee__ inline void StampFrameTails(__ubuf__ uint8_t* packet, uint32_t e
 }
 __simd_vf__ inline void EncodeRow(__ubuf__ uint8_t* raw, __ubuf__ uint8_t* packet, uint32_t epoch)
 {
-    WaveCodec::EncodeBody<true>(raw, packet, nullptr);
-    asc_mem_bar(VST_LD);
-    const auto misses = reinterpret_cast<__ubuf__ uint32_t*>(packet)[WaveCodec::body / 4U - 1U];
-    const uint32_t candidate = (WaveCodec::body + misses + 503U) / 504U;
-    const uint32_t frames = candidate < 17U ? candidate : 17U;
-    if (frames == 17U) {
+    uint32_t frames = rawFrames;
+    if constexpr (minFrames < rawFrames) {
+        WaveCodec::EncodeBody<true>(raw, packet, nullptr);
+        asc_mem_bar(VST_LD);
+        const auto misses = reinterpret_cast<__ubuf__ uint32_t*>(packet)[WaveCodec::body / 4U - 1U];
+        const uint32_t candidate = (WaveCodec::body + misses + 503U) / 504U;
+        if (candidate < rawFrames) frames = candidate;
+    }
+    if (frames == rawFrames) {
         const auto bytes = asc_create_mask_b8(PAT_ALL);
-        asc_mem_bar(VST_VST);
-        for (uint16_t i = 0; i < 32; ++i) {
+        if constexpr (minFrames < rawFrames) asc_mem_bar(VST_VST);
+        for (uint16_t i = 0; i < Row::payload / 256U; ++i) {
             vector_uint8_t v;
             asc_loadalign(v, raw + 256U * i);
             asc_storealign(packet + 256U * i, v, bytes);
+        }
+        if constexpr (Row::payload % 256U) {
+            constexpr uint32_t offset = Row::payload / 256U * 256U;
+            uint32_t n = Row::payload - offset;
+            vector_uint8_t v;
+            asc_loadalign(v, raw + offset);
+            asc_storealign(packet + offset, v, asc_update_mask_b8(n));
         }
     }
     StampFrameTails(packet, epoch, frames);
@@ -94,8 +106,10 @@ __simd_vf__ inline void DecodeReadyPair(__ubuf__ uint8_t* a, __ubuf__ uint8_t* b
 template <bool First, bool Unit>
 __simd_vf__ inline void DecodeAddRow(__ubuf__ uint8_t* packet, __ubuf__ float* accum, float weight, uint32_t n)
 {
-    if (n < 18U) RestoreFrameTails(packet, n);
-    WaveCodec::DecodeBody<First, Unit>(packet, accum, weight, n < 17U);
+    if constexpr (rawFrames > 1U) {
+        if (n < nicRow) RestoreFrameTails(packet, n);
+    }
+    WaveCodec::DecodeBody<First, Unit>(packet, accum, weight, n < rawFrames);
 }
 template <bool First, bool Unit>
 __aicore__ inline void DecodeAddFused(AscendC::LocalTensor<uint8_t> packet, AscendC::LocalTensor<float> accum,
@@ -105,10 +119,13 @@ __aicore__ inline void DecodeAddFused(AscendC::LocalTensor<uint8_t> packet, Asce
                               reinterpret_cast<__ubuf__ float*>(accum.GetPhyAddr()), weight, n);
 }
 using namespace AscendC;
-constexpr uint32_t width = 4096U, slotBytes = 17U * 512U, cap = 512U;
+constexpr uint32_t width = Row::width, slotBytes = Layout::mailboxBytes, cap = 512U;
+// Keep the RoCE witness at the fixed end of the slot even when H changes.
+constexpr uint32_t nicBytes = Row::width * 2U, nicStart = slotBytes - nicBytes - 512U;
+static_assert(nicStart % 512U == 0U && nicBytes % 512U == 0U);
 constexpr uint32_t stages = 6U;
 constexpr uint32_t rxStride = 9216U;
-constexpr uint32_t txStride = WaveCodec::scratch, minFrames = 12U;
+constexpr uint32_t txStride = WaveCodec::scratch;
 constexpr uint32_t txCores = 24U;
 constexpr uint32_t reducers = (56U - txCores) / 2U;
 constexpr uint32_t memberBase = cap * 8U, subtotalBase = 2U * memberBase;
@@ -127,13 +144,13 @@ __aicore__ inline constexpr uint32_t NicSlot(uint32_t token, uint32_t k)
 }
 constexpr uint32_t ubBytes = 192U * 1024U;
 constexpr uint32_t rawSlots = 4U;
-constexpr uint32_t txBase = rawSlots * WaveCodec::rawBytes;
+constexpr uint32_t txBase = rawSlots * rawStride;
 constexpr uint32_t tableBase = txBase + stages * txStride;
 constexpr uint32_t routeWords = 8U;
 constexpr uint32_t maskBase = tableBase + tileRows * routeWords * 4U;
 // The helper cores use the route table as their receive queue after sending.
 // Keep their input and output slots below the probes for both load depths.
-constexpr uint32_t rxBase = 4U * width * 4U + (rawSlots - 2U) * 8192U;
+constexpr uint32_t rxBase = 4U * Layout::maxTile * 4U + (rawSlots - 2U) * rawStride;
 constexpr uint32_t outBase = rxBase + rxSlots * rxStride;
 constexpr uint32_t tmp = outBase + 2U * txStride;
 constexpr uint32_t flagsBase = tmp, readyBase = flagsBase + 4U * 9U * 17U * 32U;
@@ -147,7 +164,7 @@ static_assert(uint64_t(subtotalBase + cap) * slotBytes <= planePitch);
 static_assert(plane + 2U * planePitch + deep_ep::kEp16MaxPeerBiasBytes <= Layout::BankOffset(1U));
 static_assert(readyBase + 256U <= localState && maskBase + tileRows * classes <= localState);
 static_assert(scan + 3U * 32U <= ubBytes);
-static_assert(EP16_HIDDEN == width && !EP16_FP16);
+static_assert(!EP16_FP16 && EP16_TOPK == 8 && rawFrames - minFrames <= 5U);
 __aicore__ inline void PrefetchEpoch(GM_ADDR local, uint32_t core)
 {
     LocalTensor<uint8_t> state(TPosition::VECCALC, localState, 32U);
@@ -260,7 +277,7 @@ __simd_vf__ inline void ReadyLengths(__ubuf__ uint32_t* out, __ubuf__ uint32_t* 
     auto wire = asc_gather(words, countIndex, live);
     auto n = wire;
     asc_duplicate_scalar(zero, 0U, live);
-    auto bad = asc_or(asc_lt_scalar(n, minFrames, live), asc_gt_scalar(n, 17U, live), live);
+    auto bad = asc_or(asc_lt_scalar(n, minFrames, live), asc_gt_scalar(n, rawFrames, live), live);
     auto head = asc_gather(words, stampIndex, live);
     bad = asc_or(bad, asc_ne_scalar(head, epoch, live), live);
     for (uint16_t i = 1; i < minFrames; ++i) {
@@ -294,7 +311,6 @@ class Kernel {
     __aicore__ inline void SendBody(uint32_t peer, uint32_t row, LocalTensor<uint8_t> packet, uint32_t event)
     {
         WaitFlag<HardEvent::V_MTE3>(event);
-        static_assert(minFrames == 12U);
         DataCopy(UbxTransport::Tensor(Slot(peer, row), true), packet, minFrames * 512U);
     }
     __aicore__ inline void SendTail(uint32_t peer, uint32_t row, LocalTensor<uint8_t> packet, uint32_t frames)
@@ -320,7 +336,7 @@ class Kernel {
         constexpr uint32_t tile = 256U, tasksAt = tile * 32U + 256U;
         constexpr uint32_t masksAt = tile * 32U, tableAt = 0U;
         constexpr uint32_t pad = tasksAt + peersPerCore * peerRows * 4U, raw = pad + 512U, chunk = 6U;
-        constexpr uint32_t scratchAt = raw + chunk * 8192U + 64U;
+        constexpr uint32_t scratchAt = raw + chunk * rawStride + 64U;
         static_assert(scratchAt + 64U + cap * 128U <= localState && routeWords == 8U);
         const uint32_t lane = core_ - mteSenders, peer = rank_ ^ (4U + lane);
         constexpr uint32_t queues = 4U / peersPerCore, stride = (peerRows / queues) * 128U + 512U;
@@ -354,7 +370,7 @@ class Kernel {
         }
         auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(mem_[scratchAt].GetPhyAddr());
         if (!(sizes[0] | sizes[1])) return;
-        Duplicate(mem_[pad].template ReinterpretCast<uint32_t>(), 1U, 128U);
+        Duplicate(mem_[pad].template ReinterpretCast<uint32_t>(), Row::payload < nicBytes ? 2U : 1U, 128U);
         UbxTransport::Sync<HardEvent::V_MTE3>(7);
         for (uint32_t list = 0U; list < peersPerCore; ++list) {
             const uint32_t active = sizes[list], dst = peer ^ (list * 2U);
@@ -366,19 +382,23 @@ class Kernel {
                 const uint32_t n = active - start < chunk ? active - start : chunk;
                 for (uint32_t j = 0; j < n; ++j) {
                     const uint32_t row = jobs.GetValue(start + j) >> 9U;
-                    DataCopy(mem_[raw + j * 8192U], UbxTransport::Tensor(expert + uint64_t(row) * 8192U), 8192U);
+                    DataCopy(mem_[raw + j * rawStride], UbxTransport::Tensor(expert + uint64_t(row) * Row::bytes), Row::payload);
                 }
                 UbxTransport::Sync<HardEvent::MTE2_S>(7);
                 for (uint32_t j = 0; j < n; ++j) {
                     const uint32_t t = jobs.GetValue(start + j) & (cap - 1U);
-                    auto data = mem_[raw + j * 8192U];
+                    auto data = mem_[raw + j * rawStride];
                     // Reserve 0 for not-ready and 1 for the padded raw row.
                     // A payload ending with either value gets a separate trailer.
-                    const uint32_t skip =
-                        uint32_t(data.template ReinterpretCast<uint32_t>().GetValue(2047U) > 1U) * 512U;
-                    auto local = stage + t * slotBytes;
-                    DataCopy(UbxTransport::Tensor(local + skip, true), data, 8192U);
-                    if (!skip) DataCopy(UbxTransport::Tensor(local + 8192U, true), mem_[pad], 512U);
+                    uint32_t skip = 512U;
+                    if constexpr (Row::payload == nicBytes)
+                        skip = uint32_t(data.template ReinterpretCast<uint32_t>().GetValue(nicBytes / 4U - 1U) > 1U) * 512U;
+                    auto local = stage + t * slotBytes + nicStart + skip;
+                    DataCopy(UbxTransport::Tensor(local, true), data, Row::payload);
+                    if constexpr (Row::payload < nicBytes)
+                        DataCopy(UbxTransport::Tensor(local + Row::payload, true), mem_[pad], nicBytes - Row::payload);
+                    else if (!skip)
+                        DataCopy(UbxTransport::Tensor(local + nicBytes, true), mem_[pad], 512U);
                     jobs.SetValue(start + j, t | skip);
                 }
                 const uint32_t limit = start + n;
@@ -386,17 +406,17 @@ class Kernel {
                 for (uint32_t i = start; i < limit && i < terminal; ++i) {
                     const uint32_t q = i % queues;
                     const uint32_t task = jobs.GetValue(i), skip = task & 512U;
-                    const uint32_t off = (task & (cap - 1U)) * slotBytes + skip;
+                    const uint32_t off = (task & (cap - 1U)) * slotBytes + nicStart + skip;
                     aclshmemx_roce_qp_put_nbi(inboxBase + off, stage + off, scratch + (list * queues + q) * stride,
-                                              slotBytes - skip, dst, 1U + q, 6U, aclshmemx_defer_t(state[q]));
+                                              slotBytes - nicStart - skip, dst, 1U + q, 6U, aclshmemx_defer_t(state[q]));
                 }
                 UbxTransport::Sync<HardEvent::MTE3_S>(7);
                 for (uint32_t i = start > terminal ? start : terminal; i < limit; ++i) {
                     const uint32_t q = i % queues;
                     const uint32_t task = jobs.GetValue(i), skip = task & 512U;
-                    const uint32_t off = (task & (cap - 1U)) * slotBytes + skip;
+                    const uint32_t off = (task & (cap - 1U)) * slotBytes + nicStart + skip;
                     aclshmemx_roce_qp_put_nbi(inboxBase + off, stage + off, scratch + (list * queues + q) * stride,
-                                              slotBytes - skip, dst, 1U + q, 6U, aclshmemx_submit_t(state[q]));
+                                              slotBytes - nicStart - skip, dst, 1U + q, 6U, aclshmemx_submit_t(state[q]));
                 }
             }
         }
@@ -432,7 +452,7 @@ class Kernel {
         const uint32_t raw = index % rawSlots, p = index % stages;
         WaitFlag<HardEvent::MTE2_V>(raw);
         if (index >= stages) WaitFlag<HardEvent::MTE3_V>(p);
-        EncodeStart(mem_[raw * 8192U], mem_[txBase + p * txStride], epoch_);
+        EncodeStart(mem_[raw * rawStride], mem_[txBase + p * txStride], epoch_);
         if (index + rawSlots < q.total) SetFlag<HardEvent::V_MTE2>(raw);
         SetFlag<HardEvent::V_S>(p);
         SetFlag<HardEvent::V_MTE3>(p);
@@ -444,7 +464,7 @@ class Kernel {
     {
         const uint32_t r = q.loadedCount % rawSlots;
         if (q.loadedCount >= rawSlots) WaitFlag<HardEvent::V_MTE2>(r);
-        DataCopy(mem_[r * 8192U].template ReinterpretCast<uint16_t>(), src[uint64_t(row) * width], width);
+        DataCopy(mem_[r * rawStride].template ReinterpretCast<uint16_t>(), src[uint64_t(row) * EP16_HIDDEN], Row::elements);
         SetFlag<HardEvent::MTE2_V>(r);
         return r;
     }
@@ -654,7 +674,6 @@ class Kernel {
     __aicore__ inline uint32_t CompleteFrames(uint32_t row, uint32_t n)
     {
         constexpr uint32_t prefix = minFrames;
-        static_assert(prefix == 12U);
         if (n <= prefix) return n;
         // A longer expert row can be checked while another token still
         // references the last five marks in its cached subtotal probe.
@@ -672,13 +691,14 @@ class Kernel {
     {
         const uint32_t lane = inputs_.Acquire();
         DataCopy(mem_[inputBase_ + lane * rxStride], UbxTransport::Tensor(addr, true),
-                 hasNic && n >= 18U ? 8192U : n * 512U);
+                 hasNic && n >= nicRow ? Row::payload : n * 512U);
         inputs_.Loaded(lane);
         return {lane, n, w};
     }
     __aicore__ inline Input LoadReady(GM_ADDR start, LocalTensor<float> weights, uint32_t t, uint32_t k, uint32_t n)
     {
-        auto source = hasNic && n >= 18U ? Inbox(NicSlot(t, k)) + (n == 18U ? 512U : 0U) : start + k * slotBytes;
+        auto source = hasNic && n >= nicRow ? Inbox(NicSlot(t, k)) + nicStart + (n == nicRow ? 512U : 0U)
+                                        : start + k * slotBytes;
         return Load(source, n, weights.GetValue(k));
     }
     template <bool unit = false>
@@ -713,7 +733,7 @@ class Kernel {
     {
         const auto a = rows.a;
         const auto b = rows.b;
-        if (!b.frames || a.frames >= 17U || b.frames >= 17U) {
+        if (!b.frames || a.frames >= rawFrames || b.frames >= rawFrames) {
             Add(a, accum, x);
             if (b.frames) Add(b, accum, x);
             return;
@@ -765,7 +785,7 @@ class Kernel {
         } else {
             Cast(packet.template ReinterpretCast<Reduction::Element>(), accum, RoundMode::CAST_RINT, width);
             UbxTransport::Sync<HardEvent::V_MTE3>(7);
-            DataCopy(UbxTransport::Tensor(dest + uint64_t(t) * 8192U), packet, 8192U);
+            DataCopy(UbxTransport::Tensor(dest + uint64_t(t) * Row::bytes), packet, Row::payload);
             if (hasNic && (x.net & 64U))
                 DataCopy(UbxTransport::Tensor(Inbox(t & 63U) + slotBytes - 32U, true), mem_[netReset], 32U);
             if (hasNic && (x.net & 128U))
@@ -783,7 +803,7 @@ class Kernel {
             if (hasNic && ((1U << bit) & x.net)) {
                 const uint32_t witness = bit == 6U ? net6Probe : netProbe;
                 const auto last = mem_[witness + c * 32U].template ReinterpretCast<uint32_t>().GetValue(7U);
-                frames = last ? 18U + uint32_t(last == 1U) : 0U;
+                frames = last ? nicRow + uint32_t(last == 1U) : 0U;
             } else {
                 frames = CompleteFrames((relay ? memberBase : 0U) + t * 8U + bit, ready.GetValue(probe++));
             }
@@ -943,7 +963,7 @@ class Kernel {
 
 public:
     __aicore__ inline void Run(GM_ADDR comm, GM_ADDR expert, GM_ADDR dest, GM_ADDR routes, GM_ADDR output, uint32_t own,
-                               uint32_t peer, uint32_t high, uint32_t rows, GM_ADDR routerWeights)
+                               uint32_t peer, uint32_t high, uint32_t rows, GM_ADDR routerWeights, uint32_t tile)
     {
         comm_ = reinterpret_cast<const __gm__ UbxDispatch::CommArgs*>(comm);
         rank_ = comm_->rank;
@@ -952,15 +972,21 @@ public:
         mem_ = LocalTensor<uint8_t>(TPosition::VECCALC, 0U, ubBytes);
         auto state = mem_[localState].template ReinterpretCast<uint32_t>();
         const uint64_t mine = control + core_ * 32U;
-        epoch_ = state.GetValue(0U) + 1U;
-        if (epoch_ == 0U) {
-            Trap();
-            return;
+        if (!tile) {
+            epoch_ = state.GetValue(0U) + 1U;
+            if (epoch_ == 0U) {
+                Trap();
+                return;
+            }
+            state.SetValue(0U, epoch_);
+            UbxTransport::Sync<HardEvent::S_MTE3>(7);
+            DataCopy(UbxTransport::Tensor(Ptr(rank_, mine), true), mem_[localState], 32U);
+        } else {
+            epoch_ = state.GetValue(0U);
         }
-        state.SetValue(0U, epoch_);
-        bank_ = plane + (epoch_ & 1U) * planePitch;
-        UbxTransport::Sync<HardEvent::S_MTE3>(7);
-        DataCopy(UbxTransport::Tensor(Ptr(rank_, mine), true), mem_[localState], 32U);
+        // The general route inbox occupies stripe 4. Tiles use stripes 2/3 and 5/6.
+        static_assert(plane + 5U * planePitch + deep_ep::kEp16MaxPeerBiasBytes <= Layout::BankOffset(1U));
+        bank_ = plane + (3U * tile + (epoch_ & 1U)) * planePitch;
         if (core_ < txCores) {
             if (hasNic && core_ >= mteSenders)
                 SendRoce(expert, dest, rows);

@@ -20,15 +20,18 @@
 
 namespace UbxCombine::Ep16::Urma {
 using namespace AscendC;
-constexpr uint32_t kRowHidden = EP16_HIDDEN;
-constexpr uint32_t kHidden = PayloadProbe::tileWidth;
-static_assert(kRowHidden == kHidden, "URMA requires a single unpadded hidden tile");
-static_assert(kRowBytes == WaveCodec::rawBytes && !EP16_FP16);
+constexpr uint32_t kHidden = Row::width;
+static_assert(Row::payload <= kRowBytes && !EP16_FP16 && EP16_TOPK == 8);
+// The second tile uses a separate pair of banks in the existing Combine window.
+// In particular it cannot overwrite tile 0 notifications on slower ranks.
+constexpr uint64_t kWideBase = deep_ep::kEp16CombineMemBase + (1ULL << 30U);
+static_assert(Layout::BankOffset(0U) + 7U * Layout::stripeBytes + deep_ep::kEp16MaxPeerBiasBytes <= kWideBase);
+static_assert(kWideBase + deep_ep::kEp16CombineUrmaBytes <= Layout::BankOffset(1U));
 // One compression helper for each native sender. The row-count
 // prefetch and the two selection sites must agree on the producer set.
 __aicore__ inline constexpr bool IsDirectHelper(uint32_t core)
 {
-    return core == 9U || core - 42U < 6U;
+    return WaveCodec::compress && (core == 9U || core - 42U < 6U);
 }
 // Core 9 is free only on the local-index path. One producer per native SQ,
 // but the sole SQ owner remains the original sender.
@@ -437,8 +440,8 @@ public:
         } else {
             for (uint32_t i = 0; i < n; ++i) {
                 const uint32_t key = rows[i];
-                Append(batch, expert + uint64_t(key >> 12U) * kRowBytes, dst + uint64_t(key & 4095U) * kRowBytes,
-                       kRowBytes);
+                Append(batch, expert + uint64_t(key >> 12U) * Row::bytes, dst + uint64_t(key & 4095U) * kRowBytes,
+                       Row::payload);
             }
         }
         // SO orders the deferred puts. The format map and locally encoded
@@ -455,7 +458,7 @@ public:
             const uint32_t t = __builtin_ctzll(todo);
             const uint32_t len = active == ~0ULL ? DenseRun(raw, t) : 1U;
             const bool plain = (raw >> t) & 1U;
-            const uint32_t stride = plain ? kRowBytes : WaveCodec::wireBytes;
+            const uint32_t stride = plain ? Row::payload : WaveCodec::wireBytes;
             const uint64_t off = (plain ? 0ULL : delta) + uint64_t(t) * stride;
             Append(batch, src + off, dst + off, len * stride);
             todo &= ~(((1ULL << len) - 1ULL) << t);
@@ -542,7 +545,7 @@ class Kernel : private Mailbox {
     static constexpr uint32_t kLocalRows = 5120U;
     // The two outputs occupy the low input scratch and the dedicated output row.
     static constexpr uint32_t kAccumulatorUb = 0U;                                   // kHidden * 4 (<= 16384 B)
-    static constexpr uint32_t kMemberInputsUb = kHidden * 4U;                        // 2 * kHidden * 2 (<= 16384 B)
+    static constexpr uint32_t kMemberInputsUb = Layout::maxTile * 4U;                // 2 * kHidden * 2 (<= 16384 B)
     static constexpr uint32_t kSubtotalOutputUb = kMemberInputsUb + 2U * kRowBytes;  // kRowBytes (<= 8192 B)
     // Two free lines immediately before the marker hold the peer poll and immutable epoch.
     static constexpr uint32_t kReducerMarkerUb = kSubtotalOutputUb + kRowBytes + 2U * kLine;
@@ -654,7 +657,7 @@ class Kernel : private Mailbox {
             if (packed)
                 DataCopy(dst, packet, WaveCodec::wireBytes);
             else
-                DataCopy(dst, raw, kRowBytes);
+                DataCopy(dst, raw, Row::payload);
             if (j + kCodecSlots < n) SetFlag<HardEvent::MTE3_MTE2>(ev);
         }
         return packedRows;
@@ -696,7 +699,7 @@ class Kernel : private Mailbox {
         for (uint32_t j = 0; j < n; ++j) {
             aclshmemx_roce_qp_put_nbi(reinterpret_cast<__gm__ uint8_t*>(dst + uint64_t(rows[j] & 4095U) * kRowBytes),
                                       reinterpret_cast<__gm__ uint8_t*>(src + uint64_t(j) * kRowBytes), scratch,
-                                      (packed >> j) & 1U ? WaveCodec::wireBytes : kRowBytes, peer, qp, 6U,
+                                      (packed >> j) & 1U ? WaveCodec::wireBytes : Row::payload, peer, qp, 6U,
                                       aclshmemx_defer_t(state));
         }
         aclshmemx_roce_qp_put_nbi(reinterpret_cast<__gm__ uint8_t*>(base_ + NicMapOffset(bank_, wave, rank_) + skip),
@@ -716,7 +719,7 @@ class Kernel : private Mailbox {
         aclshmemx_roce_qp_quiet(peer, qp, scratch, 6U);
     }
 
-    uint64_t expertBase_;
+    uint64_t expertBase_, window_;
     uint32_t expertRows_;
     bool useLocalIndex_;
 
@@ -729,13 +732,14 @@ public:
         DataCopy(dst, Gm<uint64_t>(base + EpochOffset(core), true), kLine / sizeof(uint64_t));
     }
     __aicore__ inline void Run(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinations, GM_ADDR ids, GM_ADDR weights,
-                               GM_ADDR output, uint32_t ownBs, uint32_t peerBs, uint32_t high)
+                               GM_ADDR output, uint32_t ownBs, uint32_t peerBs, uint32_t high, uint32_t tile)
     {
         args_ = reinterpret_cast<const __gm__ UbxDispatch::CommArgs*>(comm);
         rank_ = args_->rank;
         util_set_ffts_config(args_->fftsVal);
         core_ = GetBlockIdx();
         // Undo peer_buffer_base()'s per-rank 1024B bias to recover the exact symmetric SHMEM heap base.
+        window_ = tile ? kWideBase : kUrmaBase;
         base_ = PeerUrmaBase(rank_);
         ownBs_ = ownBs;
         peerBs_ = peerBs;
@@ -776,7 +780,7 @@ public:
                 SendRoceRows<false>(expert, sender);
             else
                 SendRoceRows<true>(expert, sender);
-        } else if (core_ == 9U || core_ == 42U) {
+        } else if (!useLocalIndex_ && (core_ == 9U || core_ == 42U)) {
             CopyLocalRows(expert);
         } else if (core_ < 7U) {
             SendExpertRows();
@@ -793,11 +797,11 @@ public:
 private:
     __aicore__ inline void ReadExpert(LocalTensor<uint16_t> dst, GlobalTensor<uint16_t>& src, uint32_t row)
     {
-        DataCopy(dst, src[uint64_t(row) * kHidden], kHidden);
+        DataCopy(dst, src[uint64_t(row) * EP16_HIDDEN], Row::elements);
     }
     __aicore__ inline uint64_t PeerUrmaBase(uint32_t peer) const
     {
-        return reinterpret_cast<uint64_t>(args_->peerMems[peer]) - uint64_t(peer) * 1024ULL + kUrmaBase;
+        return reinterpret_cast<uint64_t>(args_->peerMems[peer]) - uint64_t(peer) * 1024ULL + window_;
     }
     __aicore__ inline uint32_t SenderQp(uint32_t sender, uint32_t peer) const
     {
@@ -988,7 +992,7 @@ private:
             Fence<HardEvent::MTE2_MTE3>(static_cast<event_t>(ping));
             for (uint32_t c = 0; c < chunk; ++c) {
                 auto buf = ub_[ubBase + c * kRowBytes].ReinterpretCast<uint16_t>();
-                DataCopy(Gm<uint16_t>(dsts[c], true), buf, kHidden);
+                DataCopy(Gm<uint16_t>(dsts[c], true), buf, Row::elements);
             }
             SetFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(ping));
             inFlight[ping] = true;
@@ -1067,21 +1071,22 @@ private:
     static_assert(kDirectMapUb + kNicMapBytes <= kUbBytes - 512U);
     static constexpr uint64_t kJoined = kExpertStageOffset + 2ULL * kExpertStageBankBytes;
     static constexpr uint32_t kJoinedRows = 7U * kWaveTokens;
-    static_assert(kJoined + 4ULL * kMaxWaves * kJoinedRows * WaveCodec::wireBytes <= kControlOffset);
-    // Short rows go straight to an unused plane after both expert banks.
-    // Keep the raw plane and the bank/wave strides for mixed-format waves.
-    static constexpr uint64_t kShortDelta =
-        kJoined + 4ULL * kMaxWaves * kJoinedRows * WaveCodec::wireBytes - kStageOffset;
+    // A fixed plane pitch separates generations even across hidden changes.
+    static constexpr uint64_t kJoinedPlaneBytes =
+        uint64_t(kMaxWaves) * kJoinedRows * Layout::RowLayout<Layout::maxTile>::packedBytes;
+    static constexpr uint64_t kShortDelta = kJoined + 4ULL * kJoinedPlaneBytes - kStageOffset;
     static_assert(kReturnOffset + 2ULL * kReturnBankBytes + kShortDelta <= kControlOffset);
-    static_assert(WaveCodec::wireBytes == 6144U && kRowBytes == 8192U);
-    __aicore__ static constexpr uint64_t ShortShift(uint32_t tok)
+    // Raw and compressed subtotals each stay dense within their wave.
+    __aicore__ static constexpr uint64_t SubtotalOffset(uint32_t tok, bool packed)
     {
-        return kShortDelta - uint64_t(tok % kWaveTokens) * (kRowBytes - WaveCodec::wireBytes);
+        const uint32_t stride = packed ? WaveCodec::wireBytes : Row::payload;
+        const uint32_t lane = tok % kWaveTokens;
+        return uint64_t(tok - lane) * kRowBytes + (packed ? kShortDelta : 0ULL) + uint64_t(lane) * stride;
     }
     static_assert(kMapStride == 7U && kNicMapBytes == 96U && kJoinedRows < 512U);
     __aicore__ static constexpr uint64_t JoinedOffset(uint32_t plane, uint32_t w, uint32_t row)
     {
-        return kJoined + uint64_t((plane * kMaxWaves + w) * kJoinedRows + row) * WaveCodec::wireBytes;
+        return kJoined + plane * kJoinedPlaneBytes + uint64_t(w * kJoinedRows + row) * WaveCodec::wireBytes;
     }
     static_assert(kDirectMapUb + kNicMapBytes + kLine + kWaveTokens * kLine <= kUbBytes - 512U);
     // Private producer/owner lines in the gap after the four format planes.
@@ -1277,7 +1282,7 @@ private:
         const bool moved = fits && OffloadFirst(myPeer, count[2U * kFirstNic + 1U]);
         const bool second = moved && OffloadSecond(myPeer, count[2U * kSecondNic + 1U]);
         const uint32_t skip = (uint32_t(moved) << kFirstNic) | (uint32_t(second) << kSecondNic);
-        SubmitMemberOrder(queue, mp, head, count, skip, useLocalIndex_ && fits);
+        SubmitMemberOrder(queue, mp, head, count, skip, WaveCodec::compress && useLocalIndex_ && fits);
         queue.Quiet();
     }
     uint64_t rawWeights_;
@@ -1554,7 +1559,7 @@ private:
         auto index = ub_[kSelfRowsUb].ReinterpretCast<uint16_t>();
         const uint32_t pos = (Partial ? 0U : kPlaneRows) + (tok / kReducers) * kSlots + k;
         const uint32_t row = index.GetValue(pos);
-        return row ? expertBase_ + uint64_t(row - 1U) * kRowBytes : inbox;
+        return row ? expertBase_ + uint64_t(row - 1U) * Row::bytes : inbox;
     }
     template <bool partial = false>
     __aicore__ inline uint32_t IssueFinalInputs(uint32_t tok, uint32_t masks, uint32_t offset)
@@ -1570,8 +1575,8 @@ private:
             const uint64_t row = partial ? RelayOffset(bank_, tok, k) : DirectOffset(bank_, tok, k);
             uint64_t addr = base_ + row;
             addr = LocalOrInbox<partial>(addr, tok, k);
-            constexpr uint32_t saved = kHidden - WaveCodec::wireBytes / sizeof(uint16_t);
-            const uint32_t count = kHidden - ((directPacked >> k) & 1U) * saved;
+            constexpr uint32_t saved = WaveCodec::compress ? Row::elements - WaveCodec::wireBytes / 2U : 0U;
+            const uint32_t count = Row::elements - ((directPacked >> k) & 1U) * saved;
             DataCopy(inputs[k * kHidden], Gm<uint16_t>(addr), count);
         }
         if constexpr (!partial) {
@@ -1655,13 +1660,13 @@ private:
         auto packet = raw[kRowBytes];
         WaitFlag<HardEvent::V_S>(event);
         const bool packed = WaveCodec::Fits(packet.ReinterpretCast<uint32_t>().GetValue(WaveCodec::body / 4U - 1U));
-        const uint64_t dst = StageOffset(bank_, tok) + (packed ? ShortShift(tok) : 0ULL);
+        const uint64_t dst = StageOffset(bank_, 0U) + SubtotalOffset(tok, packed);
         auto stage = Gm<uint8_t>(base_ + dst, true);
         WaitFlag<HardEvent::V_MTE3>(event);
         if (packed)
             DataCopy(stage, packet, WaveCodec::wireBytes);
         else
-            DataCopy(stage, raw, kRowBytes);
+            DataCopy(stage, raw, Row::payload);
         return uint64_t(!packed) << (tok % kWaveTokens);
     }
     bool secondSubtotal_ = false;
@@ -1670,9 +1675,9 @@ private:
     {
         const bool packed = ((raw >> (tok % kWaveTokens)) & 1ULL) == 0U;
         packedInputs_[Bank] |= uint32_t(packed) << kSlots;
-        auto dst = ub_[kFinalInputsUb + Bank * kFinalBankBytes + kSlots * kRowBytes].ReinterpretCast<uint16_t>();
-        const uint64_t src = base_ + ReturnOffset(bank_, tok) + (packed ? ShortShift(tok) : 0ULL);
-        DataCopy(dst, Gm<uint16_t>(src), packed ? WaveCodec::wireBytes / sizeof(uint16_t) : kHidden);
+        auto dst = ub_[kFinalInputsUb + Bank * kFinalBankBytes + kSlots * kHidden * 2U].ReinterpretCast<uint16_t>();
+        const uint64_t src = base_ + ReturnOffset(bank_, 0U) + SubtotalOffset(tok, packed);
+        DataCopy(dst, Gm<uint16_t>(src), packed ? WaveCodec::wireBytes / sizeof(uint16_t) : Row::elements);
     }
     static_assert(kSubtotalOutputUb + kRowBytes <= kReducerMarkerUb - 2U * kLine);
     bool lateSubtotal_ = false;
@@ -1768,7 +1773,7 @@ private:
             Cast(outEl, accum, RoundMode::CAST_RINT, kHidden);
         }
         Fence<HardEvent::V_MTE3>(EVENT_ID6);
-        DataCopy(outputGm[uint64_t(tok) * kHidden], outEl.ReinterpretCast<uint16_t>(), kHidden);
+        DataCopy(outputGm[uint64_t(tok) * EP16_HIDDEN], outEl.ReinterpretCast<uint16_t>(), Row::elements);
     }
     __aicore__ inline void ProbeFollowing(uint32_t nextWave)
     {

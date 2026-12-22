@@ -78,6 +78,36 @@ __aicore__ inline constexpr uint32_t TileWidth(uint32_t h)
     // One complete 512-byte fragment per 256 FP16/BF16 elements.
     return ((h + Tiles(h) * 256U - 1) / (Tiles(h) * 256U)) * 256U;
 }
+
+// GM rows are dense. Split wide rows evenly on a 32-byte DMA boundary.
+// Only the register loops round a tile up to a whole vector group.
+template <uint32_t Hidden>
+struct RowLayout {
+    static constexpr uint32_t bytes = 2U * Hidden;
+    static constexpr uint32_t tiles = Tiles(Hidden);
+    static constexpr uint32_t elements = Hidden / tiles;
+    static constexpr uint32_t payload = 2U * elements;
+    static constexpr uint32_t width = TileWidth(Hidden);
+    static_assert(payload % 32U == 0U && payload * tiles == bytes && width <= maxTile);
+
+    // Each small-batch frame ends in a 32-byte epoch. Split a remaining
+    // 512 bytes evenly instead of giving the last worker just 32 bytes.
+    static constexpr bool splitLast = payload > 480U && payload % 480U == 32U;
+    static constexpr uint32_t full = payload / 480U - uint32_t(splitLast);
+    static constexpr uint32_t tail = splitLast ? 256U : payload % 480U;
+    static constexpr uint32_t frames = full + (splitLast ? 2U : uint32_t(tail != 0U));
+    static_assert(full * 480U + (frames - full) * tail == payload && frames <= 18U);
+
+    static constexpr uint32_t groups = width / 256U;
+    static constexpr uint32_t palette = width + 3U * groups * 32U;
+    static constexpr uint32_t body = palette + 8U + groups * 4U;
+    // URMA uses an ordered notification for the whole write, including a partial block.
+    static constexpr uint32_t packedBytes = groups * 384U;
+    static constexpr uint32_t minFrames = (body + 503U) / 504U;
+    static constexpr uint32_t rawFrames = (payload + 503U) / 504U;
+    static_assert(minFrames <= rawFrames && rawFrames <= mailboxBlocks && body <= packedBytes);
+};
+
 __aicore__ inline constexpr uint32_t PacketBytes(uint32_t width)
 {
     return width * 2 + blockBytes;

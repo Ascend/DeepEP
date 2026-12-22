@@ -1,17 +1,19 @@
 // Shared lossless BF16 codec. UBMem reserves the frame tails for readiness.
-// URMA carries its format in the wave notification and uses all twelve frames.
+// URMA carries its format in the wave notification and packs the row without frame markers.
 #pragma once
 #include <c_api/reg_compute/reg_compute.h>
 
 namespace UbxCombine::Ep16::WaveCodec {
-constexpr uint32_t wireBytes = 12U * 512U;
-constexpr uint32_t rawBytes = 8192U;
-constexpr uint32_t body = 5704U;  // low bytes, three bitplanes, palette, 16 prefix counts
+constexpr uint32_t wireBytes = Row::packedBytes;
+constexpr uint32_t rawBytes = Row::payload;
+constexpr uint32_t body = Row::body;
 constexpr uint32_t scratch = 9984U;
-static_assert(body + 4096U + 32U <= scratch);
+constexpr uint32_t plane = Row::groups * 32U;
+constexpr bool compress = wireBytes < rawBytes;
+static_assert(body + Row::width + 32U <= scratch);
 __aicore__ inline constexpr bool Fits(uint32_t misses)
 {
-    return misses <= wireBytes - body;
+    return compress && misses <= wireBytes - body;
 }
 template <uint16_t Blocks>
 __simd_callee__ inline void SamplePalette(__ubuf__ uint8_t* raw, vector_uint8_t& a, vector_uint8_t& palette)
@@ -24,7 +26,11 @@ __simd_callee__ inline void SamplePalette(__ubuf__ uint8_t* raw, vector_uint8_t&
     for (uint16_t i = 0; i < Blocks; ++i) {
         vector_uint8_t low, high;
         asc_loadalign_deintlv(low, high, raw + i * 512U);
-        asc_frequency_histogram_bin0(hist, asc_and(high, magnitude, bytes), bytes);
+        uint32_t n = Row::elements - i * 256U;
+        if constexpr (Row::elements < Blocks * 256U)
+            asc_frequency_histogram_bin0(hist, asc_and(high, magnitude, bytes), asc_update_mask_b8(n));
+        else
+            asc_frequency_histogram_bin0(hist, asc_and(high, magnitude, bytes), bytes);
     }
     // One maximum over four-bin windows, weighted by the number of signs
     // encoded per bin. The fourth bin's negative values remain literals.
@@ -53,26 +59,32 @@ __simd_callee__ inline void EncodeBody(__ubuf__ uint8_t* raw, __ubuf__ uint8_t* 
     const auto bytes = asc_create_mask_b8(PAT_ALL);
     const auto magnitude = asc_duplicate_scalar(uint8_t(127));
     vector_uint8_t a, palette;
-    SamplePalette<Framed ? 2U : 1U>(raw, a, palette);
+    SamplePalette<(Framed && Row::groups > 1U) ? 2U : 1U>(raw, a, palette);
     if constexpr (!Framed) {
         // A fixed-length URMA payload includes the unused tail.
         const auto padding = asc_duplicate_scalar(uint8_t(0));
-        asc_storealign(packet + 5632U, padding, bytes);
-        asc_storealign(packet + 5888U, padding, bytes);
+        for (uint16_t i = Row::palette; i < wireBytes; i += 256U) asc_storealign(packet + i, padding, bytes);
         asc_mem_bar(VST_VST);
     }
     uint32_t paletteBytes = 8U;
-    asc_storealign(packet + 5632U, palette, asc_update_mask_b8(paletteBytes));
-    auto* ends = reinterpret_cast<__ubuf__ uint32_t*>(packet + 5640U);
-    auto* residual = packet + 5704U;
+    asc_storealign(packet + Row::palette, palette, asc_update_mask_b8(paletteBytes));
+    auto* ends = reinterpret_cast<__ubuf__ uint32_t*>(packet + Row::palette + 8U);
+    auto* residual = packet + body;
     const auto fourth = asc_and(asc_add_scalar(a, uint8_t(127), bytes), magnitude, bytes);
     const auto bias = asc_duplicate_scalar(uint8_t(0x80));
     const auto lowMask = asc_duplicate_scalar(uint8_t(0x7d));
     vector_store_unalign residualState;
     asc_squeeze_and_storeunalign_init();
-    for (uint16_t i = 0; i < 16; ++i) {
+    for (uint16_t i = 0; i < Row::groups; ++i) {
         vector_uint8_t low, high, packed;
         asc_loadalign_deintlv(low, high, raw + i * 512U);
+        // Inactive UB lanes must not change the exception count or transmit stale bytes.
+        if constexpr (Row::elements != Row::width) {
+            uint32_t n = Row::elements - i * 256U;
+            const auto valid = asc_update_mask_b8(n);
+            high = asc_select(high, a, valid);
+            low = asc_select(low, asc_duplicate_scalar(uint8_t(0)), valid);
+        }
         auto sign = asc_lt_scalar(reinterpret_cast<vector_int8_t&>(high), int8_t(0), bytes);
         // The three consecutive bins encode as 0,1,2. Set the high bit
         // to keep subtraction in [1,255], then ignore bit 7 for modulo 128.
@@ -84,9 +96,9 @@ __simd_callee__ inline void EncodeBody(__ubuf__ uint8_t* raw, __ubuf__ uint8_t* 
         const auto miss = asc_ge_scalar(offset, uint8_t(3), bytes);
         asc_storealign(packet + i * 256U, low, bytes);
         const auto literal = asc_and(miss, asc_ne(high, fourth, bytes), bytes);
-        asc_storealign(packet + 4096U + i * 32U, asc_or(sign, literal, bytes));
-        asc_storealign(packet + 4608U + i * 32U, lo);
-        asc_storealign(packet + 5120U + i * 32U, hi);
+        asc_storealign(packet + Row::width + i * 32U, asc_or(sign, literal, bytes));
+        asc_storealign(packet + Row::width + plane + i * 32U, lo);
+        asc_storealign(packet + Row::width + 2U * plane + i * 32U, hi);
         asc_squeeze_and_storeunalign(residual, packed, residualState, high, literal);
         asc_storealign_squeeze_status(ends + i);
     }
@@ -104,7 +116,7 @@ __simd_callee__ inline void LoadPalette(__ubuf__ uint8_t* packet, vector_uint8_t
                                         vector_uint8_t& p2, vector_uint8_t& p3)
 {
     const auto bytes = asc_create_mask_b8(PAT_ALL);
-    const uint32_t palette = reinterpret_cast<__ubuf__ uint32_t*>(packet + 5632U)[0];
+    const uint32_t palette = reinterpret_cast<__ubuf__ uint32_t*>(packet + Row::palette)[0];
     asc_duplicate_scalar(p0, uint8_t(palette), bytes);
     asc_duplicate_scalar(p1, uint8_t(palette >> 8U), bytes);
     asc_duplicate_scalar(p2, uint8_t(palette >> 16U), bytes);
@@ -116,15 +128,15 @@ __simd_callee__ inline void DecodePacked256(__ubuf__ uint8_t* packet, uint32_t g
                                             vector_uint8_t& right)
 {
     const auto bytes = asc_create_mask_b8(PAT_ALL);
-    auto* masks = reinterpret_cast<__ubuf__ uint32_t*>(packet + 4096U);
-    auto* table = reinterpret_cast<__ubuf__ uint32_t*>(packet + 5632U);
+    auto* masks = reinterpret_cast<__ubuf__ uint32_t*>(packet + Row::width);
+    auto* table = reinterpret_cast<__ubuf__ uint32_t*>(packet + Row::palette);
     vector_bool negative, bit0, bit1;
     asc_loadalign(negative, masks + 8U * g);
-    asc_loadalign(bit0, masks + 128U + 8U * g);
-    asc_loadalign(bit1, masks + 256U + 8U * g);
+    asc_loadalign(bit0, masks + plane / 4U + 8U * g);
+    asc_loadalign(bit1, masks + 2U * plane / 4U + 8U * g);
     const auto miss = asc_and(asc_and(bit0, bit1, bytes), negative, bytes);
     vector_uint8_t residuals, positions, values, high, signs, low;
-    asc_load(residuals, packet + 5704U + begin);
+    asc_load(residuals, packet + body + begin);
     begin = table[2U + g];
     asc_unsqueeze(positions, miss);
     asc_gather(values, residuals, positions);
@@ -178,7 +190,7 @@ __simd_callee__ inline void DecodeBody(__ubuf__ uint8_t* packet, __ubuf__ float*
         asc_duplicate_scalar(sign, uint8_t(128), bytes);
         asc_duplicate_scalar(zero, uint8_t(0), bytes);
         uint32_t begin = 0U;
-        for (uint16_t g = 0; g < 16; ++g) {
+        for (uint16_t g = 0; g < Row::groups; ++g) {
             const uint32_t col = 256U * g;
             vector_uint8_t left, right;
             DecodePacked256(packet, g, begin, p0, p1, p2, sign, zero, fourth, left, right);
@@ -187,7 +199,7 @@ __simd_callee__ inline void DecodeBody(__ubuf__ uint8_t* packet, __ubuf__ float*
         }
     } else {
         auto* raw = reinterpret_cast<__ubuf__ bfloat16_t*>(packet);
-        for (uint16_t i = 0; i < 32; ++i) {
+        for (uint16_t i = 0; i < 2U * Row::groups; ++i) {
             vector_bfloat16_t data;
             asc_loadalign(data, raw + 128U * i);
             DecodeFold128<First, Unit>(accum + 128U * i, data, factors);
@@ -231,7 +243,7 @@ __simd_callee__ inline void DecodePairBody(__ubuf__ uint8_t* a, __ubuf__ uint8_t
     asc_duplicate_scalar(sign, uint8_t(128), bytes);
     asc_duplicate_scalar(zero, uint8_t(0), bytes);
     uint32_t beginA = 0U, beginB = 0U;
-    for (uint16_t g = 0; g < 16; ++g) {
+    for (uint16_t g = 0; g < Row::groups; ++g) {
         const uint32_t col = 256U * g;
         vector_uint8_t aLeft, aRight, bLeft, bRight;
         if constexpr (PackedA) {
@@ -291,7 +303,7 @@ __simd_vf__ inline void FinishPacked(__ubuf__ uint8_t* subtotal, __ubuf__ float*
     LoadPalette(subtotal, p0, p1, p2, p3);
     if constexpr (PackedDirect) LoadPalette(direct, d0, d1, d2, d3);
     uint32_t ds = 0U, ss = 0U;
-    for (uint16_t g = 0; g < 16; ++g) {
+    for (uint16_t g = 0; g < Row::groups; ++g) {
         const uint32_t col = 256U * g;
         vector_uint8_t left, right, dl = zero, dr = zero;
         if constexpr (PackedDirect) {

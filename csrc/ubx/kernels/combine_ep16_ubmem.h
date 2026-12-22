@@ -553,16 +553,19 @@ using namespace AscendC;
 
 // Split a short batch along the hidden dimension. The local and final
 // reducers on opposite ranks own identical (token, frame range) pairs.
-constexpr uint32_t senders = 20, strips = 18, finalStart = senders + strips;
-constexpr uint32_t frame = 512, rowBytes = strips * frame, payload = 16 * 480 + 2 * 256;
+constexpr uint32_t strips = Row::frames, frame = 512U, rowBytes = strips * frame;
+constexpr uint32_t reducers = strips > 16U ? strips : 16U;
+constexpr uint32_t senders = 56U - 2U * reducers, finalStart = senders + reducers;
 constexpr uint32_t subtotalSlot = 8, memberBase = 9, tokenBytes = (memberBase + 8) * rowBytes;
-constexpr uint32_t routeSlot = Layout::maxStripedTokens * tokenBytes;
+// A route tag is at byte 96, not the payload epoch position. Keep this
+// region separate from all previous payloads when changing hidden size.
+constexpr uint32_t routeSlot = Layout::maxStripedTokens * (memberBase + 8U) * 18U * frame;
 constexpr uint32_t ubSize = 96 * 1024, descBase = 1536;
 constexpr uint64_t mailbox = 92ULL << 20;
-static_assert(finalStart + strips == 56 && Layout::maxStripedTokens <= strips);
-static_assert(payload == Tiled::rowHidden * 2 && !EP16_FP16 && Tiled::routeK == 8);
+static_assert(senders <= Tiled::senders && Layout::maxStripedTokens <= reducers);
+static_assert(!EP16_FP16 && Tiled::routeK == 8);
 static_assert(uint64_t(Layout::rowsPerStripe) * Layout::mailboxBytes <= mailbox);
-static_assert(mailbox + routeSlot + strips * frame <= Layout::stripeBytes);
+static_assert(mailbox + routeSlot + reducers * frame <= Layout::stripeBytes);
 static_assert(4096U + 10U * rowBytes <= ubSize);
 static_assert(descBase + (Layout::maxStripedTokens * 128U + senders - 1U) / senders * 12U <= 4096U);
 
@@ -574,18 +577,28 @@ __simd_callee__ inline vector_uint32_t EpochTags(uint32_t lo, uint32_t hi)
     return asc_select(asc_duplicate_scalar(lo), asc_duplicate_scalar(hi), asc_eq_scalar(parity, 0U, all));
 }
 
-// The first 16 frames carry 480 B each. The final 512 B of the row are
-// split across two frames so all witnesses are in the same place.
+// Every frame has the same 32-byte epoch at byte 480. Fill any gap
+// after the last payload with the same tag, including short sub-frames.
+template <uint32_t Bytes>
+__simd_callee__ inline void Stamp(__ubuf__ uint32_t* frameBase, vector_uint32_t tags)
+{
+    if constexpr (Bytes <= 256U) asc_storealign(frameBase + 64U, tags, asc_create_mask_b32(PAT_ALL));
+    if constexpr (Bytes != 256U) {
+        uint32_t words = ((Bytes < 256U ? 256U : 512U) - Bytes) / 4U;
+        asc_storealign(frameBase + Bytes / 4U, tags, asc_update_mask_b32(words));
+    }
+}
+
 __simd_vf__ inline void StampFrames(__ubuf__ uint32_t* packet, uint32_t lo, uint32_t hi)
 {
-    const auto all = asc_create_mask_b32(PAT_ALL);
-    uint32_t words = 8U;
-    const auto tail = asc_update_mask_b32(words);
     const auto tags = EpochTags(lo, hi);
-    // Define every byte sent to another rank, including both short-frame gaps.
-    for (uint16_t i = 0; i < 16; ++i) asc_storealign(packet + 128U * i + 120U, tags, tail);
-    asc_storealign(packet + 128U * 16 + 64U, tags, all);
-    asc_storealign(packet + 128U * 17 + 64U, tags, all);
+    if constexpr (Row::full) {
+        uint32_t words = 8U;
+        const auto tail = asc_update_mask_b32(words);
+        for (uint16_t i = 0; i < Row::full; ++i) asc_storealign(packet + 128U * i + 120U, tags, tail);
+    }
+    if constexpr (Row::tail) Stamp<Row::tail>(packet + 128U * Row::full, tags);
+    if constexpr (Row::splitLast) Stamp<Row::tail>(packet + 128U * (Row::full + 1U), tags);
 }
 
 template <uint32_t Stride>
@@ -640,7 +653,7 @@ __simd_callee__ inline void AddSubtotal(vector_float& sum, __ubuf__ bfloat16_t* 
 }
 
 // Maintain K order separately for each half of the ranks.
-template <bool Short>
+template <uint32_t Bytes>
 __simd_callee__ inline void WeightedRows(vector_float& a, vector_float& b, vector_float& c, vector_float& d,
                                          __ubuf__ bfloat16_t* rows, __ubuf__ float* weights, uint32_t order,
                                          uint16_t count, vector_bool all, vector_bool end)
@@ -650,48 +663,44 @@ __simd_callee__ inline void WeightedRows(vector_float& a, vector_float& b, vecto
         auto* row = rows + k * strips * 256;
         vector_float weight;
         asc_loadalign_brc_elem(weight, weights + k);
-        Accumulate(a, row, weight, all);
-        Accumulate(b, row + 64, weight, all);
-        if constexpr (!Short) {
-            Accumulate(c, row + 128, weight, all);
-            Accumulate(d, row + 192, weight, end);
+        Accumulate(a, row, weight, Bytes <= 128U ? end : all);
+        if constexpr (Bytes > 128U) Accumulate(b, row + 64, weight, Bytes <= 256U ? end : all);
+        if constexpr (Bytes > 256U) {
+            Accumulate(c, row + 128, weight, Bytes <= 384U ? end : all);
+            if constexpr (Bytes > 384U) Accumulate(d, row + 192, weight, end);
         }
     }
 }
 
-template <bool Short>
+template <uint32_t Bytes>
 __simd_vf__ inline void Fold(__ubuf__ bfloat16_t* rows, __ubuf__ float* weights, __ubuf__ bfloat16_t* out,
                              uint32_t order, uint16_t count, uint32_t subtotal, uint32_t relay, uint32_t lo,
                              uint32_t hi)
 {
     const auto all = asc_create_mask_b32(PAT_ALL);
-    uint32_t tail = 48;
-    const auto end = asc_update_mask_b32(tail);
+    uint32_t tail = (Bytes / 2U - 1U) % 64U + 1U;
+    const auto end = Bytes % 128U ? asc_update_mask_b32(tail) : all;
     vector_float a, b, c, d;
     asc_duplicate_scalar(a, 0.0f, all);
     b = a;
     c = a;
     d = a;
-    WeightedRows<Short>(a, b, c, d, rows, weights, order, count, all, end);
+    WeightedRows<Bytes>(a, b, c, d, rows, weights, order, count, all, end);
     if (subtotal) {
         auto* row = rows + subtotalSlot * strips * 256;
-        AddSubtotal(a, row, all);
-        AddSubtotal(b, row + 64, all);
-        if constexpr (!Short) {
-            AddSubtotal(c, row + 128, all);
-            AddSubtotal(d, row + 192, end);
+        AddSubtotal(a, row, Bytes <= 128U ? end : all);
+        if constexpr (Bytes > 128U) AddSubtotal(b, row + 64, Bytes <= 256U ? end : all);
+        if constexpr (Bytes > 256U) {
+            AddSubtotal(c, row + 128, Bytes <= 384U ? end : all);
+            if constexpr (Bytes > 384U) AddSubtotal(d, row + 192, end);
         }
     }
-    if (relay) {
-        uint32_t words = Short ? 64U : 8U;
-        asc_storealign(reinterpret_cast<__ubuf__ uint32_t*>(out) + (Short ? 64U : 120U), EpochTags(lo, hi),
-                       asc_update_mask_b32(words));
-    }
-    RoundStore(out, a, all);
-    RoundStore(out + 64, b, all);
-    if constexpr (!Short) {
-        RoundStore(out + 128, c, all);
-        RoundStore(out + 192, d, end);
+    if (relay) Stamp<Bytes>(reinterpret_cast<__ubuf__ uint32_t*>(out), EpochTags(lo, hi));
+    RoundStore(out, a, Bytes <= 128U ? end : all);
+    if constexpr (Bytes > 128U) RoundStore(out + 64, b, Bytes <= 256U ? end : all);
+    if constexpr (Bytes > 256U) {
+        RoundStore(out + 128, c, Bytes <= 384U ? end : all);
+        if constexpr (Bytes > 384U) RoundStore(out + 192, d, end);
     }
 }
 
@@ -729,13 +738,15 @@ __aicore__ inline void Send(const __gm__ UbxDispatch::CommArgs* args, LocalTenso
             members &= members - 1U;
             direct &= ~(1U << next);
         }
-        auto src = UbxTransport::Tensor(expert + uint64_t(first + row) * payload);
+        auto src = UbxTransport::Tensor(expert + uint64_t(first + row) * Row::bytes);
         const uint32_t j = i - first;
         const uint32_t lane = j % depth;
         auto packet = ub[4096U + lane * rowBytes];
         if (j >= depth) WaitFlag<HardEvent::MTE3_MTE2>(lane);
-        DataCopy(packet, src, {16U, 15U, 0U, 1U});
-        DataCopy(packet[16U * frame], src[16U * 480U], {2U, 8U, 0U, 8U});
+        if constexpr (Row::full) DataCopy(packet, src, {Row::full, 15U, 0U, 1U});
+        if constexpr (Row::tail)
+            DataCopy(packet[Row::full * frame], src[Row::full * 480U],
+                     {strips - Row::full, Row::tail / 32U, 0U, 16U - Row::tail / 32U});
         SetFlag<HardEvent::MTE2_V>(0);
         // Payload DMA skips the stamps. Fill each used lane once.
         if (j < depth) StampFrames(reinterpret_cast<__ubuf__ uint32_t*>(packet.GetPhyAddr()), lo, hi);
@@ -765,13 +776,15 @@ __aicore__ inline void Reduce(const __gm__ UbxDispatch::CommArgs* args, LocalTen
     auto packet = ub[1024U];
     auto info = ub[128U].ReinterpretCast<uint32_t>();
     const uint32_t lane = worker / high;
-    const uint32_t width = 1U + (strips - 1U - token) / high;
+    const uint32_t workers = strips >= Layout::maxStripedTokens || strips >= high ? strips : high;
+    const uint32_t width = 1U + (workers - 1U - token) / high;
     const uint32_t strip = lane * strips / width;
     const uint16_t frames = (lane + 1U) * strips / width - strip;
     const uint32_t owner = relay ? rank ^ 8U : rank;
     if (relay) {
         auto tag = packet[96U].ReinterpretCast<uint64_t>();
-        auto src = UbxTransport::Tensor(local + base + routeSlot + worker * frame, true);
+        const auto route = Layout::BankOffset(epoch & 1U) + mailbox + routeSlot + worker * frame;
+        auto src = UbxTransport::Tensor(local + route, true);
         do {
             UbxTransport::Sync<HardEvent::S_MTE2>(7);
             DataCopy(packet, src, frame);
@@ -789,7 +802,8 @@ __aicore__ inline void Reduce(const __gm__ UbxDispatch::CommArgs* args, LocalTen
     const bool subtotal = !relay && remote;
     const uint32_t used = keys | (subtotal ? 1U << subtotalSlot : 0U);
     const uint16_t span = subtotal ? 9U : 8U;
-    const uint32_t offset = strip < 16 ? strip * 480U : 7680U + (strip - 16U) * 256U;
+    const uint32_t offset =
+        !Row::tail || strip < Row::full ? strip * 480U : Row::full * 480U + (strip - Row::full) * Row::tail;
     const uint32_t start = relay ? memberBase * rowBytes : 0U;
     const uint64_t tokenBase = base + token * tokenBytes;
     auto src = UbxTransport::Tensor(local + tokenBase + start + strip * frame, true);
@@ -858,20 +872,25 @@ __aicore__ inline void Reduce(const __gm__ UbxDispatch::CommArgs* args, LocalTen
         auto* weights = reinterpret_cast<__ubuf__ float*>(packet[64U].GetPhyAddr());
         auto* out = reinterpret_cast<__ubuf__ bfloat16_t*>(result.GetPhyAddr());
         for (uint16_t f = 0; f < frames; ++f) {
-            if (strip + f < 16)
-                Fold<false>(data + f * 256U, weights, out + f * 256U, order, count, subtotal, relay, lo, hi);
-            else
-                Fold<true>(data + f * 256U, weights, out + f * 256U, order, count, subtotal, relay, lo, hi);
+            if (!Row::tail || strip + f < Row::full)
+                Fold<480U>(data + f * 256U, weights, out + f * 256U, order, count, subtotal, relay, lo, hi);
+            else if constexpr (Row::tail)
+                Fold<Row::tail>(data + f * 256U, weights, out + f * 256U, order, count, subtotal, relay, lo, hi);
         }
         UbxTransport::Sync<HardEvent::V_MTE3>(0);
         if (relay) {
             auto* dst = args->peerMems[owner] + tokenBase + subtotalSlot * rowBytes + strip * frame;
             DataCopy(UbxTransport::Tensor(dst, true), result, frames * frame);
         } else {
-            auto dst = UbxTransport::Tensor(output + token * payload + offset);
-            const uint16_t full = strip + frames <= 16U ? frames : strip < 16U ? 16U - strip : 0U;
+            auto dst = UbxTransport::Tensor(output + token * Row::bytes + offset);
+            const uint16_t full = !Row::tail || strip + frames <= Row::full ? frames :
+                                  strip < Row::full ? Row::full - strip : 0U;
             if (full) DataCopy(dst, result, {full, 15U, 1U, 0U});
-            if (full < frames) DataCopy(dst[480U * full], result[frame * full], {uint16_t(frames - full), 8U, 8U, 0U});
+            if constexpr (Row::tail) {
+                if (full < frames)
+                    DataCopy(dst[480U * full], result[frame * full],
+                             {uint16_t(frames - full), Row::tail / 32U, 16U - Row::tail / 32U, 0U});
+            }
         }
     }
 }
@@ -883,7 +902,8 @@ __aicore__ inline void Run(const __gm__ UbxDispatch::CommArgs* args, GM_ADDR exp
     const bool relay = core >= senders && core < finalStart;
     const uint32_t worker = core < senders ? 0U : core - (relay ? senders : finalStart);
     const uint32_t token = worker % high;
-    const bool publish = core >= finalStart && token < own;
+    const bool active = strips == reducers || worker < strips || worker < high;
+    const bool publish = core >= finalStart && active && token < own;
     LocalTensor<uint8_t> ub(TPosition::VECCALC, 0U, ubSize);
     auto packet = ub[1024U];
     if (publish) {
@@ -910,11 +930,14 @@ __aicore__ inline void Run(const __gm__ UbxDispatch::CommArgs* args, GM_ADDR exp
         auto* dst = args->peerMems[rank ^ 8U] + base + routeSlot + worker * frame;
         DataCopy(UbxTransport::Tensor(dst, true), packet, frame);
     }
-    if (core < senders)
-        Send(args, ub, expert, destinations, rows, base, epoch);
-    else if (token < (relay ? peer : own))
-        Reduce(args, ub, output, high, worker, token, relay, base, epoch);
-    PipeBarrier<PIPE_ALL>();
+    for (uint32_t tile = 0; tile < Row::tiles; ++tile) {
+        const auto start = base + tile * Layout::stripeBytes;
+        if (core < senders)
+            Send(args, ub, expert + tile * Row::payload, destinations, rows, start, epoch);
+        else if (active && token < (relay ? peer : own))
+            Reduce(args, ub, output + tile * Row::payload, high, worker, token, relay, start, epoch);
+        PipeBarrier<PIPE_ALL>();
+    }
 }
 
 }  // namespace UbxCombine::Ep16::Striped
