@@ -71,7 +71,7 @@ V1 `Buffer` 和 V2 `ElasticBuffer` 共用这套策略，无需设置环境变量
 - Dispatch 仍按实际 peer 查询前缀及输出地址，直接写入接收张量。
   紧凑 Combine 使用原回传槽位，按 `token_capacity × min(EP, 预留 topk)` 分配。
   QP 编号不参与行偏移计算。原有 UB 窗口、WQE 批次、完成信号和屏障顺序保持不变，辅助核仍参与同步。
-- 本仓锁定的 SHMEM `f3a381ac` 提供 `aclshmemx_set_udma_explicit_qp_masks`。
+- 本仓锁定的 SHMEM `fb0fbb78` 提供 `aclshmemx_set_udma_explicit_qp_masks`。
   self 掩码必须为零，每个远端掩码必须非空，且两端一致。未建立的 QP 没有可用的队列上下文。
   发送、完成标记和 quiet 都要使用选定的 QP。对未建 QP0 的 peer，不能使用依赖默认 QP 的 UDMA 操作。
   修改同步后端或增加控制通信时，需要重新检查是否依赖 QP0。
@@ -95,7 +95,16 @@ export SHMEM_LOG_PATH="$(mktemp -d)"
 grep -hF 'Create hcomm channels success' "$SHMEM_LOG_PATH"/aclshmem_*.log
 ```
 
-EP512 应看到 `totalChannelNum = 894`、`explicitQpMasks = 1`、`qp0Channels = 64`。配置上限 `qpNumPerPeer` 仍为 32。
+Direct 模式下应看到 `channelMode = Direct`、`maskMode = Explicit` 和 `explicitQpMasks = 1`。
+默认调度的每个 rank 应满足下表，`qp0Channels` 与 `peersWithoutQp0` 相加等于 `EP - 1`。
+
+| EP | `totalChannelNum` | `qp0Channels` | `peersWithoutQp0` |
+|---:|---:|---:|---:|
+| 256 | 382 | 32 | 223 |
+| 512 | 894 | 64 | 447 |
+
+EP512 的 `qpNumPerPeer` 上限仍为 32，建链时按掩码实际选中的通道数预留主机容器。
+
 实机验收应在同一 Buffer 交替调用 8、16、32 核，覆盖复用与重建、fresh/cached Dispatch、
 带权和无权 Combine、两种 expand 布局。均匀和偏斜路由分别与独立参考结果比较，
 并记录最慢 rank 的初始化和完整 API 耗时。
