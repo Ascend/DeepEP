@@ -68,12 +68,16 @@ GitHub 按提交保存状态。多个开放 PR 共用同一提交时，只有目
 例如平台分配 `4,5,6,7` 时，默认使用逻辑号 `0,1,2,3`。若配置 `DEEPEP_CI_DEVICES=6,7`，
 EP2 直接使用逻辑号 `2,3`。
 
-已有配置文件时，作业直接使用它。文件缺失时，工作流在容器内生成以下配置。
+作业使用 `~/deepep-ci/runner.env` 中的配置。如果文件不存在，工作流会在容器内生成以下默认配置。
 
-- 加载 `/usr/local/Ascend/ascend-toolkit/set_env.sh`，使用镜像内的 `python3`、Torch 和 torch_npu。
+- 使用镜像内的 `python3`、Torch 和 torch_npu。PR 默认检查和未勾选 `daily_cann` 的手动 Nightly
+  加载镜像内的 `/usr/local/Ascend/ascend-toolkit/set_env.sh`（CANN 9.2.0）。
 - 从 PyPI 安装仓库指定版本的构建和测试依赖。如果镜像没有 Ninja，作业会在临时目录安装 Ninja 1.13.0，
   供 CMake 构建图测试检查设备库输出。
 - 使用端口 19090 和 19091，锁文件放在本次作业的临时构建目录下。
+
+定时 Nightly 和勾选 `daily_cann` 的手动 Nightly 会在读取默认或自定义配置后，
+加载本次临时安装的 CANN 日包，并检查 SDK、OPP 和 Bisheng 是否都位于本次安装目录内。
 
 作业在容器的 `/tmp` 下构建 SHMEM SDK、安装 wheel 并执行验证。
 虚拟环境和测试目录含有指向外部文件的软链接，runner 无法同步这些链接。
@@ -162,8 +166,66 @@ Mesh+Clos HT 和容器内的默认作业均使用配置指定的卡，包括 EP2
 评论触发使用默认分支上的工作流。管理员也可在 Actions 的 `DeepEP Single-host NPU CI` 填写 PR 编号手动触发，
 `ci_mode` 仅可选 `default` 或 `auto`。在 PR 评论中触发默认检查时，只写 `/run-npu-ci`。
 
-具有仓库写权限的协作者也可在 **Actions → DeepEP Nightly CI → Run workflow** 选择默认分支，
-对该分支当前提交执行 `default` 检查。Nightly 不提供 `auto` 选项，结果保存在 Actions Summary 和归档中，不写入 PR 状态。
+### DeepEP Nightly CI
+
+`Ascend/DeepEP` 每天北京时间 **06:00**（前一天 22:00 UTC）定时触发默认分支的 `default` 冒烟。
+GitHub Actions 和 NPU runner 排队可能导致实际开始时间推迟。具有写权限的协作者也可在
+**Actions → DeepEP Nightly CI → Run workflow** 选择默认分支手动运行。
+定时和手动任务共用串行队列，最多可排队 100 次，队列未满时新任务不会替换正在等待的日冒烟。
+两种入口都在 `linux-amd64-a5-4` 上验证 Mesh+PCIe、Global Clos 和 MegaMoE。
+Nightly 不运行 `auto`，结果不写入 PR 状态。
+
+定时任务在构建作业启动后查询 [CANN 公开日包目录](https://ascend-cann-open.obs.cn-north-4.myhuaweicloud.com/?prefix=version_combo_snapshot/latest/run/x86_64-linux/)，
+从 `latest` 选择同版本的 x86_64 Toolkit 和 950 Ops，依次安装到本次容器的临时目录。
+若上游当天尚未更新 `latest`，本次使用的仍是上一次发布的包。
+下载和安装的输出同时写入控制台和诊断包中的 `daily-cann.log`。即使安装失败，也可查看已记录的包名、ETag 和报错。
+查询目录和下载每个包各最多尝试 3 次。遇到临时网络错误或文件下载不完整时，依次等待 5 秒、10 秒再试。
+重试下载时沿用原 ETag，从头下载当前包，已安装的包不会重复安装。
+缺包、版本不一致、下载中对象发生变化或加载了其他路径的 SDK 时，本次运行会失败。
+手动运行默认使用镜像内的 CANN，勾选 `daily_cann` 可复现定时运行的流程。
+
+在本次运行的 **Summary → Artifacts** 下载产物。
+
+| 产物名 | 内容与保留时间 |
+| --- | --- |
+| `ascend-deepep-wheel-<run_id>-<run_attempt>` | 全部检查通过且 wheel 的 SHA-256 与构建记录一致后才生成。解压即可得到 `.whl`，保留时间沿用仓库设置。 |
+| `deepep-<run_id>-<run_attempt>-default` | 诊断包，包含已有的报告、日志和构建产物。即使设备检查失败也会尝试上传，保留 7 天。 |
+
+运行页面显示对应的源码提交。重跑时请选择 **Re-run all jobs**，新的 `run_attempt` 会区分同一次运行的不同产物。
+若摘要提示缺少 `result.json` 并指向 `daily-cann.log`，请下载本次诊断包，查看其中的下载和安装日志。
+
+不同日期构建的 wheel 可能使用相同的版本号。为避免 pip 跳过安装，先确认目标 Python 环境已具备运行依赖，
+将本次 wheel 归档解压到空目录，再在该目录执行以下命令。这会重新安装 DeepEP，保留已有依赖。
+
+```bash
+python -m pip install --force-reinstall --no-deps ./ascend_deepep-*.whl
+```
+
+#### 将通过冒烟的日包发布到 OBS
+
+定时运行和手动勾选 `daily_cann` 的运行会先完成 GitHub 归档，再依次将同一份 wheel 上传到构建桶和发布桶。
+手动使用镜像内 CANN、在 fork 中运行，或重跑已落后于默认分支的提交时，只保留 GitHub 归档。
+
+向平台申请两对专用访问密钥，安装命令为 `pip install ascend-deepep`。每对密钥只需要对应目录的
+`obs:object:PutObject` 权限。构建桶使用 `nightly/deepep/`，发布桶使用 `nightly/ascend-deepep/latest/`。
+
+| 用途 | 区域 | 对象路径 | GitHub Actions Secrets |
+| --- | --- | --- | --- |
+| 构建 | `cn-southwest-2` | `obs://ascend-ci-artifacts-staging/pypi/packages/ascend/repos/pypi/nightly/deepep/<wheel 文件名>` | `CI_ARTIFACTS_STAGING_AK`、`CI_ARTIFACTS_STAGING_SK` |
+| 发布 | `cn-north-4` | `obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/ascend-deepep/latest/<wheel 文件名>` | `CI_ARTIFACTS_PACKAGES_AK`、`CI_ARTIFACTS_PACKAGES_SK` |
+
+在上游仓库 **Settings → Secrets and variables → Actions** 中配置。
+
+1. 若授权路径与上表不同，先在 **Variables** 下设置 `CI_ARTIFACTS_STAGING_DEST` 或 `NIGHTLY_OBS_DEST`，
+   填入完整的 `obs://桶名/目录/`，保留末尾的斜杠，省略文件名。区域可用 `CI_ARTIFACTS_STAGING_REGION`
+   和 `NIGHTLY_OBS_REGION` 覆盖。
+2. 在 **Secrets** 下按表中名称分别添加访问密钥 ID（AK）和秘密访问密钥（SK）。
+   四项都为空时跳过 OBS。只配置部分密钥时任务报错，两个桶都不会写入。
+3. 在 **Run workflow** 勾选 `daily_cann`，检查两个上传步骤打印的对象路径。
+   每个桶遇到临时连接中断或 HTTP 503 等错误时，OBS SDK 最多重试 3 次（含首次共 4 次），不跟随重定向。
+   构建桶写入失败时跳过发布。任一上传最终失败会使任务失败，GitHub 归档仍可下载。
+
+上传保留 wheel 原文件名，同名对象会更新，不删除其他文件。构建和 NPU 测试步骤不接收 OBS 密钥。
 
 ### 各模式的测试范围
 
@@ -242,7 +304,7 @@ finalize 在 GitHub-hosted runner 上使用可信脚本，以下条件都满足�
 - 发布前 PR head 和目标分支 commit 均未变化。
 
 旧作业不会给新 commit 写成功。作业中 base 更新会使本次验证失败，更新 PR 后重新触发。
-每次运行只上传一份归档，名称为 `deepep-<run_id>-<attempt>-default` 或 `deepep-<run_id>-<attempt>-auto`，
+每次运行上传一份诊断归档，名称为 `deepep-<run_id>-<attempt>-default` 或 `deepep-<run_id>-<attempt>-auto`，
 包含 result、逐阶段日志、package validation、JUnit XML、wheel/sdist 和所选模式的逐 rank JSON，保留七天。
 setup、checkout 或硬取消可能没有 result，这时对应模式的汇总检查保持 pending 或发布 failure。
 日志含机器路径和测试信息，请按仓库可见性管理 artifact。定期维护 runner 工作区和临时产物的磁盘空间。

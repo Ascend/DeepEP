@@ -2,13 +2,22 @@ name: DeepEP Nightly CI
 run-name: 'DeepEP Nightly CI ${{ github.ref_name }}'
 
 on:
+  schedule:
+    # 06:00 Asia/Shanghai is 22:00 UTC on the previous day.
+    - cron: '0 22 * * *'
   workflow_dispatch:
+    inputs:
+      daily_cann:
+        description: Use the latest x86_64 CANN toolkit and Ascend 950 ops instead of the image SDK
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
   group: deepep-daily-default
+  queue: max
   cancel-in-progress: false
 
 env:
@@ -20,6 +29,7 @@ env:
 
 jobs:
   prepare:
+    if: github.event_name != 'schedule' || github.repository == 'Ascend/DeepEP'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -54,6 +64,8 @@ jobs:
           path: source
           persist-credentials: false
       - name: Build and install wheel, then run device checks
+        env:
+          DEEPEP_CI_DAILY_CANN: ${{ github.event_name == 'schedule' || inputs.daily_cann }}
         run: bash trusted-ci/ci/run_a5_container.sh
       - name: Preserve reports and logs
         if: always()
@@ -100,3 +112,55 @@ jobs:
         with:
           script: |
             await require('./ci/github.cjs').finalizeDaily({ core, env: process.env });
+      - name: Archive the verified wheel
+        uses: actions/upload-artifact@v6
+        with:
+          name: ascend-deepep-wheel-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/package/dist/*.whl
+          if-no-files-found: error
+          compression-level: 0
+      - name: Prepare optional OBS uploads
+        id: obs
+        if: >-
+          github.repository == 'Ascend/DeepEP' &&
+          (github.event_name == 'schedule' || inputs.daily_cann)
+        env:
+          STAGING_AK: ${{ secrets.CI_ARTIFACTS_STAGING_AK != '' }}
+          STAGING_SK: ${{ secrets.CI_ARTIFACTS_STAGING_SK != '' }}
+          NIGHTLY_AK: ${{ secrets.CI_ARTIFACTS_PACKAGES_AK != '' }}
+          NIGHTLY_SK: ${{ secrets.CI_ARTIFACTS_PACKAGES_SK != '' }}
+        run: |
+          case "$STAGING_AK:$STAGING_SK:$NIGHTLY_AK:$NIGHTLY_SK" in
+            false:false:false:false)
+              echo "::notice::OBS credentials are not configured. The wheel is available in GitHub Actions."
+              exit 0 ;;
+            true:true:true:true) ;;
+            *) echo "::error::Configure both staging and nightly OBS key pairs." >&2; exit 1 ;;
+          esac
+          # A rerun checks out the original SHA. Do not replace latest with an older revision.
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            head=$(git ls-remote --exit-code origin "$GITHUB_REF")
+            if [[ "${head%%[[:space:]]*}" != "$GITHUB_SHA" ]]; then
+              echo "::notice::The default branch has advanced. Keeping this rerun in GitHub Actions only."
+              exit 0
+            fi
+          fi
+          python3 -m venv "$RUNNER_TEMP/obs"
+          "$RUNNER_TEMP/obs/bin/python" -m pip install esdk-obs-python==3.26.6 certifi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+      - name: Upload the verified wheel to staging
+        if: steps.obs.outputs.enabled == 'true'
+        env:
+          OBS_AK: ${{ secrets.CI_ARTIFACTS_STAGING_AK }}
+          OBS_SK: ${{ secrets.CI_ARTIFACTS_STAGING_SK }}
+          OBS_REGION: ${{ vars.CI_ARTIFACTS_STAGING_REGION || 'cn-southwest-2' }}
+          OBS_DEST: ${{ vars.CI_ARTIFACTS_STAGING_DEST || 'obs://ascend-ci-artifacts-staging/pypi/packages/ascend/repos/pypi/nightly/deepep/' }}
+        run: '"$RUNNER_TEMP/obs/bin/python" -I ci/publish_wheel.py'
+      - name: Publish the staged wheel to nightly latest
+        if: steps.obs.outputs.enabled == 'true'
+        env:
+          OBS_AK: ${{ secrets.CI_ARTIFACTS_PACKAGES_AK }}
+          OBS_SK: ${{ secrets.CI_ARTIFACTS_PACKAGES_SK }}
+          OBS_REGION: ${{ vars.NIGHTLY_OBS_REGION || 'cn-north-4' }}
+          OBS_DEST: ${{ vars.NIGHTLY_OBS_DEST || 'obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/ascend-deepep/latest/' }}
+        run: '"$RUNNER_TEMP/obs/bin/python" -I ci/publish_wheel.py'
