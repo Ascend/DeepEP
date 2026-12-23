@@ -50,6 +50,10 @@ racecheck 每次 Dispatch 完成设备同步后，逐秒通过 TCPStore 汇总�
 协调正确性检查，此处也使用独立 CPU Store。等待上限由
 `--sanitizer-analysis-timeout-secs` 指定，默认 300 秒，不延长设备超时。
 解析失败或丢记录始终不计为完整覆盖，包括 `--sanitizer-report-only`。
+每个 rank 另存 `.console.log`；缓存不足的 `records undetected` 告警只出现在
+控制台，也会使覆盖缺失并阻止下一次调用。开始/结束次数仅从工具日志统计，
+避免控制台镜像导致重复计数。`--sanitizer-cache-size` 指定每核记录缓存 MB，
+默认 100；上述四个 case 的补测使用 256，并在 JSON 中记录实际参数。
 
 需要逐类判断告警时，可追加 `--sanitizer-report-only` 收集完整诊断。
 该选项仍要求工具与正确性 worker 正常结束，JSON 中保留原始告警及检测状态；

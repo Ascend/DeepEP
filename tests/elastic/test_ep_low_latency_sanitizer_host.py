@@ -4,6 +4,7 @@
 """CPU regressions for independent workers and sanitizer admission."""
 
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from unittest.mock import MagicMock
 
 spec = importlib.util.spec_from_file_location("ll_st", Path(__file__).with_name("test_ep_low_latency.py"))
 st = importlib.util.module_from_spec(spec)
@@ -41,6 +43,9 @@ class SanitizerHostTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "correctness"):
             st.validate_args(self.args("--skip-perf-test", "--skip-check"), 16)
         st.validate_args(self.args("--skip-perf-test"), 16)
+        for size in (0, 8193):
+            with self.assertRaisesRegex(ValueError, "sanitizer-cache-size"):
+                st.validate_args(self.args("--skip-perf-test", "--sanitizer-cache-size", str(size)), 16)
 
     def test_workspace_uses_native_unbiased_range(self):
         wire = bytearray(529944)
@@ -137,6 +142,53 @@ class SanitizerHostTest(unittest.TestCase):
         self.assertEqual(evidence["diagnostics_status"], "error")
         self.assertEqual(len(evidence["record_errors"]), 1)
 
+    def test_console_only_loss_prevents_another_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = st.parse_args(["--sanitizer", "racecheck", "--sanitizer-log-dir", directory])
+            args.sanitizer_control_group = SimpleNamespace(all_gather=lambda local, stage: [local])
+            console = Path(directory) / "racecheck_rank_000.console.log"
+            console.write_text("")
+            with patch.dict(os.environ, DEEPEP_ST_SANITIZER_CONSOLE_FILE=str(console)):
+                scope = st.SanitizerRacecheckScope(args, 0)
+            scope.expected = 1
+            scope.logfile.write_text(
+                "[mssanitizer] Start racecheck sanitizer on kernel dispatch_jit\n"
+                "[mssanitizer] Sanitizer finished on kernel dispatch_jit. No error detected.\n"
+            )
+            console.write_text(
+                scope.logfile.read_text() + "[mssanitizer] [warning] 10 records undetected in block 0, "
+                "please use --cache-size=193 to run the operator again.\n"
+            )
+            progress = scope.read_progress()
+            self.assertEqual((progress["started_checks"], progress["completed_checks"]), (1, 1))
+            self.assertEqual(progress["coverage"], "missing")
+            with self.assertRaisesRegex(RuntimeError, "records are unreliable"):
+                scope.wait_analysis()
+
+    def test_console_capture_preserves_stdout_stderr_and_returncode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            console = Path(directory) / "console.log"
+            command = [
+                st.sys.executable,
+                "-c",
+                "import sys; print('stdout', flush=True); print('stderr', file=sys.stderr); sys.exit(7)",
+            ]
+            with patch.object(st.sys, "stdout", new_callable=io.StringIO) as forwarded:
+                self.assertEqual(st.run_sanitizer(command, os.environ.copy(), console), 7)
+                self.assertEqual(forwarded.getvalue(), console.read_text())
+            self.assertEqual(console.read_text().splitlines(), ["stdout", "stderr"])
+
+    def fake_tool(self, run, console=""):
+        def popen(command, env, **kwargs):
+            run(command, env)
+            process = MagicMock()
+            process.__enter__.return_value = process
+            process.stdout = io.StringIO(console)
+            process.wait.return_value = 0
+            return process
+
+        return popen
+
     def test_partial_or_unrelated_checks_are_not_coverage(self):
         for text in (
             "[mssanitizer] initialized",
@@ -178,12 +230,11 @@ class SanitizerHostTest(unittest.TestCase):
                         Path(env["DEEPEP_ST_SANITIZER_SUCCESS_FILE"]).write_text(
                             json.dumps({"rank": 3, "status": "passed"})
                         )
-                    return SimpleNamespace(returncode=0)
 
                 with (
                     patch.dict(os.environ, LOCAL_RANK="3", RANK="3", DEEPEP_EP16_STATIC_TEST_ROOT=""),
                     patch.object(st.shutil, "which", return_value="/cann/bin/mssanitizer"),
-                    patch.object(st.subprocess, "run", side_effect=run),
+                    patch.object(st.subprocess, "Popen", side_effect=self.fake_tool(run)),
                 ):
                     if worker_success:
                         st.launch_sanitizer(args, [])
@@ -206,12 +257,11 @@ class SanitizerHostTest(unittest.TestCase):
                     Path(env["DEEPEP_ST_SANITIZER_SUCCESS_FILE"]).write_text(
                         json.dumps({"rank": 3, "status": "passed"})
                     )
-                    return SimpleNamespace(returncode=0)
 
                 with (
                     patch.dict(os.environ, LOCAL_RANK="3", RANK="3", DEEPEP_EP16_STATIC_TEST_ROOT=""),
                     patch.object(st.shutil, "which", return_value="/cann/bin/mssanitizer"),
-                    patch.object(st.subprocess, "run", side_effect=run),
+                    patch.object(st.subprocess, "Popen", side_effect=self.fake_tool(run)),
                 ):
                     if report_only and complete:
                         st.launch_sanitizer(args, [])
@@ -222,6 +272,49 @@ class SanitizerHostTest(unittest.TestCase):
                 self.assertEqual(evidence["diagnostics_status"], "error")
                 self.assertEqual(evidence["clean_checks"], 0)
                 self.assertEqual(evidence["diagnostics"], ["====== ERROR: illegal write of size 32"])
+
+    def test_report_only_cannot_accept_console_record_loss(self):
+        for report_only in (False, True):
+            with tempfile.TemporaryDirectory() as directory:
+                extra = ["--sanitizer-report-only"] if report_only else []
+                args = self.args(
+                    "--skip-perf-test", "--sanitizer-log-dir", directory, "--sanitizer-cache-size", "256", *extra
+                )
+
+                def run(command, env):
+                    self.assertEqual(command[command.index("--cache-size") + 1], "256")
+                    self.assertEqual(
+                        env["DEEPEP_ST_SANITIZER_CONSOLE_FILE"],
+                        str(Path(directory).resolve() / "memcheck_rank_003.console.log"),
+                    )
+                    Path(command[command.index("--log-file") + 1]).write_text(
+                        "[mssanitizer] Start memcheck sanitizer on kernel dispatch_jit\n"
+                        "[mssanitizer] Sanitizer finished on kernel dispatch_jit. No error detected.\n"
+                    )
+                    Path(env["DEEPEP_ST_SANITIZER_SUCCESS_FILE"]).write_text(
+                        json.dumps({"rank": 3, "status": "passed"})
+                    )
+
+                console = (
+                    "[mssanitizer] Start memcheck sanitizer on kernel dispatch_jit\n"
+                    "[mssanitizer] [warning] 10 records undetected in block 0, "
+                    "please use --cache-size=193 to run the operator again.\n"
+                    "[mssanitizer] Sanitizer finished on kernel dispatch_jit. No error detected.\n"
+                )
+                with (
+                    patch.dict(os.environ, LOCAL_RANK="3", RANK="3", DEEPEP_EP16_STATIC_TEST_ROOT=""),
+                    patch.object(st.shutil, "which", return_value="/cann/bin/mssanitizer"),
+                    patch.object(st.subprocess, "Popen", side_effect=self.fake_tool(run, console)),
+                    patch.object(st.sys, "stdout", new_callable=io.StringIO),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "did not complete target checks"):
+                        st.launch_sanitizer(args, [])
+                evidence = json.loads((Path(directory) / "memcheck_rank_003.json").read_text())
+                self.assertEqual(evidence["coverage"], "missing")
+                self.assertEqual(evidence["diagnostics_status"], "error")
+                self.assertEqual(evidence["sanitizer_cache_size_mb"], 256)
+                self.assertEqual((evidence["started_checks"], evidence["completed_checks"]), (1, 1))
+                self.assertEqual(len(evidence["record_errors"]), 1)
 
 
 if __name__ == "__main__":

@@ -319,6 +319,12 @@ def make_parser():
     parser.add_argument("--sanitizer-log-dir", help="Directory for per-rank msSanitizer logs")
     parser.add_argument("--sanitizer-kernel", default="dispatch_jit")
     parser.add_argument(
+        "--sanitizer-cache-size",
+        type=int,
+        default=100,
+        help="msSanitizer recording buffer per block in MB (1-8192)",
+    )
+    parser.add_argument(
         "--sanitizer-analysis-timeout-secs",
         type=int,
         default=300,
@@ -742,6 +748,8 @@ def validate_args(args, world):
             raise ValueError("Sanitizer requires --skip-perf-test; instrumented durations are not performance results")
         if not 1 <= args.sanitizer_analysis_timeout_secs <= 1800:
             raise ValueError("sanitizer-analysis-timeout-secs must be in [1,1800]")
+        if not 1 <= args.sanitizer_cache_size <= 8192:
+            raise ValueError("sanitizer-cache-size must be in [1,8192]")
     if getattr(args, "smooth", "none") != "none":
         if args.dtype != "bf16" or not args.dispatch_only:
             raise ValueError("Smooth ST requires --dtype bf16 --dispatch-only")
@@ -2526,6 +2534,8 @@ class SanitizerRacecheckScope:
         self.control = args.sanitizer_control_group
         directory = Path(args.sanitizer_log_dir or (Path(args.output_dir) / "sanitizer"))
         self.logfile = directory / f"racecheck_rank_{rank:03d}.log"
+        console = os.environ.get("DEEPEP_ST_SANITIZER_CONSOLE_FILE")
+        self.consolefile = Path(console) if console else None
         evidence = self.read_progress()
         self.expected = evidence["started_checks"]
         if self.expected != evidence["completed_checks"] or evidence["record_errors"]:
@@ -2533,7 +2543,12 @@ class SanitizerRacecheckScope:
 
     def read_progress(self):
         text = self.logfile.read_text(errors="replace") if self.logfile.exists() else ""
-        return sanitizer_log_evidence(text, "racecheck", self.args.sanitizer_kernel)
+        console = (
+            self.consolefile.read_text(errors="replace")
+            if self.consolefile is not None and self.consolefile.exists()
+            else ""
+        )
+        return sanitizer_log_evidence(text, "racecheck", self.args.sanitizer_kernel, console)
 
     def wait_analysis(self):
         started, last_report = time.monotonic(), None
@@ -3183,7 +3198,7 @@ def configure_endpoints(args, environ):
     environ.update(MASTER_ADDR=address, MASTER_PORT=str(port), DEEPEP_SHMEM_ENDPOINT=endpoint)
 
 
-def sanitizer_log_evidence(text, tool, kernel):
+def sanitizer_log_evidence(text, tool, kernel, console_text=""):
     """Require completed target checks and reject warnings even after a clean summary."""
     lines = text.splitlines()
     kernel_pattern = re.compile(r"\b" + re.escape(kernel) + r"\b")
@@ -3191,13 +3206,16 @@ def sanitizer_log_evidence(text, tool, kernel):
     starts = [line for line in selected if f"Start {tool} sanitizer on kernel " in line]
     finishes = [line for line in selected if "Sanitizer finished on kernel " in line]
     clean = [line for line in finishes if "No error detected." in line]
+    # The tool mirrors some log entries to stdout, but emits cache-loss warnings
+    # only there. Merge diagnostics, counting target launches only from the log.
+    lines = list(dict.fromkeys([*lines, *console_text.splitlines()]))
     diagnostics = [
         line
         for line in lines
         if line.startswith(("====== ERROR:", "====== WARNING:"))
         or re.search(
             r"\[mssanitizer\].*(?:ERROR:|\[error\]|See all detected errors above|"
-            r"Parse record failed|exceed the max record buffer size)",
+            r"Parse record failed|exceed the max record buffer size|records? undetected)",
             line,
             re.IGNORECASE,
         )
@@ -3213,7 +3231,8 @@ def sanitizer_log_evidence(text, tool, kernel):
         if "[mssanitizer]" in line
         and re.search(
             r"Parse record failed|Unknown RecordType|exceed the max record buffer size|"
-            r"records? (?:were |was )?discarded|detection result may(?:be| be) unreliable",
+            r"records? (?:were |was )?discarded|records? undetected|"
+            r"detection result may(?:be| be) unreliable",
             line,
             re.IGNORECASE,
         )
@@ -3237,6 +3256,29 @@ def sanitizer_log_evidence(text, tool, kernel):
     )
 
 
+def run_sanitizer(command, environment, consolefile):
+    """Persist each rank's console before forwarding it to the launcher."""
+    with (
+        consolefile.open("w", encoding="utf-8", buffering=1) as console,
+        subprocess.Popen(
+            command,
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        ) as process,
+    ):
+        for line in process.stdout:
+            console.write(line)
+            console.flush()
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        return process.wait()
+
+
 def launch_sanitizer(args, argv):
     """Launch a fresh instrumented worker; tool exit zero alone cannot certify it."""
     executable = shutil.which("mssanitizer")
@@ -3244,12 +3286,13 @@ def launch_sanitizer(args, argv):
         raise RuntimeError("mssanitizer is not on PATH; source the CANN environment")
     if "LOCAL_RANK" not in os.environ:
         raise ValueError("Use torchrun for --sanitizer so each rank has an independent wrapper and log")
-    directory = Path(args.sanitizer_log_dir or (Path(args.output_dir) / "sanitizer"))
+    directory = Path(args.sanitizer_log_dir or (Path(args.output_dir) / "sanitizer")).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     rank = int(os.environ["RANK"])
     logfile = directory / f"{args.sanitizer}_rank_{rank:03d}.log"
+    consolefile = directory / f"{args.sanitizer}_rank_{rank:03d}.console.log"
     success_file = directory / f"worker_{rank:03d}_{args.sanitizer}.completed.json"
-    for path in (logfile, success_file):
+    for path in (logfile, consolefile, success_file):
         if path.exists():
             raise FileExistsError(path)
     command = [
@@ -3262,6 +3305,8 @@ def launch_sanitizer(args, argv):
         str(logfile),
         "--log-level",
         "info",
+        "--cache-size",
+        str(args.sanitizer_cache_size),
         "--",
         sys.executable,
         str(Path(__file__).resolve()),
@@ -3273,12 +3318,15 @@ def launch_sanitizer(args, argv):
         DEEPEP_JIT_SANITIZER="1",
         DEEPEP_ST_SANITIZER_ACTIVE=args.sanitizer,
         DEEPEP_ST_SANITIZER_SUCCESS_FILE=str(success_file),
+        DEEPEP_ST_SANITIZER_CONSOLE_FILE=str(consolefile),
     )
     metadata = dict(
         rank=rank,
         command=command,
         status="running",
         allocator_environment={"PYTORCH_NO_NPU_MEMORY_CACHING": "1"},
+        sanitizer_cache_size_mb=args.sanitizer_cache_size,
+        console_file=str(consolefile),
         test_script_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
     )
     tool_root = Path(executable).resolve().parent.parent
@@ -3305,17 +3353,27 @@ def launch_sanitizer(args, argv):
         }
     evidence = directory / f"{args.sanitizer}_rank_{rank:03d}.json"
     evidence.write_text(json.dumps(metadata, indent=2) + "\n")
-    completed = subprocess.run(command, env=environment)
-    metadata.update(returncode=completed.returncode, status="finished", log_exists=logfile.exists())
+    returncode = run_sanitizer(command, environment, consolefile)
+    metadata.update(
+        returncode=returncode,
+        status="finished",
+        log_exists=logfile.exists(),
+        console_sha256=hashlib.sha256(consolefile.read_bytes()).hexdigest(),
+    )
     worker_success = json.loads(success_file.read_text()) if success_file.exists() else None
     metadata["worker_success"] = worker_success
     if logfile.exists():
         metadata.update(
-            sanitizer_log_evidence(logfile.read_text(errors="replace"), args.sanitizer, args.sanitizer_kernel)
+            sanitizer_log_evidence(
+                logfile.read_text(errors="replace"),
+                args.sanitizer,
+                args.sanitizer_kernel,
+                consolefile.read_text(errors="replace"),
+            )
         )
     evidence.write_text(json.dumps(metadata, indent=2) + "\n")
-    if completed.returncode:
-        raise SystemExit(completed.returncode)
+    if returncode:
+        raise SystemExit(returncode)
     if not logfile.exists() or not logfile.stat().st_size:
         raise RuntimeError(f"msSanitizer produced no diagnostics: {logfile}")
     if metadata["coverage"] != "confirmed":
