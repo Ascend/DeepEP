@@ -40,7 +40,8 @@ def test_no_group_does_not_read_inputs():
 @pytest.mark.parametrize(
     "b,capacity", [(0, 16), (1, 16), (7, 16), (10, 16), (32, 32), (10, 80), (448, 512), (512, 512)]
 )
-def test_ep16_dispatch_without_pair8_for_every_shape(monkeypatch, h, e, k, smooth, capturing, b, capacity):
+def test_ep16_dispatch_for_every_shape(monkeypatch, h, e, k, smooth, capturing, b, capacity):
+
     device = SimpleNamespace(type="npu", index=0)
     caller = SimpleNamespace(device=0, npu_stream=1)
     comm = SimpleNamespace(device=0, npu_stream=2)
@@ -112,13 +113,14 @@ def test_ep16_dispatch_without_pair8_for_every_shape(monkeypatch, h, e, k, smoot
         capacity,
         True,
         False,
-        {"capacity_rows": output_rows, "pair8": False},
+        {"capacity_rows": output_rows},
         table,
     )
     handle, tensors = result[3], launches[0]
     assert "pair8_plan" not in tensors
     assert not hasattr(handle, "pair8_plan")
     assert not hasattr(handle, "_put_route_tag")
+
     assert handle.num_tokens_per_rank is tensors["num_tokens_per_rank"]
     assert handle.num_tokens_per_rank.shape == (16,)
     assert handle.num_tokens_per_rank.dtype == "torch.int32"

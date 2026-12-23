@@ -376,7 +376,7 @@ def main(argv=None):
     deep_ep = runpy.run_path(str(elastic_dir / "test_dispatch.py"))["_import_installed_deep_ep"]()
     from deep_ep._native import require_native
     native = require_native("Combine benchmark")
-    args.handle_format = "put1-dispatch"
+    args.handle_format = "ep16-triples" if world == 16 else "put1-dispatch"
     options = dict(vars(args), output=str(args.output), cases=[(h, e, bs, sizes) for h, e, _, bs, sizes in cases])
     peer_options = [None] * world
     dist.all_gather_object(peer_options, options)
@@ -444,12 +444,8 @@ def main(argv=None):
             prefix = handle.send_counts.tolist()
             rows = prefix[-1]
 
-            pair8 = world == 16
-            put_tag = native.low_latency_pair8_tag if pair8 else native.low_latency_put_route_tag
-            args.handle_format = "pair8-dispatch" if pair8 else "put1-dispatch"
-
             def check_dispatch():
-                if getattr(handle, "_put_route_tag", None) != put_tag:
+                if world != 16 and getattr(handle, "_put_route_tag", None) != native.low_latency_put_route_tag:
                     raise ValueError("Expected a matching native handle from the installed Dispatch")
                 if not handle.is_low_latency or prefix != reference.expected_send_counts(entries, world):
                     raise AssertionError("Dispatch receive prefix differs from the input routes")

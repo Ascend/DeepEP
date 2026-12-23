@@ -192,11 +192,14 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     // A null communicator selects MPI_COMM_WORLD. The SHMEM MPI plugin owns
     // MPI_Init/Finalize when the application has not initialized MPI itself.
     attr.comm_args = mpi ? nullptr : &uid;
-    const bool ep16_pair8_urma = !udma && !megamoe && size == 16 && bytes == (8ULL << 30);
+    const bool ep16_combine = !udma && !megamoe && size == 16 && bytes == (8ULL << 30);
     attr.option_attr.data_op_engine_type =
-        (udma || ep16_pair8_urma) ? static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA)
+        (udma || ep16_combine) ? static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA)
                                   : ACLSHMEM_DATA_OP_MTE;
 #ifdef DEEPEP_LL_RDMA
+    if (ep16_combine && ll_rdma_)
+        attr.option_attr.data_op_engine_type = static_cast<data_op_engine_type_t>(
+            ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA | ACLSHMEM_DATA_OP_ROCE);
     if (cross_host_roce)
         attr.option_attr.data_op_engine_type =
             static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE);
@@ -208,12 +211,11 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     attr.option_attr.shm_create_timeout = timeout;
     attr.option_attr.control_operation_timeout = timeout;
     using SetPeerQpMasks = int (*)(const uint64_t*, uint32_t);
-    auto set_masks = (udma || ep16_pair8_urma)
-                         ? reinterpret_cast<SetPeerQpMasks>(dlsym(RTLD_DEFAULT, "aclshmemx_set_udma_peer_qp_masks"))
-                         : nullptr;
+    auto set_masks = udma ? reinterpret_cast<SetPeerQpMasks>(dlsym(RTLD_DEFAULT, "aclshmemx_set_udma_peer_qp_masks"))
+                          : nullptr;
     // Preserve option_attr.version from attr{}: the SDK uses it to recognize
     // the appended runtime_config layout.
-    if (udma || ep16_pair8_urma) attr.runtime_config.udma_shared_jetty = ACLSHMEM_CONFIG_ENABLED;
+    if (udma || ep16_combine) attr.runtime_config.udma_shared_jetty = ACLSHMEM_CONFIG_ENABLED;
     // A failed initialization can leave SDK state behind. Keep the process
     // reserved until a new process is launched; do not finalize foreign state.
     occupied = true;
@@ -223,29 +225,16 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
 #ifdef DEEPEP_LL_RDMA
         if (cross_host_roce) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, ll_rdma_qps_), "ROCE QP configuration");
 #endif
-        if (ep16_pair8_urma) {
-            // Dispatch uses Sender QPs 0..7 and Relay QPs 8..23. Same-zone
-            // peers expose all 24 QPs; the paired endpoint reserves 0..11.
-            // Serialized Pair8 Combine reuses QPs 0..7.
+        if (ep16_combine) {
+            // EP16 Dispatch and Combine share the 24-QP layout for the
+            // same-device URMA transport. Each physical SQ has one writer.
             constexpr uint32_t kEp16QpCount = 24U;
-            constexpr uint64_t kSenderQpMask = (1ULL << 12U) - 1ULL;
-            constexpr uint64_t kRelayQpMask = kSenderQpMask << 12U;
-            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, kEp16QpCount),
-                  "aclshmemx_set_qp_num(EP16 Pair8/Dispatch URMA)");
-            if (set_masks) {
-                std::vector<uint64_t> masks(size, 0ULL);
-                for (int peer = 0; peer < size; ++peer) {
-                    if (peer == rank) continue;
-                    const uint64_t combine_mask = ((rank >> 2) == (peer >> 2)) ? 1ULL : 0xffULL;
-                    const bool same_zone = ((rank ^ peer) & 8) == 0;
-                    const bool paired_relay = peer == (rank ^ 8);
-                    masks[peer] = combine_mask | (same_zone || paired_relay ? kSenderQpMask : 0ULL) |
-                                  (same_zone ? kRelayQpMask : 0ULL);
-                }
-                check(set_masks(masks.data(), masks.size()),
-                      "aclshmemx_set_udma_peer_qp_masks(EP16 Pair8/Dispatch URMA)");
-                sparse_qp_enabled_ = true;
+            if (ll_rdma_) {
+                check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, 5U),
+                      "EP16 Combine RoCE QPs");
             }
+            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, kEp16QpCount),
+                  "aclshmemx_set_qp_num(EP16 URMA)");
         }
         if (megamoe_roce_) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, options.roce_qps), "MegaMoE RoCE QPs");
         if (options.dedicated_peer_qp) {
@@ -298,7 +287,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
             runtime_started = true;
             // Peer-table aggregate packets require physical 512B boundaries.
             init_trace(rank, "workspace allocation enter");
-            workspace_ = (udma || ll_rdma_ || megamoe_roce_ || ep16_pair8_urma) ? aclshmem_align(512U, allocation_bytes)
+            workspace_ = (udma || ll_rdma_ || megamoe_roce_ || ep16_combine) ? aclshmem_align(512U, allocation_bytes)
                                                                                 : aclshmem_malloc(allocation_bytes);
             init_trace(rank, "workspace allocation return");
         }

@@ -712,6 +712,11 @@ class ElasticBuffer:
                     "comm_args": runtime.low_latency_comm_args,
                     "tiling": self._upload_low_latency(tiling, x.device),
                 }
+                if runtime.ll_backend == "rdma" and runtime.world_size == 16:
+                    # EP16 Combine consumes the original source routes for the
+                    # relay contribution. Reuse the existing handle tensor.
+                    tensors["raw_ids"] = handle.topk_idx
+                    tensors["num_tokens_per_rank"] = handle.num_tokens_per_rank
                 retained = tuple(tensors.values())
                 for value in retained:
                     if not isinstance(value, torch.Tensor):

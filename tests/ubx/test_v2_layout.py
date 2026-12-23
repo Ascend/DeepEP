@@ -93,12 +93,29 @@ std::vector<uint64_t> dispatch() {
 #include <vector>
 #include "ubx/v2.hpp"
 #include "ubx/kernels/combine_layout.h"
-#include "ubx/kernels/combine_pair8_layout.h"
+#include "ubx/kernels/combine_ep16_layout.h"
 #include "ubx/kernels/combine_return_schedule.h"
 #include "ubx/kernels/ep_memory_server_dedup_combine_tiling.h"
 std::vector<uint64_t> dispatch();
 std::vector<uint64_t> combine();
+
+template <unsigned H>
+void check_ep16_row() {
+    using namespace UbxCombine::Ep16::Layout;
+    using R = RowLayout<H>;
+    static_assert(R::payload * R::tiles == H * 2 && R::payload % 32 == 0);
+    static_assert(R::packedBytes % 128 == 0 && R::packedBytes <= R::width * 2);
+    static_assert(R::rawFrames - R::minFrames <= 5 && R::rawFrames * 504 >= R::payload);
+    static_assert(R::tail % 32 == 0 && R::tail < 480);
+    if constexpr (H == 3840 || H == 4096 || H == 3584) {
+        static_assert(R::payload % 512 == 0 && R::elements == R::width && R::tiles == 1);
+        static_assert(R::frames == (H == 3840 ? 16 : H == 4096 ? 18 : 15));
+    }
+    if constexpr (H < 8192) check_ep16_row<H + 32>();
+}
+
 int main() {
+    check_ep16_row<32>();
     assert(dispatch() == combine());
     const unsigned maxUb = UbxCombine::kEpServerDedupCombineMaxUbBytes;
     assert(deepep::ubx::combine_ub_bytes(256 * 1024) == maxUb);
@@ -124,7 +141,7 @@ int main() {
     for (unsigned budgetKiB : {200U, 216U, 240U}) {
         const unsigned ub = deepep::ubx::combine_ub_bytes(budgetKiB * 1024);
         assert(ub == budgetKiB * 1024);
-        using namespace UbxCombine::Pair8Layout;
+        using namespace UbxCombine::Ep16::Layout;
         for (unsigned h = 32; h <= 8192; h += 32) {
             const auto width = TileWidth(h);
             assert(width % 256U == 0 && width <= maxTile && width * Tiles(h) >= h);

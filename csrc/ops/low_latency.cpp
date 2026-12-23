@@ -200,8 +200,6 @@ void bind_low_latency(py::module_& module)
 {
     if (deepep_ll_core_protocol_version() != deep_ep::kLlCoreProtocolVersion)
         throw std::runtime_error("LL Host/device core protocol mismatch; rebuild and reinstall the complete wheel");
-    module.attr("low_latency_pair8_fixed_pitch") = true;
-    module.attr("low_latency_pair8_tag") = deep_ep::kPair8HandleTag;
     module.attr("low_latency_put_route_tag") = deep_ep::kEpServerDedupPutRouteTag;
     module.attr("low_latency_core_protocol") = deep_ep::kLlCoreProtocolVersion;
     module.attr("low_latency_roce_qps_per_peer") = 0;  // actual active physical cores
@@ -328,7 +326,6 @@ void bind_low_latency(py::module_& module)
             try {
                 auto plan = layout(p, b, h, k, e, mode);
                 py::dict result;
-                result["pair8"] = false;
                 result["capacity_rows"] = plan.capacityRows;
                 // Smooth INT8 emits one FP32 scale per expanded row; the legacy
                 // per-128 packing only applies to prequantized FP8.
@@ -593,10 +590,10 @@ void bind_low_latency(py::module_& module)
                                          const std::string& dtype, uintptr_t stream_address) {
         if (session.combine_only()) throw std::invalid_argument("LL requires a dense-channel Session");
         ubx::PutLaunchPlan put_plan{};
-        const bool pair8 = session.ll_rdma() && session.world() == 16;
-        const int pitch = pair8 ? capacity : b;
+        const bool ep16 = session.ll_rdma() && session.world() == 16;
+        const int pitch = ep16 ? capacity : b;
         if (!stream_address || session.capacity() != deep_ep::kEpServerDedupPeerBytes ||
-            (dtype != "bfloat16" && dtype != "float16") || b < 0 || (!pair8 && !b) || capacity < b) {
+            (dtype != "bfloat16" && dtype != "float16") || b < 0 || (!ep16 && !b) || capacity < b) {
             throw std::invalid_argument("Invalid LL combine dtype, shape, workspace or stream");
         }
         const auto input_shape = tensors["input"].attr("shape").cast<Shape>();
@@ -640,12 +637,12 @@ void bind_low_latency(py::module_& module)
         args.destinationIndex = get("destination_index", {c, 3}, "int32");
         args.sendCounts = get("send_counts", {e}, "int32");
         args.yOut = get("output", {b, h}, dtype.c_str());
+        args.expertScales = get("source_weights", {capacity, k}, "float32");
         uint8_t* lengths = nullptr;
-        if (pair8) {
-            args.relayReadIndex = get("pair8_plan", {2, capacity, 16}, "int32");
+        if (ep16) {
+            args.relayReadIndex = get("raw_ids", {b, k}, "int64");
             lengths = get("num_tokens_per_rank", {16}, "int32");
         } else {
-            args.expertScales = get("source_weights", {capacity, k}, "float32");
             args.tokenType = get("token_type", {c}, "int32");
             args.relayReadIndex = get("relay_read_index", {c, k, 2}, "int32");
             args.sourceMask = get("source_mask", {capacity}, "int32");

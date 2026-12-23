@@ -19,7 +19,6 @@ from ._store import StoreGroup
 from ._backend_lock import LOCK as _LOCK
 
 _OWNER = None
-_PAIR8_ROUTE_TAG = 0x50325831
 _PUT_ROUTE_TAG = 0x50555431  # Dispatch FIRST_HOP wire tag PUT1
 
 
@@ -227,19 +226,6 @@ class Runtime:
                     + 64 * int(profile is not None and profile.peer_access_check)
                     # Bit 5 distinguishes LL RDMA from MegaMoE. Keep each protocol's existing wire value.
                     + 128 * int(self.use_roce or has_put_route)
-                    + 256
-                    * int(
-                        self.ll_backend == "rdma"
-                        and size == 16
-                        and getattr(native, "low_latency_pair8_tag", None) == _PAIR8_ROUTE_TAG
-                    )
-                    # PR101 peers use a shape-dependent mailbox pitch.
-                    + 512
-                    * int(
-                        self.ll_backend == "rdma"
-                        and size == 16
-                        and getattr(native, "low_latency_pair8_fixed_pitch", False)
-                    )
                     + ((int(getattr(native, "megamoe_combine_qps", 0)) << 8) if self.use_roce else 0)
                 )
                 if store_group:

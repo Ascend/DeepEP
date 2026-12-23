@@ -291,7 +291,7 @@ int main(int argc, char** argv)
         assert(session.capacity() == (2 << 20));
         session.close();
         assert(frees == 1 && finalized == 1 && !deepep::Session::busy());
-    } else if (mode == "ep16-pair8-urma") {
+    } else if (mode == "ep16-urma") {
         expected_world = 16;
         expected_qp_count = 24U;
         const uint64_t logical_bytes = 8ULL << 30;
