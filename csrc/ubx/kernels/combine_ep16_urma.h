@@ -39,12 +39,6 @@ __aicore__ inline constexpr uint32_t HelperSender(uint32_t core)
 {
     return core == 9U ? 6U : core - 42U;
 }
-__aicore__ inline constexpr uint32_t HelperWaveMask(uint32_t owner)
-{
-    // Keep D0 on the SQ owner when the shorter relay prefix leaves it
-    // enough encoding capacity. Never delegate an offloaded NIC bucket.
-    return owner < 3U ? 0xfeU : 0xffU;
-}
 // Two writers per Clos peer split both offloaded DIRECT waves.
 __aicore__ inline bool IsRoceWriter(uint32_t core)
 {
@@ -1067,8 +1061,11 @@ private:
         PostDirect<Second, false>(expert, peer, qp, sender, head[b], count[b]);
         DrainRoce(peer, qp);
     }
-    static constexpr uint32_t kDirectMapUb = kSkewUb + kCodecSlots * kCodecSlotBytes;
-    static_assert(kDirectMapUb + kNicMapBytes <= kUbBytes - 512U);
+    // Refill raw rows after encoding. Only packet reuse depends on the MTE3 write.
+    static constexpr uint32_t kReadSlots = 6U;
+    static constexpr uint32_t kRawInputUb = kSkewUb + kCodecSlots * WaveCodec::scratch;
+    static constexpr uint32_t kDirectMapUb = kRawInputUb + kReadSlots * kRowBytes;
+    static_assert(kDirectMapUb + kNicMapBytes + kLine + kWaveTokens * kLine <= kFinalInputsEnd);
     static constexpr uint64_t kJoined = kExpertStageOffset + 2ULL * kExpertStageBankBytes;
     static constexpr uint32_t kJoinedRows = 7U * kWaveTokens;
     // A fixed plane pitch separates generations even across hidden changes.
@@ -1088,7 +1085,6 @@ private:
     {
         return kJoined + plane * kJoinedPlaneBytes + uint64_t(w * kJoinedRows + row) * WaveCodec::wireBytes;
     }
-    static_assert(kDirectMapUb + kNicMapBytes + kLine + kWaveTokens * kLine <= kUbBytes - 512U);
     // Private producer/owner lines in the gap after the four format planes.
     static constexpr uint64_t kFmDone = kControlOffset + 416U * 1024U;
     static_assert(kNicControl + 2U * 2U * kNicWriters * kNicControlBytes <= kFmDone);
@@ -1115,30 +1111,33 @@ private:
     {
         GlobalTensor<uint16_t> expert;
         expert.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertBase_));
-        for (uint32_t i = 0U; i <= n; ++i) {
-            if (i < n) {
-                const auto slot = i % kCodecSlots;
-                const auto ev = static_cast<event_t>(slot);
-                auto raw = ub_[kSkewUb + slot * kCodecSlotBytes];
-                if (i >= kCodecSlots) {
-                    WaitFlag<HardEvent::MTE3_MTE2>(ev);
-                }
-                ReadExpert(raw.ReinterpretCast<uint16_t>(), expert, rows[i] >> 12U);
-                Fence<HardEvent::MTE2_V>(ev);
-                auto* in = reinterpret_cast<__ubuf__ uint8_t*>(raw.GetPhyAddr());
-                WaveCodec::Encode<true>(in, in + kRowBytes, reinterpret_cast<__ubuf__ uint32_t*>(status) + 8U * i);
-                SetFlag<HardEvent::V_MTE3>(ev);
+        for (uint32_t i = 0; i < kReadSlots && i < n; ++i) {
+            auto raw = ub_[kRawInputUb + i * kRowBytes];
+            ReadExpert(raw.ReinterpretCast<uint16_t>(), expert, rows[i] >> 12U);
+            SetFlag<HardEvent::MTE2_V>(static_cast<event_t>(i));
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t inputSlot = i % kReadSlots;
+            const uint32_t packetSlot = i % kCodecSlots;
+            const auto inputEvent = static_cast<event_t>(inputSlot);
+            const auto packetEvent = static_cast<event_t>(packetSlot);
+            auto raw = ub_[kRawInputUb + inputSlot * kRowBytes];
+            auto packet = ub_[kSkewUb + packetSlot * WaveCodec::scratch];
+            auto gm = Gm<uint8_t>(src + uint64_t(i) * WaveCodec::wireBytes, false);
+            WaitFlag<HardEvent::MTE2_V>(inputEvent);
+            if (i >= kCodecSlots) WaitFlag<HardEvent::MTE3_V>(packetEvent);
+            WaveCodec::Encode<true>(reinterpret_cast<__ubuf__ uint8_t*>(raw.GetPhyAddr()),
+                                    reinterpret_cast<__ubuf__ uint8_t*>(packet.GetPhyAddr()),
+                                    reinterpret_cast<__ubuf__ uint32_t*>(status) + 8U * i);
+            const uint32_t next = i + kReadSlots;
+            if (next < n) {
+                Fence<HardEvent::V_MTE2>(inputEvent);
+                ReadExpert(raw.ReinterpretCast<uint16_t>(), expert, rows[next] >> 12U);
+                SetFlag<HardEvent::MTE2_V>(inputEvent);
             }
-            if (i == 0U) continue;
-            const uint32_t j = i - 1U;
-            const auto slot = j % kCodecSlots;
-            const auto ev = static_cast<event_t>(slot);
-            auto raw = ub_[kSkewUb + slot * kCodecSlotBytes];
-            auto packet = raw[kRowBytes];
-            auto gm = Gm<uint8_t>(src + uint64_t(j) * WaveCodec::wireBytes, true);
-            WaitFlag<HardEvent::V_MTE3>(ev);
+            Fence<HardEvent::V_MTE3>(packetEvent);
             DataCopy(gm, packet, WaveCodec::wireBytes);
-            if (j + kCodecSlots < n) SetFlag<HardEvent::MTE3_MTE2>(ev);
+            if (i + kCodecSlots < n) SetFlag<HardEvent::MTE3_V>(packetEvent);
         }
     }
 
@@ -1148,7 +1147,7 @@ private:
         WaitFlag<HardEvent::V_S>(EVENT_ID6);
         auto sizes = ub_[kSizesUb].ReinterpretCast<uint32_t>();
         auto* rows = reinterpret_cast<__ubuf__ const uint32_t*>(ub_[kMatchedUb].GetPhyAddr());
-        uint32_t todo = HelperWaveMask(owner) & ((1U << waves_) - 1U);
+        uint32_t todo = (1U << waves_) - 1U;
         const uint32_t peer = PeerForSender(owner);
         // Match the sender even if an oversized NIC bucket stays on URMA.
         const bool first = OffloadFirst(peer, sizes.GetValue(kFirstNic) >> 16U);
@@ -1175,7 +1174,7 @@ private:
         }
     }
 
-    template <bool Relay, bool Helper = false>
+    template <bool Relay>
     __aicore__ inline void SendJoined(WaveQueue& queue, __ubuf__ const uint32_t* rows, uint32_t n, uint32_t w)
     {
         const uint32_t plane = bank_ + (Relay ? 2U : 0U);
@@ -1187,18 +1186,19 @@ private:
         auto* words = reinterpret_cast<__ubuf__ uint32_t*>(map.GetPhyAddr()) + 8U;
         auto* status = reinterpret_cast<__ubuf__ uint16_t*>(ub_[kDirectMapUb + kNicMapBytes + kLine].GetPhyAddr());
         uint64_t mask = 0;
-        if constexpr (Helper) {
+        if constexpr (Relay) {
+            EncodeRows(rows, n, src, status);
+        } else {
+            // Each native DIRECT wave, including wave zero, has a dedicated producer.
             auto ticket = ub_[kDirectMapUb + kNicMapBytes].ReinterpretCast<uint64_t>();
             do {
                 ReadGm(ticket, ProducerDone(core_, w), kLine);
             } while (ticket.GetValue(0U) != epoch_);
             mask = ticket.GetValue(1U);
-        } else {
-            EncodeRows(rows, n, src, status);
         }
         Duplicate(map.ReinterpretCast<uint32_t>()[8U], 0U, 16U);
         PipeBarrier<PIPE_V>();
-        asc_vf_call<MarkJoinedRows<Helper>>(dim3(32), rows, status, words, n, epoch_, mask);
+        asc_vf_call<MarkJoinedRows<!Relay>>(dim3(32), rows, status, words, n, epoch_, mask);
         Fence<HardEvent::V_MTE3>(EVENT_ID6);
         const uint64_t remote =
             NicMapOffset(plane, w, core_ < 3U ? core_ : rank_) + (core_ < 3U ? 4U * kNicMapBytes : 0U);
@@ -1233,14 +1233,10 @@ private:
             const uint32_t b = 2U * w + 1U;
             const uint32_t n = count[b];
             const bool staged = pack && stage + n <= kStageRingRows;
-            const bool encodable = staged && n && n <= kWaveTokens;
-            const bool helper = encodable && ((HelperWaveMask(core_) >> w) & 1U);
-            if (staged && !helper) stage += n;
-            if (helper)
-                SendJoined<false, true>(queue, rows + head[b], n, w);
-            else if (encodable)
+            if (staged && n && n <= kWaveTokens) {
                 SendJoined<false>(queue, rows + head[b], n, w);
-            else {
+            } else {
+                if (staged) stage += n;
                 queue.Experts(rows + head[b], n, expertBase_, DirectOffset(bank_, 0U, 0U), epoch,
                               WaveDirectOffset(bank_, rank_, w));
             }
@@ -1546,20 +1542,25 @@ private:
         Fence<HardEvent::V_S>(EVENT_ID6);
     }
     template <bool Partial>
-    __aicore__ inline uint64_t LocalOrInbox(uint64_t inbox, uint32_t tok, uint32_t k)
+    __aicore__ inline GlobalTensor<uint16_t> LocalOrInbox(uint64_t inbox, uint32_t tok, uint32_t k)
     {
         if (!Partial || PackRelay(tok / kWaveTokens)) {
             const uint32_t halfId = (tok >> 5U) & 1U;
             const uint32_t hi = ub_[kReducerMarkerUb].GetValue(8U + halfId);
             const uint32_t lo = ub_[kReducerMarkerUb].GetValue(16U + halfId * 8U + k);
             const uint32_t key = lo | (((hi >> k) & 1U) << 8U);
-            if (key) return base_ + JoinedOffset(bank_ + (Partial ? 2U : 0U), tok / kWaveTokens, key - 1U);
+            if (key) {
+                const auto addr = base_ + JoinedOffset(bank_ + (Partial ? 2U : 0U), tok / kWaveTokens, key - 1U);
+                return Gm<uint16_t>(addr);
+            }
         }
-        if (!useLocalIndex_) return inbox;
+        if (!useLocalIndex_) return Gm<uint16_t>(inbox);
         auto index = ub_[kSelfRowsUb].ReinterpretCast<uint16_t>();
         const uint32_t pos = (Partial ? 0U : kPlaneRows) + (tok / kReducers) * kSlots + k;
         const uint32_t row = index.GetValue(pos);
-        return row ? expertBase_ + uint64_t(row - 1U) * Row::bytes : inbox;
+        // Only the caller's read-only expert tensor can use the normal cache policy.
+        if (row) return Gm<uint16_t>(expertBase_ + uint64_t(row - 1U) * Row::bytes, false);
+        return Gm<uint16_t>(inbox);
     }
     template <bool partial = false>
     __aicore__ inline uint32_t IssueFinalInputs(uint32_t tok, uint32_t masks, uint32_t offset)
@@ -1573,11 +1574,10 @@ private:
         for (uint32_t pending = directMask; pending; pending &= pending - 1U) {
             const uint32_t k = __builtin_ctz(pending);
             const uint64_t row = partial ? RelayOffset(bank_, tok, k) : DirectOffset(bank_, tok, k);
-            uint64_t addr = base_ + row;
-            addr = LocalOrInbox<partial>(addr, tok, k);
+            auto src = LocalOrInbox<partial>(base_ + row, tok, k);
             constexpr uint32_t saved = WaveCodec::compress ? Row::elements - WaveCodec::wireBytes / 2U : 0U;
             const uint32_t count = Row::elements - ((directPacked >> k) & 1U) * saved;
-            DataCopy(inputs[k * kHidden], Gm<uint16_t>(addr), count);
+            DataCopy(inputs[k * kHidden], src, count);
         }
         if constexpr (!partial) {
             const uint32_t bank = offset == kFinalInputsUb ? 0U : 1U;
@@ -1661,7 +1661,7 @@ private:
         WaitFlag<HardEvent::V_S>(event);
         const bool packed = WaveCodec::Fits(packet.ReinterpretCast<uint32_t>().GetValue(WaveCodec::body / 4U - 1U));
         const uint64_t dst = StageOffset(bank_, 0U) + SubtotalOffset(tok, packed);
-        auto stage = Gm<uint8_t>(base_ + dst, true);
+        auto stage = Gm<uint8_t>(base_ + dst, false);
         WaitFlag<HardEvent::V_MTE3>(event);
         if (packed)
             DataCopy(stage, packet, WaveCodec::wireBytes);
