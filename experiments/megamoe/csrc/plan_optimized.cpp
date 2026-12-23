@@ -13,7 +13,7 @@
 #include "check.hpp"
 #include "kernels/mega_moe/quantized/mega_moe_optimized_tiling.hpp"
 #include "kernels/mega_moe/quantized/common/aiv1_async_events.hpp"
-#include "kernels/mega_moe/quantized/common/ll_window_layout.hpp"
+#include "kernels/mega_moe/quantized/common/mega_moe_window_layout.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_aiv1_ub_layout.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_schedule_policy.hpp"
@@ -85,9 +85,8 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
                           is_a8w4 ? optimized::GROUPED_MATMUL_MODE_A8W4 : optimized::GROUPED_MATMUL_MODE_GENERAL;
     t.topoType = optimized::TOPO_TYPE_MTE;
     t.sharedExpertNum = shared_experts;
-    t.llChannels = ll_channels;
-    t.nativeLl = ll_channels != 0;
-    t.earlyReduce = t.peerPutMode = t.nativeLl;
+    t.peerChannels = ll_channels;
+    t.panelPipeline = ll_channels != 0;
     t.topkWeightsPrefetch = route_weight_before_quant ? 1 : 0;
     t.actMode = static_cast<uint8_t>(optimized::MegaMoeActMode::SWIGLU);
     t.actSubMode = static_cast<uint8_t>(optimized::MegaMoeActSubMode::DEFAULT);
@@ -95,11 +94,11 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     t.activationBeta = 1.0F;
     t.dispatchRanksPerNode = ranks_per_node;
     t.variableTokenCounts = variable_token_counts ? 1U : 0U;
-    if (t.nativeLl) {
+    if (t.panelPipeline) {
         // Native projections read registered rows directly, with separate
         // scale and route-weight streams. Do not budget legacy metadata or
         // apply the ordinary Wave's packed-prefix and UB constraints here.
-        using NativeWave::Window;
+        using MegaMoePanel::Window;
         TORCH_CHECK(platform.aic == 32 && platform.aiv == 64 && platform.block_dim == 32,
                     "LL requires 32 AIC and 64 AIV");
         const uint32_t inner = hidden_dim / 2U;
@@ -144,8 +143,8 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
 int64_t OptimizedBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
                             bool is_a4w4, bool ll, bool preweighted)
 {
-    if (ll) return NativeWave::Window::bytes(hidden, topk);
-    const uint32_t weight_count = is_a4w4 || preweighted ? static_cast<uint32_t>(topk) : 0U;
+    if (ll) return MegaMoePanel::Window::bytes(hidden, topk);
+    const uint32_t weight_count = preweighted ? static_cast<uint32_t>(topk) : 0U;
     const optimized::PeermemSizeParams params{tokens, topk, hidden, experts, world, 2, is_a4w4 ? 2U : 1U, weight_count};
     return AlignUp<int64_t>(optimized::EXCEPTION_DUMP_REGION_SIZE + optimized::CalcPeermemLeastSize(params),
                             2LL << 20);
@@ -160,15 +159,15 @@ std::map<std::string, int64_t> Plan::flash_schedule() const
                           AlignUp(t.moeExpertPerRank * 4U, 32U);
     // Native LL reserves [132,164) KiB for the payload ring, peer
     // addresses, count prefix and panel directory on each pulling AIV.
-    const auto dispatch = t.nativeLl ? (32U << 10)
+    const auto dispatch = t.panelPipeline ? (32U << 10)
                                      : metadata + c.routeItemsPerBatch * 4U + c.bufferCount * (c.copyBufferBytes + 32U);
-    const auto remote = t.nativeLl && t.epWorldSize > 8U ? t.epWorldSize - 8U : 0U;
-    return {{"uses_ll", t.nativeLl}, {"ctp_planes", remote ? 2 : 0},
+    const auto remote = t.panelPipeline && t.epWorldSize > 8U ? t.epWorldSize - 8U : 0U;
+    return {{"uses_ll", t.panelPipeline}, {"ctp_planes", remote ? 2 : 0},
             {"ctp_owners", std::min(remote, 24U) + std::min(remote, 8U)},
             {"a4_mte_schedule", t.a4Schedule}, {"wave_groups", t.mGroupsPerWave}, {"dispatch_slots", c.bufferCount},
             {"row_bytes", c.copyBufferBytes}, {"dispatch_ub_bytes", dispatch},
             {"ub_capacity_bytes", platform_.ub},
-            {"combine_banks", 1 + t.earlyReduce},
+            {"combine_banks", 1 + t.panelPipeline},
             {"combine_bank_bytes", int64_t(t.numMaxTokensPerRank) * t.topK * t.h * 2},
             {"routed_bits", is_a4w4_ ? 4 : 8}};
 }
@@ -176,7 +175,7 @@ std::map<std::string, int64_t> Plan::flash_schedule() const
 void Plan::enable_compute_replay()
 {
     TORCH_CHECK(!urma_plan_, "Compute replay is not supported on URMA plans");
-    TORCH_CHECK(!optimized_tiling_ || !optimized_tiling_->earlyReduce, "Early reduction requires live dispatch");
+    TORCH_CHECK(!optimized_tiling_ || !optimized_tiling_->panelPipeline, "Early reduction requires live dispatch");
     TORCH_CHECK(optimized_available() && tiling_.groupedMatmulMode == optimized::GROUPED_MATMUL_MODE_A8W4 &&
                     tiling_.sharedExpertNum == 0,
                 "Compute replay requires the optimized W4A8 kernel with no shared experts");

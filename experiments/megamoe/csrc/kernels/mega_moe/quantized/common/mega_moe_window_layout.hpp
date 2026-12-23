@@ -2,7 +2,7 @@
 #pragma once
 #include <cstdint>
 
-namespace NativeWave {
+namespace MegaMoePanel {
 #if defined(__CCE_AICORE__) || defined(__NPU_DEVICE__)
 #define MEGAMOE_WINDOW_FN __host__ __aicore__ static constexpr
 #else
@@ -14,6 +14,8 @@ struct Window {
     // Fixed storage bounds. The number of ranks and the expert pitch come
     // from the plan; output assignment still uses both AIVs on 32 cores.
     static constexpr uint32_t Peers = 64;
+    static constexpr uint32_t MatrixCores = 32;
+    static constexpr uint32_t VectorCores = 2 * MatrixCores;
     static constexpr uint32_t MaxExperts = 1024;
     static constexpr uint32_t MaxLocal = 128;
     static constexpr uint32_t MaxWidth = 8192;
@@ -24,9 +26,15 @@ struct Window {
     static constexpr uint32_t Records = Directory + 2 * CountPage;
     static constexpr uint32_t RecordPage = RoutePitch * MaxExperts;
     static constexpr uint32_t Input = 24 << 20;
+    // One 64-bit ticket per (source, expert) for a short launch. Keep both
+    // generations in the gap after the panel counters, outside the row lists.
+    static constexpr uint32_t HeadPage = MaxExperts * sizeof(uint64_t);
+    static constexpr uint32_t Heads = Input - 2 * HeadPage;
     static constexpr uint32_t Ready = 34 << 20;
     static constexpr uint32_t Statistics = 35 << 20;
     static constexpr uint32_t Results = 38 << 20;
+
+    MEGAMOE_WINDOW_FN bool singleOwner(uint32_t bs) { return bs <= VectorCores; }
 
     MEGAMOE_WINDOW_FN bool validGroup(int64_t world, int64_t local)
     {
@@ -46,4 +54,4 @@ struct Window {
     static_assert(Ready + 2 * Rows * 32 <= Statistics);
 };
 #undef MEGAMOE_WINDOW_FN
-}  // namespace NativeWave
+}  // namespace MegaMoePanel

@@ -1,12 +1,12 @@
-// LL matrix pipeline. C310 FP4 expansion draws on the DeepEP LL
+// MX matrix pipeline. C310 FP4 expansion draws on the DeepEP LL
 // implementation and DeepGEMM-Ascend-public, Copyright (c) 2026 DeepSeek (MIT).
 #pragma once
 
-#include "plan.hpp"
-#include "cube_mx.hpp"
-#include "cube_expand.hpp"
+#include "../common/mega_moe_panel_schedule.hpp"
+#include "mx_mmad.hpp"
+#include "weight_expand.hpp"
 
-namespace NativeWave::LL {
+namespace MegaMoePanel {
 namespace mx {
 
 // Keep the L1, scale and L0 cursors live across both projections. An event
@@ -204,4 +204,4 @@ __aicore__ inline void compute(const Flow& f, Clock<Trace>& clock)
     engine.finish();
 }
 
-}  // namespace NativeWave::LL
+}  // namespace MegaMoePanel

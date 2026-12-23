@@ -42,6 +42,7 @@ def arguments(mixed=False):
     if not mixed:
         parser.add_argument("--mode", choices=("a8w4", "a4w4"), required=True)
         parser.add_argument("--bs-values", default=",".join(map(str, BATCHES)))
+        parser.add_argument("--route-weight-before-quant", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
     if args.seed < 0 or not np.isfinite(args.activation_clamp) or args.activation_clamp <= 0:
         parser.error("Use a nonnegative seed and positive finite activation clamp")
@@ -68,15 +69,18 @@ def launch(args, run):
                 model[key] = value
         config["seed"] = args.seed
         kind = getattr(args, "mode", "mixed")
+        if kind != "mixed":
+            config["route_weight_before_quant"] = args.route_weight_before_quant
         hccl = world > per_host and ll_eligible(
             world, per_host, args.experts, model["num_shared_experts"], model["hidden"],
             model["intermediate_hidden"], model["num_topk"], max(config["bs_values"]),
-            MODES.get(kind, MODES["a8w4"]), True,
+            MODES.get(kind, MODES["a8w4"]), config.get("route_weight_before_quant", True),
         )
         collective_check(group, "acceptance", None, (config, kind, args.routing, args.activation_clamp, per_host, hccl))
         if args.experts <= 0 or args.experts % world:
             raise ValueError("Positive expert count must divide evenly across ranks")
-        root = args.output_dir / f"e{args.experts}_{kind}_{args.routing}"
+        suffix = "" if config.get("route_weight_before_quant", True) else "_post"
+        root = args.output_dir / f"e{args.experts}_{kind}_{args.routing}{suffix}"
         path = root / f"rank_{group.rank()}"
         path.mkdir(parents=True, exist_ok=False)
         manifest = dict(config=config, ep=world, kind=kind, routing=args.routing, clamp=args.activation_clamp)
@@ -159,8 +163,8 @@ def prepare_weights(raw, mode):
 
 
 def standalone(group, config, mode):
-    pre = mode != "a8w8"
-    model = dict(config["model"], num_shared_experts=int(pre))
+    pre = mode != "a8w8" and config.get("route_weight_before_quant", True)
+    model = dict(config["model"], num_shared_experts=int(mode != "a8w8"))
     return SymmBuffer(group, **model, num_max_tokens_per_rank=max(config["bs_values"]),
                       ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
                       mma_type=MODES[mode], route_weight_before_quant=pre)
@@ -197,9 +201,10 @@ def forward(view, mode, batch, weights, clamp, *, preflight=True, counter=None, 
     expected = batch.ctp_rows if ll else 0
     correct_path = backend in ("mte_optimized", "mte_legacy") or (mode == "a8w4" and backend == "urma")
     if ll:
-        correct_path = mode != "a8w8" and backend == "mte_optimized"
+        correct_path = view.route_weight_before_quant and mode != "a8w8" and backend == "mte_optimized"
     report = dict(
         mode=mode, bs=bs, backend=backend, uses_ll=view.uses_ll, last_launched_ll=ll,
+        route_weight_before_quant=view.route_weight_before_quant,
         observed=observed.tolist(), expected=batch.local_counts.tolist(),
         finite=bool(torch.isfinite(actual).all()), ctp_rows=rows, expected_ctp_rows=expected,
         counts_equal=bool(np.array_equal(observed, batch.local_counts)),
@@ -217,16 +222,22 @@ def _operand(array):
     return torch.from_numpy(array).to(device="npu", dtype=torch.bfloat16)
 
 
-def _mx_roundtrip(values, fp4):
+def _mx_roundtrip(values, fp4, *, native_fp8=False):
     """Round FP32 groups of 32 on device, independently of the Wave quantizer."""
     import torch
 
     groups = values.reshape(-1, 32)
+    if native_fp8:
+        groups = groups.bfloat16().float()
     peak = groups.abs().amax(dim=1, keepdim=True)
-    target = peak * (1 / 7.25) if fp4 else peak.clamp_min(1e-4) / 448
-    # Compare against a power of two to avoid log2 rounding just above a boundary.
-    scale = torch.exp2(torch.round(torch.log2(target.clamp_min(2.0**-100))))
-    scale = torch.where(scale < target, scale * 2, scale)
+    if native_fp8:
+        # Post-weighted A8W4 follows the original Wave BF16/MaxExp path.
+        scale = torch.exp2(torch.floor(torch.log2(torch.where(peak > 0, peak, 1.0))) - 8)
+    else:
+        target = peak * (1 / 7.25) if fp4 else peak.clamp_min(1e-4) / 448
+        # Compare against a power of two to avoid log2 rounding just above a boundary.
+        scale = torch.exp2(torch.round(torch.log2(target.clamp_min(2.0**-100))))
+        scale = torch.where(scale < target, scale * 2, scale)
     mag = (groups.abs() / scale).clamp_max(6 if fp4 else 448)
     if fp4:
         # E2M1 has steps of 0.5, 1 and 2. torch.round resolves ties to even.
@@ -237,7 +248,7 @@ def _mx_roundtrip(values, fp4):
     return (groups.sign() * rounded * scale).reshape_as(values).to(torch.bfloat16)
 
 
-def _expert(x, weights, index, fp4, clamp, prob=None):
+def _expert(x, weights, index, mode, clamp, pre, prob=None):
     import torch
 
     bits = 8 if prob is None else 4
@@ -248,9 +259,10 @@ def _expert(x, weights, index, fp4, clamp, prob=None):
 
     gate, up = (x @ matrix(weights[0]).T).float().chunk(2, dim=-1)
     hidden = torch.nn.functional.silu(gate.clamp_max(clamp)) * up.clamp(-clamp, clamp)
-    if prob is not None:
+    if pre and prob is not None:
         hidden = hidden * prob
-    return _mx_roundtrip(hidden, fp4) @ matrix(weights[1]).T
+    packed = mode == "a4w4" and prob is not None
+    return _mx_roundtrip(hidden, packed, native_fp8=mode == "a8w4" and not pre) @ matrix(weights[1]).T
 
 
 def _exchange(tensor):
@@ -262,7 +274,7 @@ def _exchange(tensor):
     return target
 
 
-def cascade(batch, raw, mode, rank, clamp):
+def cascade(batch, raw, mode, rank, clamp, pre):
     """Use fixed-size pairwise blocks for HCCL, even on empty peer edges."""
     import torch
 
@@ -299,17 +311,21 @@ def cascade(batch, raw, mode, rank, clamp):
         if length:
             stop = start + length
             block = grouped[start:stop]
-            reply[start:stop] = _expert(block[:, :h].to(torch.bfloat16), routed, idx, fp4, clamp,
-                                         block[:, h:h + 1])
+            reply[start:stop] = _expert(block[:, :h].to(torch.bfloat16), routed, idx, mode, clamp, pre,
+                                        block[:, h:h + 1])
             start = stop
     reply = reply.index_select(0, torch.from_numpy(np.argsort(permutation)).npu())
     returned = _exchange(reply.reshape(world, width, h))
     indices = np.flatnonzero(valid)[np.argsort(order)]
     routes = returned.reshape(-1, h).index_select(0, torch.from_numpy(indices).npu()).reshape(bs, topk, h)
-    result = routes[:, 0].float()
-    for slot in range(1, topk):
-        result.add_(routes[:, slot].float())
-    result.add_(_expert(_operand(x8), shared, 0, False, clamp).float())
+    weights = None if pre else torch.from_numpy(batch.weights).npu()
+    result = torch.zeros((bs, h), device="npu", dtype=torch.float32)
+    for slot in range(topk):
+        value = routes[:, slot].float()
+        if weights is not None:
+            value = value * weights[:, slot:slot + 1]
+        result.add_(value)
+    result.add_(_expert(_operand(x8), shared, 0, mode, clamp, pre).float())
     return result.to(torch.bfloat16).cpu()
 
 
@@ -346,7 +362,7 @@ def run_cascade(group, args, config, path):
     reports = []
     for bs, batch in batches.items():
         actual, item = observed[bs]
-        reference = cascade(batch, raw, args.mode, group.rank(), args.activation_clamp)
+        reference = cascade(batch, raw, args.mode, group.rank(), args.activation_clamp, args.route_weight_before_quant)
         item["cascade"] = relative_errors(actual, reference)
         item["passed"] &= item["cascade"]["passed"]
         reports.append(item)

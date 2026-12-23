@@ -24,19 +24,18 @@
 
 namespace MegaMoeOptimizedImpl {
 
-// 与原Cast/Muls/Add一致：BF16精确展开，逐项FP32乘后再加，最后仅一次BF16舍入。
-// 借鉴DeepGEMM的寄存器内归并。仅在路由行已预加权时省略权重加载和乘法。
-template <bool HasSharedOutput = false, uint32_t PreweightedRows = 0U>
+// BF16 精确展开，按路由顺序累加 FP32，最后仅一次 BF16 舍入。
+// 前乘路径只求和，后乘路径先分别乘以 top-k 权重。共享行始终不加权。
+template <bool HasSharedOutput, bool Preweight>
 __simd_vf__ inline void WeightedUnpermuteVf(__ubuf__ bfloat16_t* inputs, __ubuf__ float* weights, uint32_t topK,
                                             uint32_t channels)
 {
-    constexpr bool AlreadyWeighted = PreweightedRows != 0U;
     const auto mask16 = asc_create_mask_b16(PAT_ALL);
     const auto mask32 = asc_create_mask_b32(PAT_ALL);
     vector_bfloat16_t zero;
     asc_duplicate_scalar(zero, 0);
     vector_uint32_t productSign;
-    if constexpr (HasSharedOutput && !AlreadyWeighted) {
+    if constexpr (HasSharedOutput && !Preweight) {
         asc_duplicate_scalar(productSign, uint32_t{0x80000000});
     }
     auto output = inputs;
@@ -44,56 +43,47 @@ __simd_vf__ inline void WeightedUnpermuteVf(__ubuf__ bfloat16_t* inputs, __ubuf_
         vector_float sum0, sum1, firstScale;
         auto input = inputs + channel;
         auto weight = weights;
-        // 首项剥离：仍以第一个乘积初始化，保持signed-zero/舍入语义；
+        // 首项剥离：以第一项初始化，保持signed-zero/舍入语义；
         // 避免在每128列、每个expert内动态分支。调用方已保证topK非零。
         vector_bfloat16_t firstValue;
         asc_loadalign_postupdate(firstValue, input, channels);
-        if constexpr (!AlreadyWeighted) asc_loadalign_brc_postupdate(firstScale, weight, 1);
+        if constexpr (!Preweight) {
+            asc_loadalign_brc_postupdate(firstScale, weight, 1);
+        }
         asc_intlv(reinterpret_cast<vector_bfloat16_t&>(sum0), reinterpret_cast<vector_bfloat16_t&>(sum1), zero,
                   firstValue);
-        if constexpr (!AlreadyWeighted) {
+        if constexpr (!Preweight) {
             asc_mul(sum0, sum0, firstScale, mask32);
             asc_mul(sum1, sum1, firstScale, mask32);
         }
-        if constexpr (AlreadyWeighted) {
-            // Unroll only the fixed peer layout. Shared is the final add,
-            // preserving the FP32 order of the generic weighted path.
-#pragma unroll
-            for (uint32_t item = 1U; item < PreweightedRows + uint32_t(HasSharedOutput); ++item) {
-                vector_bfloat16_t value;
-                vector_float low, high;
-                asc_loadalign(value, inputs + item * channels + channel);
-                asc_intlv(reinterpret_cast<vector_bfloat16_t&>(low), reinterpret_cast<vector_bfloat16_t&>(high), zero,
-                          value);
+        for (uint32_t item = 1; item < topK; ++item) {
+            vector_bfloat16_t value;
+            vector_float low, high, scale;
+            asc_loadalign_postupdate(value, input, channels);
+            if constexpr (!Preweight) {
+                asc_loadalign_brc_postupdate(scale, weight, 1);
+            }
+            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(low), reinterpret_cast<vector_bfloat16_t&>(high), zero,
+                      value);
+            if constexpr (!Preweight) {
+                asc_mul(low, low, scale, mask32);
+                asc_mul(high, high, scale, mask32);
+            }
+            if constexpr (HasSharedOutput && !Preweight) {
+                // 只翻转已舍入乘积的符号位，再减去它，等价于将该 FP32 乘积相加。
+                // 中间的位运算阻止 BiSheng 将此路径的乘和加收缩为一次舍入的 VMULA。
+                auto& lowBits = reinterpret_cast<vector_uint32_t&>(low);
+                auto& highBits = reinterpret_cast<vector_uint32_t&>(high);
+                asc_xor(lowBits, lowBits, productSign, mask32);
+                asc_xor(highBits, highBits, productSign, mask32);
+                asc_sub(sum0, sum0, low, mask32);
+                asc_sub(sum1, sum1, high, mask32);
+            } else {
                 asc_add(sum0, sum0, low, mask32);
                 asc_add(sum1, sum1, high, mask32);
             }
-        } else {
-            for (uint32_t item = 1; item < topK; ++item) {
-                vector_bfloat16_t value;
-                vector_float low, high, scale;
-                asc_loadalign_postupdate(value, input, channels);
-                asc_loadalign_brc_postupdate(scale, weight, 1);
-                asc_intlv(reinterpret_cast<vector_bfloat16_t&>(low), reinterpret_cast<vector_bfloat16_t&>(high), zero,
-                          value);
-                asc_mul(low, low, scale, mask32);
-                asc_mul(high, high, scale, mask32);
-                if constexpr (HasSharedOutput) {
-                    // 只翻转已舍入乘积的符号位，再减去它，等价于将该 FP32 乘积相加。
-                    // 中间的位运算阻止 BiSheng 将此路径的乘和加收缩为一次舍入的 VMULA。
-                    auto& lowBits = reinterpret_cast<vector_uint32_t&>(low);
-                    auto& highBits = reinterpret_cast<vector_uint32_t&>(high);
-                    asc_xor(lowBits, lowBits, productSign, mask32);
-                    asc_xor(highBits, highBits, productSign, mask32);
-                    asc_sub(sum0, sum0, low, mask32);
-                    asc_sub(sum1, sum1, high, mask32);
-                } else {
-                    asc_add(sum0, sum0, low, mask32);
-                    asc_add(sum1, sum1, high, mask32);
-                }
-            }
         }
-        if constexpr (HasSharedOutput && !AlreadyWeighted) {
+        if constexpr (HasSharedOutput) {
             // input 已推进到本槽的共享行，按原顺序在 FP32 路由累加之后相加。
             vector_bfloat16_t sharedValue;
             vector_float sharedLow, sharedHigh;

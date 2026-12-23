@@ -337,7 +337,7 @@ public:
                                    TensorMxScaleA const& tensorMxScaleA = {}, TensorMxScaleB const& tensorMxScaleB = {},
                                    bool allowDynamicB = false, TensorBias const& tensorBias = {},
                                    InputReady inputReady = {}, GM_ADDR nativeB = nullptr, uint32_t nativeN = 0U,
-                                   uint32_t nativeCol = 0U, bool directGmm1 = false, uint32_t pairColumn = 0U)
+                                   uint32_t nativeCol = 0U)
     {
         // Check L1TileShape
         if constexpr (HAS_BIAS) {
@@ -388,10 +388,6 @@ public:
         // 最后K衔接：一个N半块完成累加就发FIX，不等另一半的MMAD提交。
         // FP4 位展开需补偿64倍；原生 FP8 不经过展开，FIX 必须保持1倍。
         auto emitHalf = [&](const auto& accumulator, uint32_t column, uint32_t columns) __aicore__ {
-            if (directGmm1) {
-                StoreActivationPair(accumulator, mBlockActual, columns, pairColumn + column);
-                return;
-            }
             auto destination = GetTile(tensorC, tla::MakeCoord(0U, column), tla::MakeShape(mBlockActual, columns));
             typename TileCopy::template CopyL0CToDst<decltype(destination)> copy;
             copy.params.scale = MegaMoeImpl::GmmKernel::WeightFixScale(PackedWeight);
@@ -628,10 +624,6 @@ public:
         if constexpr (ENABLE_UNIT_FLAG) {
             if (mL1Actual <= 128U) return;  // 两个N半块已在最后K中各提交一次FIX。
         }
-        if (directGmm1) {
-            StoreActivationPair(tensorL0C, mBlockActual, nBlockActual, pairColumn);
-            return;
-        }
         // copy block out
         copyL0CToDst.params.scale = MegaMoeImpl::GmmKernel::WeightFixScale(PackedWeight);
         if constexpr (!ENABLE_UNIT_FLAG) {
@@ -646,32 +638,6 @@ public:
     }
 
 protected:
-    // All projections target a row-major [gate128 | up128] tile at UB byte zero.
-    // The shared FP8 path writes two planar projections, the routed W4 path can
-    // emit either a full pair or two halves. Both use the same physical pitch.
-    static constexpr AscendC::FixpipeConfig ActivationFix{AscendC::CO2Layout::ROW_MAJOR, true};
-
-    template <class Accumulator>
-    CATLASS_DEVICE void StoreActivationPair(const Accumulator& tile, uint32_t rows, uint32_t width, uint32_t column)
-    {
-        using Layout = MegaMoeOptimizedImpl::Aiv1ResidentUbLayout;
-        static_assert(std::is_same_v<typename Accumulator::Element, float>);
-        AscendC::LocalTensor<bfloat16_t> ub(AscendC::TPosition::VECCALC, column * sizeof(bfloat16_t),
-                                            (rows - 1U) * Layout::FixCols + width);
-        AscendC::FixpipeParamsC310<AscendC::CO2Layout::ROW_MAJOR> fix{};
-        fix.dstStride = Layout::FixCols;
-        fix.srcStride = tla::get<1, 1>(tile.stride()) / tla::get<0, 0>(tile.stride());
-        fix.nSize = width;
-        fix.mSize = rows;
-        fix.subBlockId = PackedWeight ? 1U : 0U;
-        fix.dualDstCtl = 0U;
-        fix.unitFlag = 0b11;
-        fix.quantPre = ::QuantMode_t::QF322BF16_PRE;
-        // Match the GM epilogue: W4 expansion restores x64, native FP8 x1.
-        fix.deqScalar = PackedWeight ? 0x42800000ULL : 0x3f800000ULL;
-        AscendC::Fixpipe<bfloat16_t, float, ActivationFix>(ub, tile.data()[tile.layout()(tile.coord())], fix);
-    }
-
     // M<=128 时，32KiB L0A 可容纳 M×256，32KiB L0B 可容纳 256×128。
     // 同一 A 供两个 N 半块使用；只有最后一半消费后才归还 A credit。
     // UnitFlag 是按 L0C 存储单元生效：每个 N 半块各自在最后 K 发布完成，

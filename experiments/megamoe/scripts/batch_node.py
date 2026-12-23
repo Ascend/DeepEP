@@ -56,6 +56,13 @@ def existing_wheel(root, installed):
     return candidates[0]
 
 
+def route_weight_options(plan):
+    pre = plan.get("route_weight_before_quant")
+    if pre is None:
+        return []
+    return ["--route-weight-before-quant" if pre else "--no-route-weight-before-quant"]
+
+
 def benchmark_command(plan, run_dir, rank, bs):
     command = [
         sys.executable,
@@ -84,6 +91,7 @@ def benchmark_command(plan, run_dir, rank, bs):
         plan["mode"],
         "--input",
         plan["input"],
+        *route_weight_options(plan),
         "--routing",
         plan["routing"],
         "--output-dir",
@@ -113,6 +121,7 @@ def golden_command(plan, run_dir, rank, bs):
         f"{rank * local}-{(rank + 1) * local - 1}",
         "--input",
         plan["input"],
+        *route_weight_options(plan),
         "--routing",
         plan["routing"],
         "--golden-dir",

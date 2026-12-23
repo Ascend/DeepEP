@@ -4,7 +4,7 @@
 #include <hccl/hccl_comm.h>
 #include <hccl/hccl_rank_graph.h>
 #include "urma_dual_path.hpp"
-#include "kernels/mega_moe/quantized/common/ll_window_layout.hpp"
+#include "kernels/mega_moe/quantized/common/mega_moe_window_layout.hpp"
 
 namespace deepep::megamoe {
 namespace {
@@ -81,7 +81,7 @@ void ResolveClos(const std::string& name, DirectUrmaContext& context)
 }
 
 class WaveWindow {
-    using Layout = NativeWave::Window;
+    using Layout = MegaMoePanel::Window;
     using Target = DirectUrmaContext::PeerTarget;
     static_assert(sizeof(ChannelHandle) == sizeof(uint64_t), "AIV channel table uses 64-bit entries");
 
@@ -195,7 +195,7 @@ public:
         if (!context_.use_clos) return 0;
         uint32_t counters[32][16]{};
         DirectUrmaContext::CheckAcl(aclrtMemcpy(counters, sizeof(counters),
-                                                reinterpret_cast<const void*>(base_ + NativeWave::Window::Statistics),
+                                                reinterpret_cast<const void*>(base_ + MegaMoePanel::Window::Statistics),
                                                 sizeof(counters), ACL_MEMCPY_DEVICE_TO_HOST),
                                     "read completion statistics");
         int64_t sum = 0;

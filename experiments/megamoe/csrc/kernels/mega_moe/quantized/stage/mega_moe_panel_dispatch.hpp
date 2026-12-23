@@ -1,16 +1,16 @@
 // Peer queue transport for Wave. C310 SIMT/MTE primitives adapted from
-// DeepEP's LL implementation (Copyright (c) 2026 DeepSeek, MIT, see LICENSE).
+// DeepEP's LL implementation (Copyright (c) 2026 DeepSeek, MIT, see ../LICENSE.DeepSeek).
 #pragma once
 
-#include "plan.hpp"
+#include "../common/mega_moe_panel_schedule.hpp"
 #include <simt_api/device_functions.h>
 #include <simt_api/common_functions.h>
 
-namespace NativeWave::LL {
+namespace MegaMoePanel {
 namespace routing {
 
 constexpr uint32_t Threads = 512;
-constexpr uint32_t Owners = 32;
+constexpr uint32_t Owners = Window::MatrixCores;
 constexpr uint32_t Buckets = (Window::MaxExperts + Owners - 1U) / Owners;
 constexpr uint32_t IndexBits = 14U;
 constexpr uint32_t Mask = (1U << IndexBits) - 1U;
@@ -30,6 +30,23 @@ constexpr __aicore__ __attribute__((always_inline)) uint32_t source(uint32_t ran
 {
     const uint32_t step = world % 3U ? 9U : 1U;
     return (rank + 13U * expert + step * i) % world;
+}
+
+// A small batch fits a count, a flat slot and the complete FP32 gate
+// into one store. The high tag bit distinguishes a live empty list from
+// a retired head. A consumer always clears its slot before bank reuse.
+constexpr uint32_t CountBits = 7U;
+constexpr uint32_t HeadMask = ~((1U << (IndexBits + CountBits)) - 1U);
+static_assert(Window::VectorCores < (1U << CountBits));
+
+constexpr __aicore__ __attribute__((always_inline)) uint32_t headTag(uint32_t epoch)
+{
+    return 0x80000000U | (epoch << (IndexBits + CountBits));
+}
+
+constexpr __aicore__ __attribute__((always_inline)) uint32_t headOffset(uint32_t epoch)
+{
+    return Window::Heads + (epoch & 1U) * Window::HeadPage;
 }
 
 // Split one expert evenly into M256 panels. Interior cuts align to M16.
@@ -63,7 +80,7 @@ __aicore__ inline __gm__ uint64_t* list(__gm__ uint8_t* base, uint32_t epoch)
 
 // Partition the global expert IDs across publishers. The segment for one
 // publisher may cross rank boundaries or cover part of a large local shard.
-template <uint32_t MaxBuckets>
+template <bool Short>
 __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* ids, __gm__ uint32_t* gates,
                                                                 __gm__ uint64_t* peers, __gm__ uint8_t* window,
                                                                 __gm__ uint32_t* prefix, __gm__ Panel* panels,
@@ -71,10 +88,15 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
                                                                 uint32_t items, uint32_t rank, uint32_t core,
                                                                 uint32_t epoch, uint32_t local, uint32_t world)
 {
-    constexpr uint32_t Pitch = Window::Rows + 1U;
+    constexpr uint32_t Pitch = (Short ? Window::VectorCores : Window::Rows) + 1U;
+    constexpr uint32_t MaxBuckets = Buckets;
     static_assert(MaxBuckets <= Threads && MaxBuckets * Owners >= Window::MaxExperts);
     const uint32_t experts = world * local;
-    const uint32_t span = (experts + Owners - 1U) / Owners;
+    // Use half of the AIV0 lanes when their queues can hold every list
+    // and one SIMT pass sees all slots. Other lanes can start expanding B.
+    const bool group = Short && items <= Threads && experts <= (Owners / 2) * Buckets && local <= Owners / 2;
+    const uint32_t writers = group ? Owners / 2 : Owners;
+    const uint32_t span = (experts + writers - 1U) / writers;
     const uint32_t base = core * span;
     const uint32_t left = base < experts ? experts - base : 0U;
     const uint32_t buckets = left < span ? left : span;
@@ -106,15 +128,27 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
     // Each independent row ticket binds the weight and token slot atomically.
     if (tid < buckets) {
         auto* target = reinterpret_cast<__gm__ uint8_t*>(destinations[tid]);
-        auto* dst = reinterpret_cast<__gm__ uint32_t*>(target + page);
-        asc_stcg(dst + rank * local + (base + tid) % local, generation | length[tid]);
+        const uint32_t index = rank * local + (base + tid) % local;
+        if constexpr (Short) {
+            const uint32_t n = length[tid];
+            uint64_t head = headTag(epoch) | (n << IndexBits);
+            if (n) {
+                const uint32_t flat = queue[Pitch * tid];
+                head |= (static_cast<uint64_t>(gates[flat]) << 32) | flat;
+            }
+            auto* dst = reinterpret_cast<__gm__ uint64_t*>(target + headOffset(epoch));
+            asc_stcg(dst + index, head);
+        } else {
+            auto* dst = reinterpret_cast<__gm__ uint32_t*>(target + page);
+            asc_stcg(dst + index, generation | length[tid]);
+        }
     }
     if (core < local) asc_syncthreads();
     for (uint32_t id = warp; id < buckets; id += Threads / 32U) {
         auto* target = reinterpret_cast<__gm__ uint8_t*>(destinations[id]);
         auto* records = reinterpret_cast<__gm__ uint64_t*>(target + Window::Records + (epoch & 1U) * Window::RecordPage);
         const uint32_t expert = (base + id) % local;
-        for (uint32_t i = lane; i < length[id]; i += 32U) {
+        for (uint32_t i = lane + uint32_t(Short); i < length[id]; i += 32U) {
             const uint32_t flat = queue[Pitch * id + i];
             const uint64_t value = (static_cast<uint64_t>(gates[flat]) << 32) | generation | flat;
             asc_stcg(records + address(rank, expert, i, local), value);
@@ -132,12 +166,22 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
             uint32_t row = 0;
             // Inactive lanes contribute zero to the scan and never touch a peer.
             if (i < world) {
-                auto* count = incoming + source(rank, expert, i, world) * local + expert;
-                do {
-                    row = *count;
-                } while ((row & ~Mask) != generation);
-                *count = 0;
-                row &= Mask;
+                const uint32_t index = source(rank, expert, i, world) * local + expert;
+                if constexpr (Short) {
+                    auto* head = reinterpret_cast<__gm__ volatile uint64_t*>(window + headOffset(epoch)) + index;
+                    do {
+                        row = static_cast<uint32_t>(*head);
+                    } while ((row & HeadMask) != headTag(epoch));
+                    row = (row & ~HeadMask) >> IndexBits;
+                    if (!row) *head = 0;  // The puller retires nonempty heads.
+                } else {
+                    auto* count = incoming + index;
+                    do {
+                        row = *count;
+                    } while ((row & ~Mask) != generation);
+                    *count = 0;
+                    row &= Mask;
+                }
             }
 #pragma unroll
             for (uint32_t offset = 1; offset < 32U; offset <<= 1) {
@@ -190,7 +234,7 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
 
 }  // namespace routing
 
-template <bool Trace>
+template <bool Short, bool Trace>
 __aicore__ inline void publish(const Flow& f, Clock<Trace>& clock)
 {
     const auto& a = f.a;
@@ -198,7 +242,7 @@ __aicore__ inline void publish(const Flow& f, Clock<Trace>& clock)
     // Leave the first shared G1 consumers available while receivers poll counts.
     const uint32_t shift = Packed && f.sharedN() && a.bs <= 256U ? f.upCols() / 2U : 0U;
     const uint32_t owner = (f.core + routing::Owners - shift) & (routing::Owners - 1U);
-    asc_vf_call<routing::exchange<routing::Buckets>>(
+    asc_vf_call<routing::exchange<Short>>(
         dim3(routing::Threads, 1, 1), a.ids, reinterpret_cast<__gm__ uint32_t*>(a.gates), a.peers, a.window,
         f.prefix(0), f.panels(), a.counts, f.total(), a.bs * f.routesN(), a.rank, owner, f.epoch, f.locals(), a.world);
     fence<PIPE_V, PIPE_S>(0);
@@ -332,10 +376,14 @@ struct Puller {
         if (cursor >= end) locate(f);
         auto* table = routing::list(f.a.window, f.epoch);
         const uint32_t ordinal = cursor - begin;
-        auto* ptr = table + routing::address(peer, expert, ordinal, f.locals());
+        const bool head = Window::singleOwner(f.a.bs) && !ordinal;
+        auto* heads = reinterpret_cast<__gm__ uint64_t*>(f.a.window + routing::headOffset(f.epoch));
+        auto* ptr = head ? heads + peer * f.locals() + expert
+                         : table + routing::address(peer, expert, ordinal, f.locals());
         const uint32_t tag = routing::ticket(f.epoch);
         uint64_t a = asc_load_dev(ptr);
-        if ((static_cast<uint32_t>(a) & ~routing::Mask) != tag) return false;
+        if (head ? (static_cast<uint32_t>(a) & routing::HeadMask) != routing::headTag(f.epoch)
+                 : (static_cast<uint32_t>(a) & ~routing::Mask) != tag) return false;
         uint32_t token = (static_cast<uint32_t>(a) & routing::Mask) / f.routesN();
 
         // Probe once. Both rows belong to the same peer and expert, so
@@ -343,7 +391,7 @@ struct Puller {
         // entire ticket: payload, routing weight and return tag stay paired.
         uint32_t n = 1, pitch = 1;
         uint64_t b = 0;
-        if (cursor + 1 < stop && cursor + 1 < end && stage + 1 < Stages && (ordinal & 15U) != 15U) {
+        if (!head && cursor + 1 < stop && cursor + 1 < end && stage + 1 < Stages && (ordinal & 15U) != 15U) {
             b = asc_load_dev(ptr + 1);
             const uint32_t next = (static_cast<uint32_t>(b) & routing::Mask) / f.routesN();
             const uint32_t distance = next < token ? token - next : next - token;
@@ -439,4 +487,4 @@ struct Puller {
     }
 };
 
-}  // namespace NativeWave::LL
+}  // namespace MegaMoePanel

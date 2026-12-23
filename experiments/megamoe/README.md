@@ -87,7 +87,18 @@ buffer = SymmBuffer(
 
 量化推理支持 EP=2～128，E 须能被 EP 整除，每卡最多 128 个路由专家。B=1～65536，H=1024～8192 且为 64 的倍数，I=256～4096 且为 128 的倍数，1≤K≤min(32,E)。默认各 rank 使用相同的 B，W4A8 可选用变长 token。同一缓冲区内的前向与图重放应串行提交。
 
-量化接口签名参照 DeepGEMM `78b6900`。CPU 参考与算子默认在 GMM2 后施加路由权重。改成量化前乘权会改变舍入位置，验证时须保持一致。兼容入口 `mega_moe(x, ids, weights, w1, w2, buffer, ...)` 返回 `(y, per_call_counts)`。
+量化接口签名参照 DeepGEMM `78b6900`。兼容入口 `mega_moe(x, ids, weights, w1, w2, buffer, ...)` 返回 `(y, per_call_counts)`。
+
+#### W4 路由权重
+
+A8W4 和 A4W4 在构造 `SymmBuffer` 时用 `route_weight_before_quant` 选择乘权位置。普通 Wave 按精度和乘权位置分别实例化内核。该参数只影响路由专家，共享专家不乘路由权重。A4W4 在两种模式下都将路由中间激活量化为 MXFP4。
+
+| 参数 | 路由专家计算顺序 | 执行路径 |
+|---|---|---|
+| `False`（API 默认） | SwiGLU → 量化 → GMM2 → 乘权 → 归并 | 按普通路径能力选路，A4W4 使用 MTE Wave |
+| `True` | SwiGLU → 乘权 → 量化 → GMM2 → 归并 | 符合下节条件时可使用 LL |
+
+两种模式的量化舍入不同。benchmark、CPU Golden 和级联验证应指定相同的 `--route-weight-before-quant` 或 `--no-route-weight-before-quant`。省略参数时沿用配置，`deepgemm-a8w4` 和 `deepgemm-a4w4` 预设默认前乘。`SymmBuffer.mixed_ll` 的 W4 路径沿用前乘。
 
 #### W4 低时延推理
 
@@ -98,7 +109,7 @@ buffer = SymmBuffer(
 - H 为 1024～8192 的 512 倍数，I 为 256～4096 的 128 倍数。BF16 归并帧满足 `2 * H * (K + S) <= 208 * 1024`。I 未按 256 对齐时，首次预热在私有权重副本中补齐 Gate、Up、Down 和量化尺度。调用方仍传原始 I。
 - LL 支持量化前乘权的 A8W4 和 A4W4、标准 SwiGLU（可选正限幅）、缓冲区内的量化输入和同宽 A8W8 共享专家。权重可用连续的预处理张量或 A8W4 连续 `PreparedWeights`。默认后乘权、TensorList、变长、训练、软限幅和融合 RMSNorm 继续按各自的能力选路。
 - LL 窗口占用 `38 MiB + 4 * 1024 * H * K` 字节，包含两个回传区。普通 Wave 支持同一配置时，单精度缓冲区为其保留独立地址。各 rank 在预热时共同确定执行路径。更换权重、输入来源或融合操作后，同序执行 `prepare(B)` 并重新预热。图捕获与计时期间复用同一组权重和缓冲区。LL 需要实时路由，计算回放使用普通 MTE。
-- 普通 MTE 的 A4W4 支持 EP2～128、每卡 1～128 个专家、S0/S1、固定容量 1～1024、H 按 256 对齐、I 按 128 对齐。使用 `mma_type="fp4xfp4"` 和 `route_weight_before_quant=True`，按 `layout="a4w4_nd"` 准备权重，调用 `fp4_fp4_mega_moe`。
+- 普通 MTE 的 A4W4 支持 EP2～128、每卡 1～128 个专家、S0/S1、固定容量 1～1024、H 按 256 对齐、I 为 256～4096 的 128 倍数。使用 `mma_type="fp4xfp4"`，按 `layout="a4w4_nd"` 准备权重，调用 `fp4_fp4_mega_moe`。
 
 例如，以下命令在单机四卡上执行动态 W4 内核。预先设置 `DEEPEP_SHMEM_ENDPOINT` 为所有参与 rank 可达的空闲 TCP 端口。
 

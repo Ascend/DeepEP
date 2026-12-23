@@ -13,7 +13,6 @@
 #include "../common/mega_moe_utils.hpp"
 #include "../common/mega_moe_peer_rows.hpp"
 #include "mega_moe_token_quant.hpp"
-#include "mega_moe_dispatch_dma.hpp"
 #include "../../stage/mega_moe_count_arrival.hpp"
 #include "../common/aiv1_async_events.hpp"
 #include "../common/strided_row_owner.hpp"
@@ -33,14 +32,10 @@ struct TokenDispatchConfig {
     uint32_t quantScaleAlignBytes;
     uint32_t quantTokenScaleAlignBytes;
     uint32_t ranksPerNode;
-    bool peerEpoch;
 };
 
 template <typename ActivationType>
 struct TokenDispatchScratch {
-    // Nonzero only when the native A8 lead has already published the
-    // complete block-major table for this launch.
-    int32_t nativeLeadState = 0;
     PeerRowLimitsCache peerRowLimitsCache{};  // 标量对象状态；与可复用的 UB Tensor 内容分离。
     GlobalTensor<int32_t> expertRevNumsGlobalTensor;
     GlobalTensor<int32_t> cumsumInfoGlobalTensor;
@@ -48,7 +43,7 @@ struct TokenDispatchScratch {
     LocalTensor<int32_t> cumsumInfoTensor;
     // Contiguous runtime-sized ring. A slot view is built from this UB base on demand.
     uint32_t copyTmpBaseAddr;
-    LocalTensor<int32_t> metaInfoTensor;  // In-flight row and weight descriptors.
+    LocalTensor<int32_t> metaInfoTensor;  // 缓存各搬运槽的 topkSlot，写回预取权重时读取。
     LocalTensor<int32_t> expertTokenNumsOutTensor;
     int64_t revTokenElemCnt;
     int64_t revScaleElemCnt;
@@ -65,7 +60,6 @@ struct ExpertDispatchCoreRange {
 struct DispatchCopyProgress {
     uint32_t issuedRows = 0U;
     int32_t pendingRow = -1;
-    uint32_t retiredRows = 0U;
 };
 
 // 一次只保留一个待发布owner范围；槽号跨任务递增，不能在yield时重置或消费empty事件。
@@ -102,8 +96,7 @@ __aicore__ inline TokenDispatchConfig CreateTokenDispatchConfig(const Params& pa
             .quantTokenAlignBytes = quantProcessConfig.quantTokenAlignBytes,
             .quantScaleAlignBytes = quantProcessConfig.quantScaleAlignBytes,
             .quantTokenScaleAlignBytes = quantProcessConfig.quantTokenScaleAlignBytes,
-            .ranksPerNode = params.tilingData->dispatchRanksPerNode,
-            .peerEpoch = UsePeerCountEpoch(params.tilingData)};
+            .ranksPerNode = params.tilingData->dispatchRanksPerNode};
 }
 
 template <typename ActivationType>
@@ -137,7 +130,9 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     // 与DS相同，DMA进行时由Scalar直接写路由metadata；保留原256B/row ABI，单独隔离协议收益。
     // 该行只有一个owner；真正发布ready前会等待payload写出并执行DDR barrier。
     const int32_t topkSlot = topkIndex % static_cast<int32_t>(params.tilingData->topK);
-    scratch.metaInfoTensor.SetValue(bufferIdx * INT32_PER_256B + TOPK_INDEX, topkSlot);
+    if constexpr (TopkWeightsPrefetch) {
+        scratch.metaInfoTensor.SetValue(bufferIdx * INT32_PER_256B + TOPK_INDEX, topkSlot);
+    }
     auto route = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr) +
                  static_cast<uint64_t>(copyIdx) * INT32_PER_256B;
     WriteGmByPassDCache(route + RANK_ID, remoteRankIdx);
@@ -160,7 +155,7 @@ __aicore__ inline void StoreDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     TEventID eventId = static_cast<TEventID>(bufferIdx);
     WaitFlag<AscendC::HardEvent::MTE2_MTE3>(eventId);
     LocalTensor<ActivationType> tokenScaleBuffer = GetDispatchCopyBuffer(context, scratch, bufferIdx);
-    if (params.tilingData->topkWeightsPrefetch != 0U) {
+    if constexpr (TopkWeightsPrefetch) {
         // payload与权重随同一个MTE2完成；Scalar读UB前需要自己的完成边界。
         // 注意：Fetch 刚通过 WriteGmByPassDCache 写出 TOPK_INDEX，尚未经过 DSB_DDR，
         // 不可立即 ReadGmByPassDCache 回读同一 GM 地址，应直接读取同槽 UB 缓存的 topkSlot。
@@ -315,10 +310,6 @@ __aicore__ inline void FinishDispatchOwnedRows(const TokenDispatchConfig& contex
 {
     ConsumeRouteBatch<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, winRankAddr, scratch, batch,
                                                                            progress);
-    if (context.peerEpoch) {
-        // Submit the last pending descriptors before signaling completion.
-        FlushPeerRows(context, params, scratch, progress, 0U);
-    }
     if (async != nullptr) {
         // 最后一行必须先真正提交，yield不是省略末行。metadata/行槽保持到下次复用。
         if (progress.pendingRow >= 0) {
@@ -349,10 +340,6 @@ __aicore__ inline int32_t AppendPeerRouteSegment(const TokenDispatchConfig& cont
                                                  const PeerTransfer& transfer, DispatchRouteBatch& batch,
                                                  DispatchCopyProgress& progress)
 {
-    if (context.peerEpoch) {
-        SubmitPeerRows(context, params, winRankAddr, scratch, localExpertId, transfer, progress);
-        return static_cast<int32_t>(transfer.rowCount);
-    }
     constexpr uint32_t itemsPerBlock = ALIGN_32 / sizeof(int32_t);
     const uint32_t capacity = static_cast<uint32_t>(context.bufferConfig.routeItemsPerBatch);
     int32_t processed = 0;
@@ -416,27 +403,7 @@ __aicore__ inline void DispatchOwnedExpertRows(const TokenDispatchConfig& contex
     uint32_t coreGlobalRowBegin = coreRange.expertGlobalRowBegin + coreRange.localExpertRowBegin;
     uint32_t coreGlobalRowEnd = coreRange.expertGlobalRowBegin + coreRange.localExpertRowEnd;
     // prefix 单调递增，二分找到与本核首行相交的第一个 source rank，避免从 rank 0 线性扫描。
-    uint32_t sourceRankIdx = common.worldSize;
-    if (params.tilingData->nativeLl || (params.tilingData->hybridFeatures & DENSE_PREFIX)) {
-        // Only accept the predicted interval after validating both endpoints
-        // against the actual prefix. A skewed rank always has a binary fallback.
-        const uint32_t base = localExpertId * common.worldSize;
-        const uint32_t first = coreRange.expertGlobalRowBegin;
-        const uint32_t total = scratch.cumsumInfoTensor.GetValue(base + 63U) - first;
-        const uint32_t offset = coreGlobalRowBegin - first;
-        const uint32_t stride = total >> 6U;
-        uint32_t candidate = 64U;
-        if (stride && total == stride * 64U && !(stride & (stride - 1U))) candidate = offset / stride;
-        if (total == 32U) candidate = 2U * offset + (scratch.cumsumInfoTensor.GetValue(base) == first);
-        if (candidate < 64U) {
-            const uint32_t at = base + candidate;
-            const uint32_t begin = candidate == 0 ? first : scratch.cumsumInfoTensor.GetValue(at - 1U);
-            if (begin <= coreGlobalRowBegin && coreGlobalRowBegin < scratch.cumsumInfoTensor.GetValue(at))
-                sourceRankIdx = candidate;
-        }
-    }
-    if (sourceRankIdx == common.worldSize)
-        sourceRankIdx = FindDispatchSourceRank(common, scratch, localExpertId, coreGlobalRowBegin);
+    uint32_t sourceRankIdx = FindDispatchSourceRank(common, scratch, localExpertId, coreGlobalRowBegin);
     int32_t dispatchedRowCount = 0;
     DispatchRouteBatch batch{};
     DispatchCopyProgress localProgress{};
@@ -565,7 +532,7 @@ __aicore__ inline void DispatchExpertSlice(const TokenDispatchConfig& context, c
 // 只供已验证每专家M<=128的small-linear闭合协议：一个专家只占M256的第0个ready槽。
 // 所有core贡献其真实行数，零行不贡献；sum(ownerRows)==专家实际行数后GMM1才可启动。
 // 源行做DS式互素置换；目标行仍由strided owner分配，metadata记录置换后的真实源token。
-template <typename ActivationType, typename QuantScaleType, uint32_t PipelineTileM>
+template <typename ActivationType, typename QuantScaleType, uint32_t PipelineTileM, bool TopkWeightsPrefetch>
 __aicore__ inline void DispatchStridedSmallExpertSlice(const TokenDispatchConfig& context,
                                                        const MoeStageCommonConfig& common, const BlockJobContext& job,
                                                        const MoeSyncWorkspaceLayout& syncLayout, const Params& params,
@@ -597,13 +564,13 @@ __aicore__ inline void DispatchStridedSmallExpertSlice(const TokenDispatchConfig
         const uint32_t begin =
             prefix == 0U ? 0U : static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(prefix - 1U));
         const PeerTransfer transfer{peer, source - begin, 1U, destination};
-        AppendPeerRouteSegment<ActivationType, QuantScaleType, false>(context, common, params, winRankAddr, scratch,
-                                                                      slice.expertIdx, transfer, batch, async.progress);
+        AppendPeerRouteSegment<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
+            context, common, params, winRankAddr, scratch, slice.expertIdx, transfer, batch, async.progress);
         ++contribution;
     }
     if (contribution == 0U) return;
     // row区间在这里仅表示对第0个ready槽的计数贡献；并不声称strided行是连续区间。
-    FinishDispatchOwnedRows<ActivationType, QuantScaleType, PipelineTileM, false>(
+    FinishDispatchOwnedRows<ActivationType, QuantScaleType, PipelineTileM, TopkWeightsPrefetch>(
         context, syncLayout, params, winRankAddr, scratch, slice.expertIdx,
         {static_cast<uint32_t>(slice.globalRowStart), 0U, contribution}, batch, async.progress, &async);
 }
@@ -684,9 +651,8 @@ __aicore__ inline void DispatchTokenRange(const TokenDispatchConfig& context, co
 }
 
 template <typename ActivationType>
-__aicore__ inline uint32_t LoadMteExpertCounts(const MoeStageCommonConfig& common, const Params& params,
-                                               TokenDispatchScratch<ActivationType>& scratch, uint32_t expectedEpoch,
-                                               uint32_t requiredExperts = 0U)
+__aicore__ inline void LoadMteExpertCounts(const MoeStageCommonConfig& common, const Params& params,
+                                           TokenDispatchScratch<ActivationType>& scratch, uint32_t expectedEpoch)
 {
     const uint32_t stride = static_cast<uint32_t>(CalcMteExpertCountRankStride(common.moeExpertPerRank));
     const uint32_t wireWords = common.worldSize * stride;
@@ -694,36 +660,6 @@ __aicore__ inline uint32_t LoadMteExpertCounts(const MoeStageCommonConfig& commo
     const uint64_t availableBytes = static_cast<uint64_t>(buffers.routeItemsPerBatch) * sizeof(int32_t) +
                                     static_cast<uint64_t>(buffers.bufferCount) * buffers.copyBufferBytes;
     __gm__ int32_t* wire = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.expertCountRecvPtr);
-    if (UsePeerCountEpoch(params.tilingData)) {
-        // For these shapes the smallest single copy slot (2752 B) already
-        // exceeds the 2 KiB snapshot. Prefix and status have separate storage.
-        constexpr uint32_t words = hybrid_prefix::Ranks * hybrid_prefix::Stride;
-        LocalTensor<int32_t> snapshot(TPosition::VECCALC,
-                                      static_cast<uint32_t>(scratch.validTopkIndexTensor.GetPhyAddr()), words);
-        GlobalTensor<int32_t> global;
-        global.SetGlobalBuffer(wire);
-        // One count packet carries every expert. Probe all its epochs on
-        // the first read; if a later expert is late, only wait for the lead.
-        const uint32_t required = requiredExperts ? requiredExperts : common.moeExpertPerRank;
-        uint32_t checked = common.moeExpertPerRank;
-        uint32_t status = 0U;
-        do {
-            const auto region = hybrid_prefix::NextRead(status);
-            SyncFuncStatic<HardEvent::V_MTE2, SYNC_EVENT_ID2>();
-            DataCopyPad(snapshot[region.offset], global[region.offset], {1U, region.words * 4U, 0U, 0U, 0U},
-                        {false, 0U, 0U, 0U});
-            SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID2>();
-            asc_vf_call<CheckPeerCountVF>(
-                reinterpret_cast<__ubuf__ uint32_t*>(snapshot.GetPhyAddr()),
-                reinterpret_cast<__ubuf__ uint32_t*>(scratch.cumsumInfoTensor.GetPhyAddr()),
-                reinterpret_cast<__ubuf__ uint32_t*>(scratch.expertTokenNumsOutTensor.GetPhyAddr()), checked,
-                expectedEpoch, static_cast<uint32_t>(params.tilingData->nativeLl));
-            SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID2>();
-            status = static_cast<uint32_t>(scratch.expertTokenNumsOutTensor.GetValue(0));
-            if (status) checked = required;
-        } while (status != 0U);
-        return checked;
-    }
     if (static_cast<uint64_t>(wireWords) * sizeof(int32_t) <= availableBytes) {
         const uint32_t stagingAddr = static_cast<uint32_t>(scratch.validTopkIndexTensor.GetPhyAddr());
         LocalTensor<int32_t> snapshot(TPosition::VECCALC, stagingAddr, wireWords);
@@ -748,7 +684,7 @@ __aicore__ inline uint32_t LoadMteExpertCounts(const MoeStageCommonConfig& commo
                 }
             }
         } while (stale != 0U);
-        return common.moeExpertPerRank;
+        return;
     }
     // Unusual small-token-buffer / large-expert-table shapes retain a bounded-UB path.
     for (uint32_t expert = 0; expert < common.moeExpertPerRank; ++expert) {
@@ -764,109 +700,11 @@ __aicore__ inline uint32_t LoadMteExpertCounts(const MoeStageCommonConfig& commo
             scratch.cumsumInfoTensor.SetValue(expert * common.worldSize + source, value & 0x00FFFFFF);
         }
     }
-    return common.moeExpertPerRank;
-}
-
-// Both the lead and the ordinary stage use the same DMA completion and
-// occupancy word. A table release never substitutes for a row-ready flag.
-template <bool NeedCumsumReload, bool PublishOccupancy, uint32_t GroupRows, typename Activation>
-__aicore__ inline int32_t PublishExpertCountTable(const MoeStageCommonConfig& common,
-                                                  const BlockWorkspaceContext& countWorkspace, const Params& params,
-                                                  TokenDispatchScratch<Activation>& scratch)
-{
-    const uint32_t rawCountElementCount = common.worldSize * common.moeExpertPerRank;
-    uint64_t countOffset = GetExpertCountWorkspaceOffset(countWorkspace, common.moeExpertPerRank, 0U, true);
-    SyncFuncStatic<AscendC::HardEvent::V_MTE3, SYNC_EVENT_ID2>();
-    DataCopyPad(scratch.expertRevNumsGlobalTensor[countOffset], scratch.expertTokenNumsOutTensor,
-                {1U, common.moeExpertPerRank * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U});
-    if constexpr (NeedCumsumReload) {
-        DataCopyPad(scratch.cumsumInfoGlobalTensor, scratch.cumsumInfoTensor,
-                    {1U, rawCountElementCount * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U});
-    }
-
-    __gm__ int32_t* countTableReady =
-        reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.flagSendCntCalToUpdParamsPtr) +
-        static_cast<uint64_t>(countWorkspace.blockIdx) * INT_CACHELINE;
-    int32_t readyState = 1;
-    if constexpr (PublishOccupancy) {
-        // prefix已经包含所有源rank：1表示本rank无接收任务，2表示有任务。
-        // 两者都在原MTE3完成后发布；不能按本地发送token数判断接收侧为空。
-        readyState = scratch.cumsumInfoTensor.GetValue(rawCountElementCount - 1U) == 0 ? 1 : 2;
-        if constexpr (GroupRows != 0U) {
-            if (readyState == 2 && UsePeerCountEpoch(params.tilingData)) {
-                // Only the phase modulo the 32 cube cores is needed. Count
-                // tails per expert, overlapping the workspace store above.
-                uint32_t groups = 0U;
-                for (uint32_t expert = 0U; expert < common.moeExpertPerRank; ++expert) {
-                    groups += GetMGroupCountForRows(scratch.expertTokenNumsOutTensor.GetValue(expert), GroupRows);
-                }
-                readyState |= static_cast<int32_t>(groups << 2U);
-            }
-        }
-    }
-    SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID2>();
-    WriteGmByPassDCache(countTableReady, readyState);
-    return readyState;
-}
-
-// Every worker pulls the same first two panels, regardless of how many
-// expert headers passed validation at the time of its initial read. A partial
-// prefix is usable for Dispatch only; the ordinary pass validates the rest.
-template <typename Activation, typename Scale>
-__aicore__ inline ExpertTokenPosition IssueNativeLead(const TokenDispatchConfig& config,
-    const MoeStageCommonConfig& common, const BlockJobContext& job, const MoeSyncWorkspaceLayout& sync,
-    const Params& params, GM_ADDR* windows, TokenDispatchScratch<Activation>& scratch,
-    OptimizedAscendTimerDevice& timer)
-{
-    ExpertTokenPosition pos{};
-    if constexpr (g_coreType == AIV) {
-        if (!params.tilingData->nativeLl || GetSubBlockIdx() != 1U) return pos;
-        const uint32_t epoch = ((params.peermemInfo.recordEpoch >> 13U) * 2U + 1U) & 127U;
-        uint32_t used = 0;
-        uint32_t checked = 0U;
-        scratch.nativeLeadState = 0;
-        timer.SetWave(0);
-        timer.StartSpan(OptimizedAscendTimer::AIV_DISPATCH_ISSUE);
-        while (pos.expertIdx < common.moeExpertPerRank && used < 2U) {
-            const uint32_t count = pos.expertIdx + 1U;
-            if (count > checked) {
-                checked = LoadMteExpertCounts(common, params, scratch, epoch | 128U, count);
-                SyncFuncStatic<HardEvent::S_V, SYNC_EVENT_ID2>();
-                ComputeExpertCountTables(scratch.cumsumInfoTensor, scratch.expertTokenNumsOutTensor, checked,
-                                         common.worldSize, config.maxOutputSize);
-                SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID2>();
-                if (checked == common.moeExpertPerRank &&
-                    params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4) {
-                    // AIC and AIV0 can plan work and fetch B while AIV1 pulls
-                    // the first two panels. FIX still waits on the UB credit.
-                    const BlockWorkspaceContext owner{job.jobIndex, job.totalJobs};
-                    scratch.nativeLeadState =
-                        PublishExpertCountTable<false, true, L1_TILE_M_256>(common, owner, params, scratch);
-                }
-            }
-            const uint32_t rows = scratch.expertTokenNumsOutTensor.GetValue(pos.expertIdx);
-            if (!rows) {
-                ++pos.expertIdx;
-                continue;
-            }
-            while (pos.expertIdx + 1U == count && used < 2U) {
-                const auto old = pos;
-                AdvanceExpertTokenPositionInWave<L1_TILE_M_256>(rows, used + 1U, used, pos);
-                const ExpertTokenRange range{old, pos};
-                DispatchTokenRange<Activation, Scale, L1_TILE_M_256, false>(
-                    config, common, job, sync, params, windows, scratch, range);
-            }
-        }
-        timer.EndSpan(OptimizedAscendTimer::AIV_DISPATCH_ISSUE);
-        timer.SetWave(OptimizedAscendTimer::NO_WAVE);
-    }
-    return pos;
 }
 
 // Wave 进入逐专家流水前一次准备完整 count 表；每个物理 block 只发布一次 ready。
 // W4 Wave-ahead 路径同时将 prefix 持久化到 GM，避免后续 Activation 覆盖 UB 后丢失 Dispatch 状态。
-template <bool NeedCumsumReload = false, bool PublishOccupancy = false, uint32_t GroupRows = 0U,
-          typename ActivationType>
+template <bool NeedCumsumReload = false, bool PublishOccupancy = false, typename ActivationType>
 __aicore__ inline int32_t PrepareMoeExpertTokenCountTable(const MoeStageCommonConfig& common,
                                                           const BlockWorkspaceContext& countWorkspace,
                                                           const Params& params,
@@ -882,13 +720,10 @@ __aicore__ inline int32_t PrepareMoeExpertTokenCountTable(const MoeStageCommonCo
     uint32_t rawCountElementCount = common.worldSize * common.moeExpertPerRank;
     // 每次重新准备输入路由都失效缓存。不能仅靠 expertId，否则重复 launch 可能复用旧计数。
     scratch.peerRowLimitsCache = {};
-    if constexpr (PublishOccupancy && !NeedCumsumReload && GroupRows == L1_TILE_M_256) {
-        if (params.tilingData->nativeLl && scratch.nativeLeadState != 0) return scratch.nativeLeadState;
-    }
     __gm__ int32_t* launchCountSlot0 =
         reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES);
     int32_t expectEpoch = (ReadGmByPassDCache(launchCountSlot0) & 0x7F) | 0x80;
-    if (UsePeerCountEpoch(params.tilingData) || UseDecodeRailRouting(params.tilingData)) {
+    if (UseDecodeRailRouting(params.tilingData)) {
         LoadMteExpertCounts(common, params, scratch, static_cast<uint32_t>(expectEpoch));
     } else {
         GlobalTensor<int32_t> expertCountGlobal;
@@ -929,8 +764,27 @@ __aicore__ inline int32_t PrepareMoeExpertTokenCountTable(const MoeStageCommonCo
     ComputeExpertCountTables(scratch.cumsumInfoTensor, scratch.expertTokenNumsOutTensor, common.moeExpertPerRank,
                              common.worldSize, params.tilingData->maxOutputSize);
     SyncFuncStatic<AscendC::HardEvent::V_S, SYNC_EVENT_ID2>();
-    return PublishExpertCountTable<NeedCumsumReload, PublishOccupancy, GroupRows>(common, countWorkspace, params,
-                                                                                  scratch);
+    uint64_t countOffset = GetExpertCountWorkspaceOffset(countWorkspace, common.moeExpertPerRank, 0U, true);
+    SyncFuncStatic<AscendC::HardEvent::V_MTE3, SYNC_EVENT_ID2>();
+    DataCopyPad(scratch.expertRevNumsGlobalTensor[countOffset], scratch.expertTokenNumsOutTensor,
+                {1U, common.moeExpertPerRank * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U});
+    if constexpr (NeedCumsumReload) {
+        DataCopyPad(scratch.cumsumInfoGlobalTensor, scratch.cumsumInfoTensor,
+                    {1U, rawCountElementCount * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U});
+    }
+
+    __gm__ int32_t* countTableReady =
+        reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.flagSendCntCalToUpdParamsPtr) +
+        static_cast<uint64_t>(countWorkspace.blockIdx) * INT_CACHELINE;
+    int32_t readyState = 1;
+    if constexpr (PublishOccupancy) {
+        // prefix已经包含所有源rank：1表示本rank无接收任务，2表示有任务。
+        // 两者都在原MTE3完成后发布；不能按本地发送token数判断接收侧为空。
+        readyState = scratch.cumsumInfoTensor.GetValue(rawCountElementCount - 1U) == 0 ? 1 : 2;
+    }
+    SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID2>();
+    WriteGmByPassDCache(countTableReady, readyState);
+    return readyState;
 }
 
 /*

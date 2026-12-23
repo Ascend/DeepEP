@@ -1,10 +1,10 @@
 // C310 nibble unpack sequence adapted from DeepGEMM-Ascend-public via DeepEP.
-// Copyright (c) 2026 DeepSeek. MIT license, see LICENSE.
+// Copyright (c) 2026 DeepSeek. MIT license, see ../LICENSE.DeepSeek.
 #pragma once
 
-#include "cube_mx.hpp"
+#include "mx_mmad.hpp"
 
-namespace NativeWave::LL {
+namespace MegaMoePanel {
 namespace mx {
 
 // The packed weight stream pairs consecutive NZ *vectors* at preparation
@@ -114,4 +114,4 @@ __aicore__ inline void expand(const Flow& f, Clock<Trace>& clock)
         feeder.run(f, clock);
     }
 }
-}  // namespace NativeWave::LL
+}  // namespace MegaMoePanel

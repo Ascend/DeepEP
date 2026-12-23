@@ -9,6 +9,13 @@ from api_test_support import quantized_backend as quantized_backend
 from deep_ep_experimental.megamoe import api, backend, ll_weights
 
 
+def test_reject_native_wheel_without_a4_postweight_sizing(monkeypatch):
+    monkeypatch.setattr(api, "require_native", lambda _: SimpleNamespace(create_megamoe_runtime=True))
+    monkeypatch.setitem(sys.modules, api.__package__ + "._C", SimpleNamespace(api_protocol=15))
+    with pytest.raises(RuntimeError, match="versions differ"):
+        api._extension.__wrapped__()
+
+
 @pytest.fixture
 def peer(monkeypatch):
     monkeypatch.setattr(api, "_extension", lambda: SimpleNamespace(ll_device_supported=lambda: True))
@@ -221,15 +228,29 @@ def test_ll_conversion_failure_precedes_collective_selection(backend, automatic,
 
 
 @pytest.mark.parametrize("mma,shared", [("fp8xfp4", 2), ("fp4xfp4", 1)])
-def test_preweighted_mte_without_registered_window(backend, mma, shared):
+@pytest.mark.parametrize("pre", [False, True])
+def test_w4_mte_weight_placement_without_registered_window(backend, mma, shared, pre):
     backend.ext.ll_device_supported = lambda: False
-    backend.ext.buffer_size = lambda *args, **kwargs: 2 << 20
+    calls = []
+
+    def size(*args, **kwargs):
+        calls.append((args[5], kwargs))
+        return 2 << 20
+
+    backend.ext.buffer_size = size
+    backend.ext.Plan = lambda *args, **kwargs: SimpleNamespace(pre=args[13], **kwargs)
     buf = api.SymmBuffer(
-        backend.buffer.group, 128, 32, 16, 3584, 3072, shared, mma, ranks_per_node=2, route_weight_before_quant=True,
+        backend.buffer.group, 128, 32, 16, 3584, 3072, shared, mma, ranks_per_node=2,
+        **({"route_weight_before_quant": True} if pre else {}),
     )
     try:
+        buf.prepare(32)
         assert not buf.uses_ll and buf._session_backend == "mte"
-        assert buf.route_weight_before_quant and buf.topk_weights.shape == (32, 16)
+        assert buf.route_weight_before_quant is buf._plan.pre is pre
+        assert buf.topk_weights.shape == (32, 16)
+        if mma == "fp4xfp4":
+            assert calls == [(True, dict(is_a4w4=True, route_weight_before_quant=pre))]
+            assert buf.routed_mode == "a4w4" and buf.x_fp4.shape == (32, 1792)
     finally:
         buf.destroy()
 

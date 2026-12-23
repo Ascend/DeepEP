@@ -4,7 +4,7 @@
 #pragma once
 #include "mega_moe_gmm1_activation.hpp"
 
-// Native MX projections use FP8 weights or packed ND FP4 weights.
+// MX projections use FP8 weights or packed ND FP4 weights.
 namespace MegaMoeOptimizedImpl {
 namespace GmmKernel {
 // NotifyVector(0) targets AIV0. The extra routing bit targets the other
@@ -227,7 +227,7 @@ __aicore__ inline void Gmm1Aiv0EpilogueGeneric(WorkSet& workSet, const GMMAddrIn
             KernelConfig::IS_SHARED ? OptimizedAscendTimer::AIV_SHARED_SWIGLU : OptimizedAscendTimer::AIV_SWIGLU;
         uint32_t rows = Get<M_VALUE>(actualShape);
         if constexpr (KernelConfig::IS_A4W4) {
-            static_assert(IsGmm1Interleaved, "Native FP4 GMM1 requires paired gate/up weights");
+            static_assert(IsGmm1Interleaved, "FP4 GMM1 requires paired gate/up weights");
             if (gmmAddrInfo.a4SplitRows) {
                 const uint32_t first = GetSubBlockIdx() * L1_TILE_M_128;
                 if (first >= rows) continue;  // No upper FIX write on a short last tile.
@@ -238,11 +238,13 @@ __aicore__ inline void Gmm1Aiv0EpilogueGeneric(WorkSet& workSet, const GMMAddrIn
         OptimizedAscendTimerTileScope tile(gmmAddrInfo.timer, stage, mLoc, nLoc, rows);
         if constexpr (KernelConfig::IS_A4W4) {
             WaitForCube();
-            // The paired cube has observed dispatch readiness. Forward that dependency
-            // from PIPE_V before MTE2 reads the routing weights in the same rows.
-            SyncFuncStatic<HardEvent::V_MTE2, SYNC_EVENT_ID2>();
-            activationQuantOp.LoadRouteWeights(gmmAddrInfo.metaInfoGlobal, mLoc, rows);
-            SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID2>();
+            if constexpr (ActivationQuantOp::kPreweight) {
+                // The cube has observed dispatch readiness. Forward that dependency
+                // from PIPE_V before MTE2 reads the routing weights in the same rows.
+                SyncFuncStatic<HardEvent::V_MTE2, SYNC_EVENT_ID2>();
+                activationQuantOp.LoadRouteWeights(gmmAddrInfo.metaInfoGlobal, mLoc, rows);
+                SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID2>();
+            }
             AscendC::SetCtrlSpr<60, 60>(0);
             activationQuantOp.QuantizeFp4Pair(rows);
             NotifyCube();
@@ -318,7 +320,7 @@ __aicore__ inline void Gmm1ExecGeneric(Scheduler& scheduler, const Params& param
             }
         }
     } else {
-        // AIV1 joins the native packed epilogue only for a split M tile.
+        // AIV1 joins the packed epilogue only for a split M tile.
         {
             Gmm1Aiv0EpilogueGeneric<IsGmm1Interleaved, IsWaveFlagGrained>(workSet, gmmAddrInfo, config, startLoopIdx,
                                                                           tileNum, activationQuantOp, pingpongIdx);
@@ -330,16 +332,16 @@ __aicore__ inline void Gmm1ExecGeneric(Scheduler& scheduler, const Params& param
 template <typename ElementA, typename EpilogueElementA, typename ElementB, typename ElementC, typename ElementMxScaleA,
           typename ElementMxScaleB, bool IsWeightNZ = false, uint32_t Gmm1TileM = L1_TILE_M_256,
           uint32_t EpilogueTileM = Gmm1TileM, bool IsShared = false, bool IsGmm1Interleaved = false,
-          bool IsWaveFlagGrained = false>
-__aicore__ inline void RunGmm1Generic(BlockEpilogueActivationMxQuant<EpilogueElementA, ElementC, EpilogueTileM,
-                                                                     L1_TILE_N, false, IsGmm1Interleaved>& epilogueOp,
-                                      const Params& params,
-                                      const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
-                                      const GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx, int32_t& vecSetSyncCom,
-                                      const BlockJobContext& blockJob, uint32_t expertBeforeCnt, uint32_t expertIdx,
-                                      uint16_t& pingpongIdx, void* blockMmadContext = nullptr,
-                                      bool allowWeightL2Bypass = false)
+          bool IsWaveFlagGrained = false, bool Preweight = false>
+__aicore__ inline void RunGmm1Generic(
+    BlockEpilogueActivationMxQuant<EpilogueElementA, ElementC, EpilogueTileM, L1_TILE_N, Preweight, IsGmm1Interleaved>&
+        epilogueOp,
+    const Params& params, const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
+    const GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx, int32_t& vecSetSyncCom, const BlockJobContext& blockJob,
+    uint32_t expertBeforeCnt, uint32_t expertIdx, uint16_t& pingpongIdx, void* blockMmadContext = nullptr,
+    bool allowWeightL2Bypass = false)
 {
+    static_assert(!IsShared || !Preweight, "Shared experts have no routing weights");
     using GmmConfig = GmmKernel::Config<false, ElementA, ElementB, ElementC, ElementMxScaleA, ElementMxScaleB,
                                         IsWeightNZ, IsShared, IsGmm1Interleaved, IsWaveFlagGrained>;
     auto config = GmmConfig::BuildGmm1ProblemConfig(problemShape, blockJob, Gmm1TileM);
@@ -381,14 +383,13 @@ __aicore__ inline void RunGmm1Generic(BlockEpilogueActivationMxQuant<EpilogueEle
 template <typename ElementA, typename EpilogueElementA, typename ElementB, typename ElementC, typename ElementMxScaleA,
           typename ElementMxScaleB, bool IsWeightNZ = false, uint32_t Gmm1TileM = L1_TILE_M_256,
           uint32_t EpilogueTileM = Gmm1TileM, bool IsShared = false, bool IsGmm1Interleaved = false,
-          bool IsWaveFlagGrained = false>
-__aicore__ inline void RunGmm1Generic(BlockEpilogueActivationMxQuant<EpilogueElementA, ElementC, EpilogueTileM,
-                                                                     L1_TILE_N, false, IsGmm1Interleaved>& epilogueOp,
-                                      const Params& params,
-                                      const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
-                                      const GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx, int32_t& vecSetSyncCom,
-                                      uint32_t expertBeforeCnt, uint32_t expertIdx, uint16_t& pingpongIdx,
-                                      void* blockMmadContext = nullptr, bool allowWeightL2Bypass = false)
+          bool IsWaveFlagGrained = false, bool Preweight = false>
+__aicore__ inline void RunGmm1Generic(
+    BlockEpilogueActivationMxQuant<EpilogueElementA, ElementC, EpilogueTileM, L1_TILE_N, Preweight, IsGmm1Interleaved>&
+        epilogueOp,
+    const Params& params, const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
+    const GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx, int32_t& vecSetSyncCom, uint32_t expertBeforeCnt,
+    uint32_t expertIdx, uint16_t& pingpongIdx, void* blockMmadContext = nullptr, bool allowWeightL2Bypass = false)
 {
     BlockJobContext blockJob{static_cast<uint32_t>(GetBlockIdx() / GetTaskRation()),
                              static_cast<uint32_t>(GetBlockNum())};
@@ -401,7 +402,7 @@ __aicore__ inline void RunGmm1Generic(BlockEpilogueActivationMxQuant<EpilogueEle
 template <typename QuantOutType, typename ActivationOutType, typename QuantScaleType, uint32_t Gmm1TileM,
           uint32_t EpilogueTileM, bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false, bool IsShared = false,
           typename BlockEpilogue>
-__aicore__ inline void RunGmm1A8W8(const GmmExecutionConfig& gmmConfig, const Params& gmmParams,
+__aicore__ inline void RunGmm1Mx(const GmmExecutionConfig& gmmConfig, const Params& gmmParams,
                                    BlockEpilogue& epilogueOp, const GMMAddrInfo& gmmAddrInfo,
                                    const ProblemShape& problemShape, uint32_t globalTokenStartIndex,
                                    GmmRuntimeState& runtimeState, uint32_t expertIdx,
@@ -424,26 +425,4 @@ __aicore__ inline void RunGmm1A8W8(const GmmExecutionConfig& gmmConfig, const Pa
         allowWeightL2Bypass);
 }
 
-template <typename QuantOutType, typename WeightType, typename ActivationOutType, typename QuantScaleType,
-          bool EnableA8W4, uint32_t Gmm1TileM, bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false,
-          typename BlockEpilogue>
-__aicore__ inline void RunSharedExpertGmm1ActivationStage(
-    const MoeStageCommonConfig& commonConfig, const GmmExecutionConfig& gmmConfig, const Params& gmmParams,
-    BlockEpilogue& epilogueOp, const GMMAddrInfo& gmmAddrInfo, const ProblemShape& problemShape,
-    GmmRuntimeState& runtimeState, uint32_t sharedExpertIdx, int32_t* gmm1TileReadySequence = nullptr,
-    void* persistentBlockMmadContext = nullptr, bool allowWeightL2Bypass = false)
-{
-    uint32_t expertBeforeCnt = sharedExpertIdx * commonConfig.tokenNum;
-    if constexpr (EnableA8W4) {
-        RunGmm1A8W4<QuantOutType, WeightType, bfloat16_t, QuantScaleType, QuantScaleType, Gmm1TileM, L1_TILE_M_256,
-                    true, IsWaveFlagGrained>(epilogueOp, gmmParams, problemShape, gmmAddrInfo,
-                                             runtimeState.startBlockIdx, *gmm1TileReadySequence, gmmConfig.blockJob,
-                                             expertBeforeCnt, sharedExpertIdx);
-    } else {
-        RunGmm1A8W8<QuantOutType, ActivationOutType, QuantScaleType, Gmm1TileM, Gmm1TileM, IsGmm1Interleaved,
-                    IsWaveFlagGrained, true>(gmmConfig, gmmParams, epilogueOp, gmmAddrInfo, problemShape,
-                                             expertBeforeCnt, runtimeState, sharedExpertIdx, persistentBlockMmadContext,
-                                             allowWeightL2Bypass);
-    }
-}
 }  // namespace MegaMoeOptimizedImpl

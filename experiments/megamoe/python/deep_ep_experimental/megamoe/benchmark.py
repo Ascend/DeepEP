@@ -115,6 +115,7 @@ def accuracy(
         total_tokens=bs,
         check_tokens=check_tokens,
         golden_path=str(cache_path(golden_dir, spec, rank)),
+        route_weight_before_quant=spec["route_weight_before_quant"],
         counts_equal=bool(np.array_equal(counts.cpu().numpy(), expected_local)),
         policy="cpu_mixed_error",
         reference="cached_numpy_quantization_aware_not_bitwise",
@@ -158,8 +159,8 @@ def expected_ctp_rows(incoming, rank):
         return int(incoming[peers // 8 != rank // 8].sum())
 
     # At EP16/24 the remaining senders use MTE even for some remote rows.
-    # Match ll/routes.hpp's peer ordering and M16-aligned cuts, then invert
-    # the return stripe in ll/returns.hpp to identify each row's SQ owner.
+    # Match the dispatch peer ordering and M16-aligned cuts, then invert
+    # the return stripe in mega_moe_panel_combine.hpp to identify each row's SQ owner.
     phase = rank // 2 + 2 * (rank // 8) + 3
     block = sent = 0
     for expert, counts in enumerate(incoming.T):
@@ -181,9 +182,10 @@ def expected_ctp_rows(incoming, rank):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="smoke", help="Packaged name or JSON path")
-    parser.add_argument("--bs-values", help="Only model config override, e.g. 96,4096")
+    parser.add_argument("--bs-values", help="Override batch sizes, e.g. 96,4096")
     parser.add_argument("--mode", choices=("accuracy", "perf"), default="accuracy")
-    parser.add_argument("--input", choices=("bf16", "fp8"), help="Defaults to fp8 for pre-quant routing, bf16 otherwise")
+    parser.add_argument("--input", choices=("bf16", "fp8"), help="Defaults to fp8 for A4W4 and DeepGEMM presets")
+    parser.add_argument("--route-weight-before-quant", action=argparse.BooleanOptionalAction)
     parser.add_argument(
         "--routing",
         choices=("balanced", "random", "skewed"),
@@ -202,9 +204,8 @@ def main():
     parser.add_argument("--clock-align-lead-us", type=int, default=200000)
     args = parser.parse_args()
     config = load_config(args.config, args.bs_values)
-    if args.input is None:
-        pre = config.get("route_weight_before_quant", config.get("numerics", "").startswith("deepgemm-"))
-        args.input = "fp8" if pre else "bf16"
+    if args.route_weight_before_quant is not None:
+        config["route_weight_before_quant"] = args.route_weight_before_quant
     if args.check_tokens < 0 or not 0 < args.relative_rmse < 1:
         parser.error("Invalid accuracy sample count or tolerance")
     import torch
@@ -234,6 +235,7 @@ def run(args, config, group):
 
     rank, world = group.rank(), group.size()
     policy = contract(config, world, config["bs_values"][0], args.input, args.routing, args.check_tokens)
+    args.input = policy["input"]
     packed = policy["routed_mode"] == "a4w4"
     eight = policy["routed_mode"] == "a8w8"
     pre = policy["route_weight_before_quant"]
@@ -242,8 +244,6 @@ def run(args, config, group):
     # runs each BS separately when capacity-specific measurements are wanted.
     capacity = max(config["bs_values"])
     hccl = _needs_hccl(policy, world, per_host, capacity)
-    if pre and args.input != "fp8":
-        raise ValueError("Use --input fp8 for independently quantized FP4 routed and FP8 shared inputs")
     if eight and (config["model"]["num_shared_experts"] or pre):
         raise ValueError("A8W8 requires a post-weighted S0 plan")
     forward = fp4_fp4_mega_moe if packed else fp8_fp4_mega_moe
@@ -300,6 +300,8 @@ def run(args, config, group):
         device_communication="auto",
         api=forward.__name__,
         numerical_contract=policy["numerical_contract"],
+        route_weight_before_quant=pre,
+        deepgemm_input=policy["deepgemm_input"],
         measurement="full_moe",
         weight_storage=policy["weight_storage"],
         clock_align=bool(args.clock_align),
@@ -362,7 +364,7 @@ def run(args, config, group):
         if args.input == "bf16":
             activation = torch.from_numpy(x).to(device="npu", dtype=torch.bfloat16)
         else:
-            data, scale = quantize_deepgemm(x) if pre else quantize_input(x)
+            data, scale = quantize_deepgemm(x) if policy["deepgemm_input"] else quantize_input(x)
             if packed:
                 encoded, sf4 = quantize_deepgemm(x, fp4=True)
                 buffer.x_fp4[:bs].copy_(torch.from_numpy(encoded))
@@ -472,6 +474,7 @@ def run(args, config, group):
             report["alignment"] = {"device_clock": True} if gate else config["alignment"]
             report["measurement"] = "full_moe"
             report["backend"] = buffer.last_launched_backend
+            report["route_weight_before_quant"] = pre
             report["last_launched_ll"] = buffer.last_launched_ll
             report["kernel_names"] = sorted({sample["name"] for sample in samples})
             (case / "profiling.json").write_text(json.dumps(report, indent=2), encoding="utf-8")

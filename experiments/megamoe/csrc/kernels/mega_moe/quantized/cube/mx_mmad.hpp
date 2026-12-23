@@ -1,11 +1,11 @@
 // C310 MX instruction sequences adapted from DeepGEMM-Ascend-public via DeepEP.
-// Copyright (c) 2026 DeepSeek. MIT license, see LICENSE.
+// Copyright (c) 2026 DeepSeek. MIT license, see ../LICENSE.DeepSeek.
 #pragma once
 
-#include "plan.hpp"
+#include "../common/mega_moe_panel_schedule.hpp"
 #include <type_traits>
 
-namespace NativeWave::LL::mx {
+namespace MegaMoePanel::mx {
 
 // The FP8 shared projection sets the maximum footprint. FP4 keeps the
 // same slot addresses, so a change of precision never requires a reset.
@@ -188,4 +188,4 @@ struct Matrix {
         }
     }
 };
-}  // namespace NativeWave::LL::mx
+}  // namespace MegaMoePanel::mx

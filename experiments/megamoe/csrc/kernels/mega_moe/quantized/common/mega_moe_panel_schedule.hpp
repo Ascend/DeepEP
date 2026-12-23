@@ -1,13 +1,13 @@
-// Low-latency schedule for native optimized Wave plans.
+// Shared AIC/AIV schedule for registered W4 panels.
 // Projection tiling follows the DeepEP feat/ep64-ll-optimization study.
-// See LICENSE for the DeepSeek MIT notice for adapted C310 primitives.
+// See ../LICENSE.DeepSeek for the DeepSeek MIT notice for adapted C310 primitives.
 #pragma once
-#include "../common/ll_window_layout.hpp"
+#include "mega_moe_window_layout.hpp"
 #include "../../common/ascend_timer_v2.hpp"
 #include <c_api/asc_simd.h>
 
-namespace NativeWave::LL {
-constexpr bool Packed = DEEPEP_LL_PACKED;
+namespace MegaMoePanel {
+constexpr bool Packed = DEEPEP_PANEL_FP4;
 constexpr uint32_t MaxLocal = Window::MaxLocal;
 // Each expert contributes at most one partial M256 panel. Bound the
 // number of full panels by both the EP fan-in and the expert directory.
@@ -26,7 +26,7 @@ static_assert(Lines + ProgressBytes <= Window::Results);
 constexpr uint32_t Alternate = Window::Records + 2 * Window::RecordPage;
 constexpr uint32_t AlternateLines = Alternate + (Lines - Protocol);
 static_assert(!(Alternate & 511U));
-static_assert(AlternateLines + ProgressBytes <= Window::Input);
+static_assert(AlternateLines + ProgressBytes <= Window::Heads);
 
 __aicore__ inline uint32_t panelCount(uint32_t encoded)
 {
@@ -358,4 +358,4 @@ struct Clock {
         }
     }
 };
-}  // namespace NativeWave::LL
+}  // namespace MegaMoePanel

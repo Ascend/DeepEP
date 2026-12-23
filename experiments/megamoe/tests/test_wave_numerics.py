@@ -47,6 +47,33 @@ def test_route_weight_enters_swiglu_before_mx_rounding(mode, soft):
     assert np.any(output[0]) and not np.any(output[1])
 
 
+@pytest.mark.parametrize("mode", ["a4w4", "a8w4"])
+def test_post_weighting_preserves_routed_mx_precision(mode):
+    x = ref.bf16(np.linspace(-3, 3, 3 * 64).reshape(3, 64))
+    eye = np.eye(64, dtype=np.float32)
+    weights = np.array([0.37, -0.69, 0.0], dtype=np.float32)
+    value = x / (1 + np.exp(-x)) * x
+    if mode == "a4w4":
+        hidden = ref.unpack_weight(ref.quantize_deepgemm(value, fp4=True))
+    else:
+        hidden = ref.dequantize_input(*ref.quantize_input(value))
+    actual = ref.expert_forward(x, np.vstack([eye, eye]), eye, route_weight=weights, routed_mode=mode)
+    np.testing.assert_array_equal(actual, hidden * weights[:, None])
+
+
+@pytest.mark.parametrize("mode", ["a4w4", "a8w4"])
+def test_ep64_preset_override_does_not_change_inputs(mode, tmp_path):
+    config = benchmark.load_config(f"ep64_ll_{mode}_e384")
+    pre = golden.contract(config, 64, 32, None, "balanced", 0)
+    config["route_weight_before_quant"] = False
+    post = golden.contract(config, 64, 32, None, "balanced", 0)
+    assert pre["route_weight_before_quant"] and not post["route_weight_before_quant"]
+    assert pre["input"] == post["input"] == "fp8" and pre["deepgemm_input"] and post["deepgemm_input"]
+    assert pre["activation_clamp"] == post["activation_clamp"] == 10
+    assert golden.cache_path(tmp_path, pre, 0) != golden.cache_path(tmp_path, post, 0)
+    assert not benchmark._needs_hccl(post, 64, 8, 32)
+
+
 @pytest.mark.parametrize("preweight", [False, True])
 def test_soft_clamp_retains_small_signals(preweight):
     # A large finite limit leaves these lanes unchanged in FP32. The
@@ -73,9 +100,10 @@ def test_rms_rounding_and_worst_row():
     assert ref.row_relative_rmse(predicted, expected) == 0.125
 
 
-def test_golden_uses_fp8_for_shared_with_no_local_routes(monkeypatch):
+@pytest.mark.parametrize("pre", [False, True])
+def test_golden_uses_fp8_for_shared_with_no_local_routes(monkeypatch, pre):
     model = dict(hidden=64, intermediate_hidden=64, num_experts=2, num_topk=1, num_shared_experts=1)
-    cfg = dict(model=model, seed=81, numerics="deepgemm-a4w4", rms_eps=1e-5)
+    cfg = dict(model=model, seed=81, numerics="deepgemm-a4w4", route_weight_before_quant=pre, rms_eps=1e-5)
     x = ref.bf16(np.linspace(-1, 1, 192).reshape(3, 64))
     ids = np.zeros((3, 1), dtype=np.int32)
     monkeypatch.setattr(benchmark, "inputs", lambda *args, **kwargs: (x, ids, np.zeros_like(ids, dtype=np.float32)))

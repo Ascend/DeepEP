@@ -13,7 +13,6 @@
 #else
 #include "kernel_operator.h"
 #endif
-#include "shmem.h"
 #include "../common/ascend_timer_v2_device.hpp"
 #include "kernel_tiling/kernel_tiling.h"
 #include "kernel_operator_list_tensor_intf.h"
@@ -22,10 +21,8 @@
 #include "adv_api/reduce/reduce.h"
 #include "../common/mega_moe_gmm_common.hpp"
 #include "../common/mega_moe_utils.hpp"
-#include "../common/mega_moe_peer_policy.hpp"
 #include "../../common/mega_moe_mxfp8_utils.hpp"
 #include "../../mc2_common/quantize_functions.hpp"
-#include "mega_moe_native_return.hpp"
 
 namespace MegaMoeOptimizedImpl {
 
@@ -40,20 +37,12 @@ struct CombineTokenRoute {
     uint32_t topkIdx;
 };
 
-// The direct EP64 dispatch packs rank and flattened (token, k) in the first word.
-__aicore__ inline CombineTokenRoute UnpackPeerRoute(uint32_t tag)
-{
-    const uint32_t flat = tag & 0xffffU;
-    return {(tag >> 16U) & 63U, flat / FLASH_PEER_TOPK, flat % FLASH_PEER_TOPK};
-}
-
 __aicore__ inline CombineTokenRoute LoadCombineTokenRoute(const LocalTensor<int32_t>& metaInfoTensor,
                                                           uint32_t recordIdx)
 {
     uint32_t recordBase = recordIdx * META_INFO_SIZE;
-    const uint32_t rank = static_cast<uint32_t>(metaInfoTensor.GetValue(recordBase + RANK_ID));
-    if (rank >> 31U) return UnpackPeerRoute(rank);
-    return {rank, static_cast<uint32_t>(metaInfoTensor.GetValue(recordBase + TOKEN_ID)),
+    return {static_cast<uint32_t>(metaInfoTensor.GetValue(recordBase + RANK_ID)),
+            static_cast<uint32_t>(metaInfoTensor.GetValue(recordBase + TOKEN_ID)),
             static_cast<uint32_t>(metaInfoTensor.GetValue(recordBase + TOPK_INDEX))};
 }
 
@@ -62,10 +51,6 @@ __aicore__ inline CombineTokenRoute LoadCombineTokenRoute(const LocalTensor<int3
 __aicore__ inline CombineTokenRoute LoadGmCombineTokenRoute(const Params& params, uint64_t row)
 {
     auto record = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr) + row * META_INFO_SIZE;
-    if (params.tilingData->peerPutMode) {
-        const uint32_t tag = static_cast<uint32_t>(ReadGmByPassDCache(record + RANK_ID));
-        if (tag >> 31U) return UnpackPeerRoute(tag);
-    }
     return {static_cast<uint32_t>(ReadGmByPassDCache(record + RANK_ID)),
             static_cast<uint32_t>(ReadGmByPassDCache(record + TOKEN_ID)),
             static_cast<uint32_t>(ReadGmByPassDCache(record + TOPK_INDEX))};
@@ -135,13 +120,6 @@ struct WaveCombineBufferConfig {
 struct WaveCombineScratch {
     LocalTensor<int32_t> metaInfoTensor;
     LocalTensor<bfloat16_t> rowBufferTensor;
-    bool peerRoutesPending = false;
-    NativeReturns::State native;
-#if ACLSHMEM_UDMA_SUPPORTED
-    // Each queue keeps its own deferred WQEs until submit or the final marker.
-    aclshmemx_submit_state_t returnBatch[2]{};
-    uint32_t startedQueues = 0U;
-#endif
 };
 
 constexpr uint32_t WAVE_COMBINE_MIN_ROW_BUFFER_COUNT = 2U;
@@ -436,24 +414,21 @@ __aicore__ inline void Gmm2AicMmadA8W4(BlockMmad& blockMmad, Scheduler& schedule
                      : (TokenCombine ? OptimizedAscendTimer::AIC_GMM2_ISSUE : OptimizedAscendTimer::AIC_GMM2),
             mLoc, nLoc, Get<M_VALUE>(actualShape), config.tileN);
 
-        // Only weight and scale fetches can precede the wave's activation-ready flag.
-        const uint32_t wave = mLoc / L1_TILE_M_256;
-        const bool first = Config::IS_WAVE_FLAG_GRAINED ? wave != lastWaveWaited : loopIdx == startLoopIdx;
-        const bool defer = TokenCombine && gmmAddrInfo.prefetchWeightScale;
-        if (first && !defer) WaitForGmm2InputReady<IsShared>(gmmAddrInfo, config, mLoc);
-        lastWaveWaited = wave;
+        if constexpr (Config::IS_WAVE_FLAG_GRAINED) {
+            uint32_t waveIdx = mLoc / L1_TILE_M_256;
+            if (waveIdx != lastWaveWaited) {
+                WaitForGmm2InputReady<IsShared>(gmmAddrInfo, config, mLoc);
+                lastWaveWaited = waveIdx;
+            }
+        } else if (loopIdx == startLoopIdx) {
+            WaitForGmm2InputReady<IsShared>(gmmAddrInfo, config, mLoc);
+        }
 
         if constexpr (AivWriteback) {
             // Both halves of the short-M FIX output must wait before touching the single UB tile.
             SharedGmm2AivCompletion::WaitProducerSlot();
         }
-        if (defer) {
-            blockMmad.Compute(mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape), [&]() __aicore__ {
-                if (first) WaitForGmm2InputReady<IsShared>(gmmAddrInfo, config, mLoc);
-            });
-        } else {
-            blockMmad.Compute(mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
-        }
+        blockMmad.Compute(mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
         if constexpr (AivWriteback) {
             SharedGmm2AivCompletion::PublishProducerSlot();
         } else if constexpr (NotifyCombineTileReady && !IsShared) {
@@ -653,17 +628,7 @@ __aicore__ inline void UpdateMoeExpertGmm2GlobalBuffer(const GmmExecutionConfig&
     uint64_t activationScaleWidth =
         Ops::Base::CeilDiv(activationOutputWidth, static_cast<uint64_t>(MXFP_DIVISOR_SIZE)) * MXFP_MULTI_BASE_SIZE;
 
-    const auto outputRow = workspace.ResultRow(expertContext.expertIdx, rowOffsetInExpert, globalTokenStartIndex);
-    if constexpr (g_coreType == AIC) {
-        if (workspace.resultCounterStride && rowOffsetInExpert >= WorkspaceInfo::ResultRows) {
-            // No FIX fence: the previous generation was issued eight groups ago.
-            // Only its senders can certify that both local DMA and URMA are done.
-            const uint32_t previous = rowOffsetInExpert - WorkspaceInfo::ResultRows;
-            auto* released = reinterpret_cast<__gm__ int32_t*>(workspace.Released(expertContext.expertIdx, previous));
-            WaitUntilGmFlagAtLeast(released, FLASH_PEER_OWNERS);
-        }
-    }
-    gmmAddrInfo.gmm2OutGlobal = workspace.gmm2MmadResPtr + outputRow * tokenHiddenDim * sizeof(bfloat16_t);
+    gmmAddrInfo.gmm2OutGlobal = workspace.gmm2MmadResPtr + globalTokenStartIndex * tokenHiddenDim * sizeof(bfloat16_t);
     gmmAddrInfo.metaInfoGlobal = workspace.metaInfoPtr + globalTokenStartIndex * META_INFO_SIZE * sizeof(int32_t);
     gmmAddrInfo.aGlobal = workspace.activationQuantDataPtr + globalTokenStartIndex * activationOutputWidth /
                                                                  activationOutputElementsPerByte *
@@ -811,11 +776,10 @@ __aicore__ inline void RunTokenCombineSlice(const MoeStageCommonConfig& common, 
     for (uint32_t done = 0U; done < owned.count;) {
         uint32_t count = owned.count - done;
         count = count < WAVE_COMBINE_META_INFO_TOKEN_CAPACITY ? count : WAVE_COMBINE_META_INFO_TOKEN_CAPACITY;
-        OptimizedAscendTimerTileScope rows(timer.Enabled() ? &timer : nullptr,
-                                           persistentSequence != nullptr && !params.tilingData->peerPutMode
-                                               ? OptimizedAscendTimer::AIV_COMBINE_ISSUE
-                                               : OptimizedAscendTimer::AIV_COMBINE,
-                                           owned.start + done, static_cast<uint32_t>(-1), count);
+        OptimizedAscendTimerTileScope rows(
+            timer.Enabled() ? &timer : nullptr,
+            persistentSequence != nullptr ? OptimizedAscendTimer::AIV_COMBINE_ISSUE : OptimizedAscendTimer::AIV_COMBINE,
+            owned.start + done, static_cast<uint32_t>(-1), count);
         if constexpr (!InputReadyChecked) {
             if (done == 0U) {
                 OptimizedAscendTimerWaitScope wait(timer.Enabled() ? &timer : nullptr,

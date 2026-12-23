@@ -143,7 +143,7 @@ def make_weights(experts, hidden, intermediate, seed, *, weight_bits=4):
 
 def expert_forward(
     x, w1, w2, *, route_weight=None, route_weight_before_quant=False, routed_mode="a8w4",
-    activation_clamp=None, soft_clamp=False,
+    activation_clamp=None, soft_clamp=False, shared=False,
 ):
     """Evaluate a projection from dequantized input and planar weights.
 
@@ -167,10 +167,12 @@ def expert_forward(
         raise ValueError("Soft SwiGLU requires activation_clamp")
     value = gate / (1 + np.exp(np.clip(-gate, -80, 80))) * up
     weight = None if route_weight is None else np.asarray(route_weight, dtype=np.float32).reshape(-1, 1)
-    if route_weight_before_quant:
-        if weight is not None:
-            value *= weight
-        packed = routed_mode == "a4w4"
+    if shared and weight is not None:
+        raise ValueError("Shared experts do not take routing weights")
+    if weight is not None and route_weight_before_quant:
+        value *= weight
+    if route_weight_before_quant or routed_mode == "a4w4":
+        packed = routed_mode == "a4w4" and not shared
         pair = quantize_deepgemm(value, fp4=packed)
         activation = unpack_weight(pair) if packed else dequantize_input(*pair)
     else:

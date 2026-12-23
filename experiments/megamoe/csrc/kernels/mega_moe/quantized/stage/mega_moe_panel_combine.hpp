@@ -1,25 +1,23 @@
-// LL Wave row-striped return pipeline. The C310 queue format and
+// Row-striped panel return pipeline. The C310 queue format and
 // segment sentinel protocol follow the DeepEP LL study (DeepSeek 2026,
-// MIT, see LICENSE). The two result banks must start filled with 0xff.
+// MIT, see ../LICENSE.DeepSeek). The two result banks must start filled with 0xff.
 #pragma once
-#include "plan.hpp"
+#include "../common/mega_moe_panel_schedule.hpp"
 #include <type_traits>
 #include "kernels/mega_moe_urma/common/mega_moe_transport.hpp"
 
-namespace NativeWave::LL {
+namespace MegaMoePanel {
 namespace striped {
 using Lane = MegaMoeUrma::DirectUrmaLane;
 constexpr uint32_t Segment = 512U;
 constexpr uint32_t Marker = 32U;
 constexpr uint32_t Cores = 32U;
 constexpr uint32_t Workers = 2U * Cores;
-constexpr uint32_t Keep = 2U;
 constexpr uint32_t MaxRow = Window::MaxWidth * sizeof(bfloat16_t);
 constexpr uint32_t MaxRoutes = Window::MaxRoutes;
 constexpr uint32_t Burst = 32U;
 constexpr uint32_t Page = 256U;
 constexpr uint32_t CopyArea = 172U << 10;
-constexpr uint32_t Map = CopyArea + Keep * MaxRow;
 constexpr uint32_t Batch = 216U << 10;
 constexpr uint32_t Panels = 220U << 10;
 constexpr uint32_t Tags = 223U << 10;
@@ -59,6 +57,9 @@ struct Address {
     uint64_t base, target, eidLo, eidHi, key;
 };
 constexpr uint32_t MapBytes = Window::Peers * sizeof(Address);
+// Four DMA events are free after the activation and dispatch lanes.
+constexpr uint32_t Map = Batch - MapBytes;
+static_assert(CopyArea + 2U * MaxRow <= Map);
 static_assert(MapBytes % 32U == 0U && Map + MapBytes <= Batch && 64U + MapBytes <= CacheStride);
 
 struct Transmitter {
@@ -252,7 +253,7 @@ struct Sender {
     striped::Transmitter tx;
     uint32_t block = 0, blocks = 0, rows = 0, cursor = 0;
     uint32_t sent = 0, copied = 0, trigger = 0;
-    uint32_t tagsThrough = 0;
+    uint32_t tagsThrough = 0, copySlots = 0;
     bool done = false, loaded = false;
 
     __aicore__ inline void init(const Flow& f)
@@ -262,6 +263,9 @@ struct Sender {
         const uint32_t work = f.a.bs * f.routesN();
         const uint32_t stripe = f.locals() * striped::Cores;
         trigger = work < stripe ? 1U : (work <= 2U * stripe ? 2U : (work <= 8U * stripe ? 4U : 12U));
+        // Narrow rows can keep four local writes in flight. The physical
+        // UB span ends before the endpoint map for every supported width.
+        copySlots = 4U * striped::bytesPerRow(f) <= striped::Map - striped::CopyArea ? 4U : 2U;
         tx.init(f);
     }
 
@@ -325,10 +329,10 @@ struct Sender {
 
     __aicore__ inline void copy(__gm__ bfloat16_t* dst, __gm__ bfloat16_t* src, uint32_t bytes)
     {
-        const uint32_t slot = copied % striped::Keep;
+        const uint32_t slot = copied & (copySlots - 1U);
         const uint32_t event = slot + 4U;
-        auto* row = striped::ub<bfloat16_t>(striped::CopyArea + slot * striped::MaxRow);
-        if (copied++ >= striped::Keep) waitFlag<PIPE_MTE3, PIPE_MTE2>(event);
+        auto* row = striped::ub<bfloat16_t>(striped::CopyArea + slot * bytes);
+        if (copied++ >= copySlots) waitFlag<PIPE_MTE3, PIPE_MTE2>(event);
         striped::load(row, src, bytes);
         fence<PIPE_MTE2, PIPE_MTE3>(event);
         asc_copy_ub2gm_align(dst, row, 1U, bytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN, bytes, bytes);
@@ -405,7 +409,7 @@ struct Sender {
         }
         clock.start(Finalize);
         tx.flush(true);
-        for (uint32_t i = 0; i < striped::Keep && i < copied; ++i) waitFlag<PIPE_MTE3, PIPE_MTE2>(4U + i);
+        for (uint32_t i = 0; i < copySlots && i < copied; ++i) waitFlag<PIPE_MTE3, PIPE_MTE2>(4U + i);
         fence<PIPE_MTE3, PIPE_S>(4);
         asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(f.a.window + Window::Statistics + f.core * 64U), sent);
         asc_sync_data_barrier(DSB_DDR);
@@ -683,4 +687,4 @@ __aicore__ inline void reduce(const Flow& f, Clock<Trace>& clock, uint32_t sub, 
     asc_sync_data_barrier(DSB_DDR);
     if (n) clock.stop(Reduce);
 }
-}  // namespace NativeWave::LL
+}  // namespace MegaMoePanel

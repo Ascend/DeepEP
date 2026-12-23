@@ -34,7 +34,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 15:
+    if getattr(extension, "api_protocol", None) != 16:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     if getattr(extension, "jit_enabled", False):
         import os
@@ -109,6 +109,9 @@ class SymmBuffer:
 
     num_experts is global; intermediate_hidden is the post-SwiGLU width.
     Calls use nonempty batches and serialize on one device stream per buffer.
+    A8W4 and A4W4 apply route weights after GMM2 by default. Set
+    route_weight_before_quant=True to multiply before intermediate MX rounding.
+    Shared experts never use route weights.
     Differentiable BF16 forwards retain independent states for their backwards.
     """
 
@@ -183,8 +186,6 @@ class SymmBuffer:
 
             if activation == "swiglu_soft_clamp" and mma_type != "fp8xfp4":
                 raise ValueError("Soft clamp requires FP8xFP4")
-            if mma_type == "fp4xfp4" and not route_weight_before_quant:
-                raise ValueError("A4W4 requires route_weight_before_quant=True")
             shape = (
                 size, num_experts, num_max_tokens_per_rank, num_topk, hidden,
                 intermediate_hidden, mma_type, num_shared_experts,
@@ -304,12 +305,16 @@ class SymmBuffer:
         else:
             if not getattr(ext, "quantized_enabled", True):
                 raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
+            # A4W4 always needs Wave. Only preweighted routes carry K floats per token.
+            a4_size = {}
+            if mma_type == "fp4xfp4":
+                a4_size = dict(is_a4w4=True, route_weight_before_quant=route_weight_before_quant)
             if mte_capable:
-                req_opt = route_weight_before_quant or variable_token_counts
+                req_opt = mma_type == "fp4xfp4" or route_weight_before_quant or variable_token_counts
                 try:
                     mte_symm_bytes = int(
                         ext.buffer_size(size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden, req_opt,
-                                        **({"is_a4w4": True} if mma_type == "fp4xfp4" else {}),
+                                        **a4_size,
                                         **({"native_ll": True} if use_ll else {}))
                     )
                 except RuntimeError:
@@ -346,8 +351,7 @@ class SymmBuffer:
             # symmetric address range disjoint from the LL epoch words.
             if use_ll and not self._ll_view and mte_config_supported(*shape):
                 fallback_bytes = int(ext.buffer_size(
-                    size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden, True,
-                    **({"is_a4w4": True} if mma_type == "fp4xfp4" else {})
+                    size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden, True, **a4_size
                 ))
             capacity = mte_symm_bytes + urma_symm_bytes + fallback_bytes
         self._lock = threading.Lock()

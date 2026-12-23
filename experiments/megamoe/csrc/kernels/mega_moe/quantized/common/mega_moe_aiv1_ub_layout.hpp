@@ -16,16 +16,6 @@ struct Aiv1ResidentUbLayout {
         ActivationRows * ActivationColumns * 2U * 2U + ActivationRows * 32U + ActivationRows * ActivationColumns / 32U;
     static constexpr uint32_t CombineMetaRows = 256U;
     static constexpr uint32_t MetaWords = 8U;
-    // One BF16 gate/up pair. Keep route metadata and both quantized outputs
-    // outside the FIX write footprint, including the last partial M tile.
-    static constexpr uint32_t FixRows = 256U;
-    static constexpr uint32_t FixCols = 256U;
-    static constexpr uint32_t PairColumns = FixCols / 2U;
-    static constexpr uint32_t PairWeightsOffset = FixRows * FixCols * 2U;
-    static constexpr uint32_t PairOutputOffset = PairWeightsOffset + FixRows * MetaWords * 4U;
-    static constexpr uint32_t PairScaleOffset = PairOutputOffset + FixRows * PairColumns;
-    static constexpr uint32_t NativeActivationBytes = PairScaleOffset + FixRows * PairColumns / 32U;
-    static_assert(NativeActivationBytes % 32U == 0U);
     uint64_t dispatchBase;
     uint64_t routeIndicesBase;
     uint64_t dispatchCopyBase;
@@ -54,12 +44,10 @@ MEGAMOE_UB_PLAN_INLINE uint64_t AlignResidentUb(uint64_t n)
 MEGAMOE_UB_PLAN_INLINE Aiv1ResidentUbLayout MakeAiv1ResidentUbLayout(uint32_t hidden, uint32_t world, uint32_t experts,
                                                                      uint32_t routeItems, uint32_t dispatchSlots,
                                                                      uint32_t tokenScaleBytes, uint32_t combineSlots,
-                                                                     uint32_t elemsPerByte, uint32_t weightCount,
-                                                                     bool nativeLl)
+                                                                     uint32_t elemsPerByte, uint32_t weightCount)
 {
     const auto record = MakeMxDispatchRecord(hidden, elemsPerByte, weightCount);
-    const uint64_t activationBytes =
-        nativeLl ? Aiv1ResidentUbLayout::NativeActivationBytes : Aiv1ResidentUbLayout::ActivationBytes;
+    constexpr uint64_t activationBytes = Aiv1ResidentUbLayout::ActivationBytes;
     const uint64_t routeBase = activationBytes + AlignResidentUb(uint64_t(world) * experts * 4U);
     const uint64_t copyBase = routeBase + AlignResidentUb(uint64_t(routeItems) * 4U);
     const uint64_t expertBase = copyBase + uint64_t(dispatchSlots) * tokenScaleBytes;
@@ -94,7 +82,7 @@ constexpr void FitAiv1Dispatch(Tiling& t, uint32_t ubBytes, int32_t minSlots, ui
     for (int32_t slots = config.bufferCount; slots >= minSlots; --slots) {
         const auto layout =
             MakeAiv1ResidentUbLayout(t.h, t.epWorldSize, t.moeExpertPerRank, step, slots, config.copyBufferBytes,
-                                     combineSlots, elemsPerByte, RouteWeightCount(t), t.nativeLl != 0U);
+                                     combineSlots, elemsPerByte, RouteWeightCount(t));
         if (!layout.valid || layout.end > limit) continue;
         const auto capacity = step + (limit - layout.end) / (step * sizeof(int32_t)) * step;
         config.bufferCount = slots;

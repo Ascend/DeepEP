@@ -19,7 +19,7 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(_C, module)
 {
-    module.attr("api_protocol") = 15;
+    module.attr("api_protocol") = 16;
     deepep::megamoe::BindWaveWindow(module);
     deepep::megamoe::BindClock(module);
     module.def("ll_device_supported", []() {

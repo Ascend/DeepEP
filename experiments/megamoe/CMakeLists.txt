@@ -85,10 +85,13 @@ endif()
 file(GLOB_RECURSE megamoe_headers CONFIGURE_DEPENDS
     "csrc/kernels/mega_moe/*.hpp" "csrc/*.hpp" "${PROJECT_SOURCE_DIR}/csrc/kernels/common/*.hpp")
 list(FILTER megamoe_headers EXCLUDE REGEX "csrc/kernels/mega_moe_urma/|csrc/kernels/mega_moe_common/")
-# Dedicated panel helpers do not participate in generic or training entries.
-file(GLOB_RECURSE native_panel_headers CONFIGURE_DEPENDS
-    "csrc/kernels/mega_moe/quantized/ll/*.hpp")
-list(REMOVE_ITEM megamoe_headers ${native_panel_headers})
+# Keep device-only panel dependencies out of the ordinary Wave and training builds.
+file(GLOB panel_headers CONFIGURE_DEPENDS
+    "csrc/kernels/mega_moe/quantized/cube/*.hpp"
+    "csrc/kernels/mega_moe/quantized/*panel*.hpp"
+    "csrc/kernels/mega_moe/quantized/common/*panel*.hpp"
+    "csrc/kernels/mega_moe/quantized/stage/*panel*.hpp")
+list(REMOVE_ITEM megamoe_headers ${panel_headers})
 set(megamoe_objects)
 list(APPEND megamoe_headers
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_urma/common/mega_moe_transport.hpp"
@@ -110,16 +113,16 @@ add_custom_command(OUTPUT "${optimized_object}"
 list(APPEND megamoe_objects "${optimized_object}")
 
 # Compile each input precision once. Shape and group size are launch arguments.
-set(ll_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/quantized/ll/entry.cpp")
+set(panel_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/quantized/mega_moe_panel.cpp")
 foreach(packed IN ITEMS 0 1)
-    set(ll_object "${CMAKE_CURRENT_BINARY_DIR}/wave_ll_${packed}.o")
-    add_custom_command(OUTPUT "${ll_object}"
+    set(panel_object "${CMAKE_CURRENT_BINARY_DIR}/wave_panel_${packed}.o")
+    add_custom_command(OUTPUT "${panel_object}"
         COMMAND "${BISHENG}" ${megamoe_device_flags} -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1
             --cce-disable-vf-stack-reserved-ubuf -mllvm -enable-hiipu-vf-loop-unroll
             -mllvm -cce-aicore-dcpreload-args=false
-            -DDEEPEP_LL_PACKED=${packed} -c "${ll_entry}" -o "${ll_object}"
-        DEPENDS "${ll_entry}" ${native_panel_headers} ${megamoe_headers} VERBATIM)
-    list(APPEND megamoe_objects "${ll_object}")
+            -DDEEPEP_PANEL_FP4=${packed} -c "${panel_entry}" -o "${panel_object}"
+        DEPENDS "${panel_entry}" ${panel_headers} ${megamoe_headers} VERBATIM)
+    list(APPEND megamoe_objects "${panel_object}")
 endforeach()
 
 set(clock_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/clock.cpp")

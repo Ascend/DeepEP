@@ -1,14 +1,14 @@
-// LL execution within the native plan. Keep the communication loop
+// Schedule registered W4 panels. Keep the communication loop
 // independent of the cube task iterator and pay for tracing only on request.
 #pragma once
-#include "../common/mega_moe_constants.hpp"
-#include "../epilogue/quant/deepinfer_swiglu_quant.hpp"
-#include "plan.hpp"
-#include "cube.hpp"
-#include "routes.hpp"
-#include "returns.hpp"
+#include "common/mega_moe_constants.hpp"
+#include "epilogue/quant/deepinfer_swiglu_quant.hpp"
+#include "common/mega_moe_panel_schedule.hpp"
+#include "cube/mx_pipeline.hpp"
+#include "stage/mega_moe_panel_dispatch.hpp"
+#include "stage/mega_moe_panel_combine.hpp"
 
-namespace NativeWave::LL {
+namespace MegaMoePanel {
 
 template<uint32_t Half, bool Trace>
 __aicore__ inline void activate(const Flow& f, const Tile& tile, Clock<Trace>& clock, uint32_t sequence = 0)
@@ -248,7 +248,7 @@ __aicore__ inline void retire(const Flow& f, uint32_t sub)
     asc_sync_data_barrier(DSB_DDR);
 }
 
-template<bool Trace>
+template<bool Trace, bool SingleOwner>
 __aicore__ inline void run(const Args& a)
 {
     const uint32_t core = block_idx;
@@ -269,7 +269,7 @@ __aicore__ inline void run(const Args& a)
         asc_set_ub2gm_loop_size(1, 1);
         AscendC::SetCtrlSpr<60, 60>(0);
         if (sub == 0) {
-            publish(f, clock);
+            publish<SingleOwner>(f, clock);
             asc_sync_pipe(PIPE_ALL);
             if constexpr (Packed) lower(f, clock);
             else expand(f, clock);
@@ -284,4 +284,4 @@ __aicore__ inline void run(const Args& a)
     }
 }
 
-}  // namespace NativeWave::LL
+}  // namespace MegaMoePanel

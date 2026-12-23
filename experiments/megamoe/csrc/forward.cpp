@@ -31,7 +31,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     c10::optional<torch::Tensor> x_fp4_sf, c10::optional<torch::Tensor> rms_weight, double rms_eps, bool soft_clamp)
 {
     TORCH_CHECK(!(soft_clamp || rms_weight) || (use_optimized && optimized_tiling_ &&
-                !compute_replay_ && !urma_plan_ && !optimized_tiling_->nativeLl),
+                !compute_replay_ && !urma_plan_ && !optimized_tiling_->panelPipeline),
                 "Extended epilogues require an ordinary optimized Wave plan");
     TORCH_CHECK(!soft_clamp || (!is_a4w4_ && activation_clamp.has_value() &&
                 optimized_tiling_->groupedMatmulMode == MegaMoeOptimizedImpl::GROUPED_MATMUL_MODE_A8W4),
@@ -42,9 +42,9 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                     rms_weight->numel() == tiling_.h && std::isfinite(rms_eps) && static_cast<float>(rms_eps) > 0 &&
                     std::isfinite(static_cast<float>(rms_eps)), "RMSNorm requires FP32 gamma[H] and positive epsilon");
     }
-    if (optimized_tiling_ && optimized_tiling_->nativeLl) {
+    if (optimized_tiling_ && optimized_tiling_->panelPipeline) {
         TORCH_CHECK(use_optimized && !compute_replay_ && !routed_table && !shared_table &&
-                    x_scales && optimized_tiling_->llChannels,
+                    x_scales && optimized_tiling_->peerChannels,
                     "LL requires prequantized inputs and direct prepared weights");
     }
     TORCH_CHECK(x_fp4.has_value() == is_a4w4_ && x_fp4_sf.has_value() == is_a4w4_,

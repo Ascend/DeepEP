@@ -45,6 +45,7 @@ def parse_args(argv=None):
     parser.add_argument("--shared-code", type=Path, default=Path(os.environ.get("SHARED_CODE", ROOT)))
     parser.add_argument("--config", default="deepseek_v4_pro")
     parser.add_argument("--bs-values", default=os.environ.get("BS_VALUES"))
+    parser.add_argument("--route-weight-before-quant", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--input", choices=("fp8", "bf16"), default="fp8")
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
     parser.add_argument("--mode", choices=("perf", "accuracy"), default="perf")
@@ -121,6 +122,7 @@ def make_plan(args):
         ranks_per_node=min(args.ep_size, 8),
         config=config,
         input=args.input,
+        route_weight_before_quant=getattr(args, "route_weight_before_quant", None),
         routing=args.routing,
         mode=args.mode,
         timer=not args.no_timer,

@@ -18,7 +18,7 @@ __aicore__ inline QuantProcessConfig CreateQuantProcessConfig(uint32_t tokenHidd
 {
     static_assert(sizeof(ActivationType) == 1 && sizeof(QuantScaleOutType) == 1);
     static_assert(AElemsPerByte == 1U || AElemsPerByte == 2U);
-    return MakeMxDispatchRecord(tokenHiddenDim, AElemsPerByte, RouteWeightCount(*params.tilingData));
+    return MakeMxDispatchRecord(tokenHiddenDim, AElemsPerByte, TopkWeightsPrefetch ? params.tilingData->topK : 0U);
 }
 
 template <typename ActivationType>
@@ -33,13 +33,10 @@ struct QuantProcessScratch {
     uint32_t fp8PackRowsPerSlot = 1U;
 };
 
-template <typename TopkWeightsType, typename ActivationType, bool TopkWeightsPrefetch>
+template <typename ActivationType>
 __aicore__ inline void LoadTopkWeightsToUb(const Params& params, const QuantProcessConfig& config,
-                                           QuantProcessScratch<ActivationType>& scratch,
-                                           const LocalTensor<ActivationType>& xOutTensor, int32_t tokenIndex,
-                                           TEventID event)
+                                           const LocalTensor<ActivationType>& xOutTensor, int32_t tokenIndex)
 {
-    if (params.tilingData->topkWeightsPrefetch == 0U) return;
     GlobalTensor<float> weights;
     weights.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params.probsGmAddr));
     auto dst = xOutTensor[config.quantTokenAlignBytes + config.quantScaleAlignBytes].template ReinterpretCast<float>();
@@ -49,7 +46,7 @@ __aicore__ inline void LoadTopkWeightsToUb(const Params& params, const QuantProc
 
 // 原型：MegaMoe::QuantProcessInRank。量化一个逻辑 AIV 任务负责的本卡 token。
 // MXFP4 和 MXFP8 输入只重排为原来的逐 token 通信记录；不解量化、不重复量化。
-template <typename ActivationType>
+template <bool TopkWeightsPrefetch, typename ActivationType>
 __aicore__ inline void PackMxLocalTokens(const WorkRange& range, const Params& params, const QuantProcessConfig& config,
                                          QuantProcessScratch<ActivationType>& scratch)
 {
@@ -88,7 +85,7 @@ __aicore__ inline void PackMxLocalTokens(const WorkRange& range, const Params& p
                     {static_cast<uint16_t>(count), config.payloadBytes, 0U, inputGap, 0U}, {false, 0U, 0U, 0U});
         DataCopyPad(buffer[config.quantTokenAlignBytes], scales[row * scaleBytes],
                     {static_cast<uint16_t>(count), scaleBytes, 0U, scaleGap, 0U}, {false, 0U, 0U, 0U});
-        if (params.tilingData->topkWeightsPrefetch != 0U) {
+        if constexpr (TopkWeightsPrefetch) {
             GlobalTensor<uint8_t> weights;
             weights.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(params.probsGmAddr));
             DataCopyPad(buffer[config.quantTokenAlignBytes + config.quantScaleAlignBytes],
@@ -123,7 +120,7 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
     uint32_t hiddenDim = common.tokenHiddenDim;
     // FP4 carries its own packed activation and scale. FP8 shared inputs use a separate GM view.
     if (params.inputScaleGmAddr != nullptr) {
-        PackMxLocalTokens(tokenRange, params, config, scratch);
+        PackMxLocalTokens<TopkWeightsPrefetch>(tokenRange, params, config, scratch);
         return;
     }
     GlobalTensor<bfloat16_t> srcGlobalTensor;
@@ -151,8 +148,9 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
         WaitFlag<AscendC::HardEvent::MTE3_MTE2>(event);
         DataCopyPad(xInTensor, srcGlobalTensor[static_cast<uint64_t>(index) * hiddenDim], xCopyInParams,
                     xCopyInPadParams);
-        LoadTopkWeightsToUb<TopkWeightsType, ActivationType, TopkWeightsPrefetch>(params, config, scratch, xOutTensor,
-                                                                                  tokenRange.start + index, event);
+        if constexpr (TopkWeightsPrefetch) {
+            LoadTopkWeightsToUb(params, config, xOutTensor, tokenRange.start + index);
+        }
         {
             SetFlag<AscendC::HardEvent::MTE2_V>(event);
             WaitFlag<AscendC::HardEvent::MTE2_V>(event);

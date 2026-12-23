@@ -18,7 +18,7 @@
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/common/mega_moe_workspace.hpp"
 #include "kernels/mega_moe/mc2_common/mc2_moe_context.hpp"
-#include "kernels/mega_moe/quantized/common/ll_window_layout.hpp"
+#include "kernels/mega_moe/quantized/common/mega_moe_window_layout.hpp"
 #include "plan_quantized_buffers.hpp"
 
 namespace deepep::megamoe {
@@ -30,7 +30,7 @@ constexpr int64_t kReservedWorkspaceBytes = 50LL * 1024LL * 1024LL;
 
 void CheckLlWindow(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden, int64_t shared)
 {
-    using NativeWave::Window;
+    using MegaMoePanel::Window;
     TORCH_CHECK(Window::validGroup(world, experts) && topk <= world * experts &&
                     tokens >= 1 && tokens <= Window::Rows && Window::fits(hidden, topk, shared),
                 "LL requires 2..8 ranks or up to 8 full nodes, <=128 local and <=1024 total experts, capacity 1..1024, top-k 1..16, S0/S1, "
@@ -57,12 +57,12 @@ void CheckA4MteWindow(int64_t world, int64_t experts, int64_t tokens, int64_t to
 }
 
 void CheckA4MtePlan(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden, int64_t shared,
-                    int64_t intermediate, bool w4, bool preweighted, bool variable)
+                    int64_t intermediate, bool w4, bool variable)
 {
     CheckA4MteWindow(world, experts, tokens, topk, hidden);
-    TORCH_CHECK(w4 && preweighted && !variable && shared >= 0 && shared <= 1 &&
+    TORCH_CHECK(w4 && !variable && shared >= 0 && shared <= 1 &&
                     intermediate >= 256 && intermediate <= 4096 && intermediate % 128 == 0,
-                "A4W4 MTE requires fixed-length preweighted W4, S0/S1 and I=256..4096 aligned to 128");
+                "A4W4 MTE requires fixed-length W4, S0/S1 and I=256..4096 aligned to 128");
 }
 
 int64_t LegacyBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden)
@@ -259,7 +259,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     } else if (is_a4w4) {
         TORCH_CHECK(backend == "mte" && local_rank == -1, "A4W4 requires MTE without local replay");
         CheckA4MtePlan(world, experts, max_tokens, topk, example.size(1), shared_experts, intermediate,
-                       is_a8w4, route_weight_before_quant, variable_token_counts);
+                       is_a8w4, variable_token_counts);
     }
     is_a4w4_ = is_a4w4;
     if (backend == "urma") {
@@ -288,7 +288,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     TORCH_CHECK(local_rank < 0 || !route_weight_before_quant, "Local compute does not support pre-quant routing");
     TORCH_CHECK(!route_weight_before_quant || is_a8w4, "Pre-quant routing requires W4");
     TORCH_CHECK(!variable_token_counts || is_a8w4, "variable_token_counts requires A8W4");
-    requires_optimized_ = local_rank >= 0 || route_weight_before_quant || variable_token_counts;
+    requires_optimized_ = local_rank >= 0 || is_a4w4 || route_weight_before_quant || variable_token_counts;
     const bool optimized_shape = !is_a8w4 || example.size(1) % 256 == 0;
     TORCH_CHECK(!requires_optimized_ || optimized_shape, "This MegaMoE mode requires a supported optimized shape");
     if (local_rank >= 0) {
@@ -371,7 +371,8 @@ int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk
     if (is_a4w4) {
         TORCH_CHECK(backend == "mte", "A4W4 requires MTE");
         CheckA4MteWindow(world, experts, tokens, topk, hidden);
-        const auto bytes = OptimizedBufferSize(world, experts, tokens, topk, hidden, true);
+        const auto bytes = OptimizedBufferSize(world, experts, tokens, topk, hidden, true, false,
+                                               route_weight_before_quant);
         TORCH_CHECK(bytes <= Session::kMegaMoeCapacityLimit, "Wave window exceeds symmetric heap capacity");
         return bytes;
     }
@@ -404,7 +405,7 @@ int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, 
     } else if (is_a4w4) {
         TORCH_CHECK(include_mte && !include_urma, "A4W4 requires an MTE workspace");
         CheckA4MtePlan(world, experts, max_tokens, topk, hidden, shared_experts, intermediate,
-                       is_a8w4, route_weight_before_quant, variable_token_counts);
+                       is_a8w4, variable_token_counts);
     }
     const bool mte_supported = hidden >= 1024 && hidden <= 8192 && hidden % 64 == 0 && intermediate >= 256 &&
                                intermediate <= 4096 && intermediate % 128 == 0 && shared_experts >= 0 &&

@@ -100,10 +100,9 @@ class A8W4MatmulPipeline {
 
     struct Cube : Mmad {
         __aicore__ inline Cube(Resource& resource) : Mmad(resource, 0, false) {}
-        __aicore__ inline void Begin(bool sharedLoad)
+        __aicore__ inline void Begin()
         {
             this->Activate();
-            if (sharedLoad) return;
             for (uint16_t i = 0; i < Buffers::BStages; ++i) {
                 AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(Buffers::BEmpty + i);
             }
@@ -132,9 +131,9 @@ class A8W4MatmulPipeline {
             : params{L1{}, tla::MakeLayout<W, LayoutB>(uint32_t{}, uint32_t{}), false, resource}, op(params, false)
         {
         }
-        __aicore__ inline void Begin(bool sharedLoad)
+        __aicore__ inline void Begin()
         {
-            if (!sharedLoad) op.Activate();
+            op.Activate();
         }
         __aicore__ inline void End(bool /*outputDrained*/, OptimizedAscendTimerDevice* /*timer*/)
         {
@@ -157,9 +156,6 @@ class A8W4MatmulPipeline {
     GM_ADDR output_ = nullptr;
     bool active_ = false;
     bool blockedWeightScales_ = false;
-    bool nativeLl_ = false;
-    bool directGmm1_ = false;
-    bool interleavedNz_ = true;
     uint32_t expertTokenCount_ = 0U;
     OptimizedAscendTimerDevice* timer_ = nullptr;
 
@@ -171,17 +167,11 @@ class A8W4MatmulPipeline {
         return tla::MakeTensor(gm, layout, Catlass::Arch::PositionGM{});
     }
 
-    __aicore__ inline GM_ADDR WeightAddress(GM_ADDR address) const
-    {
-        if (!nativeLl_ || expertTokenCount_ <= L1_TILE_M_256) return address;
-        return reinterpret_cast<GM_ADDR>(ReusedActivationReadAddress(reinterpret_cast<uint64_t>(address)));
-    }
-
     template <class Layout>
     __aicore__ inline auto WeightScaleTensor(GM_ADDR address, const Layout& layout)
     {
         AscendC::GlobalTensor<SB> gm;
-        gm.SetGlobalBuffer(reinterpret_cast<__gm__ SB*>(WeightAddress(address)));
+        gm.SetGlobalBuffer(reinterpret_cast<__gm__ SB*>(address));
         // 按完整专家M判断复用，不能把小slice误判为无跨M复用。未知上下文保留默认。
         if (expertTokenCount_ > 0U && expertTokenCount_ <= 256U) {
             gm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
@@ -248,10 +238,7 @@ public:
                           std::is_same_v<SB, typename Next::ElementMxScaleBType>,
                       "Cannot change GMM element types");
         config_.m = config.m;
-        nativeLl_ = addr.nativeLl;
-        directGmm1_ = !IsGmm2 && nativeLl_ && (!PACKED_WEIGHT || addr.directGmm1Ub);
-        interleavedNz_ = !nativeLl_ || addr.batchRows <= 32U;
-        expertTokenCount_ = nativeLl_ && !PACKED_WEIGHT ? addr.batchRows : addr.expertTokenCount;
+        expertTokenCount_ = addr.expertTokenCount;
         timer_ = addr.timer;
         config_.n = config.n;
         config_.k = config.k;
@@ -261,8 +248,7 @@ public:
         else
             blockedWeightScales_ = ProblemConfig::FUSED_GATE_UP;
         addr_ = {addr.aGlobal, addr.bGlobal, addr.aScaleGlobal, addr.bScaleGlobal};
-        // CATLASS still constructs a typed GM view. Direct FIX never dereferences it.
-        output_ = directGmm1_ ? addr.directActivationData : output;
+        output_ = output;
         if constexpr (g_coreType == AscendC::AIV) {
             block_.params.layoutPrologueB = tla::MakeLayout<W, LayoutB>(config.k, config.n);
         }
@@ -281,9 +267,7 @@ public:
             if constexpr (g_coreType == AscendC::AIC) {
                 if (timer_ != nullptr) index = timer_->BeginBoundary(event);
             }
-            // With both FP8 operands loaded by AIC there is no AIV0 weight
-            // producer to exchange B credits with. AIV0 owns the shared epilogue.
-            block_.Begin(nativeLl_ && !PACKED_WEIGHT && !AivWriteback);
+            block_.Begin();
             if constexpr (g_coreType == AscendC::AIC) {
                 if (timer_ != nullptr) timer_->EndBoundary(event, index);
             }
@@ -301,9 +285,7 @@ public:
             if constexpr (g_coreType == AscendC::AIC) {
                 if (timer_ != nullptr) index = timer_->BeginBoundary(event);
             }
-            if (g_coreType == AscendC::AIC || !nativeLl_ || PACKED_WEIGHT || AivWriteback) {
-                block_.End(outputDrained, timer_);
-            }
+            block_.End(outputDrained, timer_);
             if constexpr (g_coreType == AscendC::AIC) {
                 if (timer_ != nullptr) timer_->EndBoundary(event, index);
             }
@@ -316,7 +298,6 @@ protected:
     // retain the AIV0 expansion and existing BFull/BEmpty protocol.
     __aicore__ inline bool NativeSharedB() const
     {
-        if (nativeLl_ && !PACKED_WEIGHT && !AivWriteback) return true;
         // NZ loads need complete MX groups and a representable DMA stride.
         return !IsGmm2 && C::IS_SHARED && std::is_same_v<W, __fp8e4m3> && !AivWriteback &&
                config_.k % 64U == 0 && config_.n % 256U == 0 && config_.n <= 0xffffU;
@@ -348,9 +329,8 @@ protected:
             } else {
                 auto tileC = tla::GetTile(c, tla::MakeCoord(m, outputN), tla::MakeShape(rows, cols));
                 block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB, config_.m < 256U,
-                       Catlass::EmptyClass{}, inputReady, NativeSharedB() ? WeightAddress(addr_.bGlobal) : nullptr,
-                       config_.n, weightN, directGmm1_,
-                       !PACKED_WEIGHT && weightN >= config_.n / 2U ? GMM1_FUSED_TILE_N : 0U);
+                       Catlass::EmptyClass{}, inputReady, NativeSharedB() ? addr_.bGlobal : nullptr,
+                       config_.n, weightN);
             }
         };
         if (blockedWeightScales_) {
@@ -370,16 +350,14 @@ protected:
     {
         if (NativeSharedB()) return;
         AscendC::GlobalTensor<W> weight;
-        weight.SetGlobalBuffer(reinterpret_cast<__gm__ W*>(WeightAddress(addr_.bGlobal)));
+        weight.SetGlobalBuffer(reinterpret_cast<__gm__ W*>(addr_.bGlobal));
         // 单 M-block 专家没有跨 M 的权重复用，避免流式权重挤占输入/元数据缓存。
-        // The LL wave can span several slices of the same expert. Count all its M blocks.
-        if ((nativeLl_ ? expertTokenCount_ : config_.m) <= L1_TILE_M_256) {
+        if (config_.m <= L1_TILE_M_256) {
             weight.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         }
         auto b = tla::MakeTensor(weight, block_.params.layoutPrologueB, Catlass::Arch::PositionGM{});
         auto tileB = tla::GetTile(b, tla::MakeCoord(0, weightN), tla::MakeShape(config_.k, cols));
-        block_.op(tileB, Catlass::GemmCoord{rows, cols, config_.k}, block_.params, config_.m < 256U, weightN,
-                  interleavedNz_);
+        block_.op(tileB, Catlass::GemmCoord{rows, cols, config_.k}, block_.params, config_.m < 256U, weightN);
     }
 };
 

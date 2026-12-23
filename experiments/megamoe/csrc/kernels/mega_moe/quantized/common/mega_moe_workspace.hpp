@@ -11,7 +11,6 @@
 
 // peermem 窗口的布局与尺寸（含 HOST_DEVICE / GM_ADDR 宏与基础 include）。
 #include "mega_moe_peermem.hpp"
-#include "mega_moe_hybrid_schedule.hpp"
 
 namespace MegaMoeOptimizedImpl {
 
@@ -32,12 +31,6 @@ struct WorkspaceInfo {
     GM_ADDR flagSendCntCalToUpdParamsPtr;
     GM_ADDR flagGmmToEpiloguePtr{nullptr};
     GM_ADDR gmm2ReadyPtr{nullptr};
-    // Native LL bounds each expert independently. Only the BF16 result wraps:
-    // activations, route metadata and completion counters keep logical indices.
-    static constexpr uint32_t ResultSlots = 8U;
-    static constexpr uint32_t ResultRows = ResultSlots * L1_TILE_M_256;
-    static_assert(INT_CACHELINE >= 2U);
-    uint32_t resultCounterStride{0U};
     GM_ADDR flagGmm2IssuedPtr{nullptr};
     GM_ADDR gmm2CombineSyncCounterPtr{nullptr};
     GM_ADDR cumsumInfoPtr{nullptr};
@@ -64,20 +57,6 @@ struct WorkspaceInfo {
     HOST_DEVICE WorkspaceInfo(GM_ADDR base, const MegaMoeOptimizedTilingData* tilingData, uint32_t serverNum = 1)
     {
         InitializeWorkspaceLayout(base, tilingData, serverNum);
-    }
-
-    HOST_DEVICE uint64_t ResultRow(uint32_t expert, uint32_t localRow, uint64_t globalRow) const
-    {
-        return resultCounterStride ? expert * ResultRows + localRow % ResultRows : globalRow;
-    }
-
-    HOST_DEVICE GM_ADDR Released(uint32_t expert, uint32_t localRow) const
-    {
-        // Word 0 counts ready producers. Word 1 belongs to the 32 senders.
-        // Use a separate counter for every logical generation, so a sender
-        // with no rows cannot accidentally advance an earlier generation.
-        const uint64_t group = static_cast<uint64_t>(expert) * resultCounterStride + localRow / L1_TILE_M_256;
-        return gmm2ReadyPtr + (group * INT_CACHELINE + 1U) * SIZE_INT_32;
     }
 
 private:
@@ -206,23 +185,17 @@ private:
                                                   ALIGN_32) *
                              tilingData->aicNum;
         }
-        const bool directPairs = tilingData->nativeLl && tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4;
-        if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 && !directPairs) {
+        if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4) {
             // gmm1MmadRes：GMM1 matmul 输出，布局为 maxOutputSize × hiddenDim 个 BF16。
             gmm1MmadResPtr = base + workspaceSize;
             workspaceSize += SIZE_BF_16 * tilingData->maxOutputSize * tilingData->hiddenDim;
         }
-        // Keep compact storage when the entire input fits in less than the ring.
         {
             if (useMteWaveCombine) {
                 workspaceSize = Ops::Base::CeilAlign(workspaceSize, static_cast<int64_t>(ALIGN_512));
             }
             gmm2MmadResPtr = base + workspaceSize;
-            const int64_t ringRows = moeExpertCount * ResultRows;
-            const bool recycle = tilingData->nativeLl && ringRows < tilingData->maxOutputSize;
-            resultCounterStride = recycle ? static_cast<uint32_t>(maxWavesPerExpert) : 0U;
-            const int64_t resultRows = recycle ? ringRows : tilingData->maxOutputSize;
-            const int64_t gmm2OutputBytes = SIZE_BF_16 * resultRows * tilingData->h;
+            const int64_t gmm2OutputBytes = SIZE_BF_16 * tilingData->maxOutputSize * tilingData->h;
             workspaceSize += useMteWaveCombine ? Ops::Base::CeilAlign(gmm2OutputBytes, static_cast<int64_t>(ALIGN_512))
                                                : gmm2OutputBytes;
         }
@@ -234,11 +207,9 @@ private:
             workspaceSize += Ops::Base::CeilAlign(
                 SIZE_BF_16 * tilingData->bs * tilingData->sharedExpertNum * tilingData->h, ALIGN_512);
             // sharedExpertGmm1Out：共享专家 GMM1 输出 [sharedExpertNum × bs × hiddenDim]。
-            if (!directPairs) {
-                sharedExpertGmm1OutPtr = base + workspaceSize;
-                workspaceSize += Ops::Base::CeilAlign(
-                    SIZE_BF_16 * tilingData->bs * tilingData->sharedExpertNum * tilingData->hiddenDim, ALIGN_512);
-            }
+            sharedExpertGmm1OutPtr = base + workspaceSize;
+            workspaceSize += Ops::Base::CeilAlign(
+                SIZE_BF_16 * tilingData->bs * tilingData->sharedExpertNum * tilingData->hiddenDim, ALIGN_512);
             // sharedExpertInputData：GMM1 输入数据 [bs × h]。
             sharedExpertInputDataPtr = base + workspaceSize;
             workspaceSize += Ops::Base::CeilAlign(SIZE_INT_8 * tilingData->bs * tilingData->h, ALIGN_512);

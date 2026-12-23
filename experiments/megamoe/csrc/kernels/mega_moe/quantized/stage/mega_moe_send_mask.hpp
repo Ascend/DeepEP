@@ -5,8 +5,6 @@
 #define DEEPEP_OPTIMIZED_MEGA_MOE_SEND_MASK_H
 
 #include "../common/mega_moe_utils.hpp"
-#include "../../common/mega_moe_count_epoch.hpp"
-#include "../common/mega_moe_hybrid_prefix.hpp"
 #include "mega_moe_route_compact.hpp"
 
 namespace MegaMoeOptimizedImpl {
@@ -704,195 +702,6 @@ __aicore__ inline void GatherAndSendExpertCompactRoutesRail(const AivJobContext&
     }
 }
 
-// Each physical AIV owns one destination. During A8 prefill AIV0 overlaps
-// shared compute, so AIV1 takes two adjacent destinations. This scratch is
-// temporary, after token packing and before the resident dispatch buffers.
-// A view advances its epoch twice per forward. Capturing the page here, before
-// either advance, keeps all addresses stable even when the next batch is smaller.
-__aicore__ inline void SelectRouteBank(PeermemInfo& memory, const MegaMoeOptimizedTilingData* t, uint32_t lane)
-{
-    if constexpr (g_coreType == AIV) {
-        if (!t->nativeLl) return;
-        auto* cursor = memory.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
-                             static_cast<uint64_t>(lane) * RANK_SYNC_COUNTER_SLOT_BYTES;
-        const uint32_t serial = static_cast<uint32_t>(
-            ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(cursor))) >> 1U;
-        memory.expertCountRecvPtr += (serial & 1U) * NativeWave::Window::CountPage;
-        memory.maskRecvPtr += (serial & 1U) * NativeWave::Window::RecordPage;
-        memory.recordEpoch = ((serial & 0x3ffffU) | 0x40000U) << 13U;
-    }
-}
-
-// Private until the sender returns. The filtered indices end before 112 KiB.
-// Two 32-record packets and two source headers share the next KiB, followed
-// by the independent FP32 prefetch. No persistent Wave tensor lives here.
-struct NativeRouteScratch {
-    static constexpr uint32_t PacketRows = 32U;
-    static constexpr uint32_t PacketBase = 112U * 1024U;
-    static constexpr uint32_t HeaderBase = PacketBase + PacketRows * 2U * sizeof(uint64_t);
-    static constexpr uint32_t WeightBase = 113U * 1024U;
-    static_assert(HeaderBase + 2U * hybrid_prefix::Stride * sizeof(int32_t) <= WeightBase);
-};
-
-__aicore__ inline void StreamNativeRoutes(const MoeStageCommonConfig& common, const Params& params, GM_ADDR* windows,
-                                          const SendMaskConfig& cfg, uint32_t firstPeer, uint32_t fanout,
-                                          uint32_t stride, uint32_t epoch, LocalTensor<int32_t> weights,
-                                          LocalTensor<int32_t> routes, LocalTensor<int32_t> counts)
-{
-    constexpr uint32_t group = NativeRouteScratch::PacketRows;
-    constexpr uint32_t words = hybrid_prefix::Stride;
-    static_assert(words * sizeof(int32_t) == 32U);
-    LocalTensor<int32_t> records(TPosition::VECCALC, NativeRouteScratch::PacketBase, group * 4U);
-    LocalTensor<int32_t> headers(TPosition::VECCALC, NativeRouteScratch::HeaderBase, 2U * words);
-    const uint32_t width = common.moeExpertPerRank;
-    const uint32_t owned = width * fanout;
-    // Each peer owns a complete aligned 32-byte line for this source. Publish
-    // zero counts, including unused padding, in the same epoch. Receivers
-    // still check every expert; this does not require an atomic line write.
-    for (uint32_t part = 0; part < fanout; ++part) {
-        for (uint32_t e = 0; e < words; ++e) {
-            const uint32_t count = e < width ? static_cast<uint32_t>(counts.GetValue(part * width + e)) : 0U;
-            headers.SetValue(part * words + e, static_cast<int32_t>(epoch | count));
-        }
-        GlobalTensor<int32_t> remote;
-        remote.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(windows[firstPeer + part] + cfg.expertCountWinOffset));
-        SyncFuncStatic<HardEvent::S_MTE3, SYNC_EVENT_ID3>();
-        DataCopy(remote[common.rankId * words], headers[part * words], words);
-    }
-    WaitFlag<HardEvent::MTE2_S>(SYNC_EVENT_ID1);
-    uint32_t turns = 0;
-    for (uint32_t e = 0; e < owned; ++e) {
-        const uint32_t populated = counts.GetValue(e);
-        const uint32_t destination = firstPeer + e / width;
-        const uint32_t slot = (e % width) * hybrid_prefix::Ranks + common.rankId;
-        GlobalTensor<int32_t> target;
-        target.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(windows[destination] + cfg.routeIndexWinOffset +
-                                                                 slot * cfg.routeIndexAlignSize));
-        for (uint32_t pos = 0; pos < populated; pos += group) {
-            const uint32_t n = populated - pos < group ? populated - pos : group;
-            const uint32_t start = (turns & 1U) * (group * 2U);
-            const auto id = static_cast<TEventID>(turns & 1U);
-            if (turns >= 2U) WaitFlag<HardEvent::MTE3_S>(id);
-            for (uint32_t r = 0; r < n; ++r) {
-                const uint32_t flat = routes.GetValue(e * stride + pos + r);
-                records.SetValue(start + 2U * r, static_cast<int32_t>(flat | params.peermemInfo.recordEpoch));
-                records.SetValue(start + 2U * r + 1U, weights.GetValue(flat));
-            }
-            SyncFuncStatic<HardEvent::S_MTE3, SYNC_EVENT_ID1>();
-            DataCopyPad(target[2U * pos], records[start], {1U, 8U * n, 0U, 0U, 0U});
-            SetFlag<HardEvent::MTE3_S>(id);
-            ++turns;
-        }
-    }
-    // A payload completion also covers the preceding headers on MTE3.
-    // Empty senders must retire their headers before FIX can reuse the UB.
-    if (!turns) SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID3>();
-    if (turns) WaitFlag<HardEvent::MTE3_S>(static_cast<TEventID>(0));
-    if (turns > 1U) WaitFlag<HardEvent::MTE3_S>(static_cast<TEventID>(1));
-}
-
-__aicore__ inline void PublishPeerRoutes(const AivJobContext& job, const MoeStageCommonConfig& common,
-                                         const Params& params, GM_ADDR* winRankAddr, const SendMaskConfig& config)
-{
-    constexpr uint32_t maxItems = 1024U * hybrid_prefix::TopK;
-    constexpr uint32_t maxRoutes = 2U * 7U * 1024U;
-    const uint32_t fanout = hybrid_prefix::Ranks / job.totalJobs;
-    const uint32_t peer = job.jobIndex * fanout;
-    const uint32_t experts = common.moeExpertPerRank;
-    const uint32_t first = peer * experts;
-    const uint32_t owned = fanout * experts;
-    const uint32_t items = common.tokenNum * hybrid_prefix::TopK;
-    const uint32_t stride = (common.tokenNum + 63U) & ~63U;
-    LocalTensor<int32_t> ids(TPosition::VECCALC, 0U, maxItems);
-    LocalTensor<int32_t> routes(TPosition::VECCALC, maxItems * 4U, maxRoutes);
-    LocalTensor<int32_t> counts(TPosition::VECCALC, (maxItems + maxRoutes) * 4U, 64U);
-    GlobalTensor<int32_t> input;
-    input.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
-    DataCopyPad(ids, input, {1U, items * 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
-
-    SetFlag<HardEvent::MTE2_V>(SYNC_EVENT_ID1);
-    static_assert((2U * maxItems + maxRoutes + 64U) * sizeof(int32_t) <= NativeRouteScratch::PacketBase);
-    static_assert(NativeRouteScratch::WeightBase + maxItems * sizeof(int32_t) <= 137U * 1024U);
-    LocalTensor<int32_t> probabilities(TPosition::VECCALC, NativeRouteScratch::WeightBase, maxItems);
-    if (params.tilingData->nativeLl) {
-        // Only the ID load gates compaction. Drain weights at first use,
-        // after the count headers are in flight on the other engine.
-        GlobalTensor<int32_t> source;
-        source.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.probsGmAddr));
-        DataCopyPad(probabilities, source, {1U, items * 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
-        SetFlag<HardEvent::MTE2_S>(SYNC_EVENT_ID1);
-    }
-    const auto counter =
-        reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
-                                          static_cast<uint64_t>(GetBlockIdx()) * RANK_SYNC_COUNTER_SLOT_BYTES);
-    // Advanced locally before the input barrier, unlike the legacy rail sender.
-    const uint32_t epoch = MegaMoeCountEpoch::ArrivalEpoch(static_cast<uint32_t>(ReadGmByPassDCache(counter)), true)
-                           << 24U;
-    WaitFlag<HardEvent::MTE2_V>(SYNC_EVENT_ID1);
-    auto* indices = reinterpret_cast<__ubuf__ int32_t*>(routes.GetPhyAddr());
-    auto* lengths = reinterpret_cast<__ubuf__ int32_t*>(counts.GetPhyAddr());
-    if (common.tokenNum > 128U) {
-        // Partition once before scanning each owned expert. Preserve source
-        // ordinals even when the partition is empty or heavily imbalanced.
-        LocalTensor<int32_t> subset(TPosition::VECCALC, (maxItems + maxRoutes + 64U) * 4U, maxItems);
-        FilterPeerRoutesVF(reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr()),
-                           reinterpret_cast<__ubuf__ uint32_t*>(subset.GetPhyAddr()),
-                           reinterpret_cast<__ubuf__ uint32_t*>(lengths), items, first, owned);
-        SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID2>();
-        const uint32_t matches = static_cast<uint32_t>(counts.GetValue(0));
-        SyncFuncStatic<HardEvent::S_V, SYNC_EVENT_ID2>();
-        RelayCompactRoutesVF<true>(reinterpret_cast<__ubuf__ int32_t*>(subset.GetPhyAddr()), indices, lengths, matches,
-                                   common.topK, first, owned, stride);
-    } else {
-        RelayCompactRoutesVF(reinterpret_cast<__ubuf__ int32_t*>(ids.GetPhyAddr()), indices, lengths, items,
-                             common.topK, first, owned, stride);
-    }
-    SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID2>();
-    if (params.tilingData->nativeLl) {
-        StreamNativeRoutes(common, params, winRankAddr, config, peer, fanout, stride, epoch, probabilities, routes,
-                           counts);
-        return;
-    }
-    SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID3>();
-    // Once compaction ends, reuse ids for the outgoing count records. A
-    // zero-length segment also publishes the new epoch to release the reader.
-    bool external = false;
-    for (uint32_t i = 0; i < owned; ++i) {
-        const uint32_t part = i / experts;
-        const uint32_t expert = i % experts;
-        const uint32_t n = static_cast<uint32_t>(counts.GetValue(i));
-        const uint32_t base = i * stride;
-        uint32_t word = n;
-        if (n == 1U) {
-            word = hybrid_prefix::InlineOne | static_cast<uint32_t>(routes.GetValue(base));
-        } else if (n == 2U && common.tokenNum <= 256U) {
-            word = hybrid_prefix::InlineTwo | static_cast<uint32_t>(routes.GetValue(base)) |
-                   (static_cast<uint32_t>(routes.GetValue(base + 1U)) << hybrid_prefix::IndexBits);
-        } else if (n != 0U) {
-            const uint64_t slot = expert * hybrid_prefix::Ranks + common.rankId;
-            GlobalTensor<int32_t> out;
-            out.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(
-                winRankAddr[peer + part] + config.routeIndexWinOffset + slot * config.routeIndexAlignSize));
-            DataCopyPad(out, routes[base], {1U, n * 4U, 0U, 0U, 0U});
-            external = true;
-        }
-        ids.SetValue(part * hybrid_prefix::Stride + expert, static_cast<int32_t>(epoch | word));
-    }
-    // Keep list writes ahead of their release record, including AIV1's
-    // second peer. This path does not use the rail propagation barrier.
-    if (external) {
-        SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID3>();
-    }
-    SyncFuncStatic<HardEvent::S_MTE3, SYNC_EVENT_ID3>();
-    for (uint32_t part = 0; part < fanout; ++part) {
-        GlobalTensor<int32_t> out;
-        out.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(winRankAddr[peer + part] + config.expertCountWinOffset) +
-                            common.rankId * hybrid_prefix::Stride);
-        DataCopyPad(out, ids[part * hybrid_prefix::Stride], {1U, experts * 4U, 0U, 0U, 0U});
-    }
-    SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID3>();
-}
-
 // Decode uses rail packets and source-major counts; prefill keeps its original wire protocol.
 __aicore__ inline void GatherAndSendExpertCompactRoutes(const AivJobContext& job, const MoeStageCommonConfig& common,
                                                         const Params& params, GM_ADDR* winRankAddr,
@@ -901,9 +710,7 @@ __aicore__ inline void GatherAndSendExpertCompactRoutes(const AivJobContext& job
     if constexpr (g_coreType == AIC) {
         return;
     }
-    if (UsePeerCountEpoch(params.tilingData)) {
-        PublishPeerRoutes(job, common, params, winRankAddr, config);
-    } else if (UseDecodeRailRouting(params.tilingData)) {
+    if (UseDecodeRailRouting(params.tilingData)) {
         GatherAndSendExpertCompactRoutesRail(job, common, params, winRankAddr, config, scratch);
     } else {
         GatherAndSendExpertCompactRoutesDirect(job, common, params, winRankAddr, config, scratch);

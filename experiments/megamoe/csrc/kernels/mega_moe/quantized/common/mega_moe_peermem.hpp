@@ -26,8 +26,6 @@
 #include "../mega_moe_tiling.hpp"
 #include "mega_moe_constants.hpp"
 #include "mega_moe_dispatch_record.hpp"
-#include "mega_moe_peer_policy.hpp"
-#include "ll_window_layout.hpp"
 
 namespace MegaMoeOptimizedImpl {
 
@@ -41,7 +39,6 @@ constexpr int64_t TOPO_TYPE_MTE = 0U;  // mte
 // 同一 token 的 topK expert id 不重复，因此单专家从一张源卡最多接收 numMaxTokensPerRank 个 index。
 HOST_DEVICE int64_t CalcDispatchRouteIndexAlignSize(const MegaMoeOptimizedTilingData* tilingData)
 {
-    if (tilingData->nativeLl) return NativeWave::Window::RoutePitch;
     return Ops::Base::CeilAlign(
         static_cast<int64_t>(tilingData->numMaxTokensPerRank) * static_cast<int64_t>(sizeof(int32_t)), ALIGN_32);
 }
@@ -113,27 +110,6 @@ HOST_DEVICE bool UseDecodeRailRouting(const MegaMoeOptimizedTilingData* t)
            t->blockAivNum > CalcServerNum(t->epWorldSize);
 }
 
-// All participants must select the same wire format. Peer transport is an
-// explicit plan choice. A matching model on the ordinary MTE path is insufficient.
-HOST_DEVICE bool UsePeerCountEpoch(const MegaMoeOptimizedTilingData* t)
-{
-    return UseFlashPeerRows(*t, t->aicNum) && t->topoType == TOPO_TYPE_MTE && t->numMaxTokensPerRank <= 1024U &&
-           (t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 || t->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4);
-}
-
-// A8 prefill leaves the AIV0 subgroup available for shared GMM1. Other
-// peer launches publish one destination per AIV after the local barrier.
-HOST_DEVICE bool UsePrefillCountEpoch(const MegaMoeOptimizedTilingData* t)
-{
-    return UsePeerCountEpoch(t) && t->sharedExpertNum == 1U &&
-           t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 && t->bs > SHARED_DECODE_MAX_BS;
-}
-
-HOST_DEVICE bool FlashCompactPair(const MegaMoeOptimizedTilingData* t)
-{
-    return UsePeerCountEpoch(t) && !UsePrefillCountEpoch(t);
-}
-
 // Host buffer budgeting and device UB binding must use the same relay bound.
 HOST_DEVICE uint32_t CalcSendMaskExpertCapacity(const MegaMoeOptimizedTilingData* t, uint32_t routeCores)
 {
@@ -202,24 +178,12 @@ struct PeermemInfo {
     GM_ADDR railTopkIdsRecvPtr{nullptr};
     GM_ADDR quantTokenScalePtr;
     GM_ADDR combineSendPtr;
-    GM_ADDR llReadyPtr{nullptr};
-    uint32_t recordEpoch{0};
 
     HOST_DEVICE PeermemInfo() = default;
     HOST_DEVICE PeermemInfo(GM_ADDR base, const MegaMoeOptimizedTilingData* tilingData, uint32_t elemsPerByte = 1,
                             uint32_t serverNum = 1)
     {
         rankSyncInWorldPtr = base;
-        if (tilingData->nativeLl) {
-            using Window = NativeWave::Window;
-            GM_ADDR view = base - 60U * 1024U; // EXCEPTION_DUMP_REGION_SIZE
-            expertCountRecvPtr = view + Window::Directory;
-            maskRecvPtr = view + Window::Records;
-            quantTokenScalePtr = view + Window::Input;
-            combineSendPtr = view + Window::Results;
-            llReadyPtr = view + Window::Ready;
-            return;
-        }
         int64_t offset = PEERMEM_DATA_OFFSET;
         maskRecvPtr = base + offset;
         {
@@ -229,10 +193,9 @@ struct PeermemInfo {
         }
 
         expertCountRecvPtr = base + offset;
-        // Preserve offsets across BS changes. The direct peer path uses the
-        // padded source-major table at every BS, just like the rail receiver.
+        // Keep the padded source-major count table at the same offset for all batch sizes.
         offset += CalcMteExpertCountRecvSize(tilingData->moeExpertPerRank, tilingData->epWorldSize);
-        if (UseDecodeRailRouting(tilingData) || UsePeerCountEpoch(tilingData)) {
+        if (UseDecodeRailRouting(tilingData)) {
             railTopkIdsRecvPtr = base + offset;
         }
         offset += CalcRailTopkIdsRecvSize(tilingData);

@@ -32,8 +32,6 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
 
     if world <= 0 or config["model"]["num_experts"] % world:
         raise ValueError("Global experts must divide positive EP size")
-    if input_kind not in ("bf16", "fp8") or routing not in ("balanced", "random", "skewed"):
-        raise ValueError("Invalid Golden input/routing")
     token_indices(bs, check_tokens)
     # 权重/输入或参考算法变化自动失效；编译参数、性能轮数不影响 Golden。
     source = inspect.getsource(reference) + inspect.getsource(inputs) + Path(__file__).read_text(encoding="utf-8")
@@ -43,15 +41,22 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
     requested = numerics.removeprefix("deepgemm-") if numerics.startswith("deepgemm-") else None
     mode = config.get("routed_mode", requested or "a8w4")
     pre = config.get("route_weight_before_quant", requested is not None)
-    if type(pre) is not bool or (requested is not None and (requested != mode or not pre)):
+    if type(pre) is not bool or (requested is not None and requested != mode):
         raise ValueError("Inconsistent numerical mode and route_weight_before_quant")
-    if mode not in ("a8w4", "a4w4", "a8w8") or (mode == "a4w4" and not pre) or (mode == "a8w8" and pre):
+    if mode not in ("a8w4", "a4w4", "a8w8") or (mode == "a8w8" and pre):
         raise ValueError("Invalid routed projection or weight placement")
-    if pre and input_kind != "fp8":
-        raise ValueError("Pre-quant routing requires buffered MX input (--input fp8)")
-    if pre and config["model"]["num_shared_experts"] and config.get("shared_weight_bits", 8) != 8:
-        raise ValueError("Pre-quant routing requires FP8 shared experts")
-    clamp = config.get("activation_clamp", 10.0 if pre else None)
+    # A placement override must keep the preset's input encoding and clamp.
+    buffered = pre or mode == "a4w4"
+    mx_input = buffered or requested is not None
+    if input_kind is None:
+        input_kind = "fp8" if mx_input else "bf16"
+    if input_kind not in ("bf16", "fp8") or routing not in ("balanced", "random", "skewed"):
+        raise ValueError("Invalid Golden input/routing")
+    if buffered and input_kind != "fp8":
+        raise ValueError("A4W4 and pre-quant routing require buffered MX input (--input fp8)")
+    if buffered and config["model"]["num_shared_experts"] and config.get("shared_weight_bits", 8) != 8:
+        raise ValueError("A4W4 and pre-quant routing require FP8 shared experts")
+    clamp = config.get("activation_clamp", 10.0 if mx_input else None)
     soft = config.get("activation") == "swiglu_soft_clamp" or bool(config.get("soft_clamp"))
     if config.get("activation", "swiglu") not in ("swiglu", "swiglu_soft_clamp") or (soft and mode != "a8w4"):
         raise ValueError("Soft SwiGLU is only available with A8W4")
@@ -67,7 +72,9 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
         input=input_kind,
         routing=routing,
         check_tokens=check_tokens,
-        numerical_contract=f"deepgemm_{mode}_pre_quant_v1" if pre else "ascend_post_gmm2_route_weight_v1",
+        numerical_contract=(f"deepgemm_{mode}_pre_quant_v1" if pre else
+                            "a4w4_post_gmm2_route_weight_v1" if mode == "a4w4" else "ascend_post_gmm2_route_weight_v1"),
+        deepgemm_input=mx_input and input_kind == "fp8",
         route_weight_before_quant=pre,
         routed_mode=mode,
         activation_clamp=clamp,
@@ -189,7 +196,7 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
     output = np.zeros_like(x)
     # FP4 and FP8 are independent encodings of the same original BF16 rows.
     # Requantizing the decoded FP4 data here would contaminate the shared path.
-    fp8 = dequantize_input(*(quantize_deepgemm(x) if pre else quantize_input(x)))
+    fp8 = dequantize_input(*(quantize_deepgemm(x) if spec["deepgemm_input"] else quantize_input(x)))
     routed = unpack_weight(quantize_deepgemm(x, fp4=True)) if mode == "a4w4" else fp8
     del x
 
@@ -231,7 +238,8 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
                 data[token[start:stop]], w1, w2,
                 route_weight=None if shared else route_weight[start:stop],
                 route_weight_before_quant=pre,
-                routed_mode="a8w8" if shared else mode,
+                routed_mode=mode,
+                shared=shared,
                 activation_clamp=spec["activation_clamp"],
                 soft_clamp=spec["activation"] == "swiglu_soft_clamp",
             )
@@ -274,7 +282,7 @@ def prepare(
     ranks,
     directory,
     *,
-    input_kind="bf16",
+    input_kind=None,
     routing="balanced",
     check_tokens=0,
     workers=DEFAULT_WORKERS,
@@ -340,7 +348,8 @@ def main():
     parser.add_argument("--ep-size", type=int, required=True)
     parser.add_argument("--ranks", required=True, help="Source ranks on this host, e.g. 0-7")
     parser.add_argument("--golden-dir", type=Path, default=Path("benchmark-golden"))
-    parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
+    parser.add_argument("--input", choices=("bf16", "fp8"))
+    parser.add_argument("--route-weight-before-quant", action=argparse.BooleanOptionalAction)
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
     parser.add_argument("--check-tokens", type=int, default=0)
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
@@ -357,7 +366,7 @@ def main():
     from .timer.__main__ import parse_ranks
 
     config, ranks = load_config(args.config, args.bs_values), parse_ranks(args.ranks)
-    for key in ("numerics", "activation", "activation_clamp", "rms_eps"):
+    for key in ("numerics", "activation", "activation_clamp", "rms_eps", "route_weight_before_quant"):
         if getattr(args, key) is not None:
             config[key] = getattr(args, key)
     if args.ep_size <= 0 or any(rank >= args.ep_size for rank in ranks):
