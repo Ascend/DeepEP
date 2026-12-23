@@ -24,6 +24,8 @@ python -m pip wheel --no-deps --no-build-isolation --wheel-dir dist .
 后者为 JIT 加入调试信息、`--cce-enable-sanitizer` 和 `--emit-relocs`，
 包含 SHMEM 所需的工具报告头，并在加载前原子发布 `kernel.json`。链接重定位确保工具插桩后仍能正确访问
 PC 相对的常量表。普通运行不启用这些选项。
+Sanitizer 下的 EP16 Dispatch 使用已验证离线构建的 `-O3`；该 Bisheng 版本在
+`-O2` 编译 BS448 量化向量函数时会报 `Unsupported Inst must be hoisted`。
 
 ```bash
 export MASTER_ADDR=127.0.0.1 MASTER_PORT=29671
@@ -71,8 +73,9 @@ export PATH="/tmp/mssanitizer-recorder-fixed/mssanitizer/bin:$PATH"
 ## 实验结果
 
 每个 rank 保存实际工具及检测库 SHA256、工具日志和 worker 完成标记。
-必须同时满足目标 kernel 的开始与结束次数匹配、所有检查无告警、
-worker 正常完成、精度通过。仅工具返回 0 或日志非空不能作为通过证据。
+执行覆盖必须满足目标 kernel 的开始与结束次数匹配、worker 正常完成、精度通过；
+工具 clean 还要求所有检查无告警。有告警的完整执行须另附人工分类，不能标成 clean。
+仅工具返回 0 或日志非空不能作为通过证据。
 
 设备侧修复保留零作为未初始化 epoch，避免首次和回绕时由一个核初始化
 另一个 Relay 分片拥有的 mirror-ready 行。各分片从首次发布起拥有自己的行，
