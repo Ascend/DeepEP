@@ -326,5 +326,67 @@ void bind_combine(py::module_& module)
                  stream);
         }
     });
+    module.def(
+        "combine_fast",
+        [](Session& session, uintptr_t input_ptr, uintptr_t output_ptr, uintptr_t forward_ptr, uintptr_t counts_ptr,
+           uintptr_t backward_ptr, uintptr_t backward_counts_ptr, uintptr_t mask_ptr, uintptr_t ranges_ptr,
+           uintptr_t masks_ptr, bool with_weights, uintptr_t weights_ptr, uintptr_t weight_meta_ptr,
+           uintptr_t weight_output_ptr, int tokens, int topk, int rows, int gathered, int local_rows, int chunk,
+           int hidden, bool ep8_pipeline, uintptr_t comm_stream_addr) {
+            auto t = layout(session.rank(), session.world(), tokens, topk, rows, gathered, chunk, hidden);
+            t.instance_id = session.instance_id();
+            t.shared_jetty = session.shared_jetty();
+            t.cross_host_lanes = session.cross_host_lanes();
+            const uint64_t half = session.capacity() / 2U;
+            auto* workspace = static_cast<uint8_t*>(session.workspace()) + half;
+            if (!session.udma() || ascend_deepep::CombineWorkspaceBytes(t) > half || !comm_stream_addr ||
+                local_rows < 0 || local_rows > rows || (local_rows > 0 && !input_ptr) || !output_ptr || !forward_ptr ||
+                !counts_ptr || !backward_ptr || !backward_counts_ptr || !mask_ptr || !ranges_ptr || !masks_ptr) {
+                throw std::invalid_argument("Combine fast needs valid MTE+URMA session, pointers, stream and rows");
+            }
+            if (ep8_pipeline && t.rank_num != 8U) {
+                throw std::invalid_argument("EP8 return pipeline requires EP8");
+            }
+            t.with_weights = with_weights;
+            t.weight_rows = uint32_t(local_rows);
+            if (t.with_weights && ((local_rows > 0 && !weights_ptr) || !weight_meta_ptr || !weight_output_ptr)) {
+                throw std::invalid_argument("Combine weight pointers are null");
+            }
+            auto comm_stream = reinterpret_cast<aclrtStream>(comm_stream_addr);
+            auto* input = reinterpret_cast<uint8_t*>(input_ptr);
+            auto* output = reinterpret_cast<uint8_t*>(output_ptr);
+            auto* forward = reinterpret_cast<uint8_t*>(forward_ptr);
+            auto* counts = reinterpret_cast<uint8_t*>(counts_ptr);
+            auto* backward = reinterpret_cast<uint8_t*>(backward_ptr);
+            auto* backward_counts = reinterpret_cast<uint8_t*>(backward_counts_ptr);
+            auto* mask = reinterpret_cast<uint8_t*>(mask_ptr);
+            auto* ranges = reinterpret_cast<uint8_t*>(ranges_ptr);
+            auto* masks = reinterpret_cast<uint8_t*>(masks_ptr);
+            auto* weights = with_weights ? reinterpret_cast<uint8_t*>(weights_ptr) : nullptr;
+            auto* weight_meta = with_weights ? reinterpret_cast<uint8_t*>(weight_meta_ptr) : nullptr;
+            auto* weight_output = with_weights ? reinterpret_cast<uint8_t*>(weight_output_ptr) : nullptr;
+            py::gil_scoped_release release;
+            notify_dispatch_barrier_kernel_do(comm_stream, 64U, session.instance_id());
+            combine_prepare_kernel_do(comm_stream, workspace, reinterpret_cast<uint8_t*>(&t));
+            if (ep8_pipeline) {
+                combine_ep8_kernel_do(comm_stream, workspace, input, forward, counts, backward, backward_counts, mask,
+                                      ranges, masks, weights, weight_meta, reinterpret_cast<uint8_t*>(&t));
+            } else {
+                combine_kernel_do(comm_stream, workspace, input, forward, counts, backward, backward_counts, mask,
+                                  ranges, masks, weights, weight_meta, reinterpret_cast<uint8_t*>(&t));
+            }
+            notify_dispatch_barrier_kernel_do(comm_stream, 64U, session.instance_id());
+            copy(output, workspace + t.output_offset_bytes, uint64_t(tokens) * hidden * 2U, comm_stream);
+            if (t.with_weights) {
+                copy(weight_output, workspace + t.weight_recv_offset_bytes, uint64_t(tokens) * topk * sizeof(float),
+                     comm_stream);
+            }
+        },
+        py::arg("session"), py::arg("input_ptr"), py::arg("output_ptr"), py::arg("forward_ptr"), py::arg("counts_ptr"),
+        py::arg("backward_ptr"), py::arg("backward_counts_ptr"), py::arg("mask_ptr"), py::arg("ranges_ptr"),
+        py::arg("masks_ptr"), py::arg("with_weights"), py::arg("weights_ptr"), py::arg("weight_meta_ptr"),
+        py::arg("weight_output_ptr"), py::arg("tokens"), py::arg("topk"), py::arg("rows"), py::arg("gathered"),
+        py::arg("local_rows"), py::arg("chunk"), py::arg("hidden"), py::arg("ep8_pipeline"),
+        py::arg("comm_stream_addr"));
 }
 }  // namespace deepep

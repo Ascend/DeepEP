@@ -131,6 +131,12 @@ public:
     {
         dispatch_controls_valid_ = false;
     }
+    void invalidate_dispatch_controls_if_overlaps(uint64_t notify_workspace_bytes)
+    {
+        if (dispatch_controls_valid_ && notify_workspace_bytes > dispatch_control_layout_[0]) {
+            dispatch_controls_valid_ = false;
+        }
+    }
     void remember_dispatch_controls(const DispatchControlLayout& layout)
     {
         dispatch_control_layout_ = layout;
@@ -139,6 +145,21 @@ public:
     bool udma() const
     {
         return udma_;
+    }
+    int32_t* ensure_notify_summary_host(size_t elems)
+    {
+        if (elems > notify_summary_host_elems_) {
+            void* next = nullptr;
+            if (aclrtMallocHost(&next, elems * sizeof(int32_t)) != ACL_SUCCESS || next == nullptr) {
+                throw std::runtime_error("Cannot allocate pinned host buffer for notify summary");
+            }
+            if (notify_summary_host_ != nullptr) {
+                aclrtFreeHost(notify_summary_host_);
+            }
+            notify_summary_host_ = static_cast<int32_t*>(next);
+            notify_summary_host_elems_ = elems;
+        }
+        return notify_summary_host_;
     }
     const std::string& peer_access_error() const
     {
@@ -179,5 +200,7 @@ private:
     uint64_t generation_ = 0;
     bool dispatch_controls_valid_ = false;
     DispatchControlLayout dispatch_control_layout_{};
+    int32_t* notify_summary_host_ = nullptr;
+    size_t notify_summary_host_elems_ = 0;
 };
 }  // namespace deepep

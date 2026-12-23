@@ -522,6 +522,11 @@ void Session::release_resources(bool synchronize)
         poisoned_ = true;
         throw;
     }
+    if (notify_summary_host_ != nullptr) {
+        aclrtFreeHost(notify_summary_host_);
+        notify_summary_host_ = nullptr;
+        notify_summary_host_elems_ = 0;
+    }
     deepep_release_instance(instance_id_);
     closed_ = true;
 }

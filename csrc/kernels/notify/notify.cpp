@@ -481,21 +481,31 @@ template <uint32_t CoreCount = kSimtCores>
 __simt_vf__ __launch_bounds__(128) inline void NotifyResolveDstVf(__gm__ int32_t* meta, __gm__ int32_t* bases,
                                                                   __gm__ int32_t* address_stride, __gm__ int64_t* dst,
                                                                   uint32_t world, uint32_t experts, uint64_t routes,
-                                                                  uint32_t core)
+                                                                  uint32_t core,
+                                                                  __gm__ int64_t* dispatch_dst = nullptr)
 {
     const int32_t stride = asc_ldcg(address_stride);
+    uint32_t pow2_stride = 1U;
+    while (pow2_stride < uint32_t(stride)) pow2_stride <<= 1U;
+    const int32_t local_experts = int32_t(experts / world);
     for (uint64_t route = threadIdx.x * CoreCount + core; route < routes; route += (CoreCount * kNotifySimtThreads)) {
         auto* row = meta + route * 6U;
         const int32_t expert = asc_ldcg(row);
         int64_t encoded = INT64_MIN;
+        int64_t d_encoded = INT64_MIN;
         if (expert >= 0) {
-            encoded =
-                int64_t(expert / int32_t(experts / world)) * stride + asc_ldcg(bases + expert) + asc_ldcg(row + 4U);
-            if ((asc_ldcg(row + 5U) & 2) == 0) {
+            const int64_t peer = int64_t(expert / local_experts);
+            const int64_t off = int64_t(asc_ldcg(bases + expert)) + int64_t(asc_ldcg(row + 4U));
+            const bool neg = (asc_ldcg(row + 5U) & 2) == 0;
+            encoded = peer * stride + off;
+            d_encoded = peer * int64_t(pow2_stride) + off;
+            if (neg) {
                 encoded = ~encoded;
+                d_encoded = ~d_encoded;
             }
         }
         asc_stcg(dst + route, encoded);
+        if (dispatch_dst != nullptr) asc_stcg(dispatch_dst + route, d_encoded);
     }
     asc_threadfence();
 }
@@ -1386,16 +1396,55 @@ __simt_vf__ __launch_bounds__(128) inline void NotifyFinalizeOutputsVf(__gm__ in
     asc_threadfence();
 }
 
+template <uint32_t CoreCount>
+__simt_vf__ __launch_bounds__(128) inline void NotifyFinalizeFastOutputsVf(
+    __gm__ int32_t* totals, __gm__ int32_t* output, uint32_t experts,
+    __gm__ int64_t* input, __gm__ int64_t* topk_copy, uint64_t routes,
+    __gm__ int32_t* rank_rows, __gm__ int32_t* gather_rows, __gm__ int32_t* summary,
+    uint32_t rank, uint32_t world, uint32_t core)
+{
+    const uint32_t worker = threadIdx.x * CoreCount + core;
+    for (uint32_t i = worker; i < experts; i += CoreCount * 128U) asc_stcg(output + i, asc_ldcg(totals + i));
+    if (topk_copy != nullptr) {
+        for (uint64_t i = worker; i < routes; i += CoreCount * 128U) asc_stcg(topk_copy + i, asc_ldcg(input + i));
+    }
+    if (summary != nullptr) {
+        const uint32_t local_experts = experts / world;
+        const uint32_t begin = rank * local_experts;
+        for (uint32_t i = worker; i < local_experts; i += CoreCount * 128U)
+            asc_stcg(summary + i, asc_ldcg(totals + begin + i));
+        for (uint32_t i = worker; i < world; i += CoreCount * 128U)
+            asc_stcg(summary + local_experts + i, asc_ldcg(rank_rows + i));
+        for (uint32_t i = worker; i < world; i += CoreCount * 128U)
+            asc_stcg(summary + local_experts + world + i, asc_ldcg(gather_rows + i));
+    }
+    asc_threadfence();
+}
+
 template <uint32_t CoreCount, bool Profile>
-__aicore__ inline void FinishNotify(GM_ADDR workspace, GM_ADDR dst, const NotifyTiling& t,
+__aicore__ inline void FinishNotify(GM_ADDR workspace, GM_ADDR dst, GM_ADDR input, GM_ADDR rank_rows,
+                                    GM_ADDR gather_rows, const NotifyTiling& t,
                                     NotifyProfile<Profile>& profile)
 {
     // CountExchange and ForwardExchange already retired count_send readers.
     // Publish local final outputs and reuse UB without another cross-rank join.
     profile.Mark(diagnostics::FinalizeOutputs);
-    asc_vf_call<NotifyFinalizeOutputsVf<CoreCount>>(
-        dim3(128), reinterpret_cast<__gm__ int32_t*>(workspace + t.expert_totals),
-        reinterpret_cast<__gm__ int32_t*>(t.expert_totals_output), t.experts, nullptr, 0U, 0U, 0U, GetBlockIdx());
+    if (t.topk_copy_output != 0ULL || t.summary_output != 0ULL) {
+        asc_vf_call<NotifyFinalizeFastOutputsVf<CoreCount>>(
+            dim3(128), reinterpret_cast<__gm__ int32_t*>(workspace + t.expert_totals),
+            reinterpret_cast<__gm__ int32_t*>(t.expert_totals_output), t.experts,
+            reinterpret_cast<__gm__ int64_t*>(input),
+            reinterpret_cast<__gm__ int64_t*>(t.topk_copy_output),
+            uint64_t(t.tokens) * t.topk,
+            reinterpret_cast<__gm__ int32_t*>(rank_rows),
+            reinterpret_cast<__gm__ int32_t*>(gather_rows),
+            reinterpret_cast<__gm__ int32_t*>(t.summary_output),
+            t.rank, t.world, GetBlockIdx());
+    } else {
+        asc_vf_call<NotifyFinalizeOutputsVf<CoreCount>>(
+            dim3(128), reinterpret_cast<__gm__ int32_t*>(workspace + t.expert_totals),
+            reinterpret_cast<__gm__ int32_t*>(t.expert_totals_output), t.experts, nullptr, 0U, 0U, 0U, GetBlockIdx());
+    }
     SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
     // Construction is included in ForwardCount/Prefix/Write/Exchange. Keep
@@ -1403,6 +1452,398 @@ __aicore__ inline void FinishNotify(GM_ADDR workspace, GM_ADDR dst, const Notify
     profile.Skip(diagnostics::DispatchPlan, diagnostics::DispatchPlan);
     profile.Mark(diagnostics::End);
     profile.Save();
+}
+
+
+// Optimization 1: Fused ExpertTotals + RankBases + AddressStride inside UB.
+template <uint32_t CoreCount = kSimtCores>
+__simt_vf__ __launch_bounds__(128) inline void NotifyCountReduceFusedVf(
+    __ubuf__ int32_t* inbox_ub, __ubuf__ int32_t* bases_ub, __ubuf__ int32_t* rank_rows_ub,
+    __ubuf__ int32_t* stride_ub, __gm__ int32_t* bases, __gm__ int32_t* expert_totals, __gm__ int32_t* rank_rows,
+    __gm__ int32_t* address_stride, uint32_t rank, uint32_t world, uint32_t experts, uint32_t stride_words,
+    uint32_t core)
+{
+    const uint32_t local_experts = experts / world;
+    for (uint32_t peer = threadIdx.x; peer < world; peer += kNotifySimtThreads) {
+        const uint32_t e_begin = peer * local_experts;
+        const uint32_t e_end = e_begin + local_experts;
+        int32_t rank_total = 0;
+        const bool owner = (peer % CoreCount) == core;
+        for (uint32_t e = e_begin; e < e_end; ++e) {
+            int32_t total = 0;
+            int32_t source_prefix = 0;
+            for (uint32_t s = 0U; s < world; ++s) {
+                const int32_t c = inbox_ub[uint64_t(s) * stride_words + e];
+                if (s < rank) source_prefix += c;
+                total += c;
+            }
+            const int32_t base_val = rank_total + source_prefix;
+            bases_ub[e] = base_val;
+            if (owner) {
+                asc_stcg(expert_totals + e, total);
+                asc_stcg(bases + e, base_val);
+            }
+            rank_total += total;
+        }
+        rank_rows_ub[peer] = rank_total;
+        if (owner) asc_stcg(rank_rows + peer, rank_total);
+    }
+    asc_syncthreads();
+    if (threadIdx.x == 0U) {
+        int32_t stride = 1;
+        for (uint32_t p = 0U; p < world; ++p) {
+            const int32_t c = rank_rows_ub[p];
+            if (c > stride) stride = c;
+        }
+        stride_ub[0] = stride;
+        if (core == 0U) asc_stcg(address_stride, stride);
+    }
+    asc_threadfence();
+}
+
+// Optimization 2: ResolveDst reading meta/bases/stride entirely from UB.
+template <uint32_t CoreCount = kSimtCores, bool HasStrideUb = false>
+__simt_vf__ __launch_bounds__(128) inline void NotifyResolveDstCachedVf(
+    __ubuf__ int32_t* meta_ub, __ubuf__ int32_t* bases_ub, __ubuf__ int32_t* stride_ub,
+    __gm__ int32_t* address_stride, __gm__ int64_t* dst, __gm__ int64_t* dispatch_dst,
+    uint32_t world, uint32_t experts, uint32_t tokens,
+    uint32_t topk, uint32_t core)
+{
+    const int32_t stride = HasStrideUb ? stride_ub[0] : asc_ldcg(address_stride);
+    uint32_t pow2_stride = 1U;
+    while (pow2_stride < uint32_t(stride)) pow2_stride <<= 1U;
+    const uint32_t local_experts = experts / world;
+    const uint32_t tiles = (uint64_t(tokens) + kForwardTile - 1U) / kForwardTile;
+    const uint32_t local_tiles = core < tiles ? (tiles - core + CoreCount - 1U) / CoreCount : 0U;
+    const uint64_t local_routes = uint64_t(local_tiles) * kForwardTile * topk;
+    for (uint64_t lr = threadIdx.x; lr < local_routes; lr += kNotifySimtThreads) {
+        const uint32_t lt = uint32_t(lr / (kForwardTile * topk));
+        const uint32_t rem = uint32_t(lr % (kForwardTile * topk));
+        const uint32_t tok_in_tile = rem / topk;
+        const uint32_t k = rem % topk;
+        const uint32_t token = (core + lt * CoreCount) * kForwardTile + tok_in_tile;
+        if (token >= tokens) continue;
+        auto* row = meta_ub + lr * 6U;
+        const int32_t expert = row[0];
+        int64_t encoded = INT64_MIN;
+        int64_t d_encoded = INT64_MIN;
+        if (expert >= 0) {
+            const int64_t peer = int64_t(uint32_t(expert) / local_experts);
+            const int64_t off = int64_t(bases_ub[expert]) + int64_t(row[4]);
+            const bool neg = (row[5] & 2) == 0;
+            encoded = peer * stride + off;
+            d_encoded = peer * int64_t(pow2_stride) + off;
+            if (neg) {
+                encoded = ~encoded;
+                d_encoded = ~d_encoded;
+            }
+        }
+        const uint64_t route_idx = uint64_t(token) * topk + k;
+        asc_stcg(dst + route_idx, encoded);
+        if (dispatch_dst != nullptr) asc_stcg(dispatch_dst + route_idx, d_encoded);
+    }
+    asc_threadfence();
+}
+
+// Optimization 4 - Stage D1: UB-resident GatherCount + GatherSourcePrefix + ChunkRanges + token_end + bwd_ordinal + weight_return_meta.
+template <uint32_t CoreCount = kSimtCores>
+__simt_vf__ __launch_bounds__(128) inline void NotifyUbGatherAndChunksVf(
+    __ubuf__ int32_t* packet_ub, __ubuf__ int32_t* local_gather_ub, __ubuf__ int32_t* bwd_ordinal_ub,
+    __ubuf__ int32_t* wire_source_ub, __ubuf__ int32_t* warp_sums, __ubuf__ int32_t* seg_partials,
+    __gm__ int32_t* prefix, __gm__ int32_t* forward_counts, __gm__ int32_t* ranges, __gm__ int32_t* source_masks,
+    __gm__ int32_t* backward_counts, __gm__ int32_t* weight_return_meta, uint32_t rank, uint32_t world,
+    uint32_t source, uint32_t sub_core, uint32_t cores_per_source, uint32_t count, uint32_t chunks,
+    uint32_t chunk_tokens, uint32_t tokens, uint32_t topk, uint32_t ub_segments)
+{
+    const uint32_t lanes = world < 8U ? world : 8U;
+    const uint64_t lane_stride = uint64_t(world) * chunks;
+    if (count > 0U) {
+        const uint32_t per = (count + 127U) / 128U;
+        const uint32_t begin = threadIdx.x * per;
+        const uint32_t end = begin + per < count ? begin + per : count;
+        int32_t local_cnt = 0;
+        for (uint32_t i = begin; i < end; ++i) {
+            wire_source_ub[i] = packet_ub[i * 6U];
+            const int32_t peer = packet_ub[i * 6U + 3U];
+            if (peer >= 0 && peer != int32_t(rank)) ++local_cnt;
+        }
+        const uint32_t lane = threadIdx.x & 31U;
+        const uint32_t warp = threadIdx.x >> 5U;
+        int32_t incl = local_cnt;
+        for (uint32_t d = 1U; d < 32U; d <<= 1U) {
+            const int32_t p = asc_shfl_up(incl, d, 32);
+            if (lane >= d) incl += p;
+        }
+        if (lane == 31U) warp_sums[warp] = incl;
+        asc_syncthreads();
+        int32_t warp_base = 0;
+        for (uint32_t w = 0U; w < warp; ++w) warp_base += warp_sums[w];
+        int32_t total_gather = 0;
+        for (uint32_t w = 0U; w < 4U; ++w) total_gather += warp_sums[w];
+        int32_t cursor = warp_base + incl - local_cnt;
+        for (uint32_t i = begin; i < end; ++i) {
+            const int32_t peer = packet_ub[i * 6U + 3U];
+            if (peer >= 0 && peer != int32_t(rank)) {
+                local_gather_ub[i] = cursor++;
+            } else {
+                local_gather_ub[i] = -1;
+            }
+        }
+        if (sub_core == 0U && threadIdx.x == 0U) {
+            asc_stcg(prefix + source, total_gather);
+            asc_stcg(forward_counts + source, int32_t(count));
+        }
+    } else {
+        if (sub_core == 0U && threadIdx.x == 0U) {
+            asc_stcg(prefix + source, 0);
+            asc_stcg(forward_counts + source, 0);
+        }
+    }
+    asc_syncthreads();
+
+    const uint32_t first = tokens < chunk_tokens ? tokens : chunk_tokens;
+    const uint32_t splits = first < 4U ? first : 4U;
+    const uint32_t total_tasks = chunks * ub_segments;
+    for (uint32_t t_idx = threadIdx.x; t_idx < total_tasks; t_idx += 128U) {
+        const uint32_t chunk = t_idx / ub_segments;
+        const uint32_t segment = t_idx % ub_segments;
+        const uint32_t chunk_begin =
+            chunk < splits ? (chunk * first + splits - 1U) / splits : (chunk + 1U - splits) * chunk_tokens;
+        const uint32_t chunk_end =
+            chunk < splits ? ((chunk + 1U) * first + splits - 1U) / splits : (chunk + 2U - splits) * chunk_tokens;
+        const uint32_t seg_begin = chunk_begin + segment * ascend_deepep::kNotifyChunkSegmentTokens;
+        const uint32_t tok_lo = seg_begin < chunk_end ? seg_begin : chunk_end;
+        const uint32_t seg_end = tok_lo + ascend_deepep::kNotifyChunkSegmentTokens;
+        const uint32_t tok_hi = (ub_segments == 1U || seg_end > chunk_end) ? chunk_end : seg_end;
+        uint32_t begin = 0U, end = count;
+        while (begin < end) {
+            const uint32_t mid = begin + (end - begin) / 2U;
+            if (uint32_t(packet_ub[mid * 6U + 1U]) < tok_lo) {
+                begin = mid + 1U;
+            } else {
+                end = mid;
+            }
+        }
+        end = begin;
+        int32_t mask = 0;
+        uint32_t token_begin = begin;
+        int32_t previous_token = -1;
+        uint32_t counts[8]{};
+        while (end < count) {
+            auto* row = packet_ub + end * 6U;
+            const int32_t token = row[1];
+            if (uint32_t(token) >= tok_hi) break;
+            if (token != previous_token) {
+                for (uint32_t k = token_begin; k < end; ++k) packet_ub[k * 6U] = int32_t(end);
+                token_begin = end;
+                previous_token = token;
+            }
+            const int32_t peer = row[3];
+            if (peer >= 0 && peer != int32_t(rank)) {
+                mask |= 1 << (peer % 8);
+                uint32_t ordinal = 0U;
+#pragma unroll
+                for (uint32_t lane = 0U; lane < 8U; ++lane) {
+                    const bool matches = uint32_t(peer) == rank / 8U * 8U + lane;
+                    ordinal += matches ? counts[lane] : 0U;
+                    counts[lane] += matches;
+                }
+                if (uint32_t(peer) / 8U == rank / 8U) bwd_ordinal_ub[end] = int32_t(ordinal);
+            }
+            ++end;
+        }
+        for (uint32_t k = token_begin; k < end; ++k) packet_ub[k * 6U] = int32_t(end);
+        const uint64_t task = uint64_t(source) * chunks + chunk;
+        if (ub_segments > 1U) {
+            auto* partial = seg_partials + (chunk * ub_segments + segment) * ascend_deepep::kNotifyChunkSegmentWords;
+            partial[0] = int32_t(begin);
+            partial[1] = int32_t(end);
+            partial[2] = mask;
+#pragma unroll
+            for (uint32_t lane = 0U; lane < 8U; ++lane) partial[3U + lane] = int32_t(counts[lane]);
+        } else if (sub_core == 0U) {
+            asc_stcg(ranges + task * 2U, int32_t(begin));
+            asc_stcg(ranges + task * 2U + 1U, int32_t(end));
+            asc_stcg(source_masks + task, mask);
+#pragma unroll
+            for (uint32_t lane = 0U; lane < 8U; ++lane) {
+                if (lane < lanes) {
+                    asc_stcg(backward_counts + uint64_t(lane) * lane_stride + task, int32_t(counts[lane]));
+                }
+            }
+        }
+    }
+    if (ub_segments > 1U) {
+        asc_syncthreads();
+        for (uint32_t chunk = threadIdx.x; chunk < chunks; chunk += 128U) {
+            auto* first_p = seg_partials + chunk * ub_segments * ascend_deepep::kNotifyChunkSegmentWords;
+            uint32_t counts[8]{};
+            int32_t mask = 0;
+            for (uint32_t seg = 0U; seg < ub_segments; ++seg) {
+                auto* p = first_p + seg * ascend_deepep::kNotifyChunkSegmentWords;
+                mask |= p[2];
+#pragma unroll
+                for (uint32_t lane = 0U; lane < 8U; ++lane) {
+                    const uint32_t c = uint32_t(p[3U + lane]);
+                    p[3U + lane] = int32_t(counts[lane]);
+                    counts[lane] += c;
+                }
+            }
+            if (sub_core == 0U) {
+                const uint64_t task = uint64_t(source) * chunks + chunk;
+                asc_stcg(ranges + task * 2U, first_p[0]);
+                asc_stcg(ranges + task * 2U + 1U,
+                         first_p[(ub_segments - 1U) * ascend_deepep::kNotifyChunkSegmentWords + 1U]);
+                asc_stcg(source_masks + task, mask);
+#pragma unroll
+                for (uint32_t lane = 0U; lane < 8U; ++lane) {
+                    if (lane < lanes) {
+                        asc_stcg(backward_counts + uint64_t(lane) * lane_stride + task, int32_t(counts[lane]));
+                    }
+                }
+            }
+        }
+        asc_syncthreads();
+        for (uint32_t i = threadIdx.x; i < count; i += 128U) {
+            const int32_t peer = packet_ub[i * 6U + 3U];
+            if (peer >= 0 && peer != int32_t(rank) && uint32_t(peer) / 8U == rank / 8U) {
+                const uint32_t token = uint32_t(packet_ub[i * 6U + 1U]);
+                const uint32_t chunk = token < first ? token * splits / first : token / chunk_tokens + splits - 1U;
+                const uint32_t chunk_begin =
+                    chunk < splits ? (chunk * first + splits - 1U) / splits : (chunk + 1U - splits) * chunk_tokens;
+                const uint32_t seg = (token - chunk_begin) / ascend_deepep::kNotifyChunkSegmentTokens;
+                const uint32_t lane = uint32_t(peer) % 8U;
+                bwd_ordinal_ub[i] +=
+                    seg_partials[(chunk * ub_segments + seg) * ascend_deepep::kNotifyChunkSegmentWords + 3U + lane];
+            }
+        }
+    }
+
+    for (uint32_t i = sub_core * 128U + threadIdx.x; i < count; i += cores_per_source * 128U) {
+        const int32_t token = packet_ub[i * 6U + 1U];
+        const uint32_t ws = uint32_t(wire_source_ub[i]);
+        const int32_t source_rank = int32_t(ws & kWireRankMask);
+        if (i == 0U || packet_ub[(i - 1U) * 6U + 1U] != token) {
+            const uint32_t slot = (ws >> kWirePrimaryTopkShift) & kWireTopkMask;
+            asc_stcg(weight_return_meta + packet_ub[i * 6U + 2U],
+                     int32_t((uint64_t(source_rank) * tokens + token) * topk + slot));
+        }
+        if (packet_ub[i * 6U + 3U] == int32_t(rank)) {
+            const uint32_t slot = (ws >> kWireSecondaryTopkShift) & kWireTopkMask;
+            asc_stcg(weight_return_meta + packet_ub[i * 6U + 4U],
+                     int32_t((uint64_t(source_rank) * tokens + token) * topk + slot));
+        }
+    }
+    asc_threadfence();
+}
+
+// Optimization 4 - Stage D2a: compute source_base and fill col 5 in UB.
+template <uint32_t CoreCount = kSimtCores>
+__simt_vf__ __launch_bounds__(128) inline void NotifyUbFillGatherColVf(
+    __ubuf__ int32_t* packet_ub, __ubuf__ int32_t* local_gather_ub, __ubuf__ int32_t* source_base_ub,
+    __gm__ int32_t* prefix, __gm__ int32_t* gather_send, uint32_t rank, uint32_t world, uint32_t source,
+    uint32_t slice_begin, uint32_t slice_end, uint32_t core)
+{
+    if (threadIdx.x == 0U) {
+        int32_t total = 0;
+        int32_t my_base = 0;
+        for (uint32_t s = 0U; s < world; ++s) {
+            const int32_t c = asc_ldcg(prefix + s);
+            if (s == source) my_base = total;
+            total += c;
+        }
+        if (core == 0U) {
+            asc_stcg(prefix + world, total);
+            asc_stcg(gather_send + rank, total);
+        }
+        source_base_ub[0] = my_base;
+    }
+    asc_syncthreads();
+    const int32_t source_base = source_base_ub[0];
+    for (uint32_t i = slice_begin + threadIdx.x; i < slice_end; i += 128U) {
+        const int32_t lg = local_gather_ub[i];
+        packet_ub[i * 6U + 5U] = lg >= 0 ? source_base + lg : -1;
+    }
+    asc_threadfence();
+}
+
+// Optimization 4 - Stage D2b: fused BackwardChunkPrefix + BackwardTaskPrefix inside UB on cores 0..lanes-1.
+__simt_vf__ __launch_bounds__(128) inline void NotifyUbBackwardPrefixFusedVf(
+    __ubuf__ int32_t* offsets_ub, __ubuf__ int32_t* masks_ub, __ubuf__ int32_t* group_off_ub,
+    __gm__ int32_t* group_offsets, __gm__ int32_t* group_masks, __gm__ int64_t* bwd_packets, uint32_t rank,
+    uint32_t world, uint32_t chunks, uint32_t lane, uint64_t bwd_packet_words)
+{
+    const uint32_t groups = world / (world < 64U ? world : 64U);
+    const uint32_t cg_count = chunks * groups;
+    for (uint32_t cg = threadIdx.x; cg < cg_count; cg += 128U) {
+        const uint32_t chunk = cg / groups;
+        const uint32_t group = cg % groups;
+        int32_t total = 0;
+        int32_t mask = 0;
+        for (uint32_t s = 0U; s < world; ++s) {
+            if (first_hit_schedule::CombineGroup(rank, world, s) != group) continue;
+            auto* slot = offsets_ub + s * chunks + chunk;
+            const int32_t c = *slot;
+            *slot = total;
+            total += c;
+            if (lane == 0U) mask |= masks_ub[s * chunks + chunk];
+        }
+        group_off_ub[cg * 2U] = total;
+        if (lane == 0U) asc_stcg(group_masks + group * chunks + chunk, mask);
+    }
+    asc_syncthreads();
+    if (threadIdx.x == 0U) {
+        uint32_t total = 0U;
+        for (uint32_t cg = 0U; cg < cg_count; ++cg) {
+            const uint32_t c = uint32_t(group_off_ub[cg * 2U]);
+            auto* gdst = group_offsets + (uint64_t(lane) * cg_count + cg) * 2U;
+            asc_stcg(gdst, int32_t(total));
+            total += c;
+            asc_stcg(gdst + 1U, int32_t(total));
+        }
+        asc_stcg(bwd_packets + uint64_t(lane) * bwd_packet_words, int64_t(total));
+    }
+    asc_threadfence();
+}
+
+// Optimization 4 - Stage D3: 100% UB-resident BackwardWrite.
+__simt_vf__ __launch_bounds__(128) inline void NotifyUbWriteBackwardTasksVf(
+    __ubuf__ int32_t* packet_ub, __ubuf__ int32_t* local_gather_ub, __ubuf__ int32_t* bwd_ordinal_ub,
+    __ubuf__ int32_t* wire_source_ub, __ubuf__ int32_t* offsets_ub, __ubuf__ int32_t* group_ub,
+    __ubuf__ int32_t* source_base_ub, __gm__ int64_t* bwd_packets, uint32_t rank, uint32_t world, uint32_t source,
+    uint32_t sub_core, uint32_t cores_per_source, uint32_t count, uint32_t chunks, uint32_t chunk_tokens,
+    uint32_t tokens, uint32_t topk, uint32_t cpad_c, uint32_t cpad_cg, uint64_t bwd_packet_words)
+{
+    const uint32_t groups = world / (world < 64U ? world : 64U);
+    const uint32_t group = first_hit_schedule::CombineGroup(rank, world, source);
+    const uint32_t first = tokens < chunk_tokens ? tokens : chunk_tokens;
+    const uint32_t splits = first < 4U ? first : 4U;
+    const int32_t source_base = source_base_ub[0];
+    for (uint32_t i = sub_core * 128U + threadIdx.x; i < count; i += cores_per_source * 128U) {
+        const int32_t lg = local_gather_ub[i];
+        if (lg < 0) continue;
+        const int32_t peer = packet_ub[i * 6U + 3U];
+        if (uint32_t(peer) / 8U != rank / 8U) continue;
+        const uint32_t lane = uint32_t(peer) % 8U;
+        const uint32_t token = uint32_t(packet_ub[i * 6U + 1U]);
+        const uint32_t chunk = token < first ? token * splits / first : token / chunk_tokens + splits - 1U;
+        const uint32_t ord = uint32_t(bwd_ordinal_ub[i]);
+        const uint32_t task_off = uint32_t(offsets_ub[lane * cpad_c + chunk]);
+        const uint32_t g_idx = lane * cpad_cg + (chunk * groups + group) * 2U;
+        const uint32_t b_lo = uint32_t(group_ub[g_idx]);
+        const uint32_t b_hi = uint32_t(group_ub[g_idx + 1U]);
+        const uint32_t output = task_off + b_lo + ord;
+        const uint32_t ws = uint32_t(wire_source_ub[i]);
+        const uint32_t topk_id = (ws >> kWireSecondaryTopkShift) & kWireTopkMask;
+        const uint32_t weight_offset = token * topk + topk_id;
+        const uint64_t flag = (output + 1U == b_hi) ? (uint64_t(group * chunks + chunk + 1U) << 32U) : 0U;
+        const int32_t gather = source_base + lg;
+        auto* out = bwd_packets + uint64_t(lane) * bwd_packet_words + 8U + uint64_t(output) * 3U;
+        asc_stcg(out, int64_t(uint64_t(source) | (uint64_t(weight_offset) << 32U)));
+        asc_stcg(out + 1U, int64_t(packet_ub[i * 6U + 4U]));
+        asc_stcg(out + 2U, int64_t(uint64_t(gather) | flag));
+    }
+    asc_threadfence();
 }
 
 template <uint32_t CoreCount>
@@ -1588,56 +2029,107 @@ __aicore__ inline void FullNotify(GM_ADDR input, GM_ADDR workspace, GM_ADDR meta
     }
     profile.Mark(diagnostics::GlobalWaitCountExchange);
     aclshmemx_barrier_all_vec();
-    profile.Mark(diagnostics::ExpertTotals);
-    asc_vf_call<NotifyExpertTotalsVf<CoreCount>>(dim3(128), reinterpret_cast<__gm__ int32_t*>(workspace + t.count_recv),
-                                                 bases, expert_totals, t.rank, t.world, t.experts, t.count_stride / 4U,
-                                                 core);
-    SetFlag<HardEvent::V_S>(EVENT_ID2);
-    WaitFlag<HardEvent::V_S>(EVENT_ID2);
-    profile.Mark(diagnostics::LocalWaitExpertTotals);
-    SyncAll<true>();
-    profile.Mark(diagnostics::RankBases);
-    asc_vf_call<NotifyBasesVf<CoreCount>>(dim3(128), expert_totals, bases, rank_counts, t.world, t.experts, core);
-    SetFlag<HardEvent::V_S>(EVENT_ID2);
-    WaitFlag<HardEvent::V_S>(EVENT_ID2);
-    profile.Mark(diagnostics::LocalWaitRankBases);
-    SyncAll<true>();
-    profile.Mark(diagnostics::AddressStride);
-    asc_vf_call<NotifyAddressStrideVf<CoreCount>>(dim3(128), rank_counts, address_stride, t.world, core);
-    SetFlag<HardEvent::V_S>(EVENT_ID2);
-    WaitFlag<HardEvent::V_S>(EVENT_ID2);
-    profile.Mark(diagnostics::LocalWaitAddressStride);
-    SyncAll<true>();
-    profile.Mark(diagnostics::ResolveDst);
-    asc_vf_call<NotifyResolveDstVf<CoreCount>>(dim3(128), meta, bases, address_stride,
-                                               reinterpret_cast<__gm__ int64_t*>(dst), t.world, t.experts,
-                                               uint64_t(t.tokens) * t.topk, core);
-    SetFlag<HardEvent::V_S>(EVENT_ID2);
-    WaitFlag<HardEvent::V_S>(EVENT_ID2);
-    profile.Mark(diagnostics::ForwardCount);
-    // meta 缓存和 prefix 搬运均使用此 tile 数，prefix 不依赖 cache_forward 分支。
     const uint32_t tiles = (uint64_t(t.tokens) + kForwardTile - 1U) / kForwardTile;
+    const bool opt_count_reduce =
+        uint64_t(t.world) * t.count_stride <= ascend_deepep::kNotifyForwardMetaUbBytes &&
+        uint64_t(t.experts) * sizeof(int32_t) <= ascend_deepep::kNotifyForwardBasesUbBytes &&
+        t.world <= 128U &&
+        uint64_t(t.world + 1U) * sizeof(int32_t) <= ascend_deepep::kNotifyCommunicationUbBytes;
+    profile.Mark(diagnostics::ExpertTotals);
+    auto scratch_i32 = scratch.ReinterpretCast<int32_t>();
+    if (opt_count_reduce) {
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID3);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID3);
+        GlobalTensor<int32_t> count_recv_gm;
+        count_recv_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(workspace + t.count_recv));
+        const DataCopyExtParams inbox_copy(1U, uint32_t(uint64_t(t.world) * t.count_stride), 0U, 0U, 0U);
+        DataCopyPad(forward_meta_ub, count_recv_gm, inbox_copy, DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID3);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID3);
+        asc_vf_call<NotifyCountReduceFusedVf<CoreCount>>(
+            dim3(128), reinterpret_cast<__ubuf__ int32_t*>(forward_meta_ub.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ int32_t*>(forward_bases_ub.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ int32_t*>(scratch_i32.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ int32_t*>(scratch_i32[t.world].GetPhyAddr()),
+            bases, expert_totals, rank_counts, address_stride,
+            t.rank, t.world, t.experts, uint32_t(t.count_stride / 4U), core);
+        SetFlag<HardEvent::V_S>(EVENT_ID2);
+        WaitFlag<HardEvent::V_S>(EVENT_ID2);
+        profile.Skip(diagnostics::LocalWaitExpertTotals, diagnostics::LocalWaitAddressStride);
+    } else {
+        asc_vf_call<NotifyExpertTotalsVf<CoreCount>>(dim3(128),
+                                                     reinterpret_cast<__gm__ int32_t*>(workspace + t.count_recv), bases,
+                                                     expert_totals, t.rank, t.world, t.experts, t.count_stride / 4U,
+                                                     core);
+        SetFlag<HardEvent::V_S>(EVENT_ID2);
+        WaitFlag<HardEvent::V_S>(EVENT_ID2);
+        profile.Mark(diagnostics::LocalWaitExpertTotals);
+        SyncAll<true>();
+        profile.Mark(diagnostics::RankBases);
+        asc_vf_call<NotifyBasesVf<CoreCount>>(dim3(128), expert_totals, bases, rank_counts, t.world, t.experts, core);
+        SetFlag<HardEvent::V_S>(EVENT_ID2);
+        WaitFlag<HardEvent::V_S>(EVENT_ID2);
+        profile.Mark(diagnostics::LocalWaitRankBases);
+        SyncAll<true>();
+        profile.Mark(diagnostics::AddressStride);
+        asc_vf_call<NotifyAddressStrideVf<CoreCount>>(dim3(128), rank_counts, address_stride, t.world, core);
+        SetFlag<HardEvent::V_S>(EVENT_ID2);
+        WaitFlag<HardEvent::V_S>(EVENT_ID2);
+        profile.Mark(diagnostics::LocalWaitAddressStride);
+        SyncAll<true>();
+    }
+    profile.Mark(diagnostics::ResolveDst);
     if (cache_forward) {
-        // bases 已经经过 VF 完成及全核同步；meta 在更早的 count 交换前已完成。
-        // 预取计入 forward_count，forward_write 复用缓存，比较性能需合看这两个阶段。
-        GlobalTensor<int32_t> bases_gm;
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID3);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID3);
+        if (!opt_count_reduce) {
+            GlobalTensor<int32_t> bases_gm;
+            bases_gm.SetGlobalBuffer(bases);
+            const DataCopyExtParams bases_copy(1, t.experts * sizeof(int32_t), 0, 0, 0);
+            DataCopyPad(forward_bases_ub, bases_gm, bases_copy, DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+        }
         GlobalTensor<int32_t> meta_gm;
-        bases_gm.SetGlobalBuffer(bases);
         meta_gm.SetGlobalBuffer(meta);
-        const DataCopyExtParams bases_copy(1, t.experts * sizeof(int32_t), 0, 0, 0);
-        DataCopyPad(forward_bases_ub, bases_gm, bases_copy, DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         const uint32_t tile_words = kForwardTile * t.topk * 6U;
         for (uint32_t tile = core; tile < tiles; tile += CoreCount) {
             const uint32_t token_begin = tile * kForwardTile;
             const uint32_t token_count = t.tokens - token_begin < kForwardTile ? t.tokens - token_begin : kForwardTile;
             const uint32_t local_tile = tile / CoreCount;
-            // 每个 UB tile 起点均 32B 对齐，尾 tile 只读真实 token，不越过 GM 尾部。
             const DataCopyExtParams meta_copy(1, token_count * t.topk * 6U * sizeof(int32_t), 0, 0, 0);
             DataCopyPad(forward_meta_ub[local_tile * tile_words], meta_gm[uint64_t(token_begin) * t.topk * 6U],
                         meta_copy, DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         }
         SetFlag<HardEvent::MTE2_V>(EVENT_ID3);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID3);
+        if (opt_count_reduce) {
+            asc_vf_call<NotifyResolveDstCachedVf<CoreCount, true>>(
+                dim3(128), reinterpret_cast<__ubuf__ int32_t*>(forward_meta_ub.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ int32_t*>(forward_bases_ub.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ int32_t*>(scratch_i32[t.world].GetPhyAddr()), address_stride,
+                reinterpret_cast<__gm__ int64_t*>(dst),
+                reinterpret_cast<__gm__ int64_t*>(t.dispatch_dst_output),
+                t.world, t.experts, t.tokens, t.topk, core);
+        } else {
+            asc_vf_call<NotifyResolveDstCachedVf<CoreCount, false>>(
+                dim3(128), reinterpret_cast<__ubuf__ int32_t*>(forward_meta_ub.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ int32_t*>(forward_bases_ub.GetPhyAddr()), nullptr, address_stride,
+                reinterpret_cast<__gm__ int64_t*>(dst),
+                reinterpret_cast<__gm__ int64_t*>(t.dispatch_dst_output),
+                t.world, t.experts, t.tokens, t.topk, core);
+        }
+    } else {
+        if (opt_count_reduce) {
+            SyncAll<true>();
+        }
+        asc_vf_call<NotifyResolveDstVf<CoreCount>>(dim3(128), meta, bases, address_stride,
+                                                   reinterpret_cast<__gm__ int64_t*>(dst),
+                                                   t.world, t.experts, uint64_t(t.tokens) * t.topk, core,
+                                                   reinterpret_cast<__gm__ int64_t*>(t.dispatch_dst_output));
+    }
+    SetFlag<HardEvent::V_S>(EVENT_ID2);
+    WaitFlag<HardEvent::V_S>(EVENT_ID2);
+    profile.Mark(diagnostics::ForwardCount);
+    if (cache_forward) {
         if (t.forward_token_prefix_offset_words != 0U) {
             const uint32_t local_tiles = core < tiles ? (tiles - core + CoreCount - 1U) / CoreCount : 0U;
             if (local_tiles != 0U) {
@@ -1698,9 +2190,54 @@ __aicore__ inline void FullNotify(GM_ADDR input, GM_ADDR workspace, GM_ADDR meta
         WaitFlag<HardEvent::V_S>(EVENT_ID2);
     }
     if (dp.address) {
-        // Input meta/bases and gateway prefixes are already published. Never
-        // read another AIV's dst stores from the preceding ResolveDst call.
-        if (t.forward_plan_offset_words != 0U) {
+        const uint32_t max_fwd_tiles = (tiles + CoreCount - 1U) / CoreCount;
+        const uint32_t max_sub_tiles = max_fwd_tiles * 2U;
+        const uint32_t wpad = (t.world + 7U) / 8U * 8U;
+        const bool opt_dp_rows_fast =
+            t.world <= 64U && t.forward_token_prefix_offset_words != 0U && max_sub_tiles <= 8U &&
+            uint64_t(wpad) * (1U + uint64_t(max_sub_tiles) * 4U) * sizeof(int32_t) <=
+                ascend_deepep::kNotifyDispatchPlanUbBytes &&
+            uint64_t(max_sub_tiles) * 16U * sizeof(uint64_t) <= ascend_deepep::kNotifyCommunicationUbBytes;
+        if (opt_dp_rows_fast) {
+            const uint32_t sub_tiles_all = (t.tokens + 15U) / 16U;
+            const uint32_t local_tiles = core < tiles ? (tiles - core + CoreCount - 1U) / CoreCount : 0U;
+            const uint32_t hist_stride = (t.experts + t.world + 15U) / 16U * 16U;
+            GlobalTensor<int32_t> gw_gm, hist_gm, seg_gm;
+            gw_gm.SetGlobalBuffer(gateways);
+            hist_gm.SetGlobalBuffer(hist);
+            seg_gm.SetGlobalBuffer(local_segments);
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+            const DataCopyExtParams gw_copy(1U, t.world * sizeof(int32_t), 0U, 0U, 0U);
+            DataCopyPad(dispatch_plan_ub, gw_gm, gw_copy, DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+            for (uint32_t lt_sub = 0U; lt_sub < local_tiles * 2U; ++lt_sub) {
+                const uint32_t sub_t = (core + lt_sub / 2U * CoreCount) * 2U + lt_sub % 2U;
+                const uint32_t off = wpad + lt_sub * 4U * wpad;
+                if (sub_t < sub_tiles_all) {
+                    DataCopyPad(dispatch_plan_ub[off], hist_gm[uint64_t(sub_t) * hist_stride + t.experts], gw_copy,
+                                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                    DataCopyPad(dispatch_plan_ub[off + wpad],
+                                seg_gm[uint64_t(sub_t / 16U) * hist_stride + t.experts], gw_copy,
+                                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                    if (sub_t + 1U < sub_tiles_all) {
+                        DataCopyPad(dispatch_plan_ub[off + 2U * wpad],
+                                    hist_gm[uint64_t(sub_t + 1U) * hist_stride + t.experts], gw_copy,
+                                    DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                        DataCopyPad(dispatch_plan_ub[off + 3U * wpad],
+                                    seg_gm[uint64_t((sub_t + 1U) / 16U) * hist_stride + t.experts], gw_copy,
+                                    DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                    }
+                }
+            }
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
+            PipeBarrier<PIPE_V>();
+            asc_vf_call<NotifyDispatchRowsFastVf<CoreCount>>(
+                dim3(128), reinterpret_cast<__gm__ int32_t*>(dp.address + dp.scratch_offset), t.rank, t.world, wpad,
+                t.tokens, t.topk, core, reinterpret_cast<__ubuf__ int32_t*>(forward_meta_ub.GetPhyAddr()),
+                forward_plan, reinterpret_cast<__ubuf__ int32_t*>(dispatch_plan_ub.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint64_t*>(scratch.GetPhyAddr()));
+        } else if (t.forward_plan_offset_words != 0U) {
             asc_vf_call<NotifyDispatchRowsVf<false, CoreCount, true, true>>(
                 dim3(128), meta, hist, local_segments, gateways, bases,
                 reinterpret_cast<__gm__ int32_t*>(dp.address + 64U),
@@ -1771,7 +2308,8 @@ __aicore__ inline void FullNotify(GM_ADDR input, GM_ADDR workspace, GM_ADDR meta
     profile.Mark(diagnostics::LocalWaitForwardPrefix);
     SyncAll<true>();
     profile.Mark(diagnostics::ForwardWrite);
-    if (dp.address) NotifyDispatchDirectory<CoreCount>(t, dispatch_plan_ub);
+    bool dp_dir_cached = false;
+    if (dp.address) dp_dir_cached = NotifyDispatchDirectory<CoreCount>(t, dispatch_plan_ub);
     if (t.forward_plan_offset_words != 0U) {
         // count VF 写出的 UB 计划将由同核不同线程读取，显式保证 V 到 V 的依赖。
         PipeBarrier<PIPE_V>();
@@ -1808,13 +2346,23 @@ __aicore__ inline void FullNotify(GM_ADDR input, GM_ADDR workspace, GM_ADDR meta
     profile.Mark(diagnostics::ForwardExchange);
     if (dp.address) {
         if (t.forward_plan_offset_words != 0U) {
-            asc_vf_call<NotifyDispatchEmitCachedVf<CoreCount>>(
-                dim3(128), reinterpret_cast<__ubuf__ int32_t*>(forward_meta_ub.GetPhyAddr()), forward_plan,
-                reinterpret_cast<__ubuf__ int32_t*>(forward_bases_ub.GetPhyAddr()),
-                reinterpret_cast<__gm__ int32_t*>(dp.address + 64U),
-                reinterpret_cast<__gm__ int32_t*>(dp.address + dp.rows_offset),
-                reinterpret_cast<__gm__ int32_t*>(dp.address + dp.scratch_offset), t.rank, t.world, t.tokens, t.topk,
-                t.experts, core);
+            if (dp_dir_cached) {
+                asc_vf_call<NotifyDispatchEmitCachedVf<CoreCount, true>>(
+                    dim3(128), reinterpret_cast<__ubuf__ int32_t*>(forward_meta_ub.GetPhyAddr()), forward_plan,
+                    reinterpret_cast<__ubuf__ int32_t*>(forward_bases_ub.GetPhyAddr()),
+                    reinterpret_cast<__gm__ int32_t*>(dp.address + 64U),
+                    reinterpret_cast<__gm__ int32_t*>(dp.address + dp.rows_offset),
+                    reinterpret_cast<__gm__ int32_t*>(dp.address + dp.scratch_offset), t.rank, t.world, t.tokens, t.topk,
+                    t.experts, core, reinterpret_cast<__ubuf__ int32_t*>(dispatch_plan_ub.GetPhyAddr()));
+            } else {
+                asc_vf_call<NotifyDispatchEmitCachedVf<CoreCount, false>>(
+                    dim3(128), reinterpret_cast<__ubuf__ int32_t*>(forward_meta_ub.GetPhyAddr()), forward_plan,
+                    reinterpret_cast<__ubuf__ int32_t*>(forward_bases_ub.GetPhyAddr()),
+                    reinterpret_cast<__gm__ int32_t*>(dp.address + 64U),
+                    reinterpret_cast<__gm__ int32_t*>(dp.address + dp.rows_offset),
+                    reinterpret_cast<__gm__ int32_t*>(dp.address + dp.scratch_offset), t.rank, t.world, t.tokens, t.topk,
+                    t.experts, core, nullptr);
+            }
         } else if (cache_forward) {
             asc_vf_call<NotifyDispatchRowsVf<true, CoreCount, true>>(
                 dim3(128), meta, hist, local_segments, gateways, bases,
@@ -1832,117 +2380,271 @@ __aicore__ inline void FullNotify(GM_ADDR input, GM_ADDR workspace, GM_ADDR meta
                 t.experts, RankDedup ? 1U : 8U, core, reinterpret_cast<__ubuf__ int32_t*>(forward_meta_ub.GetPhyAddr()),
                 forward_plan);
         }
-        SetFlag<HardEvent::V_S>(EVENT_ID2);
-        WaitFlag<HardEvent::V_S>(EVENT_ID2);
     }
     for (uint32_t peer = core; peer < t.world; peer += CoreCount) {
         auto* packet = workspace + t.forward_send + uint64_t(peer) * t.forward_stride;
         NotifyTransfer(workspace + t.forward_recv + uint64_t(t.rank) * t.forward_stride, packet,
                        64U + uint64_t(NotifyPacketCount(packet)) * 24U, peer, t, scratch);
     }
+    if (dp.address) {
+        SetFlag<HardEvent::V_S>(EVENT_ID2);
+        WaitFlag<HardEvent::V_S>(EVENT_ID2);
+    }
     profile.Mark(diagnostics::GlobalWaitForwardExchange);
     aclshmemx_barrier_all_vec();
-    if constexpr (RankDedup) {
-        profile.Skip(diagnostics::GatherCount, diagnostics::LocalWaitGatherPrefix);
-        profile.Mark(diagnostics::BuildForwardRows);
-        asc_vf_call<NotifyClearRankGatherVf<CoreCount>>(
-            dim3(128), prefix, reinterpret_cast<__gm__ int32_t*>(gather_rows),
-            reinterpret_cast<__gm__ int32_t*>(backward_counts), reinterpret_cast<__gm__ int32_t*>(masks), t.world,
-            t.chunks, core);
-        SetFlag<HardEvent::V_S>(EVENT_ID2);
-        WaitFlag<HardEvent::V_S>(EVENT_ID2);
-    } else {
-        profile.Mark(diagnostics::GatherCount);
-        asc_vf_call<NotifyGatherCountTilesVf<CoreCount>>(
-            dim3(128), reinterpret_cast<__gm__ int32_t*>(workspace + t.forward_recv), gather_offsets,
-            reinterpret_cast<__gm__ int32_t*>(forward), t.rank, t.world, t.forward_capacity, t.forward_stride / 4U,
-            core);
-        SetFlag<HardEvent::V_S>(EVENT_ID2);
-        WaitFlag<HardEvent::V_S>(EVENT_ID2);
-        profile.Mark(diagnostics::LocalWaitGatherCount);
-        SyncAll<true>();
-        profile.Mark(diagnostics::GatherSourcePrefix);
-        asc_vf_call<NotifyGatherSourcePrefixVf<CoreCount>>(
-            dim3(128), reinterpret_cast<__gm__ int32_t*>(workspace + t.forward_recv), gather_offsets, prefix, t.world,
-            t.forward_capacity, t.forward_stride / 4U, core);
-        SetFlag<HardEvent::V_S>(EVENT_ID2);
-        WaitFlag<HardEvent::V_S>(EVENT_ID2);
-        profile.Mark(diagnostics::LocalWaitGatherSourcePrefix);
-        SyncAll<true>();
-        profile.Mark(diagnostics::GatherPrefix);
-        asc_vf_call<NotifyGatherPrefixVf<CoreCount>>(
-            dim3(128), prefix, reinterpret_cast<__gm__ int32_t*>(workspace + t.gather_send), t.rank, t.world, core);
-        SetFlag<HardEvent::V_S>(EVENT_ID2);
-        WaitFlag<HardEvent::V_S>(EVENT_ID2);
-        profile.Mark(diagnostics::LocalWaitGatherPrefix);
-        SyncAll<true>();
+    const uint32_t cores_per_source =
+        (t.world != 0U && t.world <= CoreCount && CoreCount % t.world == 0U) ? (CoreCount / t.world) : 0U;
+    bool opt_post_fwd_ub = false;
+    if constexpr (!RankDedup) {
+        const uint32_t lanes = t.world < 8U ? t.world : 8U;
+        const uint32_t groups = t.world / (t.world < 64U ? t.world : 64U);
+        const uint32_t cpad_wc = (t.world * t.chunks + 7U) / 8U * 8U;
+        const uint32_t cpad_gc = (t.chunks * groups * 2U + 7U) / 8U * 8U;
+        const uint32_t cpad_c = (t.chunks + 7U) / 8U * 8U;
+        const uint32_t cpad_cg = (t.chunks * groups * 2U + 7U) / 8U * 8U;
+        const uint32_t ub_words = ascend_deepep::kNotifyCommunicationUbBytes / 4U;
+        if (cores_per_source > 0U && t.world <= 64U &&
+            uint64_t(t.world) * t.chunks * sizeof(int32_t) <= 4096U &&
+            uint64_t(2U) * cpad_wc + cpad_gc <= ub_words &&
+            uint64_t(lanes) * (cpad_c + cpad_cg) <= ub_words) {
+            uint32_t max_fwd_count = 0U;
+            for (uint32_t s = 0U; s < t.world; ++s) {
+                const uint32_t c = NotifyPacketCount(workspace + t.forward_recv + uint64_t(s) * t.forward_stride);
+                if (c > max_fwd_count) max_fwd_count = c;
+            }
+            opt_post_fwd_ub = max_fwd_count <= 5120U;
+        }
     }
-    if constexpr (!RankDedup) profile.Mark(diagnostics::BuildForwardRows);
-    asc_vf_call<NotifyBuildForwardRowsVf<CoreCount, RankDedup>>(
-        dim3(128), reinterpret_cast<__gm__ int32_t*>(workspace + t.forward_recv), gather_offsets, prefix,
-        reinterpret_cast<__gm__ int32_t*>(forward), reinterpret_cast<__gm__ int32_t*>(forward_counts),
-        reinterpret_cast<__gm__ int32_t*>(weight_return_meta), t.rank, t.world, t.forward_capacity,
-        t.forward_stride / 4U, core, t.tokens, t.topk);
-    SetFlag<HardEvent::V_S>(EVENT_ID2);
-    WaitFlag<HardEvent::V_S>(EVENT_ID2);
-    profile.Mark(diagnostics::ChunkRangesBackwardCount);
-    // chunk 信息直接读取接收包，不依赖其他核写完 forward 表。
-    // ForwardExchange drained every MTE reader and remote store before its
-    // collective. Reuse only the released send payload for one int32 per row;
-    // it reserves six int32 per row and no peer writes into this local region.
-    auto* backward_ordinals = reinterpret_cast<__gm__ int32_t*>(workspace + t.forward_send);
-    asc_vf_call<NotifyChunkRangesVf<CoreCount>>(
-        dim3(128), reinterpret_cast<__gm__ int32_t*>(workspace + t.forward_recv),
-        reinterpret_cast<__gm__ int32_t*>(forward), t.forward_capacity, reinterpret_cast<__gm__ int32_t*>(ranges),
-        reinterpret_cast<__gm__ int32_t*>(workspace + t.source_chunk_masks), backward_task_offsets, backward_ordinals,
-        t.rank, t.world, t.chunks, t.chunk_tokens, t.tokens, t.forward_stride / 4U, core);
-    SetFlag<HardEvent::V_S>(EVENT_ID2);
-    WaitFlag<HardEvent::V_S>(EVENT_ID2);
-    if (ascend_deepep::NotifyChunkSegments(t.forward_capacity, t.chunks, t.chunk_tokens) > 1U) {
-        // All segments of a chunk and its prefix belong to this same AIV.
-        PipeBarrier<PIPE_V>();
-        asc_vf_call<NotifyPrefixChunkSegmentsVf<CoreCount>>(
-            dim3(128), backward_ordinals, reinterpret_cast<__gm__ int32_t*>(ranges),
+    if constexpr (!RankDedup) {
+        if (opt_post_fwd_ub) {
+            const uint32_t source = core % t.world;
+            const uint32_t sub_core = core / t.world;
+            const uint32_t lanes = t.world < 8U ? t.world : 8U;
+            const uint32_t groups = t.world / (t.world < 64U ? t.world : 64U);
+            const uint32_t cpad_wc = (t.world * t.chunks + 7U) / 8U * 8U;
+            const uint32_t cpad_c = (t.chunks + 7U) / 8U * 8U;
+            const uint32_t cpad_cg = (t.chunks * groups * 2U + 7U) / 8U * 8U;
+            const uint32_t count =
+                NotifyPacketCount(workspace + t.forward_recv + uint64_t(source) * t.forward_stride);
+            const uint32_t raw_seg = ascend_deepep::NotifyChunkSegments(t.forward_capacity, t.chunks, t.chunk_tokens);
+            const uint32_t ub_segments =
+                (uint64_t(t.chunks) * raw_seg * ascend_deepep::kNotifyChunkSegmentWords <= 1000U) ? raw_seg : 1U;
+            static_assert(5120U * 8U * 4U <= ascend_deepep::kNotifyForwardMetaUbBytes);
+            static_assert((5120U + 8U + 1000U) * 4U <= ascend_deepep::kNotifyForwardBasesUbBytes);
+            auto* packet_ub_ptr = reinterpret_cast<__ubuf__ int32_t*>(forward_meta_ub.GetPhyAddr());
+            auto* local_gather_ub_ptr = packet_ub_ptr + 5120U * 6U;
+            auto* bwd_ordinal_ub_ptr = packet_ub_ptr + 5120U * 7U;
+            auto* wire_source_ub_ptr = reinterpret_cast<__ubuf__ int32_t*>(forward_bases_ub.GetPhyAddr());
+            auto* warp_sums_ptr = wire_source_ub_ptr + 5120U;
+            auto* seg_partials_ptr = wire_source_ub_ptr + 5128U;
+
+            profile.Mark(diagnostics::GatherCount);
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID3);
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID3);
+            if (count > 0U) {
+                GlobalTensor<int32_t> pkt_gm;
+                pkt_gm.SetGlobalBuffer(
+                    reinterpret_cast<__gm__ int32_t*>(workspace + t.forward_recv + uint64_t(source) * t.forward_stride) +
+                    16U);
+                DataCopyPad(forward_meta_ub, pkt_gm, DataCopyExtParams(1U, count * 24U, 0U, 0U, 0U),
+                            DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID3);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID3);
+            }
+            asc_vf_call<NotifyUbGatherAndChunksVf<CoreCount>>(
+                dim3(128), packet_ub_ptr, local_gather_ub_ptr, bwd_ordinal_ub_ptr, wire_source_ub_ptr, warp_sums_ptr,
+                seg_partials_ptr, prefix, reinterpret_cast<__gm__ int32_t*>(forward_counts),
+                reinterpret_cast<__gm__ int32_t*>(ranges),
+                reinterpret_cast<__gm__ int32_t*>(workspace + t.source_chunk_masks), backward_task_offsets,
+                reinterpret_cast<__gm__ int32_t*>(weight_return_meta), t.rank, t.world, source, sub_core,
+                cores_per_source, count, t.chunks, t.chunk_tokens, t.tokens, t.topk, ub_segments);
+            SetFlag<HardEvent::V_S>(EVENT_ID2);
+            WaitFlag<HardEvent::V_S>(EVENT_ID2);
+            profile.Mark(diagnostics::LocalWaitGatherCount);
+            SyncAll<true>();
+            profile.Skip(diagnostics::GatherSourcePrefix, diagnostics::LocalWaitGatherPrefix);
+
+            profile.Mark(diagnostics::BuildForwardRows);
+            const uint32_t slice_per =
+                count > 0U ? (((count + cores_per_source - 1U) / cores_per_source + 3U) & ~3U) : 0U;
+            const uint32_t slice_begin = sub_core * slice_per < count ? sub_core * slice_per : count;
+            const uint32_t slice_end = slice_begin + slice_per < count ? slice_begin + slice_per : count;
+            asc_vf_call<NotifyUbFillGatherColVf<CoreCount>>(
+                dim3(128), packet_ub_ptr, local_gather_ub_ptr, warp_sums_ptr, prefix,
+                reinterpret_cast<__gm__ int32_t*>(workspace + t.gather_send), t.rank, t.world, source, slice_begin,
+                slice_end, core);
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID3);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID3);
+            if (slice_end > slice_begin) {
+                GlobalTensor<int32_t> fwd_gm;
+                fwd_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(forward) +
+                                       (uint64_t(source) * t.forward_capacity + slice_begin) * 6U);
+                DataCopyPad(fwd_gm, forward_meta_ub[slice_begin * 6U],
+                            DataCopyExtParams(1U, (slice_end - slice_begin) * 24U, 0U, 0U, 0U));
+            }
+            if (core < lanes) {
+                const uint32_t lane = core;
+                GlobalTensor<int32_t> bo_gm;
+                bo_gm.SetGlobalBuffer(backward_task_offsets + uint64_t(lane) * t.world * t.chunks);
+                const DataCopyExtParams bo_copy(1U, t.world * t.chunks * sizeof(int32_t), 0U, 0U, 0U);
+                DataCopyPad(scratch_i32, bo_gm, bo_copy, DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                if (lane == 0U) {
+                    GlobalTensor<int32_t> sm_gm;
+                    sm_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(workspace + t.source_chunk_masks));
+                    DataCopyPad(scratch_i32[cpad_wc], sm_gm, bo_copy, DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                }
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                asc_vf_call<NotifyUbBackwardPrefixFusedVf>(
+                    dim3(128), reinterpret_cast<__ubuf__ int32_t*>(scratch_i32.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ int32_t*>(scratch_i32[cpad_wc].GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ int32_t*>(scratch_i32[2U * cpad_wc].GetPhyAddr()), backward_group_offsets,
+                    reinterpret_cast<__gm__ int32_t*>(masks),
+                    reinterpret_cast<__gm__ int64_t*>(workspace + t.backward_send), t.rank, t.world, t.chunks, lane,
+                    t.backward_stride / 8U);
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                DataCopyPad(bo_gm, scratch_i32, bo_copy);
+                SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+            }
+            SetFlag<HardEvent::MTE3_S>(EVENT_ID3);
+            WaitFlag<HardEvent::MTE3_S>(EVENT_ID3);
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
+            profile.Skip(diagnostics::ChunkRangesBackwardCount, diagnostics::ChunkRangesBackwardCount);
+            profile.Mark(diagnostics::LocalWaitBuildForwardRows);
+            SyncAll<true>();
+            profile.Skip(diagnostics::BackwardChunkPrefix, diagnostics::LocalWaitBackwardTaskPrefix);
+
+            profile.Mark(diagnostics::BackwardWrite);
+            GlobalTensor<int32_t> bto_gm, bgo_gm;
+            bto_gm.SetGlobalBuffer(backward_task_offsets);
+            bgo_gm.SetGlobalBuffer(backward_group_offsets);
+            const DataCopyExtParams c_copy(1U, t.chunks * sizeof(int32_t), 0U, 0U, 0U);
+            const DataCopyExtParams cg_copy(1U, t.chunks * groups * 2U * sizeof(int32_t), 0U, 0U, 0U);
+            for (uint32_t lane = 0U; lane < lanes; ++lane) {
+                DataCopyPad(scratch_i32[lane * cpad_c],
+                            bto_gm[(uint64_t(lane) * t.world + source) * t.chunks], c_copy,
+                            DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                DataCopyPad(scratch_i32[lanes * cpad_c + lane * cpad_cg],
+                            bgo_gm[uint64_t(lane) * t.chunks * groups * 2U], cg_copy,
+                            DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+            }
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            asc_vf_call<NotifyUbWriteBackwardTasksVf>(
+                dim3(128), packet_ub_ptr, local_gather_ub_ptr, bwd_ordinal_ub_ptr, wire_source_ub_ptr,
+                reinterpret_cast<__ubuf__ int32_t*>(scratch_i32.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ int32_t*>(scratch_i32[lanes * cpad_c].GetPhyAddr()), warp_sums_ptr,
+                reinterpret_cast<__gm__ int64_t*>(workspace + t.backward_send), t.rank, t.world, source, sub_core,
+                cores_per_source, count, t.chunks, t.chunk_tokens, t.tokens, t.topk, cpad_c, cpad_cg,
+                t.backward_stride / 8U);
+            SetFlag<HardEvent::V_S>(EVENT_ID2);
+            WaitFlag<HardEvent::V_S>(EVENT_ID2);
+            profile.Mark(diagnostics::LocalWaitBackwardWrite);
+            SyncAll<true>();
+        }
+    }
+    if (!opt_post_fwd_ub) {
+        if constexpr (RankDedup) {
+            profile.Skip(diagnostics::GatherCount, diagnostics::LocalWaitGatherPrefix);
+            profile.Mark(diagnostics::BuildForwardRows);
+            asc_vf_call<NotifyClearRankGatherVf<CoreCount>>(
+                dim3(128), prefix, reinterpret_cast<__gm__ int32_t*>(gather_rows),
+                reinterpret_cast<__gm__ int32_t*>(backward_counts), reinterpret_cast<__gm__ int32_t*>(masks), t.world,
+                t.chunks, core);
+            SetFlag<HardEvent::V_S>(EVENT_ID2);
+            WaitFlag<HardEvent::V_S>(EVENT_ID2);
+        } else {
+            profile.Mark(diagnostics::GatherCount);
+            asc_vf_call<NotifyGatherCountTilesVf<CoreCount>>(
+                dim3(128), reinterpret_cast<__gm__ int32_t*>(workspace + t.forward_recv), gather_offsets,
+                reinterpret_cast<__gm__ int32_t*>(forward), t.rank, t.world, t.forward_capacity, t.forward_stride / 4U,
+                core);
+            SetFlag<HardEvent::V_S>(EVENT_ID2);
+            WaitFlag<HardEvent::V_S>(EVENT_ID2);
+            profile.Mark(diagnostics::LocalWaitGatherCount);
+            SyncAll<true>();
+            profile.Mark(diagnostics::GatherSourcePrefix);
+            asc_vf_call<NotifyGatherSourcePrefixVf<CoreCount>>(
+                dim3(128), reinterpret_cast<__gm__ int32_t*>(workspace + t.forward_recv), gather_offsets, prefix, t.world,
+                t.forward_capacity, t.forward_stride / 4U, core);
+            SetFlag<HardEvent::V_S>(EVENT_ID2);
+            WaitFlag<HardEvent::V_S>(EVENT_ID2);
+            profile.Mark(diagnostics::LocalWaitGatherSourcePrefix);
+            SyncAll<true>();
+            profile.Mark(diagnostics::GatherPrefix);
+            asc_vf_call<NotifyGatherPrefixVf<CoreCount>>(
+                dim3(128), prefix, reinterpret_cast<__gm__ int32_t*>(workspace + t.gather_send), t.rank, t.world, core);
+            SetFlag<HardEvent::V_S>(EVENT_ID2);
+            WaitFlag<HardEvent::V_S>(EVENT_ID2);
+            profile.Mark(diagnostics::LocalWaitGatherPrefix);
+            SyncAll<true>();
+        }
+        if constexpr (!RankDedup) profile.Mark(diagnostics::BuildForwardRows);
+        asc_vf_call<NotifyBuildForwardRowsVf<CoreCount, RankDedup>>(
+            dim3(128), reinterpret_cast<__gm__ int32_t*>(workspace + t.forward_recv), gather_offsets, prefix,
+            reinterpret_cast<__gm__ int32_t*>(forward), reinterpret_cast<__gm__ int32_t*>(forward_counts),
+            reinterpret_cast<__gm__ int32_t*>(weight_return_meta), t.rank, t.world, t.forward_capacity,
+            t.forward_stride / 4U, core, t.tokens, t.topk);
+        SetFlag<HardEvent::V_S>(EVENT_ID2);
+        WaitFlag<HardEvent::V_S>(EVENT_ID2);
+        profile.Mark(diagnostics::ChunkRangesBackwardCount);
+        auto* backward_ordinals = reinterpret_cast<__gm__ int32_t*>(workspace + t.forward_send);
+        asc_vf_call<NotifyChunkRangesVf<CoreCount>>(
+            dim3(128), reinterpret_cast<__gm__ int32_t*>(workspace + t.forward_recv),
+            reinterpret_cast<__gm__ int32_t*>(forward), t.forward_capacity, reinterpret_cast<__gm__ int32_t*>(ranges),
             reinterpret_cast<__gm__ int32_t*>(workspace + t.source_chunk_masks), backward_task_offsets,
-            t.forward_capacity, t.world, t.chunks, t.chunk_tokens, t.forward_stride / 4U, core);
+            backward_ordinals, t.rank, t.world, t.chunks, t.chunk_tokens, t.tokens, t.forward_stride / 4U, core);
         SetFlag<HardEvent::V_S>(EVENT_ID2);
         WaitFlag<HardEvent::V_S>(EVENT_ID2);
+        if (ascend_deepep::NotifyChunkSegments(t.forward_capacity, t.chunks, t.chunk_tokens) > 1U) {
+            PipeBarrier<PIPE_V>();
+            asc_vf_call<NotifyPrefixChunkSegmentsVf<CoreCount>>(
+                dim3(128), backward_ordinals, reinterpret_cast<__gm__ int32_t*>(ranges),
+                reinterpret_cast<__gm__ int32_t*>(workspace + t.source_chunk_masks), backward_task_offsets,
+                t.forward_capacity, t.world, t.chunks, t.chunk_tokens, t.forward_stride / 4U, core);
+            SetFlag<HardEvent::V_S>(EVENT_ID2);
+            WaitFlag<HardEvent::V_S>(EVENT_ID2);
+        }
+        profile.Mark(diagnostics::LocalWaitBuildForwardRows);
+        SyncAll<true>();
+        if constexpr (RankDedup) {
+            profile.Skip(diagnostics::BackwardChunkPrefix, diagnostics::CollectBackward);
+            FinishNotify<CoreCount>(workspace, dst, input, rank_rows, gather_rows, t, profile);
+            return;
+        }
+        profile.Mark(diagnostics::BackwardChunkPrefix);
+        asc_vf_call<NotifyPrefixBackwardChunksVf<CoreCount>>(
+            dim3(128), backward_task_offsets, backward_group_offsets,
+            reinterpret_cast<__gm__ int32_t*>(workspace + t.source_chunk_masks),
+            reinterpret_cast<__gm__ int32_t*>(masks), t.rank, t.world, t.chunks, core);
+        SetFlag<HardEvent::V_S>(EVENT_ID2);
+        WaitFlag<HardEvent::V_S>(EVENT_ID2);
+        profile.Mark(diagnostics::LocalWaitBackwardChunkPrefix);
+        SyncAll<true>();
+        profile.Mark(diagnostics::BackwardTaskPrefix);
+        asc_vf_call<NotifyPrefixBackwardTasksVf<CoreCount>>(
+            dim3(128), backward_group_offsets, reinterpret_cast<__gm__ int64_t*>(workspace + t.backward_send), t.world,
+            t.chunks, t.backward_stride / 8U, core);
+        SetFlag<HardEvent::V_S>(EVENT_ID2);
+        WaitFlag<HardEvent::V_S>(EVENT_ID2);
+        profile.Mark(diagnostics::LocalWaitBackwardTaskPrefix);
+        SyncAll<true>();
+        profile.Mark(diagnostics::BackwardWrite);
+        asc_vf_call<NotifyWriteBackwardTasksVf<CoreCount>>(
+            dim3(128), reinterpret_cast<__gm__ int32_t*>(forward), backward_ordinals, backward_task_offsets,
+            backward_group_offsets, reinterpret_cast<__gm__ int64_t*>(workspace + t.backward_send),
+            reinterpret_cast<__gm__ int32_t*>(workspace + t.forward_recv), t.rank, t.world, t.chunks, t.chunk_tokens,
+            t.tokens, t.topk, t.forward_capacity, t.backward_stride / 8U, t.forward_stride / 4U, core);
+        SetFlag<HardEvent::V_S>(EVENT_ID2);
+        WaitFlag<HardEvent::V_S>(EVENT_ID2);
+        profile.Mark(diagnostics::LocalWaitBackwardWrite);
+        SyncAll<true>();
     }
-    // Publish forward rows, lane counts and stable ordinals before consumers.
-    profile.Mark(diagnostics::LocalWaitBuildForwardRows);
-    SyncAll<true>();
-    if constexpr (RankDedup) {
-        profile.Skip(diagnostics::BackwardChunkPrefix, diagnostics::CollectBackward);
-        FinishNotify<CoreCount>(workspace, dst, t, profile);
-        return;
-    }
-    profile.Mark(diagnostics::BackwardChunkPrefix);
-    asc_vf_call<NotifyPrefixBackwardChunksVf<CoreCount>>(
-        dim3(128), backward_task_offsets, backward_group_offsets,
-        reinterpret_cast<__gm__ int32_t*>(workspace + t.source_chunk_masks), reinterpret_cast<__gm__ int32_t*>(masks),
-        t.rank, t.world, t.chunks, core);
-    SetFlag<HardEvent::V_S>(EVENT_ID2);
-    WaitFlag<HardEvent::V_S>(EVENT_ID2);
-    profile.Mark(diagnostics::LocalWaitBackwardChunkPrefix);
-    SyncAll<true>();
-    profile.Mark(diagnostics::BackwardTaskPrefix);
-    asc_vf_call<NotifyPrefixBackwardTasksVf<CoreCount>>(dim3(128), backward_group_offsets,
-                                                        reinterpret_cast<__gm__ int64_t*>(workspace + t.backward_send),
-                                                        t.world, t.chunks, t.backward_stride / 8U, core);
-    SetFlag<HardEvent::V_S>(EVENT_ID2);
-    WaitFlag<HardEvent::V_S>(EVENT_ID2);
-    profile.Mark(diagnostics::LocalWaitBackwardTaskPrefix);
-    SyncAll<true>();
-    profile.Mark(diagnostics::BackwardWrite);
-    asc_vf_call<NotifyWriteBackwardTasksVf<CoreCount>>(
-        dim3(128), reinterpret_cast<__gm__ int32_t*>(forward), backward_ordinals, backward_task_offsets,
-        backward_group_offsets, reinterpret_cast<__gm__ int64_t*>(workspace + t.backward_send),
-        reinterpret_cast<__gm__ int32_t*>(workspace + t.forward_recv), t.rank, t.world, t.chunks, t.chunk_tokens,
-        t.tokens, t.topk, t.forward_capacity, t.backward_stride / 8U, t.forward_stride / 4U, core);
-    SetFlag<HardEvent::V_S>(EVENT_ID2);
-    WaitFlag<HardEvent::V_S>(EVENT_ID2);
-    profile.Mark(diagnostics::LocalWaitBackwardWrite);
-    SyncAll<true>();
     profile.Mark(diagnostics::BackwardGatherExchange);
     for (uint32_t peer = core; peer < t.world; peer += CoreCount) {
         if (peer / 8U == t.rank / 8U) {
@@ -1965,7 +2667,7 @@ __aicore__ inline void FullNotify(GM_ADDR input, GM_ADDR workspace, GM_ADDR meta
         t.backward_stride / 8U, core, t.tokens);
     SetFlag<HardEvent::V_S>(EVENT_ID2);
     WaitFlag<HardEvent::V_S>(EVENT_ID2);
-    FinishNotify<CoreCount>(workspace, dst, t, profile);
+    FinishNotify<CoreCount>(workspace, dst, input, rank_rows, workspace + t.gather_recv, t, profile);
 }
 #endif
 }  // namespace

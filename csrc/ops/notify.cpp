@@ -6,6 +6,8 @@
 #include "ops/notify.hpp"
 #include <pybind11/stl.h>
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -67,9 +69,9 @@ Specs specs(const ascend_deepep::NotifyTiling& t, bool dispatch_plan)
         result["_peer_plan"] = {{int64_t(ascend_deepep::DispatchPlanBytes(t.world, t.tokens, t.topk))}, "uint8"};
     return result;
 }
-uint8_t* tensor_pointer(py::handle tensor, const Shape& shape, const std::string& dtype, int device)
+uint8_t* tensor_pointer(py::handle tensor, const Shape& shape, const std::string& dtype, int device,
+                        py::module_& torch)
 {
-    auto torch = py::module_::import("torch");
     if (!torch.attr("is_tensor")(tensor).cast<bool>()) {
         throw std::invalid_argument("Notify arguments must be framework tensors");
     }
@@ -128,7 +130,8 @@ void bind_notify(py::module_& module)
             if (aclrtGetDevice(&device) != 0) {
                 throw std::runtime_error("Cannot obtain current ACL device");
             }
-            auto* input = tensor_pointer(indices, {tokens, topk}, "int64", device);
+            py::module_ torch = py::module_::import("torch");
+            auto* input = tensor_pointer(indices, {tokens, topk}, "int64", device, torch);
             // Notify-only callers may use the public Combine-compatible layout
             // on a Dispatch-capable session. Only a supplied private plan
             // requests Dispatch construction; Combine-only always skips it.
@@ -136,9 +139,14 @@ void bind_notify(py::module_& module)
             std::map<std::string, uint8_t*> ptr;
             for (const auto& entry : specs(t, dispatch_plan)) {
                 ptr[entry.first] =
-                    tensor_pointer(outputs[py::str(entry.first)], entry.second.first, entry.second.second, device);
+                    tensor_pointer(outputs[py::str(entry.first)], entry.second.first, entry.second.second, device,
+                                   torch);
             }
             t.expert_totals_output = reinterpret_cast<uint64_t>(ptr.at("expert_totals"));
+            if (outputs.contains("dispatch_dst") && !outputs["dispatch_dst"].is_none()) {
+                t.dispatch_dst_output = reinterpret_cast<uint64_t>(
+                    tensor_pointer(outputs["dispatch_dst"], {tokens, topk}, "int64", device, torch));
+            }
             if (dispatch_plan) {
                 const auto p =
                     ascend_deepep::MakeDispatchTiling(t.rank, t.world, t.tokens, t.topk, t.experts, 1U, true);
@@ -152,7 +160,7 @@ void bind_notify(py::module_& module)
             uint64_t sample = 0;
             if (outputs.contains("profile")) {
                 profile = tensor_pointer(outputs["profile"], {t.num_cores, ascend_deepep::notify_diagnostics::kWords},
-                                         "int64", device);
+                                         "int64", device, torch);
                 const auto id = outputs["profile_sample"].cast<int64_t>();
                 if (id <= 0) throw std::invalid_argument("Notify profile_sample must be positive int64");
                 sample = uint64_t(id);
@@ -160,7 +168,7 @@ void bind_notify(py::module_& module)
             py::gil_scoped_release release;
             DevicePhaseTiming timing(measure);
             timing.mark(0, stream);
-            session.invalidate_dispatch_controls();
+            session.invalidate_dispatch_controls_if_overlaps(t.workspace_bytes);
             if (profile) {
                 notify_profile_kernel_do(stream, input, workspace, ptr.at("meta"), ptr.at("hist"), ptr.at("bases"),
                                          ptr.at("prefix"), ptr.at("counts"), ptr.at("gateways"), ptr.at("local_dst"),
@@ -188,6 +196,117 @@ void bind_notify(py::module_& module)
         py::arg("session"), py::arg("indices"), py::arg("outputs"), py::arg("tokens"), py::arg("topk"),
         py::arg("experts"), py::arg("stream_address"), py::arg("chunk_tokens") = 256,
         py::arg("num_cores") = ascend_deepep::kNotifyCores, py::arg("rank_dedup") = py::none());
+    module.def(
+        "notify_fast",
+        [](Session& session, uintptr_t input_ptr, const std::array<uintptr_t, 23>& ptrs, int tokens, int topk,
+           int experts, uintptr_t stream_address, int chunk_tokens, uint32_t num_cores, bool rank_dedup,
+           bool return_summary) -> std::vector<int32_t> {
+            auto t = tiling(session.rank(), session.world(), tokens, topk, experts, chunk_tokens, num_cores);
+            t.instance_id = session.instance_id();
+            t.rank_dedup = rank_dedup;
+            if (t.rank_dedup && !session.combine_only() && t.world != 8U && t.world != 16U)
+                throw std::invalid_argument("Rank-deduplicated Dispatch supports EP8/16");
+            auto* workspace = static_cast<uint8_t*>(session.workspace());
+            if (t.workspace_bytes > session.capacity() / 2U || stream_address == 0 || input_ptr == 0) {
+                throw std::invalid_argument("Notify workspace too small or invalid stream/input");
+            }
+            for (size_t i = 0; i < 19U; ++i) {
+                if (ptrs[i] == 0) throw std::invalid_argument("Notify buffer pointer is null");
+            }
+            t.expert_totals_output = uint64_t(ptrs[17]);
+            if (!session.combine_only() && ptrs[19] != 0) {
+                const auto p =
+                    ascend_deepep::MakeDispatchTiling(t.rank, t.world, t.tokens, t.topk, t.experts, 1U, true);
+                t.dispatch_plan = {uint64_t(ptrs[19]), p.plan_phase_bytes, p.plan_rows_offset,
+                                   p.plan_scratch_offset, p.plan_mailbox_offset};
+            }
+            t.dispatch_dst_output = uint64_t(ptrs[20]);
+            t.topk_copy_output = uint64_t(ptrs[21]);
+            t.summary_output = return_summary ? uint64_t(ptrs[22]) : 0ULL;
+            auto stream = reinterpret_cast<aclrtStream>(stream_address);
+            py::gil_scoped_release release;
+            session.invalidate_dispatch_controls_if_overlaps(t.workspace_bytes);
+            notify_full_kernel_do(
+                stream, reinterpret_cast<uint8_t*>(input_ptr), workspace,
+                reinterpret_cast<uint8_t*>(ptrs[0]),  reinterpret_cast<uint8_t*>(ptrs[1]),
+                reinterpret_cast<uint8_t*>(ptrs[2]),  reinterpret_cast<uint8_t*>(ptrs[3]),
+                reinterpret_cast<uint8_t*>(ptrs[4]),  reinterpret_cast<uint8_t*>(ptrs[5]),
+                reinterpret_cast<uint8_t*>(ptrs[6]),  reinterpret_cast<uint8_t*>(ptrs[7]),
+                reinterpret_cast<uint8_t*>(ptrs[8]),  reinterpret_cast<uint8_t*>(ptrs[9]),
+                reinterpret_cast<uint8_t*>(ptrs[10]), reinterpret_cast<uint8_t*>(ptrs[11]),
+                reinterpret_cast<uint8_t*>(ptrs[12]), reinterpret_cast<uint8_t*>(ptrs[13]),
+                reinterpret_cast<uint8_t*>(ptrs[14]), reinterpret_cast<uint8_t*>(ptrs[15]),
+                reinterpret_cast<uint8_t*>(ptrs[16]), reinterpret_cast<uint8_t*>(ptrs[18]),
+                reinterpret_cast<uint8_t*>(&t));
+            if (!return_summary) return {};
+            const int local_experts = experts / session.world();
+            const int world = session.world();
+            const size_t total_ints = size_t(local_experts) + 2U * size_t(world);
+            const size_t total_bytes = total_ints * sizeof(int32_t);
+            int32_t* host = session.ensure_notify_summary_host(total_ints);
+            if (ptrs[22] != 0) {
+                if (aclrtMemcpyAsync(host, total_bytes, reinterpret_cast<const void*>(ptrs[22]),
+                                     total_bytes, ACL_MEMCPY_DEVICE_TO_HOST, stream) != ACL_SUCCESS) {
+                    throw std::runtime_error("Notify summary packed D2H copy failed");
+                }
+            } else {
+                const int begin = session.rank() * local_experts;
+                const size_t le_bytes = size_t(local_experts) * sizeof(int32_t);
+                const size_t w_bytes = size_t(world) * sizeof(int32_t);
+                if (aclrtMemcpyAsync(host, le_bytes,
+                                     reinterpret_cast<const void*>(ptrs[17] + size_t(begin) * sizeof(int32_t)),
+                                     le_bytes, ACL_MEMCPY_DEVICE_TO_HOST, stream) != ACL_SUCCESS ||
+                    aclrtMemcpyAsync(host + local_experts, w_bytes,
+                                     reinterpret_cast<const void*>(ptrs[15]),
+                                     w_bytes, ACL_MEMCPY_DEVICE_TO_HOST, stream) != ACL_SUCCESS ||
+                    aclrtMemcpyAsync(host + local_experts + world, w_bytes,
+                                     reinterpret_cast<const void*>(ptrs[16]),
+                                     w_bytes, ACL_MEMCPY_DEVICE_TO_HOST, stream) != ACL_SUCCESS) {
+                    throw std::runtime_error("Notify summary D2H copy failed");
+                }
+            }
+            struct ScopedAclEvent {
+                aclrtEvent ev = nullptr;
+                ~ScopedAclEvent()
+                {
+                    if (ev != nullptr) aclrtDestroyEvent(ev);
+                }
+            } done;
+            if (aclrtCreateEventExWithFlag(&done.ev, ACL_EVENT_SYNC) != ACL_SUCCESS) {
+                if (aclrtCreateEvent(&done.ev) != ACL_SUCCESS) {
+                    throw std::runtime_error("Cannot create notify done event");
+                }
+            }
+            if (aclrtRecordEvent(done.ev, stream) != ACL_SUCCESS) {
+                throw std::runtime_error("Notify done event record failed");
+            }
+            // Fast spin-poll avoids OS interrupt/futex wake latency (~40-80 us), falling back after 5 ms.
+            const auto t_start = std::chrono::steady_clock::now();
+            uint32_t spins = 0;
+            for (;;) {
+                aclrtEventRecordedStatus status = ACL_EVENT_RECORDED_STATUS_NOT_READY;
+                if (aclrtQueryEventStatus(done.ev, &status) != ACL_SUCCESS) {
+                    throw std::runtime_error("Notify done event query failed");
+                }
+                if (status == ACL_EVENT_RECORDED_STATUS_COMPLETE) break;
+                if ((++spins & 63U) == 0U) {
+                    if (std::chrono::steady_clock::now() - t_start > std::chrono::milliseconds(5)) {
+                        if (aclrtSynchronizeEvent(done.ev) != ACL_SUCCESS) {
+                            throw std::runtime_error("Notify done event sync failed");
+                        }
+                        break;
+                    }
+                }
+#if defined(__aarch64__)
+                asm volatile("yield" ::: "memory");
+#endif
+            }
+            return std::vector<int32_t>(host, host + total_ints);
+        },
+        py::arg("session"), py::arg("input_ptr"), py::arg("ptrs"), py::arg("tokens"), py::arg("topk"),
+        py::arg("experts"), py::arg("stream_address"), py::arg("chunk_tokens") = 256,
+        py::arg("num_cores") = ascend_deepep::kNotifyCores, py::arg("rank_dedup") = false,
+        py::arg("return_summary") = true);
     module.def("notify_check_mapping", [](Session& session) {
         InstanceLock lock(instance_mutex());
         select_instance(session.instance_id());

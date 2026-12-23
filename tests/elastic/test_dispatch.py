@@ -1277,6 +1277,11 @@ def test_dispatch_control_reuse_host_waits(tmp_path):
         pytest.skip("Requires a host C++ compiler")
     root = Path(__file__).resolve().parents[2]
     wrapper = (root / "csrc/ops/dispatch.cpp").read_text(encoding="utf-8")
+    helper = wrapper[
+        wrapper.index("void ensure_dispatch_controls(") : wrapper.index(
+            "}  // namespace", wrapper.index("void ensure_dispatch_controls(")
+        )
+    ]
     body = wrapper[
         wrapper.index("        DevicePhaseTiming timing(measure);") : wrapper.index(
             "    });", wrapper.index("        DevicePhaseTiming timing(measure);")
@@ -1366,6 +1371,10 @@ struct DevicePhaseTiming {
         return {};
     }
 };
+using aclrtStream = void*;
+"""
+        + helper
+        + r"""
 std::vector<float> run(Session& session, const DispatchTiling& t, bool with_weights,
                        bool benchmark_barriers = false, bool entry_only = false)
 {
@@ -1395,8 +1404,8 @@ int main()
         run(session, t, weights, benchmark, entry);
         const auto clears = 3U + t.world * (t.fp8 + unsigned(weights));
         const std::string launch = benchmark ? "BKBF" : (entry ? "BKF" : "KF");
-        assert(calls == (cold ? "SH" + std::string(clears, 'Z') + "SH" + launch : launch));
-        const auto barriers = benchmark ? 2U : (entry ? 1U : 0U);
+        assert(calls == (cold ? "B" + std::string(clears, 'Z') + "B" + launch : launch));
+        const auto barriers = (cold ? 2U : 0U) + (benchmark ? 2U : (entry ? 1U : 0U));
         assert(barrier_cores == std::vector<unsigned>(barriers, 64));
 #ifndef DEEPEP_DISPATCH_AOT
         assert(kernel_cores == std::vector<unsigned>(1, 64));
@@ -1410,6 +1419,11 @@ int main()
                 for (int i = 0; i < 4; ++i) check(t, weights, false);
                 check(t, weights, false, true);
                 check(t, weights, false, false, true);
+                check(t, weights, false);
+                session.invalidate_dispatch_controls_if_overlaps(t.sync);
+                check(t, weights, false);
+                session.invalidate_dispatch_controls_if_overlaps(t.sync + 1U);
+                check(t, weights, true);
                 check(t, weights, false);
                 session.invalidate_dispatch_controls();  // Notify/LL overwrote the workspace.
                 check(t, weights, true);

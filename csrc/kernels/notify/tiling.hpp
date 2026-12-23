@@ -179,6 +179,9 @@ struct NotifyTiling {
     // routing/Combine tables and symmetric workspace offsets are unchanged.
     NotifyDispatchPlan dispatch_plan;
     uint64_t expert_totals_output = 0;
+    uint64_t dispatch_dst_output = 0;
+    uint64_t topk_copy_output = 0;
+    uint64_t summary_output = 0;
     uint32_t instance_id = 0;
 };
 

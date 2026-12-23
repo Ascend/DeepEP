@@ -5,13 +5,16 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 from ..._native import _unavailable, dispatch_jit_enabled, npu_api, require_native
 from ..._runtime import Runtime, rank_and_world, runtime_of, warn_unclosed
 from ..._machine import HandleSelector
 from ..._compat import public_keywords
+from ...utils import api_statistics as _api_stats
 from ...utils.api_statistics import initialize_api_statistics, record_native
+from ...utils.event import EventHandle as _EventHandle, EventOverlap as _EventOverlap
 from ._elastic_layout import (
     combine_layout,
     dispatch_layout,
@@ -41,6 +44,65 @@ _PERSISTENT = (
     "expert_totals",
     "weight_return_meta",
 )
+
+_NOTIFY_SCRATCH_NAMES = ("meta", "hist", "bases", "prefix", "counts", "gateways", "local_dst")
+_NOTIFY_PERSISTENT_NAMES = _PERSISTENT
+_DTYPE_BYTES = {"int32": 4, "int64": 8, "uint8": 1, "float32": 4}
+_MAX_LAYOUT_CACHE = 256
+
+
+def _cache_put(cache, key, value):
+    if len(cache) >= _MAX_LAYOUT_CACHE:
+        cache.pop(next(iter(cache)))
+    cache[key] = value
+
+
+def _build_slab_plan(torch, spec_items):
+    offset = 0
+    offsets = {}
+    view_specs = {}
+    for name, (shape, dtype_name) in spec_items:
+        itemsize = _DTYPE_BYTES[dtype_name]
+        nbytes = math.prod(shape) * itemsize
+        aligned = (offset + 511) & ~511
+        offsets[name] = aligned
+        view_specs[name] = (aligned, nbytes, shape, getattr(torch, dtype_name))
+        offset = aligned + nbytes
+    return max(offset, 512), offsets, view_specs
+
+
+def _alloc_slab_raw(torch, total_bytes, device):
+    slab = torch.empty((total_bytes,), dtype=torch.uint8, device=device)
+    base_ptr = slab.data_ptr()
+    if base_ptr & 511:
+        slab_pad = torch.empty((total_bytes + 512,), dtype=torch.uint8, device=device)
+        pad = (512 - (slab_pad.data_ptr() & 511)) & 511
+        slab = slab_pad[pad : pad + total_bytes]
+        base_ptr = slab.data_ptr()
+    return slab, base_ptr
+
+
+def _verify_fast_routing(torch, handle, check_combine=False):
+    idx_outside, idx_ptr, idx_ver, slab, slab_ptr, slab_ver, view_specs = handle._fast_routing_sig
+    d = handle.__dict__
+    if (
+        handle._slab_owner is not slab
+        or torch.is_inference(slab)
+        or (slab.data_ptr(), slab._version) != (slab_ptr, slab_ver)
+    ):
+        raise ValueError("Cached routing was modified")
+    if idx_outside is not None and (
+        d.get("topk_idx") is not idx_outside
+        or torch.is_inference(idx_outside)
+        or (idx_outside.data_ptr(), idx_outside._version) != (idx_ptr, idx_ver)
+    ):
+        raise ValueError("Cached routing was modified")
+    mat = d.get("_materialized_views")
+    for name in view_specs:
+        if name in d and (mat is None or d[name] is not mat.get(name)):
+            raise ValueError(f"Cached routing view was replaced: {name}")
+    if "_peer_plan" not in view_specs and "_peer_plan" in d:
+        raise ValueError("Cached routing view was replaced: _peer_plan")
 
 
 def _collective_check(runtime, error, signature, operation, phase=0, *, force=False):
@@ -89,21 +151,138 @@ def _check_ht_routes(runtime):
     runtime.ht_route_check_pending = False
 
 
-def _payload_empty(shape, *, dtype, device):
-    import torch
+def _payload_empty(shape, *, dtype, device, torch_mod=None):
+    torch = torch_mod
+    if torch is None:
+        import torch
 
     # PTA page_size:1g applies to the large pool. Preserve normal tensor
     # stream/lifetime ownership while keeping payloads out of the small pool.
-    count = 1
-    for size in shape:
-        count *= size
-    itemsize = torch.empty(0, dtype=dtype).element_size()
+    if len(shape) == 2:
+        count = shape[0] * shape[1]
+        itemsize = dtype.itemsize
+        if count * itemsize >= (2 << 20):
+            return torch.empty(shape, dtype=dtype, device=device)
+    else:
+        count = 1
+        for size in shape:
+            count *= size
+        itemsize = dtype.itemsize
+        if count * itemsize >= (2 << 20):
+            return torch.empty(shape, dtype=dtype, device=device)
     storage = torch.empty(max(count, (2 << 20) // itemsize), dtype=dtype, device=device)
     return storage[:count].view(shape)
 
 
 class EPHandle(metaclass=HandleSelector):
     """Routing metadata owner; metadata_only distinguishes notify from payload dispatch."""
+
+    num_recv_tokens = None
+    psum_num_recv_tokens_per_scaleup_rank = None
+    recv_src_metadata = None
+    dst_buffer_slot_idx = None
+    token_metadata_at_forward = None
+    channel_linked_list = None
+    is_low_latency = False
+    token_type = None
+    destination_index = None
+    relay_read_index = None
+    source_mask = None
+    source_weights = None
+    send_counts = None
+    expert_recv_counts = None
+    trace = None
+    metadata_only = True
+    metadata_version = 7
+    _combine_layout_cache = None
+    _slab_owner = None
+    _topk_outside = None
+    _dispatch_ptrs = None
+    _combine_ptrs = None
+    _fast_routing_sig = None
+
+    def __getattr__(self, name):
+        spec = self.__dict__.get("_slab_views_spec")
+        if spec is not None:
+            entry = spec.get(name)
+            if entry is not None:
+                aligned, nbytes, shape, dt = entry
+                import torch
+
+                with torch.inference_mode(False), torch.no_grad():
+                    view = self._slab_owner[aligned : aligned + nbytes].view(dt).view(shape)
+                    if name == "weight_return_meta":
+                        view = view[: self.num_expanded_tokens]
+                self.__dict__[name] = view
+                self._materialized_views[name] = view
+                return view
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    @classmethod
+    def _fast_notify(
+        cls,
+        num_experts,
+        capacity,
+        notify_cores,
+        topk_outside,
+        expanded_tokens,
+        count_list,
+        view_specs,
+        address_stride,
+        gather_stride,
+        rank,
+        world_size,
+        num_tokens,
+        num_topk,
+        hidden,
+        chunk_tokens,
+        rank_dedup,
+        buffer_token,
+        slab_owner,
+        slab_ptr,
+        dispatch_ptrs,
+        combine_ptrs,
+    ):
+        h = object.__new__(cls)
+        h.do_expand = True
+        h.num_experts = num_experts
+        h.expert_alignment = 1
+        h.num_max_tokens_per_rank = capacity
+        h.num_compute_units = notify_cores
+        if topk_outside is not None:
+            h.topk_idx = topk_outside
+        h._topk_outside = topk_outside
+        h.num_expanded_tokens = expanded_tokens
+        h.num_recv_tokens_per_expert_list = count_list
+        h._psum_num_recv_tokens_per_expert = None
+        h._num_unaligned_recv_tokens_per_expert = None
+        h.address_stride = address_stride
+        h._gather_stride = gather_stride
+        h.rank = rank
+        h.world_size = world_size
+        h.num_tokens = num_tokens
+        h.num_topk = num_topk
+        h.hidden = hidden
+        h.chunk_tokens = chunk_tokens
+        h._rank_return_plan = rank_dedup
+        h._buffer_token = buffer_token
+        h._slab_owner = slab_owner
+        h._slab_views_spec = view_specs
+        h._materialized_views = {}
+        h._dispatch_ptrs = dispatch_ptrs
+        h._combine_ptrs = combine_ptrs
+        h._fast_routing_sig = (
+            topk_outside,
+            topk_outside.data_ptr() if topk_outside is not None else 0,
+            topk_outside._version if topk_outside is not None else 0,
+            slab_owner,
+            slab_ptr,
+            slab_owner._version,
+            view_specs,
+        )
+        h._routing_versions = None
+        h._dispatch_layout_cache = {}
+        return h
 
     def __init__(
         self,
@@ -136,8 +315,8 @@ class EPHandle(metaclass=HandleSelector):
         self.num_expanded_tokens = num_expanded_tokens
         self.num_recv_tokens_per_expert_list = num_recv_tokens_per_expert_list
         self.psum_num_recv_tokens_per_scaleup_rank = psum_num_recv_tokens_per_scaleup_rank
-        self.psum_num_recv_tokens_per_expert = psum_num_recv_tokens_per_expert
-        self.num_unaligned_recv_tokens_per_expert = num_unaligned_recv_tokens_per_expert
+        self._psum_num_recv_tokens_per_expert = psum_num_recv_tokens_per_expert
+        self._num_unaligned_recv_tokens_per_expert = num_unaligned_recv_tokens_per_expert
         self.recv_src_metadata = recv_src_metadata
         self.dst_buffer_slot_idx = dst_buffer_slot_idx
         self.token_metadata_at_forward = token_metadata_at_forward
@@ -180,6 +359,38 @@ class EPHandle(metaclass=HandleSelector):
         self._dispatch_layout_cache = {}
 
     @property
+    def num_unaligned_recv_tokens_per_expert(self):
+        value = self._num_unaligned_recv_tokens_per_expert
+        if value is None and self.expert_totals is not None:
+            import torch
+
+            local_experts = self.num_experts // self.world_size
+            begin = self.rank * local_experts
+            with torch.inference_mode(False), torch.no_grad():
+                value = self.expert_totals[begin : begin + local_experts].clone()
+            self._num_unaligned_recv_tokens_per_expert = value
+        return value
+
+    @num_unaligned_recv_tokens_per_expert.setter
+    def num_unaligned_recv_tokens_per_expert(self, value):
+        self._num_unaligned_recv_tokens_per_expert = value
+
+    @property
+    def psum_num_recv_tokens_per_expert(self):
+        value = self._psum_num_recv_tokens_per_expert
+        if value is None and self.num_unaligned_recv_tokens_per_expert is not None:
+            import torch
+
+            with torch.inference_mode(False), torch.no_grad():
+                value = self.num_unaligned_recv_tokens_per_expert.cumsum(0, dtype=torch.int32)
+            self._psum_num_recv_tokens_per_expert = value
+        return value
+
+    @psum_num_recv_tokens_per_expert.setter
+    def psum_num_recv_tokens_per_expert(self, value):
+        self._psum_num_recv_tokens_per_expert = value
+
+    @property
     def num_sms(self):
         """The saved AIV count; the upstream name does not change its unit."""
         return self.num_compute_units
@@ -191,6 +402,18 @@ class EPHandle(metaclass=HandleSelector):
 
 class ElasticBuffer:
     """Own a restricted native resource session; see docs/api.md."""
+
+    _notify_layout_cache = None
+    _workspace_layout_cache = None
+    _dispatch_layout_cache = None
+    _combine_layout_cache = None
+
+    def _ensure_layout_caches(self):
+        if self._workspace_layout_cache is None:
+            self._workspace_layout_cache = {}
+            self._dispatch_layout_cache = {}
+            self._combine_layout_cache = {}
+            self._notify_layout_cache = {}
 
     def __init__(
         self,
@@ -275,6 +498,7 @@ class ElasticBuffer:
         self.hidden = hidden
         self.num_topk = num_topk
         self._handle_token = object()
+        self._ensure_layout_caches()
         self._runtime = Runtime(
             group,
             num_bytes,
@@ -295,6 +519,14 @@ class ElasticBuffer:
     def destroy(self) -> None:
         """Collectively release owned resources; successful repetition is safe."""
         require_native("ElasticBuffer.destroy")
+        if self._notify_layout_cache is not None:
+            self._notify_layout_cache.clear()
+        if self._workspace_layout_cache is not None:
+            self._workspace_layout_cache.clear()
+        if self._dispatch_layout_cache is not None:
+            self._dispatch_layout_cache.clear()
+        if self._combine_layout_cache is not None:
+            self._combine_layout_cache.clear()
         runtime_of(self).close()
 
     @staticmethod
@@ -770,13 +1002,14 @@ class ElasticBuffer:
         and an existing EP group LL returns exact R rows; otherwise it returns
         P*M*min(K,E/P) capacity rows. Default M resolution is unchanged.
         """
-        require_native("ElasticBuffer.dispatch")
         import torch
-        from ...utils.event import EventHandle, EventOverlap
 
+        EventHandle, EventOverlap = _EventHandle, _EventOverlap
+        self._ensure_layout_caches()
         runtime = runtime_of(self)
-        runtime.ensure_alive()
         native, npu = require_native("ElasticBuffer.dispatch"), npu_api()
+        if runtime.closed or npu.current_device() != runtime.device:
+            runtime.ensure_alive()
         if getattr(runtime, "combine_only", False):
             raise ValueError("Dispatch requires combine_only=False when constructing ElasticBuffer")
         fresh = handle is None
@@ -902,10 +1135,13 @@ class ElasticBuffer:
                         raise ValueError("Cached dispatch inherits routing; omit topk_idx")
                     if num_experts is not None and num_experts != handle.num_experts:
                         raise ValueError("num_experts differs from cached routing")
-                    for name, version in handle._routing_versions.items():
-                        tensor = getattr(handle, name)
-                        if torch.is_inference(tensor) or (tensor.data_ptr(), tensor._version) != version:
-                            raise ValueError(f"Cached routing was modified: {name}")
+                    if handle._fast_routing_sig is not None:
+                        _verify_fast_routing(torch, handle, False)
+                    else:
+                        for name, version in handle._routing_versions.items():
+                            tensor = getattr(handle, name)
+                            if torch.is_inference(tensor) or (tensor.data_ptr(), tensor._version) != version:
+                                raise ValueError(f"Cached routing was modified: {name}")
                     num_experts, topk = handle.num_experts, handle.num_topk
                     if tokens != handle.num_tokens:
                         raise ValueError("Cached dispatch requires the original token count")
@@ -915,7 +1151,10 @@ class ElasticBuffer:
                     if not check_tensor(topk_idx, torch.int64) or topk_idx.ndim != 2 or topk_idx.shape[0] != tokens:
                         raise ValueError("topk_idx must be contiguous int64 [T,K] on the buffer NPU")
                     topk = topk_idx.shape[1]
-                workspace_layout(runtime.world_size, tokens, topk, num_experts)
+                _wkey = (runtime.world_size, tokens, topk, num_experts)
+                if _wkey not in self._workspace_layout_cache:
+                    workspace_layout(*_wkey)
+                    _cache_put(self._workspace_layout_cache, _wkey, True)
                 bound = self.num_max_tokens_per_rank
                 num_max_tokens_per_rank = (
                     (bound or tokens) if num_max_tokens_per_rank is None else num_max_tokens_per_rank
@@ -976,12 +1215,23 @@ class ElasticBuffer:
                     False,
                     False,
                     dispatch_signature=signature if check_dispatch else None,
+                    _need_event=False,
                 )
-            error, tensors = None, {}
-            try:
+            diagnostics = getattr(self, "_dispatch_diagnostics", None)
+            _dptrs = handle._dispatch_ptrs
+            _slab = handle._slab_owner
+            if (
+                not first_ht
+                and diagnostics is None
+                and not runtime.debug_collectives
+                and _slab is not None
+                and _dptrs is not None
+                and _dptrs[3] != 0
+                and hasattr(native, "dispatch_fast")
+            ):
                 rows, local_rows = handle.address_stride, handle.num_expanded_tokens
                 layout_key = (runtime.world_size, tokens, topk, num_experts, rows, fp8, topk_weights is not None, width)
-                layout = handle._dispatch_layout_cache.get(layout_key)
+                layout = self._dispatch_layout_cache.get(layout_key)
                 if layout is None:
                     layout = dispatch_layout(*layout_key)
                     native_layout = native.dispatch_layout(runtime.rank, *layout_key)
@@ -989,16 +1239,132 @@ class ElasticBuffer:
                         layout[key] != value for key, value in native_layout.items()
                     ):
                         raise RuntimeError("Python/native dispatch layouts differ; rebuild the installed package")
-                    handle._dispatch_layout_cache[layout_key] = layout
+                    _cache_put(self._dispatch_layout_cache, layout_key, layout)
                 if layout["workspace_bytes"] > runtime.capacity // 2:
                     raise ValueError(
                         f"Dispatch needs at least {2 * layout['num_bytes']} SHMEM bytes per rank for the actual receive counts"
                     )
-                if previous_event is not None:
-                    previous_event.current_stream_wait()
-                producer = EventHandle()
+                if not fresh:
+                    if previous_event is not None:
+                        previous_event.current_stream_wait()
+                    producer = EventHandle()
+                _comm_stream = runtime.stream
+                with npu.stream(_comm_stream):
+                    if not fresh:
+                        producer.current_stream_wait()
+                    out = _payload_empty((local_rows, width), dtype=hidden.dtype, device=hidden.device, torch_mod=torch)
+                    out_weights = (
+                        torch.empty((local_rows,), dtype=torch.float32, device=hidden.device)
+                        if topk_weights is not None
+                        else None
+                    )
+                    out_scales = (
+                        _payload_empty((local_rows, width // 128), dtype=torch.float32, device=hidden.device, torch_mod=torch)
+                        if fp8
+                        else None
+                    )
+                    _idx_outside = handle._topk_outside
+                    _ret_list = [hidden, out, _slab]
+                    if _idx_outside is not None:
+                        _ret_list.append(_idx_outside)
+                    if topk_weights is not None:
+                        _ret_list.append(topk_weights)
+                        _ret_list.append(out_weights)
+                    if scales is not None:
+                        _ret_list.append(scales)
+                        _ret_list.append(out_scales)
+                    for _t in _ret_list:
+                        _t.record_stream(_comm_stream)
+                    retained = tuple(_ret_list)
+                    runtime.notify_inflight = retained
+                    try:
+                        _stats = _api_stats._STATISTICS
+                        if _stats is not None and _stats.enabled:
+                            record_native(
+                                "internode_dispatch",
+                                native.dispatch_fast,
+                                runtime.native,
+                                hidden.data_ptr(),
+                                out.data_ptr(),
+                                _dptrs[0],
+                                _dptrs[1],
+                                _dptrs[2],
+                                topk_weights is not None,
+                                topk_weights.data_ptr() if topk_weights is not None else 0,
+                                out_weights.data_ptr() if out_weights is not None else 0,
+                                scales.data_ptr() if scales is not None else 0,
+                                out_scales.data_ptr() if out_scales is not None else 0,
+                                _dptrs[3],
+                                1 if handle._rank_return_plan else 8,
+                                tokens,
+                                topk,
+                                num_experts,
+                                rows,
+                                local_rows,
+                                width,
+                                fp8,
+                                _comm_stream.npu_stream,
+                                prepared,
+                            )
+                        else:
+                            native.dispatch_fast(
+                                runtime.native,
+                                hidden.data_ptr(),
+                                out.data_ptr(),
+                                _dptrs[0],
+                                _dptrs[1],
+                                _dptrs[2],
+                                topk_weights is not None,
+                                topk_weights.data_ptr() if topk_weights is not None else 0,
+                                out_weights.data_ptr() if out_weights is not None else 0,
+                                scales.data_ptr() if scales is not None else 0,
+                                out_scales.data_ptr() if out_scales is not None else 0,
+                                _dptrs[3],
+                                1 if handle._rank_return_plan else 8,
+                                tokens,
+                                topk,
+                                num_experts,
+                                rows,
+                                local_rows,
+                                width,
+                                fp8,
+                                _comm_stream.npu_stream,
+                                prepared,
+                            )
+                        handle.metadata_only = False
+                        handle.num_compute_units = 64 if fp8 else 32
+                        event = EventOverlap._from_resources(EventHandle(), retained, producer_tensors=())
+                    except Exception:
+                        runtime.notify_failed = True
+                        raise
+                if not async_with_compute_stream:
+                    event.current_stream_wait(release_handle=True)
+                runtime.notify_inflight = None
+                return (out, out_scales) if fp8 else out, None, out_weights, handle, event
+            error, tensors = None, {}
+            try:
+                rows, local_rows = handle.address_stride, handle.num_expanded_tokens
+                layout_key = (runtime.world_size, tokens, topk, num_experts, rows, fp8, topk_weights is not None, width)
+                layout = self._dispatch_layout_cache.get(layout_key)
+                if layout is None:
+                    layout = dispatch_layout(*layout_key)
+                    native_layout = native.dispatch_layout(runtime.rank, *layout_key)
+                    if native_layout.get("aggregate_protocol") != layout["aggregate_protocol"] or any(
+                        layout[key] != value for key, value in native_layout.items()
+                    ):
+                        raise RuntimeError("Python/native dispatch layouts differ; rebuild the installed package")
+                    _cache_put(self._dispatch_layout_cache, layout_key, layout)
+                if layout["workspace_bytes"] > runtime.capacity // 2:
+                    raise ValueError(
+                        f"Dispatch needs at least {2 * layout['num_bytes']} SHMEM bytes per rank for the actual receive counts"
+                    )
+                if not fresh:
+                    if previous_event is not None:
+                        previous_event.current_stream_wait()
+                    producer = EventHandle()
                 with npu.stream(runtime.stream):
-                    producer.current_stream_wait()
+                    if not fresh:
+                        producer.current_stream_wait()
                     with torch.inference_mode(False), torch.no_grad():
                         if getattr(handle, "dispatch_dst", None) is None:
                             # Preserve Notify's original stride/sentinel ABI for Combine.
@@ -1007,14 +1373,14 @@ class ElasticBuffer:
                             encoded = flat // rows * layout["address_stride"] + flat % rows
                             encoded = torch.where(raw < 0, ~encoded, encoded)
                             handle.dispatch_dst = torch.where(raw == -(1 << 63), raw, encoded)
-                    out = _payload_empty((local_rows, width), dtype=hidden.dtype, device=hidden.device)
+                    out = _payload_empty((local_rows, width), dtype=hidden.dtype, device=hidden.device, torch_mod=torch)
                     out_weights = (
                         torch.empty((local_rows,), dtype=torch.float32, device=hidden.device)
                         if topk_weights is not None
                         else None
                     )
                     out_scales = (
-                        _payload_empty((local_rows, width // 128), dtype=torch.float32, device=hidden.device)
+                        _payload_empty((local_rows, width // 128), dtype=torch.float32, device=hidden.device, torch_mod=torch)
                         if fp8
                         else None
                     )
@@ -1038,7 +1404,6 @@ class ElasticBuffer:
                         tensors["jit_prepared"] = prepared
                     # Private benchmark hook; ordinary API calls do not allocate
                     # profile buffers or create device timing events.
-                    diagnostics = getattr(self, "_dispatch_diagnostics", None)
                     launch_flags = 0
                     if diagnostics is not None:
                         tensors["benchmark_barriers"] = diagnostics.get("benchmark_barriers", False)
@@ -1060,13 +1425,33 @@ class ElasticBuffer:
                             launch_flags,
                             tensors["dedup_group_size"],
                         ]
-                    retained = tuple(value for value in tensors.values() if torch.is_tensor(value)) + (
-                        handle.topk_idx,
-                        *(getattr(handle, name) for name in _PERSISTENT),
-                    )
-                    for tensor in retained:
-                        tensor.record_stream(runtime.stream)
-                    routing_versions = {
+                    if _slab is not None:
+                        _rec_list = [hidden, out, _slab]
+                        if handle.topk_idx.data_ptr() < _slab.data_ptr() or handle.topk_idx.data_ptr() >= _slab.data_ptr() + _slab.nbytes:
+                            _rec_list.append(handle.topk_idx)
+                        if topk_weights is not None:
+                            _rec_list.append(topk_weights)
+                            _rec_list.append(out_weights)
+                        if scales is not None:
+                            _rec_list.append(scales)
+                            _rec_list.append(out_scales)
+                        if diagnostics is not None:
+                            for _diag_key in ("profile", "weight_profile", "detail_profile"):
+                                _diag_t = tensors.get(_diag_key)
+                                if torch.is_tensor(_diag_t):
+                                    _rec_list.append(_diag_t)
+                        for _t in _rec_list:
+                            _t.record_stream(runtime.stream)
+                        retained = tuple(_rec_list)
+                    else:
+                        _retained_tensors = tuple(value for value in tensors.values() if torch.is_tensor(value)) + (
+                            handle.topk_idx,
+                            *(getattr(handle, name) for name in _PERSISTENT),
+                        )
+                        retained = _retained_tensors
+                        for tensor in _retained_tensors:
+                            tensor.record_stream(runtime.stream)
+                    routing_versions = None if handle._fast_routing_sig is not None else {
                         name: (getattr(handle, name).data_ptr(), getattr(handle, name)._version)
                         for name in (
                             "topk_idx",
@@ -1075,7 +1460,7 @@ class ElasticBuffer:
                             *(("_peer_plan",) if peer_plan is not None else ()),
                         )
                     }
-                    if runtime.debug_collectives and not handle._routing_versions:
+                    if runtime.debug_collectives and not handle._routing_versions and handle._fast_routing_sig is None:
                         runtime.stream.synchronize()
             except Exception as exc:
                 error = exc
@@ -1106,7 +1491,8 @@ class ElasticBuffer:
                         diagnostics["device_phase_names"] = ("entry_barrier", "kernel", "exit_barrier", "device_total")
                     handle.metadata_only = False
                     handle.num_compute_units = 64 if fp8 else 32
-                    handle._routing_versions = routing_versions
+                    if routing_versions is not None:
+                        handle._routing_versions = routing_versions
                     event = EventOverlap._from_resources(EventHandle(), retained)
                 if not async_with_compute_stream:
                     event.current_stream_wait(release_handle=True)
@@ -1136,9 +1522,9 @@ class ElasticBuffer:
         Both return (output, None, event) and keep the handle reusable. No
         backend fallback is performed by combine.
         """
-        require_native("ElasticBuffer.combine")
         import torch
-        from ...utils.event import EventHandle, EventOverlap
+
+        EventHandle, EventOverlap = _EventHandle, _EventOverlap
 
         if issubclass(type(handle), EPHandle) and handle.is_low_latency:
             return self._combine_low_latency(
@@ -1153,9 +1539,11 @@ class ElasticBuffer:
                 async_with_compute_stream,
                 allocate_on_comm_stream,
             )
+        self._ensure_layout_caches()
         runtime = runtime_of(self)
-        runtime.ensure_alive()
         native, npu = require_native("ElasticBuffer.combine"), npu_api()
+        if runtime.closed or npu.current_device() != runtime.device:
+            runtime.ensure_alive()
         with runtime.notify_lock:
             error, signature, retained = None, [], ()
             try:
@@ -1186,10 +1574,13 @@ class ElasticBuffer:
                     raise ValueError("Combine supports expanded layout without padding")
                 if handle.rank != runtime.rank or handle.world_size != runtime.world_size:
                     raise ValueError("Handle topology differs from the buffer")
-                for name, version in handle._routing_versions.items():
-                    tensor = getattr(handle, name)
-                    if torch.is_inference(tensor) or (tensor.data_ptr(), tensor._version) != version:
-                        raise ValueError(f"Cached routing was modified: {name}")
+                if handle._fast_routing_sig is not None:
+                    _verify_fast_routing(torch, handle, True)
+                else:
+                    for name, version in handle._routing_versions.items():
+                        tensor = getattr(handle, name)
+                        if torch.is_inference(tensor) or (tensor.data_ptr(), tensor._version) != version:
+                            raise ValueError(f"Cached routing was modified: {name}")
                 local_rows = handle.num_expanded_tokens
                 if (
                     not isinstance(x, torch.Tensor)
@@ -1267,15 +1658,13 @@ class ElasticBuffer:
                     ):
                         raise RuntimeError(f"Rebuild/install all ranks for EP8 return pipeline v{required_version}")
                 layout_key = (runtime.world_size, tokens, topk, rows, gathered, chunk, handle.hidden)
-                cached = handle._combine_layout_cache
-                if cached is None or cached[0] != layout_key:
+                layout = self._combine_layout_cache.get(layout_key)
+                if layout is None:
                     layout = combine_layout(*layout_key)
                     expected = native.combine_layout(runtime.rank, *layout_key)
                     if dict(expected) != layout:
                         raise RuntimeError("Python/native combine layouts differ; rebuild the installed package")
-                    handle._combine_layout_cache = (layout_key, layout)
-                else:
-                    layout = cached[1]
+                    _cache_put(self._combine_layout_cache, layout_key, layout)
                 reuse_tokens = 0
                 forced_reuse = getattr(self, "_combine_reuse_tokens", 0)
                 combine_capacity = getattr(self, "_combine_capacity_limit", runtime.capacity // 2)
@@ -1297,6 +1686,102 @@ class ElasticBuffer:
                     staging_end = (layout["workspace_bytes"] + 511) // 512 * 512 + rows * handle.hidden * 2
                     if staging_end > runtime.capacity // 2:
                         raise ValueError("Combine input staging exceeds its reserved SHMEM half")
+                _cptrs = handle._combine_ptrs
+                _slab = handle._slab_owner
+                if (
+                    diagnostics is None
+                    and not reuse_tokens
+                    and not stage_input
+                    and not runtime.debug_collectives
+                    and _slab is not None
+                    and _cptrs is not None
+                    and hasattr(native, "combine_fast")
+                ):
+                    if previous_event is not None:
+                        previous_event.current_stream_wait()
+                    producer = EventHandle()
+                    _comm_stream = runtime.stream
+                    with npu.stream(_comm_stream):
+                        producer.current_stream_wait()
+                        output = torch.empty((tokens, handle.hidden), dtype=torch.bfloat16, device=x.device)
+                        output_weights = (
+                            torch.empty((tokens, topk), dtype=torch.float32, device=x.device)
+                            if topk_weights is not None
+                            else None
+                        )
+                        _ret_list = [x, output, _slab]
+                        if output_weights is not None:
+                            _ret_list.append(topk_weights)
+                            _ret_list.append(output_weights)
+                        for _t in _ret_list:
+                            _t.record_stream(_comm_stream)
+                        retained = tuple(_ret_list)
+                        self._combine_last_reuse_tokens = 0
+                        runtime.notify_inflight = retained
+                        try:
+                            _stats = _api_stats._STATISTICS
+                            if _stats is not None and _stats.enabled:
+                                record_native(
+                                    "internode_combine",
+                                    native.combine_fast,
+                                    runtime.native,
+                                    x.data_ptr(),
+                                    output.data_ptr(),
+                                    _cptrs[0],
+                                    _cptrs[1],
+                                    _cptrs[2],
+                                    _cptrs[3],
+                                    _cptrs[4],
+                                    _cptrs[5],
+                                    _cptrs[6],
+                                    topk_weights is not None,
+                                    topk_weights.data_ptr() if topk_weights is not None else 0,
+                                    _cptrs[7] if topk_weights is not None else 0,
+                                    output_weights.data_ptr() if output_weights is not None else 0,
+                                    tokens,
+                                    topk,
+                                    rows,
+                                    gathered,
+                                    local_rows,
+                                    chunk,
+                                    handle.hidden,
+                                    ep8_pipeline,
+                                    _comm_stream.npu_stream,
+                                )
+                            else:
+                                native.combine_fast(
+                                    runtime.native,
+                                    x.data_ptr(),
+                                    output.data_ptr(),
+                                    _cptrs[0],
+                                    _cptrs[1],
+                                    _cptrs[2],
+                                    _cptrs[3],
+                                    _cptrs[4],
+                                    _cptrs[5],
+                                    _cptrs[6],
+                                    topk_weights is not None,
+                                    topk_weights.data_ptr() if topk_weights is not None else 0,
+                                    _cptrs[7] if topk_weights is not None else 0,
+                                    output_weights.data_ptr() if output_weights is not None else 0,
+                                    tokens,
+                                    topk,
+                                    rows,
+                                    gathered,
+                                    local_rows,
+                                    chunk,
+                                    handle.hidden,
+                                    ep8_pipeline,
+                                    _comm_stream.npu_stream,
+                                )
+                            event = EventOverlap._from_resources(EventHandle(), retained, producer_tensors=())
+                        except Exception:
+                            runtime.notify_failed = True
+                            raise
+                    if not async_with_compute_stream:
+                        event.current_stream_wait(release_handle=True)
+                    runtime.notify_inflight = None
+                    return output, output_weights, event
                 if previous_event is not None:
                     previous_event.current_stream_wait()
                 producer = EventHandle()
@@ -1417,14 +1902,16 @@ class ElasticBuffer:
         chunk_tokens=256,
         rank_dedup=None,
         dispatch_signature=None,
+        _need_event=True,
     ):
         import torch
-        from ...utils.event import EventHandle, EventOverlap
 
+        EventHandle, EventOverlap = _EventHandle, _EventOverlap
+        self._ensure_layout_caches()
         runtime = runtime_of(self)
-        runtime.ensure_alive()
-        native = require_native("ElasticBuffer.dispatch")
-        npu = npu_api()
+        native, npu = require_native("ElasticBuffer.dispatch"), npu_api()
+        if runtime.closed or npu.current_device() != runtime.device:
+            runtime.ensure_alive()
         with runtime.notify_lock:
             signature = []
             error = None
@@ -1491,7 +1978,12 @@ class ElasticBuffer:
                 if not copy_handle and torch.is_inference(topk_idx):
                     raise ValueError("Inference routing tensors require do_handle_copy=True")
                 topk = topk_idx.shape[1]
-                layout = workspace_layout(runtime.world_size, tokens, topk, num_experts, chunk_tokens)
+                _nkey = (runtime.rank, runtime.world_size, tokens, topk, num_experts, chunk_tokens, runtime.combine_only, notify_cores)
+                _cached_n = self._notify_layout_cache.get(_nkey)
+                if _cached_n is not None:
+                    layout, specification, scratch_plan, pers_plans = _cached_n
+                else:
+                    layout = workspace_layout(runtime.world_size, tokens, topk, num_experts, chunk_tokens)
                 if topk_weights is not None and (
                     not isinstance(topk_weights, torch.Tensor)
                     or topk_weights.dtype != torch.float32
@@ -1512,18 +2004,55 @@ class ElasticBuffer:
                     raise ValueError(
                         f"Notify requires at least {2 * layout['num_bytes']} SHMEM bytes per rank (reserved halves)"
                     )
-                specification = native.notify_layout(
-                    runtime.rank,
-                    runtime.world_size,
-                    tokens,
-                    topk,
-                    num_experts,
-                    chunk_tokens,
-                    combine_only=runtime.combine_only,
-                    num_cores=notify_cores,
-                )
-                if specification["workspace_bytes"] != layout["workspace_bytes"]:
-                    raise RuntimeError("Python/native notify layouts differ; rebuild the installed package")
+                if _cached_n is None:
+                    specification = native.notify_layout(
+                        runtime.rank,
+                        runtime.world_size,
+                        tokens,
+                        topk,
+                        num_experts,
+                        chunk_tokens,
+                        combine_only=runtime.combine_only,
+                        num_cores=notify_cores,
+                    )
+                    if specification["workspace_bytes"] != layout["workspace_bytes"]:
+                        raise RuntimeError("Python/native notify layouts differ; rebuild the installed package")
+                    if hasattr(native, "notify_fast"):
+                        spec_map = specification["tensors"]
+                        _le = num_experts // runtime.world_size
+                        s_items = [(n, spec_map[n]) for n in _NOTIFY_SCRATCH_NAMES]
+                        s_items.append(("summary_dev", ((_le + 2 * runtime.world_size,), "int32")))
+                        s_bytes, s_off, _ = _build_slab_plan(torch, s_items)
+                        scratch_plan = (s_bytes, tuple(s_off[n] for n in _NOTIFY_SCRATCH_NAMES), s_off["summary_dev"])
+                        has_plan = "_peer_plan" in spec_map
+                        pers_plans = {}
+                        for _ch in (False, True):
+                            p_items = [(n, spec_map[n]) for n in _NOTIFY_PERSISTENT_NAMES]
+                            if has_plan:
+                                p_items.append(("_peer_plan", spec_map["_peer_plan"]))
+                            p_items.append(("dispatch_dst", ((tokens, topk), "int64")))
+                            if _ch:
+                                p_items.append(("topk_idx", ((tokens, topk), "int64")))
+                            p_bytes, p_off, p_vspecs = _build_slab_plan(torch, p_items)
+                            p_pers_offs = tuple(p_off[n] for n in _NOTIFY_PERSISTENT_NAMES)
+                            plan_off = p_off["_peer_plan"] if has_plan else None
+                            ddst_off = p_off["dispatch_dst"]
+                            topk_off = p_off["topk_idx"] if _ch else None
+                            d_offs = (ddst_off, p_off["forward_list"], p_off["forward_counts"], plan_off)
+                            c_offs = (
+                                p_off["forward_list"],
+                                p_off["forward_counts"],
+                                p_off["backward_list"],
+                                p_off["backward_counts"],
+                                p_off["server_mask"],
+                                p_off["chunk_ranges"],
+                                p_off["chunk_masks"],
+                                p_off["weight_return_meta"],
+                            )
+                            pers_plans[_ch] = (p_bytes, p_pers_offs, plan_off, ddst_off, topk_off, d_offs, c_offs, p_vspecs)
+                    else:
+                        scratch_plan, pers_plans = None, None
+                    _cache_put(self._notify_layout_cache, _nkey, (layout, specification, scratch_plan, pers_plans))
                 native.notify_check_mapping(runtime.native)
                 signature = [tokens, topk, num_experts, hidden, capacity, chunk_tokens, notify_cores, int(rank_dedup)]
             except Exception as exc:
@@ -1533,9 +2062,18 @@ class ElasticBuffer:
             elif error is not None:
                 _collective_check(runtime, error, [], "Dispatch", force=True)
 
-            # Prepare routing storage and order input copies on the communication stream.
+            # Fast packed-slab path for ordinary calls; keep original path for diagnostics/profiling.
+            routing_diagnostics = getattr(self, "_routing_diagnostics", None)
+            use_fast = routing_diagnostics is None and hasattr(native, "notify_fast")
             tensors = {}
             indices = topk_idx
+            scratch_slab = None
+            pers_slab = None
+            pers_base = 0
+            pers_vspecs = None
+            ptrs_tuple = None
+            dispatch_ptrs = None
+            combine_ptrs = None
             error = None
             try:
                 if previous_event is not None:
@@ -1543,17 +2081,44 @@ class ElasticBuffer:
                 producer = EventHandle()
                 with npu.stream(runtime.stream):
                     producer.current_stream_wait()
-                    # Persistent routing keeps version counters even inside inference_mode.
-                    with torch.inference_mode(False), torch.no_grad():
-                        indices = topk_idx.clone() if copy_handle else topk_idx
-                        tensors = {
-                            name: torch.empty(shape, dtype=getattr(torch, dtype), device=x.device)
-                            for name, (shape, dtype) in specification["tensors"].items()
-                        }
-                    topk_idx.record_stream(runtime.stream)
-                    indices.record_stream(runtime.stream)
-                    for tensor in tensors.values():
-                        tensor.record_stream(runtime.stream)
+                    if use_fast:
+                        s_bytes, s_offs, s_sum_off = scratch_plan
+                        p_bytes, p_pers_offs, plan_off, ddst_off, topk_off, d_offs, c_offs, pers_vspecs = pers_plans[copy_handle]
+                        with torch.inference_mode(False), torch.no_grad():
+                            scratch_slab, s_base = _alloc_slab_raw(torch, s_bytes, x.device)
+                            pers_slab, pers_base = _alloc_slab_raw(torch, p_bytes, x.device)
+                        ptrs_tuple = (
+                            *(s_base + o for o in s_offs),
+                            *(pers_base + o for o in p_pers_offs),
+                            pers_base + plan_off if plan_off is not None else 0,
+                            pers_base + ddst_off,
+                            pers_base + topk_off if topk_off is not None else 0,
+                            s_base + s_sum_off,
+                        )
+                        dispatch_ptrs = (
+                            pers_base + d_offs[0],
+                            pers_base + d_offs[1],
+                            pers_base + d_offs[2],
+                            pers_base + d_offs[3] if d_offs[3] is not None else 0,
+                        )
+                        combine_ptrs = tuple(pers_base + o for o in c_offs)
+                        topk_idx.record_stream(runtime.stream)
+                        scratch_slab.record_stream(runtime.stream)
+                        pers_slab.record_stream(runtime.stream)
+                    else:
+                        # Persistent routing keeps version counters even inside inference_mode.
+                        with torch.inference_mode(False), torch.no_grad():
+                            indices = topk_idx.clone() if copy_handle else topk_idx
+                            tensors = {
+                                name: torch.empty(shape, dtype=getattr(torch, dtype), device=x.device)
+                                for name, (shape, dtype) in specification["tensors"].items()
+                            }
+                            if not runtime.combine_only:
+                                tensors["dispatch_dst"] = torch.empty((tokens, topk), dtype=torch.int64, device=x.device)
+                        topk_idx.record_stream(runtime.stream)
+                        indices.record_stream(runtime.stream)
+                        for tensor in tensors.values():
+                            tensor.record_stream(runtime.stream)
                     if runtime.debug_collectives:
                         runtime.stream.synchronize()
             except Exception as exc:
@@ -1562,83 +2127,137 @@ class ElasticBuffer:
                 _collective_check(runtime, error, signature, "Notify", phase=1)
             else:
                 _collective_check(runtime, error, dispatch_signature + [int(rank_dedup)], "Dispatch", force=True)
-            runtime.notify_inflight = (indices, tensors)
+            runtime.notify_inflight = (topk_idx, scratch_slab, pers_slab) if use_fast else (indices, tensors)
             try:
-                with npu.stream(runtime.stream):
-                    routing_diagnostics = getattr(self, "_routing_diagnostics", None)
-                    if routing_diagnostics is not None:
-                        tensors["kernel_timing"] = True
-                    notify_ms, prepare_ms = native.notify(
-                        runtime.native,
-                        indices,
-                        tensors,
-                        tokens,
-                        topk,
-                        num_experts,
-                        runtime.stream.npu_stream,
-                        chunk_tokens,
-                        num_cores=notify_cores,
-                        rank_dedup=rank_dedup,
-                    )
-                    if routing_diagnostics is not None:
-                        routing_diagnostics["notify_device_ms"] = notify_ms
-                        routing_diagnostics["prepare_device_ms"] = prepare_ms
-                        routing_diagnostics["plan_in_notify"] = not runtime.combine_only
-                        routing_diagnostics["plan_in_notify_kernel"] = True
-                    tensors.pop("kernel_timing", None)
+                need_ev = _need_event or not async_with_compute
+                _ctx_cm = npu.stream(runtime.stream) if (not use_fast or need_ev) else None
+                if _ctx_cm is not None:
+                    _ctx_cm.__enter__()
+                try:
                     local_experts = num_experts // runtime.world_size
                     begin = runtime.rank * local_experts
-                    with torch.inference_mode(False), torch.no_grad():
-                        counts = tensors["expert_totals"][begin : begin + local_experts].clone()
-                        prefix = counts.cumsum(0, dtype=torch.int32)
-                        summary = torch.cat((counts, tensors["rank_rows"], tensors["gather_rows"])).cpu().tolist()
-                    count_list = summary[:local_experts]
-                    rows = summary[local_experts : local_experts + runtime.world_size]
-                    gathered = summary[local_experts + runtime.world_size :]
-                    # Keep the allocation alive through this contiguous view.
-                    # Padding is unwritten; only actual expanded rows are valid.
-                    with torch.inference_mode(False), torch.no_grad():
-                        tensors["weight_return_meta"] = tensors["weight_return_meta"][: rows[runtime.rank]]
-                    # num_recv_tokens (deduplicated layout) is unavailable; expanded count is exact.
-                    result = EPHandle(
-                        True,
-                        num_experts,
-                        1,
-                        capacity,
-                        notify_cores,
-                        indices,
-                        None,
-                        rows[runtime.rank],
-                        count_list,
-                        None,
-                        prefix,
-                        counts,
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                    for name in _PERSISTENT:
-                        setattr(result, name, tensors[name])
-                    if "_peer_plan" in tensors:
-                        result._peer_plan = tensors["_peer_plan"]
-                    result.address_stride = max(1, max(rows))
-                    result._gather_stride = max(1, max(gathered))
-                    result.rank, result.world_size = runtime.rank, runtime.world_size
-                    result.num_tokens, result.num_topk = tokens, topk
-                    result.hidden = hidden
-                    result.chunk_tokens = chunk_tokens
-                    result._rank_return_plan = rank_dedup
-                    result._buffer_token = self._handle_token
-                    result.trace = None
-                    retained = (
-                        indices,
-                        counts,
-                        prefix,
-                        *(tensors[name] for name in _PERSISTENT),
-                        *((tensors["_peer_plan"],) if "_peer_plan" in tensors else ()),
-                    )
-                    event = EventOverlap._from_resources(EventHandle(), retained)
+                    if use_fast:
+                        summary = native.notify_fast(
+                            runtime.native,
+                            topk_idx.data_ptr(),
+                            ptrs_tuple,
+                            tokens,
+                            topk,
+                            num_experts,
+                            runtime.stream.npu_stream,
+                            chunk_tokens,
+                            notify_cores,
+                            rank_dedup,
+                            True,
+                        )
+                        count_list = summary[:local_experts]
+                        rows = summary[local_experts : local_experts + runtime.world_size]
+                        gathered = summary[local_experts + runtime.world_size :]
+                        topk_outside = None if copy_handle else topk_idx
+                        result = EPHandle._fast_notify(
+                            num_experts,
+                            capacity,
+                            notify_cores,
+                            topk_outside,
+                            rows[runtime.rank],
+                            count_list,
+                            pers_vspecs,
+                            max(1, max(rows)),
+                            max(1, max(gathered)),
+                            runtime.rank,
+                            runtime.world_size,
+                            tokens,
+                            topk,
+                            hidden,
+                            chunk_tokens,
+                            rank_dedup,
+                            self._handle_token,
+                            pers_slab,
+                            pers_base,
+                            dispatch_ptrs,
+                            combine_ptrs,
+                        )
+                        retained = (pers_slab,) if copy_handle else (topk_idx, pers_slab)
+                    else:
+                        if routing_diagnostics is not None:
+                            tensors["kernel_timing"] = True
+                        notify_ms, prepare_ms = native.notify(
+                            runtime.native,
+                            indices,
+                            tensors,
+                            tokens,
+                            topk,
+                            num_experts,
+                            runtime.stream.npu_stream,
+                            chunk_tokens,
+                            num_cores=notify_cores,
+                            rank_dedup=rank_dedup,
+                        )
+                        if routing_diagnostics is not None:
+                            routing_diagnostics["notify_device_ms"] = notify_ms
+                            routing_diagnostics["prepare_device_ms"] = prepare_ms
+                            routing_diagnostics["plan_in_notify"] = not runtime.combine_only
+                            routing_diagnostics["plan_in_notify_kernel"] = True
+                        tensors.pop("kernel_timing", None)
+                        with torch.inference_mode(False), torch.no_grad():
+                            counts = tensors["expert_totals"][begin : begin + local_experts].clone()
+                            prefix = counts.cumsum(0, dtype=torch.int32)
+                            summary = torch.cat((counts, tensors["rank_rows"], tensors["gather_rows"])).cpu().tolist()
+                        count_list = summary[:local_experts]
+                        rows = summary[local_experts : local_experts + runtime.world_size]
+                        gathered = summary[local_experts + runtime.world_size :]
+                        # Keep the allocation alive through this contiguous view.
+                        # Padding is unwritten; only actual expanded rows are valid.
+                        with torch.inference_mode(False), torch.no_grad():
+                            tensors["weight_return_meta"] = tensors["weight_return_meta"][: rows[runtime.rank]]
+                        # num_recv_tokens (deduplicated layout) is unavailable; expanded count is exact.
+                        result = EPHandle(
+                            True,
+                            num_experts,
+                            1,
+                            capacity,
+                            notify_cores,
+                            indices,
+                            None,
+                            rows[runtime.rank],
+                            count_list,
+                            None,
+                            prefix,
+                            counts,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                        for name in _PERSISTENT:
+                            setattr(result, name, tensors[name])
+                        if "_peer_plan" in tensors:
+                            result._peer_plan = tensors["_peer_plan"]
+                        result.address_stride = max(1, max(rows))
+                        result._gather_stride = max(1, max(gathered))
+                        result.rank, result.world_size = runtime.rank, runtime.world_size
+                        result.num_tokens, result.num_topk = tokens, topk
+                        result.hidden = hidden
+                        result.chunk_tokens = chunk_tokens
+                        result._rank_return_plan = rank_dedup
+                        result._buffer_token = self._handle_token
+                        result.trace = None
+                        retained = (
+                            indices,
+                            counts,
+                            prefix,
+                            *(tensors[name] for name in _PERSISTENT),
+                            *((tensors["_peer_plan"],) if "_peer_plan" in tensors else ()),
+                        )
+                    if need_ev:
+                        event = EventOverlap._from_resources(
+                            EventHandle(), retained, producer_tensors=() if use_fast else None
+                        )
+                    else:
+                        event = None
+                finally:
+                    if _ctx_cm is not None:
+                        _ctx_cm.__exit__(None, None, None)
                 if not async_with_compute:
                     event.current_stream_wait(release_handle=True)
                 runtime.notify_inflight = None
