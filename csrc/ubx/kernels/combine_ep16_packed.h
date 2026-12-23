@@ -5,7 +5,10 @@
 
 namespace UbxCombine::Ep16::Packed {
 inline constexpr uint32_t encodedCountOffset = 512U - sizeof(uint32_t);
-constexpr uint32_t minFrames = Row::minFrames, rawFrames = Row::rawFrames;
+constexpr uint32_t rawFrames = Row::rawFrames;
+// At H3840 the 11-frame prefix leaves only 196 bytes for literals.
+constexpr uint32_t minFrames = EP16_HIDDEN == 3840 ? 12U : Row::minFrames;
+static_assert(minFrames >= Row::minFrames && minFrames <= rawFrames);
 constexpr uint32_t rawStride = Layout::maxTile * 2U;
 constexpr uint32_t nicRow = Layout::mailboxBlocks + 1U;
 // A pair of 32-bit words at byte 504 in each 512-byte frame.
@@ -52,6 +55,7 @@ __simd_vf__ inline void EncodeRow(__ubuf__ uint8_t* raw, __ubuf__ uint8_t* packe
         const auto misses = reinterpret_cast<__ubuf__ uint32_t*>(packet)[WaveCodec::body / 4U - 1U];
         const uint32_t candidate = (WaveCodec::body + misses + 503U) / 504U;
         if (candidate < rawFrames) frames = candidate;
+        if constexpr (minFrames > Row::minFrames) frames = frames < minFrames ? minFrames : frames;
     }
     if (frames == rawFrames) {
         const auto bytes = asc_create_mask_b8(PAT_ALL);
