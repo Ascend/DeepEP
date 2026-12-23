@@ -20,6 +20,10 @@ SYMBOLS = (
     "_ZNK19SanitizerLaunchInit13BlockHeadsH2DEPh",
     "_ZN19SanitizerLaunchInit7ProcessEv",
 )
+RESPONSE_SYMBOLS = (
+    "_ZN14InteractHelper8InteractINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE20KernelRecordResponseLj600EEEb10PacketTypeRKT_RT0_",
+    "_ZNK12LocalProcess4WaitERNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEj",
+)
 
 
 def sha(path):
@@ -142,6 +146,47 @@ def controls(build, shim, fixture, driver):
     return results
 
 
+def response_controls(build, shim, fixture, driver):
+    base = dict(os.environ, LD_PRELOAD=str(shim), EP16_RECORD_GATE_ENABLE="1")
+    checked = []
+    with (build / "response-controls.log").open("w") as log:
+        for name, packet, size, changes, marker in (
+            ("delayed_response", "1001", "23", {}, True),
+            ("binary_large_response", "1001", "65536", {}, True),
+            (
+                "deadline",
+                "1001",
+                "23",
+                {"EP16_RECORD_RESPONSE_TIMEOUT": "1", "FIXTURE_RESPONSE_NEVER": "1", "FIXTURE_EXPECT_FAILURE": "1"},
+                True,
+            ),
+            ("disabled", "1001", "23", {"EP16_RECORD_GATE_ENABLE": "0", "FIXTURE_EXPECT_FAILURE": "1"}, False),
+            ("other_packet", "1002", "23", {"FIXTURE_EXPECT_FAILURE": "1"}, False),
+            ("other_wait_timeout", "1001", "23", {"FIXTURE_WAIT_TIMEOUT": "30", "FIXTURE_EXPECT_FAILURE": "1"}, False),
+        ):
+            result = subprocess.run(
+                [str(driver), "response", str(fixture), packet, size],
+                env=dict(base, **changes),
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            log.write(result.stdout + result.stderr)
+            log.flush()
+            elapsed = re.search(r"elapsed_ms=([0-9.]+)", result.stdout)
+            if result.returncode or not elapsed:
+                raise RuntimeError(f"Native response delegation failed: {name}")
+            if ("[EP16 RECORD RESPONSE]" in result.stderr) != marker:
+                raise RuntimeError(f"Unexpected response override scope: {name}")
+            ms = float(elapsed[1])
+            if name == "deadline" and not 1000 <= ms < 2500:
+                raise RuntimeError("The response deadline must measure elapsed time")
+            if name in ("delayed_response", "binary_large_response") and ms < 40:
+                raise RuntimeError("The response must not complete before its actual delivery")
+            checked.append(dict(name=name, passed=True, elapsed_ms=ms))
+    return checked
+
+
 def build(tool_root, output):
     tool_root, output = (Path(path).resolve() for path in (tool_root, output))
     if platform.system() != "Linux" or platform.machine() != "x86_64":
@@ -159,7 +204,7 @@ def build(tool_root, output):
     if compiler is None:
         raise RuntimeError("Install the host g++ compiler before building this tool copy")
     symbols = subprocess.check_output(["nm", "-D", "--defined-only", str(injection)], text=True)
-    if not all(symbol in symbols for symbol in SYMBOLS):
+    if not all(symbol in symbols for symbol in SYMBOLS + RESPONSE_SYMBOLS):
         raise ValueError("The native Init/Process/header ABI is not exported")
     init_assembly = subprocess.check_output(
         ["objdump", "-d", "--disassemble=__sanitizer_init", str(injection)], text=True
@@ -169,10 +214,16 @@ def build(tool_root, output):
     )
     if f"<{SYMBOLS[0]}@plt>" not in init_assembly or f"<{SYMBOLS[1]}@plt>" not in process_assembly:
         raise ValueError("The native ABI calls must remain interposable PLT calls")
+    response_assembly = subprocess.check_output(
+        ["objdump", "-d", f"--disassemble={RESPONSE_SYMBOLS[0]}", str(injection)], text=True
+    )
+    if f"<{RESPONSE_SYMBOLS[1]}@plt>" not in response_assembly:
+        raise ValueError("The native response Wait must remain an interposable PLT call")
     original = hashes(tool_root)
     output.mkdir(parents=True)
     (output / "native-init-plt.asm").write_text(init_assembly)
     (output / "native-process-plt.asm").write_text(process_assembly)
+    (output / "native-response-wait-plt.asm").write_text(response_assembly)
     shim = output / "libep16_recordgate.so"
     fixture = output / "libmssanitizer_injection.so"
     driver = output / "recordgate_driver"
@@ -186,10 +237,11 @@ def build(tool_root, output):
         for command in commands:
             subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
     fixture_assembly = subprocess.check_output(["objdump", "-d", str(fixture)], text=True)
-    if not all(f"<{symbol}@plt>" in fixture_assembly for symbol in SYMBOLS[:2]):
-        raise RuntimeError("CPU fixture must exercise both native PLT entry points")
+    if not all(f"<{symbol}@plt>" in fixture_assembly for symbol in SYMBOLS[:2] + RESPONSE_SYMBOLS):
+        raise RuntimeError("CPU fixture must exercise all four native PLT entry points")
     (output / "fixture-plt.asm").write_text(fixture_assembly)
     checked = controls(output, shim, fixture, driver)
+    checked_response = response_controls(output, shim, fixture, driver)
     target = output / "mssanitizer"
     shutil.copytree(tool_root, target, symlinks=False)
     shutil.copyfile(shim, target / "lib64/libep16_recordgate.so")
@@ -205,6 +257,7 @@ def build(tool_root, output):
         raise RuntimeError("Every input tool library must remain unchanged")
     identity = dict(
         controls=checked,
+        response_controls=checked_response,
         native_libraries_unchanged=True,
         added_files=["lib64/libep16_recordgate.so"],
         changed_files=["bin/mssanitizer"],

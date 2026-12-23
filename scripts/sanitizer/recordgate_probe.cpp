@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fcntl.h>
 #include <string>
+#include <cstdint>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -18,6 +19,7 @@ namespace {
 thread_local const void* last_self = nullptr;
 thread_local unsigned long last_dim = 0;
 std::atomic<unsigned> next_epoch{0};
+thread_local bool kernel_response_wait = false;
 
 bool enabled()
 {
@@ -151,4 +153,51 @@ extern "C" bool probe_headers(const void* self, unsigned char* memory)
         barrier(epoch);
     }
     return success;
+}
+
+extern "C" bool probe_interact(uint32_t, const std::string&, void*) asm(
+    "_ZN14InteractHelper8InteractINSt7__cxx1112basic_stringIcSt11char_"
+    "traitsIcESaIcEEE20KernelRecordResponseLj600EEEb10PacketTypeRKT_RT0_");
+extern "C" bool probe_interact(uint32_t packet, const std::string& record, void* response)
+{
+    using Function = bool (*)(uint32_t, const std::string&, void*);
+    static Function delegate = original<Function>(
+        "_ZN14InteractHelper8InteractINSt7__cxx1112basic_stringIcSt11char_"
+        "traitsIcESaIcEEE20KernelRecordResponseLj600EEEb10PacketTypeRKT_RT0_");
+    struct Scope {
+        bool previous;
+        ~Scope()
+        {
+            kernel_response_wait = previous;
+        }
+    } scope{kernel_response_wait};
+    kernel_response_wait = enabled() && packet == 1001;
+    return delegate(packet, record, response);
+}
+
+extern "C" long probe_wait(const void*, std::string&, unsigned) asm(
+    "_ZNK12LocalProcess4WaitERNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEj");
+extern "C" long probe_wait(const void* self, std::string& response, unsigned timeout)
+{
+    using Function = long (*)(const void*, std::string&, unsigned);
+    static Function delegate =
+        original<Function>("_ZNK12LocalProcess4WaitERNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEj");
+    if (!kernel_response_wait || timeout != 600) return delegate(self, response, timeout);
+    unsigned seconds = timeout;
+    if (getenv("EP16_RECORD_RESPONSE_TIMEOUT")) seconds = number("EP16_RECORD_RESPONSE_TIMEOUT", 1, 600);
+    const long long start = now_ns(), deadline = start + static_cast<long long>(seconds) * 1000000000LL;
+    unsigned attempts = 0;
+    long bytes;
+    do {
+        // The pinned Wait counts empty reads. Retry its exact implementation
+        // until the requested elapsed deadline, preserving every positive result.
+        bytes = delegate(self, response, 1);
+        ++attempts;
+        if (bytes > 0 || now_ns() >= deadline) break;
+        timespec delay{0, 1000000};
+        nanosleep(&delay, nullptr);
+    } while (true);
+    dprintf(STDERR_FILENO, "[EP16 RECORD RESPONSE] rank=%s timeout_seconds=%u elapsed_ns=%lld attempts=%u bytes=%ld\n",
+            getenv("RANK") ? getenv("RANK") : "missing", seconds, now_ns() - start, attempts, bytes);
+    return bytes;
 }
