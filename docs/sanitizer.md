@@ -158,6 +158,30 @@ preload 之前；探针只在显式启用时调整该次 LD_PRELOAD，使两个�
 构建另执行 6 项 CPU 对照，覆盖延迟响应、包含零字节的大响应、实际截止时间、
 关闭开关、其它 packet 和其它等待参数，并验证交互作用域不会泄漏。
 
+### SIMT 记录偏移
+
+H4096/M512 的原生工具 core 显示，第二个 SIMT 记录头提前 64 字节，
+覆盖第一段记录尾部。解析器随后将数据字段当作记录数，申请约 25.5 PB 内存，
+抛出 `std::bad_alloc`，其它 rank 才出现通信超时。
+
+`scripts/build_mssanitizer_simt_cursor.py` 在隔离副本中替换原
+`__sanitizer_report_simt_end`：一次写入内使用局部偏移，完成后写回 GM。
+构建先确认指定源码编出的原函数与实际工具逐字节一致，再核对候选入口、
+其它 309 个函数和原有指令字节。只更新现有 `.dav-c310-vec` 预留区，
+其它工具文件和业务 kernel 保持。构建身份和编译日志保存到输出目录；
+设备通过仍须完整检查、全部 rank 精度及零丢记录。
+
+```bash
+python scripts/build_mssanitizer_simt_cursor.py \
+  --source /tmp/ep16-mssanitizer-installed-source \
+  --tool-root /tmp/mssanitizer-recordgate-fixed/mssanitizer \
+  --output /tmp/mssanitizer-simt-cursor-fixed \
+  --compiler /usr/local/Ascend/cann-9.2.T101/bin/bisheng
+```
+
+将新副本的 `mssanitizer/bin` 加入测试 PATH，沿用记录头门禁环境变量。
+该修复保留原解析器和全部 GM 记录；不能通过跳过错位记录来计入覆盖。
+
 ## 实验结果
 
 每个 rank 保存实际工具及检测库 SHA256、工具日志和 worker 完成标记。
