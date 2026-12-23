@@ -138,11 +138,11 @@ void check() {
     constexpr uint64_t aligned_scales = deep_ep::math::align<uint64_t>(scale_bytes, 32U);
     constexpr uint64_t valid = H + aligned_scales + 64U;
     constexpr uint64_t tail = valid % 512U;
-    constexpr uint64_t rounded = valid - tail + (tail == 0U ? 0U : (tail <= 128U ? 128U : 512U));
     constexpr uint64_t tail_saved = valid / 512U > 4U ? valid / 512U - 4U : 0U;
     constexpr uint64_t tail_gap = (512U - tail - 4U) / 4U;
     constexpr uint64_t minimum = valid + 4U * (tail_saved + uint64_t(tail_saved > tail_gap)) + 8U;
-    constexpr uint64_t wire = deep_ep::math::max(rounded, deep_ep::math::align<uint64_t>(minimum, 32U));
+    // Each token begins an independently submitted SGE/MTE request.
+    constexpr uint64_t wire = deep_ep::math::align<uint64_t>(minimum, 512U);
     static_assert(L::kTokenValidBytes == valid && L::kTokenWireBytes == wire);
     static_assert(L::kTokenGmStride == deep_ep::math::align<uint64_t>(L::kTokenWireBytes, 512U));
     static_assert(L::kTokenUbStride == L::kTokenWireBytes);
@@ -193,7 +193,7 @@ void check() {
     for (unsigned i = 0; i < sizeof(storage.count_frame); ++i) assert(count_frame[i] == 0x5a);
     if constexpr (H == 4096U && M == 512U && E == 640U && K == 8U &&
                   Mode == deep_ep::layout::InputMode::SharedSmoothInt8)
-            static_assert(sizeof(UB) == 179968U);
+            static_assert(sizeof(UB) == 192256U);
     alignas(256) uint8_t sampled_storage[8][L::kSampleStride];
     deep_ep::layout::UbTokenBuffer<L> tokens(storage.workspace.sender.tokens[0], 1U, 8U);
     for (unsigned slot = 0; slot < 8; ++slot) {

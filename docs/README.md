@@ -17,6 +17,7 @@ Modified by Joyce_An 2026
 | 了解 MegaMoE 融合计算流程 | [MegaMoE](../experiments/megamoe/README.md) |
 | 定位 Python、Host、Device 调用链 | [架构说明](architecture.md) |
 | 运行 CPU 检查和 NPU 系统测试 | [测试入口](../tests/README.md) |
+| 对 EP16 Dispatch 运行四种 Sanitizer 检查 | [Sanitizer 说明](sanitizer.md) |
 | 理解各测试的精度判据和 Golden | [精度说明](precision.md) |
 | 测量 kernel 耗时、解释统计和带宽 | [性能说明](performance.md) |
 | 规划 benchmark 负载、读取通用结果格式 | [benchmark 工具](../benchmarks/README.md)、[结果格式](../benchmarks/results/README.md) |

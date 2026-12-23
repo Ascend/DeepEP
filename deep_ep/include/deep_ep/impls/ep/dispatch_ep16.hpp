@@ -2283,19 +2283,10 @@ __aicore__ inline void run_ep16_dispatch(__gm__ uint8_t* x, __gm__ uint8_t* expe
     *phase_address = phase == UINT32_MAX ? 1U : phase + 1U;
     __asc_aicore::asc_dcci_single(phase_address);
 
-    if (core_idx == kSenderCount && (phase == 0U || epoch == 0U)) {
-        for (uint32_t token = 0U; token < kEp16MaxTokens; ++token) {
-            auto* ready = reinterpret_cast<__gm__ uint32_t*>(local + kEp16MirrorReadyOffset +
-                                                             uint64_t(token) * kEp16MirrorReadyStride);
-            *ready = ~epoch;
-            __asc_aicore::asc_dcci_single(ready);
-        }
-        asc_sync_data_barrier(mem_dsb_t::DSB_DDR);
-    }
-
+    // Session zeros the workspace and epochs are always nonzero. Each Relay
+    // shard owns its readiness rows, including their first publication.
     ep16_prepack_all<L>(x, expert_ids, input_scales, reinterpret_cast<__gm__ uint8_t*>(local), rank, core_idx, mem,
                         num_tokens, epoch);
-    if (phase == 0U || epoch == 0U) AscendC::SyncAll<true>();
     WorkspaceCleanup<L> cleanup(reinterpret_cast<__gm__ uint8_t*>(local), retired, core_idx, ub);
     if (is_sender(core_idx)) {
         ep16_send_prepacked<L>(expert_ids, peer_bases, rank, core_idx, mem, num_tokens, epoch, &ub->workspace.sender,
