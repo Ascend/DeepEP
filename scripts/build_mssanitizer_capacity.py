@@ -15,7 +15,7 @@ import struct
 
 LIBRARY_SHA256 = "5f00d6943db9a49c7d634999c4724e2a1d076fa688a1e57836c596f364f5f550"
 ORIGINAL_LIMIT_MB = 24 * 1024
-LIMIT_MB = 48 * 1024
+LIMIT_MB = 96 * 1024
 # SanitizerLaunchInit::AssignGlobalHead(), installed x86_64 library.
 COMPARE_ADDRESS = 0x208FDB
 DIAGNOSTIC_ADDRESS = 0x209822
@@ -47,8 +47,12 @@ def repair(data):
     if sha(data) != LIBRARY_SHA256:
         raise ValueError("Injection library differs from the validated build; use its matching official tool")
     patches = [
-        (COMPARE_ADDRESS, bytes.fromhex("48 81 fe 00 60 00 00"), bytes.fromhex("48 81 fe 00 c0 00 00")),
-        (DIAGNOSTIC_ADDRESS, bytes.fromhex("68 00 60 00 00"), bytes.fromhex("68 00 c0 00 00")),
+        (
+            COMPARE_ADDRESS,
+            bytes.fromhex("48 81 fe 00 60 00 00"),
+            bytes.fromhex("48 81 fe") + struct.pack("<I", LIMIT_MB),
+        ),
+        (DIAGNOSTIC_ADDRESS, bytes.fromhex("68 00 60 00 00"), bytes.fromhex("68") + struct.pack("<I", LIMIT_MB)),
     ]
     per_block = file_offset(data, PER_BLOCK_ADDRESS, 6)
     if data[per_block : per_block + 6] != bytes.fromhex("48 3d ff 1f 00 00"):
@@ -62,8 +66,8 @@ def repair(data):
         result[offset : offset + len(old)] = new
         allowed.update(offset + i for i, (left, right) in enumerate(zip(old, new)) if left != right)
     changed = {i for i, (left, right) in enumerate(zip(data, result)) if left != right}
-    if len(result) != len(data) or changed != allowed or len(changed) != 2:
-        raise RuntimeError("Only the two capacity constant bytes may change")
+    if len(result) != len(data) or changed != allowed or len(changed) != 4:
+        raise RuntimeError("Only the four bytes in the two capacity constants may change")
     return bytes(result), sorted(changed)
 
 
@@ -97,6 +101,7 @@ def guard_controls(original, candidate):
         (147, 24696, 0, 1),
         (224, 37632, 0, 1),
         (256, 43008, 0, 1),
+        (512, 86016, 0, 1),
         (1, ORIGINAL_LIMIT_MB, 1, 1),
         (1, LIMIT_MB, 0, 1),
         (1, LIMIT_MB + 1, 0, 0),

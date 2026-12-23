@@ -102,7 +102,7 @@ export PATH="/tmp/mssanitizer-racecheck-fixed/mssanitizer/bin:$PATH"
 原事件流及向量时钟保留，结果索引恢复后由原工具报告。系统安装和原检测库
 不修改；不支持的库或 ABI 会拒绝构建。该优化不屏蔽 Count/packet 的 GM 告警。
 
-需要每核 256 MB 时，可在上述隔离副本上调整精确版本的记录总量限制：
+需要更大的单核记录缓存时，可在上述隔离副本上调整精确版本的记录总量限制：
 
 ```bash
 python scripts/build_mssanitizer_capacity.py \
@@ -111,10 +111,11 @@ python scripts/build_mssanitizer_capacity.py \
 export PATH="/tmp/mssanitizer-capacity-fixed/mssanitizer/bin:$PATH"
 ```
 
-脚本要求 Linux x86_64，核对注入库 SHA256，仅将总量比较和对应诊断的两个常量字节
-从 24 GiB 改为 48 GiB；记录槽编号、SIMD/SIMT 布局、单核 1..8192 MB 限制、
-工具检测逻辑及其余库保持原样。十一项 CPU 对照执行原库和候选库的实际比较指令，
-包含总量边界及非法单核缓存。56 AIV 的 256 MB 记录区仍为 42 GiB/设备；
+脚本要求 Linux x86_64，核对注入库 SHA256，仅将总量比较和对应诊断的两个常量
+从 24 GiB 改为 96 GiB，共改变四个字节；记录槽编号、SIMD/SIMT 布局、
+单核 1..8192 MB 限制、工具检测逻辑及其余库保持原样。
+十二项 CPU 对照执行原库和候选库的实际比较指令，包含总量边界及非法单核缓存。
+56 AIV 的 512 MB 记录区为 84 GiB/设备；
 运行前应确认设备空闲、HBM 足够容纳记录区和应用 buffer，Host 有足够可用内存。
 初始化错误、丢记录及分析未完成仍不计覆盖。完整设备验证结果随运行产物保存。
 
