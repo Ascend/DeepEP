@@ -9,6 +9,8 @@
 #include <string>
 
 #include <acl/acl.h>
+#include <deep_jit/utils/filesystem.hpp>
+#include <deep_jit/utils/uuid.hpp>
 #include <deep_ep/common/compiled.hpp>
 #include <deep_ep/common/exception.hpp>
 #include <deep_ep/layout/ep/dispatch_ep16.hpp>
@@ -90,12 +92,11 @@ static void launch_dispatch(void* x, void* expert_ids, void* expert_scales, void
                             void* source_mask_out, void* source_weights_out, void* input_scales, void* peer_ptrs,
                             void* rdma_remote_base, void* rdma_stage_base, void* profile_out, const int& rank_idx,
                             const int& num_tokens, const int& physical_ranks_per_host, const int& backend,
-                            const int& stage_block_num, const int64_t& peer_mem_bytes,
-                            const int& num_ranks, const int& num_max_tokens_per_rank, const int& num_hidden_bytes,
-                            const int& num_topk, const int& num_experts, const int& num_vec_cores,
-                            const int& num_ub_bytes, const int& num_ranks_per_group, const bool& prequantized,
-                            const bool& smooth_int8, const bool& dedup, const bool& rdma,
-                            void* stream)
+                            const int& stage_block_num, const int64_t& peer_mem_bytes, const int& num_ranks,
+                            const int& num_max_tokens_per_rank, const int& num_hidden_bytes, const int& num_topk,
+                            const int& num_experts, const int& num_vec_cores, const int& num_ub_bytes,
+                            const int& num_ranks_per_group, const bool& prequantized, const bool& smooth_int8,
+                            const bool& dedup, const bool& rdma, void* stream)
 {
     EP_HOST_ASSERT(num_vec_cores > 0 && num_max_tokens_per_rank > 0);
     EP_HOST_ASSERT(num_hidden_bytes > 0 && num_experts > 0 && num_topk > 0);
@@ -152,10 +153,29 @@ static void __instantiate_kernel() {{
         // 仅设备特化解析单文件 EP16 实现；hidden/capacity 由模板实参传入。
         options.extra_bisheng_flags.emplace_back("-DDEEPEP_EP16_DISPATCH=1");
     }
-    // Every EP16 Dispatch uses the Pair8 handle ABI, independently of H/K.
-    if (rdma && num_ranks == 16)
-        source += std::format("\nstatic_assert(deep_ep::kPair8HandleTag == {}U);\n", kPair8HandleTag);
-    const auto kernel = jit->compile("dispatch", source, options);
+    const auto kernel = [&] {
+        const char* sanitizer = std::getenv("DEEPEP_JIT_SANITIZER");
+        if (sanitizer == nullptr || std::string(sanitizer) != "1") return jit->compile("dispatch", source, options);
+        const auto effective = jit->default_compiler_options.override_with(options);
+        const auto key = jit->cache_key(source, effective);
+        return jit->mem_cache.get_or_create(key, [&] {
+            const auto directory = jit->compile_without_load("dispatch", source, options);
+            // The ACL file-load hook needs the companion kernel metadata.
+            // Publish atomically: all torchrun ranks may share this disk cache.
+            const deep_jit::json metadata = deep_jit::json::object_t{
+                {"magic", "RT_DEV_BINARY_MAGIC_ELF_AIVEC"},
+                {"coreType", "VectorCore"},
+                {"kernelName", "dispatch_jit"},
+                {"binFileName", "kernel"},
+                {"binFileSuffix", ".o"},
+                {"blockDim", num_vec_cores},
+            };
+            const auto temporary = directory / ("kernel." + deep_jit::get_uuid() + ".json");
+            deep_jit::write_file_sync(temporary, metadata.dump());
+            std::filesystem::rename(temporary, directory / "kernel.json");
+            return deep_jit::Ascend::load(directory, jit->env);
+        });
+    }();
 
     // Launch. One explicit parameter per kernel argument.
     deep_jit::ascend::LaunchOptions launch_options;

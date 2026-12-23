@@ -27,13 +27,15 @@
 // Completion is tracked by the caller's existing MTE3 events before UB reuse.
 // No SHMEM global barrier is inserted into per-rank, uneven packet loops.
 #include <device/gm2gm/engine/shmem_device_mte.h>
+#include <device/gm2gm/engine/shmem_device_udma.h>
 #include <device/ub2gm/engine/shmem_device_mte.h>
 
 namespace deep_ep {
 namespace PacketReceiveLayout = DispatchDedup::PacketReceiveLayout;
 using comm::TransportView;
 // Each core owns one local 512B magic slot. Retire its 32B scratch before Counts uses UB0.
-__aicore__ inline uint32_t RotateDispatchServerDedupMagic(__gm__ uint8_t* local, uint32_t core) {
+__aicore__ inline uint32_t RotateDispatchServerDedupMagic(__gm__ uint8_t* local, uint32_t core)
+{
     auto* state = reinterpret_cast<__ubuf__ uint32_t*>(uint64_t(0U));
     auto* slot = local + uint64_t(core) * kEpServerDedupMagicStride;
     asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(state), reinterpret_cast<__gm__ uint8_t*>(slot), 1U, 32U,
@@ -51,34 +53,49 @@ __aicore__ inline uint32_t RotateDispatchServerDedupMagic(__gm__ uint8_t* local,
     return magic;
 }
 
-__aicore__ inline uint32_t RotateDispatchServerDedupMagic(const TransportView& view, uint32_t core) {
+__aicore__ inline uint32_t RotateDispatchServerDedupMagic(const TransportView& view, uint32_t core)
+{
     return RotateDispatchServerDedupMagic(view.local_ptr(), core);
 }
 
-__aicore__ inline uint32_t ServerDedupWireOffset(uint32_t logical) {
+__aicore__ inline uint32_t ServerDedupWireOffset(uint32_t logical)
+{
     return logical + logical / 480U * 32U;
 }
 class ServerDedupPacketTail {
 public:
     __aicore__ inline ServerDedupPacketTail(__ubuf__ uint8_t* wire, uint32_t header, uint32_t index)
         : header_(reinterpret_cast<__ubuf__ uint32_t*>(wire + header)),
-          index_(reinterpret_cast<__ubuf__ uint32_t*>(wire + index)) {}
-    __aicore__ inline __ubuf__ uint32_t* get_header_ptr() const { return header_; }
-    __aicore__ inline __ubuf__ uint32_t* get_read_index_ptr() const { return index_; }
-    __aicore__ inline __ubuf__ uint32_t* get_entry_ptr(uint32_t index) const { return index_ + (index + 1U) * 2U; }
+          index_(reinterpret_cast<__ubuf__ uint32_t*>(wire + index))
+    {
+    }
+    __aicore__ inline __ubuf__ uint32_t* get_header_ptr() const
+    {
+        return header_;
+    }
+    __aicore__ inline __ubuf__ uint32_t* get_read_index_ptr() const
+    {
+        return index_;
+    }
+    __aicore__ inline __ubuf__ uint32_t* get_entry_ptr(uint32_t index) const
+    {
+        return index_ + (index + 1U) * 2U;
+    }
 
 private:
     __ubuf__ uint32_t *header_, *index_;
 };
 __aicore__ inline void ReadServerDedupFlags(__gm__ uint8_t* slot, uint32_t blocks, __ubuf__ float* flags,
-                                            bool uncached = false) {
+                                            bool uncached = false)
+{
     asc_copy_gm2ub_align(
         reinterpret_cast<__ubuf__ uint8_t*>(flags), reinterpret_cast<__gm__ uint8_t*>(slot + 480U), blocks, 32U, 0U, 0U,
         false, (uncached ? asc_load_l2_cache_mode::NOTALLOC_CLEAN : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM), 512U,
         32U);
 }
 __aicore__ inline void WriteServerDedupPayloadRange(__gm__ uint8_t* output, __ubuf__ uint8_t* wire, uint32_t logical,
-                                                    uint32_t bytes) {
+                                                    uint32_t bytes)
+{
     uint32_t written = 0U;
     const uint32_t within = logical % 480U;
     if (within && bytes) {
@@ -106,7 +123,8 @@ __aicore__ inline void WriteServerDedupPayloadRange(__gm__ uint8_t* output, __ub
 }
 __aicore__ inline uint32_t BuildServerDedupMetadata(__ubuf__ uint32_t* type, __ubuf__ uint32_t* destination,
                                                     ServerDedupPacketTail tail, uint32_t slot, uint32_t capacity,
-                                                    uint32_t localExperts, uint32_t rank) {
+                                                    uint32_t localExperts, uint32_t rank)
+{
     auto* header = tail.get_header_ptr();
     const uint32_t role = header[3U];
     type[0] = role;
@@ -137,7 +155,8 @@ __aicore__ inline uint32_t BuildServerDedupMetadata(__ubuf__ uint32_t* type, __u
     }
     return role;
 }
-__aicore__ inline void PrepareServerDedupForward(ServerDedupPacketTail tail) {
+__aicore__ inline void PrepareServerDedupForward(ServerDedupPacketTail tail)
+{
     tail.get_header_ptr()[3U] = static_cast<uint32_t>(EpServerDedupTokenType::Terminal);
 }
 
@@ -150,7 +169,8 @@ public:
     // plus the two static capacity-sized tables from the receiver UB section.
     __aicore__ inline void build(__ubuf__ int32_t* prefix, uint32_t rank, uint32_t ranks, uint32_t experts, uint32_t bs,
                                  uint32_t receiver, __ubuf__ uint32_t* token_pos, __ubuf__ uint32_t* pending_idx,
-                                 uint32_t recv_cores) {
+                                 uint32_t recv_cores)
+    {
         token_pos_ = token_pos;
         pending_idx_ = pending_idx;
         const uint32_t total = static_cast<uint32_t>(prefix[experts - 1U]);
@@ -186,17 +206,36 @@ public:
         }
     }
 
-    __aicore__ inline uint32_t get_begin() const { return begin_; }
+    __aicore__ inline uint32_t get_begin() const
+    {
+        return begin_;
+    }
     // 本核拥有的全局行号步长；输出行 = get_begin() + j * get_stride()。
-    __aicore__ inline uint32_t get_stride() const { return stride_; }
-    __aicore__ inline uint32_t get_count() const { return count_; }
-    __aicore__ inline uint32_t get_pending_count() const { return pending_count_; }
-    __aicore__ inline uint32_t get_position(uint32_t j) const { return token_pos_[j]; }
-    __aicore__ inline uint32_t get_pending_index(uint32_t p) const { return pending_idx_[p]; }
+    __aicore__ inline uint32_t get_stride() const
+    {
+        return stride_;
+    }
+    __aicore__ inline uint32_t get_count() const
+    {
+        return count_;
+    }
+    __aicore__ inline uint32_t get_pending_count() const
+    {
+        return pending_count_;
+    }
+    __aicore__ inline uint32_t get_position(uint32_t j) const
+    {
+        return token_pos_[j];
+    }
+    __aicore__ inline uint32_t get_pending_index(uint32_t p) const
+    {
+        return pending_idx_[p];
+    }
 
     // Call only after every required write for get_pending_index(p) has been issued.
     // Recheck p after removal; output row and cleanup ownership still use j.
-    __aicore__ inline void remove_pending(uint32_t p) {
+    __aicore__ inline void remove_pending(uint32_t p)
+    {
         --pending_count_;
         pending_idx_[p] = pending_idx_[pending_count_];
     }
@@ -212,7 +251,8 @@ private:
  *          acc[data[i] - offset + 1] ++;
  */
 __simd_vf__ void histogram_accumulate_u16(__ubuf__ int32_t* data, __ubuf__ uint16_t* acc, const int num_i32_elems,
-                                          const int offset, const int num_bins) {
+                                          const int offset, const int num_bins)
+{
     static constexpr int kNumIdsPerVector = sizeof(vector_int32_t) / sizeof(int32_t);
     vector_bool mask_b16 = asc_create_mask_b16(PAT_ALL);
     vector_int32_t value_vec;
@@ -250,7 +290,8 @@ struct LlCountReadPlan {
 };
 __aicore__ __forceinline__ bool BuildCountReadPlan(uint32_t experts, uint32_t world, uint32_t countCores,
                                                    uint32_t destination, uint32_t first, uint32_t count,
-                                                   LlCountReadPlan& out, bool directRanks = false) {
+                                                   LlCountReadPlan& out, bool directRanks = false)
+{
     out.size = 0;
     out.expectedFlagSum = 0;
     if (world < 32U || world > 256U || experts < world || experts > 1024U || experts % world || !countCores ||
@@ -276,7 +317,8 @@ __aicore__ __forceinline__ bool BuildCountReadPlan(uint32_t experts, uint32_t wo
 // Source-major frames are strided across source ranks. Each expert row becomes
 // one DMA while the UB snapshot remains in the original expert-major order.
 __aicore__ inline void ReadCountFrames(__ubuf__ uint32_t* snapshot, __gm__ uint8_t* state, const LlCountReadPlan& plan,
-                                       bool body) {
+                                       bool body)
+{
     for (uint32_t i = 0; i < plan.size; ++i) {
         const auto& run = plan.runs[i];
         const uint64_t offset = body ? run.recordOffset : run.commitOffset;
@@ -288,14 +330,16 @@ __aicore__ inline void ReadCountFrames(__ubuf__ uint32_t* snapshot, __gm__ uint8
 struct LlCountAssignment {
     uint32_t first, end, remoteRank, alignedRecords, remoteRecords;
 };
-__aicore__ __forceinline__ uint32_t CountRemotePeer(uint32_t rank, uint32_t world, uint32_t task) {
+__aicore__ __forceinline__ uint32_t CountRemotePeer(uint32_t rank, uint32_t world, uint32_t task)
+{
     // Compact remote-rank enumeration skips this source's physical host.
     const uint32_t hostFirst = rank / kNumRanksPerHost * kNumRanksPerHost;
     return task < world - kNumRanksPerHost ? (task < hostFirst ? task : task + kNumRanksPerHost) : world;
 }
 __aicore__ __forceinline__ LlCountAssignment CountAssignment(uint32_t rank, uint32_t world, uint32_t experts,
                                                              uint32_t cores, uint32_t core, bool allCore,
-                                                             bool directRanks) {
+                                                             bool directRanks)
+{
     const uint32_t countCores = allCore ? cores : cores / 2U;
     uint32_t first = 0U, end = 0U;
     if (allCore || core >= cores / 2U) {
@@ -321,7 +365,8 @@ __aicore__ __forceinline__ LlCountAssignment CountAssignment(uint32_t rank, uint
 // A non-dedup core can own flat routes without owning a token-weight slice.
 // If total routes are fewer than sender cores, only the first routeCount cores
 // own routes; otherwise every sender owns at least one.
-__aicore__ __forceinline__ bool LlSenderHasWork(bool dedup, uint32_t tokenCount, uint32_t routeCount, uint32_t core) {
+__aicore__ __forceinline__ bool LlSenderHasWork(bool dedup, uint32_t tokenCount, uint32_t routeCount, uint32_t core)
+{
     return tokenCount != 0U || (!dedup && core < routeCount);
 }
 
@@ -335,7 +380,8 @@ class LlSenderInputReuse {
 
 public:
     template <class Operations>
-    __aicore__ __forceinline__ void prepare(uint32_t token, Operations& operations) {
+    __aicore__ __forceinline__ void prepare(uint32_t token, Operations& operations)
+    {
         if (valid_ && token == token_) {
             operations.wait_packed_read();
             return;
@@ -346,7 +392,8 @@ public:
         valid_ = true;
     }
     template <class Operations>
-    __aicore__ __forceinline__ void finish(Operations& operations) {
+    __aicore__ __forceinline__ void finish(Operations& operations)
+    {
         if (valid_) operations.release_input();
         valid_ = false;
     }
@@ -355,7 +402,8 @@ public:
 // Rotate an existing permutation; never change route ownership or destination.
 // For a scheduled entry ordinal<count. count==0 has no entries; handle it
 // defensively as well. Only one modulo is needed because ordinal+offset<2*count.
-__aicore__ __forceinline__ uint32_t LlSendStaggerOrdinal(uint32_t count, uint32_t phase, uint32_t ordinal) {
+__aicore__ __forceinline__ uint32_t LlSendStaggerOrdinal(uint32_t count, uint32_t phase, uint32_t ordinal)
+{
     if (count <= 1U) return 0U;
     const uint32_t index = ordinal + phase % count;
     return index < count ? index : index - count;
@@ -364,14 +412,16 @@ __aicore__ __forceinline__ uint32_t LlSendStaggerOrdinal(uint32_t count, uint32_
 // Only rotate the current token's first-hop tasks. Expert selection is owned
 // by the sender's topology policy; this function never changes that selection.
 __aicore__ __forceinline__ uint32_t LlFirstHopOrder(uint32_t count, uint32_t rankInGroup, uint32_t core, uint32_t token,
-                                                    uint32_t ordinal) {
+                                                    uint32_t ordinal)
+{
     return LlSendStaggerOrdinal(count, rankInGroup + core + token, ordinal);
 }
 
 // Each source card/core enters the existing target-group permutation at a
 // different point. Preserve the large-domain half-interleaving policy.
 __aicore__ __forceinline__ uint32_t LlDirectGroupOrder(uint32_t groups, uint32_t ownGroup, uint32_t rankInGroup,
-                                                       uint32_t core, uint32_t ordinal, bool remoteFirst = false) {
+                                                       uint32_t core, uint32_t ordinal, bool remoteFirst = false)
+{
     if (remoteFirst && groups > 1U) {
         // Post RDMA before local copies so a singleton remote DIRECT is not
         // delayed by a long local group. Rotate only the remote permutation.
@@ -397,12 +447,14 @@ class LlFullMeshFirstHop {
     uint32_t first_ = 0U;
 
 public:
-    __aicore__ __forceinline__ void Add(uint32_t destinationRank, uint32_t k) {
+    __aicore__ __forceinline__ void Add(uint32_t destinationRank, uint32_t k)
+    {
         const uint32_t shift = ((destinationRank & 15U) >> 2U) * 8U;
         counts_ += 1U << shift;
         if (((first_ >> shift) & 255U) == 0U) first_ |= (k + 1U) << shift;
     }
-    __aicore__ __forceinline__ uint32_t FirstK() const {
+    __aicore__ __forceinline__ uint32_t FirstK() const
+    {
         uint32_t bestCount = 0U, bestK = 32U;
         for (uint32_t group = 0U; group < 4U; ++group) {
             const uint32_t shift = group * 8U;
@@ -421,14 +473,15 @@ public:
 // Classify supplies a mask for exactly one target host. Select independently
 // for each mask; a single token-wide firstK is invalid with multiple hosts.
 // Masks are disjoint, so each grouped route is loaded at most once here.
-__aicore__ __forceinline__ uint32_t LlRelayMemberMask(uint32_t mask, uint32_t firstK) {
+__aicore__ __forceinline__ uint32_t LlRelayMemberMask(uint32_t mask, uint32_t firstK)
+{
     return mask & ~(1U << firstK);
 }
 
 using namespace count_ub;
 
-__simd_vf__ inline void count_init_records_vf(__ubuf__ uint32_t* records, uint32_t clear_words,
-                                              uint32_t ready_records) {
+__simd_vf__ inline void count_init_records_vf(__ubuf__ uint32_t* records, uint32_t clear_words, uint32_t ready_records)
+{
     const auto all = asc_create_mask_b32(PAT_ALL);
     vector_int32_t index = asc_arange(0), lane, sevens;
     asc_duplicate_scalar(sevens, int32_t(7), all);
@@ -449,7 +502,8 @@ __simd_vf__ inline void count_init_records_vf(__ubuf__ uint32_t* records, uint32
 
 template <bool Floating>
 __simd_vf__ inline void count_gather_sum_vf(__ubuf__ uint32_t* out, __ubuf__ uint32_t* records, uint32_t count,
-                                            int32_t word) {
+                                            int32_t word)
+{
     const auto all = asc_create_mask_b32(PAT_ALL);
     uint32_t one_word = 1U;
     const auto one = asc_update_mask_b32(one_word);
@@ -670,6 +724,7 @@ struct DispatchContext {
 // 仅 EP16 特化编译专用的协议实现和设备依赖。
 #ifdef DEEPEP_EP16_DISPATCH
 }  // namespace deep_ep
+
 #include <deep_ep/impls/ep/dispatch_ep16.hpp>
 namespace deep_ep {
 #endif
@@ -690,7 +745,8 @@ struct CountPhaseState {
 
 // 摘要：绑定本轮控制区，保存并调整 CTRL[60]，供整数位模式的 FP32 归约使用。
 template <class Layout>
-__aicore__ inline void count_stage_begin(DispatchContext& ctx, CountPhaseState& st) {
+__aicore__ inline void count_stage_begin(DispatchContext& ctx, CountPhaseState& st)
+{
     using layout_t = typename Layout::layout_t;
     ctx.retirement.Init(ctx.view);
     st.state_offset = ctx.window_offset + layout_t::kCountLayout.cntOffset;
@@ -707,7 +763,8 @@ __aicore__ inline void count_stage_begin(DispatchContext& ctx, CountPhaseState& 
 
 // 摘要：将连续区间均分到各核，余数优先分配给前面的核，返回半开区间及长度。
 __aicore__ inline void count_split_to_core(uint32_t total, uint32_t cores, uint32_t core, uint32_t& start,
-                                           uint32_t& end, uint32_t& count) {
+                                           uint32_t& end, uint32_t& count)
+{
     const uint32_t base = total / cores;
     const uint32_t remainder = total % cores;
     count = base + (core < remainder ? 1U : 0U);
@@ -720,7 +777,8 @@ __aicore__ inline void count_split_to_core(uint32_t total, uint32_t cores, uint3
 template <class Layout>
 __aicore__ inline void count_slots(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st,
                                    __ubuf__ uint32_t* records, uint32_t first, uint32_t bins, bool wire,
-                                   bool remoteTail) {
+                                   bool remoteTail)
+{
     constexpr uint32_t UB_ALIGN_DATA_COUNT = 8U;
     profile::DeviceProfile* const profile_ = ctx.profile;
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
@@ -796,7 +854,8 @@ __aicore__ inline void count_slots(DispatchContext& ctx, __ubuf__ Layout* ub, Co
     (void)st;
 }
 
-__aicore__ inline void count_pack_local_wire(DispatchContext& ctx, __ubuf__ uint32_t* records, uint32_t count) {
+__aicore__ inline void count_pack_local_wire(DispatchContext& ctx, __ubuf__ uint32_t* records, uint32_t count)
+{
     constexpr uint32_t UB_ALIGN_DATA_COUNT = 8U;
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
     profile::DeviceProfile* const profile_ = ctx.profile;
@@ -828,7 +887,8 @@ __aicore__ inline void count_pack_local_wire(DispatchContext& ctx, __ubuf__ uint
 // 摘要：将专家计数按目标 rank 分组，写到远端“本地专家 × 来源 rank”的 32B 记录槽。
 template <class Layout>
 __aicore__ inline void count_send_expert_range(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st,
-                                               uint32_t start, uint32_t end) {
+                                               uint32_t start, uint32_t end)
+{
     using layout_t = typename Layout::layout_t;
     constexpr uint32_t epWorldSize_ = Layout::kNumRanks;
     constexpr uint32_t rscvStatusNum_ = Layout::kNumExperts;
@@ -888,7 +948,8 @@ __aicore__ inline void count_send_expert_range(DispatchContext& ctx, __ubuf__ La
 
 // 摘要：统计完整原始路由的专家计数并异步发往专家所属 rank，同时保留仍被 MTE3 使用的记录 UB。
 template <class Layout>
-__aicore__ inline void count_send(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st) {
+__aicore__ inline void count_send(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st)
+{
     using layout_t = typename Layout::layout_t;
     constexpr uint32_t epWorldSize_ = Layout::kNumRanks;
     constexpr uint32_t rscvStatusNum_ = Layout::kNumExperts;
@@ -1046,7 +1107,8 @@ __aicore__ inline void count_send(DispatchContext& ctx, __ubuf__ Layout* ub, Cou
 
 // 摘要：清除本核已收取记录的 ready 标记，保留计数字段，为后续窗口复用做准备。
 template <class Layout>
-__aicore__ inline void count_clear_dispatch_status(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st) {
+__aicore__ inline void count_clear_dispatch_status(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st)
+{
     using layout_t = typename Layout::layout_t;
     constexpr uint32_t epWorldSize_ = Layout::kNumRanks;
     constexpr uint32_t rscvStatusNum_ = Layout::kNumExperts;
@@ -1101,7 +1163,8 @@ __aicore__ inline void count_gather_recv_sum(DispatchContext&, __ubuf__ Layout* 
 // 摘要：将本核片段总数和就绪标记写入本 rank 的紧凑记分板；空片段也必须发布。
 template <class Layout>
 __aicore__ inline void count_publish_recv_sum(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st,
-                                              uint32_t sumOfRecvCnt) {
+                                              uint32_t sumOfRecvCnt)
+{
     constexpr uint32_t UB_ALIGN = uint32_t(kNumUbAlignmentBytes);
     constexpr uint32_t UB_ALIGN_DATA_COUNT = 8U;
     using layout_t = typename Layout::layout_t;
@@ -1126,7 +1189,8 @@ __aicore__ inline void count_publish_recv_sum(DispatchContext& ctx, __ubuf__ Lay
 // 摘要：等待所有接收核总数就绪，求本核之前各片段之和；槽位回收在后续屏障后执行。
 template <class Layout>
 __aicore__ inline uint32_t count_get_cumsum(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st,
-                                            uint32_t newAivId) {
+                                            uint32_t newAivId)
+{
     using layout_t = typename Layout::layout_t;
     constexpr uint32_t UB_ALIGN = uint32_t(kNumUbAlignmentBytes);
     const uint32_t activeCumSumCores_ = st.active_cum_sum_cores;
@@ -1159,7 +1223,8 @@ __aicore__ inline uint32_t count_get_cumsum(DispatchContext& ctx, __ubuf__ Layou
 
 // 摘要：等待所有接收核的前缀写出标记到齐，并清除本核对应的标记行。
 template <class Layout>
-__aicore__ inline void count_wait_cumsum_flag(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st) {
+__aicore__ inline void count_wait_cumsum_flag(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st)
+{
     using layout_t = typename Layout::layout_t;
     constexpr uint32_t UB_ALIGN = uint32_t(kNumUbAlignmentBytes);
     constexpr uint32_t UB_ALIGN_DATA_COUNT = 8U;
@@ -1200,7 +1265,8 @@ __aicore__ inline void count_wait_cumsum_flag(DispatchContext& ctx, __ubuf__ Lay
 
 // 摘要：轮询本片所有来源计数的 ready 标记；到齐后提取计数、发布片段总数并清除 ready。
 template <class Layout>
-__aicore__ inline void count_wait_dispatch(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st) {
+__aicore__ inline void count_wait_dispatch(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st)
+{
     using layout_t = typename Layout::layout_t;
     constexpr uint32_t UB_ALIGN = uint32_t(kNumUbAlignmentBytes);
     constexpr uint32_t UB_ALIGN_DATA_COUNT = 8U;
@@ -1279,7 +1345,8 @@ __aicore__ inline void count_wait_dispatch(DispatchContext& ctx, __ubuf__ Layout
 }
 
 template <class Layout>
-__aicore__ inline void count_gather_recv_sum(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st) {
+__aicore__ inline void count_gather_recv_sum(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st)
+{
     const uint32_t recStatusNumPerCore_ = st.status_per_core;
     __ubuf__ uint32_t* const dense_ = ub->workspace.phases.count.dense;
     __ubuf__ uint32_t* const snapshot_ = ub->workspace.phases.count.snapshot;
@@ -1301,7 +1368,8 @@ __aicore__ inline void count_gather_recv_sum(DispatchContext& ctx, __ubuf__ Layo
 
 // 摘要：为本片局部前缀加上跨核偏移，写出 sendCountsOut 与共享前缀，再发布完成标记。
 template <class Layout>
-__aicore__ inline void count_complete_recv_prefix(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st) {
+__aicore__ inline void count_complete_recv_prefix(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st)
+{
     using layout_t = typename Layout::layout_t;
     constexpr uint32_t UB_ALIGN = uint32_t(kNumUbAlignmentBytes);
     constexpr uint32_t UB_ALIGN_DATA_COUNT = 8U;
@@ -1354,7 +1422,8 @@ __aicore__ inline void count_complete_recv_prefix(DispatchContext& ctx, __ubuf__
 
 // 摘要：将本 rank 的计数记录分给接收核，等待本片计数到齐并计算局部前缀与总数。
 template <class Layout>
-__aicore__ inline void count_recv(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st) {
+__aicore__ inline void count_recv(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st)
+{
     using layout_t = typename Layout::layout_t;
     constexpr uint32_t rscvStatusNum_ = Layout::kNumExperts;
     constexpr uint32_t aivUsedCumSum_ = uint32_t(layout_t::kNumRecvCores);
@@ -1380,7 +1449,8 @@ __aicore__ inline void count_recv(DispatchContext& ctx, __ubuf__ Layout* ub, Cou
 
 // 摘要：等待所有前缀片段就绪，仅首个接收核加载前缀并输出各专家计数。
 template <class Layout>
-__aicore__ inline void count_complete_cumsum(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st) {
+__aicore__ inline void count_complete_cumsum(DispatchContext& ctx, __ubuf__ Layout* ub, CountPhaseState& st)
+{
     using layout_t = typename Layout::layout_t;
     constexpr uint32_t rscvStatusNum_ = Layout::kNumExperts;
     constexpr uint32_t moeExpertNumPerRank_ = uint32_t(layout_t::kNumLocalExperts);
@@ -1419,7 +1489,8 @@ __aicore__ inline void count_complete_cumsum(DispatchContext& ctx, __ubuf__ Layo
 }
 
 // 摘要：等待本核全部流水收尾，并恢复初始化前的 CTRL[60] 设置。
-__aicore__ inline void count_finish(const CountPhaseState& st) {
+__aicore__ inline void count_finish(const CountPhaseState& st)
+{
     asc_sync_pipe(PIPE_ALL);
     asc_set_ctrl((uint64_t(asc_get_ctrl()) & ~(1ULL << 60U)) | st.original_overflow_mode);
 }
@@ -1450,18 +1521,21 @@ struct SenderInputOperations {
     SenderPhaseState& st;
     __aicore__ inline void load_input(uint32_t token);
     // The cache is read by V packing. Retire it before either input slot is reused.
-    __aicore__ inline void release_input() {
+    __aicore__ inline void release_input()
+    {
         asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID0);
         asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID0);
     }
-    __aicore__ inline void wait_packed_read() {
+    __aicore__ inline void wait_packed_read()
+    {
         asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
         asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
     }
 };
 
 template <class Layout>
-__aicore__ inline uint32_t sender_get_expert_count(__ubuf__ Layout* ub, uint32_t expert, uint32_t index) {
+__aicore__ inline uint32_t sender_get_expert_count(__ubuf__ Layout* ub, uint32_t expert, uint32_t index)
+{
     constexpr uint32_t k_ = Layout::kNumTopk;
     if (index < k_) return 0U;
     ub::RoutePrefixCount(ub->workspace.phases.sender.qdst, ub->workspace.routes, index, int32_t(expert));
@@ -1472,7 +1546,8 @@ __aicore__ inline uint32_t sender_get_expert_count(__ubuf__ Layout* ub, uint32_t
 
 template <class Layout, class XType>
 __aicore__ inline void sender_load_token_input(DispatchContext& ctx, __ubuf__ Layout* ub, SenderPhaseState& st,
-                                               uint32_t token) {
+                                               uint32_t token)
+{
     using layout_t = typename Layout::layout_t;
     constexpr uint32_t h_ = Layout::kNumHiddenElems;
     constexpr bool prequantized_ = Layout::kPrequantizedMode;
@@ -1504,14 +1579,16 @@ __aicore__ inline void sender_load_token_input(DispatchContext& ctx, __ubuf__ La
 }
 
 template <class Layout, class XType>
-__aicore__ inline void SenderInputOperations<Layout, XType>::load_input(uint32_t token) {
+__aicore__ inline void SenderInputOperations<Layout, XType>::load_input(uint32_t token)
+{
     sender_load_token_input<Layout, XType>(ctx, ub, st, token);
 }
 
 template <class Layout>
 __aicore__ inline void sender_fill_tail(DispatchContext& ctx, __ubuf__ Layout* ub, SenderPhaseState& st,
                                         __ubuf__ uint8_t* payload, uint32_t token, uint32_t firstK,
-                                        uint32_t destination, uint32_t mask) {
+                                        uint32_t destination, uint32_t mask)
+{
     using layout_t = typename Layout::layout_t;
     constexpr uint32_t k_ = Layout::kNumTopk;
     constexpr bool prequantized_ = Layout::kPrequantizedMode;
@@ -1570,7 +1647,8 @@ __aicore__ inline void sender_fill_tail(DispatchContext& ctx, __ubuf__ Layout* u
 }
 
 template <class Layout>
-__aicore__ inline uint32_t sender_first_hop(SenderPhaseState& st, __ubuf__ Layout* ub, uint32_t base, uint32_t mask) {
+__aicore__ inline uint32_t sender_first_hop(SenderPhaseState& st, __ubuf__ Layout* ub, uint32_t base, uint32_t mask)
+{
     using layout_t = typename Layout::layout_t;
     constexpr uint32_t k_ = Layout::kNumTopk;
     constexpr uint32_t localExperts_ = uint32_t(layout_t::kNumLocalExperts);
@@ -1586,7 +1664,8 @@ __aicore__ inline uint32_t sender_first_hop(SenderPhaseState& st, __ubuf__ Layou
 
 template <class Layout, class XType>
 __aicore__ inline void sender_send_packet(DispatchContext& ctx, __ubuf__ Layout* ub, SenderPhaseState& st,
-                                          uint32_t token, uint32_t firstK, uint32_t expert, uint32_t q, uint32_t mask) {
+                                          uint32_t token, uint32_t firstK, uint32_t expert, uint32_t q, uint32_t mask)
+{
     using layout_t = typename Layout::layout_t;
     constexpr uint32_t kMaxTokens = Layout::kNumMaxTokensPerRank;
     constexpr uint32_t Group = Layout::kNumRanksPerGroup;
@@ -1640,7 +1719,8 @@ __aicore__ inline void sender_send_packet(DispatchContext& ctx, __ubuf__ Layout*
 
 template <class Layout>
 __aicore__ inline void sender_classify(DispatchContext& ctx, __ubuf__ Layout* ub, SenderPhaseState& st, uint32_t token,
-                                       uint32_t& directMask, uint32_t& groups) {
+                                       uint32_t& directMask, uint32_t& groups)
+{
     using layout_t = typename Layout::layout_t;
     constexpr uint32_t k_ = Layout::kNumTopk;
     constexpr uint32_t Group = Layout::kNumRanksPerGroup;
@@ -1673,7 +1753,8 @@ __aicore__ inline void sender_classify(DispatchContext& ctx, __ubuf__ Layout* ub
 }
 
 template <class Layout, class XType>
-__aicore__ inline void sender_send_with_dedup(DispatchContext& ctx, __ubuf__ Layout* ub, SenderPhaseState& st) {
+__aicore__ inline void sender_send_with_dedup(DispatchContext& ctx, __ubuf__ Layout* ub, SenderPhaseState& st)
+{
     using layout_t = typename Layout::layout_t;
     constexpr uint32_t k_ = Layout::kNumTopk;
     constexpr uint32_t Group = Layout::kNumRanksPerGroup;
@@ -1739,7 +1820,8 @@ __aicore__ inline void sender_send_with_dedup(DispatchContext& ctx, __ubuf__ Lay
 }
 
 template <class Layout, class XType>
-__aicore__ inline void sender_send_without_dedup(DispatchContext& ctx, __ubuf__ Layout* ub, SenderPhaseState& st) {
+__aicore__ inline void sender_send_without_dedup(DispatchContext& ctx, __ubuf__ Layout* ub, SenderPhaseState& st)
+{
     using layout_t = typename Layout::layout_t;
     constexpr uint32_t sendCores_ = uint32_t(Layout::kNumVecCores / 2U);
     constexpr uint32_t k_ = Layout::kNumTopk;
@@ -1772,7 +1854,8 @@ __aicore__ inline void sender_send_without_dedup(DispatchContext& ctx, __ubuf__ 
 }
 
 template <class Layout, class XType>
-__aicore__ inline void send_stage(DispatchContext& ctx, __ubuf__ Layout* ub, SenderPhaseState& st) {
+__aicore__ inline void send_stage(DispatchContext& ctx, __ubuf__ Layout* ub, SenderPhaseState& st)
+{
     using layout_t = typename Layout::layout_t;
     constexpr uint32_t sendCores_ = uint32_t(Layout::kNumVecCores / 2U);
     constexpr uint32_t Group = Layout::kNumRanksPerGroup;
@@ -1882,7 +1965,8 @@ struct ReceiverProbeResult {
 
 template <class Layout>
 __aicore__ inline __gm__ uint8_t* receiver_slot(DispatchContext& ctx, __ubuf__ Layout* ub, ReceiverPhaseState& st,
-                                                uint32_t j) {
+                                                uint32_t j)
+{
     using layout_t = typename Layout::layout_t;
     constexpr EpServerDedupDataLayout data_ = layout_t::kData;
     return ctx.view.local_ptr() + ctx.window_offset + data_.dispatchOffset +
@@ -1891,7 +1975,8 @@ __aicore__ inline __gm__ uint8_t* receiver_slot(DispatchContext& ctx, __ubuf__ L
 
 template <class Layout>
 __aicore__ inline ReceiverProbeResult receiver_probe(DispatchContext& ctx, __ubuf__ Layout* ub, ReceiverPhaseState& st,
-                                                     uint32_t start, uint32_t count) {
+                                                     uint32_t start, uint32_t count)
+{
     using layout_t = typename Layout::layout_t;
     constexpr EpServerDedupDataLayout data_ = layout_t::kData;
     __ubuf__ float* const flags_ = ub->buffers.receiver.probe.flags;
@@ -1920,7 +2005,8 @@ __aicore__ inline ReceiverProbeResult receiver_probe(DispatchContext& ctx, __ubu
 
 template <class Layout>
 __aicore__ inline void receiver_issue_load(DispatchContext& ctx, __ubuf__ Layout* ub, ReceiverPhaseState& st,
-                                           uint32_t j, uint32_t lane, bool keepFlags) {
+                                           uint32_t j, uint32_t lane, bool keepFlags)
+{
     using layout_t = typename Layout::layout_t;
     constexpr uint32_t laneStride_ = uint32_t(Layout::kLaneStride);
     constexpr EpServerDedupDataLayout data_ = layout_t::kData;
@@ -1946,7 +2032,8 @@ __aicore__ inline void receiver_issue_load(DispatchContext& ctx, __ubuf__ Layout
 
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
 __aicore__ inline void receiver_record_ready(ReceiverPhaseState& st, uint32_t mask, uint32_t count,
-                                             __ubuf__ uint32_t* snapshot) {
+                                             __ubuf__ uint32_t* snapshot)
+{
     ++st.trace_batches;
     for (uint32_t i = 0; i < count; ++i)
         if (mask & (1U << i)) {
@@ -1964,7 +2051,8 @@ __aicore__ inline void receiver_record_ready(ReceiverPhaseState& st, uint32_t ma
 template <class Layout>
 __aicore__ inline void receiver_record_processed(DispatchContext& ctx, __ubuf__ Layout* ub, ReceiverPhaseState& st,
                                                  uint32_t j, __ubuf__ uint8_t* wire, uint32_t headerOffset,
-                                                 bool keepFlags) {
+                                                 bool keepFlags)
+{
     using layout_t = typename Layout::layout_t;
     constexpr EpServerDedupDataLayout data_ = layout_t::kData;
     if (st.trace_enabled) ++st.trace_processed;
@@ -1988,7 +2076,8 @@ __aicore__ inline void receiver_record_processed(DispatchContext& ctx, __ubuf__ 
 
 template <class Layout>
 __aicore__ inline void receiver_consume_loaded(DispatchContext& ctx, __ubuf__ Layout* ub, ReceiverPhaseState& st,
-                                               uint32_t j, uint32_t lane, bool keepFlags) {
+                                               uint32_t j, uint32_t lane, bool keepFlags)
+{
     using layout_t = typename Layout::layout_t;
     constexpr uint32_t k_ = Layout::kNumTopk;
     constexpr bool wireFp8_ = Layout::kPrequantizedMode;
@@ -2106,7 +2195,8 @@ __aicore__ inline void receiver_consume_loaded(DispatchContext& ctx, __ubuf__ La
 }
 
 template <class Layout>
-__aicore__ inline void receiver_clear_flags(DispatchContext& ctx, __ubuf__ Layout* ub, ReceiverPhaseState& st) {
+__aicore__ inline void receiver_clear_flags(DispatchContext& ctx, __ubuf__ Layout* ub, ReceiverPhaseState& st)
+{
     using layout_t = typename Layout::layout_t;
     constexpr EpServerDedupDataLayout data_ = layout_t::kData;
     __ubuf__ float* const flags_ = ub->buffers.receiver.probe.flags;
@@ -2125,7 +2215,8 @@ __aicore__ inline void receiver_clear_flags(DispatchContext& ctx, __ubuf__ Layou
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
 template <class Layout>
 __aicore__ inline void receiver_export_packet_trace(DispatchContext&, __ubuf__ Layout*, ReceiverPhaseState& st,
-                                                    profile::DeviceProfile* profile) {
+                                                    profile::DeviceProfile* profile)
+{
     using layout_t = typename Layout::layout_t;
     if (!profile || !profile->Enabled()) return;
     profile->Detail(96U, st.trace_capacity);
@@ -2154,7 +2245,8 @@ __aicore__ inline void receiver_export_packet_trace(DispatchContext&, __ubuf__ L
 #endif
 
 template <class Layout>
-__aicore__ inline void recv_stage(DispatchContext& ctx, __ubuf__ Layout* ub, ReceiverPhaseState& st) {
+__aicore__ inline void recv_stage(DispatchContext& ctx, __ubuf__ Layout* ub, ReceiverPhaseState& st)
+{
     using layout_t = typename Layout::layout_t;
     constexpr uint32_t recvCoreNum_ = uint32_t(Layout::kNumVecCores / 2U);
     constexpr uint32_t experts_ = Layout::kNumExperts;
@@ -2333,13 +2425,22 @@ __aicore__ inline void dispatch_body(__gm__ uint8_t* x, __gm__ uint8_t* expert_i
                                      __gm__ uint8_t* rdma_stage_base, __gm__ uint8_t* profile_out,
                                      const int32_t rank_idx, const int32_t num_tokens,
                                      const int32_t physical_ranks_per_host, const int32_t backend,
-                                     const int32_t stage_block_num, const int64_t peer_mem_bytes, CoreContext core) {
+                                     const int32_t stage_block_num, const int64_t peer_mem_bytes, CoreContext core)
+{
 #ifdef DEEPEP_EP16_DISPATCH
-    run_ep16_dispatch<kNumRanks, kNumMaxTokensPerRank, kNumHiddenBytes, kNumTopk, kNumExperts, kNumVecCores,
-                      kNumUbBytes, kPrequantized, kSmoothInt8>(
-        x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out, expert_token_nums_out, send_counts_out,
-        destination_index_out, relay_read_index_out, source_mask_out, input_scales,
-        peer_ptrs, static_cast<uint32_t>(rank_idx), static_cast<uint32_t>(num_tokens), core.index);
+    if constexpr (Ep16UsesMte(kNumMaxTokensPerRank)) {
+        ep16_mte::run_ep16_dispatch<kNumRanks, kNumMaxTokensPerRank, kNumHiddenBytes, kNumTopk, kNumExperts,
+                                    kNumVecCores, kNumUbBytes, kPrequantized, kSmoothInt8>(
+            x, expert_ids, expert_scales, source_weights_out, expand_x_out, dynamic_scales_out, expert_token_nums_out,
+            send_counts_out, destination_index_out, source_mask_out, input_scales, peer_ptrs,
+            static_cast<uint32_t>(rank_idx), static_cast<uint32_t>(num_tokens), core.index);
+    } else {
+        run_ep16_dispatch<kNumRanks, kNumMaxTokensPerRank, kNumHiddenBytes, kNumTopk, kNumExperts, kNumVecCores,
+                          kNumUbBytes, kPrequantized, kSmoothInt8>(
+            x, expert_ids, expert_scales, source_weights_out, expand_x_out, dynamic_scales_out, expert_token_nums_out,
+            send_counts_out, destination_index_out, source_mask_out, input_scales, peer_ptrs,
+            static_cast<uint32_t>(rank_idx), static_cast<uint32_t>(num_tokens), core.index);
+    }
 #else
     TransportView view{};
     view.peer_words = reinterpret_cast<__gm__ const uint64_t*>(peer_ptrs);
@@ -2462,7 +2563,8 @@ __aicore__ inline void dispatch_body(__gm__ uint8_t* x, __gm__ uint8_t* expert_i
 template <uint32_t kNumRanks, uint32_t kNumMaxTokensPerRank, uint32_t kNumHiddenBytes, uint32_t kNumTopk,
           uint32_t kNumExperts, uint32_t kNumVecCores, uint32_t kNumUbBytes, uint32_t kNumRanksPerGroup,
           bool kPrequantized, bool kSmoothInt8, bool kDedup, bool kRdma, uint32_t kSkSlot>
-__aicore__ inline void dispatch_impl_sk(const DispatchArgs* args, sk::SkSystemArgs* system_args) {
+__aicore__ inline void dispatch_impl_sk(const DispatchArgs* args, sk::SkSystemArgs* system_args)
+{
     system_args->SkInit();
     const CoreContext core{uint32_t(system_args->SkGetBlockIdx()), uint32_t(system_args->SkGetNumBlocks())};
     dispatch_body<kNumRanks, kNumMaxTokensPerRank, kNumHiddenBytes, kNumTopk, kNumExperts, kNumVecCores, kNumUbBytes,

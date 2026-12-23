@@ -43,6 +43,17 @@ wheel 携带构建所用 SDK 的四个 SHMEM 运行库，位于 `deep_ep/.libs/`
 实际 SDK 提交及库哈希记录于 `deep_ep/_build_info.json`。CANN 和驱动由部署环境提供，安装后无需额外配置 SHMEM 路径。
 完整编译命令见 [构建说明](../docs/build.md) 与 [MegaMoE README](../experiments/megamoe/README.md)。
 
+## Sanitizer 检测依赖
+
+Dispatch 的 Sanitizer 测试要求 SHMEM 以 `-mssanitizer` 构建；
+入口为 `python scripts/build_shmem.py --sanitizer`。
+`patches/mssanitizer-recorder-bounds.patch` 仅用于
+[Ascend/mssanitizer](https://github.com/Ascend/mssanitizer) 的固定提交
+`ec8b9896111f569580115f7b435774f31cb3acff`，修正 SIMD 记录区越过 SIMT 头的边界。
+原文件的 Huawei 版权和 Mulan PSL v2 许可保持不变；该工具修复不属于 DeepEP 的 MIT 许可内容。
+隔离构建、版本约束、四个 Dispatch case 的运行和验收方式见
+[Sanitizer 说明](../docs/sanitizer.md)。
+
 ## EpGmmFused 依赖
 
 EpGmmFused 使用单独准备的固定版本 CatCCOS、其 CATLASS 子模块及 SHMEM 源码/SDK，不以 MegaMoE 的 CATLASS 路径替代。准备命令、源码路径和版本检查见 [EpGmmFused 构建说明](../experiments/ep_gmm_fused/README.md#构建)；overlay 许可及打包规则见 [NOTICE](../experiments/ep_gmm_fused/NOTICE.md)。

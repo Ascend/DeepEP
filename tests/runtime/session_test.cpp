@@ -14,6 +14,7 @@ int initialized = 0, allocations = 0, frees = 0, finalized = 0, barriers = 0, me
 int init_status = 0, memset_status = 0, finalize_status = 0;
 bool allocation_failure = false;
 int qp_count = 0;
+uint32_t expected_qp_count = 32U;
 int expected_world = 2;
 uint64_t expected_bytes = 2 << 20;
 alignas(512) int storage = 0;
@@ -32,8 +33,7 @@ void check_init_attributes(const aclshmemx_init_attr_t* attr)
     assert(attr->option_attr.version == ACLSHMEM_INIT_ATTR_VERSION);
     assert(attr->option_attr.sockFd == 0 && attr->instance_id == 0);
     const bool udma = (attr->option_attr.data_op_engine_type & ACLSHMEM_DATA_OP_UDMA) != 0;
-    assert(attr->runtime_config.udma_shared_jetty ==
-           (udma ? ACLSHMEM_CONFIG_ENABLED : ACLSHMEM_CONFIG_DEFAULT));
+    assert(attr->runtime_config.udma_shared_jetty == (udma ? ACLSHMEM_CONFIG_ENABLED : ACLSHMEM_CONFIG_DEFAULT));
     for (auto value : attr->runtime_config.reserved) assert(value == 0);
 }
 template <class Action>
@@ -170,7 +170,7 @@ int aclshmemx_init_attr(int, aclshmemx_init_attr_t* attr)
 }
 int aclshmemx_set_qp_num(data_op_engine_type_t engine, uint32_t count)
 {
-    assert(engine == ACLSHMEM_DATA_OP_UDMA && count == 32 && initialized == 0);
+    assert(engine == ACLSHMEM_DATA_OP_UDMA && count == expected_qp_count && initialized == 0);
     qp_count = count;
     return 0;
 }
@@ -204,11 +204,29 @@ void aclshmem_barrier_all()
     ++barriers;
 }
 int barrier_sync_status = 0, barrier_streams = 0;
-int aclrtCreateStream(aclrtStream* stream) { *stream = &storage; ++barrier_streams; return 0; }
-int aclrtSynchronizeStream(aclrtStream) { return barrier_sync_status; }
-int aclrtDestroyStream(aclrtStream) { --barrier_streams; return 0; }
-void aclshmemx_barrier_all_on_stream(void*) { ++barriers; }
-extern "C" void deepep_ndr_host_barrier_launch_v2(void*, uint64_t, uint32_t) { ++barriers; }
+int aclrtCreateStream(aclrtStream* stream)
+{
+    *stream = &storage;
+    ++barrier_streams;
+    return 0;
+}
+int aclrtSynchronizeStream(aclrtStream)
+{
+    return barrier_sync_status;
+}
+int aclrtDestroyStream(aclrtStream)
+{
+    --barrier_streams;
+    return 0;
+}
+void aclshmemx_barrier_all_on_stream(void*)
+{
+    ++barriers;
+}
+extern "C" void deepep_ndr_host_barrier_launch_v2(void*, uint64_t, uint32_t)
+{
+    ++barriers;
+}
 
 int main(int argc, char** argv)
 {
@@ -229,8 +247,8 @@ int main(int argc, char** argv)
         if (fault == "finalize") finalize_status = -1;
         const uint64_t logical_bytes = fault == "ll-guard" ? 8ULL << 30 : expected_bytes;
         auto create_huge = [&]() {
-            return deepep::Session(0, 2, logical_bytes, "tcp://127.0.0.1:19091", 30, true, false, fault == "mpi",
-                                   true, true);
+            return deepep::Session(0, 2, logical_bytes, "tcp://127.0.0.1:19091", 30, true, false, fault == "mpi", true,
+                                   true);
         };
         const std::vector<std::string> setup{"allocate", "reserve", "map", "access", "register", "translate"};
         if (fault == "normal" || fault == "rounded" || fault == "exact" || fault == "ll-guard" || fault == "mpi" ||
@@ -290,9 +308,20 @@ int main(int argc, char** argv)
         assert(session.capacity() == (2 << 20));
         session.close();
         assert(frees == 1 && finalized == 1 && !deepep::Session::busy());
+    } else if (mode == "ep16-pair8-urma") {
+        expected_world = 16;
+        expected_qp_count = 24U;
+        const uint64_t logical_bytes = 8ULL << 30;
+        expected_bytes = logical_bytes + (2ULL << 20);
+        deepep::Session session(0, 16, logical_bytes, "tcp://xxx.xxx.xxx.xxx:xxxxx", 30, false);
+        assert(!session.udma() && qp_count == 24);
+        session.close();
+        assert(frees == 1 && finalized == 1 && !deepep::Session::busy());
     } else if (mode == "udma-sparse-default" || mode == "udma-sparse-disabled") {
-        if (mode == "udma-sparse-default") unsetenv("DEEPEP_SHMEM_DENSE_QPS");
-        else setenv("DEEPEP_SHMEM_DENSE_QPS", "0", 1);
+        if (mode == "udma-sparse-default")
+            unsetenv("DEEPEP_SHMEM_DENSE_QPS");
+        else
+            setenv("DEEPEP_SHMEM_DENSE_QPS", "0", 1);
         deepep::Session session(0, 2, 2 << 20, "tcp://127.0.0.1:19091", 30, true);
         assert(session.udma());
         session.close();
