@@ -39,7 +39,13 @@ cd "$DEEPEP_CI_WORK"
 if [[ "${DEEPEP_CI_DAILY_CANN:-false}" == true ]]; then
     # The installer can fail before run_a5.sh creates the results directory.
     mkdir -p "$reports"
-    python3 trusted-ci/ci/install_daily_cann.py "$DEEPEP_CI_WORK/Ascend" 2>&1 | tee "$reports/daily-cann.log"
+    # CANN checks parent permissions. Keep the private mktemp workspace at 0700.
+    daily_parent="$HOME"
+    if (( EUID == 0 )); then
+        daily_parent=/opt
+    fi
+    export DEEPEP_CI_DAILY_ROOT="$daily_parent/${DEEPEP_CI_WORK##*/}"
+    python3 trusted-ci/ci/install_daily_cann.py "$DEEPEP_CI_DAILY_ROOT" 2>&1 | tee "$reports/daily-cann.log"
 fi
 status=0
 bash trusted-ci/ci/run_a5.sh "$PWD/source" "$PWD/results" || status=$?

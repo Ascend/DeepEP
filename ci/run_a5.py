@@ -3,6 +3,7 @@
 
 import argparse
 import ctypes
+from datetime import datetime, timedelta, timezone
 import hashlib
 from itertools import combinations, product
 import json
@@ -412,6 +413,17 @@ def prepare_jit_dependencies(source, output, env):
     )
 
 
+def package_command(source, package, env):
+    command = [sys.executable, source / "scripts/validate_package.py", "--output", package, "--system-site-packages"]
+    if env.get("DEEPEP_CI_WHEELHOUSE"):
+        command += ["--wheelhouse", env["DEEPEP_CI_WHEELHOUSE"]]
+    # Only Nightly sets CI_PR to an empty string. Keep one Beijing date through build, test and upload.
+    if env.get("CI_PR") == "":
+        day = datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d")
+        command += ["--wheel-build-number", day]
+    return command
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, type=Path)
@@ -504,15 +516,7 @@ def main():
             filter(None, [str(Path(env["SHMEM_ROOT"]) / "lib"), env.get("LD_LIBRARY_PATH")])
         )
         package = output / "package"
-        command = [
-            sys.executable,
-            source / "scripts/validate_package.py",
-            "--output",
-            package,
-            "--system-site-packages",
-        ]
-        if env.get("DEEPEP_CI_WHEELHOUSE"):
-            command += ["--wheelhouse", env["DEEPEP_CI_WHEELHOUSE"]]
+        command = package_command(source, package, env)
 
         def check_package():
             run(command, cwd=output, env=env, log=output / "package.log", timeout=5400)

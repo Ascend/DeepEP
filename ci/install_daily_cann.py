@@ -9,7 +9,9 @@ import platform
 import re
 import shutil
 import socket
+import stat
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.error import ContentTooShortError, HTTPError, URLError
@@ -17,7 +19,7 @@ from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 
 OBS = "https://ascend-cann-open.obs.cn-north-4.myhuaweicloud.com/"
-PREFIX = "version_combo_snapshot/latest/run/x86_64-linux/"
+PREFIX = "version_combo_snapshot/9.3.0/latest/run/x86_64-linux/"
 PACKAGE = re.compile(r"Ascend-cann-(toolkit|950-ops)_([0-9][A-Za-z0-9.+-]*)_linux-x86_64\.run")
 
 
@@ -94,6 +96,37 @@ def _download(package, etag, size):
         raise RuntimeError(f"Incorrect download size for {package.name}")
 
 
+def _install_log():
+    root = Path("/") if os.geteuid() == 0 else Path.home()
+    return root / "var/log/ascend_seclog/ascend_install.log"
+
+
+def _log_position(path):
+    try:
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode):
+            return info.st_ino, info.st_size
+    except OSError:
+        pass
+    return None, 0
+
+
+def _report_failure(path, previous):
+    # Only print diagnostics appended by this installer, not the image's installation history.
+    inode, size = _log_position(path)
+    if inode is None:
+        return
+    start = previous[1] if previous[0] == inode and previous[1] <= size else 0
+    try:
+        with path.open("rb") as log:
+            log.seek(max(start, size - 16384))
+            for line in log.read(16384).decode(errors="replace").splitlines():
+                if "[ERROR]" in line or "[WARNING]" in line:
+                    print(f"CANN: {line}", file=sys.stderr)
+    except OSError:
+        pass
+
+
 def install(destination):
     if platform.machine() != "x86_64":
         raise RuntimeError("The A5 nightly job requires x86_64")
@@ -101,16 +134,23 @@ def install(destination):
         raise RuntimeError("Run only in the disposable GitHub Actions Nightly container")
     if not destination.is_absolute():
         raise ValueError("Use a new absolute CANN installation directory")
-    destination.mkdir(mode=0o755 if os.geteuid() == 0 else 0o750)
+    destination.mkdir(mode=0o700)
+    destination.chmod(0o755 if os.geteuid() == 0 else 0o750)
 
     # Pin both objects before downloading. OBS may replace latest during the job.
     for name, etag, size in daily_packages():
         print(f"Downloading {name} ({size} bytes, ETag {etag})", flush=True)
         with tempfile.TemporaryDirectory() as work:
             _fetch_with_retry(name, _download, Path(work) / name, etag, size)
-            subprocess.run(
-                ["bash", f"./{name}", "--install", "--quiet", f"--install-path={destination}"], cwd=work, check=True
-            )
+            log = _install_log()
+            previous = _log_position(log)
+            try:
+                subprocess.run(
+                    ["bash", f"./{name}", "--install", "--quiet", f"--install-path={destination}"], cwd=work, check=True
+                )
+            except subprocess.CalledProcessError:
+                _report_failure(log, previous)
+                raise
 
 
 if __name__ == "__main__":
