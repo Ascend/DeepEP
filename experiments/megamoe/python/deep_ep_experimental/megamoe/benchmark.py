@@ -7,6 +7,7 @@ import argparse
 from datetime import datetime, timezone
 from importlib.resources import files
 import json
+from math import gcd
 import os
 from pathlib import Path
 
@@ -159,21 +160,31 @@ def expected_ctp_rows(incoming, rank):
         return int(incoming[peers // 8 != rank // 8].sum())
 
     # At EP16/24 the remaining senders use MTE even for some remote rows.
-    # Match the dispatch peer ordering and M16-aligned cuts, then invert
-    # the return stripe in mega_moe_panel_combine.hpp to identify each row's SQ owner.
+    # Rank-ordered source lists put all local rows in one contiguous interval
+    # before dispatch permutes the expert. The permutation spans panel cuts.
+    host = rank // 8 * 8
     phase = rank // 2 + 2 * (rank // 8) + 3
     block = sent = 0
-    for expert, counts in enumerate(incoming.T):
-        order = (rank + 13 * expert + (9 if world % 3 else 1) * peers) % world
-        sources = np.repeat(order, counts[order])
-        rows = len(sources)
+    for counts in incoming.T:
+        nonempty = np.count_nonzero(counts)
+        if not nonempty:
+            continue
+        rows = int(counts.sum())
+        local_begin = int(counts[:host].sum())
+        local_end = local_begin + int(counts[host:host + 8].sum())
+        stride = 1 if nonempty == 1 else (rows + nonempty - 1) // nonempty
+        while gcd(stride, rows) != 1:
+            stride += 1
         panels, units = (rows + 255) // 256, (rows + 15) // 16
         first = 0
         for j in range(1, panels + 1):
             end = rows if j == panels else ((units * j + panels - 1) // panels) * 16
-            lanes = (np.arange(end - first) - 7 * block + phase + rank // 8) % 32
+            row = np.arange(end - first, dtype=np.int64)
+            pos = (first + row) * stride % rows
+            remote = (pos < local_begin) | (pos >= local_end)
+            # Invert the return stripe to identify each row's SQ owner.
+            lanes = (row - 7 * block + phase + rank // 8) % 32
             slots = np.where(lanes % 4 == 3, lanes // 4, lanes // 4 * 3 + lanes % 4)
-            remote = sources[first:end] // 8 != rank // 8
             sent += int(np.count_nonzero(remote & (slots < world - 8)))
             first, block = end, block + 1
     return sent

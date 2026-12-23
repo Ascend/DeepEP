@@ -13,7 +13,7 @@
 #include "check.hpp"
 #include "kernels/mega_moe/quantized/mega_moe_optimized_tiling.hpp"
 #include "kernels/mega_moe/quantized/common/aiv1_async_events.hpp"
-#include "kernels/mega_moe/quantized/common/mega_moe_window_layout.hpp"
+#include "kernels/mega_moe/quantized/common/mega_moe_panel_buffers.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_aiv1_ub_layout.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_schedule_policy.hpp"
@@ -101,12 +101,14 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
         using MegaMoePanel::Window;
         TORCH_CHECK(platform.aic == 32 && platform.aiv == 64 && platform.block_dim == 32,
                     "LL requires 32 AIC and 64 AIV");
+        TORCH_CHECK(platform.ub >= MegaMoePanel::PanelUbBytes, "Panel pipeline requires ",
+                    MegaMoePanel::PanelUbBytes, " bytes of UB per AIV");
         const uint32_t inner = hidden_dim / 2U;
         const uint32_t pack = is_a4w4 ? 2U : 1U;
         t.maxOutputSize = std::min(max_recv, InferenceMaxRecvTokens(bs, world, topk, local_experts));
         t.numMaxTokensPerRank = Window::Rows;
         t.mGroupsPerWave = 2U;
-        t.dispatchBufferConfig.bufferCount = 2;
+        t.dispatchBufferConfig.bufferCount = MegaMoePanel::PullLayout::slots(h, is_a4w4);
         t.dispatchBufferConfig.copyBufferBytes = h / pack + h / 32U;
         // A final partial panel for each expert occupies its own M256 slot.
         const int64_t panels = CeilDiv(static_cast<int64_t>(t.maxOutputSize), int64_t{256}) + local_experts;
@@ -157,10 +159,10 @@ std::map<std::string, int64_t> Plan::flash_schedule() const
     const auto& c = t.dispatchBufferConfig;
     const auto metadata = AlignUp(t.epWorldSize * t.moeExpertPerRank * 4U, 32U) +
                           AlignUp(t.moeExpertPerRank * 4U, 32U);
-    // Native LL reserves [132,164) KiB for the payload ring, peer
-    // addresses, count prefix and panel directory on each pulling AIV.
-    const auto dispatch = t.panelPipeline ? (32U << 10)
-                                     : metadata + c.routeItemsPerBatch * 4U + c.bufferCount * (c.copyBufferBytes + 32U);
+    using MegaMoePanel::PullLayout;
+    const auto dispatch = t.panelPipeline
+        ? PullLayout::endOffset(is_a4w4_) - PullLayout::Bases + 32U
+        : metadata + c.routeItemsPerBatch * 4U + c.bufferCount * (c.copyBufferBytes + 32U);
     const auto remote = t.panelPipeline && t.epWorldSize > 8U ? t.epWorldSize - 8U : 0U;
     return {{"uses_ll", t.panelPipeline}, {"ctp_planes", remote ? 2 : 0},
             {"ctp_owners", std::min(remote, 24U) + std::min(remote, 8U)},

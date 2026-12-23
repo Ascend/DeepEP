@@ -81,12 +81,8 @@ struct Feeder {
             if (task.shared) continue;
             const Projection b(f, task);
             auto hint = asc_load_l2_cache_mode::NOTALLOC_KEEP;
-            if (f.a.bs > 128) {
-                const uint32_t first = asc_load_dev(&f.panels()[task.block].first);
-                const uint32_t total = asc_load_dev(f.prefix(task.expert) + (f.a.world - 1U));
-                if (first + task.rows < total) hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
-                else if (first) hint = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
-            }
+            if (!task.lastPanel) hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+            else if (!task.firstPanel) hint = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
             clock.start(Expand, task.block, task.column);
             for (uint32_t k = 0; k < b.k; k += Slice) send(b.page(k, 2), hint);
             clock.stop(Expand);

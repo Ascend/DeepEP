@@ -118,6 +118,20 @@ def test_ctp_rows_follow_available_sender_queues(world, expected):
     assert expected_ctp_rows(counts, rank=0) == expected
 
 
+@pytest.mark.parametrize("world,experts,topk,expected", [(16, 352, 8, 2045), (24, 384, 6, 3074)])
+def test_partial_ctp_planes_follow_multi_panel_order(world, experts, topk, expected):
+    import numpy as np
+    from deep_ep_experimental.megamoe.benchmark import expected_ctp_rows
+
+    # Balanced BS1024 at rank zero. The second panel starts at row 192.
+    # Inverting the coprime permutation gives multipliers 171 (373 rows)
+    # and 253 (372) on EP16, and 113 (384) on EP24.
+    routes = np.arange(world * 1024 * topk).reshape(world, -1)
+    local = experts // world
+    counts = np.array([np.bincount(r[r % world == 0] // world % local, minlength=local) for r in routes])
+    assert expected_ctp_rows(counts, 0) == expected
+
+
 @pytest.mark.parametrize("world", [4, 8, 16, 32, 64])
 @pytest.mark.parametrize("mode", ["a8w4", "a4w4"])
 def test_benchmark_only_provisions_hccl_for_capable_cross_host_w4(monkeypatch, world, mode):

@@ -22,14 +22,42 @@ static_assert(Window::MaxExperts * Window::Rows * sizeof(uint64_t) <= Window::Re
 constexpr uint32_t Reports = Window::Statistics + 8192;
 static_assert(Reports + MaxLocal * sizeof(uint64_t) <= Protocol);
 
-// Both prefix construction and lookup must enumerate the same permutation.
-// The stride of nine rotates hosts on an eight-rank mesh. Use a unit stride
-// if nine would revisit a source before the permutation is complete.
-constexpr __aicore__ __attribute__((always_inline)) uint32_t source(uint32_t rank, uint32_t expert, uint32_t i,
-                                                                  uint32_t world)
+// The final prefix entry also carries the traversal for this expert.
+// The 17-bit total includes 65536. A stride starting at the mean is
+// at most 1033: one of the primes 1031 and 1033 must be coprime to n.
+constexpr uint32_t TotalBits = 17U, ModeShift = 28U;
+constexpr uint32_t TotalMask = (1U << TotalBits) - 1U;
+// Mode 0 uses prefix search, 1..11 encode log2(width) + 1,
+// and 12/13 identify one row from each even/odd source.
+constexpr uint32_t EvenSources = 12U;
+static_assert(Window::Rows <= 1024U && Window::Peers * Window::Rows <= TotalMask);
+
+__simt_callee__ __aicore__ inline uint32_t traversal(uint32_t n, uint32_t votes, uint32_t width)
 {
-    const uint32_t step = world % 3U ? 9U : 1U;
-    return (rank + 13U * expert + step * i) % world;
+    const uint32_t live = votes & 255U;
+    if (!live) return 0;
+    uint32_t step = live == 1U ? 1U : (n + live - 1U) / live;
+    while (step > 1U) {
+        uint32_t a = n, b = step;
+        while (b) {
+            const uint32_t rest = a % b;
+            a = b;
+            b = rest;
+        }
+        if (a == 1U) break;
+        ++step;
+    }
+    // Encode only patterns proved by every rank. Other distributions
+    // keep the same permutation and resolve the owner by upper bound.
+    uint32_t mode = 0;
+    if (!(votes & 0xff00U) && width && !(width & (width - 1U))) {
+        for (; width; width >>= 1U) ++mode;
+    } else if (!(votes & 0xff0000U)) {
+        mode = EvenSources;
+    } else if (!(votes >> 24U)) {
+        mode = EvenSources + 1U;
+    }
+    return n | (step << TotalBits) | (mode << ModeShift);
 }
 
 // A small batch fits a count, a flat slot and the complete FP32 gate
@@ -56,6 +84,14 @@ constexpr __aicore__ __attribute__((always_inline)) uint32_t cut(uint32_t n, uin
     if (index == panels) return n;
     const uint32_t units = (n + 15U) >> 4;
     return ((units * index + panels - 1U) / panels) << 4;
+}
+
+constexpr __aicore__ __attribute__((always_inline)) Panel describe(uint32_t expert, uint32_t n, uint32_t count,
+                                                                  uint32_t index)
+{
+    const uint32_t first = cut(n, count, index);
+    const uint32_t rows = cut(n, count, index + 1U) - first;
+    return (first << 16) | (index + 1U == count ? LastPanel : 0U) | (rows << 7) | expert;
 }
 
 // Both directory and row tickets carry the generation. Consumers erase
@@ -160,13 +196,13 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
     auto* incoming = reinterpret_cast<__gm__ volatile uint32_t*>(window + page);
     const uint32_t stride = (world + 7U) & ~7U;
     for (uint32_t expert = core; expert < local; expert += Owners) {
-        uint32_t sum = 0;
+        uint32_t sum = 0, votes = 0, width = 0;
         for (uint32_t first = 0; first < world; first += 32U) {
             const uint32_t i = first + lane;
             uint32_t row = 0;
             // Inactive lanes contribute zero to the scan and never touch a peer.
             if (i < world) {
-                const uint32_t index = source(rank, expert, i, world) * local + expert;
+                const uint32_t index = i * local + expert;
                 if constexpr (Short) {
                     auto* head = reinterpret_cast<__gm__ volatile uint64_t*>(window + headOffset(epoch)) + index;
                     do {
@@ -183,16 +219,25 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
                     row &= Mask;
                 }
             }
+            if (!first) width = asc_shfl(row, 0);
+            // Four independent byte sums: active sources and violations
+            // of the uniform, even-only and odd-only patterns respectively.
+            const uint32_t vote = uint32_t(row != 0) | (uint32_t(row != width) << 8U) |
+                                  (uint32_t(row != 1U - (i & 1U)) << 16U) | (uint32_t(row != (i & 1U)) << 24U);
+            votes += asc_reduce_add(i < world ? vote : 0U);
 #pragma unroll
             for (uint32_t offset = 1; offset < 32U; offset <<= 1) {
                 const uint32_t prev = asc_shfl_up(row, offset);
                 if (lane >= offset) row += prev;
             }
             row += sum;
-            if (i < stride) asc_stcg(prefix + expert * stride + i, row);
+            if (i + 1U < world) asc_stcg(prefix + expert * stride + i, row);
             sum = asc_shfl(row, 31);
         }
-        if (!lane && counts) counts[expert] = static_cast<int32_t>(sum);
+        if (!lane) {
+            asc_stcg(prefix + expert * stride + world - 1U, traversal(sum, votes, width));
+            if (counts) counts[expert] = static_cast<int32_t>(sum);
+        }
         asc_threadfence();
         if (!lane) asc_stcg(reports + expert, (static_cast<uint64_t>(epoch) << 32) | sum);
     }
@@ -221,10 +266,7 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
         }
         for (uint32_t j = 0; j < count; ++j) {
             auto* panel = panels + written + (end - count) + j;
-            const uint32_t begin = cut(n, count, j);
-            asc_stcg(&panel->expert, expert);
-            asc_stcg(&panel->first, begin);
-            asc_stcg(&panel->rows, cut(n, count, j + 1U) - begin);
+            asc_stcg(panel, describe(expert, n, count, j));
         }
         written += asc_shfl(end, 31);
     }
@@ -249,24 +291,12 @@ __aicore__ inline void publish(const Flow& f, Clock<Trace>& clock)
     clock.stop(Metadata);
 }
 
-struct Puller {
-    static constexpr uint32_t Stages = 2U;
-    static constexpr uint32_t MaxWidth = Window::MaxWidth / Flow::Packing;
-    static constexpr uint32_t MaxScale = Window::MaxWidth / 32;
-    static constexpr uint32_t Data = 132U << 10;
-    static constexpr uint32_t Scale = Data + Stages * MaxWidth;
-    static constexpr uint32_t Bases = Scale + Stages * MaxScale;
-    static constexpr uint32_t Ends = Bases + Window::Peers * sizeof(uint64_t);
-    // Each expert prefix is rounded to a whole 32-byte DMA record.
-    static constexpr uint32_t Delta = Ends + (Window::MaxExperts + 7U * MaxLocal) * sizeof(uint32_t);
-    static constexpr uint32_t Directory = Delta + 32;
-    static constexpr uint32_t Page = 256U;
-    static_assert(sizeof(Panel) == 12 && Directory + Page * sizeof(Panel) <= (164U << 10));
-
+struct Puller : PullLayout {
+    uint32_t stages = 0, firstWave = 0, reported = 0;
     bool done = false;
-    uint32_t blocks = 0, block = 0, stage = 0;
-    uint32_t first = 0, expert = 0, cursor = 0, limit = 0;
-    uint32_t peer = 0, begin = 0, end = 0;
+    uint32_t blocks = 0, block = 0, preview = 0, stage = 0;
+    uint32_t expert = 0, cursor = 0, limit = 0;
+    uint32_t total = 0, mode = 0, pos = 0, delta = 0;
 
     template <typename T>
     __aicore__ static inline __ubuf__ T* ub(uint32_t offset)
@@ -276,13 +306,15 @@ struct Puller {
 
     __aicore__ inline void init(const Flow& f)
     {
+        stages = slots(f.width(), Packed);
+        firstWave = (routing::Owners + f.upCols() - 1U) / f.upCols();
         // Prime the address cache while sub0 is still counting routes.
         const uint32_t bytes = f.a.world * sizeof(uint64_t);
         asc_copy_gm2ub_align(ub<uint8_t>(Bases), reinterpret_cast<__gm__ uint8_t*>(f.a.peers), 1, bytes, 0, 0, false,
                              asc_load_l2_cache_mode::NOTALLOC_KEEP, bytes, Window::Peers * sizeof(uint64_t));
         for (uint32_t i = 0; i < 8; ++i) ub<uint32_t>(Delta)[i] = i == 0;
         fence<PIPE_S, PIPE_MTE3>(2);
-        for (uint32_t i = 0; i < Stages; ++i) signal<PIPE_MTE3, PIPE_MTE2>(i);
+        for (uint32_t i = 0; i < stages; ++i) signal<PIPE_MTE3, PIPE_MTE2>(i);
     }
 
     // Cache the page with the prefixes to keep scalar GM loads out of
@@ -296,20 +328,41 @@ struct Puller {
                              0, false, asc_load_l2_cache_mode::NOTALLOC_KEEP, bytes, bytes);
     }
 
-    __aicore__ inline void acquire(const Flow& f, uint32_t size)
+    // A report publishes one complete prefix. Only use consecutive
+    // reports from this epoch. Each row still requires its own ticket.
+    __aicore__ inline bool acquire(const Flow& f)
     {
+        const uint32_t encoded = asc_load_dev(f.total());
+        uint32_t experts = f.locals();
+        if (encoded) {
+            blocks = panelCount(encoded);
+            done = block == blocks;
+        } else {
+            if (block >= firstWave) return false;
+            auto* reports = reinterpret_cast<__gm__ uint64_t*>(f.a.window + routing::Reports);
+            experts = reported;
+            while (experts < f.locals() && preview < firstWave) {
+                const uint64_t report = asc_load_dev(reports + experts);
+                if (static_cast<uint32_t>(report >> 32) != f.epoch) break;
+                const uint32_t n = static_cast<uint32_t>(report), count = (n + 255U) >> 8;
+                for (uint32_t j = 0; j < count && preview < firstWave; ++j)
+                    ub<volatile Panel>(Directory)[preview++] = routing::describe(experts, n, count, j);
+                ++experts;
+            }
+            reported = experts;
+            if (preview == block) return false;
+        }
         asc_sync_data_barrier(DSB_DDR);
-        blocks = panelCount(size);
-        done = !blocks;
         if (!done) {
             fence<PIPE_S, PIPE_MTE2>(2);
-            const uint32_t bytes = f.locals() * ((f.a.world + 7U) & ~7U) * sizeof(uint32_t);
+            const uint32_t bytes = experts * ((f.a.world + 7U) & ~7U) * sizeof(uint32_t);
             asc_copy_gm2ub_align(ub<uint32_t>(Ends), f.prefix(0), 1, bytes, 0, 0, false,
                                  asc_load_l2_cache_mode::NOTALLOC_KEEP, bytes, bytes);
-            readPage(f);
+            if (encoded) readPage(f);
         }
         // Also order the address-table prefetch when the rank receives no rows.
         fence<PIPE_MTE2, PIPE_S>(2);
+        return true;
     }
 
     __aicore__ inline uint32_t openPanel(const Flow& f)
@@ -319,51 +372,76 @@ struct Puller {
             readPage(f);
             fence<PIPE_MTE2, PIPE_S>(2);
         }
-        auto* panel = ub<volatile uint32_t>(Directory) + 3 * (block % Page);
-        expert = panel[0];
-        first = panel[1];
-        return panel[2];
+        const Panel panel = ub<volatile Panel>(Directory)[block % Page];
+        expert = panelExpert(panel);
+        const uint32_t pitch = (f.a.world + 7U) & ~7U;
+        const uint32_t plan = ub<volatile uint32_t>(Ends)[expert * pitch + f.a.world - 1U];
+        total = plan & routing::TotalMask;
+        mode = plan >> routing::ModeShift;
+        const uint32_t stride = (plan & ((1U << routing::ModeShift) - 1U)) >> routing::TotalBits;
+        // One owner advances by a whole core group. Only initialization
+        // needs division. The inner loop wraps with a single subtraction.
+        pos = ((panelFirst(panel) + f.core) * stride) % total;
+        delta = (routing::Owners * stride) % total;
+        return panelRows(panel);
     }
 
-    // Find the first source whose inclusive row count exceeds the cursor.
-    // Empty experts never have panels. Padding is not part of the search.
-    __aicore__ inline void locate(const Flow& f)
+    __aicore__ inline uint32_t advance(uint32_t index) const
     {
+        const uint32_t next = index + delta;
+        return next < total ? next : next - total;
+    }
+
+    __aicore__ inline uint32_t locate(const Flow& f, uint32_t& begin, uint32_t& end) const
+    {
+        if (mode >= routing::EvenSources) {
+            begin = pos;
+            end = pos + 1U;
+            return 2U * pos + (mode & 1U);
+        }
+        if (mode) {
+            const uint32_t shift = mode - 1U;
+            const uint32_t peer = pos >> shift;
+            begin = peer << shift;
+            end = begin + (1U << shift);
+            return peer;
+        }
         const uint32_t world = f.a.world;
         auto* p = ub<volatile uint32_t>(Ends) + expert * ((world + 7U) & ~7U);
         uint32_t i = 0;
 #pragma unroll
-        for (uint32_t stride = Window::Peers / 2U; stride; stride >>= 1) {
-            if (i + stride < world && p[i + stride - 1U] <= cursor) i += stride;
+        for (uint32_t step = Window::Peers / 2U; step; step >>= 1U) {
+            if (i + step < world && p[i + step - 1U] <= pos) i += step;
         }
         begin = i ? p[i - 1U] : 0U;
-        end = p[i];
-        peer = routing::source(f.a.rank, expert, i, world);
+        end = i + 1U < world ? p[i] : total;
+        return i;
     }
 
-    __aicore__ inline void transfer(const Flow& f, uint32_t row, uint32_t token, uint32_t n, uint32_t pitch)
+    __aicore__ inline void transfer(const Flow& f, uint32_t peer, uint32_t token, uint32_t n, uint32_t pitch)
     {
         const uint32_t Width = f.inputBytes(), SF = f.width() / 32U;
         const uint32_t sfStride = (SF + 31U) & ~31U;
         auto* input = reinterpret_cast<__gm__ uint8_t*>(ub<volatile uint64_t>(Bases)[peer]) + Window::Input;
-        auto* data = ub<uint8_t>(Data) + Width * stage;
-        auto* scale = ub<uint8_t>(Scale) + sfStride * stage;
+        auto* data = ub<uint8_t>(Data) + Width * (2U * stage);
+        auto* scale = ub<uint8_t>(Scale) + sfStride * (2U * stage);
         constexpr auto load = asc_load_l2_cache_mode::NOTALLOC_KEEP;
         constexpr auto store = static_cast<asc_store_l2_cache_mode>(12);  // shared, write-through
         waitFlag<PIPE_MTE3, PIPE_MTE2>(stage);
-        if (n == 2) waitFlag<PIPE_MTE3, PIPE_MTE2>(stage + 1);
         asc_copy_gm2ub_align(data, input + token * Width, n, Width, 0, 0, false, load, pitch * Width, Width);
         asc_copy_gm2ub_align(scale, input + Window::Rows * Width + token * SF, n, SF, 0, 0, false, load, pitch * SF,
                              sfStride);
         fence<PIPE_MTE2, PIPE_MTE3>(stage);
-        asc_copy_ub2gm_align(f.input(false, true, block) + row * Width, data, n, Width, store, Width, Width);
-        asc_copy_ub2gm_align(f.scales(false, true, block) + row * SF, scale, n, SF, store, SF, sfStride);
+        const uint32_t rowStep = n == 2 ? routing::Owners : 1U;
+        asc_copy_ub2gm_align(f.input(false, true, block) + cursor * Width, data, n, Width, store,
+                             rowStep * Width, Width);
+        asc_copy_ub2gm_align(f.scales(false, true, block) + cursor * SF, scale, n, SF, store,
+                             rowStep * SF, sfStride);
         signal<PIPE_MTE3, PIPE_MTE2>(stage);
-        if (n == 2) signal<PIPE_MTE3, PIPE_MTE2>(stage + 1);
-        stage = (stage + n) & (Stages - 1);
+        stage = (stage + 1U) & (stages - 1U);
     }
 
-    __aicore__ inline void save(const Flow& f, uint32_t row, uint64_t record)
+    __aicore__ inline void save(const Flow& f, uint32_t row, uint32_t peer, uint64_t record)
     {
         const uint32_t flat = static_cast<uint32_t>(record) & routing::Mask;
         auto* weights = reinterpret_cast<__gm__ uint32_t*>(f.weights(block));
@@ -371,11 +449,12 @@ struct Puller {
         asc_store_dev(f.returnTag(block, row), (peer << 16) | flat);
     }
 
-    __aicore__ inline bool issue(const Flow& f, uint32_t stop)
+    __aicore__ inline bool issue(const Flow& f)
     {
-        if (cursor >= end) locate(f);
+        uint32_t begin, end;
+        const uint32_t peer = locate(f, begin, end);
+        const uint32_t ordinal = pos - begin;
         auto* table = routing::list(f.a.window, f.epoch);
-        const uint32_t ordinal = cursor - begin;
         const bool head = Window::singleOwner(f.a.bs) && !ordinal;
         auto* heads = reinterpret_cast<__gm__ uint64_t*>(f.a.window + routing::headOffset(f.epoch));
         auto* ptr = head ? heads + peer * f.locals() + expert
@@ -386,35 +465,39 @@ struct Puller {
                  : (static_cast<uint32_t>(a) & ~routing::Mask) != tag) return false;
         uint32_t token = (static_cast<uint32_t>(a) & routing::Mask) / f.routesN();
 
-        // Probe once. Both rows belong to the same peer and expert, so
-        // a descending pair can travel as one ascending DMA. Swap the
-        // entire ticket: payload, routing weight and return tag stay paired.
+        // On the first wave a second ready ticket from this owner can
+        // share a strided DMA. Never stall on it or pair across sources.
         uint32_t n = 1, pitch = 1;
+        uint32_t next = advance(pos);
+        __gm__ uint64_t* other = nullptr;
         uint64_t b = 0;
-        if (!head && cursor + 1 < stop && cursor + 1 < end && stage + 1 < Stages && (ordinal & 15U) != 15U) {
-            b = asc_load_dev(ptr + 1);
-            const uint32_t next = (static_cast<uint32_t>(b) & routing::Mask) / f.routesN();
-            const uint32_t distance = next < token ? token - next : next - token;
-            if ((static_cast<uint32_t>(b) & ~routing::Mask) == tag && distance && distance <= 128) {
-                if (next < token) {
+        if (block < firstWave && !head && cursor + routing::Owners < limit && next >= begin && next < end &&
+            !(Window::singleOwner(f.a.bs) && next == begin)) {
+            other = table + routing::address(peer, expert, next - begin, f.locals());
+            b = asc_load_dev(other);
+            const uint32_t second = (static_cast<uint32_t>(b) & routing::Mask) / f.routesN();
+            const uint32_t distance = second < token ? token - second : second - token;
+            if ((static_cast<uint32_t>(b) & ~routing::Mask) == tag && distance && distance <= 128U) {
+                if (second < token) {
                     const uint64_t tmp = a;
                     a = b;
                     b = tmp;
-                    token = next;
+                    token = second;
                 }
                 n = 2;
                 pitch = distance;
             }
         }
-        const uint32_t row = cursor - first;
-        transfer(f, row, token, n, pitch);
-        save(f, row, a);
+        transfer(f, peer, token, n, pitch);
+        save(f, cursor, peer, a);
         asc_store_dev(ptr, uint64_t{0});
         if (n == 2) {
-            save(f, row + 1, b);
-            asc_store_dev(ptr + 1, uint64_t{0});
+            save(f, cursor + routing::Owners, peer, b);
+            asc_store_dev(other, uint64_t{0});
+            next = advance(next);
         }
-        cursor += n;
+        cursor += n * routing::Owners;
+        pos = next;
         return true;
     }
 
@@ -431,50 +514,26 @@ struct Puller {
         done = ++block == blocks;
     }
 
-    // At long M each subcore can pull entire panels in turn. Their
-    // 32 owner intervals, including the short tails, never overlap.
-    __aicore__ static inline bool striped(const Flow& f)
-    {
-        return Packed && f.a.bs * f.routesN() > 3U * 256U * f.locals();
-    }
-
     template <bool Trace>
-    __aicore__ inline bool step(const Flow& f, Clock<Trace>& clock, bool lower = false)
+    __aicore__ inline bool step(const Flow& f, Clock<Trace>& clock)
     {
         if (done) return false;
-        if (cursor == limit) {
-            if (!blocks) {
-                const uint32_t encoded = asc_load_dev(f.total());
-                if (!encoded) return false;
-                acquire(f, encoded);
-                if (done) return true;
-            }
-            const uint32_t rows = openPanel(f);
-            // Both cursors must acquire the directory and cross its page
-            // boundaries, but only one may consume a panel's route tickets.
-            // Sub1 owns panel zero even if sub0 is still publishing counts.
-            const bool toLower = striped(f) && rows > 128U && (block & 1U);
-            if (toLower != lower) {
+        if (cursor >= limit) {
+            if (!blocks && block >= preview && !acquire(f)) return false;
+            if (done) return true;
+            limit = openPanel(f);
+            cursor = f.core;
+            if (cursor >= limit) {
                 done = ++block == blocks;
                 return true;
             }
-            cursor = first + ((rows * f.core) >> 5);
-            limit = first + ((rows * (f.core + 1)) >> 5);
-            end = 0;
-            // floor(rows * c / 32) advances exactly rows times for
-            // M<32. There is no dependency to publish for an empty range.
-            if (cursor == limit) {
-                done = ++block == blocks;
-                return true;
-            }
-            clock.start(Pull, block, limit - cursor);
+            clock.start(Pull, block, 1U + (limit - cursor - 1U) / routing::Owners);
         }
         const uint32_t before = cursor;
-        const uint32_t stop = cursor + Stages < limit ? cursor + Stages : limit;
-        while (cursor < stop && issue(f, stop)) {
-        }
-        if (cursor != limit) return before != cursor;
-        // Each nonempty interval releases once after its final row.
+        // Bound a turn by one panel. A missing ticket yields to FIX and
+        // return traffic without consuming the ticket or advancing the row.
+        while (cursor < limit && issue(f)) {}
+        if (cursor < limit) return cursor != before;
         release(f);
         clock.stop(Pull);
         return true;
@@ -482,7 +541,7 @@ struct Puller {
 
     __aicore__ inline void finish(const Flow&)
     {
-        for (uint32_t i = 0; i < Stages; ++i) waitFlag<PIPE_MTE3, PIPE_MTE2>(i);
+        for (uint32_t i = 0; i < stages; ++i) waitFlag<PIPE_MTE3, PIPE_MTE2>(i);
         fence<PIPE_MTE3, PIPE_S>(2);
     }
 };

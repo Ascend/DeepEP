@@ -24,7 +24,7 @@ __aicore__ inline void activate(const Flow& f, const Tile& tile, Clock<Trace>& c
     // A8 consumes both halves on AIV1 in V order. The last KiB before
     // the pull scratch holds one complete panel, independent of FIX.
     constexpr uint32_t routeBase = 131U << 10;
-    static_assert(routeBase + 256U * sizeof(float) <= Puller::Data);
+    static_assert(routeBase + 256U * sizeof(float) <= PullLayout::Bases);
     const uint32_t weightOffset = Packed ? temp + 512U : routeBase + offset * sizeof(float);
     auto* weights = reinterpret_cast<__ubuf__ float*>(weightOffset);
     const auto rows = tile.rows - offset < 128U ? tile.rows - offset : 128U;
@@ -58,8 +58,7 @@ __aicore__ inline void activate(const Flow& f, const Tile& tile, Clock<Trace>& c
     auto* sf = reinterpret_cast<__gm__ int16_t*>(f.scales(tile.shared, false, tile.block)) +
                tile.column * 512 + offset;
     // G2 is read across all column owners, not just the preceding FIX owner.
-    constexpr auto store = Packed ? static_cast<asc_store_l2_cache_mode>(12)
-                                  : asc_store_l2_cache_mode::NORMAL_LAST_VICTIM;
+    constexpr auto store = static_cast<asc_store_l2_cache_mode>(12);  // shared, write-through
     asc_copy_ub2gm_align(dst, data, rows, bytes, store, f.upCols() * bytes, bytes);
     asc_copy_ub2gm_align(sf, exponents, 2, 2 * rows, store, 512, 256);
     arrive<PIPE_MTE3>(lane, slot.credit());
@@ -96,32 +95,8 @@ __aicore__ inline void lower(const Flow& f, Clock<Trace>& clock)
     uint32_t upSerial = 0;
     Schedule tasks{};
     Tile t{};
-    if (Puller::striped(f)) {
-        // The same two FIX credits cover shared and routed tiles. Do not
-        // enqueue a vector wait for an input which this core must pull.
-        // An issue watermark permits waiting; FIX still guards the data.
-        Puller pull{};
-        pull.init(f);
-        uint32_t ordinal = 0;
-        bool valid = false;
-        while (!tasks.done || !pull.done) {
-            if (!pull.done) pull.step(f, clock, true);
-            if (tasks.done) continue;
-            if (!valid) valid = tasks.tryNext(f, t);
-            if (!valid) continue;
-            if (t.up) {
-                if (asc_load_dev(f.issued()) <= ordinal) continue;
-                activate<0>(f, t, clock, upSerial++);
-                publishActivation(f, t, false);
-            }
-            // The issue counter includes G2 even though its FIX is
-            // acknowledged only by sub1. FIX bank rotation counts G1.
-            ++ordinal;
-            valid = false;
-        }
-        pull.finish(f);
-        return;
-    }
+    // Native FP4 feeds Cube directly. AIV0 owns the lower half of
+    // every G1 tile and never depends on an input it must pull itself.
     while (tasks.next(f, t)) {
         if (!t.up) continue;
         activate<0>(f, t, clock, upSerial++);
@@ -151,9 +126,9 @@ struct Consumer {
     }
 
     template<bool Trace>
-    __aicore__ inline bool step(const Flow& f, Clock<Trace>& clock)
+    __aicore__ inline bool step(const Flow& f, Clock<Trace>& clock, bool deferSharedUp)
     {
-        if (!issued(f)) return false;
+        if (!issued(f) || (deferSharedUp && t.shared && t.up)) return false;
         if (t.up) {
             // A8 uses the global issue sequence already maintained by Cube.
             if constexpr (!Packed) activate<0>(f, t, clock, retired);
@@ -188,26 +163,16 @@ __aicore__ inline void service(const Flow& f, Clock<Trace>& clock)
     Consumer consumer{};
     pull.init(f);
     send.init(f);
-    // One shared panel requires at most one activation credit per core.
-    // Feed the two initial routed panels before spending AIV1 cycles on
-    // their return map or waiting for the shared FIX.
-    if (f.a.bs <= 256) {
-        while (pull.block < 2 && !pull.done) pull.step(f, clock);
-        // A short source list can be drained before any down output
-        // exists. Leave a credit for shared G1, then take a bounded burst
-        // without polling FIX or SQ on each sparse panel. Fall back on
-        // the first unavailable ticket or long per-owner interval.
-        if (f.a.bs <= 64 && !pull.done) {
-            if (f.sharedN() && (f.core & 15U) < f.upCols() / 2U) consumer.step(f, clock);
-            for (uint32_t turn = 0; turn < 5 && !pull.done; ++turn) {
-                if (!pull.step(f, clock) || pull.cursor != pull.limit) break;
-            }
-        }
-    }
+    // Prioritize enough input panels to feed one Cube wave. A shared
+    // projection spanning several waves must keep returning FIX credits.
+    const uint32_t sharedTasks = f.sharedN() * ((f.a.bs + 255U) >> 8U) * f.upCols();
+    const bool singleWave = sharedTasks <= Window::MatrixCores;
     while (!consumer.tasks.done || !pull.done || !send.done) {
-        if (!pull.done) pull.step(f, clock);
-        if (!consumer.tasks.done) consumer.step(f, clock);
-        if (!send.done) send.step(f, clock);
+        const bool leading = !pull.done && pull.block < pull.firstWave;
+        const bool consumed = !consumer.tasks.done && consumer.step(f, clock, leading && singleWave);
+        const bool pulled = !pull.done && pull.step(f, clock);
+        const bool sent = !send.done && send.step(f, clock, consumed || pulled);
+        if (!consumed && !pulled && !sent) Flow::backoff();
         // Once the routed work is complete, the only remaining consumer
         // action is to acknowledge shared down FIX and mark SharedDown.
         // It uses scalar state exclusively, so reduction may own the UB.

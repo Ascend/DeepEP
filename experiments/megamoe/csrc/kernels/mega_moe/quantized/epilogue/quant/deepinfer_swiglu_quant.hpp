@@ -87,6 +87,7 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
 {
     const vector_bool groupMask = asc_create_mask_b32(PAT_VL32);
     const vector_bool pairMask = asc_create_mask_b32(PAT_VL64);
+    const auto upperMask = asc_not(groupMask, pairMask);
     vector_bfloat16_t zero;
     asc_duplicate_scalar(zero, 0);
     vector_int32_t arange;
@@ -95,35 +96,50 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
     asc_add_scalar(highGroup, reinterpret_cast<vector_uint32_t&>(arange), 32, groupMask);
     asc_duplicate_scalar(exponentMask, 0x7f800000u);
     asc_duplicate_scalar(invBias, 0x7f000000u);
-    // The native LL FP4 consumer receives one 128-column panel per VF.
-    // Keep the row traversal static even when the VF call is not inlined.
-    constexpr bool FixedPanel = PanelLayout && PackedFp4;
-    const uint32_t rowWidth = FixedPanel ? 128U : columns;
-    for (uint32_t row = 0; row < rows; ++row) {
-        vector_float routeWeight;
-        if constexpr (ApplyRouteWeight && FixedPanel) {
-            asc_loadalign_brc_postupdate(routeWeight, routeWeights, 1);
-        } else if constexpr (ApplyRouteWeight) {
-            auto pointer = routeWeights + (PanelLayout ? row : row * META_INFO_SIZE + WEIGHT_INDEX);
-            asc_loadalign_brc_postupdate(routeWeight, pointer, 1);
+    // A panel contains 128 gate/up pairs per row. Load both A8 rows
+    // before writing their in-place result so the four exps can overlap.
+    constexpr bool Paired = PanelLayout && !PackedFp4 && !Smooth;
+    constexpr uint32_t Batch = Paired ? 2U : 1U;
+    constexpr uint32_t Vectors = 2U * Batch;
+    const uint32_t rowWidth = PanelLayout ? 128U : columns;
+    const uint32_t pitch = PanelLayout ? 128U : outputStride;
+    for (uint32_t row = 0; row < rows; row += Batch) {
+        // Reuse a valid input on an odd tail. Only valid rows are stored.
+        const uint32_t second = row + 1U < rows ? row + 1U : row;
+        vector_float routeWeight[Batch];
+        if constexpr (ApplyRouteWeight) {
+#pragma unroll
+            for (uint32_t r = 0; r < Batch; ++r) {
+                if constexpr (PanelLayout && PackedFp4) {
+                    asc_loadalign_brc_postupdate(routeWeight[r], routeWeights, 1);
+                } else {
+                    const uint32_t index = PanelLayout ? (r ? second : row) : row * META_INFO_SIZE + WEIGHT_INDEX;
+                    auto pointer = routeWeights + index;
+                    asc_loadalign_brc_postupdate(routeWeight[r], pointer, 1);
+                }
+            }
         }
         for (uint32_t col = 0; col < rowWidth; col += 128U) {
-            vector_bfloat16_t gateBf16, upBf16;
-            vector_float gate[2], up[2], value[2];
+            vector_float gate[Vectors], up[Vectors], value[Vectors];
             vector_uint32_t codes[2];
-            if constexpr (FixedPanel) {
-                asc_loadalign_postupdate(gateBf16, gateInput, 256);
-                asc_loadalign_postupdate(upBf16, upInput, 256);
-            } else {
-                asc_loadalign(gateBf16, gateInput + row * inputStride + col);
-                asc_loadalign(upBf16, upInput + row * inputStride + col);
-            }
-            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(gate[0]), reinterpret_cast<vector_bfloat16_t&>(gate[1]),
-                      zero, gateBf16);
-            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(up[0]), reinterpret_cast<vector_bfloat16_t&>(up[1]), zero,
-                      upBf16);
 #pragma unroll
-            for (uint32_t pair = 0; pair < 2; ++pair) {
+            for (uint32_t r = 0; r < Batch; ++r) {
+                vector_bfloat16_t gateBf16, upBf16;
+                if constexpr (PanelLayout && PackedFp4) {
+                    asc_loadalign_postupdate(gateBf16, gateInput, 256);
+                    asc_loadalign_postupdate(upBf16, upInput, 256);
+                } else {
+                    const uint32_t pos = PanelLayout ? (r ? second : row) * 256U : row * inputStride + col;
+                    asc_loadalign(gateBf16, gateInput + pos);
+                    asc_loadalign(upBf16, upInput + pos);
+                }
+                asc_intlv(reinterpret_cast<vector_bfloat16_t&>(gate[2 * r]),
+                          reinterpret_cast<vector_bfloat16_t&>(gate[2 * r + 1]), zero, gateBf16);
+                asc_intlv(reinterpret_cast<vector_bfloat16_t&>(up[2 * r]),
+                          reinterpret_cast<vector_bfloat16_t&>(up[2 * r + 1]), zero, upBf16);
+            }
+#pragma unroll
+            for (uint32_t pair = 0; pair < Vectors; ++pair) {
                 if constexpr (Smooth) {
                     SmoothMxLane(gate[pair], clamp, pairMask);
                     SmoothMxLane(up[pair], clamp, pairMask);
@@ -133,18 +149,30 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
                     asc_max_scalar(up[pair], up[pair], -clamp, pairMask);
                 }
                 asc_exp_sub(value[pair], reinterpret_cast<vector_float&>(zero), gate[pair], pairMask);
+            }
+#pragma unroll
+            for (uint32_t pair = 0; pair < Vectors; ++pair) {
                 asc_add_scalar(value[pair], value[pair], 1.0f, pairMask);
                 asc_div(value[pair], gate[pair], value[pair], pairMask);
                 asc_mul(value[pair], value[pair], up[pair], pairMask);
-                if constexpr (ApplyRouteWeight) asc_mul(value[pair], value[pair], routeWeight, pairMask);
+                if constexpr (ApplyRouteWeight) asc_mul(value[pair], value[pair], routeWeight[pair / 2], pairMask);
+            }
+#pragma unroll
+            for (uint32_t pair = 0; pair < Vectors; ++pair) {
+                const uint32_t dstRow = row + pair / 2U;
+                const uint32_t half = pair & 1U;
+                const bool valid = pair < 2U || dstRow < rows;
                 vector_uint32_t bits[2];
                 asc_abs(reinterpret_cast<vector_float&>(bits[0]), value[pair], pairMask);
-                asc_gather(bits[1], bits[0], highGroup);
-#pragma unroll
-                for (uint32_t group = 0; group < 2; ++group) {
-                    asc_reduce_max(bits[group], bits[group], groupMask);
-                    asc_duplicate(bits[group], bits[group], pairMask);
+                if constexpr (Paired) {
+                    asc_reduce_max(bits[1], bits[0], upperMask);
+                } else {
+                    asc_gather(bits[1], bits[0], highGroup);
+                    asc_reduce_max(bits[1], bits[1], groupMask);
                 }
+                asc_reduce_max(bits[0], bits[0], groupMask);
+                asc_duplicate(bits[0], bits[0], pairMask);
+                asc_duplicate(bits[1], bits[1], pairMask);
                 asc_select(bits[0], bits[0], bits[1], groupMask);
                 if constexpr (PackedFp4) {
                     EncodeMxFp4(codes[pair], value[pair], bits[0], exponentMask, invBias, pairMask);
@@ -161,9 +189,11 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
                     asc_mul(value[pair], value[pair], reinterpret_cast<vector_float&>(invScale), pairMask);
                     vector_fp8_e4m3fn_t quantized;
                     asc_float2e4m3_rn_sat(quantized, value[pair], pairMask, ASC_DISPERSE_FIRST_QUARTER);
-                    asc_storealign_pack_quarter(
-                        reinterpret_cast<__ubuf__ uint32_t*>(output + row * outputStride + col + pair * 64U),
-                        reinterpret_cast<vector_uint32_t&>(quantized), pairMask);
+                    if (valid) {
+                        const uint32_t pos = dstRow * pitch + col + half * 64U;
+                        asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(output + pos),
+                                                    reinterpret_cast<vector_uint32_t&>(quantized), pairMask);
+                    }
                 }
                 asc_shiftright_scalar(bits[0], bits[0], 23, pairMask);
                 asc_gather(bits[1], bits[0], highGroup);
@@ -171,9 +201,9 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
                 asc_intlv(packed, unused, reinterpret_cast<vector_uint8_t&>(bits[0]),
                           reinterpret_cast<vector_uint8_t&>(bits[1]));
                 // The LL projection consumes the pair plane directly in L1.
-                const uint32_t index = PanelLayout ? pair * 128U + row :
+                const uint32_t index = PanelLayout ? half * 128U + dstRow :
                     row * (outputStride / 64U) + col / 64U + pair;
-                asc_storealign_1st(scales + index, reinterpret_cast<vector_int16_t&>(packed), 0);
+                if (valid) asc_storealign_1st(scales + index, reinterpret_cast<vector_int16_t&>(packed), 0);
             }
             if constexpr (PackedFp4) {
                 // One contiguous 64-byte store for 128 columns. The low nibble
@@ -182,7 +212,7 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
                 asc_deintlv(even, odd, codes[0], codes[1]);
                 asc_shiftleft_scalar(odd, odd, 4, pairMask);
                 asc_or(even, even, odd, pairMask);
-                auto dst = output + (FixedPanel ? row * 64U : (row * outputStride + col) / 2U);
+                auto dst = output + (PanelLayout ? row * 64U : (row * outputStride + col) / 2U);
                 asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(dst), even, pairMask);
             }
         }

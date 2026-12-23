@@ -16,17 +16,17 @@ constexpr uint32_t Workers = 2U * Cores;
 constexpr uint32_t MaxRow = Window::MaxWidth * sizeof(bfloat16_t);
 constexpr uint32_t MaxRoutes = Window::MaxRoutes;
 constexpr uint32_t Burst = 32U;
-constexpr uint32_t Page = 256U;
-constexpr uint32_t CopyArea = 172U << 10;
-constexpr uint32_t Batch = 216U << 10;
-constexpr uint32_t Panels = 220U << 10;
-constexpr uint32_t Tags = 223U << 10;
+constexpr uint32_t Page = PullLayout::Page;
+constexpr uint32_t CopyArea = PullLayout::endOffset(Packed);
+constexpr uint32_t Batch = 223U << 10;
+constexpr uint32_t Panels = Batch + (Burst + 1U) * Lane::kWqeBytes;
+constexpr uint32_t Tags = PanelUbBytes - 256U * sizeof(uint32_t);
 constexpr uint32_t Cache = Window::Ready + 65536U;
 constexpr uint32_t CacheStride = 8192U;
 static_assert(Workers == 64U && MaxRow % Segment == 0);
 static_assert(Cache + Cores * CacheStride <= Window::Statistics);
-static_assert(Batch + (Burst + 1U) * Lane::kWqeBytes <= Panels);
-static_assert(Panels + Page * sizeof(Panel) <= Tags && Tags + 256U * sizeof(uint32_t) <= (228U << 10));
+static_assert(Panels % 32U == 0U && Page * sizeof(Panel) % 32U == 0U);
+static_assert(Panels + Page * sizeof(Panel) <= Tags);
 
 template<class T>
 __aicore__ inline __ubuf__ T* ub(uint32_t bytes)
@@ -59,7 +59,7 @@ struct Address {
 constexpr uint32_t MapBytes = Window::Peers * sizeof(Address);
 // Four DMA events are free after the activation and dispatch lanes.
 constexpr uint32_t Map = Batch - MapBytes;
-static_assert(CopyArea + 2U * MaxRow <= Map);
+static_assert(CopyArea + PullLayout::Payload <= Map && 2U * MaxRow <= PullLayout::Payload);
 static_assert(MapBytes % 32U == 0U && Map + MapBytes <= Batch && 64U + MapBytes <= CacheStride);
 
 struct Transmitter {
@@ -258,11 +258,11 @@ struct Sender {
 
     __aicore__ inline void init(const Flow& f)
     {
-        // A single short row should already be on the wire when its
-        // owner waits for the next G2. The fenced tail stays unchanged.
         const uint32_t work = f.a.bs * f.routesN();
         const uint32_t stripe = f.locals() * striped::Cores;
-        trigger = work < stripe ? 1U : (work <= 2U * stripe ? 2U : (work <= 8U * stripe ? 4U : 12U));
+        // Flush on a stalled G2 in proportion to the expected rows
+        // per sender and local expert. The SQ capacity remains authoritative.
+        trigger = work <= 4U * stripe ? 1U : (work <= 8U * stripe ? 4U : striped::Burst / 2U);
         // Narrow rows can keep four local writes in flight. The physical
         // UB span ends before the endpoint map for every supported width.
         copySlots = 4U * striped::bytesPerRow(f) <= striped::Map - striped::CopyArea ? 4U : 2U;
@@ -340,7 +340,7 @@ struct Sender {
     }
 
     template<bool Trace>
-    __aicore__ inline bool step(const Flow& f, Clock<Trace>& clock)
+    __aicore__ inline bool step(const Flow& f, Clock<Trace>& clock, bool contested)
     {
         if (done) return false;
         if (!loaded) {
@@ -354,22 +354,25 @@ struct Sender {
         if (block < blocks) {
             bool seal = false;
             if (!rows) {
-                auto* p = striped::ub<volatile uint32_t>(striped::Panels) + 3U * (block % striped::Page);
+                auto* p = striped::ub<volatile Panel>(striped::Panels) + (block % striped::Page);
                 // Rotate the partial stripe independently of route order.
                 const uint32_t phase = (f.a.rank >> 1) + 2U * (f.a.rank >> 3) + 3U;
                 cursor = (f.core + Flow::StripeStep * block - phase) & 31U;
-                const uint32_t count = p[2];
+                const uint32_t count = panelRows(p[0]);
                 if (cursor < count) {
                     if (!f.ready(Down, block, f.downCols())) {
-                        if (tx.staged >= trigger) tx.flush(false);
-                        else tx.poll<false>();
+                        if (tx.staged >= trigger) {
+                            tx.flush(false);
+                            return true;
+                        }
+                        tx.poll<false>();
                         return false;
                     }
                     // Only look forward within a resident directory page.
                     // A short penultimate stripe retires in this service turn.
                     if (block + 2U == blocks && count <= 2U * striped::Cores &&
                         block % striped::Page + 1U < striped::Page) {
-                        seal = acquireShortTail(f, count, p[5]);
+                        seal = acquireShortTail(f, count, panelRows(p[1]));
                     } else {
                         loadTags(f, count);
                     }
@@ -378,8 +381,9 @@ struct Sender {
             }
             if (cursor < rows) {
                 clock.start(Push, block, cursor);
-                // Bound the service quantum so AIC can keep retiring FIX.
-                const uint32_t bound = cursor + 4U * striped::Cores;
+                // Yield after one row when pull or FIX is active. A sealed
+                // penultimate stripe has at most two rows and must finish here.
+                const uint32_t bound = cursor + (contested && !seal ? 1U : 4U) * striped::Cores;
                 for (; cursor < rows && cursor < bound; cursor += striped::Cores) {
                     const uint32_t tag = tagAt(f);
                     const uint32_t peer = tag >> 16U;
@@ -400,7 +404,14 @@ struct Sender {
             }
             // No CTP rows remain. The final MTE still needs its Down,
             // and the ordinary final flush is a no-op after this checkpoint.
-            if (seal) tx.flush(true);
+            if (seal) {
+                tx.flush(true);
+            } else if (tx.staged && block + 1U < blocks) {
+                // Keep the next owner stripe together. Submit before the
+                // next pull burst instead of stalling halfway through it.
+                constexpr uint32_t stripe = 256U / striped::Cores;
+                if (tx.staged + stripe > tx.limit) tx.flush(false);
+            }
             rows = 0;
             if (++block < blocks) {
                 if (!(block % striped::Page)) page(f);
@@ -433,7 +444,7 @@ constexpr uint32_t Start = 4096;
 constexpr uint32_t Samples = 216U << 10;
 constexpr uint32_t MaxTokens = Window::Rows / Workers;
 static_assert(State + MaxDepth * Marker <= Fill && Fill + Marker <= Start);
-static_assert(Start + (208U << 10) <= Samples && Samples + MaxTokens * MaxRoutes * Marker <= (228U << 10));
+static_assert(Start + (208U << 10) <= Samples && Samples + MaxTokens * MaxRoutes * Marker <= PanelUbBytes);
 static_assert(Window::Ready + Cores * 64U <= Cache && MaxRoutes * Window::Rows * (MaxRow / Segment) / Cores < 65536U);
 
 // No rank can send the next contents of this inactive bank until it sees
@@ -466,6 +477,15 @@ __aicore__ inline void rearm(const Flow& f)
     asc_copy_ub2gm_align(dst, ub<uint8_t>(Fill), n, Marker, asc_store_l2_cache_mode::NOTALLOC_CLEAN, Segment, 0U);
 }
 
+__simd_callee__ inline void addRow(vector_float& left, vector_float& right, vector_bfloat16_t& row,
+                                   vector_bfloat16_t& zero, vector_bool wide)
+{
+    vector_float l, h;
+    asc_intlv(reinterpret_cast<vector_bfloat16_t&>(l), reinterpret_cast<vector_bfloat16_t&>(h), zero, row);
+    asc_add(left, left, l, wide);
+    asc_add(right, right, h, wide);
+}
+
 // Accumulate the ordered FP32 sum of the preweighted BF16 routes, then
 // the optional shared row. C310 delivers 512-byte segments. The second vector in
 // every segment includes its protected 32-byte marker. Inputs are finite,
@@ -474,13 +494,13 @@ __simd_vf__ inline void combine(__ubuf__ bfloat16_t* rows, __ubuf__ uint16_t* st
                                 uint32_t width, uint32_t routed, uint32_t shared)
 {
     constexpr uint32_t V = Segment / (2U * sizeof(bfloat16_t));
-    const uint32_t total = routed + shared;
     const auto all = asc_create_mask_b16(PAT_ALL);
     const auto wide = asc_create_mask_b32(PAT_ALL);
     vector_bfloat16_t zero;
-    vector_uint16_t maximum;
+    vector_uint16_t even, odd;
     asc_duplicate_scalar(zero, 0);
-    asc_duplicate_scalar(maximum, uint16_t{0});
+    asc_duplicate_scalar(even, uint16_t{0});
+    asc_duplicate_scalar(odd, uint16_t{0});
     auto* output = rows;
     for (uint32_t col = 0; col < width; col += 2U * V) {
 #pragma unroll
@@ -489,17 +509,31 @@ __simd_vf__ inline void combine(__ubuf__ bfloat16_t* rows, __ubuf__ uint16_t* st
             vector_float left, right;
             vector_bfloat16_t first;
             asc_loadalign(first, rows + x);
-            if (half) asc_max(maximum, maximum, reinterpret_cast<vector_uint16_t&>(first), all);
+            if (half) asc_max(even, even, reinterpret_cast<vector_uint16_t&>(first), all);
             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(left),
                       reinterpret_cast<vector_bfloat16_t&>(right), zero, first);
-            for (uint32_t r = 1; r < total; ++r) {
+            // Split only the marker dependency. The two adds still retire in route order.
+            for (uint32_t r = 1; r + 1U < routed; r += 2U) {
+                vector_bfloat16_t a, b;
+                asc_loadalign(a, rows + r * width + x);
+                asc_loadalign(b, rows + (r + 1U) * width + x);
+                if (half) {
+                    asc_max(odd, odd, reinterpret_cast<vector_uint16_t&>(a), all);
+                    asc_max(even, even, reinterpret_cast<vector_uint16_t&>(b), all);
+                }
+                addRow(left, right, a, zero, wide);
+                addRow(left, right, b, zero, wide);
+            }
+            if (!(routed & 1U)) {
+                vector_bfloat16_t last;
+                asc_loadalign(last, rows + (routed - 1U) * width + x);
+                if (half) asc_max(odd, odd, reinterpret_cast<vector_uint16_t&>(last), all);
+                addRow(left, right, last, zero, wide);
+            }
+            if (shared) {
                 vector_bfloat16_t val;
-                asc_loadalign(val, rows + r * width + x);
-                if (half && r < routed) asc_max(maximum, maximum, reinterpret_cast<vector_uint16_t&>(val), all);
-                vector_float l, h;
-                asc_intlv(reinterpret_cast<vector_bfloat16_t&>(l), reinterpret_cast<vector_bfloat16_t&>(h), zero, val);
-                asc_add(left, left, l, wide);
-                asc_add(right, right, h, wide);
+                asc_loadalign(val, rows + routed * width + x);
+                addRow(left, right, val, zero, wide);
             }
             vector_bfloat16_t a, b, out, unused;
             asc_float2bfloat16_rn(a, left, wide, ASC_POSITION_EVEN);
@@ -508,8 +542,9 @@ __simd_vf__ inline void combine(__ubuf__ bfloat16_t* rows, __ubuf__ uint16_t* st
             asc_storealign_postupdate(output, out, V, all);
         }
     }
-    asc_reduce_max(maximum, maximum, all);
-    asc_storealign_1st(status, maximum, 0);
+    asc_max(even, even, odd, all);
+    asc_reduce_max(even, even, all);
+    asc_storealign_1st(status, even, 0);
 }
 
 __aicore__ inline uint32_t lowest(uint32_t bits)
@@ -649,6 +684,7 @@ __aicore__ inline void reduce(const Flow& f, Clock<Trace>& clock, uint32_t sub, 
     const uint32_t n = first < f.a.bs ? 1U + (f.a.bs - first - 1U) / striped::Workers : 0U;
     if (n) clock.start(Reduce, first, n);
     uint32_t pending = (1U << n) - 1U, blocked = 0U, shared = f.sharedN() ? 0U : ~0U, delay = 32U;
+    uint32_t admitted = ~0U, recovery = 0;
     while (pending || blocked || frames.count) {
         if constexpr (!std::is_void_v<Tail>) {
             if (!tail->tasks.done && tail->issued(f)) tail->acknowledgeDown(f);
@@ -659,21 +695,33 @@ __aicore__ inline void reduce(const Flow& f, Clock<Trace>& clock, uint32_t sub, 
                 if (!(shared & (1U << i)) && f.ready(SharedDown, i / 4U, f.downCols())) shared |= 15U << i;
             }
         }
-        while (frames.count < frames.depth && (pending & shared)) {
-            const uint32_t i = striped::lowest(pending & shared);
+        uint32_t ready = pending & shared & admitted;
+        while (frames.count < frames.depth && ready) {
+            const uint32_t i = striped::lowest(ready);
             frames.launch(f, first, i);
             pending &= ~(1U << i);
+            ready &= ready - 1U;
         }
         if (frames.count) {
             const uint32_t missed = frames.retire(f, first);
-            blocked |= missed;
-            if (!missed) delay = 32U;
+            if (missed) {
+                // Drain outstanding frames and probe the remaining row tails
+                // together. A failed token always needs a positive probe.
+                blocked |= missed;
+                admitted = 0;
+                recovery = frames.depth;
+            } else {
+                delay = 32U;
+                if (recovery && --recovery == 0) admitted = ~0U;
+            }
             continue;
         }
-        if (blocked) {
-            const uint32_t arrived = striped::resample(f, first, blocked);
+        const uint32_t probe = blocked | (pending & shared);
+        if (probe) {
+            const uint32_t arrived = striped::resample(f, first, probe);
             blocked &= ~arrived;
             pending |= arrived;
+            admitted |= arrived;
             if (arrived) continue;
         }
         const auto start = asc_get_system_cycle();

@@ -2,7 +2,7 @@
 // Projection tiling follows the DeepEP feat/ep64-ll-optimization study.
 // See ../LICENSE.DeepSeek for the DeepSeek MIT notice for adapted C310 primitives.
 #pragma once
-#include "mega_moe_window_layout.hpp"
+#include "mega_moe_panel_buffers.hpp"
 #include "../../common/ascend_timer_v2.hpp"
 #include <c_api/asc_simd.h>
 
@@ -57,10 +57,7 @@ static_assert(Protocol + (40U + 64U) * 64U <= Lines);
 
 struct Tile {
     uint32_t block, column, expert, rows;
-    bool shared, up;
-};
-struct Panel {
-    uint32_t expert, first, rows;
+    bool shared, up, firstPanel, lastPanel;
 };
 enum Stage : uint32_t { Pulled, Up, Upper, Down, SharedUp, SharedUpper, SharedDown };
 
@@ -212,12 +209,14 @@ struct Flow {
         const uint32_t c = asc_load_dev(p + 64), d = asc_load_dev(p + 96);
         return (a + b) + (c + d) >= expect;
     }
+    __aicore__ static inline void backoff()
+    {
+        const auto start = asc_get_system_cycle();
+        while (asc_get_system_cycle() - start < 64U) {}
+    }
     __aicore__ inline void wait(uint32_t phase, uint32_t block, uint32_t expect) const
     {
-        while (!ready(phase, block, expect)) {
-            const auto t = asc_get_system_cycle();
-            while (asc_get_system_cycle() - t < 64U) {}
-        }
+        while (!ready(phase, block, expect)) backoff();
         asc_sync_data_barrier(DSB_DDR);
     }
 };
@@ -251,16 +250,17 @@ struct Schedule {
                 }
                 const uint32_t blocks = panelCount(encoded);
                 const uint32_t upEnd = blocks * u, downEnd = blocks * d;
-                const bool shortTail = !Packed && groups == 1 && (downEnd & 15U) > d;
-                const uint32_t last = down + 16 < downEnd ? down + 16 : downEnd;
-                // Preserve enough ready up panels to cover each down turn.
-                const uint32_t slack = f.a.bs * f.routesN() < 128U * f.locals() ? 1U : 2U;
-                // During drain, a partial final up turn can hold a complete
-                // down panel behind its slowest activation. Advance it while
-                // at most five down turns are still available to hide FIX.
-                const bool drainUp = !Packed && groups >= 4U && blocks >= 16U &&
-                                     up + step >= upEnd && down + 5U * step >= downEnd;
-                if (up < upEnd && (drainUp || down >= downEnd || up < u * (slack + (last + d - 1U) / d))) {
+                // Rotate the final down tasks onto lanes with one fewer
+                // up tile. Split only when two turns and the shared tail
+                // fit those lanes. All three consumers use this iterator.
+                const uint32_t light = step - upEnd % step;
+                const uint32_t rest = downEnd % step;
+                const bool shortTail = !Packed && groups == 1U && d <= light &&
+                                       rest > light && rest <= 2U * light;
+                // Cover the next G2 turn, then keep two G1 panels ahead.
+                const uint32_t last = down + step < downEnd ? down + step : downEnd;
+                const uint32_t required = (last + d - 1U) / d;
+                if (up < upEnd && (down >= downEnd || up < u * (required + 2U))) {
                     first = true;
                     shared = false;
                     count = upEnd;
@@ -271,7 +271,7 @@ struct Schedule {
                     shared = first = false;
                     count = downEnd;
                     base = down;
-                    if (shortTail && down + 16U >= downEnd) step = d;
+                    if (shortTail && down + step >= downEnd) step = light;
                     down += step;
                     origin = sharedUp + upEnd;
                 } else if (tail < groups * d) {
@@ -294,10 +294,11 @@ struct Schedule {
             const uint32_t n = (f.core >> 4) * width + i % width;
             if (shared) {
                 const uint32_t left = f.a.bs - m * 256U;
-                out = {m, n, 0, left < 256U ? left : 256U, true, first};
+                out = {m, n, 0, left < 256U ? left : 256U, true, first, !m, m + 1U == groups};
             } else {
-                auto* p = f.panels() + m;
-                out = {m, n, asc_load_dev(&p->expert), asc_load_dev(&p->rows), false, first};
+                const Panel panel = asc_load_dev(f.panels() + m);
+                out = {m, n, panelExpert(panel), panelRows(panel), false, first,
+                       panelFirst(panel) == 0, (panel & LastPanel) != 0};
             }
             return true;
         }

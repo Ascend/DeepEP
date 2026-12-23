@@ -74,7 +74,8 @@ struct Engine {
         auto* sx = reinterpret_cast<__gm__ int16_t*>(f.scales(t.shared, t.up, t.block));
         auto* sb = b.scale + b.index * (b.k / 64) * Columns;
         const auto reuse = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
-        const auto hint = f.a.bs > 256 ? reuse : asc_load_l2_cache_mode::NOTALLOC_KEEP;
+        // Weight data and its scale follow the same expert lifetime.
+        const auto hint = t.lastPanel ? asc_load_l2_cache_mode::NOTALLOC_KEEP : reuse;
         // G1 rotates its own slots. G2 and the issue watermark count all tasks.
         const uint32_t fixSequence = Packed && t.up ? upSerial++ : serial;
         // Two consecutive FP4 NZ strips share one 64 KiB L1 credit. G2
