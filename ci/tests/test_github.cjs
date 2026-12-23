@@ -201,6 +201,19 @@ test('prepare checks the current authorizer and default branch definition', asyn
   assert.deepEqual(revoked.statuses, []);
 });
 
+test('scheduled smoke runs check the trusted revision without requiring a manual requester', async () => {
+  const m = mocks();
+  m.context.eventName = 'schedule';
+  m.env = { ...env, CI_PR: '', GITHUB_RUN_ATTEMPT: '1' };
+  m.github.rest.repos.getCollaboratorPermissionLevel = assert.fail;
+  await prepareDaily(m);
+  await assert.rejects(prepareDaily({ ...m, context: { ...m.context, ref: 'refs/heads/topic' } }), /default branch/);
+  await assert.rejects(prepareDaily({ ...m, context: { ...m.context, sha: env.CI_HEAD_SHA } }), /workflow revision/);
+  m.env.GITHUB_RUN_ATTEMPT = '2';
+  m.github.rest.repos.getCollaboratorPermissionLevel = async () => ({ data: { permission: 'read' } });
+  await assert.rejects(prepareDaily(m), /write access/);
+});
+
 test('Daily runs the default suite on the exact default branch revision', async () => {
   const m = mocks();
   m.github.rest.pulls.get = async () => assert.fail('Looked up a PR');
@@ -274,6 +287,33 @@ function writeArtifacts(workspace, result) {
   }
 }
 
+test('only Nightly points to the archived CANN log when the test report is missing', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-daily-log-'));
+  try {
+    const m = mocks();
+    m.env = { ...env, CI_PR: '', CI_A5_RESULT: 'failure', GITHUB_WORKSPACE: workspace };
+    const summaries = [];
+    m.core.summary.addRaw = function (text) { summaries.push(text); return this; };
+    const reports = path.join(workspace, 'reports');
+    fs.mkdirSync(reports);
+    await finalizeDaily(m);
+    assert.match(m.failures.at(-1), /Missing report for this attempt/);
+
+    fs.writeFileSync(path.join(reports, 'daily-cann.log'), 'installer output');
+    await finalizeDaily(m);
+    assert.match(m.failures.at(-1), /daily-cann\.log/);
+    assert.equal(summaries.at(-1), `failure: ${m.failures.at(-1)}`);
+    assert.deepEqual(m.statuses, []);
+
+    await finalizeDaily({ core: m.core, env: { ...m.env, CI_DOWNLOAD_RESULT: 'failure' } });
+    assert.match(m.failures.at(-1), /artifact download did not succeed/);
+    await finalize({ ...m, env: { ...m.env, CI_PR: env.CI_PR } });
+    assert.match(m.failures.at(-1), /Missing report for this attempt/);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
 test('default branch runs verify archived evidence without writing PR gate statuses', async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-main-npu-'));
   try {
@@ -282,8 +322,14 @@ test('default branch runs verify archived evidence without writing PR gate statu
     m.github.rest.repos.getBranch = async () => assert.fail('Looked up a moving branch tip');
     m.env = { ...env, CI_PR: '', CI_HEAD_SHA: env.CI_TRUSTED_SHA, GITHUB_WORKSPACE: workspace };
     writeArtifacts(workspace, { ...report(), pr: '', head_sha: env.CI_TRUSTED_SHA });
+    fs.writeFileSync(path.join(workspace, 'reports/daily-cann.log'), 'installed');
     await finalizeDaily({ core: m.core, env: m.env });
     assert.deepEqual(m.failures, []);
+    const wheel = path.join(workspace, 'reports/package/dist/test.whl');
+    fs.writeFileSync(wheel, 'different wheel');
+    await finalizeDaily({ core: m.core, env: m.env });
+    assert.match(m.failures.at(-1), /wheel checksum mismatch/);
+    fs.writeFileSync(wheel, 'test wheel');
     fs.rmSync(path.join(workspace, 'reports/default/mesh_pcie-dispatch-t32/rank-0.json'));
     await finalizeDaily({ core: m.core, env: m.env });
     assert.match(m.failures.at(-1), /rank report count/);

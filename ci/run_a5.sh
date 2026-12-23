@@ -9,6 +9,24 @@ if [[ ! -f "$config" ]]; then
     exit 1
 fi
 source "$config"
+# A custom runner.env can load the image SDK. Select the daily build last.
+if [[ "${DEEPEP_CI_DAILY_CANN:-false}" == true ]]; then
+    daily_root="${DEEPEP_CI_WORK:?Daily CANN requires the job container}/Ascend"
+    daily_env="$daily_root/cann/set_env.sh"
+    if [[ ! -f "$daily_env" ]]; then
+        daily_env="$daily_root/ascend-toolkit/set_env.sh"
+    fi
+    set +u
+    source "$daily_env"
+    set -u
+    for path in "${ASCEND_HOME_PATH:?}" "${ASCEND_OPP_PATH:?}" "$ASCEND_HOME_PATH/tools/bisheng_compiler/bin/bisheng"; do
+        if [[ "$(realpath -e "$path")" != "$daily_root/"* ]]; then
+            echo "Daily CANN path missing or outside $daily_root: $path" >&2
+            exit 1
+        fi
+    done
+    echo "Daily CANN: $ASCEND_HOME_PATH"
+fi
 : "${DEEPEP_CI_DEVICES:?Set the reserved device IDs in runner.env}"
 : "${DEEPEP_CI_MASTER_PORT:?Set a reserved master port in runner.env}"
 : "${DEEPEP_CI_SHMEM_PORT:?Set a reserved SHMEM port in runner.env}"
