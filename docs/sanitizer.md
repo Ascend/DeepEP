@@ -53,7 +53,11 @@ racecheck 每次 Dispatch 完成设备同步后，逐秒通过 TCPStore 汇总�
 每个 rank 另存 `.console.log`；缓存不足的 `records undetected` 告警只出现在
 控制台，也会使覆盖缺失并阻止下一次调用。开始/结束次数仅从工具日志统计，
 避免控制台镜像导致重复计数。`--sanitizer-cache-size` 指定每核记录缓存 MB，
-默认 100；上述四个 case 的补测使用 256，并在 JSON 中记录实际参数。
+默认 100，实际参数记录在 JSON 中；补测曾尝试 256 MB。
+当前安装版本对 A5 按 `3×blockDim` 预留记录槽。56 个 AIV 的 256 MB 请求会被
+算成 43,008 MB，超过工具的 24,576 MB 总量上限，初始化被拒绝。
+注入层 `[ERROR]` 也会立即使记录不可靠并结束等待。完整补测须先解决隔离工具的
+记录容量问题；增大缓存参数不能单独保证完整覆盖。
 
 需要逐类判断告警时，可追加 `--sanitizer-report-only` 收集完整诊断。
 该选项仍要求工具与正确性 worker 正常结束，JSON 中保留原始告警及检测状态；
@@ -97,6 +101,22 @@ export PATH="/tmp/mssanitizer-racecheck-fixed/mssanitizer/bin:$PATH"
 核内/同流水 UB、mixed AIV/AICUBE UB、其它芯片和 GM 仍调用原检测函数。
 原事件流及向量时钟保留，结果索引恢复后由原工具报告。系统安装和原检测库
 不修改；不支持的库或 ABI 会拒绝构建。该优化不屏蔽 Count/packet 的 GM 告警。
+
+需要每核 256 MB 时，可在上述隔离副本上调整精确版本的记录总量限制：
+
+```bash
+python scripts/build_mssanitizer_capacity.py \
+  --tool-root /tmp/mssanitizer-racecheck-fixed/mssanitizer \
+  --output /tmp/mssanitizer-capacity-fixed
+export PATH="/tmp/mssanitizer-capacity-fixed/mssanitizer/bin:$PATH"
+```
+
+脚本要求 Linux x86_64，核对注入库 SHA256，仅将总量比较和对应诊断的两个常量字节
+从 24 GiB 改为 48 GiB；记录槽编号、SIMD/SIMT 布局、单核 1..8192 MB 限制、
+工具检测逻辑及其余库保持原样。十一项 CPU 对照执行原库和候选库的实际比较指令，
+包含总量边界及非法单核缓存。56 AIV 的 256 MB 记录区仍为 42 GiB/设备；
+运行前应确认设备空闲、HBM 足够容纳记录区和应用 buffer，Host 有足够可用内存。
+初始化错误、丢记录及分析未完成仍不计覆盖。完整设备验证结果随运行产物保存。
 
 ## 实验结果
 

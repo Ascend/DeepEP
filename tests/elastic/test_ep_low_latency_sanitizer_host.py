@@ -178,6 +178,29 @@ class SanitizerHostTest(unittest.TestCase):
                 self.assertEqual(forwarded.getvalue(), console.read_text())
             self.assertEqual(console.read_text().splitlines(), ["stdout", "stderr"])
 
+    def test_injection_init_error_stops_analysis_without_waiting_for_deadline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = st.parse_args(["--sanitizer", "racecheck", "--sanitizer-log-dir", directory])
+            args.sanitizer_control_group = SimpleNamespace(all_gather=lambda local, stage: [local])
+            console = Path(directory) / "racecheck_rank_000.console.log"
+            with patch.dict(os.environ, DEEPEP_ST_SANITIZER_CONSOLE_FILE=str(console)):
+                scope = st.SanitizerRacecheckScope(args, 0)
+            scope.expected = 1
+            scope.logfile.write_text("[mssanitizer] Start racecheck sanitizer on kernel dispatch_jit\n")
+            console.write_text(
+                "[2026-12-23 08:56:38] [88429] [LaunchInitFinalize.cpp:134] [ERROR] "
+                "cache size must be [1, 8192](MB), total cache size must less than 24576MB, "
+                "but current cache size is 224 MB, total cache size is 37632 MB\n"
+            )
+            evidence = scope.read_progress()
+            self.assertEqual(evidence["coverage"], "missing")
+            self.assertEqual(evidence["diagnostics_status"], "error")
+            self.assertEqual(len(evidence["record_errors"]), 1)
+            with patch.object(st.time, "sleep") as pause:
+                with self.assertRaisesRegex(RuntimeError, "records are unreliable"):
+                    scope.wait_analysis()
+            pause.assert_not_called()
+
     def fake_tool(self, run, console=""):
         def popen(command, env, **kwargs):
             run(command, env)

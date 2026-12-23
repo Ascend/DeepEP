@@ -3209,10 +3209,12 @@ def sanitizer_log_evidence(text, tool, kernel, console_text=""):
     # The tool mirrors some log entries to stdout, but emits cache-loss warnings
     # only there. Merge diagnostics, counting target launches only from the log.
     lines = list(dict.fromkeys([*lines, *console_text.splitlines()]))
+    injection_error = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]\s+\[\d+\]\s+\[[^\]]+:\d+\]\s+\[ERROR\]")
     diagnostics = [
         line
         for line in lines
         if line.startswith(("====== ERROR:", "====== WARNING:"))
+        or injection_error.match(line)
         or re.search(
             r"\[mssanitizer\].*(?:ERROR:|\[error\]|See all detected errors above|"
             r"Parse record failed|exceed the max record buffer size|records? undetected)",
@@ -3228,13 +3230,16 @@ def sanitizer_log_evidence(text, tool, kernel, console_text=""):
     record_errors = [
         line
         for line in lines
-        if "[mssanitizer]" in line
-        and re.search(
-            r"Parse record failed|Unknown RecordType|exceed the max record buffer size|"
-            r"records? (?:were |was )?discarded|records? undetected|"
-            r"detection result may(?:be| be) unreliable",
-            line,
-            re.IGNORECASE,
+        if injection_error.match(line)
+        or (
+            "[mssanitizer]" in line
+            and re.search(
+                r"Parse record failed|Unknown RecordType|exceed the max record buffer size|"
+                r"records? (?:were |was )?discarded|records? undetected|"
+                r"detection result (?:may(?:be| be)|is) unreliable",
+                line,
+                re.IGNORECASE,
+            )
         )
     ]
     covered = bool(starts) and len(starts) == len(finishes) and not record_errors
