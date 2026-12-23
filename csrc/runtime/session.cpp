@@ -236,7 +236,6 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
             check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, kEp16QpCount),
                   "aclshmemx_set_qp_num(EP16 URMA)");
         }
-        }
         if (megamoe_roce_) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, options.roce_qps), "MegaMoE RoCE QPs");
         if (options.dedicated_peer_qp) {
             // MegaMoE owns one UDMA QP per peer and does not use shared Clos

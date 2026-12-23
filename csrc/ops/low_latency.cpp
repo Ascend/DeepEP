@@ -200,8 +200,6 @@ void bind_low_latency(py::module_& module)
 {
     if (deepep_ll_core_protocol_version() != deep_ep::kLlCoreProtocolVersion)
         throw std::runtime_error("LL Host/device core protocol mismatch; rebuild and reinstall the complete wheel");
-    module.attr("low_latency_pair8_fixed_pitch") = true;
-    module.attr("low_latency_pair8_tag") = deep_ep::kPair8HandleTag;
     module.attr("low_latency_put_route_tag") = deep_ep::kEpServerDedupPutRouteTag;
     module.attr("low_latency_core_protocol") = deep_ep::kLlCoreProtocolVersion;
     module.attr("low_latency_roce_qps_per_peer") = 0;  // actual active physical cores
@@ -328,7 +326,6 @@ void bind_low_latency(py::module_& module)
             try {
                 auto plan = layout(p, b, h, k, e, mode);
                 py::dict result;
-                result["pair8"] = false;
                 result["capacity_rows"] = plan.capacityRows;
                 // Smooth INT8 emits one FP32 scale per expanded row; the legacy
                 // per-128 packing only applies to prequantized FP8.
