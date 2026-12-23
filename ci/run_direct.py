@@ -1,5 +1,5 @@
 # Copyright (c) 2026, Lu Lu
-"""Single-host accuracy checks for the installed public mesh_pcie V2 buffer."""
+"""Single-host accuracy checks for the installed public Direct V2 buffer."""
 
 import argparse
 from datetime import timedelta
@@ -14,10 +14,17 @@ import torch_npu  # noqa: F401
 
 import deep_ep
 
+# The CLI names the expected backend. A5 must discover Mesh PCIe automatically.
+_BACKENDS = {
+    "mesh_pcie": ("auto", ("rootinfo", "dcmi_board_rule"), "mte", 8),
+    "global_clos": ("global_clos", ("explicit",), "udma", 32),
+}
 
-def run_check(check, tokens):
+
+def run_check(check, tokens, hidden, machine_type):
     rank, world = dist.get_rank(), dist.get_world_size()
-    hidden, topk, experts = 7168, 6, 256
+    requested_machine, expected_sources, expected_transport, num_sms = _BACKENDS[machine_type]
+    topk, experts = 6, 256
     local_experts = experts // world
     warmup = torch.tensor([rank + 1], dtype=torch.int32, device="npu")
     dist.all_reduce(warmup)
@@ -31,6 +38,13 @@ def run_check(check, tokens):
     columns = torch.arange(hidden, dtype=torch.float32).remainder(16)
     outgoing = (rows + columns + 32 * rank).bfloat16()
     incoming = (rows + columns + 32 * ((rank - 1) % world)).bfloat16()
+    if machine_type == "global_clos":
+        # Tag each row with the token ID. Hex digits stay exact after division by 16 and FP8 conversion.
+        ids = torch.arange(tokens)
+        for column, shift in enumerate(range(0, (tokens - 1).bit_length(), 4)):
+            digit = (ids >> shift) & 0xF
+            outgoing[:, column] = digit
+            incoming[:, column] = digit
 
     checks = 0
     for fp8 in (False, True):
@@ -40,12 +54,18 @@ def run_check(check, tokens):
             hidden=hidden,
             num_topk=topk,
             use_fp8_dispatch=fp8,
-            machine_type="mesh_pcie",
+            machine_type=requested_machine,
             explicitly_destroy=True,
         )
         try:
-            if buffer.machine_type != "mesh_pcie" or buffer.transport != "mte":
-                raise RuntimeError("Expected the public mesh_pcie Direct MTE backend")
+            actual_machine, transport = buffer.machine_type, buffer.transport
+            if actual_machine != machine_type or transport != expected_transport:
+                raise RuntimeError(f"Expected {machine_type}/{expected_transport}, got {actual_machine}/{transport}")
+            selection_source = buffer.machine_selection["source"]
+            if selection_source not in expected_sources:
+                raise RuntimeError(
+                    f"Expected {machine_type} selection source in {expected_sources}, got {selection_source}"
+                )
             payload = outgoing.npu()
             if fp8:
                 # Transfer FP8 as raw bytes so exact comparisons do not depend on a cast kernel.
@@ -62,7 +82,7 @@ def run_check(check, tokens):
                     topk_idx=route,
                     topk_weights=weights.npu() if weighted else None,
                     num_experts=experts,
-                    num_sms=8,
+                    num_sms=num_sms,
                     do_expand=False,
                     async_with_compute_stream=True,
                 )
@@ -84,7 +104,7 @@ def run_check(check, tokens):
                         expert_input * 2,
                         handle,
                         topk_weights=recv_weights,
-                        num_sms=8,
+                        num_sms=num_sms,
                         async_with_compute_stream=True,
                     )
                     event.current_stream_wait()
@@ -99,23 +119,27 @@ def run_check(check, tokens):
                 checks += 1
         finally:
             buffer.destroy()
-    return checks
+    return checks, actual_machine, transport, selection_source
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--machine-type", choices=tuple(_BACKENDS), required=True)
     parser.add_argument("--check", choices=("dispatch", "combine"), required=True)
     parser.add_argument("--tokens", type=int, required=True)
+    parser.add_argument("--hidden", type=int, choices=(2816, 6144, 7168), default=7168)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     rank = int(os.environ["RANK"])
     world = int(os.environ["WORLD_SIZE"])
     if int(os.environ["LOCAL_WORLD_SIZE"]) != world:
-        parser.error("mesh_pcie checks require all ranks on one host")
+        parser.error("Direct CI checks require all ranks on one host")
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("hccl", timeout=timedelta(seconds=120))
     try:
-        checks = run_check(args.check, args.tokens)
+        checks, machine_type, transport, selection_source = run_check(
+            args.check, args.tokens, args.hidden, args.machine_type
+        )
         torch.npu.synchronize()
     finally:
         dist.destroy_process_group()
@@ -125,15 +149,17 @@ def main():
         world_size=world,
         check=args.check,
         tokens=args.tokens,
-        machine_type="mesh_pcie",
-        transport="mte",
+        hidden=args.hidden,
+        machine_type=machine_type,
+        transport=transport,
+        selection_source=selection_source,
         checks=checks,
         source_sha256=build["source_sha256"],
         passed=True,
     )
     with (args.output / f"rank-{rank}.json").open("x", encoding="utf-8") as stream:
         json.dump(report, stream)
-    print(f"EP{world} mesh_pcie {args.check}: rank {rank}, {checks} cases passed", flush=True)
+    print(f"EP{world} {machine_type}/{transport} {args.check}: rank {rank}, {checks} cases passed", flush=True)
 
 
 if __name__ == "__main__":

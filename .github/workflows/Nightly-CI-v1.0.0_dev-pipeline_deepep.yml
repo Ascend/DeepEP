@@ -1,27 +1,21 @@
 name: DeepEP Nightly CI
-run-name: 'DeepEP Nightly CI ${{ github.ref_name }} (${{ inputs.ci_mode }})'
+run-name: 'DeepEP Nightly CI ${{ github.ref_name }}'
 
 on:
   workflow_dispatch:
-    inputs:
-      ci_mode:
-        description: Correctness matrix for mesh_pcie with MegaMoE
-        type: choice
-        options: [quick, full]
-        default: quick
 
 permissions:
   contents: read
 
 concurrency:
-  group: deepep-daily-mesh-pcie
+  group: deepep-daily-default
   cancel-in-progress: false
 
 env:
   CI_HEAD_SHA: ${{ github.sha }}
   CI_BASE_SHA: ${{ github.sha }}
   CI_TRUSTED_SHA: ${{ github.workflow_sha }}
-  CI_MODE: ${{ inputs.ci_mode }}
+  CI_MODE: default
   CI_PR: ''
 
 jobs:
@@ -40,9 +34,11 @@ jobs:
           script: |
             await require('./ci/github.cjs').prepareDaily({ github, context, env: process.env });
 
-  mesh-pcie:
+  a5:
     needs: prepare
-    runs-on: [self-hosted, linux, ascend950, deepep-ci]
+    runs-on: linux-amd64-a5-4
+    container:
+      image: swr.cn-south-1.myhuaweicloud.com/ascendhub/torch-npu:2.12.0.post3-cann9.2.0-950-ubuntu22.04-py3.12
     timeout-minutes: 300
     steps:
       - name: Check out trusted CI
@@ -58,25 +54,27 @@ jobs:
           path: source
           persist-credentials: false
       - name: Build and install wheel, then run device checks
-        run: bash trusted-ci/ci/run_a5.sh "$GITHUB_WORKSPACE/source" "$RUNNER_TEMP/deepep-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+        run: bash trusted-ci/ci/run_a5_container.sh
       - name: Preserve reports and logs
         if: always()
         uses: actions/upload-artifact@v6
+        env:
+          REPORTS: deepep-${{ github.run_id }}-${{ github.run_attempt }}
         with:
-          name: deepep-daily-${{ github.run_id }}-${{ github.run_attempt }}
+          name: deepep-${{ github.run_id }}-${{ github.run_attempt }}-default
           path: |
-            ${{ runner.temp }}/deepep-${{ github.run_id }}-${{ github.run_attempt }}/result.json
-            ${{ runner.temp }}/deepep-${{ github.run_id }}-${{ github.run_attempt }}/*.log
-            ${{ runner.temp }}/deepep-${{ github.run_id }}-${{ github.run_attempt }}/package/validation.json
-            ${{ runner.temp }}/deepep-${{ github.run_id }}-${{ github.run_attempt }}/package/*tests.xml
-            ${{ runner.temp }}/deepep-${{ github.run_id }}-${{ github.run_attempt }}/package/dist/*
-            ${{ runner.temp }}/deepep-${{ github.run_id }}-${{ github.run_attempt }}/mesh-pcie/**/*.json
-            ${{ runner.temp }}/deepep-${{ github.run_id }}-${{ github.run_attempt }}/megamoe/**/*.json
+            ${{ env.REPORTS }}/result.json
+            ${{ env.REPORTS }}/*.log
+            ${{ env.REPORTS }}/package/validation.json
+            ${{ env.REPORTS }}/package/*tests.xml
+            ${{ env.REPORTS }}/package/dist/*
+            ${{ env.REPORTS }}/default/**/*.json
+            ${{ env.REPORTS }}/megamoe/**/*.json
           if-no-files-found: error
           retention-days: 7
 
   summarize:
-    needs: [prepare, mesh-pcie]
+    needs: [prepare, a5]
     if: always() && needs.prepare.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -92,12 +90,12 @@ jobs:
         id: reports
         continue-on-error: true
         with:
-          name: deepep-daily-${{ github.run_id }}-${{ github.run_attempt }}
+          name: deepep-${{ github.run_id }}-${{ github.run_attempt }}-default
           path: reports
       - name: Validate results
         uses: actions/github-script@v8
         env:
-          CI_A5_RESULT: ${{ needs.mesh-pcie.result }}
+          CI_A5_RESULT: ${{ needs.a5.result }}
           CI_DOWNLOAD_RESULT: ${{ steps.reports.outcome }}
         with:
           script: |

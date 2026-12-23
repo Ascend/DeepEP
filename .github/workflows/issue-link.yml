@@ -1,0 +1,69 @@
+name: DeepEP Linked Issue
+
+on:
+  pull_request_target:
+    types: [opened, reopened, edited, synchronize, ready_for_review]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Open pull request number
+        type: number
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Filter comments before joining the PR queue so they cannot replace a pending check.
+  authorize_comment:
+    if: >-
+      github.event_name == 'issue_comment' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      github.event.issue.pull_request && github.event.issue.state == 'open' &&
+      contains(github.event.comment.body, '/check-issue')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      allowed: ${{ steps.access.outputs.result }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: ci
+      - uses: actions/github-script@v8
+        id: access
+        with:
+          script: |
+            return await require('./ci/linked_issue.cjs').canRecheckFromComment({ github, context, core });
+
+  verify:
+    needs: authorize_comment
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && !cancelled() &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'pull_request_target' && github.event.pull_request.state == 'open') ||
+       (github.event_name == 'issue_comment' && needs.authorize_comment.result == 'success' &&
+        needs.authorize_comment.outputs.allowed == 'true'))
+    concurrency:
+      group: linked-issue-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # Run only the trusted workflow revision, including for PRs from forks.
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: ci
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            await require('./ci/linked_issue.cjs').checkLinkedIssues({ github, context, core });
