@@ -210,7 +210,8 @@ class Runtime:
                             self.device,
                             self._ranks_per_node,
                             {"XSCALE": 1, "HNS_1825": 2}.get(getattr(native, "shmem_rdma_backend", "NONE"), 0)
-                            if getattr(native, "shmem_sdk_matches", False) else 0,
+                            if getattr(native, "shmem_sdk_matches", False)
+                            else 0,
                         ]
                     )
                 has_put_route = (
@@ -226,11 +227,19 @@ class Runtime:
                     + 64 * int(profile is not None and profile.peer_access_check)
                     # Bit 5 distinguishes LL RDMA from MegaMoE. Keep each protocol's existing wire value.
                     + 128 * int(self.use_roce or has_put_route)
-                    + 256 * int(self.ll_backend == "rdma" and size == 16 and
-                                getattr(native, "low_latency_pair8_tag", None) == _PAIR8_ROUTE_TAG)
+                    + 256
+                    * int(
+                        self.ll_backend == "rdma"
+                        and size == 16
+                        and getattr(native, "low_latency_pair8_tag", None) == _PAIR8_ROUTE_TAG
+                    )
                     # PR101 peers use a shape-dependent mailbox pitch.
-                    + 512 * int(self.ll_backend == "rdma" and size == 16 and
-                                getattr(native, "low_latency_pair8_fixed_pitch", False))
+                    + 512
+                    * int(
+                        self.ll_backend == "rdma"
+                        and size == 16
+                        and getattr(native, "low_latency_pair8_fixed_pitch", False)
+                    )
                     + ((int(getattr(native, "megamoe_combine_qps", 0)) << 8) if self.use_roce else 0)
                 )
                 if store_group:
@@ -297,12 +306,17 @@ class Runtime:
                             )
                 if self.ll_backend == "rdma":
                     topology = [None] * size
-                    mapping = tuple(os.environ.get(key, "") for key in (
-                        "ASCEND_RT_VISIBLE_DEVICES", "ASCEND_VISIBLE_DEVICES",
-                        "CUDA_VISIBLE_DEVICES", "PROBE_VISIBLE_DEVICES"))
+                    mapping = tuple(
+                        os.environ.get(key, "")
+                        for key in (
+                            "ASCEND_RT_VISIBLE_DEVICES",
+                            "ASCEND_VISIBLE_DEVICES",
+                            "CUDA_VISIBLE_DEVICES",
+                            "PROBE_VISIBLE_DEVICES",
+                        )
+                    )
                     if store_group:
-                        topology = group.all_gather(
-                            [_host_boot_id(), list(mapping), self.device], "ndr topology")
+                        topology = group.all_gather([_host_boot_id(), list(mapping), self.device], "ndr topology")
                     else:
                         dist.all_gather_object(topology, (_host_boot_id(), mapping, self.device), group=group)
                     validate_ndr_topology(topology)
@@ -433,10 +447,11 @@ class Runtime:
 
     def _host_collective(self, operation, prepare=None):
         # No new submissions may race this collective. Device completion covers
-        # all streams; LL kernels quiet their owned QPs before returning.
+        # all streams and all ranks, including EP16's application consumers.
         if self.coordination_failed:
             raise RuntimeError("NDR coordination failed; restart the distributed job")
         import torch.distributed as dist
+
         try:
             error = None
             try:
@@ -460,9 +475,7 @@ class Runtime:
                 raise RuntimeError(f"NDR device completion failed: {failures}")
             # First-use Dispatch initialization and Combine reuse need only
             # the native barrier acknowledgement after their host exchange.
-            native_operation = (
-                "barrier" if operation in ("combine_reuse", "dispatch_init") else operation
-            )
+            native_operation = "barrier" if operation in ("combine_reuse", "dispatch_init") else operation
             getattr(self.native, native_operation)(host_coordinated=True)
             if os.environ.get("DEEPEP_LL_INIT_TRACE") == "1":
                 print(f"[DeepEP init] rank={self.rank} HCCL {operation} complete", flush=True)
@@ -479,6 +492,10 @@ class Runtime:
                 return
             if not self.host_coordinated:
                 raise RuntimeError("EP16 Dispatch initialization requires host coordination")
+            if self.low_latency_dispatch_initialized:
+                # Complete every peer's consumers before resetting phases and
+                # seeding the banks. dispatch_init prepares before its exchange.
+                self._host_collective("barrier")
 
             def prepare():
                 native = require_native("EP16 Dispatch bank initialization")

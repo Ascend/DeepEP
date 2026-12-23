@@ -94,8 +94,8 @@ SessionOptions legacy_options(bool udma, bool megamoe, bool mpi, bool combine_on
 {
     if (megamoe && udma)
         throw std::invalid_argument("MegaMoE UDMA resources must be selected through its backend factory");
-    return SessionOptions{megamoe, udma, false, megamoe ? (1ULL << 30) : ((1ULL << 63) - 1U), 0, mpi,
-                          combine_only, use_1g_huge_pages};
+    return SessionOptions{megamoe, udma, false,        megamoe ? (1ULL << 30) : ((1ULL << 63) - 1U),
+                          0,       mpi,  combine_only, use_1g_huge_pages};
 }
 }  // namespace
 
@@ -107,9 +107,9 @@ bool Session::busy()
 
 Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool udma,
                  bool megamoe, bool mpi, bool combine_only, bool use_1g_huge_pages)
-: Session(rank, size, bytes, endpoint, timeout,
-          legacy_options(udma, megamoe, mpi, combine_only, use_1g_huge_pages))
-{}
+    : Session(rank, size, bytes, endpoint, timeout, legacy_options(udma, megamoe, mpi, combine_only, use_1g_huge_pages))
+{
+}
 
 Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout,
                  const SessionOptions& options)
@@ -198,10 +198,12 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
                                   : ACLSHMEM_DATA_OP_MTE;
 #ifdef DEEPEP_LL_RDMA
     if (cross_host_roce)
-        attr.option_attr.data_op_engine_type = static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE);
+        attr.option_attr.data_op_engine_type =
+            static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE);
 #endif
-    if (megamoe_roce_) attr.option_attr.data_op_engine_type =
-        static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE);
+    if (megamoe_roce_)
+        attr.option_attr.data_op_engine_type =
+            static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE);
     attr.option_attr.shm_init_timeout = timeout;
     attr.option_attr.shm_create_timeout = timeout;
     attr.option_attr.control_operation_timeout = timeout;
@@ -222,15 +224,26 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         if (cross_host_roce) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, ll_rdma_qps_), "ROCE QP configuration");
 #endif
         if (ep16_pair8_urma) {
-            // Compact11 sparse UDMA QPs (11 allocated / 8 active Jettys < 32/UDIE)
-            // coexist with MTE peerMems for EP16 BS<=256 MEM + BS>256 Pure-URMA Combine.
-            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, 8U), "aclshmemx_set_qp_num(EP16 Pair8 URMA)");
+            // Dispatch uses Sender QPs 0..7 and Relay QPs 8..23. Same-zone
+            // peers expose all 24 QPs; the paired endpoint reserves 0..11.
+            // Serialized Pair8 Combine reuses QPs 0..7.
+            constexpr uint32_t kEp16QpCount = 24U;
+            constexpr uint64_t kSenderQpMask = (1ULL << 12U) - 1ULL;
+            constexpr uint64_t kRelayQpMask = kSenderQpMask << 12U;
+            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, kEp16QpCount),
+                  "aclshmemx_set_qp_num(EP16 Pair8/Dispatch URMA)");
             if (set_masks) {
                 std::vector<uint64_t> masks(size, 0ULL);
                 for (int peer = 0; peer < size; ++peer) {
-                    masks[peer] = (peer == rank) ? 0ULL : (((rank >> 2) == (peer >> 2)) ? 1ULL : 0xffULL);
+                    if (peer == rank) continue;
+                    const uint64_t combine_mask = ((rank >> 2) == (peer >> 2)) ? 1ULL : 0xffULL;
+                    const bool same_zone = ((rank ^ peer) & 8) == 0;
+                    const bool paired_relay = peer == (rank ^ 8);
+                    masks[peer] = combine_mask | (same_zone || paired_relay ? kSenderQpMask : 0ULL) |
+                                  (same_zone ? kRelayQpMask : 0ULL);
                 }
-                check(set_masks(masks.data(), masks.size()), "aclshmemx_set_udma_peer_qp_masks(EP16 Pair8 URMA)");
+                check(set_masks(masks.data(), masks.size()),
+                      "aclshmemx_set_udma_peer_qp_masks(EP16 Pair8/Dispatch URMA)");
                 sparse_qp_enabled_ = true;
             }
         }
@@ -286,7 +299,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
             // Peer-table aggregate packets require physical 512B boundaries.
             init_trace(rank, "workspace allocation enter");
             workspace_ = (udma || ll_rdma_ || megamoe_roce_ || ep16_pair8_urma) ? aclshmem_align(512U, allocation_bytes)
-                                                                               : aclshmem_malloc(allocation_bytes);
+                                                                                : aclshmem_malloc(allocation_bytes);
             init_trace(rank, "workspace allocation return");
         }
         if (workspace_ == nullptr) {
@@ -496,8 +509,12 @@ void Session::barrier(bool host_coordinated)
         if (!host_coordinated) throw std::runtime_error("NDR barrier requires HCCL Host coordination");
         return;
     }
-    try { checked_barrier(rank_); }
-    catch (...) { poisoned_ = true; throw; }
+    try {
+        checked_barrier(rank_);
+    } catch (...) {
+        poisoned_ = true;
+        throw;
+    }
 }
 
 void Session::close(bool host_coordinated)
@@ -509,8 +526,12 @@ void Session::close(bool host_coordinated)
     check_context();
     if ((ll_rdma_ || megamoe_roce_) && !host_coordinated)
         throw std::runtime_error("NDR close requires HCCL Host coordination");
-    try { if (!ll_rdma_ && !megamoe_roce_) checked_barrier(rank_); }
-    catch (...) { poisoned_ = true; throw; }
+    try {
+        if (!ll_rdma_ && !megamoe_roce_) checked_barrier(rank_);
+    } catch (...) {
+        poisoned_ = true;
+        throw;
+    }
     if (workspace_ != nullptr && !use_1g_huge_pages_) {
         aclshmem_free(workspace_);
         workspace_ = nullptr;

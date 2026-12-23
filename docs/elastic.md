@@ -24,6 +24,7 @@ HT 在 EP8/16 默认使用 rank 去重，同一 token 在同一 rank 的专家�
 ## 路径选择
 
 fresh dispatch 按调用参数、非零 Buffer 上限、实际 B 的顺序解析 `M=num_max_tokens_per_rank`。当 `0 < B ≤ M ≤ 256` 且 dtype、EP、权重及调用选项符合 LL 要求时，优先选择低时延路径。否则仅在 HT 支持完整调用时使用 HT；不支持的组合报错。
+EP16 RoCE Dispatch 的 LL 容量上限扩展到 M=512；该后端不回退到 HT。
 
 LL 选中后要求工作区**恰好 8 GiB**。容量错误直接报错，不因此切换到 HT。构造 Buffer 不选择算法，也不在 dispatch 时扩容、重新清零或创建 Session。`get_buffer_size_hint()` 只计算 HT 需求，不能用于计算 LL 容量。
 
@@ -80,7 +81,12 @@ HT combine 默认使用三个 SO 窗口；T=4096、chunk=256 时按 8/4/4 个逻
 
 ### 输入与选项
 
-LL 按容量上限 M 选择传输路径：M≤32 不执行 server 级去重，32<M≤256 执行 server 级去重。路径由 M 决定，而非实际 B；例如 B=32、M=96 使用去重路径。dispatch 将 M 保存在 handle 中，combine 使用相同的选择，实际 Tensor shape 仍由 B 决定。
+EP16 RoCE Dispatch 按容量上限 M 选择两个模板：M≤80 使用原 MTE 实现，
+80<M≤512 使用批量 UDMA 实现。后者将数据请求和包内 epoch 对齐到完整的 512 字节包。
+选择依据是 M，而非实际 B；例如 B=1、M=512 仍使用大容量模板。
+同一个 Buffer 固定首次解析的 M，Host 初始化与设备模板共用同一阈值。
+
+其余 LL 路径按容量上限 M 选择传输路径：M≤32 不执行 server 级去重，32<M≤256 执行 server 级去重。路径由 M 决定，而非实际 B；例如 B=32、M=96 使用去重路径。dispatch 将 M 保存在 handle 中，combine 使用相同的选择，实际 Tensor shape 仍由 B 决定。
 
 | 项目 | 约束 |
 | --- | --- |
@@ -91,6 +97,10 @@ LL 按容量上限 M 选择传输路径：M≤32 不执行 server 级去重，32
 | Shape | H>0，1≤K≤32，P≤E≤1024，E 可被 P 整除；组合还须满足 Host 布局、UB 和工作区校验 |
 | 调度 | 默认固定调度，`num_sms=0`、`num_qps=0` |
 | 流与复用 | 默认流选项；不支持 cached dispatch、previous/epilogue event 或异步请求 |
+
+上表 token 范围在 EP16 RoCE Dispatch 中为 `0 ≤ B ≤ M ≤ 512`，M 必须为正数；
+其输入支持预量化 FP8，或 BF16 配合 `[1,H]` 的 Smooth 表直接生成共享 Smooth INT8 Group4，
+K 为 1～8，其余 shape 仍需通过 Host 布局校验。
 
 构造时 `hidden` 接受 0～7168（非零值按 BF16 的 16 或 FP8 的 128 对齐），`num_topk` 接受 0～16；0 表示不预绑定该维度，dispatch 仍执行实际 shape 校验。
 
@@ -116,6 +126,12 @@ LL 同样可以使用显式 `rank/world_size`，并设置 `num_bytes=8 << 30`，
 | 传入 EP group，`do_cpu_sync=None/True` | 使用该组 all_reduce 获取精确 R，返回 `[R,H]` |
 
 容量布局中仅有效路由对应的行可供消费，容量尾部不是有效 token。
+
+EP16 RoCE Dispatch 的 `handle.source_weights` 为本卡连续 FP32 `[M,K]`。前 B 行逐位保留输入
+`topk_weights`，包括由配对 rank 归约的槽位；容量尾部不初始化、不读取。它匹配
+[PR #45](https://github.com/Ascend/DeepEP/pull/45) 的 Combine：专家输出不预先乘权，Combine
+对每个有效槽位应用一次原始 gate。旧 PUT1 把第一跳首槽权重改为 1.0 的规则不适用于这个接口。
+权重在现有 Count 核中分段搬出，handle 拥有独立存储，不增加单独的拷贝 kernel。
 
 FP8 输出为 payload 与同 dtype scales 的元组。LL 的 `expert_recv_counts`、`num_unaligned_recv_tokens_per_expert`、`psum_num_recv_tokens_per_expert` 均为 `None`；内部 kernel 计数不属于可读取的公开专家计数接口。未使用行或槽位不承诺为零或 -1，不得把容量缓冲区的全部行当作有效专家输入。
 
