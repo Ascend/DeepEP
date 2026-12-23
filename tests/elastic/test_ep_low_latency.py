@@ -1031,8 +1031,8 @@ def verify_dispatch(recv, handle, entries, args, world, m, routes=None):
         ):
             raise AssertionError("FP8 scale layout mismatch")
     start = 0
-    pair8 = hasattr(handle, "pair8_plan")
-    if smooth or pair8:
+    ep16 = hasattr(handle, "num_tokens_per_rank")
+    if smooth or ep16:
         if args.group_backend == "tcpstore":
             rank = args.control_group.rank()
         else:
@@ -1041,7 +1041,7 @@ def verify_dispatch(recv, handle, entries, args, world, m, routes=None):
             rank = dist.get_rank()
     else:
         rank = 0
-    if smooth or pair8:
+    if smooth or ep16:
         if routes is None:
             routes = make_routes(world, args.num_tokens, args.num_topk, args.num_experts, args.seed, args.route)
         verify_group4_source_metadata(handle, args, world, rank, routes)
@@ -1067,7 +1067,7 @@ def verify_dispatch(recv, handle, entries, args, world, m, routes=None):
                 verify_group4_metadata(handle, args, world, rank, m, local, start, rows, order, routes)
                 start += len(rows)
                 continue
-            if pair8:
+            if ep16:
                 verify_group4_metadata(handle, args, world, rank, m, local, start, rows, order, routes)
             torch.testing.assert_close(block[order], reference, rtol=0, atol=0)
             if isinstance(recv, tuple):
@@ -1081,23 +1081,14 @@ def verify_dispatch(recv, handle, entries, args, world, m, routes=None):
 def verify_group4_source_metadata(handle, args, world, rank, routes):
     import torch
 
-    if hasattr(handle, "pair8_plan"):
-        plans = handle.pair8_plan.cpu()
+    if hasattr(handle, "num_tokens_per_rank"):
         tokens_per_rank = handle.num_tokens_per_rank.cpu().tolist()
         if tokens_per_rank != [args.num_tokens] * world:
-            raise AssertionError(f"Pair8 num_tokens_per_rank differs from equal-rank inputs: {tokens_per_rank}")
-        for role, owner in enumerate((rank, rank ^ 8)):
-            masks = []
-            for selected in routes[owner]:
-                packed = sum(1 << (k + (8 if e // (args.num_experts // 2) != owner // 8 else 0))
-                             for k, e in enumerate(selected) if 0 <= e < args.num_experts)
-                masks.append(packed)
-            if plans[role, :len(masks), 0].tolist() != masks:
-                raise AssertionError("Pair8 receiver masks differ from source routes")
-            weights = torch.zeros((args.num_tokens, 8), dtype=torch.float32)
-            weights[:, :args.num_topk] = torch.arange(1, args.num_topk + 1, dtype=torch.float32).div(32)
-            torch.testing.assert_close(plans[role, :args.num_tokens, 8:].contiguous().view(torch.float32),
-                                       weights, rtol=0, atol=0)
+            raise AssertionError(f"EP16 num_tokens_per_rank differs from equal-rank inputs: {tokens_per_rank}")
+        expected = (torch.arange(1, args.num_topk + 1, dtype=torch.float32) / 32).repeat(args.num_tokens, 1)
+        actual = handle.source_weights[: args.num_tokens].cpu().contiguous()
+        if not torch.equal(actual.view(torch.int32), expected.contiguous().view(torch.int32)):
+            raise AssertionError("EP16 source_weights must preserve original gate bits for PR45 Combine")
         return
     expected_masks, expected_weights = [], []
     for selected in routes[rank]:
@@ -1123,12 +1114,12 @@ def verify_group4_source_metadata(handle, args, world, rank, routes):
 
 
 def verify_group4_metadata(handle, args, world, rank, capacity, local, start, rows, order, routes):
-    """Check the public legacy PUT1 contract independently of packet internals."""
+    """独立校验 EP16 行标识或其它后端的 PUT1 元数据。"""
     import torch
 
     experts_per_rank = args.num_experts // world
     dedup = capacity <= 512 and world == 16 and args.backend == "rdma"
-    if hasattr(handle, "pair8_plan"):
+    if hasattr(handle, "num_tokens_per_rank"):
         expert = rank * experts_per_rank + local
         expected = [[source, token, k]
                     for source, source_routes in enumerate(routes)
@@ -1136,7 +1127,7 @@ def verify_group4_metadata(handle, args, world, rank, capacity, local, start, ro
                     for k, selected_expert in enumerate(selected) if selected_expert == expert]
         actual = handle.destination_index[start:start + len(rows)].cpu()[order].tolist()
         if sorted(actual) != sorted(expected):
-            raise AssertionError("Pair8 expert row identity differs from input routes")
+            raise AssertionError("EP16 expert row identity differs from input routes")
         return
     types = handle.token_type[start : start + len(rows)].cpu()[order].tolist()
     destinations = handle.destination_index[start : start + len(rows)].cpu()[order].tolist()
@@ -2496,9 +2487,9 @@ def run_case(buffer, args, rank, world, m, mode):
             if not result_handle.is_low_latency or public_idx is not None or public_weights is not None:
                 raise AssertionError("ST did not execute the LL backend or returned unexpected public weights")
             if result_handle.destination_index is None or (
-                result_handle.source_weights is None and getattr(result_handle, "pair8_plan", None) is None
+                result_handle.source_weights is None and getattr(result_handle, "num_tokens_per_rank", None) is None
             ):
-                raise AssertionError("LL handle lost its native tables/weights")
+                raise AssertionError("LL handle lost its native metadata")
             if not args.skip_check:
                 verify_dispatch(payload, result_handle, expected_entries, args, world, m, checked_routes)
 
