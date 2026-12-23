@@ -119,6 +119,32 @@ export PATH="/tmp/mssanitizer-capacity-fixed/mssanitizer/bin:$PATH"
 运行前应确认设备空闲、HBM 足够容纳记录区和应用 buffer，Host 有足够可用内存。
 初始化错误、丢记录及分析未完成仍不计覆盖。完整设备验证结果随运行产物保存。
 
+原生记录初始化在不同 rank 间存在延迟时，可在上述 96 GiB 隔离副本上构建
+显式启用的记录头同步工具：
+
+```bash
+python scripts/build_mssanitizer_recordgate.py \
+  --tool-root /tmp/mssanitizer-capacity-fixed/mssanitizer \
+  --output /tmp/mssanitizer-recordgate-fixed
+export PATH="/tmp/mssanitizer-recordgate-fixed/mssanitizer/bin:$PATH"
+export EP16_RECORD_GATE_ENABLE=1 EP16_RECORD_GATE_TIMEOUT=180
+export EP16_RECORD_GATE_ROOT="/tmp/ep16-record-headers-$(date +%s)-$$"
+```
+
+仅用于同一主机、共享目录的 16 rank、56-AIV Dispatch 工具检查；每次运行使用
+全新的绝对路径，torchrun 将相同路径传给全部 rank。默认不启用同步。
+脚本核对精确注入库、原生导出符号和实际 PLT 调用，再执行 11 项 Linux CPU
+对照，包括三轮全部 rank 就绪、关闭开关、其它维度、跳过调用、原函数失败、
+缺 rank、非法 rank/world size 和旧标记拒绝。构建日志和身份保存到输出目录。
+
+探针完整委托原 Init 和 BlockHeadsH2D；后者成功返回且维度为 56 时，才等待
+该轮全部 16 rank 的记录头标记，然后允许实际 kernel 启动。它不读取 C++ 对象
+布局，也不删除记录或改变 GM/Count/packet 检测。CLI 会把 injection 放在已有
+preload 之前；探针只在显式启用时调整该次 LD_PRELOAD，使两个原生 ABI 优先
+解析到自身。每轮记录 Init 进入/返回、记录头函数返回和放行的单调时间戳。
+同一 buffer 的轮间分析等待继续保留；这套同步会改变插桩运行的启动时序，
+不用于性能采样，也不能凭它将跨机器结果差异认定为根因。
+
 ## 实验结果
 
 每个 rank 保存实际工具及检测库 SHA256、工具日志和 worker 完成标记。

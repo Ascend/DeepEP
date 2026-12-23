@@ -1,0 +1,34 @@
+// Copyright (c) 2026, Lu Lu
+// Modified by ryan_li 2026
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <string>
+#include <unistd.h>
+int main(int argc, char** argv)
+{
+    if (argc != 5) return 2;
+    if (strcmp(argv[1], "launch") == 0) {
+        const char* previous = getenv("LD_PRELOAD");
+        std::string value = std::string(argv[2]) + ":" + (previous ? previous : "");
+        if (setenv("LD_PRELOAD", value.c_str(), 1)) return 3;
+        if (setenv("FIXTURE_UNRELATED", "preserved", 1)) return 4;
+        execl(argv[0], argv[0], "worker", argv[2], argv[3], argv[4], nullptr);
+        return 5;
+    }
+    if (strcmp(getenv("FIXTURE_UNRELATED") ? getenv("FIXTURE_UNRELATED") : "", "preserved")) return 6;
+    void* library = dlopen(argv[2], RTLD_NOW | RTLD_GLOBAL);
+    if (!library) {
+        fprintf(stderr, "%s\n", dlerror());
+        return 7;
+    }
+    auto call = reinterpret_cast<int (*)(unsigned long)>(dlsym(library, "fixture_entry"));
+    if (!call) return 8;
+    unsigned long dim = strtoul(argv[3], nullptr, 10);
+    int repeats = atoi(argv[4]);
+    for (int i = 0; i < repeats; ++i)
+        if (call(dim) != 1) return 9;
+    printf("FIXTURE_OK rank=%s dim=%lu repeats=%d preload=%s\n", getenv("RANK"), dim, repeats, getenv("LD_PRELOAD"));
+    return 0;
+}
