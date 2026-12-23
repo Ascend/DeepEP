@@ -766,6 +766,7 @@ __simd_vf__ inline void ep16_quantize_pack_tokens_vf(__ubuf__ uint8_t* output, _
         __ubuf__ bfloat16_t* row_token = tokens + uint32_t(t) * Hidden;
         ep16_pack_token_regs<L>(reinterpret_cast<__ubuf__ uint32_t*>(row_output), routes, seen, first_token + t, rank);
         vector_float totals[4];
+#pragma unroll
         for (uint16_t part = 0U; part < 4U; ++part) asc_duplicate_scalar(totals[part], 0.0f, all);
         if constexpr (Hidden % 256U == 0U) {
             for (uint16_t i = 0U; i < Hidden / 256U; ++i) {

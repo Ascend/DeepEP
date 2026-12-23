@@ -24,8 +24,8 @@ python -m pip wheel --no-deps --no-build-isolation --wheel-dir dist .
 后者为 JIT 加入调试信息、`--cce-enable-sanitizer` 和 `--emit-relocs`，
 包含 SHMEM 所需的工具报告头，并在加载前原子发布 `kernel.json`。链接重定位确保工具插桩后仍能正确访问
 PC 相对的常量表。普通运行不启用这些选项。
-Sanitizer 下的 EP16 Dispatch 使用已验证离线构建的 `-O3`；该 Bisheng 版本在
-`-O2` 编译 BS448 量化向量函数时会报 `Unsupported Inst must be hoisted`。
+BS448 量化向量函数的四个累积寄存器显式展开初始化，避免该 Bisheng 版本在
+`-O2` 下保留动态寄存器数组索引并报 `Unsupported Inst must be hoisted`。
 
 ```bash
 export MASTER_ADDR=127.0.0.1 MASTER_PORT=29671

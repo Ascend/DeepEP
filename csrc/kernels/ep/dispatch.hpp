@@ -156,9 +156,6 @@ static void __instantiate_kernel() {{
     const auto kernel = [&] {
         const char* sanitizer = std::getenv("DEEPEP_JIT_SANITIZER");
         if (sanitizer == nullptr || std::string(sanitizer) != "1") return jit->compile("dispatch", source, options);
-        // Match the validated offline build: Bisheng's O2 SIMD hoisting fails
-        // for the sanitizer-enabled batched EP16 quantization specialization.
-        if (rdma && num_ranks == 16) options.optimize_level = "3";
         const auto effective = jit->default_compiler_options.override_with(options);
         const auto key = jit->cache_key(source, effective);
         return jit->mem_cache.get_or_create(key, [&] {
