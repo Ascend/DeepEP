@@ -89,6 +89,54 @@ class SanitizerHostTest(unittest.TestCase):
             )
             self.assertEqual(json.loads(scope.path.read_text())[0]["status"], "completed")
 
+    def test_racecheck_waits_for_remote_analysis_even_after_local_finish(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = st.parse_args(["--sanitizer", "racecheck", "--skip-perf-test", "--sanitizer-log-dir", directory])
+            log = Path(directory) / "racecheck_rank_000.log"
+            calls = []
+
+            def gather(local, stage):
+                calls.append((local["completed"], stage))
+                return [
+                    local,
+                    dict(started=1, completed=int(len(calls) > 1), record_errors=[], expired=False),
+                ]
+
+            args.sanitizer_control_group = SimpleNamespace(all_gather=gather)
+            scope = st.SanitizerRacecheckScope(args, 0)
+            scope.expected = 1
+            log.write_text(
+                "[mssanitizer] Start racecheck sanitizer on kernel dispatch_jit\n"
+                "====== WARNING: protocol RAW\n"
+                "[mssanitizer] Sanitizer finished on kernel dispatch_jit.\n"
+            )
+            with patch.object(st.time, "sleep") as pause:
+                scope.wait_analysis()
+            self.assertEqual(calls, [(1, "racecheck.analysis.1")] * 2)
+            pause.assert_called_once_with(1)
+
+    def test_racecheck_deadline_does_not_allow_another_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = st.parse_args(["--sanitizer", "racecheck", "--skip-perf-test", "--sanitizer-log-dir", directory])
+            args.sanitizer_analysis_timeout_secs = 1
+            args.sanitizer_control_group = SimpleNamespace(all_gather=lambda local, stage: [local])
+            scope = st.SanitizerRacecheckScope(args, 0)
+            scope.expected = 1
+            with patch.object(st.time, "monotonic", side_effect=[0, 2, 2]):
+                with self.assertRaisesRegex(TimeoutError, "pending ranks=\\[0\\]"):
+                    scope.wait_analysis()
+
+    def test_discarded_records_never_count_as_coverage(self):
+        text = (
+            "[mssanitizer] Start racecheck sanitizer on kernel dispatch_jit\n"
+            "[mssanitizer] [error] Some records were discarded, the detection result maybe unreliable!\n"
+            "[mssanitizer] Sanitizer finished on kernel dispatch_jit. No error detected.\n"
+        )
+        evidence = st.sanitizer_log_evidence(text, "racecheck", "dispatch_jit")
+        self.assertEqual(evidence["coverage"], "missing")
+        self.assertEqual(evidence["diagnostics_status"], "error")
+        self.assertEqual(len(evidence["record_errors"]), 1)
+
     def test_partial_or_unrelated_checks_are_not_coverage(self):
         for text in (
             "[mssanitizer] initialized",

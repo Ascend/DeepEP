@@ -45,6 +45,12 @@ torchrun --nproc-per-node=16 --master-addr="$MASTER_ADDR" --master-port="$MASTER
 真实 workspace 范围，避免旧核心所有权跨调用残留；同次调用内的冲突仍会被检测。
 racecheck、initcheck、synccheck 保留跨调用状态。
 
+racecheck 每次 Dispatch 完成设备同步后，逐秒通过 TCPStore 汇总所有 rank 的
+工具开始/结束计数。全部 rank 完成当前分析后才进入下一次调用；即使使用 HCCL
+协调正确性检查，此处也使用独立 CPU Store。等待上限由
+`--sanitizer-analysis-timeout-secs` 指定，默认 300 秒，不延长设备超时。
+解析失败或丢记录始终不计为完整覆盖，包括 `--sanitizer-report-only`。
+
 需要逐类判断告警时，可追加 `--sanitizer-report-only` 收集完整诊断。
 该选项仍要求工具与正确性 worker 正常结束，JSON 中保留原始告警及检测状态；
 它不会把有告警的结果标成 clean。Count 发布与就绪轮询属于协议允许的并发，
@@ -69,6 +75,24 @@ export PATH="/tmp/mssanitizer-recorder-fixed/mssanitizer/bin:$PATH"
 主程序、其它库、库中其它字节及导出的 vector probe 符号保持不变。
 不覆盖系统安装。补丁源自 `Ascend/mssanitizer`，原文件采用 Mulan PSL v2。
 更新版本已包含同类边界修正，无需对此脚本通过的版本范围作扩展。
+
+该安装版本的 A5 核间检测会先枚举同地址的私有 UB 事件，再判断不同 AIV 的 UB
+没有物理交集，导致分析过慢。可在记录器修复副本上追加隔离的 Host 优化：
+
+```bash
+python scripts/build_mssanitizer_racecheck.py \
+  --source /tmp/mssanitizer-source \
+  --tool-root /tmp/mssanitizer-recorder-fixed/mssanitizer \
+  --cann-include "$ASCEND_HOME_PATH/x86_64-linux/include" \
+  --output /tmp/mssanitizer-racecheck-fixed
+export PATH="/tmp/mssanitizer-racecheck-fixed/mssanitizer/bin:$PATH"
+```
+
+脚本核对原 Host 检测库及八个 ABI 头的哈希，并比较九个原工具/候选对照。
+仅 A5、纯 AIVEC、核间检查在地址枚举前排除必定无核间冲突的 UB 事件；
+核内/同流水 UB、mixed AIV/AICUBE UB、其它芯片和 GM 仍调用原检测函数。
+原事件流及向量时钟保留，结果索引恢复后由原工具报告。系统安装和原检测库
+不修改；不支持的库或 ABI 会拒绝构建。该优化不屏蔽 Count/packet 的 GM 告警。
 
 ## 实验结果
 

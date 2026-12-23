@@ -319,6 +319,12 @@ def make_parser():
     parser.add_argument("--sanitizer-log-dir", help="Directory for per-rank msSanitizer logs")
     parser.add_argument("--sanitizer-kernel", default="dispatch_jit")
     parser.add_argument(
+        "--sanitizer-analysis-timeout-secs",
+        type=int,
+        default=300,
+        help="Bound the CPU wait for all ranks to finish each racecheck analysis",
+    )
+    parser.add_argument(
         "--sanitizer-report-only",
         action="store_true",
         help="Collect all diagnostics for manual classification; does not certify a clean sanitizer result",
@@ -734,6 +740,8 @@ def validate_args(args, world):
             raise ValueError("Sanitizer requires dispatch-only correctness checks without clock alignment")
         if not args.skip_perf_test:
             raise ValueError("Sanitizer requires --skip-perf-test; instrumented durations are not performance results")
+        if not 1 <= args.sanitizer_analysis_timeout_secs <= 1800:
+            raise ValueError("sanitizer-analysis-timeout-secs must be in [1,1800]")
     if getattr(args, "smooth", "none") != "none":
         if args.dtype != "bf16" or not args.dispatch_only:
             raise ValueError("Smooth ST requires --dtype bf16 --dispatch-only")
@@ -1248,6 +1256,20 @@ def trace_call(args, label, action, *values, **kwargs):
     enabled = getattr(args, "trace_ops", False)
 
     def report(state):
+        sanitizer_progress = {}
+        if getattr(args, "sanitizer", None) == "racecheck" and label.startswith("dispatch."):
+            rank = getattr(args, "trace_rank", None)
+            if rank is not None:
+                directory = Path(args.sanitizer_log_dir or (Path(args.output_dir) / "sanitizer"))
+                logfile = directory / f"racecheck_rank_{rank:03d}.log"
+                if logfile.exists():
+                    evidence = sanitizer_log_evidence(
+                        logfile.read_text(errors="replace"), "racecheck", args.sanitizer_kernel
+                    )
+                    sanitizer_progress = {
+                        "sanitizer_started_checks": evidence["started_checks"],
+                        "sanitizer_completed_checks": evidence["completed_checks"],
+                    }
         print(
             "[LL ST TRACE] "
             + json.dumps(
@@ -1258,6 +1280,7 @@ def trace_call(args, label, action, *values, **kwargs):
                     "phase": getattr(args, "_case_phase", None),
                     "op": label,
                     "state": state,
+                    **sanitizer_progress,
                 }
             ),
             flush=True,
@@ -2495,6 +2518,77 @@ class SanitizerMemcheckScope:
         return result
 
 
+class SanitizerRacecheckScope:
+    """Finish host analysis on every rank before reusing the same LL banks."""
+
+    def __init__(self, args, rank):
+        self.args, self.rank = args, rank
+        self.control = args.sanitizer_control_group
+        directory = Path(args.sanitizer_log_dir or (Path(args.output_dir) / "sanitizer"))
+        self.logfile = directory / f"racecheck_rank_{rank:03d}.log"
+        evidence = self.read_progress()
+        self.expected = evidence["started_checks"]
+        if self.expected != evidence["completed_checks"] or evidence["record_errors"]:
+            raise RuntimeError(f"Previous racecheck analysis is incomplete: {self.logfile}")
+
+    def read_progress(self):
+        text = self.logfile.read_text(errors="replace") if self.logfile.exists() else ""
+        return sanitizer_log_evidence(text, "racecheck", self.args.sanitizer_kernel)
+
+    def wait_analysis(self):
+        started, last_report = time.monotonic(), None
+        while True:
+            evidence = self.read_progress()
+            local = {
+                "started": evidence["started_checks"],
+                "completed": evidence["completed_checks"],
+                "record_errors": evidence["record_errors"],
+                "expired": time.monotonic() - started >= self.args.sanitizer_analysis_timeout_secs,
+            }
+            peers = self.control.all_gather(local, f"racecheck.analysis.{self.expected}")
+            pending = [
+                rank
+                for rank, peer in enumerate(peers)
+                if peer["started"] != self.expected or peer["completed"] != self.expected
+            ]
+            now = time.monotonic()
+            if last_report is None or now - last_report >= 30 or not pending:
+                print(
+                    "[LL ST SANITIZER] "
+                    + json.dumps(
+                        dict(
+                            rank=self.rank,
+                            expected_checks=self.expected,
+                            elapsed_secs=round(now - started, 3),
+                            pending_ranks=pending,
+                            peers=peers,
+                        )
+                    ),
+                    flush=True,
+                )
+                last_report = now
+            if any(
+                peer["record_errors"] or peer["started"] > self.expected or peer["completed"] > peer["started"]
+                for peer in peers
+            ):
+                raise RuntimeError(f"Racecheck records are unreliable: {peers}")
+            if not pending:
+                return
+            if any(peer["expired"] for peer in peers):
+                raise TimeoutError(f"Racecheck analysis did not finish; pending ranks={pending}, peers={peers}")
+            time.sleep(1)
+
+    def invoke(self, operation):
+        import torch
+
+        self.expected += 1
+        result = operation()
+        result[-1].current_stream_wait()
+        trace_call(self.args, "dispatch.analysis.synchronize", torch.npu.synchronize)
+        self.wait_analysis()
+        return result
+
+
 def run_case(buffer, args, rank, world, m, mode):
     import torch
 
@@ -2543,9 +2637,16 @@ def run_case(buffer, args, rank, world, m, mode):
         if getattr(args, "sanitizer", None) == "memcheck" and os.environ.get("DEEPEP_ST_SANITIZER_ACTIVE") == "memcheck"
         else None
     )
+    racecheck_scope = (
+        SanitizerRacecheckScope(args, rank)
+        if getattr(args, "sanitizer", None) == "racecheck"
+        and os.environ.get("DEEPEP_ST_SANITIZER_ACTIVE") == "racecheck"
+        else None
+    )
 
     def dispatch():
-        return dispatch_impl() if memcheck_scope is None else memcheck_scope.invoke(dispatch_impl)
+        scope = memcheck_scope or racecheck_scope
+        return dispatch_impl() if scope is None else scope.invoke(dispatch_impl)
 
     mapped = {line.split()[-1] for line in Path("/proc/self/maps").read_text().splitlines() if len(line.split()) >= 6}
     classes = [
@@ -2608,7 +2709,7 @@ def run_case(buffer, args, rank, world, m, mode):
         # then restore the declared coefficients before warmup and sampling.
         declared_smooth = smooth
         smooth = torch.zeros_like(declared_smooth)
-        zero_recv, _, _, zero_handle, zero_event = dispatch()
+        zero_recv, _, _, zero_handle, zero_event = trace_call(args, "dispatch.zero.invoke", dispatch)
         zero_event.current_stream_wait()
         trace_call(args, "dispatch.zero.synchronize", torch.npu.synchronize)
 
@@ -2628,7 +2729,7 @@ def run_case(buffer, args, rank, world, m, mode):
 
         agree_check(check_smooth_zero, args, rank)
         smooth = declared_smooth
-        recv, recv_idx, recv_weights, handle, event = dispatch()
+        recv, recv_idx, recv_weights, handle, event = trace_call(args, "dispatch.restore.invoke", dispatch)
         event.current_stream_wait()
         trace_call(args, "dispatch.restore.synchronize", torch.npu.synchronize)
         agree_check(lambda: verify_dispatch(recv, handle, entries, args, world, m), args, rank)
@@ -2844,6 +2945,16 @@ def worker(local_rank, args):
             world_size=world,
             timeout=timedelta(seconds=args.num_cpu_timeout_secs),
         )
+    sanitizer_control = None
+    if args.sanitizer == "racecheck" and os.environ.get("DEEPEP_ST_SANITIZER_ACTIVE") == "racecheck":
+        if control is not None:
+            sanitizer_control = control
+        else:
+            from deep_ep._store import StoreGroup
+
+            sanitizer_control = StoreGroup.from_env(timeout=args.num_cpu_timeout_secs, namespace="racecheck-analysis")
+        for case in cases:
+            case.sanitizer_control_group = sanitizer_control
     buffer = None
     failed = False
     try:
@@ -3004,7 +3115,11 @@ def worker(local_rank, args):
                 "world_size": world,
                 "case_count": len(cases),
                 "result_count": len(results),
-                "config": {key: value for key, value in vars(args).items() if key != "control_group"},
+                "config": {
+                    key: value
+                    for key, value in vars(args).items()
+                    if key not in ("control_group", "sanitizer_control_group")
+                },
                 "package": deep_ep.__file__,
                 "measurement": "torch_npu profiler kernel tasks; per-rank statistics and slowest rank mean",
                 "alignment": (
@@ -3039,6 +3154,8 @@ def worker(local_rank, args):
             try:
                 if buffer is not None:
                     buffer.destroy()
+                if sanitizer_control is not None and sanitizer_control is not control:
+                    sanitizer_control.close()
                 if control is not None:
                     control.close()
             except Exception as error:
@@ -3090,7 +3207,18 @@ def sanitizer_log_evidence(text, tool, kernel):
             and any(marker in line for marker in ("No active sanitizer tool", "not supported", "ignored"))
         )
     ]
-    covered = bool(starts) and len(starts) == len(finishes)
+    record_errors = [
+        line
+        for line in lines
+        if "[mssanitizer]" in line
+        and re.search(
+            r"Parse record failed|Unknown RecordType|exceed the max record buffer size|"
+            r"records? (?:were |was )?discarded|detection result may(?:be| be) unreliable",
+            line,
+            re.IGNORECASE,
+        )
+    ]
+    covered = bool(starts) and len(starts) == len(finishes) and not record_errors
     status = (
         "clean"
         if covered and len(clean) == len(finishes) and not diagnostics
@@ -3105,6 +3233,7 @@ def sanitizer_log_evidence(text, tool, kernel):
         completed_checks=len(finishes),
         clean_checks=len(clean),
         diagnostics=diagnostics,
+        record_errors=record_errors,
     )
 
 
