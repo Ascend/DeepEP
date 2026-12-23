@@ -152,9 +152,6 @@ static void __instantiate_kernel() {{
         // 仅设备特化解析单文件 EP16 实现；hidden/capacity 由模板实参传入。
         options.extra_bisheng_flags.emplace_back("-DDEEPEP_EP16_DISPATCH=1");
     }
-    // Every EP16 Dispatch uses the Pair8 handle ABI, independently of H/K.
-    if (rdma && num_ranks == 16)
-        source += std::format("\nstatic_assert(deep_ep::kPair8HandleTag == {}U);\n", kPair8HandleTag);
     const auto kernel = jit->compile("dispatch", source, options);
 
     // Launch. One explicit parameter per kernel argument.

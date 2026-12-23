@@ -34,12 +34,13 @@ def test_no_group_does_not_read_inputs():
     assert make_buffer()._notify_low_latency(object(), 32) is None
 
 
-@pytest.mark.parametrize("h,e,k", [(32, 16, 1), (3584, 384, 7), (3840, 384, 2),
-                                  (4096, 640, 8), (8192, 1024, 8)])
+@pytest.mark.parametrize("h,e,k", [(32, 16, 1), (3584, 384, 7), (3840, 384, 2), (4096, 640, 8), (8192, 1024, 8)])
 @pytest.mark.parametrize("smooth", [False, True])
 @pytest.mark.parametrize("capturing", [False, True])
-@pytest.mark.parametrize("b", [0, 7, 32])
-def test_ep16_dispatch_retains_pair8_for_every_shape(monkeypatch, h, e, k, smooth, capturing, b):
+@pytest.mark.parametrize(
+    "b,capacity", [(0, 16), (1, 16), (7, 16), (10, 16), (32, 32), (10, 80), (448, 512), (512, 512)]
+)
+def test_ep16_dispatch_without_pair8_for_every_shape(monkeypatch, h, e, k, smooth, capturing, b, capacity):
     device = SimpleNamespace(type="npu", index=0)
     caller = SimpleNamespace(device=0, npu_stream=1)
     comm = SimpleNamespace(device=0, npu_stream=2)
@@ -87,7 +88,7 @@ def test_ep16_dispatch_retains_pair8_for_every_shape(monkeypatch, h, e, k, smoot
         assert len(args) == 9
         launches.append(tensors)
 
-    native = SimpleNamespace(dispatch_low_latency=launch, low_latency_pair8_tag=0x50325831)
+    native = SimpleNamespace(dispatch_low_latency=launch)
     monkeypatch.setattr(elastic, "require_native", lambda _: native)
     runtime = SimpleNamespace(
         rank=0, world_size=16, closed=True, ll_backend="rdma", native=object(), stream=comm,
@@ -97,29 +98,124 @@ def test_ep16_dispatch_retains_pair8_for_every_shape(monkeypatch, h, e, k, smoot
     )
     buffer = elastic.ElasticBuffer.__new__(elastic.ElasticBuffer)
     buffer._runtime, buffer._handle_token = runtime, object()
-    capacity = 32
     hidden = Tensor((b, h), "torch.bfloat16" if smooth else "torch.float8_e4m3fn")
     scales = None if smooth else Tensor((b, (h + 127) // 128), "torch.float32")
     table = Tensor((1, h), "torch.float32") if smooth else None
     output_rows = 16 * capacity * min(k, e // 16)
-    # A shape capability dict cannot select a different EP16 metadata protocol.
+    # EP16 keeps row identities, rank lengths and separately produced source weights.
+    weights = Tensor((b, k), "torch.float32")
     result = buffer._dispatch_low_latency(
-        hidden if smooth else (hidden, scales), Tensor((b, k), "torch.int64"),
-        Tensor((b, k), "torch.float32"), e, capacity, True, False,
-        {"capacity_rows": output_rows, "pair8": False}, table,
+        hidden if smooth else (hidden, scales),
+        Tensor((b, k), "torch.int64"),
+        weights,
+        e,
+        capacity,
+        True,
+        False,
+        {"capacity_rows": output_rows, "pair8": False},
+        table,
     )
     handle, tensors = result[3], launches[0]
-    assert tensors["pair8_plan"].shape == (2, capacity, 16)
-    assert tensors["pair8_plan"].dtype == "torch.int32"
-    assert handle.pair8_plan is tensors["pair8_plan"]
-    assert handle.pair8_plan.shape == (2, capacity, 16)
+    assert "pair8_plan" not in tensors
+    assert not hasattr(handle, "pair8_plan")
+    assert not hasattr(handle, "_put_route_tag")
     assert handle.num_tokens_per_rank is tensors["num_tokens_per_rank"]
     assert handle.num_tokens_per_rank.shape == (16,)
     assert handle.num_tokens_per_rank.dtype == "torch.int32"
     assert handle.num_tokens == b
-    assert handle._put_route_tag == 0x50325831
     assert handle.destination_index is tensors["destination_index"]
-    assert not {"token_type", "relay_read_index", "source_mask", "source_weights"}.intersection(tensors)
-    assert all(getattr(handle, name) is None for name in
-               ("token_type", "relay_read_index", "source_mask", "source_weights"))
+    assert handle.source_weights is tensors["source_weights"]
+    assert handle.source_weights is not weights
+    assert handle.source_weights.shape == (capacity, k)
+    assert handle.source_weights.dtype == "torch.float32"
+    assert tensors["weights"] is weights
+    assert not {"token_type", "relay_read_index", "source_mask"}.intersection(tensors)
+    assert all(getattr(handle, name) is None for name in ("token_type", "relay_read_index", "source_mask"))
     assert initializations and not runtime.notify_failed and runtime.notify_inflight is None
+
+
+def test_ep16_source_weights_live_prefix_and_bits(tmp_path):
+    """Exercise the actual fused copy with DMA stubs, including partial lines."""
+    from pathlib import Path
+    import shutil
+    import subprocess
+
+    from tests.utils.cpp import cpp_functions
+
+    compiler = shutil.which("c++")
+    if compiler is None:
+        pytest.skip("C++ compiler unavailable")
+    root = Path(__file__).resolve().parents[2]
+    header = (root / "deep_ep/include/deep_ep/impls/ep/dispatch_ep16.hpp").read_text()
+    code = r"""
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+#define __aicore__
+#define __gm__
+#define __ubuf__
+enum Pipe { PIPE_S, PIPE_MTE2, PIPE_MTE3 };
+namespace math { template<class T> T min(T a, T b) { return std::min(a,b); } }
+static uint32_t stage, live, capacity, loaded, stores;
+static uint8_t* input;
+static uint8_t* output;
+static std::vector<uint32_t> writes;
+template<Pipe From, Pipe To> void ep16_sync() {
+    if constexpr (From == PIPE_S && To == PIPE_MTE2) { assert(stage == 0); stage = 1; }
+    if constexpr (From == PIPE_MTE2 && To == PIPE_MTE3) { assert(stage == 1); stage = 2; }
+    if constexpr (From == PIPE_MTE3 && To == PIPE_S) { assert(stage == 2); stage = 0; }
+}
+static void ep16_load(uint8_t* dst, uint8_t* src, uint32_t rows, uint32_t bytes) {
+    assert(stage == 1 && rows == 1 && bytes > 0 && bytes <= 1024);
+    assert(src >= input && src + bytes <= input + live * 4);
+    loaded = uint32_t(src - input);
+    assert(loaded % 32 == 0);
+    std::memcpy(dst, src, bytes);
+}
+static void ep16_store(uint8_t* dst, uint8_t* src, uint32_t rows, uint32_t bytes) {
+    assert(stage == 2 && rows == 1 && dst == output + loaded);
+    assert(dst + bytes <= output + live * 4 && live <= capacity);
+    for (uint32_t i = loaded / 4; i < (loaded + bytes) / 4; ++i) assert(++writes[i] == 1);
+    std::memcpy(dst, src, bytes);
+    ++stores;
+}
+"""
+    code += cpp_functions(header, "ep16_export_source_weights")
+    code += r"""
+template<unsigned K> struct Layout { static constexpr uint32_t kTopK = K; };
+template<unsigned K> void Check() {
+    for (uint32_t bs = 0; bs <= 512; ++bs) {
+        live = bs * K; capacity = 512 * K; stage = stores = 0;
+        std::vector<uint32_t> x(live), y(capacity + 8, 0xa5a5a5a5U);
+        // Include signed zero, subnormal, infinity/NaN and ordinary FP32 bits.
+        const uint32_t bits[] = {0U, 0x80000000U, 1U, 0x7f800000U, 0x7fc01234U, 0x3e800000U, 0x3f000000U};
+        for (uint32_t i = 0; i < live; ++i) x[i] = bits[i % 7];
+        input = reinterpret_cast<uint8_t*>(x.data());
+        output = reinterpret_cast<uint8_t*>(y.data());
+        writes.assign(capacity, 0);
+        for (uint32_t shard = 0; shard < 16; ++shard) {
+            std::vector<uint32_t> scratch(((512 * K + 127) / 128) * 8);
+            ep16_export_source_weights<Layout<K>>(input, output, scratch.data(), shard, bs);
+        }
+        assert(stage == 0 && stores <= 16 && (stores == 0) == (bs == 0));
+        assert(std::equal(x.begin(), x.end(), y.begin()));
+        for (uint32_t i = live; i < y.size(); ++i) assert(y[i] == 0xa5a5a5a5U);
+        for (uint32_t i = 0; i < live; ++i) assert(writes[i] == 1);
+        std::fill(x.begin(), x.end(), 0U);
+        for (uint32_t i = 0; i < live; ++i) assert(y[i] == bits[i % 7]);
+    }
+}
+int main() { Check<1>(); Check<2>(); Check<3>(); Check<4>(); Check<5>(); Check<6>(); Check<7>(); Check<8>(); }
+"""
+    source, binary = tmp_path / "source_weights.cpp", tmp_path / "source_weights"
+    source.write_text(code)
+    built = subprocess.run(
+        [compiler, "-std=c++17", "-O2", "-fsanitize=address,undefined", str(source), "-o", str(binary)],
+        capture_output=True,
+        text=True,
+    )
+    assert built.returncode == 0, built.stdout + built.stderr
+    checked = subprocess.run([str(binary)], capture_output=True, text=True)
+    assert checked.returncode == 0, checked.stdout + checked.stderr

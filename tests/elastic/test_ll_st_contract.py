@@ -68,19 +68,16 @@ def test_ep16_layout_capacity_and_token_addresses(tmp_path):
 #include <initializer_list>
 #include <type_traits>
 #include <utility>
+#include <vector>
 #include <deep_ep/layout/ep/dispatch_ep16.hpp>
 
 template <unsigned H, unsigned E, deep_ep::layout::InputMode Mode>
 void check_capacity() {
     using L = deep_ep::layout::DispatchLayout<H, 512, E, 8, Mode>;
     static_assert(L::kCapacity == deep_ep::kEp16MaxTokens);
-    constexpr auto recordCount = (L::kCapacity + deep_ep::kPlanTokens - 1) / deep_ep::kPlanTokens;
-    static_assert(recordCount == 74 && recordCount * 512 == deep_ep::kPlanAreaBytes);
-    static_assert(deep_ep::layout::kPair8PlanInbox + deep_ep::kPlanAreaBytes +
-                  deep_ep::kEp16MaxPeerBiasBytes <= deep_ep::kEp16DispatchBankBytes);
     static_assert(L::kMaxTasks >= (L::kCapacity * L::kNumRanks + deep_ep::kReceiverCount - 1U) /
                                      deep_ep::kReceiverCount);
-    static_assert(sizeof(typename L::DispatchUBLayout) <= 192U * 1024U);
+    static_assert(sizeof(typename L::DispatchUBLayout) <= 216U * 1024U);
     static_assert(deep_ep::kEp16DispatchBanks == 3U);
     static_assert(deep_ep::kEp16DispatchBankBytes == 256ULL << 20U);
     for (unsigned bank : {0U, 1U, 2U}) {
@@ -89,8 +86,7 @@ void check_capacity() {
         assert(mem.recv == uint64_t(bank) * deep_ep::kEp16DispatchBankBytes + (2U << 20U));
         assert(mem.recv < mem.mirror);
         assert(mem.mirror < mem.count_recv && mem.count_recv < mem.count_relay);
-        assert(mem.count_relay + 6U * 512U == deep_ep::layout::Ep16PlanInbox(bank, 0U));
-        assert(mem.end == mem.count_relay + 6U * 512U + deep_ep::kPlanAreaBytes);
+        assert(mem.end == mem.count_relay + 8U * 512U);
     }
 }
 
@@ -99,14 +95,21 @@ void check() {
     using L = deep_ep::layout::DispatchLayout<H, M, E, K, Mode>;
     using UB = typename L::DispatchUBLayout;
     using Sender = typename L::SenderUB;
+    using Relay = typename L::RelayReorderUBLayout;
     using Receiver = typename L::ReceiverUBLayout;
     using Counts = decltype(std::declval<Receiver>().staging.counts);
     using TokenPoll = decltype(std::declval<Sender>().state.poll);
     static_assert(std::is_standard_layout_v<UB>);
     static_assert(sizeof(UB) == deep_ep::layout::WorkspaceBytes(H, M, E, K, Mode));
-    static_assert(sizeof(UB) <= 192U * 1024U);
+    static_assert(sizeof(UB) <= 216U * 1024U);
     static_assert(offsetof(UB, bitmap) >= sizeof(Sender));
     static_assert(offsetof(UB, bitmap) >= sizeof(Receiver));
+    static_assert(offsetof(UB, count_frame) >= sizeof(Sender));
+    static_assert(offsetof(UB, count_frame) >= sizeof(Relay));
+    static_assert(offsetof(UB, count_frame) >= sizeof(Receiver));
+    static_assert(sizeof(UB::count_frame) == 512U);
+    static_assert(offsetof(UB, count_frame) % 32U == 0U);
+    static_assert(offsetof(UB, count_frame) + sizeof(UB::count_frame) <= offsetof(UB, bitmap));
     static_assert(offsetof(Sender, tokens) % 256U == 0U);
     static_assert(offsetof(Receiver, prefix) % 256U == 0U);
     static_assert(offsetof(Receiver, probe_results) % 256U == 0U);
@@ -127,39 +130,68 @@ void check() {
     static_assert(deep_ep::kEp16MaxTokens * 8U <= deep_ep::kEp16CountValueMask);
     static_assert(sizeof(deep_ep::layout::CountFrame::card_bitmap) * 8U >= M);
     static_assert(M * K < L::Wire::kInvalidExpertOrdinal);
-    static_assert(L::kMaxTasks == (M * L::kNumRanks + deep_ep::kReceiverCount - 1U) /
+    static_assert(L::kMaxTasks >= (M * L::kNumRanks + deep_ep::kReceiverCount - 1U) /
                                      deep_ep::kReceiverCount);
     static_assert(sizeof(Receiver::pending) / sizeof(uint32_t) >= L::kMaxTasks);
     static_assert(sizeof(L::SenderUBLayout::seen) / sizeof(uint32_t) >= E);
-    static_assert(offsetof(Counts, frame) == L::kRouteWords * sizeof(uint32_t));
-    static_assert(offsetof(Counts, plans) == offsetof(Counts, frame) + sizeof(deep_ep::layout::CountFrame));
-    static_assert(sizeof(Counts::plans[0]) == 512U);
-    static_assert(sizeof(Counts::plans) == L::kPlanPublishFrames * 512U);
     constexpr uint64_t scale_bytes = Mode == deep_ep::layout::InputMode::Fp8 ? ((H + 127U) / 128U) * 4U : 4U;
     constexpr uint64_t aligned_scales = deep_ep::math::align<uint64_t>(scale_bytes, 32U);
     constexpr uint64_t valid = H + aligned_scales + 64U;
     constexpr uint64_t tail = valid % 512U;
-    constexpr uint64_t wire = valid - tail + (tail == 0U ? 0U : (tail <= 128U ? 128U : 512U));
+    constexpr uint64_t rounded = valid - tail + (tail == 0U ? 0U : (tail <= 128U ? 128U : 512U));
+    constexpr uint64_t tail_saved = valid / 512U > 4U ? valid / 512U - 4U : 0U;
+    constexpr uint64_t tail_gap = (512U - tail - 4U) / 4U;
+    constexpr uint64_t minimum = valid + 4U * (tail_saved + uint64_t(tail_saved > tail_gap)) + 8U;
+    constexpr uint64_t wire = deep_ep::math::align<uint64_t>(
+        deep_ep::math::max(rounded, deep_ep::math::align<uint64_t>(minimum, 32U)), 512U);
     static_assert(L::kTokenValidBytes == valid && L::kTokenWireBytes == wire);
     static_assert(L::kTokenGmStride == deep_ep::math::align<uint64_t>(L::kTokenWireBytes, 512U));
     static_assert(L::kTokenUbStride == L::kTokenWireBytes);
     static_assert(sizeof(Receiver::row_meta[0][0]) == 32U);
-    static_assert(sizeof(Counts) == deep_ep::math::align<uint64_t>(
-                      L::kRouteWords * 4U + 512U + sizeof(Counts::plans), 256U));
+    static_assert(sizeof(Counts) == L::kRouteWords * 4U);
     static_assert(L::kTokenSampleBytes == ((valid + 511U) / 512U) * 32U + aligned_scales + 64U);
     static_assert(L::Wire::kExpertIdPhysical == H + aligned_scales);
     static_assert(L::Wire::kExpertOrdinalPhysical == H + aligned_scales + 16U);
     static_assert(L::Wire::kGlobalIdPhysical == H + aligned_scales + 32U);
-    static_assert(L::kTokenProbeCount == (valid + 511U) / 512U);
+    static_assert(L::kTokenProbeCount == (wire + 511U) / 512U);
+
+    // Seal and restore packets with distinct words, including scale and routing
+    // fields. Saved words must survive every epoch stamp and the skip flag.
+    std::vector<uint32_t> original(wire / 4U), packet;
+    for (unsigned word = 0U; word < original.size(); ++word)
+        original[word] = word * 0x9E3779B9U + 17U;
+    packet = original;
+    for (unsigned word = 0U; word < L::kEpochSavedCount; ++word) {
+        const unsigned saved = L::get_epoch_saved_offset(word) / 4U;
+        assert(saved < L::kEpochSkipOffset / 4U);
+        for (unsigned probe = 0U; probe < L::kTokenProbeCount; ++probe)
+            assert(saved != L::get_epoch_stamp_offset(probe) / 4U);
+        for (unsigned previous = 0U; previous < word; ++previous)
+            assert(saved != L::get_epoch_saved_offset(previous) / 4U);
+        packet[saved] = original[L::get_epoch_stamp_offset(word) / 4U];
+    }
+    for (unsigned probe = 0U; probe < L::kTokenProbeCount; ++probe)
+        packet[L::get_epoch_stamp_offset(probe) / 4U] = 0xC0139A61U;
+    packet[L::kEpochSkipOffset / 4U] = 1U;
+    for (unsigned word = 0U; word < L::kEpochSavedCount; ++word)
+        packet[L::get_epoch_stamp_offset(word) / 4U] = packet[L::get_epoch_saved_offset(word) / 4U];
+    for (unsigned word = 0U; word < (H + scale_bytes) / 4U; ++word)
+        assert(packet[word] == original[word]);
+    for (unsigned word = L::Wire::kExpertIdPhysical / 4U; word <= L::Wire::kGlobalIdPhysical / 4U; ++word)
+        assert(packet[word] == original[word]);
 
     UB storage;
-    Receiver receiver_storage;
-    auto* count_frame = reinterpret_cast<uint8_t*>(&receiver_storage.staging.counts.frame);
-    auto* plan_frames = receiver_storage.staging.counts.plans[0];
-    assert(plan_frames == count_frame + sizeof(deep_ep::layout::CountFrame));
-    assert(uintptr_t(plan_frames) % 32U == 0U);
-    assert(plan_frames + sizeof(Counts::plans) <=
-           reinterpret_cast<uint8_t*>(&receiver_storage.staging) + sizeof(receiver_storage.staging));
+    auto* count_frame = reinterpret_cast<uint8_t*>(&storage.count_frame);
+    assert(uintptr_t(count_frame) % 32U == 0U);
+    assert(count_frame >= reinterpret_cast<uint8_t*>(&storage.workspace) + sizeof(storage.workspace));
+    assert(count_frame + sizeof(deep_ep::layout::CountFrame) <=
+           reinterpret_cast<uint8_t*>(&storage) + sizeof(storage));
+    // 模拟完整复用 sender/receiver workspace，独立的 DMA 源帧必须保持不变。
+    std::memset(count_frame, 0x5a, sizeof(storage.count_frame));
+    std::memset(&storage.workspace.sender, 0xa5, sizeof(Sender));
+    std::memset(&storage.workspace.receiver, 0x3c, sizeof(Receiver));
+    std::memset(&storage.workspace.relay_reorder, 0x69, sizeof(Relay));
+    for (unsigned i = 0; i < sizeof(storage.count_frame); ++i) assert(count_frame[i] == 0x5a);
     alignas(256) uint8_t sampled_storage[8][L::kSampleStride];
     deep_ep::layout::UbTokenBuffer<L> tokens(storage.workspace.sender.tokens[0], 1U, 8U);
     for (unsigned slot = 0; slot < 8; ++slot) {
@@ -200,7 +232,7 @@ void check() {
         for (unsigned probe = 0; probe < L::kTokenProbeCount; ++probe) {
             const auto offset = L::get_token_probe_offset(probe);
             assert(offset % 512U == 0U);
-            assert(offset + 32U <= L::kTokenValidBytes);
+            assert(offset + 32U <= L::kTokenWireBytes);
             if (probe) assert(offset > L::get_token_probe_offset(probe - 1U));
             assert(token.get_probe_ptr(probe) == base + offset);
             const auto sampled = probe * 32U;
@@ -235,8 +267,8 @@ void check() {
                uintptr_t(peer) + mem.count_recv + 15U * 512U);
         assert(uintptr_t(mem.get_count_relay_ptr(peer, 5U)) ==
                uintptr_t(peer) + mem.count_relay + 5U * 512U);
-        assert(uintptr_t(mem.get_plan_ptr(peer, 73U)) ==
-               uintptr_t(peer) + deep_ep::layout::Ep16PlanInbox(bank, 73U));
+        assert(uintptr_t(mem.get_count_relay_ptr(peer, 7U)) + 512U ==
+               uintptr_t(peer) + mem.end);
     }
 }
 
@@ -250,6 +282,9 @@ void all_topk(std::integer_sequence<unsigned, Ks...>) {
     (modes<H, M, E, Ks + 1U>(), ...);
 }
 int main() {
+    static_assert(deep_ep::kEp16MteCapacityLimit == 80U);
+    static_assert(deep_ep::Ep16UsesMte(1U) && deep_ep::Ep16UsesMte(80U));
+    static_assert(!deep_ep::Ep16UsesMte(81U) && !deep_ep::Ep16UsesMte(512U));
     check_capacity<4096, 640, deep_ep::layout::InputMode::SharedSmoothInt8>();
     check_capacity<3840, 384, deep_ep::layout::InputMode::SharedSmoothInt8>();
     check_capacity<3584, 384, deep_ep::layout::InputMode::SharedSmoothInt8>();
@@ -257,26 +292,31 @@ int main() {
     check_capacity<3840, 384, deep_ep::layout::InputMode::Fp8>();
     check_capacity<3584, 384, deep_ep::layout::InputMode::Fp8>();
     check_capacity<8192, 1024, deep_ep::layout::InputMode::Fp8>();
-    check_capacity<8192, 1024, deep_ep::layout::InputMode::SharedSmoothInt8>();
+    static_assert(deep_ep::layout::QuantPackBytes(
+                      8192, 512, 1024, 8, deep_ep::layout::InputMode::SharedSmoothInt8) > 216U * 1024U);
     modes<32, 1, 16, 1>();
+    modes<416, 10, 128, 3>();
+    modes<544, 32, 128, 8>();
+    modes<64, 1, 16, 1>();
     modes<256, 32, 128, 8>();
     modes<448, 257, 128, 8>();
     modes<480, 32, 128, 8>();
     modes<512, 32, 128, 8>();  // 96 B valid tail -> 128 B.
-    modes<544, 32, 128, 8>();  // Exactly 128 B.
     modes<576, 32, 128, 8>();  // 160 B valid tail -> 512 B.
     modes<992, 257, 384, 8>();
+    modes<2464, 32, 128, 8>();
+    check<7840, 32, 128, 8, deep_ep::layout::InputMode::Fp8>();
+    check<7872, 32, 128, 8, deep_ep::layout::InputMode::Fp8>();
     modes<3584, 512, 384, 8>();
     modes<3840, 257, 384, 7>();
     modes<4096, 256, 384, 8>();
     modes<4096, 512, 640, 8>();
-    modes<8160, 511, 1024, 1>();
-    modes<8192, 512, 1024, 8>();
-    all_topk<32, 1, 16>(std::make_integer_sequence<unsigned, 8>{});
+    check<8160, 511, 1024, 1, deep_ep::layout::InputMode::Fp8>();
+    check<8192, 512, 1024, 8, deep_ep::layout::InputMode::Fp8>();
+    all_topk<64, 1, 16>(std::make_integer_sequence<unsigned, 8>{});
     all_topk<3584, 512, 384>(std::make_integer_sequence<unsigned, 8>{});
     all_topk<3840, 257, 384>(std::make_integer_sequence<unsigned, 8>{});
     all_topk<4096, 512, 640>(std::make_integer_sequence<unsigned, 8>{});
-    all_topk<8192, 511, 1024>(std::make_integer_sequence<unsigned, 8>{});
 }
 """)
     binary = tmp_path / "ep16_storage"
@@ -307,8 +347,12 @@ def test_ep16_gm_partition_and_urma_addresses(tmp_path, hidden):
         f"#define DEEPEP_PAIR8_ROW_HIDDEN {hidden}U\n"
         "namespace UbxCombine::PayloadProbe {\n"
         "constexpr uint32_t tileWidth = Pair8Layout::TileWidth(DEEPEP_PAIR8_ROW_HIDDEN);\n}\n"
-        "namespace UbxCombine::Pair8Urma {\n" + constants +
-        "\nstruct AddressView {\n" + addresses + "\n};\n}\n" + r"""
+        "namespace UbxCombine::Pair8Urma {\n"
+        + constants
+        + "\nstruct AddressView {\n"
+        + addresses
+        + "\n};\n}\n"
+        + r"""
 int main() {
     using namespace deep_ep;
     namespace Mem = UbxCombine::Pair8Layout;
@@ -342,8 +386,7 @@ int main() {
                         assert(bank.Fits(b) && !bank.Fits(3U));
                         assert(bank.recv + uint64_t(16U) * m * token.get_gm_stride() <= bank.mirror);
                         assert(bank.mirror + uint64_t(m) * token.get_gm_stride() <= bank.count_recv);
-                        assert(layout::Ep16PlanInbox(b, 0U) == bank.count_relay + 6U * 512U);
-                        assert(layout::Ep16PlanInbox(b, 73U) + 512U == bank.end);
+                        assert(bank.count_relay + 8U * 512U == bank.end);
                         assert(bank.end + kEp16MaxPeerBiasBytes <= (b + 1ULL) * kEp16DispatchBankBytes);
                     }
                 }
@@ -411,7 +454,8 @@ int main() {
     assert(U::kUrmaBase + A::ScanCompactOff(1U, 15U, 31U) + 128U <
            kEpServerDedupPeerBytes - kEp16FlagTailBytes);
 }
-""")
+"""
+    )
     binary = tmp_path / "ep16_gm_partition"
     result = subprocess.run([
         compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",

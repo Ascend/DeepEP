@@ -14,6 +14,7 @@ int initialized = 0, allocations = 0, frees = 0, finalized = 0, barriers = 0, me
 int init_status = 0, memset_status = 0, finalize_status = 0;
 bool allocation_failure = false;
 int qp_count = 0;
+uint32_t expected_qp_count = 32U;
 int expected_world = 2;
 uint64_t expected_bytes = 2 << 20;
 alignas(512) int storage = 0;
@@ -170,7 +171,7 @@ int aclshmemx_init_attr(int, aclshmemx_init_attr_t* attr)
 }
 int aclshmemx_set_qp_num(data_op_engine_type_t engine, uint32_t count)
 {
-    assert(engine == ACLSHMEM_DATA_OP_UDMA && count == 32 && initialized == 0);
+    assert(engine == ACLSHMEM_DATA_OP_UDMA && count == expected_qp_count && initialized == 0);
     qp_count = count;
     return 0;
 }
@@ -288,6 +289,15 @@ int main(int argc, char** argv)
         expected_world = 16;
         deepep::Session session(0, 16, expected_bytes, "tcp://xxx.xxx.xxx.xxx:xxxxx", 30, true);
         assert(session.capacity() == (2 << 20));
+        session.close();
+        assert(frees == 1 && finalized == 1 && !deepep::Session::busy());
+    } else if (mode == "ep16-pair8-urma") {
+        expected_world = 16;
+        expected_qp_count = 24U;
+        const uint64_t logical_bytes = 8ULL << 30;
+        expected_bytes = logical_bytes + (2ULL << 20);
+        deepep::Session session(0, 16, logical_bytes, "tcp://xxx.xxx.xxx.xxx:xxxxx", 30, false);
+        assert(!session.udma() && qp_count == 24);
         session.close();
         assert(frees == 1 && finalized == 1 && !deepep::Session::busy());
     } else if (mode == "udma-sparse-default" || mode == "udma-sparse-disabled") {

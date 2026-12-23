@@ -64,6 +64,7 @@ def lifecycle_binary(tmp_path_factory):
         "ll-rank-bias-128",
         "ll-rank-bias-256",
         "ep16-small-workspace",
+        "ep16-pair8-urma",
         "huge-normal",
         "huge-rounded",
         "huge-exact",
