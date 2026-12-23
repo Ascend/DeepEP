@@ -8,10 +8,10 @@ on:
         description: Pull request number
         required: true
       ci_mode:
-        description: Correctness matrix for mesh_pcie with MegaMoE or standalone Auto HT
+        description: "default (Mesh+PCIe, Global Clos, MegaMoE) or auto (Mesh+Clos HT)"
         type: choice
-        options: [quick, full, auto]
-        default: quick
+        options: [default, auto]
+        default: default
       requested_by:
         description: Original requester for comment dispatch
         default: ''
@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: deepep-npu-pr-${{ inputs.pr_number }}-${{ inputs.ci_mode == 'auto' && 'auto' || 'mesh-pcie' }}
+  group: deepep-npu-pr-${{ inputs.pr_number }}-${{ inputs.ci_mode }}
   cancel-in-progress: false
 
 jobs:
@@ -99,14 +99,14 @@ jobs:
         env:
           REPORTS: ${{ inputs.ci_mode == 'auto' && runner.temp || '.' }}/deepep-${{ github.run_id }}-${{ github.run_attempt }}
         with:
-          name: a5-ht-${{ github.run_id }}-${{ github.run_attempt }}
+          name: deepep-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.ci_mode }}
           path: |
             ${{ env.REPORTS }}/result.json
             ${{ env.REPORTS }}/*.log
             ${{ env.REPORTS }}/package/validation.json
             ${{ env.REPORTS }}/package/*tests.xml
             ${{ env.REPORTS }}/package/dist/*
-            ${{ env.REPORTS }}/mesh-pcie/**/*.json
+            ${{ env.REPORTS }}/default/**/*.json
             ${{ env.REPORTS }}/auto/**/*.json
             ${{ env.REPORTS }}/megamoe/**/*.json
           if-no-files-found: error
@@ -131,7 +131,7 @@ jobs:
         id: reports
         continue-on-error: true
         with:
-          name: a5-ht-${{ github.run_id }}-${{ github.run_attempt }}
+          name: deepep-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.ci_mode }}
           path: reports
       - name: Validate and publish gate
         if: always()

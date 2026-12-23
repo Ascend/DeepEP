@@ -1,7 +1,8 @@
 # DeepEP CI 部署与门禁
 
 本流水线参考 flash-linear-attention-npu 的评论触发、可信 CI 定义、独立设备执行及结果汇总方式。
-设备阶段运行单机 mesh_pcie V2 Dispatch/Combine 和 MegaMoE W4A8 精度检查，也保留单独触发的自动机型 HT 用例。
+在 PR 评论 `/run-npu-ci`，默认在一台 A5 上验证 Direct MTE、Direct UDMA 和 MegaMoE，由 `DeepEP / A5 HT` 汇总结果。
+需要验证 Mesh+Clos HT 时，另行评论 `/run-npu-ci auto`。这项可选检查使用专用 runner，排队或失败都不影响默认门禁。
 
 ## 自动 CPU 检查
 
@@ -52,13 +53,11 @@ GitHub 按提交保存状态。多个开放 PR 共用同一提交时，只有目
 
 ## 单机 NPU runner 的准备
 
-PR 和 Nightly 的 NPU 作业按测试模式选择 runner。
+- PR 默认检查和 Nightly 使用 `linux-amd64-a5-4`。DeepEP 需要能自动识别出 `mesh_pcie`，并支持 Direct MTE、Direct UDMA 和 MegaMoE。
+- Mesh+Clos HT 检查仅供 PR 按需触发。专用 runner 需要同时带有 `self-hosted`、`linux`、`ascend950`、`deepep-ci` 和 `deepep-auto-ht` 五个标签。
+  DeepEP 必须能自动识别出 `mesh_clos`，每张卡至少有 64 个可用 AIV。需要覆盖 rank 去重时，给此作业预留 8 卡。
 
-- PR 和 Nightly 的 `quick` 和 `full` 要求 runner 带有 `linux-amd64-a5-4` 标签，测试环境需支持 Direct MTE 和 MegaMoE。
-- PR 的 `auto` 要求 runner 同时带有 `self-hosted`、`linux`、`ascend950`、`deepep-ci` 和 `deepep-auto-ht` 五个标签。
-  测试环境需支持 A5 HT，且 DeepEP 能在该环境中自动识别出 `mesh_clos` 拓扑。
-
-### quick 和 full 的容器配置
+### 默认作业的容器配置
 
 工作流使用昇腾镜像仓库的 `swr.cn-south-1.myhuaweicloud.com/ascendhub/torch-npu:2.12.0.post3-cann9.2.0-950-ubuntu22.04-py3.12`。
 无论是否挂载 `~/deepep-ci/runner.env`，容器都只使用平台通过 `ASCEND_VISIBLE_DEVICES` 分配的卡。
@@ -83,7 +82,7 @@ EP2 直接使用逻辑号 `2,3`。
 此配置要求平台为作业隔离设备和端口。容器内的锁只对本作业有效。
 若多个作业共享设备或端口，需挂载自定义 `runner.env`，预留资源并让所有作业使用同一把宿主机锁。
 
-### PR auto 的宿主机配置
+### Mesh+Clos HT 作业的宿主机配置
 
 维护者需预先配置 runner 服务账号下的 `~/deepep-ci/runner.env`。
 
@@ -96,8 +95,8 @@ EP2 直接使用逻辑号 `2,3`。
 
 作业使用预装的 CANN 和 Python 环境。取得机器锁后，从可信 CI 检出的源码初始化 SHMEM 子模块，
 调用 `scripts/build_shmem.py --rebuild` 构建锁定提交并生成 `deepep-sdk.json`。
-作业将校验通过的 SDK 放到 `SHMEM_ROOT`。quick 和 full 从可信 checkout 初始化固定版本的 CATLASS 头文件，
-并用启用 MegaMoE 的同一个 wheel 跑三个设备检查。auto 使用基础 wheel。设备 timer 和 EpGmmFused 均关闭。
+作业将校验通过的 SDK 放到 `SHMEM_ROOT`。默认作业从可信 checkout 初始化固定版本的 CATLASS 头文件，
+并用启用 MegaMoE 的同一个 wheel 跑两种 Direct 后端和 MegaMoE。Mesh+Clos HT 使用基础 wheel。设备 timer 和 EpGmmFused 均关闭。
 离线环境可配置完整 wheelhouse，包含构建、测试依赖及传递依赖。
 
 升级 SHMEM 的 PR 需要先由 runner 维护者在独立、已审核的 checkout 按新锁文件构建 SDK，并将含
@@ -117,7 +116,7 @@ export SHMEM_ROOT="$HOME/deepep-ci/shmem-sdk"
 
 # 示例使用 runner 账号管理的 deepep-ci Conda 环境。
 export DEEPEP_CI_PYTHON="$HOME/deepep-ci/conda/envs/deepep-ci/bin/python"
-# auto 使用指定的物理卡。这里的两张卡组成 EP2。
+# Mesh+Clos HT 使用指定的物理卡。这里的两张卡组成 EP2。
 export DEEPEP_CI_DEVICES=0,1
 export DEEPEP_CI_MASTER_PORT=19090
 export DEEPEP_CI_SHMEM_PORT=19091
@@ -128,15 +127,18 @@ export DEEPEP_CI_LOCK="$HOME/deepep-ci/machine.lock"
 ```
 
 机器锁覆盖 SHMEM 构建、SDK 更新和后续设备验证。设备数从 `DEEPEP_CI_DEVICES` 推导，支持 EP2/4/8。
-PR 的 `auto` 和容器内的 `quick`、`full` 均使用配置指定的卡，包括 EP2。
-仅在宿主机直接运行 `ci/run_a5.sh` 的 `quick` 或 `full` 且规模为 EP2 时，
+Mesh+Clos HT 和容器内的默认作业均使用配置指定的卡，包括 EP2。
+仅在宿主机直接运行 `ci/run_a5.sh` 且 `CI_MODE=default`、规模为 EP2 时，
 脚本在打包检查完成后通过 `npu-smi` 扫描 Runner 可见的所有 NPU。
 只选处于同一 CPU Affinity 且状态为 `OK` 或 `WARNING` 的卡。优先选两张空闲卡，卡对中 `OK` 的卡越多越优先。
 如果允许使用忙卡也凑不出符合条件的卡对，作业在选卡阶段立即失败。
 如果有卡对但还不能凑齐两张空闲卡，最多等待 5 分钟，每 15 秒重新查询。超时会告警提示可能有并行任务占卡，
 按 `OK` 卡数、空闲卡数、温度的顺序选择卡对继续。
 同一次作业的设备测试共用选中的卡对，报告记录实际设备 ID 和 EP 规模。
-每个设备用例失败后最多重试 3 次。每次尝试分别写日志，报告只使用该次尝试生成的结果。重试用尽后作业在该用例失败并退出。
+每个设备用例首次失败后最多重试 3 次，每次尝试分别写日志。重试用尽后，作业判为失败。
+默认作业遇到精度错误或进程异常退出时，会继续执行其余独立用例。如果最后一次尝试达到脚本的超时上限，
+作业会停止后续用例，保存已有结果和日志。Mesh+Clos HT 作业在用尽重试后退出。
+任一模式在环境检查或打包失败时都会立即退出。
 端口也需预留给 CI，文件锁只约束遵守该锁的进程。
 同一 required context 允许这三种规模，必须由管理员维护固定覆盖策略；若要求 EP8，固定预留八卡并保护此配置。
 
@@ -150,88 +152,99 @@ PR 的 `auto` 和容器内的 `quick`、`full` 均使用配置指定的卡，包
 
 ## 触发方式及执行范围
 
-workflow 合入默认分支后，具有仓库写权限的协作者可在 PR 评论：
+具有仓库写权限的协作者可在 PR 下单独评论以下任一命令。PR 必须处于打开、非草稿状态，指向默认分支并包含该分支的最新提交。
 
-```text
-/run-npu-ci quick
-/run-npu-ci full
-/run-npu-ci auto
-```
+| PR 评论 | `ci_mode` | 执行范围 |
+| --- | --- | --- |
+| `/run-npu-ci` | `default` | Mesh+PCIe 的 T32 和 T257、Global Clos 的六组输入规格，以及一次 MegaMoE 检查 |
+| `/run-npu-ci auto` | `auto`（可选） | 仅在专用 runner 上验证 Mesh+Clos HT |
 
-仓库 Admin 也可以从 Actions 的 `DeepEP Single-host NPU CI` 手动填写 PR 编号和模式。
-评论触发要求 Write 或更高仓库权限。工作流使用默认分支的 CI 定义，接受指向默认分支的非草稿、未关闭 PR。
-触发前，把当前默认分支合入 PR 分支或将 PR 分支变基到当前默认分支。
-评论 workflow 需要存在于默认分支才会接收 issue_comment 事件。
+评论触发使用默认分支上的工作流。管理员也可在 Actions 的 `DeepEP Single-host NPU CI` 填写 PR 编号手动触发，
+`ci_mode` 仅可选 `default` 或 `auto`。在 PR 评论中触发默认检查时，只写 `/run-npu-ci`。
 
-### DeepEP Nightly CI
+具有仓库写权限的协作者也可在 **Actions → DeepEP Nightly CI → Run workflow** 选择默认分支，
+对该分支当前提交执行 `default` 检查。Nightly 不提供 `auto` 选项，结果保存在 Actions Summary 和归档中，不写入 PR 状态。
 
-具有仓库 Write 或更高权限的协作者可以在 **Actions → DeepEP Nightly CI → Run workflow** 选择默认分支 `main`，
-`ci_mode` 选 `quick` 或 `full`。这是无需 PR 的手动工作流。
-作业检出触发时的默认分支提交，与 PR 的 quick/full 共用 `linux-amd64-a5-4` 和上述容器配置，
-执行环境、打包、Dispatch、Combine 和 MegaMoE 检查。
-结果见 Actions Summary 和归档产物。
+### 各模式的测试范围
 
-### quick 和 full
+每次运行仅执行所选模式。两种模式都检查固定的 SHMEM SDK 版本和内容校验和，运行源码单测、wheel 和 sdist 构建、sdist 重建、
+隔离安装和安装后回归。所有设备测试从隔离环境加载同一作业构建的 wheel。
 
-| 阶段 | 内容 |
-| --- | --- |
-| environment | 固定 SHMEM SDK 的版本、头文件和库校验和检查 |
-| package | `validate_package.py` 的源码测试、wheel/sdist、sdist 重建、隔离安装和安装后回归 |
-| dispatch | 独立 torchrun 作业校验 peer payload、本地专家索引、权重与 FP8 scales |
-| combine | 独立 torchrun 作业先 Dispatch，再校验专家输出回传及权重 |
-| megamoe | 生成 CPU Golden，再执行 W4A8 公开接口的精度与专家计数校验 |
+| 模式 | 入口与规格 | 通过条件 |
+| --- | --- | --- |
+| `default` | Mesh+PCIe，MTE，T32 和 T257 | 每种规模分别验证 Dispatch 和 Combine，各覆盖 BF16/FP8、带权重和不带权重 |
+| `default` | Global Clos，UDMA，T8192、T16384 分别搭配 H2816、H6144、H7168 | 六组规格分别验证 Dispatch 和 Combine，各覆盖 BF16/FP8、带权重和不带权重 |
+| `default` | MegaMoE，W4A8，T32 | 与 CPU Golden 逐 token 比较，核对专家计数及重复调用后的累计计数 |
+| `auto` | Mesh+Clos HT，T32 | 自动选中后端，验证 Notify、首次与缓存路由 Dispatch、Combine 和去重结果 |
 
-两个检查使用 `ci/run_mesh_pcie.py`，通过公开 V2 接口为整个同机 HCCL EP 组指定 `machine_type="mesh_pcie"`。
-后端使用 Direct MTE，初始化时必须通过 peer 内存映射检查。两组都以非展开布局执行，覆盖 BF16/FP8 Dispatch 与有权重/无权重组合。
-quick 使用每 rank 32 个 token，full 使用 257，固定 H7168/K6/E256。
-Dispatch、Combine 与 MegaMoE 分别启动新进程。设备检查失败后仍执行其他检查，环境或打包失败时结束设备 job。
-报告记录实际 EP 规模、dtype/权重检查数、测试项与 token 数。
-单机 mesh_pcie 用例覆盖本文列出的路径，A5 HT、LL 和跨机通信仍有各自的测试入口。
+T 表示每个 rank 的 token 数，H 表示隐藏维度。Mesh+PCIe 和 Mesh+Clos 使用 H7168。
+三条通信路径均使用 TopK 6、256 个专家。
 
-MegaMoE 在 quick 和 full 中均运行仓内 `smoke` 配置，使用 BF16 输入、每 rank 32 个 token、
-H1024、I256、8 个路由专家、top-k 2。测试对照 CPU Golden 检查全部 token、专家计数和重复调用的计数累加。
+### Direct 通信和 MegaMoE
 
-需要单独验证资源和事件生命周期时，可手动为 `scripts/validate_package.py` 指定 `--runtime-ranks`。
-设备脚本从可信 CI checkout 启动，加载隔离环境里的已安装 wheel，工作目录在源码树之外。
-每个命令有超时，Linux subreaper 及进程组清理回收本作业的子进程。
+`ci/run_direct.py` 在同一台机器上建立 HCCL 组并执行 AllReduce，随后通过公开 V2 接口分别验证两条路径。
 
-### 独立的自动机型检查
+- Direct MTE 传入 `machine_type="auto"`，核对自动识别的机型为 `mesh_pcie`、通信方式为 `mte`，
+  识别来源为 `rootinfo` 或 `dcmi_board_rule`。这里的 `auto` 是 V2 接口的参数，该用例属于 `default` 模式。
+- Direct UDMA 显式传入 `machine_type="global_clos"`，核对机型为 `global_clos`、通信方式为 `udma`。
+  报告中的选择来源必须为 `explicit`。该用例只验证单机软件路径，无法验证真实的跨组 Clos 网络或跨机通信。
 
-`/run-npu-ci auto` 执行原来的 `tests/elastic/test_dispatch.py` 和 `tests/elastic/test_combine.py`，
-通过 `ElasticBuffer` 自动识别后端。所有用例使用每 rank 32 个 token，固定 H7168/K6/E256，
-保留所有路由、BF16/FP8 和原来的权重组合。EP8 额外测试 rank 去重。
-此模式使用原有的 HT 工作区配置，任一阶段失败时结束本次 auto 运行。
-auto 使用独立的 `DeepEP / Auto HT`、`DeepEP / Auto / Environment and Package`、
-`DeepEP / Auto / Dispatch` 和 `DeepEP / Auto / Combine` 状态。触发 auto 模式时才创建这些状态。
-在配置为 `mesh_pcie` 的节点验证 V2 Direct 时使用 quick 或 full；原 HT 用例需要适配 HT 的机型和拓扑。
+每个 rank 把数据发给下一个 rank，从前一个 rank 接收。Dispatch 核对特征、本地专家索引、权重和 FP8 scale。
+Global Clos 用例在每行特征的前四列写入 token 编号，每列存一位十六进制数。转换为 FP8 后仍能区分每一行，
+例如交换第 0 行和第 544 行会触发精度检查失败。
+Combine 先执行 Dispatch，再核对专家输出回传和权重。两条路径都使用非展开布局。每种后端、操作和输入规格的组合各有独立进程和报告。
+
+MegaMoE 在默认作业中执行一次 `smoke` 配置，使用 BF16 输入、每 rank 32 个 token、H1024、I256、
+8 个路由专家和 TopK 2。需要单独验证资源和事件生命周期时，可手动为
+`scripts/validate_package.py` 指定 `--runtime-ranks`。
+
+### 可选的 Mesh+Clos HT 检查
+
+`tests/elastic/test_dispatch.py` 和 `tests/elastic/test_combine.py` 不指定机型。报告中的后端必须为
+`mesh_clos`，来源必须为 RootInfo 或 DCMI 板号识别。EP2、EP4 和 EP8 都验证 server 去重，EP8 另外验证 rank 去重。
+作业在打包前用 ACL 查询每张可见卡的可用 AIV 数，按 `core_policy.hpp` 校验 HT 启动条件。
+某张卡只有 56 个 AIV 时，环境检查会失败，具体设备号和核数见 `mesh-ht-capacity.log`。默认作业不做这项限制。
+Dispatch 测试沿用默认的 1 GiB 大页配置，请为专用 runner 预留相应资源。Combine 测试显式关闭大页。
+
+- 每种去重方式的 Dispatch 覆盖六种路由、两种精度、两种初始权重设置和连续三次调用，每个 rank 检查 72 次。
+- Combine 分别以带权重的 BF16、带权重的 FP8 和不带权重的 BF16 Dispatch 作为输入。
+  每项覆盖七种路由和三次调用，每个 rank 检查 21 次，并核对 Notify 和 Dispatch。Combine 回传 BF16。
 
 ## 状态和产物
 
-默认分支上的 PR 就绪、新建、更新、重开或修改时，元数据 workflow 为当前 head SHA 补写缺少的 pending 状态。
-它使用默认分支的状态脚本。prepare 复核请求者的权限并固定 head/base/CI SHA，设备 job 检出精确 head 并验证它包含该 base。
-同一 PR 的 quick 和 full 共用一个并发组，auto 使用单独的并发组。共享宿主机资源的任务通过共享机器锁串行执行。
+指向默认分支的非草稿 PR 就绪、新建、更新、重开或修改时，元数据 workflow 使用默认分支的状态脚本，
+仅为当前 head SHA 补写 `default` 的六个分项和 `DeepEP / A5 HT` 中缺少的 pending 状态。
+手动触发 `auto` 时只写入三个 Auto 分项和 `DeepEP / Auto HT`，不会覆盖默认检查的结果。
 
-| PR 检查名 | 内容 |
-| --- | --- |
-| `DeepEP / NPU / Environment and Package` | 环境、wheel/sdist 构建、隔离安装和安装后回归 |
-| `DeepEP / Mesh PCIe / Dispatch` | 本次 EP 规模要求的 Dispatch 用例 |
-| `DeepEP / Mesh PCIe / Combine` | 本次 EP 规模要求的 Combine 用例 |
-| `DeepEP / MegaMoE` | 单机 W4A8 精度及专家计数 |
-| `DeepEP / A5 HT` | 保留分支保护中已配置的总门禁名称，校验本次单机 NPU 运行 |
+| 模式 | PR 检查名 | 内容 |
+| --- | --- | --- |
+| `default` | `DeepEP / NPU / Environment and Package` | 默认作业的环境与打包 |
+| `default` | `DeepEP / Mesh PCIe / Dispatch`、`DeepEP / Mesh PCIe / Combine` | 每个操作都要通过 T32 和 T257 |
+| `default` | `DeepEP / Global Clos / Dispatch`、`DeepEP / Global Clos / Combine` | 每个操作都要通过全部六组 T 和 H 的组合 |
+| `default` | `DeepEP / MegaMoE` | 单机 W4A8 精度及专家计数 |
+| `default` | `DeepEP / A5 HT` | 默认门禁，汇总上述六个分项 |
+| `auto` | `DeepEP / Auto / Environment and Package` | Mesh+Clos HT 环境与打包 |
+| `auto` | `DeepEP / Auto / Dispatch`、`DeepEP / Auto / Combine` | 自动识别、路由及实际 EP 规模对应的去重检查 |
+| `auto` | `DeepEP / Auto HT` | 可选检查，汇总上述三个 Auto 分项 |
 
-Dispatch、Combine 和 MegaMoE 按各自的执行和归档证据独立发布状态。Actions Summary 同时显示各项结果。
+同一 PR 的 `default` 和 `auto` 使用独立并发组。共享宿主机资源的任务通过机器锁串行执行。
+需要重跑时，有写权限的成员可重新评论相应命令。只有管理员可以在 Actions 选择 **Re-run all jobs** 重跑 PR 检查。
+单独重跑汇总步骤无法复用上一个 attempt 的归档。
 
-finalize 在 GitHub-hosted runner 上使用可信脚本，仅在以下条件都满足时发布总门禁成功：
+prepare 复核请求者的权限并固定 head/base/CI SHA，设备 job 检出精确 head 并验证它包含该 base。
+finalize 在 GitHub-hosted runner 上使用可信脚本，以下条件都满足时才将所选模式的汇总检查标为成功。
 
-- 设备 job 和 artifact 下载都成功；
-- 所有预期阶段成功、顺序正确，汇总任务独立读取并复核逐 rank 报告、检查数、源码身份、后端、实际 token 数及 MegaMoE Golden 结果；
-- head/base/CI SHA、run ID、attempt、模式及 PR 编号一致；
-- 归档 wheel 的实际 SHA256 与执行报告、package validation 一致；
+- 设备 job 和 artifact 下载都成功。
+- 所选模式的预期阶段全部成功、顺序正确。汇总任务复核逐 rank 报告、检查数、源码身份、后端、token 数和隐藏维度，
+  `default` 还需复核 MegaMoE Golden 结果。
+- head/base/CI SHA、run ID、attempt、模式及 PR 编号一致。
+- 归档 wheel 的实际 SHA256 与执行报告、package validation 一致。
 - 发布前 PR head 和目标分支 commit 均未变化。
 
 旧作业不会给新 commit 写成功。作业中 base 更新会使本次验证失败，更新 PR 后重新触发。
-上传 result、逐阶段日志、package validation、JUnit XML、wheel/sdist 和 所选模式的逐 rank JSON，保留七天。
-setup、checkout 或硬取消可能没有 result，这时最终门禁保持 pending 或发布 failure，绝不能放行。
+每次运行只上传一份归档，名称为 `deepep-<run_id>-<attempt>-default` 或 `deepep-<run_id>-<attempt>-auto`，
+包含 result、逐阶段日志、package validation、JUnit XML、wheel/sdist 和所选模式的逐 rank JSON，保留七天。
+setup、checkout 或硬取消可能没有 result，这时对应模式的汇总检查保持 pending 或发布 failure。
 日志含机器路径和测试信息，请按仓库可见性管理 artifact。定期维护 runner 工作区和临时产物的磁盘空间。
 
 ## GitHub 分支保护
@@ -239,18 +252,19 @@ setup、checkout 或硬取消可能没有 result，这时最终门禁保持 pend
 1. 通过引导 PR 将 workflow 合入默认分支，确认 `DeepEP / Lint`、`DeepEP / CPU`、`DeepEP / CI Contract` 成功运行。
 2. 在目标仓库 **Settings → Rulesets** 创建启用的默认分支规则，勾选 **Require a pull request before merging** 和
    **Require status checks to pass**，将上述三个自动检查设为必过。review 数量、Code Owners 和 bypass 按团队权限配置。
-3. 配置单机 NPU runner 后，用最新默认分支上的测试 PR 发送 `/run-npu-ci quick`，确认四个分项、总门禁和归档产物完整。
+3. 配置好 `linux-amd64-a5-4` 后，用最新默认分支上的测试 PR 发送 `/run-npu-ci`，确认六个分项、默认门禁和默认作业的归档完整。
    将 `DeepEP / A5 HT` 加入必过项，并启用 **Require branches to be up to date before merging**。
-4. 在测试 PR 推送新提交，确认 NPU 状态回到 pending 且 GitHub 阻止合入。重新触发后检查通过，再验证合入放行。
+4. 在测试 PR 推送新提交，确认 `DeepEP / A5 HT` 回到 pending 且 GitHub 阻止合入。重新触发后检查通过，再验证合入放行。
 
-按 GitHub 展示的实际状态名称配置必过项。设备分项可在 PR 和 Actions Summary 查看，总门禁校验整次单机 NPU 运行。
+按 GitHub 展示的实际状态名称配置必过项。设备分项可在 PR 和 Actions Summary 查看。
+`DeepEP / Auto HT` 及其三个分项仅供按需验证，不加入必过项。
 本版没有 merge_group 触发，不接入 GitHub merge queue；需要 merge queue 时另行实现合并队列提交验证。
 
 ## 后续扩展
 
-LL 要求 EP16+，独立接入多机调度后设置单独的 required context；不能用本单机 mesh_pcie 状态替代。
+LL 要求 EP16+，独立接入多机调度后设置单独的 required context；不能用单机检查替代。
 EpGmmFused 使用独立的构建开关、依赖和设备精度矩阵。
-性能先收集可重复基线，后续独立设置回归阈值，不把当前的正确性 quick/full 当作性能门禁。
+性能先收集可重复基线，后续独立设置回归阈值，不把当前的正确性检查当作性能门禁。
 
 参考：[GitHub runner 部署](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners)、
 [安全边界](https://docs.github.com/en/actions/reference/security/secure-use)、

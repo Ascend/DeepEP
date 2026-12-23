@@ -11,16 +11,27 @@ const {
 } = require('../github.cjs');
 
 const env = {
-  CI_PR: '8', CI_MODE: 'quick', CI_HEAD_SHA: 'a'.repeat(40), CI_BASE_SHA: 'b'.repeat(40),
+  CI_PR: '8', CI_MODE: 'default', CI_HEAD_SHA: 'a'.repeat(40), CI_BASE_SHA: 'b'.repeat(40),
   CI_TRUSTED_SHA: 'b'.repeat(40), CI_BASE_REF: 'main', GITHUB_RUN_ID: '100', GITHUB_RUN_ATTEMPT: '2',
   CI_A5_RESULT: 'success', CI_DOWNLOAD_RESULT: 'success',
 };
-function report(mode = 'quick') {
+const defaultContexts = [
+  'DeepEP / NPU / Environment and Package',
+  'DeepEP / Mesh PCIe / Dispatch', 'DeepEP / Mesh PCIe / Combine',
+  'DeepEP / Global Clos / Dispatch', 'DeepEP / Global Clos / Combine',
+  'DeepEP / MegaMoE', 'DeepEP / A5 HT',
+];
+const autoContexts = [
+  'DeepEP / Auto / Environment and Package',
+  'DeepEP / Auto / Dispatch', 'DeepEP / Auto / Combine', 'DeepEP / Auto HT',
+];
+
+function report(mode = 'default', world = 2) {
   return {
-    schema: 1, status: 'success', pr: '8', mode, world: 2,
+    schema: 1, status: 'success', pr: '8', mode, world,
     head_sha: env.CI_HEAD_SHA, base_sha: env.CI_BASE_SHA, trusted_sha: env.CI_TRUSTED_SHA,
     run_id: '100', run_attempt: '2', wheel_sha256: crypto.createHash('sha256').update('test wheel').digest('hex'), source_sha256: 'e'.repeat(64),
-    stages: expectedStages(2, mode).map(name => ({ name, status: 'success' })),
+    stages: expectedStages(world, mode).map(name => ({ name, status: 'success' })),
   };
 }
 
@@ -28,7 +39,24 @@ test('reject malformed dispatch parameters', () => {
   for (const CI_PR of [undefined, '', ' ', '-1', '1;echo', '1.0', '9007199254740992']) {
     assert.throws(() => request({ ...env, CI_PR }));
   }
-  assert.throws(() => request({ ...env, CI_MODE: 'scoped' }));
+  for (const CI_MODE of [undefined, '', 'quick', 'full', 'direct', 'scoped']) {
+    assert.throws(() => request({ ...env, CI_MODE }), /Invalid CI mode/);
+    assert.throws(() => expectedStages(4, CI_MODE), /Unknown NPU suite/);
+  }
+});
+
+test('default suite checks two MTE shapes and six UDMA shapes plus MegaMoE', () => {
+  assert.deepEqual(expectedStages(2, 'default'), [
+    'environment', 'package',
+    'mesh_pcie-dispatch-t32', 'mesh_pcie-combine-t32', 'mesh_pcie-dispatch-t257', 'mesh_pcie-combine-t257',
+    'global_clos-dispatch-t8192-h2816', 'global_clos-combine-t8192-h2816',
+    'global_clos-dispatch-t8192-h6144', 'global_clos-combine-t8192-h6144',
+    'global_clos-dispatch-t8192-h7168', 'global_clos-combine-t8192-h7168',
+    'global_clos-dispatch-t16384-h2816', 'global_clos-combine-t16384-h2816',
+    'global_clos-dispatch-t16384-h6144', 'global_clos-combine-t16384-h6144',
+    'global_clos-dispatch-t16384-h7168', 'global_clos-combine-t16384-h7168',
+    'megamoe',
+  ]);
 });
 
 test('reject stale, partial and diagnostic-only reports', () => {
@@ -74,24 +102,27 @@ function mocks() {
   return { github, core, context, pr, dispatches, statuses, failures, outputs, env };
 }
 
-test('initialize only missing contexts on the PR head', async () => {
+test('initialize only missing default contexts on the PR head', async () => {
   const m = mocks();
+  await markPending(m);
+  assert.deepEqual(m.statuses.map(s => s.context), [defaultContexts.at(-1), ...defaultContexts.slice(0, -1)]);
+  m.statuses.length = 0;
   m.github.rest.repos.getCombinedStatusForRef = async () => ({
     data: { statuses: [{ context: 'DeepEP / A5 HT', state: 'success' }] },
   });
   await markPending(m);
-  assert.equal(m.statuses.length, 4);
+  assert.deepEqual(m.statuses.map(s => s.context), defaultContexts.slice(0, -1));
   assert.ok(m.statuses.every(status => status.sha === env.CI_HEAD_SHA && status.state === 'pending'));
-  assert.ok(m.statuses.every(status => status.context !== 'DeepEP / A5 HT'));
-  assert.ok(m.statuses.every(status => !status.context.startsWith('DeepEP / Auto')));
 });
 
-test('write collaborators can request each NPU mode from a PR comment', async () => {
+test('write collaborators can request the default suite or optional Auto suite', async () => {
   for (const role_name of ['write', 'maintain']) {
-    for (const mode of ['quick', 'full', 'auto']) {
+    for (const [command, mode] of [
+      ['/run-npu-ci', 'default'], ['/run-npu-ci auto', 'auto'],
+    ]) {
       const m = mocks();
       m.context.actor = 'contributor';
-      m.context.payload.comment.body = `/run-npu-ci ${mode}`;
+      m.context.payload.comment.body = command;
       m.github.rest.repos.getCollaboratorPermissionLevel = async ({ username }) => {
         assert.equal(username, 'contributor');
         return { data: { permission: 'write', role_name } };
@@ -106,22 +137,27 @@ test('write collaborators can request each NPU mode from a PR comment', async ()
       m.env = { ...env, CI_MODE: mode, CI_TRIGGERING_ACTOR: m.context.actor, CI_REQUESTED_BY: 'contributor' };
       await prepare(m);
       assert.equal(m.outputs.head_sha, env.CI_HEAD_SHA);
-      assert.equal(m.statuses.length, mode === 'auto' ? 4 : 5);
-      assert.ok(m.statuses.every(status => status.context.startsWith('DeepEP / Auto') === (mode === 'auto')));
+      const contexts = mode === 'auto' ? autoContexts : defaultContexts;
+      assert.deepEqual(m.statuses.map(s => s.context), [contexts.at(-1), ...contexts.slice(0, -1)]);
+      assert.ok(m.statuses.every(s => s.state === 'pending' && s.sha === env.CI_HEAD_SHA));
     }
   }
 });
 
 test('comment dispatch requires a valid command, write access and a ready PR', async () => {
   const m = mocks();
-  m.context.payload.comment.body = '/run-npu-ci unsupported';
-  await dispatchFromComment(m);
-  assert.equal(m.dispatches.length, 0);
+  for (const suffix of ['quick', 'full', 'direct', 'default', 'unsupported', 'auto extra']) {
+    m.context.payload.comment.body = `/run-npu-ci ${suffix}`;
+    await dispatchFromComment(m);
+    assert.equal(m.dispatches.length, 0, m.context.payload.comment.body);
+  }
 
-  m.context.payload.comment.body = '/run-npu-ci quick';
-  for (const permission of ['read', 'none']) {
-    m.github.rest.repos.getCollaboratorPermissionLevel = async () => ({ data: { permission } });
-    await assert.rejects(dispatchFromComment(m), /write access/);
+  for (const command of ['/run-npu-ci', '/run-npu-ci auto']) {
+    m.context.payload.comment.body = command;
+    for (const permission of ['read', 'none']) {
+      m.github.rest.repos.getCollaboratorPermissionLevel = async () => ({ data: { permission } });
+      await assert.rejects(dispatchFromComment(m), /write access/);
+    }
   }
   m.github.rest.repos.getCollaboratorPermissionLevel = async () => ({ data: { permission: 'write' } });
   m.pr.draft = true;
@@ -130,11 +166,16 @@ test('comment dispatch requires a valid command, write access and a ready PR', a
 });
 
 test('prepare checks the current authorizer and default branch definition', async () => {
+  const invalid = mocks();
+  invalid.env = { ...env, CI_MODE: 'full' };
+  await assert.rejects(prepare(invalid), /Invalid CI mode/);
+  await assert.rejects(finalize(invalid), /Invalid CI mode/);
+  assert.deepEqual(invalid.statuses, []);
   const m = mocks();
   await prepare(m);
   assert.equal(m.outputs.head_sha, env.CI_HEAD_SHA);
   assert.equal(m.outputs.base_ref, 'main');
-  assert.equal(m.statuses.length, 5);
+  assert.equal(m.statuses.length, defaultContexts.length);
   assert.equal(m.statuses[0].state, 'pending');
   const writer = mocks();
   writer.context.actor = 'contributor';
@@ -154,21 +195,22 @@ test('prepare checks the current authorizer and default branch definition', asyn
   });
   await assert.rejects(prepare(rerun), /admin access/);
   const revoked = mocks();
-  revoked.env = { ...env, CI_TRIGGERING_ACTOR: 'github-actions[bot]', CI_REQUESTED_BY: 'contributor' };
+  revoked.env = { ...env, CI_MODE: 'auto', CI_TRIGGERING_ACTOR: 'github-actions[bot]', CI_REQUESTED_BY: 'contributor' };
   revoked.github.rest.repos.getCollaboratorPermissionLevel = async () => ({ data: { permission: 'read' } });
   await assert.rejects(prepare(revoked), /write access/);
+  assert.deepEqual(revoked.statuses, []);
 });
 
-test('Daily authorizes quick and full for the exact default branch revision', async () => {
+test('Daily runs the default suite on the exact default branch revision', async () => {
   const m = mocks();
   m.github.rest.pulls.get = async () => assert.fail('Looked up a PR');
   m.github.rest.repos.getBranch = async () => assert.fail('Looked up a moving branch tip');
-  for (const mode of ['quick', 'full']) {
-    m.env = { ...env, CI_PR: '', CI_MODE: mode };
-    await prepareDaily(m);
-  }
+  m.env = { ...env, CI_PR: '' };
+  await prepareDaily(m);
   assert.deepEqual(m.statuses, []);
-  await assert.rejects(prepareDaily({ ...m, env: { ...m.env, CI_MODE: 'auto' } }), /only quick and full/);
+  const auto = { ...m, env: { ...m.env, CI_MODE: 'auto' } };
+  await assert.rejects(prepareDaily(auto), /only the default suite/);
+  await assert.rejects(finalizeDaily(auto), /only the default suite/);
   await assert.rejects(prepareDaily({ ...m, context: { ...m.context, ref: 'refs/heads/topic' } }), /default branch/);
   await assert.rejects(prepareDaily({ ...m, context: { ...m.context, sha: env.CI_HEAD_SHA } }), /workflow revision/);
   for (const role_name of ['write', 'maintain']) {
@@ -184,6 +226,7 @@ test('Daily authorizes quick and full for the exact default branch revision', as
 function writeArtifacts(workspace, result) {
   const auto = result.mode === 'auto';
   const directory = path.join(workspace, 'reports');
+  fs.mkdirSync(directory, { recursive: true });
   fs.writeFileSync(path.join(directory, 'result.json'), JSON.stringify(result));
   fs.mkdirSync(path.join(directory, 'package/dist'), { recursive: true });
   fs.writeFileSync(path.join(directory, 'package/dist/test.whl'), 'test wheel');
@@ -193,14 +236,24 @@ function writeArtifacts(workspace, result) {
   }));
   const deviceStages = expectedStages(result.world, result.mode).slice(2).filter(stage => stage !== 'megamoe');
   for (const stage of deviceStages) {
-    const stageDir = path.join(directory, auto ? 'auto' : 'mesh-pcie', stage);
+    const stageDir = path.join(directory, result.mode, stage);
     fs.mkdirSync(stageDir, { recursive: true });
     for (let rank = 0; rank < result.world; rank++) {
+      const [machine, op, size, width] = stage.split('-');
+      const dispatch = stage.startsWith('dispatch-');
       fs.writeFileSync(path.join(stageDir, `rank-${rank}.json`), JSON.stringify({
-        rank, world_size: result.world, passed: true, checks: 4, source_sha256: result.source_sha256,
-        tokens: result.mode === 'full' ? 257 : 32,
-        ...(auto ? { dispatch_checked: true, notify_checked: true } :
-          { machine_type: 'mesh_pcie', transport: 'mte', check: stage }),
+        rank, world_size: result.world, passed: true, source_sha256: result.source_sha256,
+        ...(auto ? {
+          machine_type: 'mesh_clos', selection_source: 'rootinfo', route: 'all', deduplication: op,
+          tokens: 32, hidden: 7168, experts: 256, topk: 6, checks: dispatch ? 72 : 21, dtype: 'both',
+          dispatch_checked: true, notify_checked: true, dispatch_dtype: size === 'fp8' ? 'fp8' : 'bf16',
+          with_weights: !stage.endsWith('no-weights'),
+        } : {
+          tokens: Number(size.slice(1)), checks: 4, machine_type: machine,
+          hidden: width ? Number(width.slice(1)) : 7168,
+          transport: machine === 'mesh_pcie' ? 'mte' : 'udma', check: op,
+          selection_source: machine === 'mesh_pcie' ? 'rootinfo' : 'explicit',
+        }),
       }));
     }
   }
@@ -224,15 +277,14 @@ function writeArtifacts(workspace, result) {
 test('default branch runs verify archived evidence without writing PR gate statuses', async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-main-npu-'));
   try {
-    fs.mkdirSync(path.join(workspace, 'reports'));
     const m = mocks();
     m.github.rest.pulls.get = async () => assert.fail('Looked up a PR');
     m.github.rest.repos.getBranch = async () => assert.fail('Looked up a moving branch tip');
-    m.env = { ...env, CI_PR: '', CI_MODE: 'full', CI_HEAD_SHA: env.CI_TRUSTED_SHA, GITHUB_WORKSPACE: workspace };
-    writeArtifacts(workspace, { ...report('full'), pr: '', head_sha: env.CI_TRUSTED_SHA });
+    m.env = { ...env, CI_PR: '', CI_HEAD_SHA: env.CI_TRUSTED_SHA, GITHUB_WORKSPACE: workspace };
+    writeArtifacts(workspace, { ...report(), pr: '', head_sha: env.CI_TRUSTED_SHA });
     await finalizeDaily({ core: m.core, env: m.env });
     assert.deepEqual(m.failures, []);
-    fs.rmSync(path.join(workspace, 'reports/mesh-pcie/dispatch/rank-0.json'));
+    fs.rmSync(path.join(workspace, 'reports/default/mesh_pcie-dispatch-t32/rank-0.json'));
     await finalizeDaily({ core: m.core, env: m.env });
     assert.match(m.failures.at(-1), /rank report count/);
     assert.deepEqual(m.statuses, []);
@@ -244,15 +296,17 @@ test('default branch runs verify archived evidence without writing PR gate statu
 test('publish failures for missing artifacts, canceled jobs and changed PRs', async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-gate-'));
   try {
-    fs.mkdirSync(path.join(workspace, 'reports'));
     const m = mocks();
     m.env = { ...env, GITHUB_WORKSPACE: workspace };
     await finalize(m);
+    assert.deepEqual(m.statuses.map(s => s.context), defaultContexts);
     assert.equal(m.statuses.at(-1).state, 'failure');
+    assert.match(m.failures.at(-1), /Missing report/);
+    m.statuses.length = 0;
     writeArtifacts(workspace, report());
     await finalize(m);
-    assert.ok(m.statuses.slice(-5).every(status => status.state === 'success'));
-    assert.equal(m.statuses.at(-1).context, 'DeepEP / A5 HT');
+    assert.deepEqual(m.statuses.map(s => s.context), defaultContexts);
+    assert.ok(m.statuses.every(status => status.state === 'success'));
     m.env.CI_A5_RESULT = 'cancelled';
     await finalize(m);
     assert.equal(m.statuses.at(-1).state, 'failure');
@@ -266,7 +320,12 @@ test('publish failures for missing artifacts, canceled jobs and changed PRs', as
     await finalize(m);
     assert.equal(m.statuses.at(-1).state, 'failure');
     m.pr.base.ref = 'main';
-    const rankReport = path.join(workspace, 'reports/mesh-pcie/combine/rank-1.json');
+    const getBranch = m.github.rest.repos.getBranch;
+    m.github.rest.repos.getBranch = async () => ({ data: { commit: { sha: 'c'.repeat(40) } } });
+    await finalize(m);
+    assert.match(m.statuses.at(-1).description, /Base changed/);
+    m.github.rest.repos.getBranch = getBranch;
+    const rankReport = path.join(workspace, 'reports/default/mesh_pcie-combine-t257/rank-1.json');
     const rank = JSON.parse(fs.readFileSync(rankReport, 'utf8'));
     fs.writeFileSync(rankReport, JSON.stringify({ ...rank, transport: 'udma' }));
     await finalize(m);
@@ -281,8 +340,8 @@ test('publish failures for missing artifacts, canceled jobs and changed PRs', as
     fs.writeFileSync(megaReport, JSON.stringify(accuracy));
     await finalize(m);
     assert.match(m.statuses.at(-1).description, /Invalid MegaMoE accuracy evidence/);
-    assert.deepEqual(m.statuses.slice(-5).map(status => status.state),
-      ['success', 'success', 'success', 'failure', 'failure']);
+    assert.deepEqual(m.statuses.slice(-defaultContexts.length).filter(s => s.state === 'failure').map(s => s.context),
+      ['DeepEP / MegaMoE', 'DeepEP / A5 HT']);
     writeArtifacts(workspace, report());
     fs.writeFileSync(path.join(workspace, 'reports/package/dist/test.whl'), 'wrong wheel');
     await finalize(m);
@@ -295,7 +354,6 @@ test('publish failures for missing artifacts, canceled jobs and changed PRs', as
 test('report the failed stage while preserving completed diagnostics', async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-gate-'));
   try {
-    fs.mkdirSync(path.join(workspace, 'reports'));
     const result = report();
     result.status = 'failure';
     result.stages[2].status = 'failure';
@@ -303,9 +361,30 @@ test('report the failed stage while preserving completed diagnostics', async () 
     const m = mocks();
     m.env = { ...env, CI_A5_RESULT: 'failure', GITHUB_WORKSPACE: workspace };
     await finalize(m);
-    assert.deepEqual(m.statuses.map(status => status.state), ['success', 'failure', 'success', 'success', 'failure']);
-    assert.match(m.statuses[1].description, /Failed at dispatch/);
-    assert.match(m.statuses[2].description, /1\/1 stages passed/);
+    assert.deepEqual(m.statuses.filter(s => s.state === 'failure').map(s => s.context),
+      ['DeepEP / Mesh PCIe / Dispatch', 'DeepEP / A5 HT']);
+    assert.match(m.statuses[1].description, /Failed at mesh_pcie-dispatch-t32/);
+    assert.match(m.statuses[2].description, /2\/2 stages passed/);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('a timeout preserves completed checks and never passes unstarted cases', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-timeout-'));
+  try {
+    const result = report();
+    const stage = 'global_clos-dispatch-t8192-h2816';
+    result.status = 'failure';
+    result.stages = result.stages.slice(0, result.stages.findIndex(s => s.name === stage) + 1);
+    result.stages.at(-1).status = 'failure';
+    writeArtifacts(workspace, result);
+    const m = mocks();
+    m.env = { ...env, CI_A5_RESULT: 'failure', GITHUB_WORKSPACE: workspace };
+    await finalize(m);
+    assert.deepEqual(m.statuses.filter(s => s.state === 'success').map(s => s.context), defaultContexts.slice(0, 3));
+    assert.match(m.statuses.at(-1).description, /global_clos-dispatch-t8192-h2816/);
+    assert.equal(m.statuses.at(-1).state, 'failure');
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
   }
@@ -314,7 +393,6 @@ test('report the failed stage while preserving completed diagnostics', async () 
 test('reports NPU selection failure and keeps the verified package successful', async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-npu-wait-'));
   try {
-    fs.mkdirSync(path.join(workspace, 'reports'));
     const result = report();
     result.status = 'failure';
     result.stages = result.stages.slice(0, 2);
@@ -334,18 +412,14 @@ test('reports NPU selection failure and keeps the verified package successful', 
 test('auto results stay separate from the required NPU gate', async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-auto-'));
   try {
-    fs.mkdirSync(path.join(workspace, 'reports'));
     const result = report('auto');
     writeArtifacts(workspace, result);
     const m = mocks();
     m.env = { ...env, GITHUB_WORKSPACE: workspace, CI_MODE: 'auto' };
     await finalize(m);
-    assert.deepEqual(m.statuses.map(({ context, state }) => [context, state]), [
-      ['DeepEP / Auto / Environment and Package', 'success'],
-      ['DeepEP / Auto / Dispatch', 'success'],
-      ['DeepEP / Auto / Combine', 'success'],
-      ['DeepEP / Auto HT', 'success'],
-    ]);
+    assert.deepEqual(m.statuses.map(s => s.context), autoContexts);
+    assert.ok(m.statuses.every(s => s.state === 'success'));
+    assert.deepEqual(m.failures, []);
 
     result.status = 'failure';
     result.stages = result.stages.slice(0, 3);
@@ -355,8 +429,99 @@ test('auto results stay separate from the required NPU gate', async () => {
     m.env.CI_A5_RESULT = 'failure';
     await finalize(m);
     assert.deepEqual(m.statuses.map(status => status.state), ['success', 'failure', 'failure', 'failure']);
-    assert.equal(m.statuses.at(-1).context, 'DeepEP / Auto HT');
+    assert.deepEqual(m.statuses.map(s => s.context), autoContexts);
     assert.match(m.statuses.at(-1).description, /dispatch-server/);
+    assert.match(m.failures.at(-1), /dispatch-server/);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('a wrong-mode report or failed download fails only the requested gate', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-mode-'));
+  try {
+    for (const [mode, other, contexts] of [['auto', 'default', autoContexts], ['default', 'auto', defaultContexts]]) {
+      const m = mocks();
+      m.env = { ...env, CI_MODE: mode, GITHUB_WORKSPACE: workspace };
+      writeArtifacts(workspace, report(other));
+      await finalize(m);
+      assert.deepEqual(m.statuses.map(s => s.context), contexts);
+      assert.ok(m.statuses.every(s => s.state === 'failure'));
+      assert.match(m.failures.at(-1), /identity mismatch: mode/);
+      m.statuses.length = 0;
+      m.env.CI_DOWNLOAD_RESULT = 'failure';
+      writeArtifacts(workspace, report(mode));
+      await finalize(m);
+      assert.deepEqual(m.statuses.map(s => s.context), contexts);
+      assert.ok(m.statuses.every(s => s.state === 'failure'));
+      assert.match(m.failures.at(-1), /download did not succeed/);
+    }
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('Auto EP8 needs rank as well as server deduplication', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-auto-'));
+  try {
+    const m = mocks();
+    m.env = { ...env, CI_MODE: 'auto', GITHUB_WORKSPACE: workspace };
+    writeArtifacts(workspace, report('auto', 8));
+    await finalize(m);
+    assert.deepEqual(m.statuses.map(s => s.context), autoContexts);
+    assert.equal(m.statuses[1].description, '2/2 stages passed');
+    assert.equal(m.statuses[2].description, '6/6 stages passed');
+    assert.equal(m.statuses.at(-1).state, 'success');
+    const dir = path.join(workspace, 'reports/auto/combine-rank-fp8');
+    const file = path.join(dir, 'rank-7.json');
+    const valid = JSON.parse(fs.readFileSync(file, 'utf8'));
+    for (const mutation of [
+      { checks: 1 }, { selection_source: 'explicit' }, { machine_type: 'mesh_pcie' },
+      { dispatch_checked: false }, { notify_checked: false }, { deduplication: 'server' },
+      { dispatch_dtype: 'bf16' }, { with_weights: false },
+    ]) {
+      fs.writeFileSync(file, JSON.stringify({ ...valid, ...mutation }));
+      await finalize(m);
+      assert.equal(m.statuses.at(-1).state, 'failure');
+      assert.match(m.statuses.at(-1).description, /combine-rank-fp8/);
+    }
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('Direct validates selection source, machine, transport and shape for each case', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-direct-'));
+  try {
+    const m = mocks();
+    m.env = { ...env, GITHUB_WORKSPACE: workspace };
+    writeArtifacts(workspace, report('default', 4));
+    const directory = path.join(workspace, 'reports/default');
+    for (const [stage, validSource, wrongSource] of [
+      ['mesh_pcie-combine-t32', 'dcmi_board_rule', 'explicit'],
+      ['global_clos-combine-t8192-h2816', 'explicit', 'rootinfo'],
+    ]) {
+      const file = path.join(directory, stage, 'rank-3.json');
+      const rank = JSON.parse(fs.readFileSync(file, 'utf8'));
+      for (const mutation of [
+        { selection_source: undefined }, { selection_source: wrongSource },
+        { hidden: undefined }, { hidden: 6144 },
+      ]) {
+        fs.writeFileSync(file, JSON.stringify({ ...rank, ...mutation }));
+        await finalize(m);
+        assert.equal(m.statuses.at(-1).state, 'failure');
+        assert.ok(m.statuses.at(-1).description.includes(stage));
+      }
+      fs.writeFileSync(file, JSON.stringify({ ...rank, selection_source: validSource }));
+      await finalize(m);
+      assert.equal(m.statuses.at(-1).state, 'success');
+    }
+    const target = path.join(directory, 'global_clos-dispatch-t16384-h7168/rank-0.json');
+    for (const wrong of ['mesh_pcie-dispatch-t257', 'global_clos-dispatch-t8192-h7168', 'global_clos-dispatch-t16384-h2816']) {
+      fs.copyFileSync(path.join(directory, wrong, 'rank-0.json'), target);
+      await finalize(m);
+      assert.match(m.statuses.at(-1).description, /global_clos-dispatch-t16384-h7168/);
+    }
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
   }

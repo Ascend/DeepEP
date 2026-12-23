@@ -4,10 +4,11 @@
 import argparse
 import ctypes
 import hashlib
-from itertools import combinations
+from itertools import combinations, product
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import signal
 import subprocess
@@ -24,8 +25,8 @@ def configuration(env):
     ports = [int(env[name]) for name in ("DEEPEP_CI_MASTER_PORT", "DEEPEP_CI_SHMEM_PORT")]
     if any(not 1024 <= p <= 65535 for p in ports) or len(set(ports)) != 2:
         raise ValueError("Use two different reserved ports in 1024..65535")
-    if env.get("CI_MODE") not in ("quick", "full", "auto"):
-        raise ValueError("CI_MODE must be quick, full or auto")
+    if env.get("CI_MODE") not in ("default", "auto"):
+        raise ValueError("CI_MODE must be default or auto")
     return len(devices), ports
 
 
@@ -114,11 +115,51 @@ def select_device_pair(*, wait_seconds=300):
         time.sleep(min(15, remaining))
 
 
-def cases(world, mode):
-    if world not in (2, 4, 8) or mode not in ("quick", "full"):
-        raise ValueError("Unsupported test matrix")
-    tokens = 32 if mode == "quick" else 257
-    return [(check, tokens) for check in ("dispatch", "combine")]
+def direct_cases(world):
+    if world not in (2, 4, 8):
+        raise ValueError("Unsupported Direct test matrix")
+    shapes = {
+        "mesh_pcie": ((32, 7168), (257, 7168)),
+        "global_clos": product((8192, 16384), (2816, 6144, 7168)),
+    }
+    return [
+        (machine, check, tokens, hidden)
+        for machine, sizes in shapes.items()
+        for tokens, hidden in sizes
+        for check in ("dispatch", "combine")
+    ]
+
+
+def check_mesh_ht(world, output, env):
+    trusted = Path(__file__).resolve().parents[1]
+    cann = Path(env["ASCEND_HOME_PATH"])
+    arch = cann / f"{platform.machine()}-linux"
+    binary = output / "check-mesh-ht"
+    run(
+        [
+            "g++",
+            "-std=c++17",
+            trusted / "ci/check_mesh_ht.cpp",
+            "-I",
+            trusted / "csrc",
+            "-I",
+            cann / "include",
+            "-I",
+            arch / "include",
+            "-L",
+            cann / "lib64",
+            "-L",
+            arch / "lib64",
+            "-lascendcl",
+            "-o",
+            binary,
+        ],
+        cwd=output,
+        env=env,
+        log=output / "mesh-ht-build.log",
+        timeout=60,
+    )
+    run([binary, world], cwd=output, env=env, log=output / "mesh-ht-capacity.log", timeout=60)
 
 
 def auto_cases(world):
@@ -162,10 +203,11 @@ def auto_cases(world):
     return result
 
 
-def verify_ranks(directory, world, source_hash, check, tokens, *, auto=False):
+def verify_ranks(directory, world, source_hash, check, tokens, *, machine, hidden=7168):
     paths = sorted(directory.glob("rank-*.json"))
     if {p.name for p in paths} != {f"rank-{r}.json" for r in range(world)}:
         raise ValueError("Missing or unexpected rank reports")
+    expected_sources = ("explicit",) if machine == "global_clos" else ("rootinfo", "dcmi_board_rule")
     for rank in range(world):
         data = json.loads((directory / f"rank-{rank}.json").read_text())
         if (
@@ -178,18 +220,37 @@ def verify_ranks(directory, world, source_hash, check, tokens, *, auto=False):
             or data["checks"] < 1
             or data.get("source_sha256") != source_hash
             or data.get("tokens") != tokens
+            or data.get("machine_type") != machine
+            or data.get("selection_source") not in expected_sources
         ):
             raise ValueError(f"Invalid {check} rank report: {rank}")
-        if auto:
-            if check.startswith("combine-") and (
-                data.get("dispatch_checked") is not True or data.get("notify_checked") is not True
+        if machine == "mesh_clos":
+            op, dedup, *_ = check.split("-")
+            weighted = not check.endswith("-no-weights")
+            if (
+                data.get("deduplication") != dedup
+                or data.get("route") != "all"
+                or (data.get("hidden"), data.get("topk"), data.get("experts")) != (7168, 6, 256)
             ):
-                raise ValueError(f"Auto Combine did not validate native Dispatch and Notify: {rank}")
+                raise ValueError(f"Invalid automatic Mesh+Clos evidence for {check}: {rank}")
+            # Six routes x two dtypes x two weight settings x three calls.
+            # Each Combine variant has seven routes x three calls.
+            if op == "dispatch":
+                if data.get("dtype") != "both" or data["checks"] != 72:
+                    raise ValueError(f"Incomplete HT Dispatch coverage: {rank}")
+            elif (
+                data.get("dispatch_checked") is not True
+                or data.get("notify_checked") is not True
+                or data.get("dispatch_dtype") != ("fp8" if check.endswith("-fp8") else "bf16")
+                or data.get("with_weights") is not weighted
+                or data["checks"] != 21
+            ):
+                raise ValueError(f"Invalid HT Combine or missing Dispatch/Notify checks for {check}: {rank}")
         elif (
             data["checks"] != 4
-            or data.get("machine_type") != "mesh_pcie"
-            or data.get("transport") != "mte"
+            or data.get("transport") != {"mesh_pcie": "mte", "global_clos": "udma"}[machine]
             or data.get("check") != check
+            or data.get("hidden") != hidden
         ):
             raise ValueError(f"Invalid {check} rank report: {rank}")
 
@@ -289,6 +350,9 @@ def retry_device_case(name, directory, action):
             raise
         except Exception as error:
             if attempt == max_attempts:
+                # Stop before repeated timeouts consume the job budget and prevent artifact upload.
+                if isinstance(error, subprocess.TimeoutExpired):
+                    raise TimeoutError(f"{name} timed out after {error.timeout}s on attempt {attempt}") from error
                 raise RuntimeError(f"{name} failed after {attempt} attempts: {error}") from error
             # Keep partial evidence separate so the next attempt starts with a fresh result directory.
             if directory.exists():
@@ -394,7 +458,15 @@ def main():
             entry["seconds"] = round(time.monotonic() - started, 3)
 
     def device_stage(name, directory, action):
-        stage(name, lambda: retry_device_case(name, directory, action))
+        try:
+            stage(name, lambda: retry_device_case(name, directory, action))
+        except CIInterrupted:
+            raise
+        except RuntimeError as error:
+            if mode != "default":
+                raise
+            # Direct cases launch independent process groups. Collect the remaining reports.
+            print(f"::error::{error}", flush=True)
 
     try:
         world, (master_port, shmem_port) = configuration(env)
@@ -416,6 +488,8 @@ def main():
             if ancestor.returncode != 0:
                 raise ValueError("PR head must contain the current base commit. Update the PR and rerun NPU CI.")
             report["shmem_revision"] = check_shmem_pin(source, Path(env["SHMEM_ROOT"]))
+            if mode == "auto":
+                check_mesh_ht(world, output, env)
             prepare_jit_dependencies(source, output, env)
             run(
                 [sys.executable, source / "scripts/record_shmem_sdk.py", "--sdk", env["SHMEM_ROOT"], "--check"],
@@ -452,7 +526,7 @@ def main():
                 raise ValueError("Wheel SHMEM revision differs from the checked SDK")
             megamoe_enabled = mode != "auto"
             if validation["build_info"].get("megamoe", {}).get("enabled") is not megamoe_enabled:
-                raise ValueError("Installed wheel MegaMoE setting does not match the CI mode")
+                raise ValueError("Installed wheel MegaMoE setting does not match the device job")
             report["wheel_sha256"] = validation["wheel_sha256"]
             report["source_sha256"] = validation["build_info"]["source_sha256"]
 
@@ -492,7 +566,7 @@ def main():
                         log=output / f"{name}-attempt-{attempt}.log",
                         timeout=1200,
                     )
-                    verify_ranks(directory, world, report["source_sha256"], name, 32, auto=True)
+                    verify_ranks(directory, world, report["source_sha256"], name, 32, machine="mesh_clos")
 
                 device_stage(name, directory, check)
             report["status"] = "success"
@@ -511,19 +585,26 @@ def main():
             "--master-port",
             str(master_port),
         ]
-        for name, tokens in cases(world, mode):
-            directory = output / "mesh-pcie" / name
+        for machine, op, tokens, hidden in direct_cases(world):
+            name = f"{machine}-{op}-t{tokens}"
+            if machine == "global_clos":
+                name += f"-h{hidden}"
+            directory = output / mode / name
 
-            def check(attempt, name=name, tokens=tokens, directory=directory):
+            def check(attempt, name=name, tokens=tokens, hidden=hidden, directory=directory, machine=machine, op=op):
                 directory.mkdir(parents=True)
                 run(
                     [
                         *torchrun,
-                        Path(__file__).with_name("run_mesh_pcie.py"),
+                        Path(__file__).with_name("run_direct.py"),
+                        "--machine-type",
+                        machine,
                         "--check",
-                        name,
+                        op,
                         "--tokens",
                         str(tokens),
+                        "--hidden",
+                        str(hidden),
                         "--output",
                         directory,
                     ],
@@ -532,7 +613,7 @@ def main():
                     log=output / f"{name}-attempt-{attempt}.log",
                     timeout=1200,
                 )
-                verify_ranks(directory, world, report["source_sha256"], name, tokens)
+                verify_ranks(directory, world, report["source_sha256"], op, tokens, machine=machine, hidden=hidden)
 
             device_stage(name, directory, check)
 
@@ -585,6 +666,9 @@ def main():
             )
 
         device_stage("megamoe", megamoe_directory, check_megamoe)
+        failed = [entry["name"] for entry in report["stages"] if entry["status"] == "failure"]
+        if failed:
+            raise RuntimeError(f"Failed NPU cases: {', '.join(failed)}")
         report["status"] = "success"
     except Exception as error:
         report["error"] = str(error)
