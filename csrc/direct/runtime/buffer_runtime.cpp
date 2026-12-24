@@ -14,6 +14,7 @@
 #include "common/check.h"
 #include "common/dispatch_output.h"
 #include "common/platform.h"
+#include "common/types.h"
 #ifndef DEEPEP_DISPATCH_AOT
 #include "jit/runtime.hpp"
 #endif
@@ -257,6 +258,28 @@ void BufferRuntime::EnableFastRecovery(int64_t generation)
 {
     TORCH_CHECK(!symmetric_workspace_active_, "enable fast recovery at construction only");
     RequireShmem().EnableFastRecovery(generation);
+}
+
+void BufferRuntime::SynchronizeRebuildStream()
+{
+    auto& shmem = RequireShmem();
+    TORCH_CHECK(shmem.Recovery(), "fast recovery is disabled");
+    // Use the Buffer's communication deadline for each wait. A timeout
+    // reports failure to the CPU group. It does not cancel an in-flight kernel.
+    const auto timeout_ms = shmem.NpuTimeoutCycles() / (1000 * ascend_deepep::kNpuSystemCyclesPerUs);
+    TORCH_CHECK(timeout_ms > 0 && timeout_ms <= std::numeric_limits<int32_t>::max(), "invalid rebuild timeout");
+    ASCEND_DEEPEP_CHECK_ACL(
+        aclrtSynchronizeStreamWithTimeout(c10_npu::getCurrentNPUStream().stream(), static_cast<int32_t>(timeout_ms)));
+}
+
+void BufferRuntime::SubmitRebuildBarrier()
+{
+    TORCH_CHECK(RequireShmem().Recovery(), "fast recovery is disabled");
+    // The launch wrapper returns void. Only report errors from this launch
+    // to the submission vote, leaving completion to the bounded stream wait.
+    (void)aclrtGetLastError(ACL_RT_THREAD_LEVEL);
+    ElasticBarrier(1);
+    ASCEND_DEEPEP_CHECK_ACL(aclrtGetLastError(ACL_RT_THREAD_LEVEL));
 }
 
 void BufferRuntime::Freeze()

@@ -108,6 +108,8 @@ class ElasticBuffer(BufferLifecycle):
     uses the same shared-Jetty scheduler as V1; MTE retains its own transport.
     ``use_1g_huge_pages`` optionally backs the symmetric workspace with 1 GiB
     HBM pages through CANN SHMEM's user-buffer initialization path.
+    Set ``enable_fast_recovery=True`` at construction to record kernel
+    communication progress for resume. Tracking is off by default.
     """
 
     @property
@@ -400,8 +402,14 @@ class ElasticBuffer(BufferLifecycle):
         self.runtime = self._native
         self._communication_stream = get_global_comm_stream()
 
-    def _sync_rebuilt_runtime(self):
-        self._barrier_impl(use_comm_stream=True, with_cpu_sync=True)
+    def _prepare_rebuild_barrier(self):
+        # Complete the local dependency before voting on setup. After launch,
+        # all ranks wait for stream completion before reopening the Buffer.
+        compute_stream = _current_npu_stream()
+        with _use_comm_stream(self._communication_stream):
+            compute_ready = EventHandle(compute_stream)
+            compute_ready.current_stream_wait()
+            self._native._synchronize_rebuild_stream()
 
     def _attach_runtime_trace(self):
         from ...utils.kernel_trace import attach_trace_session
@@ -555,7 +563,6 @@ class ElasticBuffer(BufferLifecycle):
         self._barrier_impl(use_comm_stream, with_cpu_sync)
 
     def _barrier_impl(self, use_comm_stream, with_cpu_sync):
-        # Also used for a new SHMEM instance while public operations are closed.
         compute_stream = _current_npu_stream()
         stream = self._communication_stream if use_comm_stream else compute_stream
         barrier_complete = None
@@ -569,7 +576,11 @@ class ElasticBuffer(BufferLifecycle):
                 _synchronize_npu_device()
             # One representative AIV per rank invokes a barrier whose scope is
             # all SHMEM PEs/ranks; this is not a one-core-only synchronization.
-            self._native.elastic_barrier(1)
+            try:
+                self._native.elastic_barrier(1)
+            except Exception as exc:
+                raise_if_notify_aborted(self, exc)
+                raise
             if use_comm_stream:
                 barrier_complete = EventHandle(stream)
         if with_cpu_sync:
@@ -1391,32 +1402,36 @@ class ElasticBuffer(BufferLifecycle):
                     None,
                     None,
                 )
-            epilogue = record_native(
-                "intranode_combine",
-                self._native._intranode_combine_begin,
-                combine_x,
-                combine_topk_weights,
-                bias_0,
-                bias_1,
-                recv_src_idx,
-                rank_prefix_matrix,
-                recv_channel_prefix_matrix,
-                send_head,
-                config.num_aiv,
-                config.num_max_nvl_chunked_send_tokens,
-                config.num_max_nvl_chunked_recv_tokens,
-                allocation_stream_id,
-                handle.num_max_tokens_per_rank,
-                config.udma_peers_per_worker,
-                config.udma_wqes_per_visit,
-                None,
-                None,
-                None,
-                0,
-                reduce_sms,
-                policy.native_plan() if policy else [],
-                send_channel_prefix_matrix,
-            )
+            try:
+                epilogue = record_native(
+                    "intranode_combine",
+                    self._native._intranode_combine_begin,
+                    combine_x,
+                    combine_topk_weights,
+                    bias_0,
+                    bias_1,
+                    recv_src_idx,
+                    rank_prefix_matrix,
+                    recv_channel_prefix_matrix,
+                    send_head,
+                    config.num_aiv,
+                    config.num_max_nvl_chunked_send_tokens,
+                    config.num_max_nvl_chunked_recv_tokens,
+                    allocation_stream_id,
+                    handle.num_max_tokens_per_rank,
+                    config.udma_peers_per_worker,
+                    config.udma_wqes_per_visit,
+                    None,
+                    None,
+                    None,
+                    0,
+                    reduce_sms,
+                    policy.native_plan() if policy else [],
+                    send_channel_prefix_matrix,
+                )
+            except Exception as exc:
+                raise_if_notify_aborted(self, exc)
+                raise
             if previous_event_before_epilogue is not None:
                 previous_event_before_epilogue.current_stream_wait()
             combined_x, combined_topk_weights = epilogue.run()

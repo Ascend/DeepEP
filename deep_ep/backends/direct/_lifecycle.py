@@ -41,7 +41,7 @@ def exclusive(method):
 
 
 def raise_if_notify_aborted(buffer, error):
-    """Translate only cancellation; called from native dispatch exception exits."""
+    """Translate native notify cancellation and frozen communication submissions."""
     # TorchScript can wrap native exceptions in torch.jit.Error.
     if "[DEEPEP_NOTIFY_WAIT_ABORTED]" in str(error):
         buffer._host_wait_aborted = True
@@ -50,10 +50,11 @@ def raise_if_notify_aborted(buffer, error):
 
 class BufferLifecycle:
     # Only V2 has a device barrier after creating its new runtime.
-    _sync_rebuilt_runtime = None
+    _prepare_rebuild_barrier = None
 
     @property
     def enable_fast_recovery(self) -> bool:
+        """Whether this Buffer tracks communication completion in kernels (default False)."""
         return getattr(self, "_recovery", None) is not None
 
     def _enable_recovery(self):

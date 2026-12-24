@@ -81,6 +81,8 @@ class Buffer(BufferLifecycle):
     ``low_latency_mode`` is retained by the native runtime for subsequent
     kernel/resource selection. The public layout, dispatch and combine
     signatures are identical for both dispatch implementations.
+    Set ``enable_fast_recovery=True`` at construction to record kernel
+    communication progress for resume. Tracking is off by default.
     """
 
     # ``num_sms`` follows the DeepEP public name for compatibility. On Ascend
@@ -416,7 +418,11 @@ class Buffer(BufferLifecycle):
         self._ensure_alive(allow_aborted=True)
         if self.enable_fast_recovery:
             with _use_comm_stream(self._communication_stream):
-                self._native.barrier()
+                try:
+                    self._native.barrier()
+                except Exception as exc:
+                    raise_if_notify_aborted(self, exc)
+                    raise
         else:
             self._native.barrier()
 
@@ -895,26 +901,30 @@ class Buffer(BufferLifecycle):
                 capacity=self.num_max_tokens_per_rank or num_tokens,
             )
         with _use_comm_stream_after_dependency(self._communication_stream, previous_event), trace_call:
-            recv_x, recv_topk_weights = record_native(
-                "intranode_combine",
-                self._native.intranode_combine,
-                x,
-                topk_weights,
-                bias_0,
-                bias_1,
-                src_idx,
-                rank_prefix_matrix,
-                channel_prefix_matrix,
-                send_head,
-                num_aiv,
-                nvl_send,
-                nvl_recv,
-                allocation_stream_id,
-                self.num_max_tokens_per_rank,
-                config.udma_peers_per_worker,
-                config.udma_wqes_per_visit,
-                launch_policy.native_plan() if launch_policy else [],
-            )
+            try:
+                recv_x, recv_topk_weights = record_native(
+                    "intranode_combine",
+                    self._native.intranode_combine,
+                    x,
+                    topk_weights,
+                    bias_0,
+                    bias_1,
+                    src_idx,
+                    rank_prefix_matrix,
+                    channel_prefix_matrix,
+                    send_head,
+                    num_aiv,
+                    nvl_send,
+                    nvl_recv,
+                    allocation_stream_id,
+                    self.num_max_tokens_per_rank,
+                    config.udma_peers_per_worker,
+                    config.udma_wqes_per_visit,
+                    launch_policy.native_plan() if launch_policy else [],
+                )
+            except Exception as exc:
+                raise_if_notify_aborted(self, exc)
+                raise
         _record_recv_outputs_on_current_stream(recv_x, recv_topk_weights)
         event = self._finish_comm_event(async_finish, (recv_x, recv_topk_weights))
         return recv_x, recv_topk_weights, event

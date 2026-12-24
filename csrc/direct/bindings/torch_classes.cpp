@@ -58,6 +58,8 @@ static auto buffer_runtime_registry =
         .def("abort_initialization", &BufferRuntime::AbortInitialization)
         .def("abort_host_wait", &BufferRuntime::AbortHostWait)
         .def("_enable_fast_recovery", &BufferRuntime::EnableFastRecovery)
+        .def("_synchronize_rebuild_stream", &BufferRuntime::SynchronizeRebuildStream)
+        .def("_submit_rebuild_barrier", &BufferRuntime::SubmitRebuildBarrier)
 #ifdef DEEPEP_TEST_STOP_DEVICE
         .def("_test_stop_probe", &BufferRuntime::TestStopProbe)
 #endif

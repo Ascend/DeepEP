@@ -41,8 +41,13 @@ public:
         // a device wait or freeze. Calls still require one ordered submitter.
         std::lock_guard<std::mutex> guard(issue_mutex_);
         auto previous = state_.load(std::memory_order_acquire);
-        if (previous >= kClosed - 1 || !state_.compare_exchange_strong(previous, previous + 1)) {
-            throw std::runtime_error("[DEEPEP_NOTIFY_WAIT_ABORTED] communication frozen or sequence exhausted");
+        if (previous == kClosed - 1) {
+            throw std::runtime_error("DeepEP recovery sequence exhausted");
+        }
+        // The issue mutex excludes other submitters. Only Freeze can close
+        // admission between the load and the increment.
+        if ((previous & kClosed) || !state_.compare_exchange_strong(previous, previous + 1)) {
+            throw std::runtime_error("[DEEPEP_NOTIFY_WAIT_ABORTED] communication frozen");
         }
         if (previous == 0) stream_ = stream;
         // An unsupported second stream leaves an unfillable gap.

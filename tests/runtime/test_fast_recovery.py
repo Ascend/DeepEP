@@ -1,6 +1,7 @@
 """CPU tests for progress tracking and the single EP recovery vote."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import inspect
 import json
 import os
@@ -145,6 +146,7 @@ def test_native_progress(tmp_path, probe):
 #include "runtime/recovery.h"
 #include "runtime/notify_host_wait.h"
 #include <cassert>
+#include <string>
 using namespace ascend_deepep;
 using namespace ascend_deepep::runtime;
 
@@ -180,7 +182,12 @@ int main() {
     progress.Freeze();
     auto state = progress.Snapshot(record);
     assert(state[0] == 42 && state[1] == 1 && state[2] == 1);
-    rejects([&] { issue(RecoveryPhase::Dispatch); });
+    try {
+        issue(RecoveryPhase::Dispatch);
+        assert(false);
+    } catch (const std::runtime_error& error) {
+        assert(std::string(error.what()).find("[DEEPEP_NOTIFY_WAIT_ABORTED]") != std::string::npos);
+    }
     auto torn = record;
     torn.completed_check++;
     rejects([&] { progress.Snapshot(torn); });
@@ -261,14 +268,15 @@ def test_buffer_recovery_is_opt_in(monkeypatch, api):
 
     monkeypatch.setattr(backend, "get_native_class", lambda name: native)
     options = dict(num_bytes=128 << 20, transport="udma", explicitly_destroy=True)
-    default = ctor(object(), **options)
-    assert not default.enable_fast_recovery and not calls
-    default.abort_host_wait()
-    assert calls == ["cancel"] and default._host_wait_aborted
-    with pytest.raises(RuntimeError, match="enable_fast_recovery"):
-        default.resume(object())
-    default.destroy()
-    calls.clear()
+    for flags in ({}, {"enable_fast_recovery": False}):
+        default = ctor(object(), **options, **flags)
+        assert not default.enable_fast_recovery and not calls
+        default.abort_host_wait()
+        assert calls == ["cancel"] and default._host_wait_aborted
+        with pytest.raises(RuntimeError, match="enable_fast_recovery"):
+            default.resume(object())
+        default.destroy()
+        calls.clear()
     enabled = ctor(object(), **options, enable_fast_recovery=True)
     assert enabled.enable_fast_recovery and len(calls) == 1 and calls[0] > 0
     assert not hasattr(enabled, "freeze")
@@ -297,9 +305,97 @@ def test_buffer_recovery_is_opt_in(monkeypatch, api):
 
 
 @pytest.mark.parametrize("api", ["Buffer", "ElasticBuffer"])
+@pytest.mark.parametrize("operation", ["combine", "barrier"])
+def test_freeze_during_submission(monkeypatch, api, operation):
+    """Stop after Python admission, immediately before the native ticket is issued."""
+    from deep_ep.backends.direct import buffer, elastic, _recovery
+    from deep_ep.errors import NotifyWaitAborted
+
+    v1 = api == "Buffer"
+    backend = buffer if v1 else elastic
+    buf = object.__new__(getattr(backend, api))
+    buf._destroyed = buf._host_wait_aborted = False
+    buf._failed_event_tensors = buf._udma_auto_policy = None
+    buf._communication_stream = object()
+    buf._handle_token = object()
+    buf._recovery = object.__new__(_recovery.Recovery)
+    buf._recovery.round, buf._recovery.frozen = 0, False
+    buf._num_max_tokens_per_rank = 16
+    buf.num_device_aiv = 64
+    buf.transport = "udma"
+    buf._udma_schedule = "peer"
+    buf._udma_dispatch_peer_order = buf._udma_combine_peer_order = "rank"
+    buf._udma_config = buffer.Config(num_aiv=8, udma_wqes_per_visit=32, udma_peers_per_worker=1)
+
+    def submit(*args):
+        if cancel:
+            buf.abort_host_wait()
+            assert buf._recovery.frozen
+            raise RuntimeError("[DEEPEP_NOTIFY_WAIT_ABORTED] communication frozen")
+        raise RuntimeError("DeepEP recovery sequence exhausted")
+
+    buf._native = SimpleNamespace(
+        _freeze=lambda: None,
+        barrier=submit,
+        elastic_barrier=submit,
+        intranode_combine=submit,
+        _intranode_combine_begin=submit,
+    )
+    monkeypatch.setattr(backend, "_get_allocation_stream_id", lambda _: 0)
+    monkeypatch.setattr(backend, "_use_comm_stream", lambda _: nullcontext())
+    monkeypatch.setattr(elastic, "_current_npu_stream", lambda: object())
+    monkeypatch.setattr(elastic, "EventHandle", lambda _: SimpleNamespace(current_stream_wait=lambda: None))
+    if v1:
+        handle = buffer._V1Handle((None,) * 6, buf)
+        options = dict(config=buf._udma_config)
+        monkeypatch.setattr(buffer, "_use_comm_stream_after_dependency", lambda *a: nullcontext())
+    else:
+        handle = object.__new__(elastic.EPHandle)
+        handle._buffer_token, handle._dispatch_layout = buf._handle_token, (None,) * 6
+        handle.num_sms, handle.num_max_tokens_per_rank, handle.do_expand = 8, 16, False
+        options = {}
+        monkeypatch.setattr(elastic, "_validate_combine_tensors", lambda *a: None)
+        monkeypatch.setattr(elastic, "_try_record_event", lambda _: None)
+        monkeypatch.setattr(elastic, "_use_stream_after_event", lambda *a: nullcontext())
+
+    def call():
+        return buf.barrier() if operation == "barrier" else buf.combine(None, handle, **options)
+
+    try:
+        cancel = False
+        with pytest.raises(RuntimeError, match="sequence exhausted") as failure:
+            call()
+        assert not isinstance(failure.value, NotifyWaitAborted) and not buf._host_wait_aborted
+        cancel = True
+        with pytest.raises(NotifyWaitAborted, match="communication frozen"):
+            call()
+        with pytest.raises(NotifyWaitAborted, match="frozen for recovery"):
+            call()
+    finally:
+        buf._destroyed = True
+
+
 @pytest.mark.parametrize(
-    "failure",
-    ["none", "release", "peer_release", "construct", "enable", "peer_setup", "peer_ready", "lost_ready", "trace"],
+    "api,failure",
+    [
+        (api, failure)
+        for api in ("Buffer", "ElasticBuffer")
+        for failure in (
+            "none",
+            "release",
+            "peer_release",
+            "construct",
+            "enable",
+            "peer_setup",
+            "peer_ready",
+            "lost_ready",
+            "trace",
+        )
+    ]
+    + [
+        ("ElasticBuffer", failure)
+        for failure in ("event", "pre_sync", "submit", "peer_submit", "lost_submit", "timeout")
+    ],
 )
 def test_resume_rebuild_in_place(monkeypatch, api, failure):
     """Run the actual constructors and teardown with a simulated EP and device."""
@@ -313,7 +409,8 @@ def test_resume_rebuild_in_place(monkeypatch, api, failure):
     stream = SimpleNamespace(synchronize=lambda: None)
     calls, releases, barriers, preparations, commits = [], [], [], [], []
     stages = 0
-    ready_stage = 2 if v1 else 3
+    ready_stage = 2 if v1 else 4
+    syncs = []
     traces = []
 
     def attach(*args, **kwargs):
@@ -346,11 +443,11 @@ def test_resume_rebuild_in_place(monkeypatch, api, failure):
             return
         stages += 1
         assert buf._recovery.frozen and buf._host_wait_aborted
-        if failure == "lost_ready" and stages == ready_stage:
+        if (failure == "lost_ready" and stages == ready_stage) or (failure == "lost_submit" and stages == 3):
             raise TimeoutError("lost vote")
         for part in out:
             part.copy_(value)
-        if stages == {"peer_release": 1, "peer_setup": 2, "peer_ready": ready_stage}.get(failure):
+        if stages == {"peer_release": 1, "peer_setup": 2, "peer_submit": 3, "peer_ready": ready_stage}.get(failure):
             out[2].zero_()
 
     def native(*args):
@@ -368,8 +465,24 @@ def test_resume_rebuild_in_place(monkeypatch, api, failure):
                 raise RuntimeError("enable failed")
             instance.generation = generation
 
+        def submit():
+            assert buf._destroyed and buf._recovery.frozen and instance is not barriers[-1]
+            assert stages % (ready_stage + 1) == 2
+            if failure == "submit":
+                raise RuntimeError("barrier launch failed")
+            barriers.append(instance)
+
+        def synchronize():
+            stage = stages % (ready_stage + 1)
+            syncs.append(stage)
+            assert stage in (1, 3)
+            if (stage == 1 and failure == "pre_sync") or (stage == 3 and failure == "timeout"):
+                raise TimeoutError("stream timeout")
+
         instance = SimpleNamespace(
             _enable_fast_recovery=enable,
+            _submit_rebuild_barrier=submit,
+            _synchronize_rebuild_stream=synchronize,
             _freeze=lambda: setattr(instance, "frozen", True),
             _recovery_state=lambda: (instance.generation, 3, 3, 77, False),
             _prepare_resume=lambda *args: preparations.append(instance),
@@ -382,15 +495,23 @@ def test_resume_rebuild_in_place(monkeypatch, api, failure):
         return instance
 
     def barrier(owner, use_comm_stream, with_cpu_sync):
+        # Only first construction may take the ordinary blocking path.
         assert use_comm_stream and with_cpu_sync
-        if barriers:
-            assert owner._destroyed and owner._recovery.frozen
-            assert stages % (ready_stage + 1) == 2 and owner._native is not barriers[-1]
+        assert not barriers
         barriers.append(owner._native)
+
+    def event(stream):
+        if failure == "event":
+            raise RuntimeError("event creation failed")
+        return SimpleNamespace(current_stream_wait=lambda: None)
 
     monkeypatch.setattr(dist, "all_gather", gather)
     monkeypatch.setattr(backend, "get_native_class", lambda _: native)
     monkeypatch.setattr(elastic.ElasticBuffer, "_barrier_impl", barrier)
+    monkeypatch.setattr(elastic, "_current_npu_stream", lambda: object())
+    monkeypatch.setattr(elastic, "EventHandle", event)
+    monkeypatch.setattr(elastic, "_use_comm_stream", lambda _: nullcontext())
+    monkeypatch.setattr(buffer, "_use_comm_stream", lambda _: nullcontext())
     buf = getattr(public, api)(
         group,
         num_bytes=128 << 20,
@@ -418,13 +539,21 @@ def test_resume_rebuild_in_place(monkeypatch, api, failure):
             with pytest.raises(RuntimeError):
                 alias.get_comm_stream()
             assert len(calls) == (1 if failure in ("release", "peer_release", "construct") else 2)
-            if failure in ("peer_setup", "peer_ready", "lost_ready", "trace"):
+            if failure not in ("release", "peer_release", "construct", "enable"):
                 assert buf._native.frozen
                 assert (buf._slot._native_resources if v1 else buf.runtime) is None
+                assert releases == [old]  # Never free a potentially active new instance.
             if failure == "enable":
                 assert buf._native is None and len(releases) == 2
-            if failure not in ("lost_ready", "peer_ready", "trace"):
-                assert len(barriers) == int(not v1)
+            submitted = failure in ("peer_submit", "lost_submit", "timeout", "peer_ready", "lost_ready", "trace")
+            assert len(barriers) == (0 if v1 else 1 + int(submitted))
+            if not v1:
+                expected = [] if failure in ("release", "peer_release", "construct", "enable", "event") else [1]
+                if failure in ("timeout", "peer_ready", "lost_ready", "trace"):
+                    expected.append(3)
+                assert syncs == expected
+                if failure in ("event", "pre_sync", "submit", "peer_submit", "lost_submit", "timeout"):
+                    assert stages == {"event": 2, "pre_sync": 2, "timeout": 4}.get(failure, 3)
             return
 
         assert alias.resume() is True
@@ -443,6 +572,7 @@ def test_resume_rebuild_in_place(monkeypatch, api, failure):
                 buffer._validate_v1_owner(buf, old_handle)
         else:
             assert buf.runtime is buf._native is barriers[-1]
+            assert syncs == [1, 3] * attempt
             with pytest.raises(ValueError, match="different ElasticBuffer"):
                 buf._validate_handle(old_handle)
         # The very next recovery can take the fast path on the new generation.

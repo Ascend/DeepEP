@@ -80,6 +80,7 @@ def _rebuild_stage(group, size, name):
 
 def _rebuild(buffer, group):
     from deep_ep._backend_lock import LOCK
+    from .buffer import _use_comm_stream
 
     size = buffer.num_ranks
     with LOCK:
@@ -97,9 +98,16 @@ def _rebuild(buffer, group):
                 tracked = True
                 buffer._bind_runtime()
                 token = object()
-            if buffer._sync_rebuilt_runtime is not None:
-                with _rebuild_stage(group, size, "initial synchronization"):
-                    buffer._sync_rebuilt_runtime()
+                prepare_barrier = buffer._prepare_rebuild_barrier
+                if prepare_barrier is not None:
+                    prepare_barrier()
+            if prepare_barrier is not None:
+                # Keep stream selection inside each vote. No rank may wait on
+                # the new device barrier if a peer failed to submit it.
+                with _rebuild_stage(group, size, "barrier submission"), _use_comm_stream(buffer._communication_stream):
+                    buffer._native._submit_rebuild_barrier()
+                with _rebuild_stage(group, size, "barrier completion"), _use_comm_stream(buffer._communication_stream):
+                    buffer._native._synchronize_rebuild_stream()
             if buffer._trace_enabled:
                 with _rebuild_stage(group, size, "trace attachment"):
                     buffer._attach_runtime_trace()

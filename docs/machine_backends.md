@@ -366,6 +366,9 @@ Global Clos 的 V1 `Buffer` 和 V2 `ElasticBuffer` 提供三个故障恢复接�
   阻塞 `.cpu()` 回读、SDK/设备同步无法通过此接口中断。取消不会停止 kernel 或撤销 WQE。
 - 取消标志持续有效，后续 `dispatch()` 和 `combine()` 会抛出 `deep_ep.NotifyWaitAborted`。
   开启快速恢复后，冻结期间还会拒绝 `barrier()`、`destroy()` 和 `reinitialize()`。
+  若冻结发生在 Python 检查通过后、原生层登记通信序号前，V1 和 V2 的 dispatch、combine
+  和 barrier 同样抛出 `deep_ep.NotifyWaitAborted`。框架仅在已收到停止请求时将该异常
+  视为正常取消。序号耗尽、设备故障及其他运行时异常仍按原错误处理。
   调用方须等待旧 Host 调用退出并独立确认设备状态。单边释放的前提见下文。
 
 #### 健康组的计划内重建
@@ -383,8 +386,9 @@ Global Clos 的 V1 `Buffer` 和 V2 `ElasticBuffer` 提供三个故障恢复接�
 #### 可选的原 Buffer 快速恢复
 
 Global Clos 的 `Buffer` 和 `ElasticBuffer` 增加关键字参数 `enable_fast_recovery=False`。
-EP 全组须使用相同配置。关闭时不分配恢复记录，不发起恢复表决，原有
-`abort_host_wait()`、`reinitialize()` 和 `abort_local()` 的使用方式不变。
+EP 全组须使用相同配置。默认关闭时不分配恢复记录，kernel 不写入恢复进度，不能调用
+`resume()`。原有 `abort_host_wait()`、`reinitialize()` 和 `abort_local()` 的使用方式不变。
+启用时，各 rank 须使用配套的 Python 包和重新编译的 Host 扩展。
 
 开启时仅适用于同一进程、同一设备、成员和顺序不变的 UDMA peer/rank eager 通信。
 同一 Buffer 须单线程按序提交，在一条通信流执行，使用由该 Buffer 返回的原始 handle。
@@ -439,8 +443,18 @@ else:  # 使用 HCCL 初始化，或显式选择另一 CPU 控制组
 | 同一实例及轮次，记录有效，但存在未完成阶段、提交序号或顺序摘要不一致 | 各 rank 单边释放旧实例，确认全部成功后按原配置重新初始化 SHMEM 和 UDMA，分配新代次。V2 仅对新实例执行初始化 barrier。全组确认就绪后开放通信 |
 | 成员顺序、实例代号或恢复轮次不一致，漏调停止，进度记录无效，读取或复核失败 | 抛出异常并保持冻结，不自动释放。若控制组通信或重建阶段失败，框架保持暂停，禁止部分 rank 自行重试或放行 |
 
-两条成功路径均返回 `True`，**不能把返回值赋给 `buf`**。重建额外汇总本地释放、运行时初始化及就绪结果。
-重建失败后，旧实例可能已释放，禁止回退到旧域或调用 `destroy()`、`reinitialize()` 探测。
+仅重建分支需要额外的阶段确认。各 rank 先汇总单边释放结果，再汇总新运行时准备结果。
+V2 在准备阶段建立本地计算流依赖并等待通信流就绪。全部准备成功后，各 rank 异步提交
+新域 barrier，先用 CPU 控制组确认提交结果，再等待设备完成并汇总结果。任一 rank 准备失败时
+全组均不提交 barrier。任一 rank 提交失败时，其他 rank 不进入该 barrier 的设备完成等待。
+V1 无此额外 barrier。启用通信跟踪时还要确认跟踪会话重新绑定。
+
+V2 的两次本地流等待各自使用 `DEEPEP_NPU_TIMEOUT_SECONDS` 对应的时限，默认每次 10 秒。
+此时限不覆盖 SHMEM 初始化或 CPU 组通信。等待超时不会撤销已经下发的 kernel。
+重建失败后保持暂停，旧实例可能已释放，新实例可能仍有设备任务。禁止回退到旧域或调用
+`destroy()`、`reinitialize()` 探测。确认所有相关设备访问已隔离后才能清理。
+
+两条成功路径均返回 `True`，**不能把返回值赋给 `buf`**。
 框架确认所有 rank 成功后再放行，丢弃旧 handle、Slot、图、事件及依赖旧工作区的张量或裸地址。
 首次 fresh dispatch 生成新 handle。持有同一个 Python Buffer 的上层模块无需替换对象引用。
 ARF 成员替换仍按下文显式释放并创建新 Buffer。
