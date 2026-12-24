@@ -492,9 +492,11 @@ def measure_operators(args, buffer, functions, wait, counts, rank, device, desti
 
             native = load_native_module()
             # Older wheels report an experiment setting, even for a tiled launch.
-            if getattr(native, "clos_sender_pipeline_version", 0) >= 5:
+            pipeline_version = getattr(native, "clos_sender_pipeline_version", 0)
+            if pipeline_version >= 5:
                 whole_channel = bool(native.last_dispatch_launch()[6])
-                expected = args.dtype == "bf16" and buffer.udma_schedule == "peer"
+                # v5 reported the selected path but only scheduled BF16 by whole channel.
+                expected = buffer.udma_schedule == "peer" and (args.dtype == "bf16" or pipeline_version >= 6)
                 if whole_channel != expected:
                     raise RuntimeError(f"{op} whole_channel={whole_channel}, expected {expected}")
             channel_metadata = bool(native.last_dispatch_channel_metadata())

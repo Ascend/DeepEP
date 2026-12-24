@@ -29,6 +29,36 @@ def test_bf16_payload_distinguishes_source_rows():
             golden._assert_equal("cached payload", wrong, expected)
 
 
+@pytest.mark.parametrize("int_scales", [False, True])
+@pytest.mark.parametrize("delta", [0, 1, 64])
+def test_fp8_payload_and_scale_rows(monkeypatch, int_scales, delta):
+    torch = pytest.importorskip("torch")
+    from tests.clos import common as golden
+
+    args = SimpleNamespace(dtype="fp8", hidden=256, num_tokens=515)
+    tokens = torch.tensor([0, 1, 127, 128, 255, 256, 257, 511, 512, 514])
+    plan = dict(recv_src_idx=tokens, source_tokens=[torch.empty(0, dtype=torch.long), tokens])
+    monkeypatch.setattr(golden, "_dispatch_reference_plan", lambda rank, args: plan)
+    expected = golden._dispatch_reference(0, args, delta, use_int_scales=int_scales)["recv_x"]
+    x, scales = golden._make_dispatch_x(1, args, delta, use_int_scales=int_scales)
+    assert not scales.is_contiguous()
+    raw = x.view(torch.uint8)[tokens]
+    selected = raw.view(x.dtype), scales[tokens]
+    golden._assert_equal("FP8", selected, expected)
+    # Equal low token bits across two refills. Swapping only the payload or
+    # only the scale must fail independently, including after cached replay.
+    swapped = tokens.clone()
+    swapped[5], swapped[8] = 512, 256
+    with pytest.raises(AssertionError, match=r"FP8\.x mismatch"):
+        golden._assert_equal("FP8", (x.view(torch.uint8)[swapped].view(x.dtype), selected[1]), expected)
+    with pytest.raises(AssertionError, match=r"FP8\.x_scales mismatch"):
+        golden._assert_equal("FP8", (selected[0], scales[swapped]), expected)
+    if delta:
+        fresh = golden._dispatch_reference(0, args, 0, use_int_scales=int_scales)["recv_x"]
+        assert not torch.equal(fresh[0].view(torch.uint8), raw)
+        assert not torch.equal(fresh[1], selected[1])
+
+
 def test_dispatch_peer_payload(tmp_path):
     compiler = shutil.which("g++") or shutil.which("clang++")
     if not compiler:
@@ -41,6 +71,7 @@ def test_dispatch_peer_payload(tmp_path):
         r"""
 #include "common/types.h"
 #include "common/udma_schedule.h"
+#include "ops/dispatch_channel_metadata.h"
 using namespace ascend_deepep;
 using namespace ascend_deepep::udma;
 #define __aicore__ constexpr
@@ -114,22 +145,31 @@ struct Sender {
         # GetPhyAddr already has the correct pointer type on the host.
         + kernel.replace("reinterpret_cast<const __ubuf__ int32_t*>", "static_cast<const int32_t*>")
         + r"""
-constexpr bool check(uint32_t world, uint32_t peers, uint32_t visit, bool cached, bool whole, bool packed=false) {
+enum Payload { BF16, FP8Packed, FP8PerRow, FP16 };
+using ascend_deepep::ops::UseWholeChannelDispatch;
+static_assert(!UseWholeChannelDispatch(false, 1, false, false));
+static_assert(!UseWholeChannelDispatch(false, 1, false, true));
+static_assert(!UseWholeChannelDispatch(false, 2, true, true));
+constexpr bool check(uint32_t world, uint32_t peers, uint32_t visit, bool cached, Payload format) {
+    const bool fp8 = format == FP8Packed || format == FP8PerRow;
+    const bool whole = format != FP16 || cached;
     DispatchTilingData td{};
     td.world_size = world;
     td.num_tokens = width*channels - 2;
     td.num_channels = channels;
     td.udma_workers_per_peer = 1;
     td.udma_wqes_per_visit = visit;
-    td.whole_channel = whole;
     td.cached_mode = cached;
-    td.has_x_scales = !whole;
-    td.num_scales = 1;
-    td.scale_element_bytes = 4;
-    td.packed_peer_scales = packed;
+    td.x_element_bytes = fp8 ? 1 : 2;
+    td.whole_channel = UseWholeChannelDispatch(true, td.x_element_bytes, format == BF16, cached);
+    if (td.whole_channel != whole) return false;
+    td.has_x_scales = fp8;
+    td.num_scales = fp8 ? 56 : 0;
+    td.scale_element_bytes = fp8 ? 4 : 0;
+    td.packed_peer_scales = format == FP8Packed;
     int32_t plan[(kMaxRankPeers+1)*channels*stride]{}, ub[kMaxRankPeers*kTileTokens]{};
     DispatchPrefixCache prefixes{};
-    Sender sender{peers, !whole && !packed ? 2U : 1U, visit, prefixes, plan};
+    Sender sender{peers, format == FP8PerRow ? 2U : 1U, visit, prefixes, plan};
     // Sparse first channel with hits across all source tiles, empty middle,
     // then a partial last channel with multiple peers crossing UB boundaries.
     constexpr uint32_t dense[] = {0,1,255,256,257,512,513,519};
@@ -153,18 +193,27 @@ constexpr bool check(uint32_t world, uint32_t peers, uint32_t visit, bool cached
     for (uint32_t p = 0; p < peers; ++p) {
         if (sender.sent[p] != sender.fields*prefixes.End(p,2)) return false;
         const uint32_t first = prefixes.End(p,0), last = prefixes.End(p,2)-first;
-        if (whole && sender.visits[p] != (first+visit-1)/visit + (last+visit-1)/visit) return false;
+        const auto visits = (first*sender.fields + visit-1)/visit + (last*sender.fields + visit-1)/visit;
+        if (whole && sender.visits[p] != visits) return false;
     }
     return true;
 }
-static_assert(check(128, 8, 4, false, true));
-static_assert(check(256, 8, 8, true, true));
-static_assert(check(256, 32, 16, false, true));
-static_assert(check(512, 16, 32, true, true));
-static_assert(check(512, 64, 64, false, true));
-static_assert(check(512, 64, 128, true, true));
-static_assert(check(512, 16, 8, false, false));
-static_assert(check(256, 8, 16, true, false, true));
+static_assert(check(128, 8, 4, false, BF16));
+static_assert(check(256, 8, 8, true, BF16));
+static_assert(check(256, 32, 16, false, BF16));
+static_assert(check(512, 16, 32, true, BF16));
+static_assert(check(512, 64, 64, false, BF16));
+static_assert(check(512, 64, 128, true, BF16));
+static_assert(check(512, 16, 8, false, FP16));
+static_assert(check(256, 8, 16, true, FP16));
+static_assert(check(128, 8, 4, false, FP8Packed));
+static_assert(check(128, 8, 8, true, FP8PerRow));
+static_assert(check(256, 8, 16, false, FP8PerRow));
+static_assert(check(256, 32, 32, true, FP8Packed));
+static_assert(check(512, 16, 64, false, FP8Packed));
+static_assert(check(512, 16, 128, true, FP8Packed));
+static_assert(check(512, 64, 32, false, FP8PerRow));
+static_assert(check(512, 64, 64, true, FP8PerRow));
 """,
         encoding="utf-8",
     )

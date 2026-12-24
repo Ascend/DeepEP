@@ -42,8 +42,17 @@ def submit_dispatch(buffer, args, rank, delta, handle=None, reuse_bytes=0, *, we
         kwargs.update(config=Config(args.num_aiv), async_finish=True)
     else:
         kwargs.update(num_sms=args.num_aiv, async_with_compute_stream=True, do_expand=args.expand)
+
+    def launch(**options):
+        result = buffer.dispatch(x, **options)
+        if args.dtype == "fp8":
+            native = load_native_module()
+            assert native.clos_sender_pipeline_version >= 6, "rebuild the Clos extension for whole-channel FP8"
+            assert native.last_dispatch_launch()[6] == 1, "FP8 peer dispatch used source-token tiles"
+        return result
+
     if handle is not None:
-        return buffer.dispatch(x, handle=handle, **kwargs)
+        return launch(handle=handle, **kwargs)
     idx = golden._make_topk_idx(rank, args).to("npu")
     weights = golden._make_weights(rank, args).to("npu") if weighted else None
     experts = args.ep_size * args.experts_per_rank
@@ -69,7 +78,7 @@ def submit_dispatch(buffer, args, rank, delta, handle=None, reuse_bytes=0, *, we
         )
     else:
         kwargs.update(num_experts=experts)
-    result = buffer.dispatch(x, **kwargs)
+    result = launch(**kwargs)
     native = load_native_module()
     if native.last_dispatch_channel_metadata():
         assert native.last_dispatch_metadata_options() & (1 << 3), "fresh metadata did not use the SHMEM tail"

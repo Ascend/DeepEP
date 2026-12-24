@@ -63,15 +63,28 @@ def _dispatch_values(values, rank, args, delta, tokens=None):
     return payload
 
 
-def _cast_to_fp8(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+def _cast_to_fp8(x: torch.Tensor, rank: int, tokens: torch.Tensor, delta: float) -> Tuple[torch.Tensor, torch.Tensor]:
     hidden = x.size(1)
     aligned_hidden = (hidden + 127) // 128 * 128
     x_padded = torch.nn.functional.pad(x, (0, aligned_hidden - hidden))
-    x_view = x_padded.view(x.size(0), -1, 128)
+    x_view = x_padded.view(x.size(0), aligned_hidden // 128, 128)
     amax = x_view.abs().float().amax(dim=2).clamp(1e-4)
     quantized = (x_view * (448.0 / amax.unsqueeze(2))).to(torch.float8_e4m3fn)
     scales = (amax / 448.0).contiguous().T.contiguous().T
-    return quantized.view(x.size(0), aligned_hidden)[:, :hidden].contiguous(), scales
+    payload = quantized.view(x.size(0), aligned_hidden)[:, :hidden].contiguous()
+    # Tag the wire tensors separately. Repeated rows and BF16 rounding at
+    # large ranks can otherwise hide a swapped token or a stale scale.
+    if hidden >= 8:
+        raw = payload.view(torch.uint8)
+        # Encode a 31-bit token, 9-bit rank and 8-bit replay offset in
+        # eight finite E4M3 bytes, six bits per byte.
+        source = (tokens.long() << 17) | (rank << 8) | (int(delta) & 255)
+        for digit in range(8):
+            raw[:, -8 + digit] = 0x30 + ((source >> (6 * digit)) & 63)
+        scales[:, -1] = 1.0 + tokens.float() / 65536
+        if scales.size(1) > 1:
+            scales[:, -2] = 1.0 + rank / 512 + delta / 131072
+    return payload, scales
 
 
 def _make_dispatch_x(
@@ -83,7 +96,7 @@ def _make_dispatch_x(
     x = _make_x(rank, args, delta)
     if args.dtype != "fp8":
         return x
-    x_fp8, scales = _cast_to_fp8(x)
+    x_fp8, scales = _cast_to_fp8(x, rank, torch.arange(args.num_tokens), delta)
     if use_int_scales:
         scale_values = torch.arange(scales.numel(), dtype=torch.int32).reshape(scales.shape)
         scale_values += rank * scales.numel() + int(delta * 1000)
@@ -247,7 +260,7 @@ def _dispatch_reference(
             payload = _make_x_rows(source_rank, args, selected, delta)
             end = offset + selected.numel()
             if recv_scales is not None:
-                payload, scales = _cast_to_fp8(payload)
+                payload, scales = _cast_to_fp8(payload, source_rank, selected, delta)
                 if use_int_scales:
                     scales = (
                         selected[:, None] * num_scales
@@ -399,6 +412,10 @@ def _assert_equal(name: str, actual: Any, expected: Any) -> None:
             f"{tuple(actual.shape)}, expected={expected.dtype}/"
             f"{tuple(expected.shape)}"
         )
+    # FP8 dispatch is bit-preserving. Some CPU Torch versions do not
+    # implement equal or nonzero comparisons for float8_e4m3fn.
+    if actual.dtype == torch.float8_e4m3fn:
+        actual, expected = actual.view(torch.uint8), expected.view(torch.uint8)
     if not torch.equal(actual, expected):
         mismatch = torch.nonzero(actual != expected, as_tuple=False)
         first_index = tuple(mismatch[0].tolist())

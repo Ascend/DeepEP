@@ -1272,12 +1272,14 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
             ('dispatch','cached-dispatch','cached-dispatch-weighted','combine_unweighted','combine_weighted')}
         prep = ['flush','compute','sync',('barrier',1),'sync','comm']
         for api, fresh_options, storage, dtype, version, expected in [
+            ('v1', 8, 'shmem', 'bf16', 6, True), ('v2', 10, 'shmem', 'bf16', 6, True),
+            ('v1', 8, 'shmem', 'fp8', 6, True), ('v2', 2, 'tensor', 'fp8', 6, True),
             ('v1', 8, 'shmem', 'bf16', 5, True), ('v2', 10, 'shmem', 'bf16', 5, True),
             ('v2', 2, 'tensor', 'fp8', 5, False), ('v1', None, None, 'fp8', 5, False),
             ('v2', 8, 'shmem', 'bf16', 4, None),
         ]:
             native.clos_sender_pipeline_version = version
-            native.whole_channel = int(dtype == 'bf16')
+            native.whole_channel = int(expected is not False)
             metadata_options = {'dispatch': fresh_options, 'cached-dispatch-weighted': 1}
             args = bench.arguments(['--aiv','8','--warmup','1','--iterations','1'])
             args.api, args.num_aiv, args.dtype = api, 8, dtype
@@ -1292,6 +1294,14 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
             assert samples['combine_weighted']['metadata_pack_storage'] is None
             assert log == [item for op in ops for item in
                 (*prep,'marker',op, *prep,op, *prep,'timer',op,'timer')]
+        # A new FP8 binary accidentally taking the old path must fail validation.
+        native.clos_sender_pipeline_version, native.whole_channel, args.dtype = 6, 0, 'fp8'
+        try:
+            bench.measure_operators(args,buffer,ops,lambda x:x,None,0,0,Path('.'),8)
+        except RuntimeError as exc:
+            assert 'dispatch whole_channel=False' in str(exc)
+        else:
+            raise AssertionError("tiled FP8 peer launch accepted")
     """)
 
 

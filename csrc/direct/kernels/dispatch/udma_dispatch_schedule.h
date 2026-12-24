@@ -200,8 +200,8 @@ __aicore__ inline void DispatchPeerPayload(Sender& sender, DispatchPrefixCache& 
     const bool whole_channel = td.whole_channel;
     trace.Set(DispatchDeviceTrace::PayloadPeers, sender.Count());
     trace.Set(DispatchDeviceTrace::WholeChannel, whole_channel);
-    // Whole-channel lists are windowed by valid row ordinal, never by source
-    // token. Only the tiled path needs the historical input-token bound.
+    // BF16 and FP8 use valid row ordinals. Only legacy V1 payloads can
+    // still require the input-token bounds below.
     const uint32_t max_tile = whole_channel ? kTileTokens :
         (65536U / td.world_size < kTileTokens ? 65536U / td.world_size : kTileTokens);
     const uint32_t scale_bytes = td.num_scales * td.scale_element_bytes;
@@ -233,8 +233,9 @@ __aicore__ inline void DispatchPeerPayload(Sender& sender, DispatchPrefixCache& 
             if (total[p] > max_rows) max_rows = total[p];
             row[p] = base + previous;
         }
-        // All legal peer visits divide kTileTokens. Dense peers therefore reach
-        // each UB boundary together; batch their refills behind a single fence.
+        // Each index covers one row, including both WQEs for unpacked FP8.
+        // All legal visits divide kTileTokens * fields, so dense peers reach
+        // the same UB boundary together and share a single refill fence.
         const uint32_t limit = whole_channel ? max_rows : end;
         for (uint32_t start = whole_channel ? 0U : begin; start < limit; start += max_tile) {
             const uint32_t size = limit - start < max_tile ? limit - start : max_tile;

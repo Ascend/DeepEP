@@ -832,10 +832,8 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     tiling.metadata_topk_threads = metadata_topk_256 ? 256U : 128U;
     const bool device_timing = enabled_option("DEEPEP_CLOS_DISPATCH_DEVICE_TIMING");
     TORCH_CHECK(use_udma || !device_timing, "dispatch diagnostics require UDMA");
-    // Fresh and Cached have the same per-peer plan. Keep the existing Cached
-    // path for other unscaled two-byte inputs accepted by V1.
-    tiling.whole_channel = peer_dispatch && !x_scales.has_value() &&
-                           (x.scalar_type() == torch::kBFloat16 || (cached_mode && x_element_bytes == 2));
+    tiling.whole_channel =
+        UseWholeChannelDispatch(peer_dispatch, x_element_bytes, x.scalar_type() == torch::kBFloat16, cached_mode);
     DispatchDeviceTimingSlot().reset();
     if (device_timing) {
         TORCH_CHECK(!shmem.TokenSchedule(), "dispatch device timing requires peer scheduling");
