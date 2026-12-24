@@ -279,6 +279,7 @@ python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --
 | 参数 | 默认 / 作用 |
 | --- | --- |
 | `--mode perf\|accuracy` | 默认 perf 执行性能测试；accuracy 检查全量输出和专家计数 |
+| `--measure-timer` | 性能模式下全部 EP rank 执行关、开、开、关四组打点对照。每组预热 10 轮、采样 30 轮。每轮清 L2、设备侧对齐，只统计 MegaMoE kernel。先取当轮最慢 rank，再统计 P50/P95/P99。 |
 | `--input fp8\|bf16` | 默认 fp8；只改变输入类型，权重仍为 FP4 |
 | `--config NAME或路径` | 默认 `deepseek_v4_pro`；可传模型 JSON 路径 |
 | `--bs-values 96,4096` | 覆盖 JSON 中 BS 列表；每个 BS 单独启动 |
@@ -291,6 +292,31 @@ python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --
 | `--skip-build / --wheel 路径` | 复用已安装身份匹配的唯一 wheel / 指定共享 wheel；不再编译，但仍向各机安装 |
 | `--prepare-only / --plan` | 只部署并检查 / 只预览 |
 | `--timeout 秒` | 每阶段、每 BS 默认7200秒 |
+
+使用 `--mode perf --measure-timer` 后，`bs_<BS>/rank_<rank>/bs_<BS>/timer_samples.json` 保存逐轮耗时（µs），rank 0 同目录下的 `timer_pair.json` 保存分位数和 P50 开销。开销按 `100 × (timer1 P50 / timer0 P50 − 1)` 计算。默认另存 ranks 0～7 的一次独立流水。`--no-timer` 可关闭该次导出。
+
+#### EP64 Flash 回归
+
+`deepseek_v4_1_flash_ep64_e6` 和 `deepseek_v4_1_flash_ep64_e7` 分别使用 384、448 个路由专家。
+两者均为 H=5120、I=2304、TopK=6、路由 A8W4、1 个 A8W8 共享专家，每卡 BS 为 32、64、128、256、512、1024。
+沿用上面的八机配置，在仓库根目录先检查精度，再测性能。设置 `--plan` 可只查看启动计划。
+
+```bash
+launcher=experiments/megamoe/scripts/batch_launch.py
+for model in deepseek_v4_1_flash_ep64_e6 deepseek_v4_1_flash_ep64_e7; do
+    args=(--hosts-file "$HOSTS_FILE" --ep-size 64 --config "$model" --input fp8 --routing balanced)
+    python "$launcher" "${args[@]}" --mode accuracy --no-timer || exit 1
+    python "$launcher" "${args[@]}" --mode perf --measure-timer --skip-build || exit 1
+done
+```
+
+检查 Pro 调度边界时，使用共享专家配置，覆盖 BS 256/257 和 4095/4096。
+若需覆盖非均衡路由，可加 `--routing random`。不带 `--measure-timer` 的性能测试沿用原有统计口径。
+
+```bash
+python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --ep-size 64 \
+    --config deepseek_v4_pro_shared1 --bs-values 96,256,257,512,4095,4096 --mode accuracy --no-timer
+```
 
 `balanced` 路由按全局 `[token, top-k]` 顺序轮转目标 rank，再轮转卡内 expert。
 精度使用相同路由生成 CPU Golden。修改算子或包内 Python 后，需要重新构建安装，

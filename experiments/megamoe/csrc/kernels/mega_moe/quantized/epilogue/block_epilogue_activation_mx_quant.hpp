@@ -442,17 +442,36 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
                   !IsInterleaved_) {
         if (deepInferQuant_) {
             // gate/up每行先完整读入寄存器，再写更小的FP8输出；输出只覆盖已消费的up前缀。
-            if (routeWeightBeforeQuant_) {
-                DeepInferSwiGluQuant<true>(ubPointers.firstInput, ubPointers.secondInput,
-                                           reinterpret_cast<__ubuf__ uint8_t*>(ubPointers.quantOutput),
-                                           reinterpret_cast<__ubuf__ int16_t*>(ubPointers.quantScale),
-                                           reinterpret_cast<__ubuf__ float*>(weightUb_.GetPhyAddr()), tileRowCount,
-                                           tileColumnCount, TileN, outputRowStrideElements, clampLimit_);
+            if (clampLimit_ < 0.0f) {
+                if (routeWeightBeforeQuant_) {
+                    DeepInferSwiGluQuant<true, true>(ubPointers.firstInput, ubPointers.secondInput,
+                                                     reinterpret_cast<__ubuf__ uint8_t*>(ubPointers.quantOutput),
+                                                     reinterpret_cast<__ubuf__ int16_t*>(ubPointers.quantScale),
+                                                     reinterpret_cast<__ubuf__ float*>(weightUb_.GetPhyAddr()),
+                                                     tileRowCount, tileColumnCount, TileN, outputRowStrideElements,
+                                                     clampLimit_);
+                } else {
+                    DeepInferSwiGluQuant<true, false>(ubPointers.firstInput, ubPointers.secondInput,
+                                                      reinterpret_cast<__ubuf__ uint8_t*>(ubPointers.quantOutput),
+                                                      reinterpret_cast<__ubuf__ int16_t*>(ubPointers.quantScale),
+                                                      nullptr, tileRowCount, tileColumnCount, TileN,
+                                                      outputRowStrideElements, clampLimit_);
+                }
             } else {
-                DeepInferSwiGluQuant<false>(ubPointers.firstInput, ubPointers.secondInput,
-                                            reinterpret_cast<__ubuf__ uint8_t*>(ubPointers.quantOutput),
-                                            reinterpret_cast<__ubuf__ int16_t*>(ubPointers.quantScale), nullptr,
-                                            tileRowCount, tileColumnCount, TileN, outputRowStrideElements, clampLimit_);
+                if (routeWeightBeforeQuant_) {
+                    DeepInferSwiGluQuant<false, true>(ubPointers.firstInput, ubPointers.secondInput,
+                                                      reinterpret_cast<__ubuf__ uint8_t*>(ubPointers.quantOutput),
+                                                      reinterpret_cast<__ubuf__ int16_t*>(ubPointers.quantScale),
+                                                      reinterpret_cast<__ubuf__ float*>(weightUb_.GetPhyAddr()),
+                                                      tileRowCount, tileColumnCount, TileN, outputRowStrideElements,
+                                                      clampLimit_);
+                } else {
+                    DeepInferSwiGluQuant<false, false>(ubPointers.firstInput, ubPointers.secondInput,
+                                                       reinterpret_cast<__ubuf__ uint8_t*>(ubPointers.quantOutput),
+                                                       reinterpret_cast<__ubuf__ int16_t*>(ubPointers.quantScale),
+                                                       nullptr, tileRowCount, tileColumnCount, TileN,
+                                                       outputRowStrideElements, clampLimit_);
+                }
             }
             compat = true;
         }

@@ -47,6 +47,9 @@ def parse_args(argv=None):
     parser.add_argument("--input", choices=("fp8", "bf16"), default="fp8")
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
     parser.add_argument("--mode", choices=("perf", "accuracy"), default="perf")
+    parser.add_argument(
+        "--measure-timer", action="store_true", help="Measure timer-on/off kernel duration on all ranks"
+    )
     parser.add_argument("--no-timer", action="store_true", help="Disable timer collection and parsing")
     timer_parse = parser.add_mutually_exclusive_group()
     timer_parse.add_argument(
@@ -75,6 +78,8 @@ def parse_args(argv=None):
 
 
 def make_plan(args):
+    if args.measure_timer and args.mode != "perf":
+        raise ValueError("--measure-timer requires --mode perf")
     root = args.shared_code.resolve(strict=True)
     config_path = Path(args.config)
     if not config_path.is_file():
@@ -121,6 +126,7 @@ def make_plan(args):
         routing=args.routing,
         mode=args.mode,
         timer=not args.no_timer,
+        measure_timer=args.measure_timer,
         parse_timer=not args.no_timer and args.parse_timer is not False,
         wheel=wheel,
         skip_build=args.skip_build,
@@ -242,9 +248,25 @@ def run_stage(plan, run_dir, stage, ranks=None, bs=None, password=None):
             log.close()
 
 
-def summarize(run_dir, batches, world):
+def summarize(run_dir, batches, world, *, measure_timer=False):
     lines = []
     for bs in batches:
+        if measure_timer:
+            case = run_dir / f"bs_{bs}/rank_0/bs_{bs}"
+            report = json.loads((case / "timer_pair.json").read_text(encoding="utf-8"))
+            off, on = report["timer0"]["p50_us"], report["timer1"]["p50_us"]
+            if (
+                report["ranks"] != world
+                or report["samples_per_mode"] != 60
+                or not all(math.isfinite(x) and x > 0 for x in (off, on))
+                or not math.isclose(report["overhead_pct"], 100 * (on / off - 1), abs_tol=1e-9)
+            ):
+                raise ValueError(f"Invalid paired timer report under {case}")
+            lines.append(
+                f"[PERF] EP={world} BS={bs} rank-max P50 timer0={off:.3f}us "
+                f"timer1={on:.3f}us overhead={report['overhead_pct']:+.2f}%"
+            )
+            continue
         path = run_dir / f"bs_{bs}/rank_0/bs_{bs}/profiling.json"
         report = json.loads(path.read_text(encoding="utf-8"))
         mean = report["mean_us"]
@@ -451,7 +473,7 @@ def main(argv=None):
                     raise
                 completed.append(bs)
                 if plan["mode"] == "perf":
-                    summarize(run_dir, completed, len(plan["hosts"]) * 8)
+                    summarize(run_dir, completed, len(plan["hosts"]) * 8, measure_timer=plan["measure_timer"])
                 elif not summarize_accuracy(run_dir, completed, len(plan["hosts"]) * 8):
                     raise RuntimeError("Accuracy checks incomplete/failed; see summary.txt")
             if plan["parse_timer"]:

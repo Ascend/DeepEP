@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from deep_ep_experimental.megamoe import golden
-from deep_ep_experimental.megamoe.benchmark import accuracy, inputs
+from deep_ep_experimental.megamoe.benchmark import accuracy, inputs, load_config
 from deep_ep_experimental.megamoe.reference import (
     bf16,
     dequantize_input,
@@ -253,3 +253,21 @@ def test_cpu_only_cli_cache_is_readable_by_benchmark(config, tmp_path):
         assert marker in result.stdout
     spec = golden.contract(config, 2, 7, "fp8", "balanced", 0)
     np.testing.assert_array_equal(golden.load(tmp_path / "cache", spec, 0)[0], naive(config, 2, 0, 7, "balanced", 0)[0])
+
+
+@pytest.mark.parametrize("local_experts", [6, 7])
+def test_flash_ep64_balanced_routes(local_experts):
+    config = load_config(f"deepseek_v4_1_flash_ep64_e{local_experts}")
+    world, bs = 64, 32
+    counts = np.zeros((world, local_experts), dtype=np.int64)
+    for rank in range(world):
+        x, ids, weights = inputs(config, rank, bs, "balanced", world=world)
+        assert x.shape == (bs, 5120)
+        assert ids.shape == weights.shape == (bs, 6)
+        assert (ids >= 0).all() and (ids < counts.size).all()
+        assert (np.diff(np.sort(ids, axis=1), axis=1) > 0).all()
+        np.testing.assert_allclose(weights.sum(axis=1), 1.0, atol=1e-6)
+        counts += np.bincount(ids.ravel(), minlength=counts.size).reshape(counts.shape)
+    np.testing.assert_array_equal(counts.sum(axis=1), bs * 6)
+    # With seven local experts the per-rank token count has a remainder.
+    assert np.ptp(counts, axis=1).max() == (bs * 6 % local_experts != 0)

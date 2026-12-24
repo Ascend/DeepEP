@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 
 from .timer.w4a8.__main__ import parse_ranks
-from .performance import alignment_config, collect_profile, enqueue_batch, summarize_rounds
+from .performance import aligned_forward, alignment_config, collect_profile, summarize_rounds
 
 
 def load_config(name, bs_values=None):
@@ -131,6 +131,7 @@ def main():
     )
     parser.add_argument("--output-dir", type=Path, required=True, help="New run directory; must not already exist")
     parser.add_argument("--timer", action="store_true", help="One separate instrumented call per case")
+    parser.add_argument("--measure-timer", action="store_true", help="Profile all ranks in paired timer-off/on blocks")
     parser.add_argument("--timer-ranks", type=parse_ranks, help="Default: global ranks 0..min(7,EP-1)")
     parser.add_argument("--check-tokens", type=int, default=0, help="Accuracy samples per rank; default 0 checks all")
     parser.add_argument(
@@ -138,6 +139,8 @@ def main():
     )
     parser.add_argument("--relative-rmse", type=float, default=0.02, help="Timer on/off output tolerance only")
     args = parser.parse_args()
+    if args.measure_timer and args.mode != "perf":
+        parser.error("--measure-timer requires --mode perf")
     config = load_config(args.config, args.bs_values)
     if args.check_tokens < 0 or not 0 < args.relative_rmse < 1:
         parser.error("Invalid accuracy sample count or tolerance")
@@ -175,6 +178,7 @@ def run(args, config, group):
             args.routing,
             args.timer,
             args.timer_ranks,
+            args.measure_timer,
             args.check_tokens,
             args.relative_rmse,
         ),
@@ -214,7 +218,8 @@ def run(args, config, group):
         local_rank=int(os.environ["LOCAL_RANK"]),
         timer_ranks=timer_ranks,
         host_coordination="tcpstore",
-        device_communication="shmem_mte",
+        device_communication="shmem",
+        paired_timer=args.measure_timer,
         api="fp8_fp4_mega_moe",
         numerical_contract="ascend_post_gmm2_route_weight_v1",
         measurement="full_moe",
@@ -238,7 +243,9 @@ def run(args, config, group):
             weight = weight.view(torch.float8_e4m3fn)
         return weight, torch.from_numpy(scale).npu().view(torch.float8_e8m0fnu)
 
-    if args.timer and not buffer.timer_enabled:
+    if args.timer or args.measure_timer:
+        torch.distributed.init_process_group("hccl")
+    if (args.timer or args.measure_timer) and not buffer.timer_enabled:
         raise RuntimeError("Timer requires a W4A8 wheel built with DEEPEP_MEGAMOE_TIMER=ON")
     raw = make_weights(
         model["num_experts"] // world, model["hidden"], model["intermediate_hidden"], config["seed"] + rank
@@ -298,7 +305,7 @@ def run(args, config, group):
             )
 
         prefix = None
-        if args.mode == "perf" or args.timer:
+        if args.mode == "perf" and not args.measure_timer:
             error = None
             try:
                 alignment = config["alignment"]
@@ -347,6 +354,29 @@ def run(args, config, group):
                     f"all {world} ranks passed ({args.input}, sampled={args.check_tokens})",
                     flush=True,
                 )
+        elif args.measure_timer:
+            from .performance import measure_timer_pair, summarize_timer_pair
+
+            timer = buffer.allocate_timer(bs=bs)
+            call()
+            baseline = result.clone()
+            call(timer)
+            error = None
+            try:
+                torch.testing.assert_close(result, baseline, rtol=args.relative_rmse, atol=0.01)
+                if not torch.isfinite(result).all().item():
+                    raise ValueError("non-finite timer comparison output")
+            except (AssertionError, ValueError) as failure:
+                error = str(failure)
+            collective_check(group, f"paired timer output BS={bs}", error)
+            blocks = measure_timer_pair(call, timer, torch, torch.distributed.group.WORLD, case / "paired-profiler")
+            (case / "timer_samples.json").write_text(json.dumps(blocks), encoding="utf-8")
+            ranks = group.all_gather(blocks, f"paired timer samples BS={bs}")
+            if rank == 0:
+                report = summarize_timer_pair(ranks)
+                report["backend"] = buffer.last_launched_backend
+                (case / "timer_pair.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+            del baseline, timer
         else:
             samples = collect_profile(call, group, torch, config, prefix, case / "profiler", bs)
             (case / "kernel_samples.json").write_text(json.dumps(samples, indent=2), encoding="utf-8")
@@ -370,7 +400,7 @@ def run(args, config, group):
             uninstrumented = result.float().cpu().numpy() if args.mode == "accuracy" else None
             timer, error = None, None
             try:
-                timer = buffer.allocate_timer() if rank in timer_ranks else None
+                timer = buffer.allocate_timer(bs=bs) if rank in timer_ranks else None
             except Exception as failure:
                 error = str(failure)
             collective_check(group, f"timer allocation BS={bs}", error)
@@ -380,7 +410,8 @@ def run(args, config, group):
                 call()
             torch.npu.synchronize()
             group.barrier(f"timer batch BS={bs}")
-            enqueue_batch(call, torch, prefix, config["alignment"], config["iters"], timer)
+            trace_call = aligned_forward(call, torch, torch.distributed.group.WORLD, result.device)
+            trace_call(timer)
             torch.npu.synchronize()
             if uninstrumented is not None:
                 from .reference import error_metrics
@@ -391,6 +422,8 @@ def run(args, config, group):
                 if any(not item["finite"] or item["relative_rmse"] > args.relative_rmse for item in comparisons):
                     raise AssertionError(f"BS={bs}: timer-on/off output mismatch")
             timer_dir = args.output_dir / f"bs_{bs}" / "timer"
+            backend = buffer.last_launched_backend
+            (case / "timer_backend.json").write_text(json.dumps({"backend": backend, "rank": rank}), encoding="utf-8")
             breakdown = None
             if timer is not None:
                 from .timer.w4a8.breakdown import compact_events, rank_breakdown
@@ -398,11 +431,23 @@ def run(args, config, group):
                 timer_dir.mkdir(parents=True, exist_ok=True)
                 raw_timer = timer.cpu().numpy().astype("<i8", copy=False).reshape(-1)
                 raw_timer.tofile(timer_dir / f"rank_{rank}_npu_time.bin")
-                breakdown = rank_breakdown(compact_events(raw_timer, rank), rank)
+                if backend == "urma":
+                    from .urma_trace import export_trace, split_plan_timer
+
+                    _, events = split_plan_timer(raw_timer)
+                    export_trace(
+                        events,
+                        timer_dir / f"rank_{rank}_urma_trace.json",
+                        rank=rank,
+                        clock_mhz=1000.0,
+                        include_waits=True,
+                    )
+                else:
+                    breakdown = rank_breakdown(compact_events(raw_timer, rank), rank)
                 del raw_timer
                 print(f"[TIMER] rank={rank} BS={bs} raw saved; offline parse required", flush=True)
             records = group.all_gather(breakdown, f"timer breakdown BS={bs}")
-            if rank == 0:
+            if rank == 0 and backend != "urma":
                 from .timer.w4a8.breakdown import write_breakdown
 
                 timer_dir.mkdir(parents=True, exist_ok=True)
@@ -412,6 +457,8 @@ def run(args, config, group):
         group.barrier(f"case complete BS={bs}")
     group.barrier("before SHMEM teardown")
     buffer.destroy()
+    if args.timer or args.measure_timer:
+        torch.distributed.destroy_process_group()
     group.close()
 
 
