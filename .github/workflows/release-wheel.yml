@@ -1,0 +1,158 @@
+name: DeepEP Release Wheel
+run-name: 'DeepEP Release Wheel · ${{ inputs.branch }}'
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch in this repository to build (use the default branch for the workflow)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+# Different branches can carry the same VERSION. Serialize release builds independently of Nightly.
+concurrency:
+  group: deepep-release-wheel
+  queue: max
+  cancel-in-progress: false
+
+env:
+  CI_TRUSTED_SHA: ${{ github.workflow_sha }}
+  CI_MODE: default
+  CI_PR: ''
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      source_sha: ${{ steps.resolve.outputs.result }}
+    steps:
+      - name: Require the default branch workflow
+        if: github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
+        run: |
+          echo "::error::Run this workflow on the default branch and enter the source branch in the branch input."
+          exit 1
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Resolve the source branch to one commit
+        id: resolve
+        uses: actions/github-script@v8
+        env:
+          CI_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        with:
+          result-encoding: string
+          script: |
+            return await require('./ci/github.cjs').prepareRelease({ github, context, env: process.env });
+
+  a5:
+    needs: prepare
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      build: ${{ steps.diagnostic.outputs.build }}
+    runs-on: linux-amd64-a5-4
+    container:
+      image: swr.cn-south-1.myhuaweicloud.com/ascendhub/torch-npu:2.12.0.post3-cann9.2.0-950-ubuntu22.04-py3.12
+    timeout-minutes: 300
+    steps:
+      - name: Check out trusted CI
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: trusted-ci
+          persist-credentials: false
+      - name: Check out the selected commit
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          path: source
+          persist-credentials: false
+      - name: Select the next release build number for today in Beijing
+        id: release
+        uses: actions/github-script@v8
+        with:
+          result-encoding: string
+          script: |
+            return await require('./trusted-ci/ci/github.cjs').nextReleaseBuild({ github, context });
+      - name: Build the release wheel and run the default device checks
+        env:
+          CI_HEAD_SHA: ${{ needs.prepare.outputs.source_sha }}
+          CI_BASE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          DEEPEP_CI_WHEEL_CHANNEL: release
+          DEEPEP_CI_RELEASE_BUILD: ${{ steps.release.outputs.result }}
+          DEEPEP_CI_DAILY_CANN: 'false'
+        run: bash trusted-ci/ci/run_a5_container.sh
+      - name: Count only attempts that produced a wheel
+        id: diagnostic
+        if: always()
+        env:
+          RELEASE_BUILD: ${{ steps.release.outputs.result }}
+        run: |
+          set -- "deepep-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"/package/dist/*.whl
+          if [ -f "$1" ]; then
+            echo "build=$RELEASE_BUILD" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=no-wheel" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Preserve reports and logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        env:
+          REPORTS: deepep-${{ github.run_id }}-${{ github.run_attempt }}
+        with:
+          name: deepep-${{ github.run_id }}-${{ github.run_attempt }}-release-${{ steps.diagnostic.outputs.build }}
+          path: |
+            ${{ env.REPORTS }}/result.json
+            ${{ env.REPORTS }}/*.log
+            ${{ env.REPORTS }}/package/validation.json
+            ${{ env.REPORTS }}/package/*tests.xml
+            ${{ env.REPORTS }}/package/dist/*
+            ${{ env.REPORTS }}/default/**/*.json
+            ${{ env.REPORTS }}/megamoe/**/*.json
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    needs: [prepare, a5]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        id: reports
+        continue-on-error: true
+        with:
+          name: deepep-${{ github.run_id }}-${{ github.run_attempt }}-release-${{ needs.a5.outputs.build }}
+          path: reports
+      - name: Validate the selected commit and device results
+        uses: actions/github-script@v8
+        env:
+          CI_HEAD_SHA: ${{ needs.prepare.outputs.source_sha }}
+          CI_BASE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          CI_A5_RESULT: ${{ needs.a5.result }}
+          CI_DOWNLOAD_RESULT: ${{ steps.reports.outcome }}
+        with:
+          script: |
+            await require('./ci/github.cjs').finalizeRelease({ core, env: process.env });
+      - name: Verify the release wheel and preview its destination without uploading
+        run: python3 -I ci/publish_wheel.py --preview-release reports/package
+      - name: Archive the verified release wheel in GitHub Actions
+        uses: actions/upload-artifact@v6
+        with:
+          name: ascend-deepep-release-wheel-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/package/dist/*.whl
+          if-no-files-found: error
+          compression-level: 0

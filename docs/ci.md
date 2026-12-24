@@ -150,8 +150,10 @@ Mesh+Clos HT 和容器内的默认作业均使用配置指定的卡，包括 EP2
 使用专用账号和可重置的测试节点，隔离生产网络、凭据和私有源码。
 有组织 runner group 时，将其限制到默认分支上的 `.github/workflows/npu-ci.yml`。
 接收 Nightly CI 作业的 runner group 也需要允许默认分支上的 `.github/workflows/Nightly-CI-v1.0.0_dev-pipeline_deepep.yml`。
+按分支构建正式版 wheel 时，还需允许默认分支上的 `.github/workflows/release-wheel.yml`。
 公共仓库的设备节点应采用每作业重置的环境，并在部署时验证只有预期的工作流可以访问 runner。
-写状态的 prepare/finalize 在 GitHub-hosted runner 上执行，设备 job 只授予 contents read，checkout 不保留 Git 凭据。
+写状态的 prepare/finalize 在 GitHub-hosted runner 上执行。设备任务仅有 `contents: read`，
+Nightly 和正式版构建另需 `actions: read` 查询当天的构建序号。检出代码时不保留 Git 凭据。
 作业脚本回收超时、取消或异常退出的子进程。宿主机故障或强制杀死 runner 后，复用设备前检查残留进程。
 
 ## 触发方式及执行范围
@@ -168,7 +170,7 @@ Mesh+Clos HT 和容器内的默认作业均使用配置指定的卡，包括 EP2
 
 ### DeepEP Nightly CI
 
-`Ascend/DeepEP` 每天北京时间 **06:00**（前一天 22:00 UTC）定时触发默认分支的 `default` 冒烟。
+`Ascend/DeepEP` 每天北京时间 **06:05**（前一天 22:05 UTC）定时触发默认分支的 `default` 冒烟。
 GitHub Actions 和 NPU runner 排队可能导致实际开始时间推迟。具有写权限的协作者也可在
 **Actions → DeepEP Nightly CI → Run workflow** 选择默认分支手动运行。
 定时和手动任务共用串行队列，最多可排队 100 次，队列未满时新任务不会替换正在等待的日冒烟。
@@ -190,17 +192,39 @@ Nightly 不运行 `auto`，结果不写入 PR 状态。
 
 | 产物名 | 内容与保留时间 |
 | --- | --- |
-| `ascend-deepep-wheel-<run_id>-<run_attempt>` | 全部检查通过且 wheel 的 SHA-256 与构建记录一致后才生成。解压即可得到 `.whl`，保留时间沿用仓库设置。 |
-| `deepep-<run_id>-<run_attempt>-default` | 诊断包，包含已有的报告、日志和构建产物。即使设备检查失败也会尝试上传，保留 7 天。 |
+| `ascend-deepep-wheel-<run_id>-<run_attempt>` | 检查通过且完整文件名和 SHA-256 与构建记录一致后才归档。解压得到 `.whl`，保留时间沿用仓库设置。 |
+| `deepep-<run_id>-<run_attempt>-default-<YYYYMMDD>-<N>` | 诊断包，包含报告、日志和构建产物。即使设备检查失败也会尝试上传，保留 7 天。 |
 
 运行页面显示对应的源码提交。重跑时请选择 **Re-run all jobs**，新的 `run_attempt` 会区分同一次运行的不同产物。
 若摘要提示缺少 `result.json` 并指向 `daily-cann.log`，请下载本次诊断包，查看其中的下载和安装日志。
 若安装已成功，但设备日志在 `torch.npu.set_device()` 报 `E30009`，请核对报错中的组件及其签名。
 例如设备拒绝未签名的 `aicpu_hccl.tar.gz` 时，需要由 CANN 发布方提供与设备验签要求匹配的包。
 
-Nightly 用开始打包时的北京时间作为 wheel 构建号，例如
-`ascend_deepep-0.1.0.dev5-20261223-cp312-cp312-linux_x86_64.whl`。
-其中 `20261223` 是构建日期，版本号仍是 `0.1.0.dev5`。普通 PR 和本地默认构建不加日期。
+#### Nightly 版本号和构建序号
+
+Nightly 从仓库的 `VERSION` 读取基础版本 `X.Y.Z`，将开发版本改为 `X.Y.Z.devYYYYMMDD`。
+日期取 A5 作业开始构建时的北京时间。当天第一次构建省略 wheel 构建标签（build tag），
+第二次加 `-1`，第三次加 `-2`，依次递增。Python、ABI 和平台标记由打包工具生成。
+普通 PR 和本地默认构建沿用仓库版本。
+
+| 构建顺序（示例） | wheel 文件名 |
+| --- | --- |
+| 12 月 24 日第 1 次 | `ascend_deepep-0.1.0.dev20261224-cp312-cp312-linux_x86_64.whl` |
+| 12 月 24 日第 2 次 | `ascend_deepep-0.1.0.dev20261224-1-cp312-cp312-linux_x86_64.whl` |
+| 12 月 24 日第 3 次 | `ascend_deepep-0.1.0.dev20261224-2-cp312-cp312-linux_x86_64.whl` |
+| 12 月 25 日第 1 次 | `ascend_deepep-0.1.0.dev20261225-cp312-cp312-linux_x86_64.whl` |
+
+定时、手动和重新构建共用串行队列。诊断包名中的 `N` 记录当天第几次构建。
+每天从 1 开始，后续构建从默认分支当天的 Nightly 诊断包中读取最大序号并加一。读取归档列表失败时构建会停止。
+构建跨过午夜时，文件名沿用本次开始构建时确定的日期和序号。重试上传同一份 wheel 时文件名不变。
+只有生成 wheel 并上传诊断包后才占用序号。若在生成 wheel 前失败，诊断包名末尾为 `no-wheel`。
+手动使用镜像 CANN 或生成 wheel 后设备检查失败时，包只留在 GitHub，OBS 上的序号可能不连续。
+
+> **请保留当天的 Nightly 诊断包。** 构建序号只从诊断包名中读取，单独保留 wheel 归档无法恢复序号。
+> 例如，当天已连续构建并发布两次，若删除第二次的诊断包，第三次构建只能查到第一次的记录，仍会使用构建标签 `-1`。
+> 如果生成的文件名与第二次相同，再次上传可能覆盖构建桶和发布桶中已有的同名 wheel。
+
+同一天的多个构建具有相同的 Python 包版本，例如 `0.1.0.dev20261224`。
 为避免 pip 跳过同版本的安装，先确认目标 Python 环境已具备运行依赖，
 将本次 wheel 归档解压到空目录，再在该目录执行以下命令。这会重新安装 DeepEP，保留已有依赖。
 
@@ -210,47 +234,81 @@ python -m pip install --force-reinstall --no-deps ./ascend_deepep-*.whl
 
 #### 将通过冒烟的日包发布到 OBS
 
-定时运行和手动勾选 `daily_cann` 的运行会先完成 GitHub 归档。通过冒烟的同一份 wheel 先上传到构建桶，
-再写入发布桶的 `YYYYMMDD/` 目录，最后更新同级的 `latest/`。日期目录取自 wheel 的构建号，
-即使设备检查跨过午夜，目录日期也和文件名一致。
-
-例如 12 月 21 日首次发布 A，12 月 22 日冒烟失败，12 月 23 日成功发布 B。
-此时 `20261221/` 保留 A，`20261223/` 和 `latest/` 都存放 B。当天再次发布同名 wheel 时，
-只更新当天的同名文件和 `latest/`，不会改动过去日期的归档。
-
-构建桶只需写权限。每次发布都先写入本次 wheel，避免上次发布中断后留下同名但内容不同的文件。
-发布桶按文件名和内容摘要跳过已成功的上传。若日期目录已归档但更新 `latest/` 失败，
-重传同一份 wheel 时会重写构建桶，发布桶只需补传 `latest/`。两处都匹配时仍会清理 `latest/` 中的旧 DeepEP wheel。
-如果 `latest/` 已有构建日期更晚的日包，重传只更新构建桶并按需补传日期归档，不写入或删除 `latest/` 中的文件。
-例如 12 月 23 日已发布 B，随后补传 12 月 21 日的 A，`latest/` 仍保留 B。
+定时运行和手动勾选 `daily_cann` 的运行会先完成 GitHub 归档，再把通过冒烟的同一份 wheel
+按原文件名依次写入构建桶和发布桶的 `nightly/ascend-deepep/` 目录。
+发布脚本直接使用 wheel 文件名，不再创建日期子目录或更新 `latest/`，也不移动、删除历史文件。
 手动使用镜像内 CANN、在 fork 中运行，或重跑已落后于默认分支的提交时，只保留 GitHub 归档。
 
 向平台申请两对专用访问密钥，安装命令为 `pip install ascend-deepep`。
-
-- 构建桶在 `nightly/deepep/` 下需要 `obs:object:PutObject`。
-- 发布桶在 `nightly/ascend-deepep/` 的日期目录和 `latest/` 下需要 `obs:bucket:ListBucket` 和
-  `obs:object:PutObject`。只在 `latest/` 下需要 `obs:object:DeleteObject`，用于在新包上传后删除上次发布的旧文件。
+两个桶都只需对应目录的 `obs:object:PutObject` 权限。
 
 | 用途 | 区域 | 对象路径 | GitHub Actions Secrets |
 | --- | --- | --- | --- |
-| 构建 | `cn-southwest-2` | `obs://ascend-ci-artifacts-staging/pypi/packages/ascend/repos/pypi/nightly/deepep/<wheel 文件名>` | `CI_ARTIFACTS_STAGING_AK`、`CI_ARTIFACTS_STAGING_SK` |
-| 按日归档 | `cn-north-4` | `obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/ascend-deepep/YYYYMMDD/<wheel 文件名>` | `CI_ARTIFACTS_PACKAGES_AK`、`CI_ARTIFACTS_PACKAGES_SK` |
-| 最新版本 | `cn-north-4` | `obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/ascend-deepep/latest/<wheel 文件名>` | 同上 |
+| 构建 | `cn-southwest-2` | `obs://ascend-ci-artifacts-staging/pypi/packages/ascend/repos/pypi/nightly/ascend-deepep/<wheel 文件名>` | `CI_ARTIFACTS_STAGING_AK`、`CI_ARTIFACTS_STAGING_SK` |
+| 发布 | `cn-north-4` | `obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/ascend-deepep/<wheel 文件名>` | `CI_ARTIFACTS_PACKAGES_AK`、`CI_ARTIFACTS_PACKAGES_SK` |
 
 在上游仓库 **Settings → Secrets and variables → Actions** 中配置。
 
 1. 若授权路径与上表不同，先在 **Variables** 下设置 `CI_ARTIFACTS_STAGING_DEST` 或 `NIGHTLY_OBS_DEST`，
-   填入完整的 `obs://桶名/目录/`，省略文件名。`NIGHTLY_OBS_DEST` 须以 `/latest/` 结尾，脚本自动推导日期目录。
+   填入完整的 `obs://桶名/目录/`，省略文件名。若曾配置旧路径，请改为表中目录或清除覆盖值。
    区域可用 `CI_ARTIFACTS_STAGING_REGION`
    和 `NIGHTLY_OBS_REGION` 覆盖。
 2. 在 **Secrets** 下按表中名称分别添加访问密钥 ID（AK）和秘密访问密钥（SK）。
    四项都为空时跳过 OBS。只配置部分密钥时任务报错，两个桶都不会写入。
 3. 在 **Run workflow** 勾选 `daily_cann`，检查发布步骤打印的对象路径。
    每个桶遇到临时连接中断或 HTTP 503 等错误时，OBS SDK 最多重试 3 次（含首次共 4 次），不跟随重定向。
-   构建桶写入失败时不更新 `latest/`。任一上传最终失败会使任务失败，GitHub 归档仍可下载。
+   构建桶写入失败时跳过发布桶。任一上传最终失败会使任务失败，GitHub 归档仍可下载。
 
-GitHub 和 OBS 保留相同的带日期文件名。新包上传成功后才从 `latest/` 删除其他 DeepEP wheel。
 构建和 NPU 测试步骤不接收 OBS 密钥。
+
+### 按分支构建正式版 wheel（仅手动，暂不发布）
+
+**DeepEP Release Wheel** 使用 A5 镜像内的 CANN，执行与日冒烟相同的 `default` 设备检查。
+成功后可在 GitHub Actions 下载 wheel。此工作流不读取 OBS 密钥，不向任何桶上传，也没有定时任务。
+
+1. 具有仓库写权限的协作者打开 **Actions → DeepEP Release Wheel → Run workflow**。
+2. **Use workflow from** 选择默认分支 `main`。该选项决定使用哪一份 CI 脚本。
+3. 在 **branch** 输入本仓库要编译的分支名，例如 `release/1.0`（示例）。填写短分支名，不加 `refs/heads/`。
+4. 点击 **Run workflow**。检查通过后，在 **Summary** 核对目标提交 SHA，
+   在 **Artifacts** 下载 `ascend-deepep-release-wheel-<run_id>-<run_attempt>`。
+
+准备阶段把分支名解析为一个提交 SHA。构建和设备检查使用该提交的源码、`VERSION` 和测试，
+即使分支在排队等待 A5 时有新提交，本次构建仍使用已选定的提交。分支不存在或已改名时，任务直接失败。
+需要重新构建时选择 **Re-run all jobs**，准备阶段会重新解析分支名。
+
+目标分支须兼容默认分支的打包和设备检查。SHMEM 版本不同需要 runner 预装匹配的 SDK，
+MegaMoE 使用的 CATLASS 版本须与目标分支的依赖锁一致。
+
+#### 版本号和预留发布路径
+
+正式版只预览发布桶路径 `obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/ascend-deepep/`。
+正式版构建桶路径待定。日冒烟仍使用 `nightly/ascend-deepep/`。
+
+| 渠道 | 发布桶中 `repos/pypi/` 后的路径 | 当天首包的版本 | 当天第二包的版本与构建标签 |
+| --- | --- | --- | --- |
+| 日冒烟 | `nightly/ascend-deepep/` | `0.1.0.dev20261224` | `0.1.0.dev20261224-1` |
+| 正式版（预留） | `ascend-deepep/` | `0.1.0.20261224` | `0.1.0.20261224-1` |
+
+基础版本来自所选提交的 `VERSION`。例如文件内容为 `1.2.3.dev7`，则 2026 年 12 月 24 日的正式版为 `1.2.3.20261224`。
+所有目标分支共用正式版队列和当天的正式版序号，独立于 Nightly。首包省略构建标签，后续依次加 `-1`、`-2`，北京时间次日重新计数。
+保留当天的 `deepep-<run_id>-<run_attempt>-release-<YYYYMMDD>-<N>` 诊断包，以免构建序号重复。
+同日多次构建的包版本号相同，重新安装时仍需注意上文的 `--force-reinstall`。
+预览和上传都会核对打包记录中的完整文件名、版本和 SHA-256，手动改名会导致校验失败。
+
+#### 在本地预览正式版
+
+在 Linux 上按[构建说明](build.md)准备 CANN、SHMEM 和 Python 打包依赖后，从仓库根目录执行以下命令，
+构建当天的正式版首包并预览路径。`--preview-release` 只读取打包结果并打印目标地址，无需 OBS 密钥，也不会上传文件。
+
+```bash
+export DEEPEP_NPU_ARCH=Ascend950
+out="$(mktemp -d)/package"
+python3 scripts/validate_package.py --output "$out" --system-site-packages \
+  --wheel-date "$(TZ=Asia/Shanghai date +%Y%m%d)" --wheel-channel release
+python3 -I ci/publish_wheel.py --preview-release "$out"
+```
+
+预览当天第二包时使用新的输出目录，并在打包命令后加 `--wheel-build-number 1`。
 
 ### 各模式的测试范围
 
@@ -329,7 +387,7 @@ finalize 在 GitHub-hosted runner 上使用可信脚本，以下条件都满足�
 - 发布前 PR head 和目标分支 commit 均未变化。
 
 旧作业不会给新 commit 写成功。作业中 base 更新会使本次验证失败，更新 PR 后重新触发。
-每次运行上传一份诊断归档，名称为 `deepep-<run_id>-<attempt>-default` 或 `deepep-<run_id>-<attempt>-auto`，
+每次 PR 验证上传一份诊断归档，名称为 `deepep-<run_id>-<attempt>-default` 或 `deepep-<run_id>-<attempt>-auto`，
 包含 result、逐阶段日志、package validation、JUnit XML、wheel/sdist 和所选模式的逐 rank JSON，保留七天。
 setup、checkout 或硬取消可能没有 result，这时对应模式的汇总检查保持 pending 或发布 failure。
 日志含机器路径和测试信息，请按仓库可见性管理 artifact。定期维护 runner 工作区和临时产物的磁盘空间。

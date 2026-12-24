@@ -7,7 +7,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const {
   request, validateReport, expectedStages, markPending, dispatchFromComment, prepare, finalize,
-  prepareDaily, finalizeDaily,
+  prepareDaily, nextNightlyBuild, finalizeDaily, prepareRelease, nextReleaseBuild, finalizeRelease,
 } = require('../github.cjs');
 
 const env = {
@@ -236,14 +236,118 @@ test('Daily runs the default suite on the exact default branch revision', async 
   }
 });
 
-function writeArtifacts(workspace, result) {
+function releaseRequest(branch = 'release/1.0') {
+  const m = mocks();
+  m.context.eventName = 'workflow_dispatch';
+  m.context.payload.inputs = { branch };
+  m.env = { ...env, CI_PR: '', CI_TRIGGERING_ACTOR: 'maintainer' };
+  return m;
+}
+
+test('release resolves the exact branch in the current repo under the default workflow', async () => {
+  const m = releaseRequest();
+  m.github.rest.repos.getCollaboratorPermissionLevel = async ({ username }) => {
+    assert.equal(username, 'maintainer');
+    return { data: { permission: 'write' } };
+  };
+  m.github.rest.repos.getBranch = async params => {
+    assert.deepEqual(params, { ...m.context.repo, branch: 'release/1.0' });
+    return { data: { name: params.branch, commit: { sha: env.CI_HEAD_SHA } } };
+  };
+  assert.equal(await prepareRelease(m), env.CI_HEAD_SHA);
+  assert.deepEqual(m.statuses, []);
+  await assert.rejects(prepareRelease({ ...m, context: { ...m.context, eventName: 'schedule' } }), /manual/);
+  await assert.rejects(prepareRelease({ ...m, context: { ...m.context, ref: 'refs/heads/topic' } }), /default branch/);
+  await assert.rejects(prepareRelease({ ...m, context: { ...m.context, sha: env.CI_HEAD_SHA } }), /workflow revision/);
+  m.github.rest.repos.getCollaboratorPermissionLevel = async () => ({ data: { permission: 'read' } });
+  await assert.rejects(prepareRelease(m), /write access/);
+});
+
+test('release never falls back to main for missing, redirected or malformed branches', async () => {
+  for (const branch of ['', ' ', ' release/1.0', 'refs/heads/topic', 'refs/tags/v1']) {
+    await assert.rejects(prepareRelease(releaseRequest(branch)), /branch name/);
+  }
+  const m = releaseRequest();
+  m.github.rest.repos.getBranch = async () => { throw new Error('branch not found'); };
+  await assert.rejects(prepareRelease(m), /branch not found/);
+  for (const [name, sha] of [['main', env.CI_HEAD_SHA], ['release/1.0', '1234']]) {
+    m.github.rest.repos.getBranch = async () => ({ data: { name, commit: { sha } } });
+    await assert.rejects(prepareRelease(m), /exact target branch/);
+  }
+});
+
+function wheelBuild(next, time, ...pages) {
+  const context = { repo: { owner: 'Ascend', repo: 'DeepEP' }, payload: { repository: { id: 42, default_branch: 'main' } } };
+  const actions = { listArtifactsForRepo: async () => {} };
+  const paginate = {
+    async *iterator(method, params) {
+      assert.equal(method, actions.listArtifactsForRepo);
+      assert.deepEqual(params, { ...context.repo, per_page: 100 });
+      for (const data of pages) {
+        if (data instanceof Error) throw data;
+        yield { data };
+      }
+    },
+  };
+  return next({ github: { rest: { actions }, paginate }, context, now: new Date(time) });
+}
+
+const nightlyBuild = (time, ...pages) => wheelBuild(nextNightlyBuild, time, ...pages);
+
+function diagnostic(id, attempt, stamp, overrides) {
+  return {
+    name: `deepep-${id}-${attempt}-default-${stamp}`,
+    workflow_run: { id, head_repository_id: 42, head_branch: 'main', ...overrides },
+  };
+}
+
+test('Nightly counts manual, scheduled and retried builds together and resets at Beijing midnight', async () => {
+  const first = diagnostic(123, 1, '20261224-1');
+  const retry = diagnostic(123, 2, '20261224-2');
+  const time = '2026-12-24T15:59:59Z';
+  assert.equal(await nightlyBuild(time, []), '20261224-1');
+  assert.equal(await nightlyBuild(time, [first]), '20261224-2');
+  assert.equal(await nightlyBuild(time, [retry, first]), '20261224-3');
+  assert.equal(await nightlyBuild('2026-12-24T16:00:00Z', [retry, first]), '20261225-1');
+});
+
+test('release builds share a daily sequence independent of Nightly', async () => {
+  const time = '2026-12-24T15:59:59Z';
+  const nightly = diagnostic(100, 1, '20261224-1');
+  const release = { ...diagnostic(101, 1), name: 'deepep-101-1-release-20261224-3' };
+  assert.equal(await wheelBuild(nextReleaseBuild, time, [nightly]), '20261224-1');
+  assert.equal(await wheelBuild(nextReleaseBuild, time, [nightly], [release]), '20261224-4');
+  assert.equal(await nightlyBuild(time, [nightly, release]), '20261224-2');
+  assert.equal(await wheelBuild(nextReleaseBuild, '2026-12-24T16:00:00Z', [release]), '20261225-1');
+});
+
+test('Nightly uses the highest same-day build across pages, ignoring unrelated artifacts', async () => {
+  const other = [
+    diagnostic(1, 1, '20261224-13', { head_repository_id: 99 }),
+    diagnostic(2, 1, '20261224-14', { head_branch: 'topic' }),
+    diagnostic(3, 1, '20261224-15', { id: 4 }),
+    diagnostic(5, 1, '20261224-16-dev'),
+    diagnostic(6, 1, '20261223-17'),
+    { name: 'deepep-7-1-default-20261224-18' },
+    { ...diagnostic(8, 1, 'unused'), name: 'deepep-8-1-default' },
+    diagnostic(11, 1, 'no-wheel'),
+  ];
+  const time = '2026-12-24T10:00:00Z';
+  const builds = [diagnostic(9, 1, '20261224-12'), diagnostic(10, 1, '20261224-9')];
+  assert.equal(await nightlyBuild(time, other), '20261224-1');
+  assert.equal(await nightlyBuild(time, other, builds), '20261224-13');
+  await assert.rejects(nightlyBuild(time, builds, new Error('API unavailable')), /API unavailable/);
+});
+
+function writeArtifacts(workspace, result, wheelName = 'test.whl') {
   const auto = result.mode === 'auto';
   const directory = path.join(workspace, 'reports');
   fs.mkdirSync(directory, { recursive: true });
   fs.writeFileSync(path.join(directory, 'result.json'), JSON.stringify(result));
   fs.mkdirSync(path.join(directory, 'package/dist'), { recursive: true });
-  fs.writeFileSync(path.join(directory, 'package/dist/test.whl'), 'test wheel');
+  fs.writeFileSync(path.join(directory, 'package/dist', wheelName), 'test wheel');
   fs.writeFileSync(path.join(directory, 'package/validation.json'), JSON.stringify({
+    ...(result.pr === '' ? { wheel_filename: wheelName } : {}),
     wheel_sha256: result.wheel_sha256, runtime_ranks: 0,
     build_info: { source_sha256: result.source_sha256, megamoe: { enabled: !auto } },
   }));
@@ -334,6 +438,54 @@ test('default branch runs verify archived evidence without writing PR gate statu
     await finalizeDaily({ core: m.core, env: m.env });
     assert.match(m.failures.at(-1), /rank report count/);
     assert.deepEqual(m.statuses, []);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('release verifies the pinned source and trusted CI separately before archiving', async t => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-release-'));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const m = releaseRequest();
+  m.env = { ...m.env, CI_BASE_SHA: env.CI_HEAD_SHA, GITHUB_WORKSPACE: workspace };
+  const result = { ...report(), pr: '', base_sha: env.CI_HEAD_SHA };
+  const name = 'ascend_deepep-1.0.0.20261224-cp312-cp312-linux_x86_64.whl';
+  writeArtifacts(workspace, result, name);
+  await finalizeRelease(m);
+  assert.deepEqual(m.failures, []);
+  for (const key of ['head_sha', 'base_sha', 'trusted_sha']) {
+    writeArtifacts(workspace, { ...result, [key]: 'c'.repeat(40) }, name);
+    await finalizeRelease(m);
+    assert.equal(m.failures.pop(), `Report identity mismatch: ${key}`);
+  }
+  writeArtifacts(workspace, result, name);
+  m.env.CI_A5_RESULT = 'failure';
+  await finalizeRelease(m);
+  assert.match(m.failures.pop(), /NPU job did not succeed/);
+  assert.deepEqual(m.statuses, []);
+});
+
+test('Nightly requires the original wheel filename even when the checksum matches', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-nightly-'));
+  try {
+    const m = mocks();
+    m.env = { ...env, CI_PR: '', CI_HEAD_SHA: env.CI_TRUSTED_SHA, GITHUB_WORKSPACE: workspace };
+    const name = 'ascend_deepep-0.1.0.dev20261224-1-cp312-cp312-linux_x86_64.whl';
+    writeArtifacts(workspace, { ...report(), pr: '', head_sha: env.CI_TRUSTED_SHA }, name);
+    const directory = path.join(workspace, 'reports/package');
+    const wheel = path.join(directory, 'dist', name);
+    const renamed = path.join(directory, 'dist', name.replace('-1-', '-2-'));
+    fs.renameSync(wheel, renamed);
+    await finalizeDaily(m);
+    assert.match(m.failures.pop(), /wheel filename mismatch/);
+
+    fs.renameSync(renamed, wheel);
+    const record = path.join(directory, 'validation.json');
+    const validation = JSON.parse(fs.readFileSync(record, 'utf8'));
+    delete validation.wheel_filename;
+    fs.writeFileSync(record, JSON.stringify(validation));
+    await finalizeDaily(m);
+    assert.match(m.failures.pop(), /wheel filename mismatch/);
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
   }
