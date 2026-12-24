@@ -251,6 +251,8 @@ def test_w4_mte_weight_placement_without_registered_window(backend, mma, shared,
         if mma == "fp4xfp4":
             assert calls == [(True, dict(is_a4w4=True, route_weight_before_quant=pre))]
             assert buf.routed_mode == "a4w4" and buf.x_fp4.shape == (32, 1792)
+        else:
+            assert calls == [(True, {})]
     finally:
         buf.destroy()
 

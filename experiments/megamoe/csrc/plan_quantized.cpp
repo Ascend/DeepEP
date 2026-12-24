@@ -18,6 +18,7 @@
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/common/mega_moe_workspace.hpp"
 #include "kernels/mega_moe/mc2_common/mc2_moe_context.hpp"
+#include "kernels/mega_moe/quantized/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_window_layout.hpp"
 #include "plan_quantized_buffers.hpp"
 
@@ -289,7 +290,9 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     TORCH_CHECK(!route_weight_before_quant || is_a8w4, "Pre-quant routing requires W4");
     TORCH_CHECK(!variable_token_counts || is_a8w4 || is_a4w4,
                 "variable_token_counts requires A8W4 or A4W4");
-    requires_optimized_ = local_rank >= 0 || is_a4w4 || route_weight_before_quant || variable_token_counts;
+    requires_optimized_ = local_rank >= 0 || is_a4w4 || route_weight_before_quant || variable_token_counts ||
+                         (is_a8w4 && max_tokens <= MegaMoeOptimizedImpl::W4A8_WAVE_MAX_TOKENS &&
+                         example.size(1) % 256 == 0);
     const bool optimized_shape = !is_a8w4 || example.size(1) % 256 == 0;
     TORCH_CHECK(!requires_optimized_ || optimized_shape, "This MegaMoE mode requires a supported optimized shape");
     if (local_rank >= 0) {

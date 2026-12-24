@@ -313,7 +313,8 @@ class SymmBuffer:
             if mma_type == "fp4xfp4":
                 a4_size = dict(is_a4w4=True, route_weight_before_quant=route_weight_before_quant)
             if mte_capable:
-                req_opt = mma_type == "fp4xfp4" or route_weight_before_quant or variable_token_counts
+                req_opt = (mma_type == "fp4xfp4" or route_weight_before_quant or variable_token_counts
+                          or (mma_type == "fp8xfp4" and num_max_tokens_per_rank <= 1024 and hidden % 256 == 0))
                 try:
                     mte_symm_bytes = int(
                         ext.buffer_size(size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden, req_opt,
