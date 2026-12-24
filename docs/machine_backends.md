@@ -377,6 +377,12 @@ hidden、负零/NaN 位模式，以及 fresh/cached permute 跨核数复用映�
 每个 case 内的 fresh/cached/combine 复用同一 Buffer 和 handle，profiler 分别检查 notify
 与通信的实际核数。本参数不改变采样、精度检查或已有多 case 的会话划分。
 
+两版带宽测试在采样前检查带权和不带权的 Combine。测试临时在专家输出的前几列写入
+可区分来源的数值，未展开时按 Rank 编码，展开时按全局专家编号编码。CPU 参考值由原始
+Top-K 路由独立计算，跳过 `-1`。展开时先模拟每个 Rank 的 Unpermute 和 BF16 舍入，
+再按 Rank 升序累加。检查完成后恢复输入，`precision.json` 通过
+`combine_distinct_contributors` 记录该项检查。
+
 两版带宽测试在计时结束后读取最后一次 Dispatch 的打包位置。`measurement.json` 和
 `summary.csv` 的 `metadata_pack_storage` 字段用 `shmem` 表示复用工作区尾部，
 `tensor` 表示使用临时张量。未按通道打包时留空，各 rank 路径不同时汇总为 `mixed`。

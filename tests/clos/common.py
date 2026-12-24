@@ -289,26 +289,84 @@ def _permute_reference(
     }
 
 
+def _combine_tags(peer, args, expanded):
+    # Column zero exposes FP32 addition order. The remaining columns encode
+    # the contributor in bits so each count survives BF16 rounding up to K=128.
+    per_rank = args.experts_per_rank if expanded else 1
+    ids = peer * per_rank + torch.arange(per_rank) + 1
+    bits = torch.arange((args.ep_size * per_rank).bit_length())
+    tags = torch.empty((per_rank, 1 + bits.numel()), dtype=torch.float32)
+    tags[:, 0] = (1.0, 2**-24, -1.0)[peer % 3]
+    tags[:, 1:] = (ids[:, None] >> bits) & 1
+    return tags
+
+
 def _combine_reference(
     rank: int,
     args,
     bias_0=None,
     bias_1=None,
     delta: float = 0.0,
+    *,
+    expanded=False,
+    tagged=False,
 ):
     source_x = _dequantize_x(_make_dispatch_x(rank, args, delta=delta), _compute_dtype(args))
-    _, _, membership = _layout_reference(_make_topk_idx(rank, args), args)
+    routes = _make_topk_idx(rank, args)
+    _, _, membership = _layout_reference(routes, args)
     accumulator = torch.zeros_like(source_x, dtype=torch.float32)
     if bias_0 is not None:
         accumulator += bias_0.float()
     if bias_1 is not None:
         accumulator += bias_1.float()
-    for dst_rank in range(args.ep_size):
-        routed = membership[:, dst_rank]
-        accumulator[routed] += source_x[routed].float()
+    for peer in range(args.ep_size):
+        rows = membership[:, peer]
+        if not rows.any():
+            continue
+        values = source_x[rows].float()
+        if tagged:
+            tags = _combine_tags(peer, args, expanded)
+        if expanded:
+            # Unpermute adds local routes in FP32 and rounds once per rank.
+            local = routes[rows].long() - peer * args.experts_per_rank
+            partial = torch.zeros_like(values)
+            for expert in local.T:
+                active = (expert >= 0) & (expert < args.experts_per_rank)
+                if tagged:
+                    values[active, : tags.size(1)] = tags[expert[active]]
+                partial[active] += values[active]
+            values = partial.to(source_x.dtype).float()
+        elif tagged:
+            values[:, : tags.size(1)] = tags[0]
+        accumulator[rows] += values
     combined_weights = _make_weights(rank, args)
-    combined_weights[_make_topk_idx(rank, args) == -1] = 0
+    combined_weights[routes == -1] = 0
     return accumulator.to(source_x.dtype), combined_weights
+
+
+def _check_combine_precision(rank, args, expanded, owned, combine, bias0=None, bias1=None):
+    """Check both Combine paths using distinct rank or expert outputs before timing."""
+    tags = _combine_tags(rank, args, expanded).to(owned.dtype)
+    if expanded:
+        counts = _dispatch_reference_plan(rank, args)["expert_counts"]
+        tags = tags.repeat_interleave(counts.long(), dim=0)
+    columns = owned[:, : tags.size(1)]
+    saved = columns.clone()
+    try:
+        columns.copy_(tags.to(owned.device))
+        for weighted in (False, True):
+            out, weights = combine(weighted)[:2]
+            expected, expected_weights = _combine_reference(
+                rank, args, bias0 if weighted else None, bias1 if weighted else None, expanded=expanded, tagged=True
+            )
+            _assert_equal("combine payload", out, expected)
+            if weighted:
+                _assert_equal("combine weights", weights, expected_weights)
+            elif weights is not None:
+                raise AssertionError("unweighted combine returned weights")
+            del out, weights, expected, expected_weights
+    finally:
+        columns.copy_(saved)
 
 
 def _assert_equal(name: str, actual: Any, expected: Any) -> None:

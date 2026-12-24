@@ -741,34 +741,10 @@ def worker(args):
             )
 
         # Reproduce BF16 rounding at the expert unpermute boundary before rank reduction.
-        source = golden._dequantize_x(golden._make_dispatch_x(rank, args), torch.bfloat16)
-        for weighted in (False, True):
-            result = wait(combine(weighted))
-            expected = torch.zeros_like(source, dtype=torch.float32)
-            if weighted and bias is not None:
-                expected += bias0.float()
-                expected += bias1.float()
-            for peer in range(args.ep_size):
-                mask = (routes[rank] >= peer * args.experts_per_rank) & (
-                    routes[rank] < (peer + 1) * args.experts_per_rank
-                )
-                if expanded:
-                    partial = torch.zeros_like(source, dtype=torch.float32)
-                    for k in range(args.num_topk):
-                        partial[mask[:, k]] += source[mask[:, k]].float()
-                    expected += partial.to(torch.bfloat16).float()
-                else:
-                    rows = mask.any(1)
-                    expected[rows] += source[rows].float()
-            golden._assert_equal("combine payload", result[0], expected.to(torch.bfloat16))
-            if weighted:
-                expected_weights = golden._make_weights(rank, args).clone()
-                expected_weights[routes[rank] == -1] = 0
-                golden._assert_equal("combine weights", result[1], expected_weights)
-            elif result[1] is not None:
-                raise AssertionError("unweighted combine returned weights")
-            del result, expected
-        del source, bias0, bias1
+        golden._check_combine_precision(
+            rank, args, expanded, owned, lambda weighted: wait(combine(weighted)), bias0, bias1
+        )
+        del bias0, bias1
         torch.npu.synchronize()
         write_json(
             destination / "precision.json",
@@ -779,6 +755,7 @@ def worker(args):
                 cached_weighted=True,
                 combine_unweighted=True,
                 combine_weighted=True,
+                combine_distinct_contributors=True,
                 combine_bias=args.combine_bias,
                 combine_weighted_two_bias=args.combine_bias == "two",
             ),

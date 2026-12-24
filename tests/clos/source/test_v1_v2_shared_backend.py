@@ -362,18 +362,13 @@ def run_rank(rank, args):
             .to(torch.bfloat16)
             .to("npu")
         )
-        for weighted in (False, True):
-            out, out_weights, _ = wait(
+
+        def check_combine(weighted):
+            return wait(
                 combine(owned, handle, recv_weights if weighted else None, (bias0, bias1) if weighted else None)
             )
-            expected, expected_weights = golden._combine_reference(
-                rank, args, bias0.cpu() if weighted else None, bias1.cpu() if weighted else None
-            )
-            golden._assert_equal("combine", out, expected)
-            if weighted:
-                golden._assert_equal("combined weights", out_weights, expected_weights)
-            else:
-                assert out_weights is None
+
+        golden._check_combine_precision(rank, args, False, owned, check_combine, bias0.cpu(), bias1.cpu())
         cached_x = golden._make_x(rank, args, delta=1.0).to("npu")
         cached, _, _, _, _ = wait(dispatch(cached_x, handle))
         cached_ref = golden._dispatch_reference(rank, args, delta=1.0)
