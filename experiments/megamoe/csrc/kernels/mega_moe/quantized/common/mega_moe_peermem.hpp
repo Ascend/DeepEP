@@ -4,8 +4,8 @@
 /*!
  * \file mega_moe_peermem.h
  * \brief peermem 跨卡对称窗口的布局与尺寸计算。
- *        窗口各区容量按全卡一致的 numMaxTokensPerRank 上界推导。公开 API 要求各 rank 同 BS、
- *        同模式调用；decode/prefill 协议选择也必须一致，跨卡读写共用逐字节一致的偏移。
+ *        窗口各区容量按全卡统一的 numMaxTokensPerRank 上界推导。等长调用沿用原有快路径，
+ *        variableTokenCounts 模式允许各 rank 使用不同的本地 BS；协议选择仍必须一致，跨卡读写共用逐字节一致的偏移。
  *        本文件是 host 侧 tiling 校验与 device 侧地址装配的唯一事实源，两侧不得各写一份公式。
  */
 

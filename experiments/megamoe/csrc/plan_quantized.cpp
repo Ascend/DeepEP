@@ -60,9 +60,9 @@ void CheckA4MtePlan(int64_t world, int64_t experts, int64_t tokens, int64_t topk
                     int64_t intermediate, bool w4, bool variable)
 {
     CheckA4MteWindow(world, experts, tokens, topk, hidden);
-    TORCH_CHECK(w4 && !variable && shared >= 0 && shared <= 1 &&
+    TORCH_CHECK(w4 && shared >= 0 && shared <= 1 &&
                     intermediate >= 256 && intermediate <= 4096 && intermediate % 128 == 0,
-                "A4W4 MTE requires fixed-length W4, S0/S1 and I=256..4096 aligned to 128");
+                "A4W4 MTE requires W4, S0/S1 and I=256..4096 aligned to 128");
 }
 
 int64_t LegacyBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden)
@@ -287,7 +287,8 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                 "Local compute requires W4A8 and no shared experts");
     TORCH_CHECK(local_rank < 0 || !route_weight_before_quant, "Local compute does not support pre-quant routing");
     TORCH_CHECK(!route_weight_before_quant || is_a8w4, "Pre-quant routing requires W4");
-    TORCH_CHECK(!variable_token_counts || is_a8w4, "variable_token_counts requires A8W4");
+    TORCH_CHECK(!variable_token_counts || is_a8w4 || is_a4w4,
+                "variable_token_counts requires A8W4 or A4W4");
     requires_optimized_ = local_rank >= 0 || is_a4w4 || route_weight_before_quant || variable_token_counts;
     const bool optimized_shape = !is_a8w4 || example.size(1) % 256 == 0;
     TORCH_CHECK(!requires_optimized_ || optimized_shape, "This MegaMoE mode requires a supported optimized shape");

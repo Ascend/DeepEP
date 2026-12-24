@@ -111,6 +111,9 @@ class SymmBuffer:
     Calls use nonempty batches and serialize on one device stream per buffer.
     A8W4 and A4W4 apply route weights after GMM2 by default. Set
     route_weight_before_quant=True to multiply before intermediate MX rounding.
+    Set variable_token_counts=True when ranks in one collective use different
+    local batch sizes. The direct-count protocol handles the actual rows without
+    padding. Equal-size calls keep the original fixed-count fast path.
     Shared experts never use route weights.
     Differentiable BF16 forwards retain independent states for their backwards.
     """
@@ -231,8 +234,8 @@ class SymmBuffer:
                 raise ValueError("Shared experts currently require FP8xFP4 weights")
             if type(route_weight_before_quant) is not bool or type(variable_token_counts) is not bool:
                 raise TypeError("route_weight_before_quant and variable_token_counts must be bool")
-            if variable_token_counts and mma_type != "fp8xfp4":
-                raise ValueError("Variable token counts require FP8xFP4")
+            if variable_token_counts and mma_type not in ("fp8xfp4", "fp4xfp4"):
+                raise ValueError("Variable token counts require A8W4 or A4W4")
             if route_weight_before_quant and mma_type not in ("fp8xfp4", "fp4xfp4"):
                 raise ValueError("Pre-quantization route weighting requires W4")
             if num_experts % size or num_experts // size > (32 if bf16 else 128):

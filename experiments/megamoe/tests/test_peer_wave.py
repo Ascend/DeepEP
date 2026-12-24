@@ -255,6 +255,32 @@ def test_w4_mte_weight_placement_without_registered_window(backend, mma, shared,
         buf.destroy()
 
 
+
+@pytest.mark.parametrize("mma,shared", [("fp8xfp4", 0), ("fp4xfp4", 1)])
+def test_variable_token_counts_accepts_w4_wave(backend, mma, shared):
+    """Ragged ranks use the direct-count Wave protocol without padding rows."""
+    backend.ext.ll_device_supported = lambda: False
+    backend.ext.buffer_size = lambda *args, **kwargs: 2 << 20
+    buf = api.SymmBuffer(
+        backend.buffer.group,
+        128,
+        32,
+        16,
+        3584,
+        3072,
+        shared,
+        mma,
+        ranks_per_node=2,
+        variable_token_counts=True,
+    )
+    try:
+        assert buf.variable_token_counts
+        assert buf._session_backend == "mte"
+        buf.prepare(7)
+        assert buf._plan_bs == 7
+    finally:
+        buf.destroy()
+
 def test_mte_keeps_legacy_hidden_alignment_for_post_weighting(backend):
     group = backend.buffer.group
     buf = api.SymmBuffer(group, 128, 32, 16, 1152, 3072)
