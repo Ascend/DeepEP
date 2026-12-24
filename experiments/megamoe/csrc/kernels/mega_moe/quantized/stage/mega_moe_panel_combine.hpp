@@ -456,11 +456,23 @@ static_assert(Window::Ready + Cores * 64U <= Cache && MaxRoutes * Window::Rows *
 // No rank can send the next contents of this inactive bank until it sees
 // our next invocation's count. Every AIV0 (including idle ones) rearms a
 // stripe of the previous extent before this invocation retires locally.
+// Variable-BS invocations keep one extent per result bank. A single shared
+// extent records only the immediately preceding call, which is insufficient
+// when the BS changes between calls that reuse the same bank.
+template<bool Variable>
 __aicore__ inline void rearm(const Flow& f)
 {
-    auto* prev = reinterpret_cast<__gm__ uint32_t*>(f.a.window + Window::Ready + f.core * 64U);
-    const uint32_t length = asc_load_dev(prev);
-    asc_store_dev(prev, f.a.bs);
+    auto* ready = reinterpret_cast<__gm__ uint32_t*>(f.a.window + Window::Ready + f.core * 64U);
+    uint32_t length;
+    if constexpr (Variable) {
+        const uint32_t oldBank = (f.epoch ^ 1U) & 1U;
+        const uint32_t newBank = f.epoch & 1U;
+        length = asc_load_dev(ready + oldBank);
+        asc_store_dev(ready + newBank, f.a.bs);
+    } else {
+        length = asc_load_dev(ready);
+        asc_store_dev(ready, f.a.bs);
+    }
     const uint32_t begin = length * f.core / Cores;
     const uint32_t end = length * (f.core + 1U) / Cores;
     if (begin == end) return;
@@ -717,7 +729,7 @@ __aicore__ inline void reduce(const Flow& f, Clock<Trace>& clock, uint32_t sub, 
         // At most one token per owner, even when the local expert loads
         // are skewed. The last Sender and FIX handoff still belong to
         // service(), including for cores without an output token.
-        if (!sub) striped::rearm(f);
+        if (!sub) striped::rearm<Variable>(f);
         if (first >= f.a.bs) return;
         clock.start(Reduce, first, 1U);
         if (f.sharedN()) {
@@ -748,7 +760,7 @@ __aicore__ inline void reduce(const Flow& f, Clock<Trace>& clock, uint32_t sub, 
 #pragma unroll
     for (uint32_t s = 0; s < striped::MaxDepth; ++s)
         if (s < frames.depth) signal<PIPE_MTE3, PIPE_MTE2>(4U + s);
-    if (!sub) striped::rearm(f);
+    if (!sub) striped::rearm<Variable>(f);
 
     const uint32_t n = first < f.a.bs ? 1U + (f.a.bs - first - 1U) / striped::Workers : 0U;
     if (n) clock.start(Reduce, first, n);
