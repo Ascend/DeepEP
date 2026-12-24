@@ -3,7 +3,6 @@
 
 import argparse
 import ctypes
-from datetime import datetime, timedelta, timezone
 import hashlib
 from itertools import combinations, product
 import json
@@ -413,14 +412,29 @@ def prepare_jit_dependencies(source, output, env):
     )
 
 
-def package_command(source, package, env):
-    command = [sys.executable, source / "scripts/validate_package.py", "--output", package, "--system-site-packages"]
+def package_command(source, package, env, *, channel="nightly"):
+    # Older release branches may predate the dated wheel options. Use the trusted
+    # packaging script, but take VERSION, build inputs and tests from the selected commit.
+    release = env.get("CI_PR") == "" and channel == "release"
+    validator_root = Path(__file__).resolve().parents[1] if release else source
+    command = [
+        sys.executable,
+        validator_root / "scripts/validate_package.py",
+        "--output",
+        package,
+        "--system-site-packages",
+    ]
+    if release:
+        command += ["--source", source]
     if env.get("DEEPEP_CI_WHEELHOUSE"):
         command += ["--wheelhouse", env["DEEPEP_CI_WHEELHOUSE"]]
-    # Only Nightly sets CI_PR to an empty string. Keep one Beijing date through build, test and upload.
+    # The workflow assigns the date and sequence once, before the container starts building.
     if env.get("CI_PR") == "":
-        day = datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d")
-        command += ["--wheel-build-number", day]
+        day, sequence = env[f"DEEPEP_CI_{channel.upper()}_BUILD"].split("-")
+        command += ["--wheel-date", day, "--wheel-channel", channel]
+        # The first wheel has no build tag. Rebuilds of the same version start at 1.
+        if sequence != "1":
+            command += ["--wheel-build-number", str(int(sequence) - 1)]
     return command
 
 
@@ -516,7 +530,7 @@ def main():
             filter(None, [str(Path(env["SHMEM_ROOT"]) / "lib"), env.get("LD_LIBRARY_PATH")])
         )
         package = output / "package"
-        command = package_command(source, package, env)
+        command = package_command(source, package, env, channel=env.get("DEEPEP_CI_WHEEL_CHANNEL", "nightly"))
 
         def check_package():
             run(command, cwd=output, env=env, log=output / "package.log", timeout=5400)

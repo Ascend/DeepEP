@@ -8,10 +8,13 @@ of complete dependency isolation. CANN remains external; the wheel carries SHMEM
 """
 
 import argparse
+from datetime import datetime
+from email import message_from_bytes
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -54,7 +57,48 @@ def one(directory, pattern):
     return matches[0]
 
 
-def inspect_wheel(path):
+def dated_version(source, day, build_number, channel="nightly"):
+    if channel not in ("nightly", "release"):
+        raise ValueError("Unknown wheel channel")
+    if build_number is not None and not re.fullmatch(r"[1-9][0-9]*", build_number):
+        raise ValueError("--wheel-build-number must be positive with no leading zeros")
+    if day is None:
+        if channel == "release":
+            raise ValueError("Release wheels require --wheel-date")
+        return None
+    if not re.fullmatch(r"[1-9][0-9]{7}", day):
+        raise ValueError("--wheel-date must be YYYYMMDD")
+    datetime.strptime(day, "%Y%m%d")
+    base = (source / "VERSION").read_text(encoding="utf-8").strip()
+    part = r"(?:0|[1-9][0-9]*)"
+    match = re.fullmatch(rf"({part}\.{part}\.{part})(?:\.dev{part})?", base)
+    if not match:
+        raise ValueError(f"Expected VERSION in X.Y.Z or X.Y.Z.devN format, got {base!r}")
+    marker = "dev" if channel == "nightly" else ""
+    return f"{match[1]}.{marker}{day}"
+
+
+def stage_dated_source(source, destination, version):
+    # setup.py, the native build identity and the sdist all read the same VERSION.
+    # Keep the provisioned SDKs external, just as for the sdist rebuild.
+    def ignore(directory, names):
+        skipped = {".git", "__pycache__", ".pytest_cache"}
+        if Path(directory) == source:
+            skipped.update({"VERSION", "build", "dist", "venv", ".venv"})
+            skipped.update(name for name in names if name.endswith(".egg-info"))
+        elif Path(directory) == source / "third-party":
+            skipped.update({"shmem", "catlass", "catccos"})
+        elif Path(directory) == source / "deep_ep":
+            skipped.update({".native-build", ".libs", "jit", "_kernel_src", "_build_info.json"})
+            skipped.update(name for name in names if name.endswith(".so"))
+        return skipped
+
+    shutil.copytree(source, destination, ignore=ignore)
+    (destination / "VERSION").write_text(version + "\n", encoding="utf-8")
+    return destination
+
+
+def inspect_wheel(path, version=None, build_number=None, *, source=None):
     with zipfile.ZipFile(path) as archive:
         names = archive.namelist()
         if len([n for n in names if n.startswith("deep_ep/_C.") and n.endswith(".so")]) != 1:
@@ -66,6 +110,17 @@ def inspect_wheel(path):
         if len([n for n in names if n.endswith("deepseek-deepep.LICENSE")]) != 1:
             raise RuntimeError("Wheel must include the adopted API's third-party license")
         info = json.loads(archive.read("deep_ep/_build_info.json"))
+        if version is not None:
+            stem = f"ascend_deepep-{version}"
+            metadata = message_from_bytes(archive.read(f"{stem}.dist-info/METADATA"))
+            wheel = message_from_bytes(archive.read(f"{stem}.dist-info/WHEEL"))
+            if (
+                path.stem.rsplit("-", 3)[0] != (f"{stem}-{build_number}" if build_number else stem)
+                or info.get("source_version") != version
+                or metadata["Version"] != version
+                or wheel["Build"] != build_number
+            ):
+                raise RuntimeError("Wheel filename, build identity or metadata differs from requested version")
         megamoe_enabled = info.get("megamoe", {}).get("enabled", False)
         component = "deep_ep_experimental/megamoe/"
         members = [n for n in names if n.startswith(component)]
@@ -162,7 +217,7 @@ def inspect_wheel(path):
                 raise RuntimeError("Invalid Mesh Device JIT metadata")
             if any(entry.get("device_jit") != direct for entry in direct_backends):
                 raise RuntimeError("Invalid Direct Device JIT metadata")
-            manifest = Path(__file__).resolve().parents[1] / "cmake/DispatchJitSources.txt"
+            manifest = (source or Path(__file__).resolve().parents[1]) / "cmake/DispatchJitSources.txt"
             expected = set(manifest.read_text(encoding="utf-8").splitlines()) | {"DeepJIT.LICENSE"}
             sources = info.get("jit_sources")
             if not isinstance(sources, dict) or set(sources) != expected:
@@ -237,9 +292,12 @@ def resolve_component_paths(env, source):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, help="Source checkout to build and test (defaults to this repository)")
     parser.add_argument("--output", type=Path, required=True, help="New, dedicated artifact directory")
     parser.add_argument("--system-site-packages", action="store_true")
-    parser.add_argument("--wheel-build-number", type=int, help="Optional build tag for the wheel under test")
+    parser.add_argument("--wheel-date", "--nightly-date", metavar="YYYYMMDD", help="Build date for a versioned wheel")
+    parser.add_argument("--wheel-channel", choices=("nightly", "release"), default="nightly")
+    parser.add_argument("--wheel-build-number", metavar="N", help="Optional positive wheel build tag")
     parser.add_argument(
         "--wheelhouse",
         type=Path,
@@ -254,7 +312,11 @@ def main():
     args = parser.parse_args()
     if not __debug__ or os.environ.get("PYTHONOPTIMIZE"):
         parser.error("Package validation requires Python assertions; unset PYTHONOPTIMIZE and do not use -O")
-    source = Path(__file__).resolve().parents[1]
+    source = args.source.resolve() if args.source else Path(__file__).resolve().parents[1]
+    try:
+        version = dated_version(source, args.wheel_date, args.wheel_build_number, args.wheel_channel)
+    except ValueError as error:
+        parser.error(str(error))
     if sys.platform != "linux":
         parser.error("Native package validation requires Linux")
     output = args.output.resolve()
@@ -262,6 +324,8 @@ def main():
         parser.error("output cannot contain the source tree")
     if args.ep_roundtrip and output.is_relative_to(source):
         parser.error("EP roundtrip output must be outside the source tree")
+    if version and output.is_relative_to(source):
+        parser.error("Dated wheel output must be outside the source tree")
     output.mkdir(parents=True, exist_ok=False)
     env = dict(os.environ, PYTHONNOUSERSITE="1", PYTHONUNBUFFERED="1")
     # SHMEM 和 CATLASS 不随 sdist 分发；两次构建使用同一份外部依赖。
@@ -349,9 +413,10 @@ def main():
         source,
         env,
     )
+    build_source = stage_dated_source(source, output / "wheel-source", version) if version else source
     build_options = []
     if args.wheel_build_number is not None:
-        build_options.append(f"--config-setting=--build-option=--build-number={args.wheel_build_number}")
+        build_options.append(f"-C--build-option=--build-number={args.wheel_build_number}")
     run(
         [
             python,
@@ -363,13 +428,13 @@ def main():
             *build_options,
             "--outdir",
             output / "dist",
-            source,
+            build_source,
         ],
         output,
         env,
     )
     wheel = one(output / "dist", "*.whl")
-    info = inspect_wheel(wheel)
+    info = inspect_wheel(wheel, version, args.wheel_build_number, source=source)
     if info.get("dispatch_jit_enabled") is not dispatch_jit:
         raise RuntimeError("Wheel Dispatch mode differs from DEEPEP_DISPATCH_JIT")
     unpacked = output / "sdist"
@@ -389,6 +454,7 @@ def main():
             "wheel",
             "--no-deps",
             "--no-build-isolation",
+            *build_options,
             "--wheel-dir",
             output / "rebuilt",
             rebuild_source,
@@ -397,7 +463,7 @@ def main():
         env,
     )
     rebuilt = one(output / "rebuilt", "*.whl")
-    if inspect_wheel(rebuilt) != info:
+    if inspect_wheel(rebuilt, version, args.wheel_build_number, source=source) != info:
         raise RuntimeError("sdist rebuild has a different capability/build identity")
     with zipfile.ZipFile(wheel) as original, zipfile.ZipFile(rebuilt) as reconstructed:
         original_files = {
@@ -437,6 +503,8 @@ def main():
         "assert pathlib.Path(direct.__file__).resolve().is_relative_to(root); "
         f"assert m.dispatch_jit_enabled is direct.dispatch_jit_enabled is {dispatch_jit!r}; "
     )
+    if version:
+        probe += f"from importlib.metadata import version; assert version('ascend-deepep') == {version!r}; "
     if dispatch_jit:
         probe += "from deep_ep import _jit; _jit.initialize(m,p.parent); "
     probe += "assert not torch.npu.is_initialized(); print('Installed native package verified')"
@@ -527,6 +595,8 @@ def main():
         "npu_tensor_roundtrip_tested": args.ep_roundtrip is not None,
         "ep_communication_tested": args.ep_roundtrip == "native",
     }
+    if version:
+        result["wheel_filename"] = wheel.name
     (output / "validation.json").write_text(json.dumps(result, indent=2) + "\n")
 
 

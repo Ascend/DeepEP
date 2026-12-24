@@ -1,5 +1,4 @@
 # Copyright (c) 2026, Lu Lu
-from datetime import datetime
 import hashlib
 from itertools import product
 import json
@@ -893,24 +892,102 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
                 any("paths" in trigger for trigger in automatic["on"].values() if isinstance(trigger, dict))
             )
 
-    def test_only_nightly_builds_use_a_beijing_date_tag(self):
+    def test_dated_builds_use_the_channel_and_skip_the_first_tag(self):
         command = runner["package_command"]
-        clock = mock.Mock()
-        with mock.patch.dict(command.__globals__, datetime=clock):
-            for env in ({}, {"CI_PR": "48"}):
-                self.assertNotIn("--wheel-build-number", command(ROOT, Path("dist"), env))
-            clock.now.assert_not_called()
-            for utc, day in (("15:59:59", "20261222"), ("16:00:00", "20261223")):
-                clock.now.side_effect = datetime.fromisoformat(f"2026-12-22T{utc}+00:00").astimezone
-                args = command(ROOT, Path("dist"), {"CI_PR": ""})
-                self.assertEqual(args[args.index("--wheel-build-number") + 1], day)
+        for env in ({}, {"CI_PR": "48", "DEEPEP_CI_NIGHTLY_BUILD": "20261224-1"}):
+            args = command(ROOT, Path("dist"), env)
+            self.assertNotIn("--wheel-date", args)
+            self.assertNotIn("--wheel-channel", args)
+            self.assertNotIn("--wheel-build-number", args)
+        for build, tag in (("1", None), ("2", "1"), ("3", "2"), ("13", "12")):
+            for channel in ("nightly", "release"):
+                env = {"CI_PR": "", f"DEEPEP_CI_{channel.upper()}_BUILD": f"20261224-{build}"}
+                kwargs = {} if channel == "nightly" else {"channel": channel}
+                args = command(ROOT, Path("dist"), env, **kwargs)
+                expected = ["--wheel-date", "20261224", "--wheel-channel", channel]
+                if tag is not None:
+                    expected += ["--wheel-build-number", tag]
+                self.assertEqual(args[args.index("--wheel-date") :], expected)
+        with self.assertRaises(KeyError):
+            command(ROOT, Path("dist"), {"CI_PR": ""})
+        with self.assertRaises(KeyError):
+            command(ROOT, Path("dist"), {"CI_PR": "", "DEEPEP_CI_NIGHTLY_BUILD": "20261224-7"}, channel="release")
+
+    def test_release_workflow_builds_only_the_resolved_branch_without_obs(self):
+        workflow = ROOT / ".github/workflows/release-wheel.yml"
+        text = workflow.read_text(encoding="utf-8")
+        release = yaml.load(text, Loader=yaml.BaseLoader)
+        self.assertEqual(set(release["on"]), {"workflow_dispatch"})
+        inputs = release["on"]["workflow_dispatch"]["inputs"]
+        self.assertEqual(set(inputs), {"branch"})
+        self.assertEqual((inputs["branch"]["required"], inputs["branch"]["type"]), ("true", "string"))
+        self.assertEqual(release["permissions"], {"contents": "read"})
+        self.assertNotIn("secrets.", text)
+        self.assertNotIn("DEEPEP_CI_NIGHTLY_BUILD", text)
+        self.assertEqual(release["concurrency"]["group"], "deepep-release-wheel")
+        self.assertEqual(release["concurrency"]["queue"], "max")
+        trusted = "${{ github.workflow_sha }}"
+        source = "${{ needs.prepare.outputs.source_sha }}"
+        self.assertEqual(release["env"], {"CI_TRUSTED_SHA": trusted, "CI_PR": "", "CI_MODE": "default"})
+        jobs = release["jobs"]
+        self.assertEqual(set(jobs), {"prepare", "a5", "verify"})
+        for job in jobs.values():
+            for permission in job.get("permissions", {}).values():
+                self.assertEqual(permission, "read")
+            for step in job["steps"]:
+                if step.get("uses", "").startswith("actions/checkout@"):
+                    checkout = step["with"]
+                    self.assertEqual(checkout["persist-credentials"], "false")
+                    self.assertEqual(checkout["ref"], source if checkout.get("path") == "source" else trusted)
+                self.assertNotIn("inputs.branch", str(step))
+        prepare = jobs["prepare"]
+        self.assertIn("default_branch", prepare["steps"][0]["if"])
+        self.assertIn(".prepareRelease(", prepare["steps"][-1]["with"]["script"])
+        self.assertEqual(prepare["outputs"]["source_sha"], "${{ steps.resolve.outputs.result }}")
+        a5 = jobs["a5"]
+        self.assertEqual(a5["needs"], "prepare")
+        self.assertEqual(a5["runs-on"], MESH_PCIE_RUNNER)
+        self.assertEqual(a5["container"], {"image": MESH_PCIE_IMAGE})
+        trusted_ci, checkout, count, build, diagnostic, logs = a5["steps"]
+        self.assertEqual(trusted_ci["with"]["path"], "trusted-ci")
+        self.assertEqual(checkout["with"]["path"], "source")
+        self.assertIn(".nextReleaseBuild(", count["with"]["script"])
+        self.assertEqual(build["run"], "bash trusted-ci/ci/run_a5_container.sh")
+        self.assertEqual(build["env"]["DEEPEP_CI_WHEEL_CHANNEL"], "release")
+        self.assertEqual(build["env"]["DEEPEP_CI_RELEASE_BUILD"], "${{ steps.release.outputs.result }}")
+        self.assertEqual(diagnostic["env"]["RELEASE_BUILD"], build["env"]["DEEPEP_CI_RELEASE_BUILD"])
+        self.assertIn("-release-", logs["with"]["name"])
+        verify = jobs["verify"]
+        _, download, check, preview, archive = verify["steps"]
+        for step in (check, build):
+            self.assertEqual(step["env"]["CI_HEAD_SHA"], source)
+            self.assertEqual(step["env"]["CI_BASE_SHA"], source)
+        self.assertEqual(download["with"]["name"], logs["with"]["name"].replace("steps.diagnostic", "needs.a5"))
+        self.assertIn(".finalizeRelease(", check["with"]["script"])
+        self.assertEqual(preview["run"], "python3 -I ci/publish_wheel.py --preview-release reports/package")
+        self.assertTrue(archive["uses"].startswith("actions/upload-artifact@"))
+        self.assertEqual(archive["with"]["path"], "reports/package/dist/*.whl")
+        self.assertNotIn("if", archive)
+
+    def test_release_build_uses_trusted_packaging_and_selected_sources(self):
+        source = Path("selected-branch")
+        env = {"CI_PR": "", "DEEPEP_CI_RELEASE_BUILD": "20261224-2"}
+        command = runner["package_command"]
+        args = command(source, Path("dist"), env, channel="release")
+        self.assertEqual(args[1], ROOT / "scripts/validate_package.py")
+        self.assertEqual(args[args.index("--source") + 1], source)
+        self.assertEqual(args[-2:], ["--wheel-build-number", "1"])
+        for other in ({"CI_PR": "9"}, {"CI_PR": "", "DEEPEP_CI_NIGHTLY_BUILD": "20261224-1"}):
+            args = command(source, Path("dist"), other)
+            self.assertEqual(args[1], source / "scripts/validate_package.py")
+            self.assertNotIn("--source", args)
 
     def test_daily_workflow_runs_default_suite_without_a_pod_runner(self):
         workflow = ROOT / ".github/workflows/Nightly-CI-v1.0.0_dev-pipeline_deepep.yml"
         daily = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(daily["name"], "DeepEP Nightly CI")
         self.assertEqual(set(daily["on"]), {"schedule", "workflow_dispatch"})
-        self.assertEqual(daily["on"]["schedule"], [{"cron": "0 22 * * *"}])
+        self.assertEqual(daily["on"]["schedule"], [{"cron": "5 22 * * *"}])
         self.assertEqual(
             daily["concurrency"], {"group": "deepep-daily-default", "queue": "max", "cancel-in-progress": "false"}
         )
@@ -933,17 +1010,28 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(a5["needs"], "prepare")
         self.assertEqual(a5["runs-on"], MESH_PCIE_RUNNER)
         self.assertEqual(a5["container"], {"image": MESH_PCIE_IMAGE})
-        trusted, source, build, upload = a5["steps"]
+        self.assertEqual(a5["permissions"], {"contents": "read", "actions": "read"})
+        trusted, source, nightly, build, diagnostic, upload = a5["steps"]
         self.assertEqual(trusted["with"]["path"], "trusted-ci")
         self.assertEqual(source["with"]["path"], "source")
         self.assertEqual(source["with"]["ref"], "${{ github.sha }}")
         self.assertNotIn("repository", source["with"])
+        self.assertEqual(nightly["id"], "nightly")
+        self.assertEqual(nightly["with"]["result-encoding"], "string")
+        self.assertIn("require('./trusted-ci/ci/github.cjs').nextNightlyBuild(", nightly["with"]["script"])
+        stamp = "${{ steps.nightly.outputs.result }}"
+        self.assertEqual(diagnostic["id"], "diagnostic")
+        self.assertEqual(diagnostic["if"], "always()")
+        self.assertEqual(diagnostic["env"]["NIGHTLY_BUILD"], stamp)
+        self.assertEqual(a5["outputs"]["build"], "${{ steps.diagnostic.outputs.build }}")
+        self.assertEqual(build["env"]["DEEPEP_CI_NIGHTLY_BUILD"], stamp)
         self.assertEqual(build["run"], "bash trusted-ci/ci/run_a5_container.sh")
         self.assertEqual(
             build["env"]["DEEPEP_CI_DAILY_CANN"],
             "${{ github.event_name == 'schedule' || inputs.daily_cann }}",
         )
-        self.assertEqual(upload["with"]["name"], "deepep-${{ github.run_id }}-${{ github.run_attempt }}-default")
+        report = "deepep-${{ github.run_id }}-${{ github.run_attempt }}-default-"
+        self.assertEqual(upload["with"]["name"], report + a5["outputs"]["build"])
         self.assertEqual(upload["if"], "always()")
         self.assertIn("${{ env.REPORTS }}/*.log", upload["with"]["path"].splitlines())
         self.assertIn("/default/**/*.json", upload["with"]["path"])
@@ -953,7 +1041,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(summary["if"], "always() && needs.prepare.result == 'success'")
         self.assertEqual(summary["runs-on"], "ubuntu-24.04")
         download, validate, archive, obs, publish = summary["steps"][1:]
-        self.assertEqual(download["with"], {"name": upload["with"]["name"], "path": "reports"})
+        self.assertEqual(download["with"], {"name": report + "${{ needs.a5.outputs.build }}", "path": "reports"})
         self.assertEqual(validate["env"]["CI_A5_RESULT"], "${{ needs.a5.result }}")
         self.assertEqual(validate["env"]["CI_DOWNLOAD_RESULT"], "${{ steps.reports.outcome }}")
         self.assertIn("require('./ci/github.cjs').finalizeDaily(", validate["with"]["script"])
@@ -966,7 +1054,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertIn("github.repository == 'Ascend/DeepEP'", obs["if"])
         self.assertIn("github.event_name == 'schedule' || inputs.daily_cann", obs["if"])
         self.assertEqual(publish["if"], "steps.obs.outputs.enabled == 'true'")
-        self.assertIn(" -I ci/publish_wheel.py", publish["run"])
+        self.assertEqual(publish["run"], '"$RUNNER_TEMP/obs/bin/python" -I ci/publish_wheel.py')
         for flag, prefix in (("STAGING", "CI_ARTIFACTS_STAGING"), ("NIGHTLY", "CI_ARTIFACTS_PACKAGES")):
             for key in ("AK", "SK"):
                 secret = f"secrets.{prefix}_{key}"
@@ -975,12 +1063,12 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(
             publish["env"]["STAGING_DEST"],
             "${{ vars.CI_ARTIFACTS_STAGING_DEST || "
-            "'obs://ascend-ci-artifacts-staging/pypi/packages/ascend/repos/pypi/nightly/deepep/' }}",
+            "'obs://ascend-ci-artifacts-staging/pypi/packages/ascend/repos/pypi/nightly/ascend-deepep/' }}",
         )
         self.assertEqual(
             publish["env"]["NIGHTLY_DEST"],
             "${{ vars.NIGHTLY_OBS_DEST || "
-            "'obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/ascend-deepep/latest/' }}",
+            "'obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/ascend-deepep/' }}",
         )
         self.assertNotIn("secrets.", str([jobs["prepare"], a5, summary["steps"][:4]]))
         for job in jobs.values():
@@ -989,6 +1077,22 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
                     self.assertEqual(step["with"]["persist-credentials"], "false")
                     if step is not source:
                         self.assertEqual(step["with"]["ref"], "${{ github.workflow_sha }}")
+
+    def test_nightly_counts_only_wheels_from_this_attempt(self):
+        workflow = ROOT / ".github/workflows/Nightly-CI-v1.0.0_dev-pipeline_deepep.yml"
+        steps = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)["jobs"]["a5"]["steps"]
+        script = next(step for step in steps if step.get("id") == "diagnostic")["run"]
+        with tempfile.TemporaryDirectory() as location:
+            output = Path(location) / "outputs"
+            env = dict(os.environ, GITHUB_RUN_ID="42", GITHUB_RUN_ATTEMPT="2", NIGHTLY_BUILD="20280229-1")
+            env["GITHUB_OUTPUT"] = str(output)
+            for attempt, expected in (("1", "no-wheel"), ("2", "20280229-1")):
+                directory = Path(location) / f"deepep-42-{attempt}/package/dist"
+                directory.mkdir(parents=True)
+                (directory / "test.whl").touch()
+                output.write_text("")
+                subprocess.run(["sh", "-ec", script], cwd=location, env=env, check=True)
+                self.assertEqual(output.read_text().strip(), f"build={expected}")
 
     def test_nightly_obs_skips_only_when_all_four_secrets_are_absent(self):
         workflow = ROOT / ".github/workflows/Nightly-CI-v1.0.0_dev-pipeline_deepep.yml"

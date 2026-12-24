@@ -157,6 +157,10 @@ async function validateArtifacts(root, report) {
   for await (const chunk of fs.createReadStream(`${directory}/${wheels[0]}`)) hash.update(chunk);
   if (hash.digest('hex') !== report.wheel_sha256) throw new Error('Archived wheel checksum mismatch');
   const validation = readReport(`${root}/package/validation.json`);
+  // Dated builds record the filename. Changing the build tag alone leaves the checksum unchanged.
+  if (report.pr === '' && validation.wheel_filename !== wheels[0]) {
+    throw new Error('Archived wheel filename mismatch');
+  }
   if (validation.wheel_sha256 !== report.wheel_sha256 ||
       validation.build_info?.source_sha256 !== report.source_sha256 || validation.runtime_ranks !== 0 ||
       validation.build_info?.megamoe?.enabled !== (report.mode !== 'auto')) {
@@ -242,22 +246,64 @@ async function prepare({ github, context, core, env }) {
   core.setOutput('base_ref', pr.base.ref);
 }
 
-function requireDailyMode(env) {
-  if (env.CI_MODE !== 'default') throw new Error('DeepEP Nightly CI runs only the default suite');
+function requireDefaultSuite(env) {
+  if (env.CI_MODE !== 'default') throw new Error('Wheel builds run only the default suite');
 }
 
 async function prepareDaily({ github, context, env }) {
-  requireDailyMode(env);
+  requireDefaultSuite(env);
+  await requireDefaultWorkflow({ github, context, env });
+}
+
+async function requireDefaultWorkflow({ github, context, env }) {
   // Scheduled runs have no manual requester. Keep the access check for manual runs and reruns.
   if (context.eventName !== 'schedule' || env.GITHUB_RUN_ATTEMPT !== '1') {
     const actor = env.CI_TRIGGERING_ACTOR || context.actor;
     await requireTriggerAccess(github, context.repo, actor, 'write');
   }
   const { data: repo } = await github.rest.repos.get(context.repo);
-  if (context.ref !== `refs/heads/${repo.default_branch}`) throw new Error('Run DeepEP Nightly CI on the default branch');
+  if (context.ref !== `refs/heads/${repo.default_branch}`) throw new Error('Run the workflow on the default branch');
   if (!/^[0-9a-f]{40}$/.test(context.sha) || context.sha !== env.CI_TRUSTED_SHA) {
     throw new Error('Default branch source must match the workflow revision');
   }
+}
+
+async function prepareRelease({ github, context, env }) {
+  if (context.eventName !== 'workflow_dispatch') throw new Error('Release wheel builds require manual dispatch');
+  requireDefaultSuite(env);
+  await requireDefaultWorkflow({ github, context, env });
+  const branch = context.payload.inputs?.branch;
+  if (typeof branch !== 'string' || !branch || branch.trim() !== branch || branch.startsWith('refs/')) {
+    throw new Error('Enter a branch name without the refs/heads/ prefix');
+  }
+  // Resolve once in this repository. A renamed branch can redirect to a different name.
+  const { data } = await github.rest.repos.getBranch({ ...context.repo, branch });
+  if (data.name !== branch || !/^[0-9a-f]{40}$/.test(data.commit?.sha)) {
+    throw new Error('Expected the exact target branch and its commit SHA');
+  }
+  return data.commit.sha;
+}
+
+// Each workflow serializes its own builds. Count only diagnostics from the same channel.
+async function nextWheelBuild({ github, context, now = new Date() }, channel) {
+  const day = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(now).replaceAll('-', '');
+  const repo = context.payload.repository;
+  if (!repo?.id || !repo.default_branch) throw new Error('Missing repository identity');
+  const pages = github.paginate.iterator(github.rest.actions.listArtifactsForRepo, {
+    ...context.repo, per_page: 100,
+  });
+  let highest = 0;
+  for await (const { data } of pages) {
+    for (const { name, workflow_run: run } of data) {
+      if (run?.head_repository_id !== repo.id || run.head_branch !== repo.default_branch) continue;
+      const match = /^deepep-(\d+)-\d+-(default|release)-(\d{8})-([1-9]\d*)$/.exec(name);
+      if (match && match[1] === String(run.id) && match[2] === channel && match[3] === day) {
+        highest = Math.max(highest, Number(match[4]));
+      }
+    }
+  }
+  if (!Number.isSafeInteger(highest + 1)) throw new Error('Invalid wheel build number');
+  return `${day}-${highest + 1}`;
 }
 
 function stageResults(mode, report, verified, invalid) {
@@ -361,11 +407,18 @@ async function finalize({ github, context, core, env }) {
 }
 
 async function finalizeDaily({ core, env }) {
-  requireDailyMode(env);
+  requireDefaultSuite(env);
   await summarizeRun({ core, env, title: 'DeepEP Nightly CI' });
 }
 
+async function finalizeRelease({ core, env }) {
+  requireDefaultSuite(env);
+  await summarizeRun({ core, env, title: `DeepEP Release Wheel · ${env.CI_HEAD_SHA}` });
+}
+
 module.exports = {
-  markPending, dispatchFromComment, prepare, finalize, prepareDaily, finalizeDaily,
+  markPending, dispatchFromComment, prepare, finalize, prepareDaily, finalizeDaily, prepareRelease, finalizeRelease,
+  nextNightlyBuild: args => nextWheelBuild(args, 'default'),
+  nextReleaseBuild: args => nextWheelBuild(args, 'release'),
   request, validateReport, validateArtifacts, expectedStages,
 };
