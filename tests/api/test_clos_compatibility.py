@@ -1236,10 +1236,15 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
         from contextlib import nullcontext
         from pathlib import Path
         from deep_ep.backends.direct import elastic
+        import os
         sys.path.insert(0, 'benchmarks/clos')
         import bench_v2_bandwidth as bench
         log = []
-        torch.distributed = sys.modules['torch.distributed'] = SimpleNamespace(barrier=lambda: None)
+        # Even an inherited diagnostic setting must not change profiler kernel names.
+        key = "DEEPEP_CLOS_DISPATCH_DEVICE_TIMING"
+        os.environ[key] = "1"
+        torch.distributed = sys.modules['torch.distributed'] = SimpleNamespace(
+            barrier=lambda: None, get_world_size=lambda: 1, all_gather_object=lambda dest, data: dest.__setitem__(0, data))
         torch.npu = SimpleNamespace(synchronize=lambda: None, Event=lambda **kw: SimpleNamespace(
             record=lambda: log.append('timer'), synchronize=lambda: None, elapsed_time=lambda end: .01))
         elastic._current_npu_stream = lambda: 'compute'
@@ -1269,6 +1274,7 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
             return dict(sampling={})
         bench.parse_profile_collective = parse
         def launch(op):
+            assert os.environ[key] == '0'
             native.options = metadata_options.get(op)
             native.whole_channel = int(paths.get(op) is True)
             log.append(op)
@@ -1293,7 +1299,8 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
             args.api, args.num_aiv, args.dtype = api, 8, dtype
             args.permute_aiv = args.unpermute_aiv = 64
             log.clear()
-            samples = bench.measure_operators(args,buffer,ops,lambda x:x,None,0,0,Path('.'),8)
+            samples, diagnostics = bench.measure_operators(args,buffer,ops,lambda x:x,None,0,0,Path('.'),8)
+            assert diagnostics["status"] == "unavailable" and os.environ[key] == "1"
             for op in ops:
                 assert samples[op]['whole_channel'] is paths.get(op)
             assert samples['dispatch']['metadata_pack_storage'] == storage

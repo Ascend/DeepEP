@@ -347,7 +347,7 @@ def worker(args):
             combine_unweighted=lambda: combine(False),
             combine_weighted=lambda: combine(True),
         )
-        operators = shared.measure_operators(
+        operators, diagnostics = shared.measure_operators(
             args, buffer, functions, wait, counts, rank, device, destination, idx.element_size()
         )
         if library_identity(shared.loaded_identity()) != library_identity(identity):
@@ -367,6 +367,7 @@ def worker(args):
                 route_counts=counts,
                 identity=identity,
                 operators=operators,
+                dispatch_diagnostics=diagnostics,
                 input_routes=file_identity(destination / "input_routes.json"),
                 config={
                     k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items() if not k.startswith("_")

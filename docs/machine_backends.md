@@ -397,6 +397,24 @@ Top-K 路由独立计算，跳过 `-1`。展开时先模拟每个 Rank 的 Unper
 再按 Rank 升序累加。检查完成后恢复输入，`precision.json` 通过
 `combine_distinct_contributors` 记录该项检查。
 
+V1 和 V2 带宽脚本在每个配置的五个算子完成 profiler 和调用流计时后，单独对 Fresh Dispatch、
+Cached Dispatch、带权 Cached Dispatch 各采样 5 次。命令不变。正常采样关闭设备计时，
+诊断阶段沿用原有输入、每轮同步和 L2 刷新设置。诊断会引入额外同步，样本不计入 `summary.csv` 和带宽。
+
+- 在输出目录查看 `dispatch_diagnostics.csv` 或 `report.json` 的 `dispatch_diagnostics`。
+  每个算子按所有 Rank × 5 次 × Dispatch AIV 数汇总，包含未参与某项工作的核的零值。
+  `mean`、`p95`（升序取第 ⌈0.95 × 样本数⌉ 项）、`max` 分别给出均值、95 分位和最大值。
+  `max_rank` 和 `max_aiv` 从 0 开始，`max_sample` 从 1 开始。`wqes`、`metadata_wqes`
+  等计数另有 `mean_per_rank_sum`，先在每个 Rank 内跨核求和，再对 Rank 和采样轮次取平均。
+- `begin_us` 包含清理完成标记和同步。`list_us`、`topk_us`、`wqe_build_us` 和
+  `credit_blocked_us` 分别记录索引列表处理、Top-K 处理、WQE 构建和等待发送额度的累计时间。
+  `wait_incoming_us` 含本地核同步，`quiet_us` 和 `sync_us` 分别是随后执行的 Quiet 和全局同步。
+  `work_us` 从该核入口计到写出诊断数据前。各项可能重叠，不能直接相加或用来重新计算带宽。
+- 每个 Rank 的 `dispatch_diagnostics.json` 保存字段名、每微秒周期数和逐次分核原始数据，
+  多机运行时收集到节点 0。`whole_channel` 取设备记录，便于用同一套脚本比较整通道优化前后的 wheel。
+  缺少所需计时接口的 wheel 会标记为 `unavailable`。`--report-only` 可以重汇总已有诊断，
+  无法补采旧结果中缺少的数据。
+
 两版带宽测试在计时结束后读取三种 Dispatch 的下发配置。每个算子的 `measurement.json`
 和 `summary.csv` 用 `whole_channel` 记录是否按整个通道调度 payload。`clos_sender_pipeline_version`
 从版本 7 起，所有 peer Dispatch 的该字段均应为 `true`。对比旧版本时，版本 5 的 FP8 和版本 5、6

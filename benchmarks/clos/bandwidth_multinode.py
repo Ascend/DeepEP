@@ -228,6 +228,8 @@ def collection_manifest(case_path, ranks):
             rank_dir / name
             for name in ("process.json", "precision.json", "result.json", "input_routes.json", "exit.json")
         )
+        if record.get("dispatch_diagnostics", {}).get("status") == "captured":
+            paths.add(rank_dir / "dispatch_diagnostics.json")
         for op, data in record["operators"].items():
             paths.add(rank_dir / op / "measurement.json")
             for artifact in data["profile"]["artifacts"]:

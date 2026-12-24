@@ -2,8 +2,8 @@
 
 python benchmarks/clos/bench_v2_bandwidth.py --output ./bandwidth_results
 
-Each dtype/expand/AIV configuration gets a fresh torchrun group. No kernel or
-public API instrumentation is installed. Precision is checked before profiling.
+Each dtype/expand/AIV configuration gets a fresh torchrun group. Precision is
+checked before profiling. Separate Dispatch diagnostics run after all bandwidth samples.
 Both APIs use the default library scheduling policy; this entrypoint exposes
 workload options, not manual scheduling knobs.
 Defaults cover BF16/FP8, both expansion modes, 32 communication/Notify AIVs
@@ -26,6 +26,7 @@ import sys
 import time
 import traceback
 
+import dispatch_diagnostics
 from stage_metrics import L2CacheFlush, L2_CACHE_FLUSH_BYTES, ProfileSamples, PROFILE_GUARD_ITERS
 
 from route_workloads import (
@@ -405,11 +406,13 @@ def parse_profile_collective(dist, error_path, *args, **kwargs):
     return profile
 
 
+@dispatch_diagnostics.device_timing(False)
 def measure_operators(args, buffer, functions, wait, counts, rank, device, destination, idx_bytes):
     """Use identical profiler, warmup, and caller-stream sampling for both APIs."""
     import torch
     import torch.distributed as dist
     import profiling
+    from deep_ep.backends.direct._native import load_native_module
     from deep_ep.backends.direct.elastic import stream_barrier
 
     expanded = bool(args.expand[0])
@@ -488,9 +491,7 @@ def measure_operators(args, buffer, functions, wait, counts, rank, device, desti
         whole_channel = None
         channel_metadata = False
         metadata_pack_storage = None
-        if op in ("dispatch", "cached-dispatch", "cached-dispatch-weighted"):
-            from deep_ep.backends.direct._native import load_native_module
-
+        if op in dispatch_diagnostics.OPS:
             native = load_native_module()
             # Older wheels report an experiment setting, even for a tiled launch.
             pipeline_version = getattr(native, "clos_sender_pipeline_version", 0)
@@ -529,7 +530,10 @@ def measure_operators(args, buffer, functions, wait, counts, rank, device, desti
         )
         write_json(destination / op / "measurement.json", operators[op])
     dist.barrier()
-    return operators
+    diagnostics = dispatch_diagnostics.capture(
+        load_native_module(), dist, functions, wait, before_iteration, torch.npu.synchronize, destination
+    )
+    return operators, diagnostics
 
 
 def configure_local_cores(args, buffer):
@@ -785,7 +789,7 @@ def worker(args):
             combine_unweighted=lambda: combine(False),
             combine_weighted=lambda: combine(True),
         )
-        operators = measure_operators(
+        operators, diagnostics = measure_operators(
             args, buffer, functions, wait, counts, rank, device, destination, idx.element_size()
         )
         if library_identity(loaded_identity()) != library_identity(identity):
@@ -802,6 +806,7 @@ def worker(args):
                 route_counts=counts,
                 identity=identity,
                 operators=operators,
+                dispatch_diagnostics=diagnostics,
                 input_routes=file_identity(destination / "input_routes.json"),
                 config={
                     k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items() if not k.startswith("_")
@@ -858,6 +863,10 @@ def report(root):
         raise ValueError("the complete report is in the node0 output directory")
     rows, raw_samples, kernels, artifacts, completed = [], [], [], [], []
     workloads, policies, effective_configs = {}, {}, {}
+    diagnostics = []
+    diagnostic_samples = plan.get("dispatch_diagnostic_samples")
+    if diagnostic_samples is not None and diagnostic_samples != dispatch_diagnostics.SAMPLES:
+        raise ValueError("unexpected Dispatch diagnostic sample count")
     expected_route_hash = None
     for case in plan["cases"]:
         path = root / case["name"]
@@ -1077,7 +1086,13 @@ def report(root):
             )
             for r in summarize(records)
         )
+        if diagnostic_samples is not None:
+            diagnostics.extend(
+                dispatch_diagnostics.summarize(case, records, lambda rank: rank_directory(path, rank, plan))
+            )
         completed.append(case["name"])
+    if diagnostics:
+        write_csv(root / "dispatch_diagnostics.csv", diagnostics)
     write_csv(root / "summary.csv", rows)
     write_csv(root / "samples.csv", raw_samples)
     write_csv(root / "kernels.csv", kernels)
@@ -1095,6 +1110,7 @@ def report(root):
             l2_flush_bytes=L2_CACHE_FLUSH_BYTES if plan["arguments"].get("flush_l2_cache", False) else 0,
             combine_bias=plan["arguments"].get("combine_bias", "two"),
             summary=rows,
+            dispatch_diagnostics=diagnostics,
             route_statistics=workloads,
             resolved_udma_policies=policies,
             effective_udma_configs=effective_configs,
@@ -1156,6 +1172,25 @@ def report(root):
             )
     if policies:
         print_auto_summary(rows, plan["arguments"]["ep_size"], policies, api)
+    if diagnostics:
+        print(f"DISPATCH_DIAGNOSTICS {root / 'dispatch_diagnostics.csv'} (separate from bandwidth)")
+        for row in diagnostics:
+            if row.get("metric") in (
+                "begin_us",
+                "list_us",
+                "topk_us",
+                "wqe_build_us",
+                "credit_blocked_us",
+                "wait_incoming_us",
+                "quiet_us",
+                "sync_us",
+                "work_us",
+            ):
+                print(
+                    f"{row['case']} / {row['op']} / {row['metric']} mean={row['mean']:.3f} "
+                    f"p95={row['p95']:.3f} max={row['max']:.3f} "
+                    f"rank={row['max_rank']} AIV={row['max_aiv']} sample={row['max_sample']}"
+                )
     print(f"REPORT_PASSED {root / 'report.json'}")
 
 
@@ -1287,6 +1322,7 @@ def launch(args, *, entrypoint=None):
     plan = dict(
         format_version=2,
         operators=BANDWIDTH_OPERATORS,
+        dispatch_diagnostic_samples=dispatch_diagnostics.SAMPLES,
         api=api,
         cases=cases,
         arguments={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
@@ -1297,6 +1333,7 @@ def launch(args, *, entrypoint=None):
     plan["source_identity"] = content_identity(plan["identity"], REPO)
     write_json(args.output / "plan.json", plan)
     environment = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    environment.pop("DEEPEP_CLOS_DISPATCH_DEVICE_TIMING", None)
     peer = None
     try:
         if args.nnodes > 1:

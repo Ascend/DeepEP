@@ -1,0 +1,225 @@
+"""Per-AIV Dispatch diagnostics, isolated from the ordinary bandwidth measurements."""
+
+from array import array
+from contextlib import contextmanager
+import json
+import math
+import os
+
+from stage_metrics import file_identity
+
+
+SAMPLES = 5
+OPS = ("dispatch", "cached-dispatch", "cached-dispatch-weighted")
+RAW_FILE = "dispatch_diagnostics.json"
+_ENV = "DEEPEP_CLOS_DISPATCH_DEVICE_TIMING"
+# Device marks are offsets from the same AIV's entry. Never subtract across AIVs or ranks.
+_INTERVALS = {
+    "begin_us": ("init_done", "begin_done"),
+    "wait_incoming_us": ("incoming_begin", "incoming_done"),
+    "quiet_us": ("incoming_done", "quiet_done"),
+    "sync_us": ("quiet_done", "sync_done"),
+}
+_CYCLES = {
+    "work_us": "work_done",
+    "list_us": "list_cycles",
+    "topk_us": "topk_cycles",
+    "wqe_build_us": "wqe_build_cycles",
+    "credit_blocked_us": "credit_blocked_cycles",
+    "wqe_submit_us": "wqe_submit_cycles",
+    "descriptor_us": "descriptor_cycles",
+    "self_us": "self_cycles",
+    "final_quiet_us": "final_quiet_cycles",
+}
+_COUNTERS = (
+    "list_windows",
+    "put_rows_calls",
+    "wqes",
+    "metadata_wqes",
+    "flushes",
+    "short_flushes",
+    "metadata_flushes",
+    "credit_blocked",
+    "final_quiet_calls",
+)
+_REQUIRED = {
+    "version",
+    "rank",
+    "core",
+    "cached",
+    "whole_channel",
+    *_CYCLES.values(),
+    *_COUNTERS,
+    *(key for pair in _INTERVALS.values() for key in pair),
+}
+
+
+@contextmanager
+def device_timing(enabled):
+    previous = os.environ.get(_ENV)
+    os.environ[_ENV] = "1" if enabled else "0"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(_ENV, None)
+        else:
+            os.environ[_ENV] = previous
+
+
+def _gather(dist, value):
+    result = [None] * dist.get_world_size()
+    dist.all_gather_object(result, value)
+    return result
+
+
+def capture(native, dist, functions, wait, before_iteration, synchronize, destination):
+    """Run only after all five operators have finished profiler and caller timing."""
+    version = getattr(native, "dispatch_device_timing_version", None)
+    fields = list(getattr(native, "dispatch_device_timing_fields", ()))
+    rate = getattr(native, "dispatch_device_timing_cycles_per_us", 0)
+    take = getattr(native, "take_dispatch_device_timing", None)
+    # All ranks must make the same decision before entering any extra collectives.
+    capabilities = _gather(dist, (version, fields, rate, callable(take)))
+    if any(peer != capabilities[0] for peer in capabilities):
+        raise RuntimeError("inconsistent Dispatch timing support across ranks")
+    if not callable(take) or version is None or not _REQUIRED.issubset(fields):
+        return dict(status="unavailable", reason="wheel lacks Dispatch device timing fields or reader")
+    if len(set(fields)) != len(fields) or not math.isfinite(rate) or rate <= 0:
+        raise ValueError("invalid Dispatch timing schema")
+
+    # Keep only small trace tensors alive, never a full batch of Dispatch results.
+    # The thread-local native slot is replaced on the next Dispatch.
+    traces = {op: [] for op in OPS}
+    with device_timing(True):
+        for op in OPS:
+            for _ in range(SAMPLES):
+                before_iteration()
+                result = wait(functions[op]())
+                synchronize()
+                traces[op].append(take())
+                del result
+
+    # Finish all launches before copying data to the host. Report missing traces and
+    # disk errors collectively, so a single failed writer cannot strand peers in destroy().
+    error = None
+    try:
+        result = _save(traces, version, fields, rate, destination)
+    except Exception as exc:
+        error = str(exc) or type(exc).__name__
+    errors = [f"rank {i}: {e}" for i, e in enumerate(_gather(dist, error)) if e]
+    if errors:
+        raise RuntimeError("Dispatch diagnostics failed on " + "; ".join(errors))
+    return result
+
+
+def _save(traces, version, fields, rate, destination):
+    data = dict(version=version, fields=fields, cycles_per_us=rate, samples={})
+    for op, tensors in traces.items():
+        if any(t is None for t in tensors):
+            raise RuntimeError(f"missing Dispatch device trace for {op}")
+        # The device stores 64 int64 slots per core, including reserved padding.
+        data["samples"][op] = [t.cpu()[:, : len(fields)].tolist() for t in tensors]
+    path = destination / RAW_FILE
+    path.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+    return dict(status="captured", artifact=file_identity(path))
+
+
+def _decode(row, fields, version, rate, op, rank, core):
+    if len(row) != len(fields) or any(type(v) is not int or v < 0 for v in row):
+        raise ValueError("invalid Dispatch timing row")
+    values = dict(zip(fields, row))
+    if (values["version"], values["rank"], values["core"], values["cached"]) != (
+        version,
+        rank,
+        core,
+        int(op != "dispatch"),
+    ):
+        raise ValueError(f"Dispatch trace identity mismatch for {op} rank {rank} AIV {core}")
+    if values["whole_channel"] not in (0, 1) or not (
+        values["init_done"]
+        <= values["begin_done"]
+        <= values["incoming_begin"]
+        <= values["incoming_done"]
+        <= values["quiet_done"]
+        <= values["sync_done"]
+        <= values["work_done"]
+        and values["work_done"] > 0
+    ):
+        raise ValueError(f"invalid Dispatch trace marks for {op} rank {rank} AIV {core}")
+    metrics = {k: (values[end] - values[start]) / rate for k, (start, end) in _INTERVALS.items()}
+    metrics.update({k: values[field] / rate for k, field in _CYCLES.items()})
+    metrics.update({k: values[k] for k in _COUNTERS})
+    return bool(values["whole_channel"]), metrics
+
+
+def summarize(case, records, rank_dir):
+    """Pool the five samples from every rank and AIV. Only counters are additive."""
+    name, aiv = case["name"], case["aiv"]
+    statuses = {r["dispatch_diagnostics"]["status"] for r in records}
+    if statuses == {"unavailable"}:
+        reason = records[0]["dispatch_diagnostics"]["reason"]
+        print(f"DISPATCH_DIAGNOSTICS_UNAVAILABLE {name} {reason}")
+        return [dict(case=name, status="unavailable", reason=reason)]
+    if statuses != {"captured"}:
+        raise ValueError(f"{name}: incomplete Dispatch diagnostics")
+
+    # Process one rank at a time. EP512 x 64 AIVs x 15 calls is nearly half a million rows.
+    columns = {op: {k: array("d") for k in (*_INTERVALS, *_CYCLES, *_COUNTERS)} for op in OPS}
+    paths = {}
+    schema = None
+    for rank, record in enumerate(records):
+        if record["rank"] != rank:
+            raise ValueError("Dispatch diagnostics require rank-ordered records")
+        path = rank_dir(rank) / RAW_FILE
+        expected = record["dispatch_diagnostics"]["artifact"]
+        actual = file_identity(path)
+        if any(actual[k] != expected[k] for k in ("size", "sha256")):
+            raise ValueError(f"Dispatch diagnostic artifact changed: {path}")
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        fields, rate, version = raw["fields"], raw["cycles_per_us"], raw["version"]
+        if schema is None:
+            schema = fields, rate, version
+        if schema != (fields, rate, version) or set(raw["samples"]) != set(OPS) or not _REQUIRED.issubset(fields):
+            raise ValueError(f"Dispatch diagnostic schema or operators changed: {path}")
+        for op, samples in raw["samples"].items():
+            if len(samples) != SAMPLES or any(len(rows) != aiv for rows in samples):
+                raise ValueError(f"{path}: expected {SAMPLES} {op} samples with {aiv} AIVs")
+            # Pre-v5 host launch metadata reported a setting. The device recorded the actual path.
+            selected = record["operators"][op].get("whole_channel")
+            for rows in samples:
+                for core, row in enumerate(rows):
+                    whole, metrics = _decode(row, fields, version, rate, op, rank, core)
+                    if paths.setdefault(op, whole) != whole or (selected is not None and selected != whole):
+                        raise ValueError(f"{path}: inconsistent {op} whole_channel")
+                    for key, value in metrics.items():
+                        columns[op][key].append(value)
+
+    summary = []
+    for op, metrics in columns.items():
+        for key, data in metrics.items():
+            n = len(data)
+            peak = max(data)
+            # Insertion order is rank, sample, core. Keep the first location on ties.
+            launch, core = divmod(data.index(peak), aiv)
+            rank, sample = divmod(launch, SAMPLES)
+            total = math.fsum(data)
+            summary.append(
+                dict(
+                    case=name,
+                    status="captured",
+                    op=op,
+                    whole_channel=paths[op],
+                    metric=key,
+                    samples_per_rank=SAMPLES,
+                    observations=n,
+                    mean=total / n,
+                    p95=sorted(data)[math.ceil(n * 0.95) - 1],
+                    max=peak,
+                    max_rank=rank,
+                    max_aiv=core,
+                    max_sample=sample + 1,
+                    mean_per_rank_sum=total / (len(records) * SAMPLES) if key in _COUNTERS else None,
+                )
+            )
+    return summary
