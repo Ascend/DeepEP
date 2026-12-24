@@ -114,10 +114,10 @@ void LaunchDispatchKernel(
     torch::Tensor is_token_in_rank, const c10::optional<torch::Tensor>& num_tokens_per_expert, torch::Tensor recv_x,
     const c10::optional<torch::Tensor>& recv_x_scales, const c10::optional<torch::Tensor>& recv_topk_idx,
     const c10::optional<torch::Tensor>& recv_topk_weights, torch::Tensor rank_prefix_matrix,
-    torch::Tensor channel_prefix_matrix, torch::Tensor recv_channel_prefix_matrix, torch::Tensor recv_src_idx,
-    torch::Tensor send_head, const c10::optional<torch::Tensor>& dispatch_plan,
-    const ascend_deepep::DispatchTilingData& tiling, void* symmetric_buffer, uint64_t ffts_addr, bool use_udma,
-    ascend_deepep::trace::KernelTrace* trace_sink)
+    torch::Tensor channel_prefix_matrix, torch::Tensor recv_channel_prefix_matrix,
+    const c10::optional<torch::Tensor>& recv_src_idx, torch::Tensor send_head,
+    const c10::optional<torch::Tensor>& dispatch_plan, const ascend_deepep::DispatchTilingData& tiling,
+    void* symmetric_buffer, uint64_t ffts_addr, bool use_udma, ascend_deepep::trace::KernelTrace* trace_sink)
 {
     TORCH_CHECK(symmetric_buffer != nullptr, "symmetric_buffer must not be null");
 
@@ -134,7 +134,7 @@ void LaunchDispatchKernel(
                     OptionalTensorPtr(recv_x_scales), OptionalTensorPtr(recv_topk_idx),
                     OptionalTensorPtr(recv_topk_weights), BytePtr(rank_prefix_matrix.data_ptr()),
                     BytePtr(channel_prefix_matrix.data_ptr()), BytePtr(recv_channel_prefix_matrix.data_ptr()),
-                    BytePtr(recv_src_idx.data_ptr()), BytePtr(send_head.data_ptr()), OptionalTensorPtr(dispatch_plan),
+                    OptionalTensorPtr(recv_src_idx), BytePtr(send_head.data_ptr()), OptionalTensorPtr(dispatch_plan),
                     reinterpret_cast<uint8_t*>(&td), ffts_addr);
             },
             x.size(0), recv_x.size(0));
@@ -146,15 +146,15 @@ void LaunchDispatchKernel(
             BytePtr(recv_x.data_ptr()), OptionalTensorPtr(recv_x_scales), OptionalTensorPtr(recv_topk_idx),
             OptionalTensorPtr(recv_topk_weights), BytePtr(rank_prefix_matrix.data_ptr()),
             BytePtr(channel_prefix_matrix.data_ptr()), BytePtr(recv_channel_prefix_matrix.data_ptr()),
-            BytePtr(recv_src_idx.data_ptr()), BytePtr(send_head.data_ptr()),
+            OptionalTensorPtr(recv_src_idx), BytePtr(send_head.data_ptr()),
             reinterpret_cast<uint8_t*>(const_cast<ascend_deepep::DispatchTilingData*>(&tiling)), ffts_addr);
     }
 }
 
 void LaunchCombineKernel(torch::Tensor x, const c10::optional<torch::Tensor>& topk_weights,
                          const c10::optional<torch::Tensor>& bias_0, const c10::optional<torch::Tensor>& bias_1,
-                         torch::Tensor src_idx, torch::Tensor rank_prefix_matrix, torch::Tensor channel_prefix_matrix,
-                         torch::Tensor send_head, torch::Tensor recv_x,
+                         const c10::optional<torch::Tensor>& src_idx, torch::Tensor rank_prefix_matrix,
+                         torch::Tensor channel_prefix_matrix, torch::Tensor send_head, torch::Tensor recv_x,
                          const c10::optional<torch::Tensor>& recv_topk_weights,
                          const ascend_deepep::CombineTilingData& tiling, void* symmetric_buffer, uint64_t ffts_addr,
                          bool use_udma, CombinePhase phase, bool separate_notify,
@@ -201,7 +201,7 @@ void LaunchCombineKernel(torch::Tensor x, const c10::optional<torch::Tensor>& to
         use_udma ? trace_sink : nullptr, tiling, "combine", kernel_name,
         [&](auto& td) {
             combine_kernel_do(td.block_dim, stream, BytePtr(x.data_ptr()), OptionalTensorPtr(topk_weights),
-                              OptionalTensorPtr(bias_0), OptionalTensorPtr(bias_1), BytePtr(src_idx.data_ptr()),
+                              OptionalTensorPtr(bias_0), OptionalTensorPtr(bias_1), OptionalTensorPtr(src_idx),
                               BytePtr(rank_prefix_matrix.data_ptr()), BytePtr(channel_prefix_matrix.data_ptr()),
                               BytePtr(send_head.data_ptr()), BytePtr(symmetric_buffer), BytePtr(recv_x.data_ptr()),
                               OptionalTensorPtr(recv_topk_weights), reinterpret_cast<uint8_t*>(&td), ffts_addr);

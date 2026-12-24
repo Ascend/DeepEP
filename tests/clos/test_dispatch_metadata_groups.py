@@ -71,10 +71,11 @@ constexpr unsigned rows(unsigned p, unsigned ch) {
     if (ch >= 7) return ch == 16 && !p ? 3 : 0;
     return (ch + p) % 4;
 }
-constexpr bool check(unsigned channels, unsigned workers, bool cached, bool weights, bool direct, bool omit) {
+constexpr bool check(unsigned channels, unsigned workers, bool cached, bool weights, bool direct, bool omit, bool compact = true) {
     DispatchTilingData t{};
     t.num_channels = channels; t.num_topk = 8; t.udma_workers_per_peer = workers;
     t.cached_mode = cached; t.has_topk_weights = weights; t.metadata_direct_output = direct;
+    t.combine_plan = compact && !cached ? 5 * plan : 0;
     t.omit_topk_output = omit; t.packed_channel_indices = 3 * plan; t.packed_channel_weights = 4 * plan;
     t.src_idx_buffer_offset = src; t.topk_idx_buffer_offset = idx; t.topk_weights_buffer_offset = weight;
     constexpr unsigned stride = 16, index_bytes = 8 * sizeof(topk_idx_t), weight_bytes = 8 * sizeof(float);
@@ -98,7 +99,7 @@ constexpr bool check(unsigned channels, unsigned workers, bool cached, bool weig
                 const unsigned peer = sender.Rank(p), base = bases[peer], slab = peer * channels * stride;
                 unsigned before = 0;
                 for (unsigned i = 0; i < c; ++i) before += rows(p, i);
-                if (!cached && rows(p, c)) {
+                if (!compact && !cached && rows(p, c)) {
                     ++expected;
                     if (!sender.match(p, kOutputSrcWord, direct, src, 4, base + before,
                                       plan + (slab + c * stride) * 4, rows(p, c))) return false;
@@ -120,6 +121,9 @@ constexpr bool check(unsigned channels, unsigned workers, bool cached, bool weig
     }
     return true;
 }
+// Indexed Fresh still writes one source list per nonempty channel in either publication mode.
+static_assert(check(32, 1, false, true, false, false, false));
+static_assert(check(18, 2, false, false, true, false, false));
 static_assert(check(2, 1, false, true, false, false));
 static_assert(check(8, 1, false, false, true, false));
 static_assert(check(18, 1, false, true, true, false));

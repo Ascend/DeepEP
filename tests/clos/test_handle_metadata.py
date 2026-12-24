@@ -45,8 +45,8 @@ def test_dispatch_releases_receive_indices_while_handle_lives(monkeypatch, expan
         args[-1].copy_(topk)
         received = mapping.to(topk.dtype, copy=True)
         receive_ref = weakref.ref(received)
-        layout = (None, None, None, torch.arange(2, dtype=torch.int32), None, None)
-        return (x, None, received, None, [1, 1], *layout), [None, None, None, None], None
+        layout = (None,) * 6
+        return (x, None, received, None, [1, 1], *layout), [None, None, None, torch.zeros(12, dtype=torch.int32)], None
 
     def fused_dispatch(*args):
         from tests.clos.common import _assert_layout_count_storage
@@ -89,6 +89,7 @@ def test_dispatch_releases_receive_indices_while_handle_lives(monkeypatch, expan
             assert receive_ref() is not None  # Protected until the consumer waits.
         event.current_stream_wait(release_handle=True)
     assert receive_ref() is None
+    assert handle._dispatch_layout[3] is None and handle.num_recv_tokens == x.size(0)
     assert torch.equal(handle.topk_idx, topk)
     assert not hasattr(handle, "recv_src_metadata")
     assert not hasattr(handle, "dst_buffer_slot_idx")
@@ -116,7 +117,7 @@ def test_peer_dispatch_route_views(tokens, api):
         storage[:9].view(3, 3),
         storage[16:46].view(3, 10),
         storage[48:78].view(3, 10),
-        torch.empty(2, dtype=torch.int32),
+        None,
         torch.empty((tokens, 3), dtype=torch.bool),
         storage[80 : 80 + 3 * tokens].view(tokens, 3),
     )
@@ -131,7 +132,7 @@ def test_peer_dispatch_route_views(tokens, api):
     # One registration covers the plan and matrix views. An independent legacy Combine
     # plan still needs its own registration on every new consumer stream.
     views = _storage_representatives(*layout, handle._dispatch_plan, handle._combine_plan)
-    assert views == (layout[0], layout[3], layout[4])
+    assert views == (layout[0], layout[4])
     separate = handle._combine_plan.clone()
     assert _storage_representatives(*layout, handle._dispatch_plan, separate) == (*views, separate)
     if api == "v2":
@@ -168,3 +169,33 @@ def test_shared_layout_and_permute_views(rows, experts):
         _assert_permute_route_storage((offsets, actual, mapping.clone()), rows, args)
     with pytest.raises(AssertionError, match="actual expert counts"):
         _assert_permute_route_storage((offsets, storage[:experts], mapping), rows, args)
+
+
+@pytest.mark.parametrize("rows", [2, 8])
+def test_compact_source_contract_and_indexed_fallback(rows):
+    torch = pytest.importorskip("torch")
+    from tests.clos.common import _assert_dispatch_sources
+
+    ref = {
+        "recv_src_idx": torch.tensor([1, 3], dtype=torch.int32),
+        "rank_prefix": torch.tensor([[1, 1], [2, 3]], dtype=torch.int32),
+        "local_channel_prefix": torch.tensor([[1, 1], [0, 1]], dtype=torch.int32),
+    }
+    # On rank 0 all transmit bases are zero. Receive starts include the preceding peer.
+    plan = torch.tensor([0] * 8 + [0, 1, 1, 1], dtype=torch.int32)
+    h = SimpleNamespace(_dispatch_layout=[None] * 6, _combine_plan=plan, num_recv_tokens=rows)
+    _assert_dispatch_sources(h, ref, 0, rows, compact=True)
+    plan[10] += 1
+    with pytest.raises(AssertionError, match="combine RX starts"):
+        _assert_dispatch_sources(h, ref, 0, rows, compact=True)
+    plan[10] -= 1
+    with pytest.raises(AssertionError, match="missing indexed"):
+        _assert_dispatch_sources(h, ref, 0, rows, compact=False)
+    h._dispatch_layout[3] = torch.tensor([1, 3] + [-1] * (rows - 2), dtype=torch.int32)
+    with pytest.raises(AssertionError, match="without recv_src_idx"):
+        _assert_dispatch_sources(h, ref, 0, rows, compact=True)
+    _assert_dispatch_sources(h, ref, 0, rows, compact=True, legacy=True)
+    _assert_dispatch_sources(h, ref, 0, rows, compact=False)
+    h._dispatch_layout[3][0] = 2
+    with pytest.raises(AssertionError, match="src_idx"):
+        _assert_dispatch_sources(h, ref, 0, rows, compact=False)

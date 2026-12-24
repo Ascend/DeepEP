@@ -135,7 +135,7 @@ DispatchWorkspaceLayout MakeDispatchWorkspaceLayout(int64_t base_offset, int64_t
                                                     bool has_topk_idx, bool has_topk_weights, int64_t scale_row_bytes,
                                                     int64_t scale_input_buffer_bytes, bool use_udma,
                                                     int64_t pack_capacity, std::size_t workspace_bytes,
-                                                    bool cached_mode)
+                                                    bool cached_mode, bool omit_src_idx)
 {
     DispatchWorkspaceLayout layout{};
     int64_t cursor = base_offset;
@@ -155,13 +155,12 @@ DispatchWorkspaceLayout MakeDispatchWorkspaceLayout(int64_t base_offset, int64_t
                                        "dispatch x buffer");
     }
 
-    layout.src_idx_buffer_offset = cursor;
-    // Source indices use the same compact receive slots as x. Global-memory
-    // addresses may be unaligned; only the temporary UB slices are aligned.
-    cursor = AppendWorkspaceRegion(
-        cursor,
-        CheckedMulInt64(recv_buffer_tokens, static_cast<int64_t>(sizeof(int32_t)), "dispatch source-index buffer"),
-        "dispatch source-index buffer");
+    if (!omit_src_idx) {
+        layout.src_idx_buffer_offset = cursor;
+        cursor = AppendWorkspaceRegion(
+            cursor, CheckedMulInt64(recv_buffer_tokens, sizeof(int32_t), "dispatch source-index buffer"),
+            "dispatch source-index buffer");
+    }
 
     layout.topk_idx_buffer_offset = cursor;
     const int64_t topk_idx_row_bytes =
@@ -373,24 +372,20 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>, torch::Tensor, torch::Te
     return {num_tokens_per_rank, c10::nullopt, num_tokens_per_expert, is_token_in_rank};
 }
 
-std::tuple<torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>,
-           std::vector<int64_t>, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
-           c10::optional<torch::Tensor>>
-Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<torch::Tensor> topk_idx,
-         c10::optional<torch::Tensor> topk_weights, c10::optional<torch::Tensor> num_tokens_per_rank,
-         torch::Tensor is_token_in_rank, c10::optional<torch::Tensor> num_tokens_per_expert,
-         int64_t cached_num_recv_tokens, c10::optional<torch::Tensor> cached_rank_prefix_matrix,
-         c10::optional<torch::Tensor> cached_channel_prefix_matrix, int64_t expert_alignment, int64_t num_worst_tokens,
-         int64_t num_aiv, int64_t num_max_nvl_chunked_send_tokens, int64_t num_max_nvl_chunked_recv_tokens, int rank,
-         int world_size, std::size_t symmetric_buffer_bytes, std::size_t& notify_workspace_bytes,
-         bool symmetric_workspace_active, bool use_udma, ShmemInstance& shmem, void* symmetric_buffer,
-         c10::optional<int64_t> allocation_stream_id, c10::optional<int64_t> num_max_tokens_per_rank,
-         int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit, c10::optional<torch::Tensor> cached_dispatch_plan,
-         std::vector<torch::Tensor>* public_handle, bool defer_public_expert_prefix, void* dispatch_output_control,
-         const std::vector<int64_t>& launch_plan, c10::optional<torch::Tensor> cached_send_head,
-         bool allow_omit_topk_output, bool layout_inputs_prepared, int64_t notify_num_aiv,
-         trace::KernelTrace* trace_sink, c10::optional<torch::Tensor>* v1_combine_plan,
-         c10::optional<torch::Tensor> topk_snapshot)
+DispatchResult Dispatch(
+    torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<torch::Tensor> topk_idx,
+    c10::optional<torch::Tensor> topk_weights, c10::optional<torch::Tensor> num_tokens_per_rank,
+    torch::Tensor is_token_in_rank, c10::optional<torch::Tensor> num_tokens_per_expert, int64_t cached_num_recv_tokens,
+    c10::optional<torch::Tensor> cached_rank_prefix_matrix, c10::optional<torch::Tensor> cached_channel_prefix_matrix,
+    int64_t expert_alignment, int64_t num_worst_tokens, int64_t num_aiv, int64_t num_max_nvl_chunked_send_tokens,
+    int64_t num_max_nvl_chunked_recv_tokens, int rank, int world_size, std::size_t symmetric_buffer_bytes,
+    std::size_t& notify_workspace_bytes, bool symmetric_workspace_active, bool use_udma, ShmemInstance& shmem,
+    void* symmetric_buffer, c10::optional<int64_t> allocation_stream_id, c10::optional<int64_t> num_max_tokens_per_rank,
+    int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit, c10::optional<torch::Tensor> cached_dispatch_plan,
+    std::vector<torch::Tensor>* public_handle, bool defer_public_expert_prefix, void* dispatch_output_control,
+    const std::vector<int64_t>& launch_plan, c10::optional<torch::Tensor> cached_send_head, bool allow_omit_topk_output,
+    bool layout_inputs_prepared, int64_t notify_num_aiv, trace::KernelTrace* trace_sink,
+    c10::optional<torch::Tensor>* v1_combine_plan, c10::optional<torch::Tensor> topk_snapshot)
 {
     DispatchHostTiming host_timing;
     trace::HostDispatchProbe probe(rank,
@@ -621,6 +616,10 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     const int64_t previous_notify_workspace_bytes = static_cast<int64_t>(notify_workspace_bytes);
     const int64_t reserved_notify_workspace_bytes =
         std::max(previous_notify_workspace_bytes, required_aligned_notify_bytes);
+    // Keep symmetric offsets independent of whether a cached dispatch plan needs rebuilding on this rank.
+    const bool peer_handle = peer_dispatch && (public_handle || v1_combine_plan);
+    const bool build_combine_plan = peer_handle && !cached_mode && num_topk > 0;
+    const bool omit_src_idx = build_combine_plan || (peer_handle && cached_mode);
     const DispatchWorkspaceLayout dispatch_workspace = MakeDispatchWorkspaceLayout(
         CheckedAddInt64(control_bytes, reserved_notify_workspace_bytes, "dispatch workspace base"), world_size,
         num_channels, recv_buffer_tokens, hidden_bytes, num_topk, topk_idx.has_value(), topk_weights.has_value(),
@@ -628,7 +627,7 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         CheckedMulInt64(
             // Reserve from capacity, including ranks with T=0.
             token_capacity, scale_row_bytes, "dispatch input scale staging buffer"),
-        use_udma, channel_metadata ? token_capacity : 0, symmetric_buffer_bytes, cached_mode);
+        use_udma, channel_metadata ? token_capacity : 0, symmetric_buffer_bytes, cached_mode, omit_src_idx);
     TORCH_CHECK(dispatch_workspace.recv_channel_prefix_offset % kNotifyWorkspaceAlignment == 0,
                 "dispatch workspace must start at a 512-byte aligned offset");
     notify_workspace_bytes = static_cast<std::size_t>(reserved_notify_workspace_bytes);
@@ -664,7 +663,6 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     }
     const bool fresh_udma = use_udma && !cached_mode;
     const bool rebuild_cached_plan = cached_mode && use_udma && !dispatch_plan.has_value();
-    const bool build_combine_plan = peer_dispatch && !cached_mode && num_topk > 0 && (public_handle || v1_combine_plan);
     const auto combine_elements =
         build_combine_plan ? CheckedAddInt64(rank_stride, CheckedMulInt64(world_size, num_channels, "combine channels"),
                                              "combine plan")
@@ -1032,8 +1030,8 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     tiling.num_output_tokens = static_cast<uint32_t>(num_recv_tokens);
 
     probe.Mark(ProbePoint::OutputsBegin);
-    torch::Tensor recv_x, recv_src_idx;
-    c10::optional<torch::Tensor> recv_x_scales, recv_topk_idx, recv_topk_weights;
+    torch::Tensor recv_x;
+    c10::optional<torch::Tensor> recv_x_scales, recv_topk_idx, recv_topk_weights, recv_src_idx;
     const auto scale_options = x_scales ? x_scales->options() : torch::TensorOptions{};
     const bool return_topk = topk_idx.has_value() && !omit_topk_output;
     allocator.EmptyBatch({
@@ -1041,10 +1039,11 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         {x_scales ? &recv_x_scales.emplace() : nullptr, {num_recv_tokens, num_scales}, scale_options},
         {return_topk ? &recv_topk_idx.emplace() : nullptr, {num_recv_tokens, num_topk}, index_options},
         {topk_weights ? &recv_topk_weights.emplace() : nullptr, {num_recv_tokens, num_topk}, weight_options},
-        {&recv_src_idx, {cached_mode ? 0 : num_recv_tokens}, int_options},
+        {omit_src_idx ? nullptr : &recv_src_idx.emplace(), {cached_mode ? 0 : num_recv_tokens}, int_options},
     });
     if (tiling.channel_metadata) {
-        tiling.metadata_src_output = cached_mode ? 0 : reinterpret_cast<uint64_t>(recv_src_idx.data_ptr());
+        if (!cached_mode && recv_src_idx)
+            tiling.metadata_src_output = reinterpret_cast<uint64_t>(recv_src_idx->data_ptr());
         tiling.metadata_topk_output =
             recv_topk_idx.has_value() ? reinterpret_cast<uint64_t>(recv_topk_idx->data_ptr()) : 0;
         tiling.metadata_weight_output =

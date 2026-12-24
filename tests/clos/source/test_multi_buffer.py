@@ -116,7 +116,8 @@ def check_early_release(buffer, args, rank, caller, consumer, reference_handle):
                     handle = out[4] if args.api == "v1" else out[3]
                     rows = handle if args.api == "v1" else handle._dispatch_layout
                     saved_head = rows[5].clone()
-                    saved_src = rows[3].clone()
+                    assert rows[3] is None
+                    saved_plan = handle._combine_plan.clone()
                     if args.api == "v2":
                         saved_idx = handle.topk_idx.clone()
                     del rows, handle
@@ -138,7 +139,7 @@ def check_early_release(buffer, args, rank, caller, consumer, reference_handle):
             if read_handle:
                 ref = golden._dispatch_reference_plan(rank, shape)
                 golden._assert_equal("released handle head", saved_head, ref["send_head"])
-                golden._assert_equal("released handle src", saved_src, ref["recv_src_idx"])
+                golden._assert_combine_plan(saved_plan, ref, rank)
                 if args.api == "v2":
                     golden._assert_equal("released handle indices", saved_idx, indices)
 
@@ -165,19 +166,9 @@ def check_dispatch(out, args, rank, delta=0.0, cached=False, *, check_handle=Tru
             assert out[2] is None
     if not cached and check_handle:
         layout = out[3] if args.api == "v1" else out[3]._dispatch_layout
-        golden._assert_equal("multi-buffer src_idx", layout[3], ref["recv_src_idx"])
+        golden._assert_dispatch_sources(out[3], ref, rank, golden._x_tensor(ref["recv_x"]).size(0), compact=True)
         golden._assert_equal("multi-buffer send_head", layout[5], ref["send_head"])
-        # Reconstruct both endpoints from the independent CPU routing reference.
-        # Ignore the padding between TX and RX, which no kernel consumes.
         assert out[3]._route_topk == args.num_topk
-        plan = out[3]._combine_plan
-        stride = (args.ep_size + 7) // 8 * 8
-        counts = torch.diff(ref["rank_prefix"], dim=0, prepend=torch.zeros_like(ref["rank_prefix"][:1]))
-        bases = counts.cumsum(dim=1, dtype=torch.int32) - counts
-        ends = ref["local_channel_prefix"]
-        starts = torch.cat((torch.zeros_like(ends[:, :1]), ends[:, :-1]), dim=1)
-        golden._assert_equal("combine TX bases", plan[: args.ep_size], bases[:, rank])
-        golden._assert_equal("combine RX starts", plan[stride:].view_as(starts), starts + bases[rank, :, None])
 
 
 def combine(buffer, out, args, rank, delta=0.0):

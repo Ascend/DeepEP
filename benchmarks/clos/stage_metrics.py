@@ -175,7 +175,9 @@ BANDWIDTH_OPERATORS = (
 )
 
 
-def byte_ledger(counts, rank, *, tokens, hidden, topk, dtype, idx_bytes, op, channel_metadata=False):
+def byte_ledger(
+    counts, rank, *, tokens, hidden, topk, dtype, idx_bytes, op, channel_metadata=False, sends_src_idx=True
+):
     """Matches peer sender WQE lengths and sparse SIMT stores, not padded HBM strides."""
     if dtype not in ("bf16", "fp16", "fp8") or idx_bytes not in (4, 8):
         raise ValueError("unsupported byte-accounting contract")
@@ -196,7 +198,7 @@ def byte_ledger(counts, rank, *, tokens, hidden, topk, dtype, idx_bytes, op, cha
     # Sparse SIMT scatter writes only the slots owned by each remote rank.
     metadata_slots = remote_rows * topk if channel_metadata else remote_slots
     send_routes = fresh or op == "cached-dispatch-weighted"
-    src = remote_rows * 4 if fresh else 0
+    src = remote_rows * 4 if fresh and sends_src_idx else 0
     idx = metadata_slots * idx_bytes if send_routes else 0
     weights = remote_rows * topk * 4 if op == "combine_weighted" else metadata_slots * 4 if send_routes else 0
     # Peer scheduling publishes one uint64 SO marker per non-self peer, even if empty.
@@ -864,6 +866,7 @@ def summarize(records):
                 whole_channel=data.get("whole_channel"),
                 metadata_pack_storage=data.get("metadata_pack_storage"),
                 metadata_group_size=data.get("metadata_group_size"),
+                sends_src_idx=data.get("sends_src_idx", op == "dispatch"),
                 **data["bytes"],
             )
             for key in samples[0]:
@@ -892,6 +895,9 @@ def summarize(records):
         paths = {row["whole_channel"] for row in local}
         if len(paths) != 1:
             raise ValueError(f"ranks selected different whole-channel paths for {op}")
+        src_modes = {row["sends_src_idx"] for row in local}
+        if len(src_modes) != 1:
+            raise ValueError(f"ranks disagree on source index transmission for {op}")
         groups = {row["metadata_group_size"] for row in local}
         if len(groups) != 1:
             raise ValueError(f"ranks selected different metadata group sizes for {op}")
@@ -901,6 +907,7 @@ def summarize(records):
             op=op,
             whole_channel=paths.pop(),
             metadata_group_size=groups.pop(),
+            sends_src_idx=src_modes.pop(),
             metadata_pack_storage=storage.pop() if len(storage) == 1 else "mixed",
         )
         job["official_logical_rows"] = sum(r["official_logical_rows"] for r in local)

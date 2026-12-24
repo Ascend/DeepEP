@@ -336,7 +336,8 @@ def run_rank(rank, args):
         layout = handle if args.api == "v1" else handle._dispatch_layout
         assert handle.num_channels == args.num_channels
         golden._assert_equal("local_channel_prefix", layout[1], ref["local_channel_prefix"])
-        golden._assert_equal("src_idx", layout[3][:count], ref["recv_src_idx"])
+        compact = buffer.transport == "udma" and buffer.udma_schedule == "peer"
+        golden._assert_dispatch_sources(handle, ref, rank, recv.size(0), compact=compact)
         golden._assert_equal("send_head", layout[5], ref["send_head"])
         golden._assert_equal("recv_channel_prefix", layout[2], ref["recv_channel_prefix"])
         if args.api == "v2":
@@ -350,7 +351,7 @@ def run_rank(rank, args):
             assert not hasattr(handle, "_recv_topk_idx")
             # Exercise Combine and both cached modes after dropping the receive indices.
             del recv_idx
-        if args.fixed_capacity and count < layout[3].numel():
+        if args.fixed_capacity and not compact and count < layout[3].numel():
             # Poison unused capacity: cached dispatch and both combines must
             # select valid rows by prefixes, never by a zero/sentinel tail.
             layout[3][count:].fill_(torch.iinfo(torch.int32).min)

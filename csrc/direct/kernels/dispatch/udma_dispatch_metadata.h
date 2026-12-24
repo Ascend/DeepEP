@@ -24,7 +24,11 @@ __aicore__ inline void CopySelfChannelMetadata(Resource& resource, GM_ADDR plan,
         trap(); return;
     }
     const uint64_t base = reinterpret_cast<uint64_t>(workspace);
-    const uint64_t src = td.metadata_direct_output ? td.metadata_src_output : base + td.src_idx_buffer_offset;
+    uint64_t src = 0;
+    if (NeedsDispatchSourceIndices(td.cached_mode, td.combine_plan)) {
+        src = (td.metadata_direct_output ? td.metadata_src_output : base + td.src_idx_buffer_offset) +
+              uint64_t(row) * sizeof(int32_t);
+    }
     const uint64_t weights = td.metadata_weight_output;
     // Omitted top-k stays in the internal consumer region; direct top-k uses
     // the final tensor shared with the handle builder. Weight
@@ -34,7 +38,7 @@ __aicore__ inline void CopySelfChannelMetadata(Resource& resource, GM_ADDR plan,
         (td.metadata_direct_output && !td.omit_topk_output ? td.metadata_topk_output : base + td.topk_idx_buffer_offset) +
             uint64_t(row) * td.num_topk * sizeof(topk_idx_t),
         td.has_topk_weights ? weights + uint64_t(row) * td.num_topk * sizeof(float) : 0,
-        td.cached_mode ? 0 : src + uint64_t(row) * sizeof(int32_t), scratch_offset);
+        src, scratch_offset);
 }
 
 // Notify already chose the stable ordinal. Metadata workers only publish it.
@@ -206,7 +210,7 @@ __aicore__ inline void DispatchMetadata(
         return;
     const uint32_t worker = core - first;
     const uint32_t workers = cores - first;
-    const bool build_handle = td.cached_mode == 0;
+    const bool send_src = NeedsDispatchSourceIndices(td.cached_mode, td.combine_plan);
     const uint32_t world = td.world_size;
     const uint32_t channel_tokens = (td.num_tokens + td.num_channels - 1) / td.num_channels;
     const uint32_t plan_stride = (channel_tokens + 7U) / 8U * 8U;
@@ -234,7 +238,7 @@ __aicore__ inline void DispatchMetadata(
         const uint64_t channel_begin = uint64_t(ch) * channel_tokens;
         const uint32_t begin = channel_begin < td.num_tokens ? uint32_t(channel_begin) : td.num_tokens;
         const uint32_t end = begin + channel_tokens < td.num_tokens ? begin + channel_tokens : td.num_tokens;
-        if (publish_metadata && build_handle && !td.channel_metadata) {
+        if (publish_metadata && send_src && !td.channel_metadata) {
             const uint64_t started = trace.Now();
             if (td.metadata_src_threads == 256 && td.metadata_src_lanes == 32) {
                 asc_vf_call<DispatchSourceIndicesVf<256, 32>>(

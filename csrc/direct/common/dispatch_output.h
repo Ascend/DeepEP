@@ -19,6 +19,12 @@ static_assert(kOutputRecordBytes % 32 == 0 && kOutputRecordBytes <= kOutputSlotB
 #else
 #define ASCEND_DEEPEP_OUTPUT_FN inline constexpr
 #endif
+// Notify gives compact Combine both return offsets. Only a fresh indexed
+// route needs to publish a source token number for each receive row.
+ASCEND_DEEPEP_OUTPUT_FN bool NeedsDispatchSourceIndices(uint32_t cached_mode, uint64_t combine_plan)
+{
+    return !cached_mode && !combine_plan;
+}
 // Pure arithmetic shared by scalar AIV and SIMT VF callers. SIMT permits
 // constexpr __aicore__ helpers, but cannot call an ordinary __aicore__ helper.
 #if defined(__CCE_AICORE__)

@@ -175,9 +175,10 @@ def _expected_metadata_wqes(routes, rank, config, operators):
     for op, group in groups.items():
         if group is None:
             continue
-        # Both benchmark calls carry indices and weights. Fresh also sends src_idx per channel.
+        # Older Fresh launches and indexed routes also send one source list per nonempty channel.
         spans = sum(len(set().union(*peers[i : i + group])) for i in range(0, channels, group))
-        expected[op] = 2 * spans + (sum(map(len, peers)) if op == "dispatch" else 0)
+        send_src = op == "dispatch" and operators[op].get("sends_src_idx", True)
+        expected[op] = 2 * spans + (sum(map(len, peers)) if send_src else 0)
     return expected
 
 
@@ -248,6 +249,7 @@ def summarize(case, records, rank_dir, *, routes=None):
                     op=op,
                     whole_channel=paths[op],
                     metadata_group_size=records[0]["operators"][op].get("metadata_group_size"),
+                    sends_src_idx=records[0]["operators"][op].get("sends_src_idx", op == "dispatch"),
                     metric=key,
                     samples_per_rank=SAMPLES,
                     observations=n,

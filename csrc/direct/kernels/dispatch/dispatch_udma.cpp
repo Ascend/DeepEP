@@ -75,7 +75,7 @@ __aicore__ inline void DispatchUdmaKernelImpl(
     const int32_t num_topk = static_cast<int32_t>(tiling.num_topk);
     const int32_t num_channels = static_cast<int32_t>(tiling.num_channels);
     const int32_t num_output_tokens = static_cast<int32_t>(tiling.num_output_tokens);
-    const bool rebuild_dispatch_handle = tiling.cached_mode == 0;
+    const bool need_src = ascend_deepep::udma::NeedsDispatchSourceIndices(tiling.cached_mode, tiling.combine_plan);
     const uint32_t hidden_bytes = static_cast<uint32_t>(hidden) * tiling.x_element_bytes;
     const uint32_t topk_idx_row_bytes = static_cast<uint32_t>(num_topk) * kDispatchTopkIdxBytes;
     const uint32_t topk_weights_row_bytes = static_cast<uint32_t>(num_topk) * kDispatchTopkWeightBytes;
@@ -130,7 +130,7 @@ __aicore__ inline void DispatchUdmaKernelImpl(
             hidden_bytes, tiling.has_x_scales ? scale_row_bytes : 0, tiling.instance_id,
             tiling.metadata_direct_output ? tiling.metadata_src_output : 0,
             tiling.metadata_direct_output ? tiling.metadata_weight_output : 0,
-            tiling.metadata_direct_output && !tiling.cached_mode ? sizeof(int32_t) : 0U,
+            tiling.metadata_direct_output && need_src ? sizeof(int32_t) : 0U,
             tiling.metadata_direct_output && tiling.has_topk_weights ? topk_weights_row_bytes : 0U,
             tiling.metadata_direct_output && !tiling.omit_topk_output ? tiling.metadata_topk_output : 0,
             tiling.metadata_direct_output && !tiling.omit_topk_output ? topk_idx_row_bytes : 0U);
@@ -190,19 +190,13 @@ __aicore__ inline void DispatchUdmaKernelImpl(
     const int32_t worker_tokens = tokens_per_worker + (core_idx < extra_tokens ? 1 : 0);
     const int32_t recv_token_begin = core_idx * tokens_per_worker + DispatchMin(core_idx, extra_tokens);
 
-    AscendC::GlobalTensor<uint8_t> recv_src_idx_bytes_gm;
-    if (rebuild_dispatch_handle) {
+    if (need_src && !tiling.metadata_direct_output) {
+        AscendC::GlobalTensor<uint8_t> recv_src_idx_bytes_gm;
         recv_src_idx_bytes_gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(recv_src_idx));
-    }
-
-    const int32_t src_idx_tile_capacity = static_cast<int32_t>(staging_buffer_stride / kDispatchInt32Bytes);
-
-    // Source indices already use the public compact receive order in SHMEM.
-    // Every AIV copies its disjoint output interval; GM endpoints may be
-    // unaligned, while both ping-pong UB starts remain 32-byte aligned.
-    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
-    if (rebuild_dispatch_handle && !tiling.metadata_direct_output) {
+        const int32_t src_idx_tile_capacity = static_cast<int32_t>(staging_buffer_stride / kDispatchInt32Bytes);
+        // Only indexed rows staged in SHMEM use these two ping-pong slots.
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
         int32_t copied_src_idx_tokens = 0;
         int32_t src_idx_buffer_idx = 0;
         while (copied_src_idx_tokens < worker_tokens) {
@@ -230,10 +224,9 @@ __aicore__ inline void DispatchUdmaKernelImpl(
             copied_src_idx_tokens += tile_tokens;
             src_idx_buffer_idx = (src_idx_buffer_idx + 1) & staging_buffer_mask;
         }
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
     }
-    // Drain src_idx slots before the output-copy helper reuses their UB.
-    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
 
     // Mailbox-enabled payload/scales are already in their final storage. Keep
     // the internal staging baseline and the SIMT metadata materialization here.

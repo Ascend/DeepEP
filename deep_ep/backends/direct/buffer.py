@@ -50,13 +50,22 @@ def _route_version(indices):
 
 
 class _V1Handle(tuple):
-    """Six-tensor compatibility tuple retaining its originating Buffer."""
+    """Six-slot handle. Compact routes keep the receive row count and leave slot 3 empty."""
 
     def __new__(
-        cls, tensors, owner, dispatch_plan=None, combine_plan=None, route_topk=0, topk_idx=None, expert_counts=None
+        cls,
+        tensors,
+        owner,
+        num_recv_tokens,
+        dispatch_plan=None,
+        combine_plan=None,
+        route_topk=0,
+        topk_idx=None,
+        expert_counts=None,
     ):
         handle = super().__new__(cls, tensors)
         handle._buffer_owner = owner
+        handle.num_recv_tokens = num_recv_tokens
         handle._dispatch_plan = dispatch_plan
         handle._combine_plan = combine_plan
         handle._route_topk = route_topk
@@ -693,7 +702,7 @@ class Buffer(BufferLifecycle):
 
         if handle is not None:
             extra = _cached_metadata_args(topk_weights, _send_head, True, split_notify)
-            num_recv_tokens = int(recv_src_idx.size(0))
+            num_recv_tokens = handle.num_recv_tokens if recv_src_idx is None else int(recv_src_idx.size(0))
             if trace_session is not None and not capturing:
                 trace_handle = handle if isinstance(handle, _V1Handle) else None
                 num_tokens = x_tensor.size(0)
@@ -853,6 +862,7 @@ class Buffer(BufferLifecycle):
                 send_head,
             ),
             self,
+            int(recv_x.size(0)),
             dispatch_plan,
             combine_plan,
             int(topk_idx.size(1)) if combine_plan is not None else 0,
@@ -943,6 +953,8 @@ class Buffer(BufferLifecycle):
             _is_recv_token_in_rank,
             send_head,
         ) = _unpack_v1_handle(handle)
+        if src_idx is None and x.size(0) != handle.num_recv_tokens:
+            raise ValueError("combine x must match the handle num_recv_tokens")
         bias_0, bias_1 = self._unpack_bias(bias)
 
         trace_session = getattr(self, "_trace_session", None)
@@ -1400,6 +1412,8 @@ def _validate_permute_counts(counts: List[int], expert_alignment: int) -> List[i
 def _unpack_v1_handle(handle: Tuple[Any, ...]) -> Tuple[Any, Any, Any, Any, Any, Any]:
     if not isinstance(handle, (tuple, list)) or len(handle) != 6:
         raise TypeError("handle must be the 6-item tuple returned by dispatch")
+    if handle[3] is None and (not isinstance(handle, _V1Handle) or handle._combine_plan is None):
+        raise ValueError("compact dispatch requires the original V1 handle with its Combine plan")
     return tuple(handle)  # type: ignore[return-value]
 
 

@@ -465,6 +465,37 @@ def _assert_permute_route_storage(views, rows, args):
     return storage.data_ptr()
 
 
+def _assert_combine_plan(plan, ref, rank):
+    """Reconstruct both return endpoints from the independent CPU routing reference."""
+    world = ref["rank_prefix"].size(0)
+    stride = _aligned_i32(world)
+    counts = torch.diff(ref["rank_prefix"], dim=0, prepend=torch.zeros_like(ref["rank_prefix"][:1]))
+    bases = counts.cumsum(dim=1, dtype=torch.int32) - counts
+    ends = ref["local_channel_prefix"]
+    starts = torch.cat((torch.zeros_like(ends[:, :1]), ends[:, :-1]), dim=1)
+    _assert_equal("combine TX bases", plan[:world], bases[:, rank])
+    _assert_equal("combine RX starts", plan[stride:].view_as(starts), starts + bases[rank, :, None])
+
+
+def _assert_dispatch_sources(handle, ref, rank, rows, *, compact, legacy=False):
+    layout = getattr(handle, "_dispatch_layout", handle)
+    source = layout[3]
+    count = ref["recv_src_idx"].numel()
+    if rows < count or getattr(handle, "num_recv_tokens", rows) != rows:
+        raise AssertionError("dispatch receive row count mismatch")
+    if compact:
+        if handle._combine_plan is None:
+            raise AssertionError("missing compact Combine plan")
+        _assert_combine_plan(handle._combine_plan, ref, rank)
+        if not legacy:
+            if source is not None or handle.num_recv_tokens != rows:
+                raise AssertionError("compact handle must retain the row count without recv_src_idx")
+            return
+    if source is None or source.numel() != rows:
+        raise AssertionError("missing indexed recv_src_idx")
+    _assert_equal("src_idx", source[:count], ref["recv_src_idx"])
+
+
 def _assert_dispatch_route_storage(handle, args) -> int:
     """Check a fresh peer UDMA handle before timing. Return the base for cross-handle checks."""
     layout = getattr(handle, "_dispatch_layout", handle)
@@ -500,7 +531,7 @@ def _assert_dispatch_route_storage(handle, args) -> int:
     if end * 4 != storage.nbytes():
         raise AssertionError("unexpected routing storage size")
     for independent in (layout[3], layout[4]):
-        if independent.untyped_storage().data_ptr() == storage.data_ptr():
+        if independent is not None and independent.untyped_storage().data_ptr() == storage.data_ptr():
             raise AssertionError("source indices and membership must remain independent of the routing storage")
     return storage.data_ptr()
 

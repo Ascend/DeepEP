@@ -160,7 +160,7 @@ CombineResult CombineEpilogue::Run()
 
 c10::intrusive_ptr<CombineEpilogue> Combine(
     torch::Tensor x, c10::optional<torch::Tensor> topk_weights, c10::optional<torch::Tensor> bias_0,
-    c10::optional<torch::Tensor> bias_1, torch::Tensor src_idx, torch::Tensor rank_prefix_matrix,
+    c10::optional<torch::Tensor> bias_1, c10::optional<torch::Tensor> src_idx, torch::Tensor rank_prefix_matrix,
     torch::Tensor channel_prefix_matrix, torch::Tensor send_head, int64_t num_aiv,
     int64_t num_max_nvl_chunked_send_tokens, int64_t num_max_nvl_chunked_recv_tokens, int rank, int world_size,
     std::size_t symmetric_buffer_bytes, std::size_t notify_workspace_bytes, bool use_udma, ShmemInstance& shmem,
@@ -180,7 +180,7 @@ c10::intrusive_ptr<CombineEpilogue> Combine(
     allocator.Record({x, topk_weights, bias_0, bias_1, src_idx, rank_prefix_matrix, channel_prefix_matrix, send_head,
                       expanded_x, single_source_slots, send_channel_prefix_matrix, combine_plan});
     CheckNpuContiguous(x, "x");
-    CheckNpuContiguous(src_idx, "src_idx");
+    CheckOptionalNpuContiguous(src_idx, "src_idx");
     CheckNpuContiguous(rank_prefix_matrix, "rank_prefix_matrix");
     CheckNpuContiguous(channel_prefix_matrix, "channel_prefix_matrix");
     CheckNpuContiguous(send_head, "send_head");
@@ -193,9 +193,11 @@ c10::intrusive_ptr<CombineEpilogue> Combine(
     TORCH_CHECK(x.dim() == 2, "x must have shape [num_recv_tokens, hidden]");
     TORCH_CHECK(x.scalar_type() == torch::kBFloat16 || x.scalar_type() == torch::kFloat16,
                 "x must be bfloat16 or float16");
-    TORCH_CHECK(src_idx.dim() == 1, "src_idx must have shape [num_recv_tokens]");
-    TORCH_CHECK(src_idx.scalar_type() == torch::kInt32, "src_idx must be int32");
-    TORCH_CHECK(src_idx.size(0) == x.size(0), "src_idx and x must have the same num_recv_tokens");
+    if (src_idx) {
+        TORCH_CHECK(src_idx->dim() == 1, "src_idx must have shape [num_recv_tokens]");
+        TORCH_CHECK(src_idx->scalar_type() == torch::kInt32, "src_idx must be int32");
+        TORCH_CHECK(src_idx->size(0) == x.size(0), "src_idx and x must have the same num_recv_tokens");
+    }
     TORCH_CHECK(rank_prefix_matrix.dim() == 2, "rank_prefix_matrix must have shape [num_ranks, num_ranks]");
     TORCH_CHECK(channel_prefix_matrix.dim() == 2, "channel_prefix_matrix must have shape [num_ranks, num_channels]");
     TORCH_CHECK(send_head.dim() == 2, "send_head must have shape [num_tokens, num_ranks]");
@@ -257,6 +259,7 @@ c10::intrusive_ptr<CombineEpilogue> Combine(
     TORCH_CHECK(route_topk >= 0 && route_topk <= kMaxCombineTopk, "invalid dispatch route width");
     const bool peer_udma = use_udma && !shmem.TokenSchedule();
     const bool compact = peer_udma && route_topk > 0;
+    TORCH_CHECK(compact || src_idx.has_value(), "indexed Combine requires recv_src_idx");
     TORCH_CHECK(compact == combine_plan.has_value(), "combine return plan does not match the dispatch route");
     // Both variants write every token, including tokens with no contributors.
     const bool full_peer_reduce = peer_udma && !unpermute && !pipeline_chunk_tokens;

@@ -962,9 +962,11 @@ def test_serial_expanded_combine_uses_unexpanded_plan_after_aggregate():
         b._unpack_bias = lambda bias: (None,None)
         b._finish_comm_event = lambda *a, **kw: None
         x = SimpleNamespace(size=lambda dim: (128,2816)[dim],element_size=lambda:2,dtype='torch.bfloat16')
+        restored = SimpleNamespace(size=lambda dim: (80,2816)[dim],element_size=lambda:2,dtype='torch.bfloat16')
         h = SimpleNamespace(num_sms=32,do_expand=True,num_max_tokens_per_rank=128,
             _combine_plan=object(),_route_topk=2,
-            _dispatch_layout=tuple(object() for _ in range(6)),
+            num_recv_tokens=80,num_expanded_tokens=128,
+            _dispatch_layout=tuple(None if i == 3 else object() for i in range(6)),
             _permute_layout=(None,None,object(),None),_single_source_slots=object())
         base = resolve_udma_policy(True,4,'udma',None,None,None,None,None)
         b._udma_auto_policy = base
@@ -981,8 +983,10 @@ def test_serial_expanded_combine_uses_unexpanded_plan_after_aggregate():
                         assert args[2] is weights
                         assert args[3] is h._permute_layout[2]
                         assert args[6:] == (None, None)
-                        return x,weights
+                        assert args[0] is x
+                        return restored,weights
                     def begin(*args):
+                        assert args[0] is restored
                         events.append('begin')
                         calls.append(args)
                         return SimpleNamespace(run=lambda: (x,weights))
@@ -1002,6 +1006,7 @@ def test_serial_expanded_combine_uses_unexpanded_plan_after_aggregate():
                     assert calls[-1][-4] == expected.native_plan()
                     assert calls[-1][-3:] == (h._dispatch_layout[1], h._combine_plan, 2)
                     assert events == ['unpermute','begin']
+                    assert calls[-1][4] is None  # Aggregate used only the permute mapping.
                     assert calls[-1][15:19] == (None, None, None, 0)
         b._destroyed = True
     """)
@@ -1301,10 +1306,13 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
             args.api, args.num_aiv, args.dtype = api, 8, dtype
             args.permute_aiv = args.unpermute_aiv = 64
             log.clear()
-            samples, diagnostics = bench.measure_operators(args,buffer,ops,lambda x:x,None,0,0,Path('.'),8)
+            sends_src = version < 7
+            samples, diagnostics = bench.measure_operators(args,buffer,ops,lambda x:x,None,0,0,Path('.'),8,
+                                                           fresh_has_src_idx=sends_src)
             assert diagnostics["status"] == "unavailable" and os.environ[key] == "1"
             for op in ops:
                 assert samples[op]['whole_channel'] is paths.get(op)
+                assert samples[op]['sends_src_idx'] == (sends_src and op == 'dispatch')
                 group = 8 if version == 7 and native.workers == 1 else 1
                 assert samples[op]['metadata_group_size'] == (group if metadata_options.get(op) is not None else None)
             assert samples['dispatch']['metadata_pack_storage'] == storage
@@ -1929,7 +1937,7 @@ def test_v1_zero_copy_values_use_the_same_native_dispatch():
         v1._use_comm_stream_after_dependency = lambda *_: nullcontext()
         v1._record_recv_outputs_on_current_stream = lambda *_: None
         x = SimpleNamespace(size=lambda dim: (16, 1536)[dim], element_size=lambda: 1)
-        scales, recv, recv_scales = object(), object(), object()
+        scales, recv, recv_scales = object(), SimpleNamespace(size=lambda dim: (16, 1536)[dim]), object()
         calls = []
         def native(*args):
             calls.append(args)
@@ -1974,13 +1982,14 @@ def test_v1_split_combine_uses_original_private_plan_after_cached_dispatch():
         dispatch_plan, combine_plan, mask = object(), object(), object()
         def dispatch(*args):
             if args[8] is not None:
-                assert args[20] is dispatch_plan
+                assert args[7] == 16 and args[20] is dispatch_plan
             if args[3] is changed:
                 assert args[2] is idx and args[6] is layout['num_tokens_per_expert']
                 assert args[12] == 8 and args[22:] == (h[5], True, 32)
             plan = combine_plan if args[2] is idx else None
             prefix = SimpleNamespace(size=lambda d: (8,32)[d])
-            return x, None, None, received if args[3] is changed else None, [], object(), prefix, prefix, x, x, dispatch_plan, plan
+            src = None if plan is not None or args[8] is not None else x
+            return x, None, None, received if args[3] is changed else None, [], object(), prefix, prefix, src, x, dispatch_plan, plan
         def finish(_, refs, *, dispatch_consumers=()):
             events.extend(refs)
             recorded.extend(dispatch_consumers)
@@ -1996,6 +2005,7 @@ def test_v1_split_combine_uses_original_private_plan_after_cached_dispatch():
         layout = dict(num_tokens_per_rank=object(), num_tokens_per_expert=object(), is_token_in_rank=mask)
         h = v1.Buffer.dispatch(buf, x, topk_idx=idx, async_finish=True, **layout)[4]
         assert len(h) == 6 and h[4] is mask and h._combine_plan is combine_plan and h._route_topk == 3
+        assert h[3] is None and h.num_recv_tokens == 16
         assert all(plan in recorded and plan in events for plan in (dispatch_plan, combine_plan))
         cached = v1.Buffer.dispatch(buf, x, handle=h)
         assert cached[4] is None
@@ -2005,11 +2015,27 @@ def test_v1_split_combine_uses_original_private_plan_after_cached_dispatch():
         for weights in (None, object()):
             v1.Buffer.combine(buf, cached[0], h, topk_weights=weights)
             assert calls[-1][1] is weights and calls[-1][-3:-1] == (combine_plan, 3)
+            assert calls[-1][4] is None
             assert calls[-1][8] == calls[-1][-1] == 32
         # A mask alone has no proven fan-out bound. Legacy six-tuples have no private plan.
-        for legacy in (tuple(h), v1.Buffer.dispatch(buf, x, **layout)[4]):
+        for op in (v1.Buffer.dispatch, v1.Buffer.combine):
+            try:
+                op(buf, x, handle=tuple(h))
+            except ValueError as error:
+                assert 'original V1 handle' in str(error)
+            else:
+                raise AssertionError("accepted compact tuple without return plan")
+        try:
+            v1.Buffer.combine(buf, SimpleNamespace(size=lambda d: (15,1536)[d],element_size=lambda:2), h)
+        except ValueError as error:
+            assert 'num_recv_tokens' in str(error)
+        else:
+            raise AssertionError("accepted wrong number of rows")
+        indexed = v1.Buffer.dispatch(buf, x, **layout)[4]
+        for legacy in (tuple(indexed), indexed):
             v1.Buffer.combine(buf, x, legacy)
             assert calls[-1][-3:-1] == (None, 0)
+            assert calls[-1][4] is x
             try:
                 v1.Buffer.dispatch(buf, x, handle=legacy, topk_weights=changed)
             except ValueError as error:

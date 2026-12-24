@@ -1395,6 +1395,9 @@ class ElasticBuffer(BufferLifecycle):
                     None,
                     None,
                 )
+            # Unpermute restores receive order via recv_to_expanded_idx. Compact Combine has no src tensor.
+            if recv_src_idx is None and combine_x.size(0) != handle.num_recv_tokens:
+                raise ValueError("combine input must match the handle num_recv_tokens")
             epilogue = record_native(
                 "intranode_combine",
                 self._native._intranode_combine_begin,

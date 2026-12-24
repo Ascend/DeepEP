@@ -65,6 +65,20 @@ def test_clos_weighted_cached_metadata_bytes(packed, slots, dtype):
         assert row["remote_x_bytes"] == row["remote_tx_rows"] * 128 * 2
         assert row["remote_scale_bytes"] == 0
     assert fresh["remote_src_idx_bytes"] == 8 and weighted["remote_src_idx_bytes"] == 0
+    compact = byte_ledger(
+        counts,
+        0,
+        tokens=2,
+        hidden=128,
+        topk=3,
+        dtype=dtype,
+        idx_bytes=8,
+        op="dispatch",
+        channel_metadata=packed,
+        sends_src_idx=False,
+    )
+    assert compact == weighted
+    assert fresh["remote_application_bytes"] - compact["remote_application_bytes"] == 8
     assert weighted["remote_topk_idx_bytes"] == slots * 8
     assert weighted["remote_weight_bytes"] == slots * 4
     assert weighted["remote_application_bytes"] == cached["remote_application_bytes"] + slots * 12

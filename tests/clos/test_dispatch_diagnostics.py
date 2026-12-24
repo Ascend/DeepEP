@@ -98,17 +98,27 @@ def test_dense_metadata_wqes(bench, ep):
             "cached-dispatch-weighted": cached * (ep - 1),
         }
 
+        ops["dispatch"]["sends_src_idx"] = False
+        assert bench.dispatch_diagnostics._expected_metadata_wqes(channel * 32, ep - 1, config, ops) == {
+            "dispatch": cached * (ep - 1),
+            "cached-dispatch-weighted": cached * (ep - 1),
+        }
+
 
 @pytest.mark.parametrize("group,counts", [(8, (9, 4)), (1, (15, 10))])
-def test_metadata_wqes_per_sample(bench, tmp_path, group, counts):
+@pytest.mark.parametrize("indexed", [False, True])
+def test_metadata_wqes_per_sample(bench, tmp_path, group, counts, indexed):
     diag = bench.dispatch_diagnostics
     # Peer 1 has data in channels 0, 1 and 4. Peer 2 has data in 0 and 3.
     # Ignore self, masked experts and repeated hits on one peer. Channel 7 is empty.
     routes = [[2, 3, 4], [2, 0, -1], [-1] * 3, [4, 5, -1], [3, -1, -1]] + [[-1] * 3] * 3
     config = dict(dtype="bf16", num_channels=8, num_topk=3, experts_per_rank=2)
     fresh, cached = counts
+    if not indexed:
+        fresh = cached
     metadata = {"dispatch": (fresh - 2, 2), "cached-dispatch": (0, 0), "cached-dispatch-weighted": (1, cached - 1)}
     ops = {op: dict(metadata_group_size=None if op == "cached-dispatch" else group) for op in diag.OPS}
+    ops["dispatch"]["sends_src_idx"] = indexed
     ref = capture_rank(bench, tmp_path, 0, metadata=metadata)
     record = dict(rank=0, config=config, operators=ops, dispatch_diagnostics=ref)
     case = dict(name="metadata", aiv=2)
@@ -116,6 +126,7 @@ def test_metadata_wqes_per_sample(bench, tmp_path, group, counts):
     for row in summary:
         if row["metric"] == "metadata_wqes":
             assert row["metadata_group_size"] == ops[row["op"]]["metadata_group_size"]
+            assert row["sends_src_idx"] == (row["op"] == "dispatch" and indexed)
             assert row["mean_per_rank_sum"] == sum(metadata[row["op"]])
     # A single wrong sample must fail even if the timing and artifact identity are valid.
     path = tmp_path / diag.RAW_FILE

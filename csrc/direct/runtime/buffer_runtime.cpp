@@ -418,24 +418,34 @@ BufferRuntime::IntranodeDispatch(torch::Tensor x, c10::optional<torch::Tensor> x
                                  c10::optional<torch::Tensor> cached_rank_prefix_matrix,
                                  c10::optional<torch::Tensor> cached_channel_prefix_matrix, int64_t expert_alignment,
                                  int64_t num_worst_tokens, int64_t num_aiv, int64_t num_max_nvl_chunked_send_tokens,
-                                 int64_t num_max_nvl_chunked_recv_tokens, bool zero_copy,
+                                 int64_t num_max_nvl_chunked_recv_tokens, bool /*zero_copy*/,
                                  c10::optional<int64_t> allocation_stream_id,
                                  c10::optional<int64_t> num_max_tokens_per_rank, int64_t udma_peers_per_worker,
                                  int64_t udma_wqes_per_visit, const std::vector<int64_t>& launch_plan)
 {
-    auto result = IntranodeDispatchWithPlan(x, x_scales, topk_idx, topk_weights, num_tokens_per_rank, is_token_in_rank,
-                                            num_tokens_per_expert, cached_num_recv_tokens, cached_rank_prefix_matrix,
-                                            cached_channel_prefix_matrix, expert_alignment, num_worst_tokens, num_aiv,
-                                            num_max_nvl_chunked_send_tokens, num_max_nvl_chunked_recv_tokens, zero_copy,
-                                            allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker,
-                                            udma_wqes_per_visit, c10::nullopt, launch_plan);
-    return {std::get<0>(result), std::get<1>(result), std::get<2>(result), std::get<3>(result), std::get<4>(result),
-            std::get<5>(result), std::get<6>(result), std::get<7>(result), std::get<8>(result), std::get<9>(result)};
+    // This entry only returns the legacy tuple. Its caller cannot use a compact Combine plan.
+    TORCH_CHECK((num_aiv == 0 || num_aiv >= 8) && num_aiv <= num_device_aiv_,
+                "dispatch communication num_aiv must be zero or >=8 and must not exceed the device AIV core count ",
+                num_device_aiv_, ", got ", num_aiv);
+    auto result = ascend_deepep::ops::Dispatch(
+        x, x_scales, topk_idx, topk_weights, num_tokens_per_rank, is_token_in_rank, num_tokens_per_expert,
+        cached_num_recv_tokens, cached_rank_prefix_matrix, cached_channel_prefix_matrix, expert_alignment,
+        num_worst_tokens, num_aiv, num_max_nvl_chunked_send_tokens, num_max_nvl_chunked_recv_tokens,
+        static_cast<int>(rank_), static_cast<int>(num_ranks_),
+        static_cast<std::size_t>(num_bytes_ > 0 ? num_bytes_ : kCommMetaBytes), notify_workspace_bytes_,
+        symmetric_workspace_active_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(),
+        KernelWorkspace(), allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit,
+        c10::nullopt, nullptr, false, dispatch_output_control_, launch_plan, c10::nullopt, false, false, 0,
+        kernel_trace_.get());
+    symmetric_workspace_active_ = true;
+    return {std::get<0>(result),         std::get<1>(result), std::get<2>(result), std::get<3>(result),
+            std::get<4>(result),         std::get<5>(result), std::get<6>(result), std::get<7>(result),
+            std::get<8>(result).value(), std::get<9>(result)};
 }
 
 std::tuple<torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>,
-           std::vector<int64_t>, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
-           c10::optional<torch::Tensor>, c10::optional<torch::Tensor>>
+           std::vector<int64_t>, torch::Tensor, torch::Tensor, torch::Tensor, c10::optional<torch::Tensor>,
+           torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>>
 BufferRuntime::IntranodeDispatchWithPlan(
     torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<torch::Tensor> topk_idx,
     c10::optional<torch::Tensor> topk_weights, c10::optional<torch::Tensor> num_tokens_per_rank,
@@ -467,11 +477,7 @@ BufferRuntime::IntranodeDispatchWithPlan(
     return std::tuple_cat(std::move(result), std::make_tuple(std::move(combine_plan)));
 }
 
-std::tuple<std::tuple<torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>,
-                      c10::optional<torch::Tensor>, std::vector<int64_t>, torch::Tensor, torch::Tensor, torch::Tensor,
-                      torch::Tensor, torch::Tensor, c10::optional<torch::Tensor>>,
-           std::vector<torch::Tensor>>
-BufferRuntime::IntranodeDispatchWithHandle(
+std::tuple<ascend_deepep::ops::DispatchResult, std::vector<torch::Tensor>> BufferRuntime::IntranodeDispatchWithHandle(
     torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<torch::Tensor> topk_idx,
     c10::optional<torch::Tensor> topk_weights, c10::optional<torch::Tensor> num_tokens_per_rank,
     torch::Tensor is_token_in_rank, c10::optional<torch::Tensor> num_tokens_per_expert, int64_t cached_num_recv_tokens,
@@ -504,7 +510,7 @@ BufferRuntime::IntranodeDispatchWithHandle(
 
 std::tuple<torch::Tensor, c10::optional<torch::Tensor>> BufferRuntime::IntranodeCombine(
     torch::Tensor x, c10::optional<torch::Tensor> topk_weights, c10::optional<torch::Tensor> bias_0,
-    c10::optional<torch::Tensor> bias_1, torch::Tensor src_idx, torch::Tensor rank_prefix_matrix,
+    c10::optional<torch::Tensor> bias_1, c10::optional<torch::Tensor> src_idx, torch::Tensor rank_prefix_matrix,
     torch::Tensor channel_prefix_matrix, torch::Tensor send_head, int64_t num_aiv,
     int64_t num_max_nvl_chunked_send_tokens, int64_t num_max_nvl_chunked_recv_tokens,
     c10::optional<int64_t> allocation_stream_id, c10::optional<int64_t> num_max_tokens_per_rank,
@@ -523,7 +529,7 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> BufferRuntime::Intranode
 
 c10::intrusive_ptr<ascend_deepep::ops::CombineEpilogue> BufferRuntime::BeginCombine(
     torch::Tensor x, c10::optional<torch::Tensor> topk_weights, c10::optional<torch::Tensor> bias_0,
-    c10::optional<torch::Tensor> bias_1, torch::Tensor src_idx, torch::Tensor rank_prefix_matrix,
+    c10::optional<torch::Tensor> bias_1, c10::optional<torch::Tensor> src_idx, torch::Tensor rank_prefix_matrix,
     torch::Tensor channel_prefix_matrix, torch::Tensor send_head, int64_t num_aiv,
     int64_t num_max_nvl_chunked_send_tokens, int64_t num_max_nvl_chunked_recv_tokens,
     c10::optional<int64_t> allocation_stream_id, c10::optional<int64_t> num_max_tokens_per_rank,

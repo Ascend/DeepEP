@@ -112,7 +112,8 @@ struct SubmitDispatchChannelMetadata {
         const bool grouped = td.udma_workers_per_peer == 1U;
         const bool submit_topk = grouped ? ((ch + 1U) % kChannelMetadataGroupSize == 0 || ch + 1U == td.num_channels)
                                          : has_rows;
-        if (!submit_topk && (!has_rows || td.cached_mode)) return;
+        const bool send_src = NeedsDispatchSourceIndices(td.cached_mode, td.combine_plan);
+        if (!submit_topk && (!has_rows || !send_src)) return;
         const uint32_t begin = grouped ? ch - ch % kChannelMetadataGroupSize : ch;
         const uint64_t started = trace.Now();
         for (uint32_t p = 0; p < sender.Count(); ++p) {
@@ -120,9 +121,9 @@ struct SubmitDispatchChannelMetadata {
             const uint32_t rank_base = prefixes.RankBase(peer);
             const uint32_t end = prefixes.End(p, ch);
             const uint64_t peer_slot = uint64_t(peer) * td.num_channels * plan_stride;
-            // Fresh src_idx is still a direct read of this channel's original plan.
-            const uint32_t channel_first = (!td.cached_mode || !grouped) ? prefixes.First(p, ch) : 0U;
-            if (!td.cached_mode && has_rows && end != channel_first) {
+            // Only indexed Fresh reads src_idx from this channel's original plan.
+            const uint32_t channel_first = (send_src || !grouped) ? prefixes.First(p, ch) : 0U;
+            if (send_src && has_rows && end != channel_first) {
                 const uint64_t slot = peer_slot + uint64_t(ch) * plan_stride;
                 const uint64_t source = plan_base + slot * sizeof(int32_t);
                 const uint64_t row = uint64_t(rank_base) + channel_first;

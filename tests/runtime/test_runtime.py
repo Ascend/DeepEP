@@ -285,8 +285,8 @@ def test_selected_consumers_preserve_producer_protection_and_ownership(
 
 
 @pytest.mark.parametrize("comm_allocation", [False, True])
-@pytest.mark.parametrize("transport", ["udma", "mte"])
-def test_direct_v1_layout_dispatch_streams(event_backend, monkeypatch, comm_allocation, transport):
+@pytest.mark.parametrize("transport,compact", [("udma", True), ("udma", False), ("mte", False)])
+def test_direct_v1_layout_dispatch_streams(event_backend, monkeypatch, comm_allocation, transport, compact):
     import weakref
     from collections import namedtuple
     from contextlib import contextmanager
@@ -338,10 +338,10 @@ def test_direct_v1_layout_dispatch_streams(event_backend, monkeypatch, comm_allo
             rp,
             cp,
             rcp,
-            Tensor("src"),
+            None if compact else Tensor("src"),
             head,
             plan,
-            Tensor("combine", storage) if shared else None,
+            Tensor("combine", storage) if compact else None,
         )
 
     npu.current_stream = lambda device=None: current
@@ -385,7 +385,7 @@ def test_direct_v1_layout_dispatch_streams(event_backend, monkeypatch, comm_allo
     data = ("x", "idx", "w")
     fields = ("rp", "cp", "rcp", "src", "mask", "head")
     counts = ("rank", "mask") if shared else ("rank", "expert", "mask")
-    routes = ("rp", "src", "mask") if shared else fields
+    routes = ("rp", "mask") if compact else ("rp", "src", "mask") if shared else fields
     assert [(name, s) for name, s in log if name not in ("record", "wait")] == [
         (name, caller) for name in counts + data + routes
     ]
@@ -422,7 +422,7 @@ def test_direct_v1_layout_dispatch_streams(event_backend, monkeypatch, comm_allo
     with switch(third):
         layout.current_stream_wait(release_handle=True)
         assert log == [("wait", third)] + [(name, third) for name in counts]
-        for cached_handle in (handle, tuple(handle)):
+        for cached_handle in (handle,) if compact else (handle, tuple(handle)):
             cached = buf.dispatch(Tensor("input"), handle=cached_handle, config=config, **flags)[-1]
             log.clear()
             with switch(caller):
@@ -488,11 +488,11 @@ def test_direct_dispatch_handle_consumer_lifetime(event_backend, monkeypatch, co
     public = ("idx", "ranks", "experts", "counts")
     layout = ("rp", "cp", "rcp", "recv", "membership", "head")
     permute = ("offsets", "actual", "mapping") if expanded else ()
-    routes = ("rp", "recv", "membership") if shared else layout + ("plan", "combine")
+    routes = ("rp", "membership") if shared else layout + ("plan", "combine")
     fields = ("idx",) + routes + (permute[:1] if shared else public[1:] + permute)
     handle = elastic.EPHandle(expanded, 8, 1, 16, 32, Tensor("idx"), 8, 0, [], *map(Tensor, public[1:]), None, None)
     handle._buffer_owner = instance
-    handle._dispatch_layout = tuple(map(Tensor, layout))
+    handle._dispatch_layout = tuple(None if shared and name == "recv" else Tensor(name) for name in layout)
     handle._dispatch_plan = Tensor("plan")
     handle._combine_plan = Tensor("combine")
     handle._permute_layout = (*map(Tensor, permute), [8]) if expanded else None
@@ -567,7 +567,7 @@ def test_direct_v2_events_do_not_retain_buffer(event_backend, monkeypatch, expan
         dispatch_host_entry_version = 1
 
         def intranode_dispatch_from_topk(self, *args):
-            result = (Tensor(), None, Tensor(), None, [8], *(Tensor() for _ in range(6)))
+            result = (Tensor(), None, Tensor(), None, [8], Tensor(), Tensor(), Tensor(), None, Tensor(), Tensor())
             return result, tuple(Tensor() for _ in range(4)), Tensor()
 
         def intranode_dispatch_with_plan(self, *args):

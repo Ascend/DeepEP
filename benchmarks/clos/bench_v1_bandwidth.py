@@ -227,10 +227,12 @@ def worker(args):
                 if not cached:
                     golden._assert_recv_storage("dispatch indices", dispatched[1], buffer)
                     golden._assert_recv_storage("dispatch weights", dispatched[2], buffer)
-                    golden._assert_recv_storage("dispatch source indices", dispatched[4][3], buffer)
+                    if dispatched[4][3] is not None:
+                        golden._assert_recv_storage("dispatch source indices", dispatched[4][3], buffer)
             if not cached:
                 if dispatched[4].num_channels != args.num_channels:
                     raise AssertionError("V1 handle channel count differs from the requested Notify cores")
+                shared.check_fresh_sources(golden, dispatched[4], ref, rank, golden._x_tensor(dispatched[0]).size(0))
                 golden._assert_equal("dispatch indices", dispatched[1], ref["recv_topk_idx"])
                 golden._assert_equal("dispatch weights", dispatched[2], ref["recv_topk_weights"])
                 golden._assert_equal(
@@ -240,7 +242,6 @@ def worker(args):
                     ("rank prefix", dispatched[4][0], ref["rank_prefix"]),
                     ("local prefix", dispatched[4][1], ref["local_channel_prefix"]),
                     ("recv prefix", dispatched[4][2], ref["recv_channel_prefix"]),
-                    ("src_idx", dispatched[4][3], ref["recv_src_idx"]),
                     ("send_head", dispatched[4][5], ref["send_head"]),
                 ]:
                     golden._assert_equal(name, value, wanted)
@@ -288,7 +289,9 @@ def worker(args):
         if expanded:
             eh = expansion[2]
             golden._assert_permute_route_storage(
-                (eh.expert_offsets, eh.actual_expert_counts, eh.recv_to_expanded_idx), dispatched[4][3].numel(), args
+                (eh.expert_offsets, eh.actual_expert_counts, eh.recv_to_expanded_idx),
+                golden._x_tensor(dispatched[0]).size(0),
+                args,
             )
         handles = (dispatched[4], expansion[2] if expanded else None)
         recv = expansion[0] if expanded else dispatched[0]
@@ -348,7 +351,16 @@ def worker(args):
             combine_weighted=lambda: combine(True),
         )
         operators, diagnostics = shared.measure_operators(
-            args, buffer, functions, wait, counts, rank, device, destination, idx.element_size()
+            args,
+            buffer,
+            functions,
+            wait,
+            counts,
+            rank,
+            device,
+            destination,
+            idx.element_size(),
+            fresh_has_src_idx=handles[0][3] is not None,
         )
         if library_identity(shared.loaded_identity()) != library_identity(identity):
             raise RuntimeError("loaded libraries changed during benchmark")

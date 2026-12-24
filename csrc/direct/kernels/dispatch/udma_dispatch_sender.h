@@ -141,7 +141,8 @@ public:
                     (out[2] && scale_bytes && !out[1]) ||
                     out[0] > UINT64_MAX - out[2] * x_bytes || out[1] > UINT64_MAX - out[2] * scale_bytes ||
                     (td.metadata_direct_output &&
-                        (!ValidMetadataOutput(out[kOutputSrcWord], uint32_t(out[2]), !td.cached_mode ? sizeof(int32_t) : 0U) ||
+                        (!ValidMetadataOutput(out[kOutputSrcWord], uint32_t(out[2]),
+                            NeedsDispatchSourceIndices(td.cached_mode, td.combine_plan) ? sizeof(int32_t) : 0U) ||
                          !ValidMetadataOutput(out[kOutputWeightWord], uint32_t(out[2]), td.has_topk_weights ? td.num_topk * sizeof(float) : 0U) ||
                          !ValidMetadataOutput(out[kOutputTopkWord], uint32_t(out[2]), !td.omit_topk_output ? td.num_topk * sizeof(topk_idx_t) : 0U)))) {
                     AscendC::printf("dispatch output descriptor mismatch rank=%u peer=%u epoch=%llu remote=%llu\n",

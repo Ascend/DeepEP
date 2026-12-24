@@ -406,8 +406,18 @@ def parse_profile_collective(dist, error_path, *args, **kwargs):
     return profile
 
 
+def check_fresh_sources(golden, handle, ref, rank, rows):
+    from deep_ep.backends.direct._native import load_native_module
+
+    # A single checkout can validate older wheels that still return the source tensor.
+    legacy = getattr(load_native_module(), "dispatch_channel_metadata_version", 0) < 6
+    golden._assert_dispatch_sources(handle, ref, rank, rows, compact=True, legacy=legacy)
+
+
 @dispatch_diagnostics.device_timing(False)
-def measure_operators(args, buffer, functions, wait, counts, rank, device, destination, idx_bytes):
+def measure_operators(
+    args, buffer, functions, wait, counts, rank, device, destination, idx_bytes, *, fresh_has_src_idx=True
+):
     """Use identical profiler, warmup, and caller-stream sampling for both APIs."""
     import torch
     import torch.distributed as dist
@@ -519,8 +529,10 @@ def measure_operators(args, buffer, functions, wait, counts, rank, device, desti
                 # Fresh reports SHMEM in bit 3. Cached weight packing (bit 0) always uses SHMEM.
                 shmem_bit = 1 << 3 if op == "dispatch" else 1
                 metadata_pack_storage = "shmem" if native.last_dispatch_metadata_options() & shmem_bit else "tensor"
+        sends_src_idx = op == "dispatch" and fresh_has_src_idx
         operators[op] = dict(
             profile=profile,
+            sends_src_idx=sends_src_idx,
             whole_channel=whole_channel,
             channel_metadata=channel_metadata,
             metadata_pack_storage=metadata_pack_storage,
@@ -536,6 +548,7 @@ def measure_operators(args, buffer, functions, wait, counts, rank, device, desti
                 idx_bytes=idx_bytes,
                 op=op,
                 channel_metadata=channel_metadata,
+                sends_src_idx=sends_src_idx,
             ),
         )
         write_json(destination / op / "measurement.json", operators[op])
@@ -714,12 +727,13 @@ def worker(args):
                     ref["expert_counts"].cumsum(0, dtype=torch.int32),
                 ),
                 ("local prefix", handle._dispatch_layout[1], ref["local_channel_prefix"]),
-                ("src_idx", handle._dispatch_layout[3], ref["recv_src_idx"]),
                 ("send_head", handle._dispatch_layout[5], ref["send_head"]),
                 ("recv prefix", handle._dispatch_layout[2], ref["recv_channel_prefix"]),
             ]:
                 golden._assert_equal(name, value, wanted)
             expected_rows = sum(counts["rows"][p][rank] for p in range(args.ep_size))
+            if not cached:
+                check_fresh_sources(golden, handle, ref, rank, expected_rows)
             if handle.num_recv_tokens != expected_rows:
                 raise AssertionError("independent route count disagrees with actual receive rows")
             # Return independent CPU expert input, never use kernel output as golden.
@@ -800,7 +814,16 @@ def worker(args):
             combine_weighted=lambda: combine(True),
         )
         operators, diagnostics = measure_operators(
-            args, buffer, functions, wait, counts, rank, device, destination, idx.element_size()
+            args,
+            buffer,
+            functions,
+            wait,
+            counts,
+            rank,
+            device,
+            destination,
+            idx.element_size(),
+            fresh_has_src_idx=handle._dispatch_layout[3] is not None,
         )
         if library_identity(loaded_identity()) != library_identity(identity):
             raise RuntimeError("loaded libraries changed during benchmark")
@@ -1045,6 +1068,7 @@ def report(root):
                     idx_bytes=import_size,
                     op=op,
                     channel_metadata=data.get("channel_metadata", False),
+                    sends_src_idx=data.get("sends_src_idx", op == "dispatch"),
                 )
                 if data["bytes"] != expected:
                     raise ValueError("byte ledger changed")

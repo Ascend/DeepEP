@@ -33,7 +33,7 @@ __aicore__ inline void CombineRemoteImpl(
     sender.SetTrace(&trace);
     trace.Set(Trace::PayloadPeers, sender.Count());
     AscendC::GlobalTensor<int32_t> src_gm, rank_gm;
-    src_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(src_idx));
+    if constexpr (!Compact) src_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(src_idx));
     rank_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rank_prefix));
     // Dispatch stores all channels of one source rank contiguously. Ownership
     // here is per peer, so channel boundaries need not split the return stream.
@@ -51,7 +51,7 @@ __aicore__ inline void CombineRemoteImpl(
         const uint32_t peer = sender.Rank(p);
         row[p] = peer ? rank_gm.GetValue((peer - 1) * td.world_size + td.rank) : 0;
         end[p] = rank_gm.GetValue(peer * td.world_size + td.rank);
-        // Split the original peer row interval, retaining src_idx and output addresses.
+        // Split the original peer row interval without changing the return offsets.
         const uint32_t begin = row[p], length = end[p] - begin;
         peer_begin[p] = begin;
         // Validate both endpoints with the existing peer-interval guard.

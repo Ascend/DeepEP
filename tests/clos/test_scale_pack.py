@@ -69,8 +69,8 @@ static_assert(MakePackedChannelLayout(0, 7, true).bytes == 0);
 static_assert(MakePackedChannelLayout(1, 3, true).weights_offset == 32);
 
 constexpr int64_t base = 64*512 + 34304; // control + aligned fresh notify for 256 experts
-constexpr auto layout(int64_t bytes, bool pack, bool cached = false, bool weighted = true) {
-    return MakeDispatchWorkspaceLayout(base, 64, 32, 64, 3072, 16, true, weighted, 0, 0, true, pack, bytes, cached);
+constexpr auto layout(int64_t bytes, bool pack, bool cached = false, bool weighted = true, bool omit_src_idx = false) {
+    return MakeDispatchWorkspaceLayout(base, 64, 32, 64, 3072, 16, true, weighted, 0, 0, true, pack, bytes, cached, omit_src_idx);
 }
 constexpr auto receive = layout(2<<20, false);
 constexpr int64_t front = base + receive.total_bytes;
@@ -90,6 +90,15 @@ static_assert(fresh.packed_weights_offset == exact - elements*4 && cached.packed
 static_assert(layout(exact+31, true).packed_end_offset == exact);
 static_assert(layout(exact+32, true).packed_indices_offset == front+32);
 
+// Compact handles don't stage source rows. Fresh and Cached must agree on the packed tail.
+constexpr auto compact = layout(2<<20, false, false, true, true);
+static_assert(compact.topk_idx_buffer_offset == receive.src_idx_buffer_offset);
+static_assert(compact.total_bytes + 64*4 == receive.total_bytes);
+constexpr auto compact_exact = exact - 64*4;
+static_assert(layout(compact_exact, true, false, true, true).packed_indices_offset == front-64*4);
+static_assert(layout(compact_exact, true, true, true, true).packed_indices_offset == front-64*4);
+static_assert(layout(compact_exact-1, true, true, true, true).total_bytes == 0);
+
 // No weight rows at either end of the workspace for an unweighted fresh dispatch.
 constexpr int64_t unweighted_front = front - 64*16*4;
 constexpr int64_t index_only = unweighted_front + elements*sizeof(INDEX_TYPE);
@@ -100,11 +109,12 @@ static_assert(layout(index_only-1, true, false, false).packed_end_offset == 0);
 
 // EP512 FP8 dispatch. 62 channels pad T=16384 to 16864 rows
 // per peer, more than any of the 8/16/32/64-channel launches.
-constexpr auto large_layout(int64_t bytes, bool pack, bool cached = false) {
+constexpr auto large_layout(int64_t bytes, bool pack, bool cached = false, bool omit_src_idx = true) {
     return MakeDispatchWorkspaceLayout(4LL<<20, 512, 62, 512*16384, 7168, 8, true, true,
-                                       512, 16384*512, true, pack ? 16384 : 0, bytes, cached);
+                                       512, 16384*512, true, pack ? 16384 : 0, bytes, cached, omit_src_idx);
 }
 constexpr auto large_front = (4LL<<20) + large_layout(8LL<<30, false).total_bytes;
+static_assert(large_layout(8LL<<30, false, false, false).total_bytes == large_layout(8LL<<30, false).total_bytes + (32LL<<20));
 constexpr auto large_elements = 512LL * 16864 * 8;
 constexpr auto large_exact = large_front + large_elements * (sizeof(ascend_deepep::topk_idx_t) + 4);
 static_assert(large_front > (4LL<<30) && large_exact <= (5700LL<<20));
