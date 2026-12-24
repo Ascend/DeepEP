@@ -1061,7 +1061,24 @@ def verify_dispatch(recv, handle, entries, args, world, m, routes=None):
             reference = payload(sources, tokens, args.hidden, torch.float32)
             if smooth:
                 reference_q, reference_scale = smooth_reference(reference, coefficient)
-                torch.testing.assert_close(block[order], reference_q.float(), rtol=0, atol=0)
+                actual_q = block[order]
+                if not torch.equal(actual_q.to(torch.int8), reference_q):
+                    raise AssertionError("Smooth INT8 payload or row association was not preserved")
+                # Compare after dequantization with the row's quantization
+                # step.  Sentinel columns make the step larger for some rows,
+                # so a fixed absolute tolerance can reject valid rounding.
+                expected = reference * coefficient
+                dequantized = actual_q * scales[order]
+                row_atol = reference_scale * 0.5 + 1e-6
+                error = (dequantized - expected).abs()
+                invalid = error > row_atol
+                if bool(invalid.any()):
+                    bad_rows = int(invalid.any(dim=1).sum())
+                    max_diff = float(error.max())
+                    raise AssertionError(
+                        f"Smooth INT8 payload mismatch bad_rows={bad_rows} "
+                        f"max_diff={max_diff:.8f}"
+                    )
                 if not torch.equal(scales[order].contiguous().view(torch.int32), reference_scale.view(torch.int32)):
                     raise AssertionError("Smooth INT8 scale bits or row association were not preserved")
                 verify_group4_metadata(handle, args, world, rank, m, local, start, rows, order, routes)
