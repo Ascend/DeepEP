@@ -227,18 +227,19 @@ V1 和 V2 均可用 `--combine-aiv` 指定 Combine 通信和独立 Notify 的核
 为 Unpermute、通信和归约的耗时之和，不含 Notify。用 `--report-only` 重算旧版 V1 融合结果时，
 保留 `fused_combine_us`，独立通信和归约耗时显示为 N/A。
 
-全 Clos 的 UDMA peer 调度支持 EP512。Dispatch 和 Combine 根据通信核数自动选择每核的
+全 Clos 的 EP256 和 EP512 使用两档 UDMA peer 调度。Dispatch 和 Combine 根据通信核数自动选择每核的
 远端 rank 数，跳过本 rank。每个发送核独占一个 QP，复用同一 Buffer 切换核数时无需重建连接。
 
-| EP512 通信 AIV | 每核最多负责的远端 rank | 最后一个发送核负责的远端 rank | 发送 QP 数 |
-| --- | --- | --- | --- |
-| 8 | 64 | 63 | 8 |
-| 16 | 64 | 63 | 8 |
-| 32 | 16 | 15 | 32 |
+| EP | 通信 AIV（偶数） | 每核最多负责的远端 rank | 最后一个发送核负责的远端 rank | 发送 QP 数 |
+| --- | --- | --- | --- | --- |
+| 256 | 8～30 | 32 | 31 | 8 |
+| 256 | 32～64 | 8 | 7 | 32 |
+| 512 | 8～30 | 64 | 63 | 8 |
+| 512 | 32～64 | 16 | 15 | 32 |
 
-8～30 个通信 AIV 共用 8 个发送核，32～64 个通信 AIV 使用 32 个发送核。
 16 核调用仍启动 16 个 AIV，其余 8 个可承担元数据或本地拷贝工作。
-初始化仅预留 P64 与 P16 的并集，每 rank 共 894 条逻辑通道，其中 64 条使用 QP0。
+初始化只预留[两档发送计划的并集](global_clos_qp_reuse.md)。EP256 的 P32 与 P8 每 rank 共 446 条逻辑通道，
+其中 32 条使用 QP0。EP512 的 P64 与 P16 每 rank 共 894 条逻辑通道，其中 64 条使用 QP0。
 
 V2 的 `do_expand=False/True` 共享上述调度。Dispatch 的载荷仍直接写入接收张量。
 V1 和 V2 的 peer UDMA 紧凑 Combine 都按 `token_capacity × min(EP, 预留 topk)` 计算回传行数。
@@ -247,7 +248,7 @@ V1 使用带 `topk_idx` 的首次 Dispatch 所返回的原始 handle，拆分后
 
 EP512 默认在非图捕获的 fresh Dispatch 和持有完整路由计划的带权 cached Dispatch 中
 按通道打包元数据。每核只加载自己负责的 Peer 的 token 列表，同一个输入块的 TopK 索引和
-权重由这些 Peer 共用。Ascend950 上，表中三档核数在带权 TopK8 下均可采用 128 个 token
+权重由这些 Peer 共用。Ascend950 上，8、16、32 核在带权 TopK8 下均可采用 128 个 token
 的双缓冲分块。TopK 较大时根据 UB 余量缩小分块。
 
 打包只传输有效行，发送暂存区仍按每个 Peer 和通道的最大行数预留。fresh 和带权 cached
@@ -260,7 +261,7 @@ EP512 默认在非图捕获的 fresh Dispatch 和持有完整路由计划的带�
 或打包区与输入重叠，fresh 会在通信流上临时分配张量，带权 cached 的打包路径会在
 启动 Notify 前报错。详见[接口说明](api.md)。
 
-带宽测试使用 `--ep-size 512 --aiv 8 16 32` 可依次覆盖三档核数。EP512 默认 32 台、
+带宽测试使用 `--ep-size 256 --aiv 8 16 32` 或 `--ep-size 512 --aiv 8 16 32` 可覆盖两档发送策略及 16 核复用。EP512 默认 32 台、
 每台 16 rank。每台 8 rank 时用 `--nnodes 64`，各节点的 `--node-rank` 为 0 到 63。
 EP256 默认 16 台、每台 16 rank；每台 8 rank 时用
 `--nnodes 32`，各节点的 `--node-rank` 为 0 到 31。EP32 默认两机、每机 16 rank；

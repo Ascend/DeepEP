@@ -1013,12 +1013,13 @@ def test_launch_profiles_are_immutable_cached_and_ep_scoped():
             (32,(4,1,1,32), (4,1,1,32), (4,1,1,32), (4,1,1,32)),
             (64,(8,1,1,32), (8,1,1,32), (8,1,1,32), (4,1,1,32)),
             (128,(16,1,1,32),(8,1,1,16),(16,1,1,32),(8,1,1,16)),
-            (256,(32,1,1,32),(16,1,1,16),(32,1,1,32),(16,1,1,16)),
+            (256,(32,1,1,32),(8,1,1,32), (32,1,1,32),(8,1,1,32)),
+            (512,(64,1,1,32),(16,1,1,32),(64,1,1,32),(16,1,1,32)),
         ):
             base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
             before = base.signature()
             for cores in (0,*range(8,65,2)):
-                high = (cores or 32) >= (16 if ep >= 128 else 32)
+                high = (cores or 32) >= (16 if ep == 128 else 32)
                 dispatch, combine = (d32,c32) if high else (d8,c8)
                 if ep == 8 and cores == 12:
                     dispatch = (1,1,1,32)
@@ -1088,14 +1089,15 @@ def test_core_tiers_preserve_actual_budgets_and_capacity():
     """)
 
 
-def test_ep512_reserves_only_eight_and_thirty_two_sender_plans():
-    run_host("""
+@pytest.mark.parametrize("ep,low_p,high_p", [(256, 32, 8), (512, 64, 16)])
+def test_large_ep_reserves_only_eight_and_thirty_two_sender_plans(ep, low_p, high_p):
+    run_host(f"""
         from deep_ep.backends.direct.udma_policy import resolve_udma_policy
-        base = resolve_udma_policy(True,512,'udma',None,None,None,None,None)
+        base = resolve_udma_policy(True,{ep},'udma',None,None,None,None,None)
         before = base.signature()
-        assert base.reservation_spec() == 'rank:16:1:1;rank:64:1:1'
-        for cores in (8, 16, 32, 24, 30, 0, 64, 8):
-            senders, peers = (8, 64) if 0 < cores < 32 else (32, 16)
+        assert base.reservation_spec() == 'rank:{high_p}:1:1;rank:{low_p}:1:1'
+        for cores in (8, 16, 32, 24, 30, 0, 48, 64, 8):
+            senders, peers = (8, {low_p}) if 0 < cores < 32 else (32, {high_p})
             assert base.config(cores).udma_peers_per_worker == peers
             for op in ('dispatch', 'combine', 'weighted'):
                 copy = 1 if op == 'combine' and 16 <= cores < 32 else 2
@@ -1110,23 +1112,25 @@ def test_ep512_reserves_only_eight_and_thirty_two_sender_plans():
     """)
 
 
-def test_ep512_bandwidth_launch_on_16_and_8_device_nodes():
-    run_host("""
+@pytest.mark.parametrize("ep", [256, 512])
+def test_large_ep_bandwidth_launch_on_16_and_8_device_nodes(ep):
+    run_host(f"""
         sys.path.insert(0, 'benchmarks/clos')
         import bench_v2_bandwidth as bench
-        for nodes, local in ((32, 16), (64, 8)):
-            options = ['--ep-size','512','--node-rank',str(nodes-1),'--master-addr','192.0.2.1',
-                       '--run-id','ep512','--aiv','8','16','32']
-            if nodes == 64:
-                options.extend(['--nnodes','64'])
+        for local in (16, 8):
+            nodes = {ep} // local
+            options = ['--ep-size','{ep}','--node-rank',str(nodes-1),'--master-addr','192.0.2.1',
+                       '--run-id','ep{ep}','--aiv','8','16','32']
+            if local == 8:
+                options.extend(['--nnodes',str(nodes)])
             args = bench.arguments(options)
             assert args.nnodes == nodes and bench.local_world_size(args) == local
             for aiv in args.aiv:
-                case = dict(name=f'ep512_{aiv}', aiv=aiv, dtype='bf16', expand=1)
+                case = dict(name=f'ep{ep}_{{aiv}}', aiv=aiv, dtype='bf16', expand=1)
                 cmd = bench.worker_command(args, case, args.output)
-                assert f'--nproc-per-node={local}' in cmd and f'--node-rank={nodes-1}' in cmd
+                assert f'--nproc-per-node={{local}}' in cmd and f'--node-rank={{nodes-1}}' in cmd
                 assert cmd[cmd.index('--aiv') + 1] == str(aiv)
-                assert cmd[cmd.index('--ep-size') + 1] == '512'
+                assert cmd[cmd.index('--ep-size') + 1] == '{ep}'
     """)
 
 

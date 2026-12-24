@@ -93,13 +93,14 @@ def test_rank_candidates_and_auto_baseline():
     assert ep128[0]["id"] == "rank_p16_w1_q1_v32"
     assert ep128[0]["payload_aivs"] == 8
     assert all(c["order"] == "rank" for c in ep128)
-    for cores, peers in ((8, 32), (32, 16)):
-        ep256 = sweep.candidates(256, cores, 16)
-        assert ep256[0]["peers"] == peers and ep256[0]["workers"] == ep256[0]["qps"] == 1
-    for cores, peers, senders in ((8, 64, 8), (16, 64, 8), (30, 64, 8), (32, 16, 32), (64, 16, 32)):
-        ep512 = sweep.candidates(512, cores, 16)
-        assert ep512[0]["id"] == f"rank_p{peers}_w1_q1_v32"
-        assert ep512[0]["payload_aivs"] == senders
+    for ep in (256, 512):
+        for cores, senders in ((8, 8), (16, 8), (30, 8), (32, 32), (48, 32), (64, 32)):
+            plans = sweep.candidates(ep, cores, 16)
+            assert plans[0]["id"] == f"rank_p{ep // senders}_w1_q1_v32"
+            assert plans[0]["payload_aivs"] == senders
+            if cores >= 16:
+                # The intermediate plan is still available for manual tuning.
+                assert any(p["id"] == f"rank_p{ep // 16}_w1_q1_v16" for p in plans)
     for cores in (2, 4, 6):
         with pytest.raises(ValueError, match="communication cores"):
             sweep.candidates(64, cores, 16)
@@ -615,10 +616,15 @@ static_assert(WorkerPeer(16,128,0,8,0,kXorRankOrder)==0);
 static_assert(WorkerPeer(0,128,8,8,0,kXorRankOrder)==24);
 static_assert(WorkerPeer(0,128,15,8,6,kXorRankOrder)==15);
 static_assert(WorkerPeer(0,256,0,32,0,kXorRankOrder)==16);
-static_assert(WorkerPeer(0,256,8,16,0,kXorRankOrder)==32);
-static_assert(WorkerPeer(0,256,7,16,15,kXorRankOrder)==255);
-static_assert(WorkerPeer(0,256,15,16,14,kXorRankOrder)==15);
-static_assert(!UseXorOrder(256,8,kXorRankOrder));
+static_assert(pair_coverage(256,16,kXorRankOrder,32,1,255,0));
+static_assert(pair_coverage(256,16,kXorRankOrder,8,1,0,255));
+static_assert(WorkerPeer(0,256,8,8,0,kXorRankOrder)==24);
+static_assert(WorkerPeer(0,256,16,8,0,kXorRankOrder)==32);
+static_assert(WorkerPeer(0,256,24,8,0,kXorRankOrder)==40);
+static_assert(WorkerPeer(0,256,31,8,6,kXorRankOrder)==15);
+static_assert(Workers(256,8)==32 && WorkerCount(255,256,31,8)==7);
+static_assert(!UseXorOrder(256,16,kXorRankOrder));
+static_assert(MetadataFirst(256,32,16,kXorRankOrder,16,1)==8);
 static_assert(WorkerPeer(0,16,1,2,0,kXorRankOrder,16,1)==3);
 static_assert(WorkerPeer(0,16,1,2,0,kXorRankOrder,16,2)==5);
 static_assert(WorkerPeer(0,120,0,8,0,kXorRankOrder)==1);
@@ -664,7 +670,8 @@ void check_reservation(uint32_t world, std::initializer_list<Schedule> plans, ui
         if (UseXorOrder(world,p,order)) {
           assert(WorkerPeer(dst,world,owner,p,i,order,group,lanes)==src);
           if ((world==256 && p==32) || (world==512 && p==64)) {
-            assert(WorkerPeer(src,world,owner+8*(i/16),16,i%16,order,group,lanes)==dst);
+            const auto quarter=p/4;
+            assert(WorkerPeer(src,world,owner+8*(i/quarter),quarter,i%quarter,order,group,lanes)==dst);
           }
         } else {
           assert(dst==(src+1+owner*p+i)%world);
@@ -693,7 +700,8 @@ void check_reservation(uint32_t world, std::initializer_list<Schedule> plans, ui
       // Each automatic plan retains QP0 for some peers and omits it for others.
       assert(zero>0 && zero<world-1);
     }
-    if (world==512 && channels) assert(!reservations[rank].Allows(kRankOrder,32,1,1));
+    if ((world==256 || world==512) && channels)
+      assert(!reservations[rank].Allows(kRankOrder,world/16,1,1));
   }
 }
 int main() {
@@ -703,7 +711,7 @@ int main() {
   check_reservation(64,{{4,1},{8,1}},94,8);
   check_reservation(120,{{4,1},{8,1},{16,1}},667,32);
   check_reservation(128,{{8,1},{16,1}},190,16);
-  check_reservation(256,{{16,1},{32,1}},382,32);
+  check_reservation(256,{{8,1},{32,1}},446,32);
   check_reservation(512,{{16,1},{64,1}},894,64);
   for (uint32_t world : {4U,8U,16U,32U,64U,128U,256U,512U})
   for (uint32_t p : {1U,2U,4U,8U,16U,32U,64U})
@@ -720,10 +728,10 @@ int main() {
   assert(p16.Allows(0,16,1,1));
   assert(!p16.Allows(0,8,1,1) && !p16.Allows(0,16,1,2));
   assert(!p16.Allows(1,16,1,1) && !p16.Allows(3,16,1,1));
-  const QpReservation ab("rank:16:1:1;rank:32:1:1",0,256,16);
-  assert(ab.Allows(0,16,1,1) && ab.Allows(0,32,1,1));
+  const QpReservation all256("rank:8:1:1;rank:32:1:1",0,256,16);
+  assert(all256.Allows(0,8,1,1) && !all256.Allows(0,16,1,1) && all256.Allows(0,32,1,1));
   const QpReservation p32("rank:32:1:1",0,256,16);
-  assert(p32.Allows(0,32,1,1) && !p32.Allows(0,16,1,1));
+  assert(p32.Allows(0,32,1,1) && !p32.Allows(0,8,1,1));
   const QpReservation all512("rank:16:1:1;rank:64:1:1",511,512,16);
   assert(all512.Allows(0,16,1,1) && !all512.Allows(0,32,1,1) && all512.Allows(0,64,1,1));
   assert(!all512.Allows(0,64,2,1) && !all512.Allows(0,64,1,2));

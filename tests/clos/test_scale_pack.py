@@ -398,26 +398,26 @@ using namespace ascend_deepep;
 using namespace ascend_deepep::udma;
 static_assert(SupportsChannelMetadata(512, 8) && SupportsChannelMetadata(512, 128));
 static_assert(!SupportsChannelMetadata(513, 8) && !SupportsChannelMetadata(512, 129));
-constexpr uint32_t budget512(uint32_t peers, uint32_t channels, bool pingpong) {
-    return ChannelMetadataTileBudget(platform::kKernelUbBytes, DispatchMetadataScratchOffset(peers,1,512,channels),
+constexpr uint32_t tile_budget(uint32_t world, uint32_t peers, uint32_t channels, bool pingpong) {
+    return ChannelMetadataTileBudget(platform::kKernelUbBytes, DispatchMetadataScratchOffset(peers,1,world,channels),
                                      peers, pingpong);
 }
-static_assert(budget512(64,64,true) == 58768);
+static_assert(tile_budget(512,64,64,true) == 58768);
 static_assert(!ChannelMetadataTileBudget(1024,1025,64,true));
 static_assert(!ChannelMetadataTileBudget(1024,0,64,true));
-static_assert(!SelectChannelMetadataTile(64,64,128,8,true,budget512(64,64,true)).tokens);
-constexpr bool packing512(uint32_t peers) {
+static_assert(!SelectChannelMetadataTile(64,64,128,8,true,tile_budget(512,64,64,true)).tokens);
+constexpr bool packing(uint32_t world, uint32_t peers) {
     for (uint32_t channels=8; channels<=64; channels+=2)
     for (uint32_t bytes=4; bytes<=8; bytes+=4)
     for (uint32_t slots=1; slots<=2; ++slots)
     for (uint32_t k=8; k<=128; k*=2) {
-        const auto budget=budget512(peers,channels,slots==2);
+        const auto budget=tile_budget(world,peers,channels,slots==2);
         const auto tile=SelectChannelMetadataTile(0,peers,k,bytes,true,budget);
         if (!tile.tokens || (k==8 && tile.tokens!=128)) return false;
         const auto stride=(16384+8*channels-1)/(8*channels)*8;
         for (uint32_t count=peers-1; count<=peers; ++count) {
             const auto cache=ExtendMetadataPlanCache(tile,count,stride,budget);
-            const auto end=DispatchMetadataScratchOffset(peers,1,512,channels) +
+            const auto end=DispatchMetadataScratchOffset(peers,1,world,channels) +
                            slots*(ChannelMetadataDescriptorBytes(peers)+cache.input.bytes);
             if (cache.plan_tokens<tile.tokens || cache.plan_tokens%8 || cache.input.index_offset%32 ||
                 cache.input.weight_offset%32 || end>platform::kKernelUbBytes) return false;
@@ -425,7 +425,8 @@ constexpr bool packing512(uint32_t peers) {
     }
     return true;
 }
-static_assert(packing512(16) && packing512(32) && packing512(64));
+static_assert(packing(256,8) && packing(256,32));
+static_assert(packing(512,16) && packing(512,32) && packing(512,64));
 static_assert(ValidDispatchChannel(0, 0, 0, 0, 0, 0));
 static_assert(ValidDispatchChannel(8, 9, 4, 5, 7, 12));
 static_assert(!ValidDispatchChannel(8, 9, 4, 6, 7, 13)); // count exceeds short tail

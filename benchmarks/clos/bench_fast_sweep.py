@@ -46,10 +46,8 @@ def candidates(ep, aiv, group_size, visits=(4, 8, 16, 32, 64, 128)):
         peers *= 2
     if ep == 128 and aiv == 8:
         peers = 16
-    if ep == 256:
-        peers, visit = (32, 32) if aiv < 16 else (16, 16)
-    if ep == 512 and aiv < 32:
-        peers = 64
+    if ep in (256, 512) and aiv < 32:
+        peers = ep // 8
     baseline = f"rank_p{peers}_w{workers}_q1_v{visit}"
     result.sort(key=lambda c: c["id"] != baseline)
     return result

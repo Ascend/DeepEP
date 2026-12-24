@@ -125,6 +125,11 @@ ASCEND_DEEPEP_SCHEDULE_FN uint32_t Peer(
 {
     return (rank + 1 + index) % world;
 }
+// EP256 P32 -> P8 and EP512 P64 -> P16 both go directly from 8 to 32 senders.
+ASCEND_DEEPEP_SCHEDULE_FN bool FourWaySplit(uint32_t world, uint32_t peers)
+{
+    return (world == 256 && peers == 8) || (world == 512 && peers == 16);
+}
 // XOR is a permutation only for power-of-two worlds. Keep the original
 // traversal for every other world, including EP120, and for untested P.
 ASCEND_DEEPEP_SCHEDULE_FN bool UseXorOrder(uint32_t world, uint32_t peers, uint32_t order)
@@ -132,7 +137,7 @@ ASCEND_DEEPEP_SCHEDULE_FN bool UseXorOrder(uint32_t world, uint32_t peers, uint3
     return order == kXorRankOrder &&
            ((world == 16 && (peers == 2 || peers == 4)) || (world == 32 && peers == 4) ||
             (world == 64 && (peers == 4 || peers == 8)) || (world == 128 && (peers == 8 || peers == 16)) ||
-            (world == 256 && (peers == 16 || peers == 32)) || (world == 512 && (peers == 16 || peers == 64)));
+            (world == 256 && peers == 32) || (world == 512 && peers == 64) || FourWaySplit(world, peers));
 }
 
 // Number of old owner groups retained when a group splits in two. At EP16
@@ -140,7 +145,7 @@ ASCEND_DEEPEP_SCHEDULE_FN bool UseXorOrder(uint32_t world, uint32_t peers, uint3
 ASCEND_DEEPEP_SCHEDULE_FN uint32_t SplitGroups(uint32_t world, uint32_t peers, uint32_t lanes)
 {
     if (world == 16 && peers == 2 && lanes == 2) return 4;
-    if ((world == 64 && peers == 4) || (world == 128 && peers == 8) || (world == 256 && peers == 16)) return 8;
+    if ((world == 64 && peers == 4) || (world == 128 && peers == 8)) return 8;
     return 0;
 }
 
@@ -154,9 +159,9 @@ ASCEND_DEEPEP_SCHEDULE_FN uint32_t Owner(
         const uint32_t delta = rank ^ peer;
         const uint32_t slot = delta >= 16 ? delta - 16 : world - 16 + delta - 1;
         const uint32_t block = slot / peers;
-        // EP512 goes directly from 8 to 32 senders. The four quarters of
-        // P64 group g belong to g, g+8, g+16, g+24. The short tail stays last.
-        if (world == 512 && peers == 16) return block / 4 + (block % 4) * 8;
+        // The four quarters of group g belong to g, g+8, g+16, g+24.
+        // The first quarter reuses its QP and the short tail stays last.
+        if (FourWaySplit(world, peers)) return block / 4 + (block % 4) * 8;
         const uint32_t split = SplitGroups(world, peers, lanes);
         return split ? block / 2 + (block & 1U) * split : block;
     }
@@ -169,7 +174,7 @@ ASCEND_DEEPEP_SCHEDULE_FN uint32_t WorkerPeer(
 {
     if (UseXorOrder(world, peers, order)) {
         const uint32_t split = SplitGroups(world, peers, lanes);
-        if (world == 512 && peers == 16) owner = (owner % 8) * 4 + owner / 8;
+        if (FourWaySplit(world, peers)) owner = (owner % 8) * 4 + owner / 8;
         else if (split) owner = owner < split ? owner * 2 : (owner - split) * 2 + 1;
         const uint32_t slot = owner * peers + index;
         const uint32_t delta = slot < world - 16 ? slot + 16 : slot - (world - 16) + 1;
