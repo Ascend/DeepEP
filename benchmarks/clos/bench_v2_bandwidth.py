@@ -484,12 +484,19 @@ def measure_operators(args, buffer, functions, wait, counts, rank, device, desti
             caller.append(elapsed)
             del result
         # Read the path selected by the last launch outside the timed interval.
+        whole_channel = None
         channel_metadata = False
         metadata_pack_storage = None
-        if op in ("dispatch", "cached-dispatch-weighted"):
+        if op in ("dispatch", "cached-dispatch", "cached-dispatch-weighted"):
             from deep_ep.backends.direct._native import load_native_module
 
             native = load_native_module()
+            # Older wheels report an experiment setting, even for a tiled launch.
+            if getattr(native, "clos_sender_pipeline_version", 0) >= 5:
+                whole_channel = bool(native.last_dispatch_launch()[6])
+                expected = args.dtype == "bf16" and buffer.udma_schedule == "peer"
+                if whole_channel != expected:
+                    raise RuntimeError(f"{op} whole_channel={whole_channel}, expected {expected}")
             channel_metadata = bool(native.last_dispatch_channel_metadata())
             if channel_metadata:
                 # Fresh reports SHMEM in bit 3. Cached weight packing (bit 0) always uses SHMEM.
@@ -497,6 +504,7 @@ def measure_operators(args, buffer, functions, wait, counts, rank, device, desti
                 metadata_pack_storage = "shmem" if native.last_dispatch_metadata_options() & shmem_bit else "tensor"
         operators[op] = dict(
             profile=profile,
+            whole_channel=whole_channel,
             channel_metadata=channel_metadata,
             metadata_pack_storage=metadata_pack_storage,
             caller_us=caller,

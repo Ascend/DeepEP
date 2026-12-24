@@ -1248,8 +1248,10 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
         bench.L2CacheFlush = lambda *args: lambda: log.append('flush')
         bench.write_json = lambda *args: None
         from deep_ep.backends.direct import _native
+        buffer.udma_schedule = 'peer'
         native = SimpleNamespace(last_dispatch_channel_metadata=lambda: native.options is not None,
-                                 last_dispatch_metadata_options=lambda: native.options)
+                                 last_dispatch_metadata_options=lambda: native.options,
+                                 last_dispatch_launch=lambda: (0, 8, 1, 1, 8, 8, native.whole_channel))
         _native.load_native_module = lambda: native
         bench.byte_ledger = lambda *args, **kw: {}
         def profile(rank, args, op, fn, **kwargs):
@@ -1269,15 +1271,21 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
         ops = {op:(lambda op=op: launch(op)) for op in
             ('dispatch','cached-dispatch','cached-dispatch-weighted','combine_unweighted','combine_weighted')}
         prep = ['flush','compute','sync',('barrier',1),'sync','comm']
-        for api, fresh_options, storage in [
-            ('v1', 8, 'shmem'), ('v2', 10, 'shmem'), ('v2', 2, 'tensor'), ('v1', None, None)
+        for api, fresh_options, storage, dtype, version, expected in [
+            ('v1', 8, 'shmem', 'bf16', 5, True), ('v2', 10, 'shmem', 'bf16', 5, True),
+            ('v2', 2, 'tensor', 'fp8', 5, False), ('v1', None, None, 'fp8', 5, False),
+            ('v2', 8, 'shmem', 'bf16', 4, None),
         ]:
+            native.clos_sender_pipeline_version = version
+            native.whole_channel = int(dtype == 'bf16')
             metadata_options = {'dispatch': fresh_options, 'cached-dispatch-weighted': 1}
             args = bench.arguments(['--aiv','8','--warmup','1','--iterations','1'])
-            args.api, args.num_aiv, args.dtype = api, 8, 'bf16'
+            args.api, args.num_aiv, args.dtype = api, 8, dtype
             args.permute_aiv = args.unpermute_aiv = 64
             log.clear()
             samples = bench.measure_operators(args,buffer,ops,lambda x:x,None,0,0,Path('.'),8)
+            for op in ops:
+                assert samples[op]['whole_channel'] is (expected if 'dispatch' in op else None)
             assert samples['dispatch']['metadata_pack_storage'] == storage
             assert samples['cached-dispatch-weighted']['metadata_pack_storage'] == 'shmem'
             assert samples['cached-dispatch']['metadata_pack_storage'] is None

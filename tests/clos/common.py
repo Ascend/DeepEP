@@ -44,7 +44,23 @@ def _make_x(rank: int, args, delta: float = 0.0) -> torch.Tensor:
         .remainder_(2048)
         .reshape(args.num_tokens, args.hidden)
     )
-    return (values * 0.01 + rank * 16.0 + delta).to(_compute_dtype(args))
+    return _dispatch_values(values, rank, args, delta)
+
+
+def _dispatch_values(values, rank, args, delta, tokens=None):
+    payload = (values * 0.01 + rank * 16.0 + delta).to(_compute_dtype(args))
+    # The periodic pattern repeats entire rows for widths such as 6144.
+    # Encode the source in bytes (all exactly representable in BF16) away
+    # from the leading columns overwritten by Combine contributor checks.
+    if args.dtype == "bf16" and args.hidden >= 7:
+        if tokens is None:
+            tokens = torch.arange(args.num_tokens)
+        for byte in range(4):
+            payload[:, -7 + byte] = (tokens >> (8 * byte)) & 255
+        payload[:, -3] = rank & 255
+        payload[:, -2] = rank >> 8
+        payload[:, -1] = delta
+    return payload
 
 
 def _cast_to_fp8(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -141,7 +157,7 @@ def _make_x_rows(rank: int, args, tokens: torch.Tensor, delta: float):
     indices = tokens.long().unsqueeze(1) * args.hidden
     indices = indices + torch.arange(args.hidden, dtype=torch.int64)
     values = indices.to(torch.float32).remainder_(2048)
-    return (values * 0.01 + rank * 16.0 + delta).to(_compute_dtype(args))
+    return _dispatch_values(values, rank, args, delta, tokens)
 
 
 def _dispatch_reference_plan(rank: int, args):

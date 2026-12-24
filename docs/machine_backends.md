@@ -344,6 +344,13 @@ V1 的 cached Dispatch 通过 `config` 选择通信核数，V2 可显式传入�
 普通展开和非展开都支持；展开路径统一先完成 unpermute，再提交 combine。
 MTE 和 token 调度要求 Notify 与 Dispatch 通信核数一致。
 
+V1 和 V2 的 BF16 UDMA peer Dispatch 按整个逻辑通道发送。Fresh 读取本次 Notify 的
+路由计划，Cached 和带权 Cached 复用 handle 中的计划。发送核按每个 peer 的有效行数
+轮转，同一轮批量加载多个 peer 的索引。每个 peer 的 UB 窗口容纳 256 个索引，超出时
+按有效行偏移继续加载。一个通道内若只有 20 个命中，即使源 token 横跨 512 行，
+该 peer 的索引也只加载一次。每次访问的 WQE 上限和目标行顺序保持不变。
+FP8 和 Token 调度仍按源 token 分块。
+
 `combine_num_sms`、`reduce_num_sms` 独立控制 Combine 和 Reduce，V1 默认继承本次调用的 `config` 核数，V2 默认继承
 `handle.num_sms`。独立 Notify 更快不代表完整 Dispatch 更快。通信
 仍包含 metadata、本卡处理和 handle 构建。需要重新编译安装 Host/kernel 后验证精度。
@@ -377,11 +384,18 @@ hidden、负零/NaN 位模式，以及 fresh/cached permute 跨核数复用映�
 每个 case 内的 fresh/cached/combine 复用同一 Buffer 和 handle，profiler 分别检查 notify
 与通信的实际核数。本参数不改变采样、精度检查或已有多 case 的会话划分。
 
+BF16 精度测试在输入末尾七列分别记录源 token 编号的四个字节、源 rank 的两个字节和
+本次输入的偏移量。逐行对照 CPU 参考结果，可以检出跨窗口错行和 Cached 复用旧数据。
+
 两版带宽测试在采样前检查带权和不带权的 Combine。测试临时在专家输出的前几列写入
 可区分来源的数值，未展开时按 Rank 编码，展开时按全局专家编号编码。CPU 参考值由原始
 Top-K 路由独立计算，跳过 `-1`。展开时先模拟每个 Rank 的 Unpermute 和 BF16 舍入，
 再按 Rank 升序累加。检查完成后恢复输入，`precision.json` 通过
 `combine_distinct_contributors` 记录该项检查。
+
+两版带宽测试在计时结束后读取三种 Dispatch 的下发配置。每个算子的 `measurement.json`
+和 `summary.csv` 用 `whole_channel` 记录是否按整个通道调度 payload。BF16 peer 为
+`true`，FP8 为 `false`。Combine 和无法提供该信息的旧版扩展留空。
 
 两版带宽测试在计时结束后读取最后一次 Dispatch 的打包位置。`measurement.json` 和
 `summary.csv` 的 `metadata_pack_storage` 字段用 `shmem` 表示复用工作区尾部，

@@ -830,12 +830,12 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     tiling.metadata_src_threads = metadata_src_256 ? 256U : 128U;
     tiling.metadata_src_lanes = metadata_src_256 && world_size <= 8 ? 32U : 16U;
     tiling.metadata_topk_threads = metadata_topk_256 ? 256U : 128U;
-    // Keep the old experiment variable as a fallback for existing runners.
-    const bool cached_channel =
-        enabled_option("DEEPEP_CLOS_CACHED_CHANNEL", enabled_option("DEEPEP_CLOS_CACHED_CHANNEL_EP16", true));
     const bool device_timing = enabled_option("DEEPEP_CLOS_DISPATCH_DEVICE_TIMING");
     TORCH_CHECK(use_udma || !device_timing, "dispatch diagnostics require UDMA");
-    tiling.cached_channel = use_udma && cached_channel;
+    // Fresh and Cached have the same per-peer plan. Keep the existing Cached
+    // path for other unscaled two-byte inputs accepted by V1.
+    tiling.whole_channel = peer_dispatch && !x_scales.has_value() &&
+                           (x.scalar_type() == torch::kBFloat16 || (cached_mode && x_element_bytes == 2));
     DispatchDeviceTimingSlot().reset();
     if (device_timing) {
         TORCH_CHECK(!shmem.TokenSchedule(), "dispatch device timing requires peer scheduling");
@@ -898,7 +898,7 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     tiling.udma_wqes_per_visit = static_cast<uint32_t>(udma_wqes_per_visit);
     LastDispatchLaunch() = {udma_launch.order,          tiling.udma_peers_per_worker, tiling.udma_workers_per_peer,
                             tiling.udma_qps_per_worker, tiling.udma_wqes_per_visit,   tiling.block_dim,
-                            tiling.cached_channel};
+                            tiling.whole_channel};
     tiling.udma_token_schedule = use_udma && shmem.TokenSchedule();
     // Sending AIVs never copy self before submitting payload. The old overlap
     // environment variable can no longer restore that ordering.

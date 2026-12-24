@@ -18,6 +18,7 @@ import torch_npu  # noqa: F401
 
 from deep_ep import EventHandle, EventOverlap
 from deep_ep.backends.direct import Buffer, Config, ElasticBuffer
+from deep_ep.backends.direct._native import load_native_module
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import common as golden
@@ -49,8 +50,6 @@ def wait(result):
 
 
 def check_cached_weight_replay(buffer, handle, x, weights, ref, args, config):
-    from deep_ep.backends.direct._native import load_native_module
-
     static_x = x.clone()
     static_weights = weights.clone()
 
@@ -313,9 +312,15 @@ def run_rank(rank, args):
             **kwargs,
         )
 
+    def check_payload_path():
+        native = load_native_module()
+        assert native.clos_sender_pipeline_version >= 5, "rebuild the Clos extension for whole-channel reporting"
+        assert bool(native.last_dispatch_launch()[6]) == (buffer.transport == "udma" and buffer.udma_schedule == "peer")
+
     success = False
     try:
         recv, recv_idx, recv_weights, handle, _ = wait(dispatch(x, padded=args.fixed_capacity))
+        check_payload_path()
         ref = golden._dispatch_reference(rank, args)
         count = ref["recv_src_idx"].numel()
         if args.inject_error and count:
@@ -371,11 +376,13 @@ def run_rank(rank, args):
         golden._check_combine_precision(rank, args, False, owned, check_combine, bias0.cpu(), bias1.cpu())
         cached_x = golden._make_x(rank, args, delta=1.0).to("npu")
         cached, _, _, _, _ = wait(dispatch(cached_x, handle))
+        check_payload_path()
         cached_ref = golden._dispatch_reference(rank, args, delta=1.0)
         golden._assert_equal("cached payload", cached[:count], cached_ref["recv_x"])
         golden._assert_equal("original retained", recv[:count], ref["recv_x"])
         changed = weights * 2
         updated, cached_idx, routed, _, _ = wait(dispatch(cached_x, handle, cached_weights=changed))
+        check_payload_path()
         assert cached_idx is None
         golden._assert_equal("weighted cached payload", updated[:count], cached_ref["recv_x"])
         golden._assert_equal("changed cached weights", routed[:count], ref["recv_topk_weights"] * 2)

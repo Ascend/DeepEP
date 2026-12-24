@@ -115,7 +115,7 @@ struct alignas(8) DispatchLayoutTilingData {
     INIT(uint32_t, metadata_src_threads, 128)                                                     \
     INIT(uint32_t, metadata_src_lanes, 16)                                                        \
     INIT(uint32_t, metadata_topk_threads, 128)                                                    \
-    INIT(uint32_t, cached_channel, 0)                                                             \
+    INIT(uint32_t, whole_channel, 0)                                                              \
     INIT(uint64_t, dispatch_device_trace, 0)                                                      \
     INIT(uint64_t, notify_topk_idx, 0)                                                            \
     INIT(uint64_t, notify_expert_partials, 0)                                                     \

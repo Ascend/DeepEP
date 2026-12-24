@@ -176,6 +176,37 @@ def test_clos_pre_sample_flush_and_rank_barrier_are_excluded(tmp_path, op, flush
                 parse()
 
 
+@pytest.mark.parametrize("whole_channel", [True, False, None])
+def test_dispatch_summary_reports_selected_payload_path(whole_channel):
+    from benchmarks.clos.stage_metrics import summarize
+
+    sample = dict.fromkeys(
+        "layout_us notify_us early_submit_us late_comm_us comm_us permute_us unpermute_us reduce_us fused_combine_us "
+        "combine_with_reduce_us other_us device_sum_us device_span_us combine_stage_us combine_stage_span_us".split(),
+        None,
+    )
+    sample.update(comm_us="3", device_sum_us="5", device_span_us="5")
+    ledger = dict(
+        official_logical_rows=1,
+        official_logical_bytes=128,
+        remote_payload_bytes=128,
+        remote_application_bytes=128,
+        algorithm_bytes=128,
+    )
+
+    def record(rank, path):
+        data = dict(profile=dict(samples=[sample]), bytes=ledger, caller_us=[7])
+        if path is not None:
+            data["whole_channel"] = path
+        return dict(rank=rank, operators={"dispatch": data})
+
+    rows = summarize([record(0, whole_channel), record(1, whole_channel)])
+    assert [row["rank"] for row in rows] == [0, 1, "all"]
+    assert all(row["whole_channel"] is whole_channel for row in rows)
+    with pytest.raises(ValueError, match="different whole-channel paths"):
+        summarize([record(0, whole_channel), record(1, not whole_channel)])
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_v2_sample_preparation_finishes_flush_before_reused_stream_barrier(enabled):
     from benchmarks.clos.stage_metrics import prepare_v2_sample
