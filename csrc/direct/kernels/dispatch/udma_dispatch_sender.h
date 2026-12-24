@@ -291,6 +291,9 @@ public:
     // Caller drains payload spans once before these channel/field descriptors
     // reuse the request UB. The shared BuildWqes uses one SIMT thread per descriptor;
     // the SDK owns SQ credits, doorbells and completion on the same payload QP.
+    // Metadata uses the base sender's descriptor queue, separate from rows_pending_.
+    __aicore__ void FlushMetadata() { Base::Flush(); }
+
     __aicore__ void PutChannelField(uint32_t p, GM_ADDR workspace, uint64_t dst_offset,
         uint64_t source, uint32_t bytes)
     {

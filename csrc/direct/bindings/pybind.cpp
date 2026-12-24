@@ -376,7 +376,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("last_dispatch_launch", [] { return ascend_deepep::ops::LastDispatchLaunch(); });
     m.def("last_dispatch_channel_metadata_tile_tokens",
           [] { return ascend_deepep::ops::LastDispatchChannelMetadataTileTokens(); });
-    m.attr("dispatch_channel_metadata_version") = 4;
+    // v5 groups remote TopK fields across eight channels when each peer has one worker.
+    m.attr("dispatch_channel_metadata_version") = 5;
     m.def("last_dispatch_overlap_options", [] { return ascend_deepep::ops::LastDispatchOverlapOptions(); });
     m.attr("dispatch_overlap_version") = 1;
     // Since v5 last_dispatch_launch()[6] reports the selected payload path.

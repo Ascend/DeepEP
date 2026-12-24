@@ -540,7 +540,7 @@ template<uint32_t peers> constexpr bool check_last_peer() {
     uint32_t descriptors[peers*4]{};
     descriptors[peers*4-4]=511;
     descriptors[peers*4-3]=1;
-    descriptors[peers*4-2]=7;
+    descriptors[peers*4-2]=8+7;
     descriptors[peers*4-1]=7;
     int32_t plans[peers*8]{};
     plans[peers*8-1]=15;
@@ -568,11 +568,12 @@ constexpr bool check_plan_order(int32_t first, int32_t second) {
 static_assert(check_plan_order(7,8) && check_plan_order(8,8) && check_plan_order(8,7));
 
 // Run all lanes with a nonzero cache cursor, an empty peer and a short tail.
-template<uint32_t K, uint32_t rows = 33>
+template<uint32_t K, uint32_t rows = 33, bool grouped = false>
 constexpr bool check_rows(bool weighted, int32_t last_token = 6 + 2 * rows) {
-    constexpr uint32_t inputs = 2 * rows, stride = rows + 7, base = 3 * stride + 2;
+    constexpr uint32_t inputs = 2 * rows, stride = rows + 7;
+    constexpr uint32_t first = grouped ? 2 : stride + 2, base = 2 * stride + first;
     int32_t plan[rows+1]{}, src[rows]{};
-    uint32_t descriptors[] = {1, rows, 2, 1, 0, 0, 0, 0};
+    uint32_t descriptors[] = {1, rows, first, 1, 0, 0, 0, 0};
     topk_idx_t indices[inputs*K]{}, local[rows*K]{}, remote[(base+rows+1)*K]{};
     float weights[inputs*K]{}, local_w[rows*K]{}, remote_w[(base+rows+1)*K]{};
     for (uint32_t i = 0; i < inputs*K; ++i) {
@@ -607,6 +608,7 @@ constexpr bool check_rows(bool weighted, int32_t last_token = 6 + 2 * rows) {
 static_assert(check_rows<8>(true) && check_rows<8>(false));
 static_assert(check_rows<8, 1>(true) && check_rows<8, 128>(false));
 static_assert(check_rows<8, 129>(true));
+static_assert(check_rows<8, 33, true>(true) && check_rows<8, 33, true>(false));
 #if DEEPEP_CLOS_DEBUG
 static_assert(check_rows<8>(true, -1) && check_rows<8>(false, 73) && check_rows<8, 129>(true, 265));
 #endif

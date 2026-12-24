@@ -10,8 +10,10 @@
 #endif
 
 namespace ascend_deepep {
-// Fixed peer/channel slots: only valid rows are transmitted. Keep this layout
-// identical to the existing compact dispatch plan; no cross-channel compaction.
+// A single worker owns consecutive channels. Only remote TopK staging is dense
+// per peer. The source plan and the interleaved multi-worker path keep fixed slots.
+inline constexpr uint32_t kChannelMetadataGroupSize = 8;
+
 inline constexpr uint32_t kChannelMetadataMaxTopk = 128;
 
 // The EP bound belongs to the shared-Jetty transport. The packing tile

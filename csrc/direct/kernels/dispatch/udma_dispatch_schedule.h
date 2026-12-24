@@ -72,50 +72,74 @@ struct SubmitDispatchChannelMetadata {
     Sender& sender;
     Trace& trace;
     const DispatchTilingData& td;
-    GM_ADDR plan;
+    uint64_t plan_base;
     DispatchPrefixCache& prefixes;
     GM_ADDR workspace;
     uint32_t plan_stride;
     uint64_t submit_cycles = 0;
 
-    __aicore__ void operator()(uint32_t ch)
+    __aicore__ void PutTopk(uint32_t p, uint64_t slot, uint64_t row, uint32_t count)
     {
+        const uint32_t index_bytes = td.num_topk * uint32_t(sizeof(topk_idx_t));
+        const uint32_t weight_bytes = td.num_topk * uint32_t(sizeof(float));
+        // Host validation bounds one channel. Split an exceptionally large group
+        // before narrowing either field to the WQE's 32-bit byte count.
+        const uint32_t width = index_bytes > weight_bytes ? index_bytes : weight_bytes;
+        while (count) {
+            const uint32_t rows = uint64_t(count) * width <= UINT32_MAX ? count : UINT32_MAX / width;
+            const uint64_t topk_source = td.packed_channel_indices + slot * index_bytes;
+            if (td.metadata_direct_output && !td.omit_topk_output)
+                sender.PutChannelOutput(p, kOutputTopkWord, row, topk_source, rows);
+            else
+                sender.PutChannelField(p, workspace, td.topk_idx_buffer_offset + row * index_bytes,
+                                       topk_source, rows * index_bytes);
+            if (td.has_topk_weights) {
+                const uint64_t source = td.packed_channel_weights + slot * weight_bytes;
+                if (td.metadata_direct_output)
+                    sender.PutChannelOutput(p, kOutputWeightWord, row, source, rows);
+                else
+                    sender.PutChannelField(p, workspace, td.topk_weights_buffer_offset + row * weight_bytes,
+                                           source, rows * weight_bytes);
+            }
+            count -= rows;
+            slot += rows;
+            row += rows;
+        }
+    }
+
+    __aicore__ void operator()(uint32_t ch, bool has_rows)
+    {
+        const bool grouped = td.udma_workers_per_peer == 1U;
+        const bool submit_topk = grouped ? ((ch + 1U) % kChannelMetadataGroupSize == 0 || ch + 1U == td.num_channels)
+                                         : has_rows;
+        if (!submit_topk && (!has_rows || td.cached_mode)) return;
+        const uint32_t begin = grouped ? ch - ch % kChannelMetadataGroupSize : ch;
         const uint64_t started = trace.Now();
         for (uint32_t p = 0; p < sender.Count(); ++p) {
             const uint32_t peer = sender.Rank(p);
             const uint32_t rank_base = prefixes.RankBase(peer);
-            const uint32_t first = prefixes.First(p, ch);
-            const uint32_t count = prefixes.End(p, ch) - first;
-            if (!count) continue;
-            const uint64_t slot = (uint64_t(peer) * td.num_channels + ch) * plan_stride;
-            const uint64_t row = uint64_t(rank_base) + first;
-            if (!td.cached_mode) {
-                const uint64_t source = reinterpret_cast<uint64_t>(plan) + slot * sizeof(int32_t);
+            const uint32_t end = prefixes.End(p, ch);
+            const uint64_t peer_slot = uint64_t(peer) * td.num_channels * plan_stride;
+            // Fresh src_idx is still a direct read of this channel's original plan.
+            const uint32_t channel_first = (!td.cached_mode || !grouped) ? prefixes.First(p, ch) : 0U;
+            if (!td.cached_mode && has_rows && end != channel_first) {
+                const uint64_t slot = peer_slot + uint64_t(ch) * plan_stride;
+                const uint64_t source = plan_base + slot * sizeof(int32_t);
+                const uint64_t row = uint64_t(rank_base) + channel_first;
                 if (td.metadata_direct_output)
-                    sender.PutChannelOutput(p, kOutputSrcWord, row, source, count);
+                    sender.PutChannelOutput(p, kOutputSrcWord, row, source, end - channel_first);
                 else
-                    sender.PutChannelField(p, workspace, td.src_idx_buffer_offset + row * sizeof(int32_t), source,
-                                           count * uint32_t(sizeof(int32_t)));
+                    sender.PutChannelField(p, workspace, td.src_idx_buffer_offset + row * sizeof(int32_t),
+                                           source, (end - channel_first) * uint32_t(sizeof(int32_t)));
             }
-            const uint64_t topk_source = td.packed_channel_indices + slot * td.num_topk * sizeof(topk_idx_t);
-            if (td.metadata_direct_output && !td.omit_topk_output)
-                sender.PutChannelOutput(p, kOutputTopkWord, row, topk_source, count);
-            else
-                sender.PutChannelField(p, workspace, td.topk_idx_buffer_offset + row * td.num_topk * sizeof(topk_idx_t),
-                                       topk_source, count * td.num_topk * uint32_t(sizeof(topk_idx_t)));
-            if (td.has_topk_weights) {
-                const uint64_t source = td.packed_channel_weights + slot * td.num_topk * sizeof(float);
-                if (td.metadata_direct_output)
-                    sender.PutChannelOutput(p, kOutputWeightWord, row, source, count);
-                else
-                    sender.PutChannelField(p, workspace,
-                                           td.topk_weights_buffer_offset + row * td.num_topk * sizeof(float), source,
-                                           count * td.num_topk * uint32_t(sizeof(float)));
-            }
+            if (!submit_topk) continue;
+            const uint32_t first = grouped ? prefixes.First(p, begin) : channel_first;
+            if (end == first) continue;
+            const uint64_t slot = peer_slot + (grouped ? first : uint64_t(ch) * plan_stride);
+            PutTopk(p, slot, uint64_t(rank_base) + first, end - first);
         }
-        // Publish this complete channel without a per-tile quiet. GM staging
-        // stays live until the original final sender.Quiet().
-        sender.Flush();
+        // Flush descriptors only. All staging remains immutable through the final Quiet.
+        if (grouped && submit_topk) sender.FlushMetadata();
         submit_cycles += trace.Now() - started;
     }
 };
@@ -315,7 +339,7 @@ __aicore__ inline void DispatchRemoteImpl(
         sender.Flush();
         const uint64_t pack_started = trace.Now();
         SubmitDispatchChannelMetadata<decltype(sender), Trace> submit{
-            sender, trace, td, plan, prefixes, workspace, plan_stride};
+            sender, trace, td, reinterpret_cast<uint64_t>(plan), prefixes, workspace, plan_stride};
         ascend_deepep::PackRemoteChannelMetadata<Capacity>(resource, sender, plan, prefixes.channel_rows,
             prefixes.channel_stride, td, core,
             DispatchMetadataScratchOffset(Capacity, Qps, td.world_size, td.num_channels), submit);

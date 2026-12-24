@@ -55,7 +55,7 @@ struct PlanMetadataWindow {
 };
 
 // Batch the sender's peers in one VF and reuse the input token window.
-// Descriptor: {peer, valid_rows, first_ordinal, cache_cursor}; only valid plan
+// Descriptor: {peer, valid_rows, peer_output_row, cache_cursor}; only valid plan
 // rows are traversed. In particular, do not launch a VF per peer/token row.
 __simt_vf__ __launch_bounds__(128) inline void PackRemoteMetadataVf(
     const __ubuf__ int32_t* plans, const __ubuf__ uint32_t* descriptors, const __ubuf__ topk_idx_t* indices,
@@ -66,10 +66,11 @@ __simt_vf__ __launch_bounds__(128) inline void PackRemoteMetadataVf(
 #endif
     uint32_t topk, uint32_t experts_per_rank, uint32_t channels, uint32_t channel, uint32_t stride, uint32_t has_weights)
 {
+    (void)channel;  // Only the debug traps need the input channel number.
     for (uint32_t p = 0; p < peers; ++p) {
         const uint32_t peer = descriptors[p * 4U], rows = descriptors[p * 4U + 1U];
         const uint32_t cursor = descriptors[p * 4U + 3U];
-        const uint64_t base = ((uint64_t(peer) * channels + channel) * stride + descriptors[p * 4U + 2U]) * topk;
+        const uint64_t base = (uint64_t(peer) * channels * stride + descriptors[p * 4U + 2U]) * topk;
         for (uint32_t item = threadIdx.x; item < rows * topk; item += 128U) {
             const uint32_t token = uint32_t(plans[p * tile_tokens + cursor + item / topk]);
 #if DEEPEP_CLOS_DEBUG
@@ -102,8 +103,8 @@ template <uint32_t Capacity, class Resource, class Sender>
 __aicore__ inline void LoadRemoteMetadataWindow(Resource& resource, Sender& sender, GM_ADDR plan,
                                                 const DispatchTilingData& td, const ChannelMetadataTile& tile,
                                                 uint32_t channel, uint32_t stride, uint32_t input_begin,
-                                                uint32_t input_count, const uint32_t* totals, uint32_t* consumed,
-                                                uint32_t offset, uint32_t slot, uint32_t plan_tokens,
+                                                uint32_t input_count, const uint32_t* totals, const uint32_t* packed_first,
+                                                uint32_t* consumed, uint32_t offset, uint32_t slot, uint32_t plan_tokens,
                                                 uint32_t* cache_begin, uint32_t* cache_rows)
 {
     constexpr uint32_t descriptor_bytes = ChannelMetadataDescriptorBytes(Capacity);
@@ -145,10 +146,10 @@ __aicore__ inline void LoadRemoteMetadataWindow(Resource& resource, Sender& send
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(event);
     }
     for (uint32_t p = 0; p < sender.Count(); ++p) {
+        descriptors.SetValue(p * 4U, sender.Rank(p));
+        descriptors.SetValue(p * 4U + 2U, packed_first[p] + consumed[p]);
         if (consumed[p] == totals[p]) {
-            descriptors.SetValue(p * 4U, sender.Rank(p));
             descriptors.SetValue(p * 4U + 1U, 0);
-            descriptors.SetValue(p * 4U + 2U, consumed[p]);
             descriptors.SetValue(p * 4U + 3U, 0);
             continue;
         }
@@ -161,9 +162,7 @@ __aicore__ inline void LoadRemoteMetadataWindow(Resource& resource, Sender& send
             else
                 high = middle;
         }
-        descriptors.SetValue(p * 4U, sender.Rank(p));
         descriptors.SetValue(p * 4U + 1U, low - cursor);
-        descriptors.SetValue(p * 4U + 2U, consumed[p]);
         descriptors.SetValue(p * 4U + 3U, cursor);
         consumed[p] += low - cursor;
     }
@@ -206,13 +205,19 @@ __aicore__ inline void PackRemoteChannelMetadata(Resource& resource, Sender& sen
     const auto tile = cached.input;
     const uint32_t slot_bytes = descriptor_bytes + tile.bytes;
     for (uint32_t ch = core % td.udma_workers_per_peer; ch < td.num_channels; ch += td.udma_workers_per_peer) {
-        uint32_t totals[Capacity]{}, consumed[Capacity]{}, total = 0;
+        uint32_t totals[Capacity]{}, consumed[Capacity]{}, packed_first[Capacity], total = 0;
         for (uint32_t p = 0; p < sender.Count(); ++p) {
             const uint32_t previous = ch ? prefixes.GetValue(p * prefix_stride + ch - 1U) : 0;
+            // Reuse the UB prefix. Only the packed destination changes, never the plan read offset.
+            packed_first[p] = td.udma_workers_per_peer == 1U ? previous : ch * stride;
             totals[p] = prefixes.GetValue(p * prefix_stride + ch) - previous;
             total += totals[p];
         }
-        if (!total) continue;
+        if (!total) {
+            // A completely empty channel may close a group containing earlier rows.
+            post_channel(ch, false);
+            continue;
+        }
         const uint32_t begin = ch * length < td.num_tokens ? ch * length : td.num_tokens;
         const uint32_t end = begin + length < td.num_tokens ? begin + length : td.num_tokens;
         bool pending[2] = {false, false};
@@ -220,8 +225,8 @@ __aicore__ inline void PackRemoteChannelMetadata(Resource& resource, Sender& sen
         uint32_t slot = 0;
         const uint32_t initial = end - begin < tile.tokens ? end - begin : tile.tokens;
         LoadRemoteMetadataWindow<Capacity>(resource, sender, plan, td, tile, ch, stride, begin, initial, totals,
-                                           consumed, scratch_offset, 0, cached.plan_tokens, cache_begin[0],
-                                           cache_rows[0]);
+                                           packed_first, consumed, scratch_offset, 0, cached.plan_tokens,
+                                           cache_begin[0], cache_rows[0]);
         for (uint32_t start = begin; start < end; start += tile.tokens) {
             const auto event = slot ? EVENT_ID7 : EVENT_ID6;
             AscendC::WaitFlag<AscendC::HardEvent::S_V>(event);
@@ -256,7 +261,7 @@ __aicore__ inline void PackRemoteChannelMetadata(Resource& resource, Sender& sen
                 }
                 LoadRemoteMetadataWindow<Capacity>(resource, sender, plan, td, tile, ch, stride, next,
                                                    end - next < tile.tokens ? end - next : tile.tokens, totals,
-                                                   consumed, scratch_offset + other * slot_bytes, other,
+                                                   packed_first, consumed, scratch_offset + other * slot_bytes, other,
                                                    cached.plan_tokens, cache_begin[other], cache_rows[other]);
             }
             if (slots == 1U) {
@@ -266,8 +271,8 @@ __aicore__ inline void PackRemoteChannelMetadata(Resource& resource, Sender& sen
                 if (next < end)
                     LoadRemoteMetadataWindow<Capacity>(resource, sender, plan, td, tile, ch, stride, next,
                                                        end - next < tile.tokens ? end - next : tile.tokens, totals,
-                                                       consumed, scratch_offset, 0, cached.plan_tokens, cache_begin[0],
-                                                       cache_rows[0]);
+                                                       packed_first, consumed, scratch_offset, 0, cached.plan_tokens,
+                                                       cache_begin[0], cache_rows[0]);
             }
             if (slots == 2U) slot = other;
         }
@@ -277,9 +282,9 @@ __aicore__ inline void PackRemoteChannelMetadata(Resource& resource, Sender& sen
                 AscendC::WaitFlag<AscendC::HardEvent::V_S>(i ? EVENT_ID7 : EVENT_ID6);
             }
         }
-        // GM staging is immutable until final Quiet. Retire this channel's
-        // SIMT stores before handing its addresses to the UDMA sender.
-        post_channel(ch);
+        // Retire each channel's stores before submitting any group that includes it.
+        // All packed rows stay immutable through the final Quiet.
+        post_channel(ch, true);
     }
 }
 

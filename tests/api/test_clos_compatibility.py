@@ -1259,7 +1259,7 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
         buffer.udma_schedule = 'peer'
         native = SimpleNamespace(last_dispatch_channel_metadata=lambda: native.options is not None,
                                  last_dispatch_metadata_options=lambda: native.options,
-                                 last_dispatch_launch=lambda: (0, 8, 1, 1, 8, 8, native.whole_channel))
+                                 last_dispatch_launch=lambda: (0, 8, native.workers, 1, 8, 8, native.whole_channel))
         _native.load_native_module = lambda: native
         bench.byte_ledger = lambda *args, **kw: {}
         def profile(rank, args, op, fn, **kwargs):
@@ -1291,6 +1291,8 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
             ('v2', 8, 'shmem', 'bf16', 4, None),
         ]:
             native.clos_sender_pipeline_version = version
+            native.dispatch_channel_metadata_version = 5 if version == 7 else 4
+            native.workers = 2 if dtype == 'fp8' else 1
             paths = {'dispatch': expected, 'cached-dispatch': expected, 'cached-dispatch-weighted': expected}
             if dtype == 'fp16':  # Cached already used whole channels before v7.
                 paths['cached-dispatch'] = paths['cached-dispatch-weighted'] = True
@@ -1303,6 +1305,8 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
             assert diagnostics["status"] == "unavailable" and os.environ[key] == "1"
             for op in ops:
                 assert samples[op]['whole_channel'] is paths.get(op)
+                group = 8 if version == 7 and native.workers == 1 else 1
+                assert samples[op]['metadata_group_size'] == (group if metadata_options.get(op) is not None else None)
             assert samples['dispatch']['metadata_pack_storage'] == storage
             assert samples['cached-dispatch-weighted']['metadata_pack_storage'] == 'shmem'
             assert samples['cached-dispatch']['metadata_pack_storage'] is None

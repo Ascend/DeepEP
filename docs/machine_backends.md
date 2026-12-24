@@ -420,6 +420,19 @@ Cached Dispatch、带权 Cached Dispatch 各采样 5 次。命令不变。正常
 从版本 7 起，所有 peer Dispatch 的该字段均应为 `true`。对比旧版本时，版本 5 的 FP8 和版本 5、6
 的 V1 Fresh FP16 应为 `false`，其余 peer 路径应为 `true`。Combine 和无法提供该信息的早期版本留空。
 
+V1/V2 的 Fresh 和带权 Cached Dispatch 在 peer UDMA 通道打包路径上，
+每个 peer 只有一个 worker 时，每 8 个连续 Channel 合并发送一次 Top-K 索引和权重。
+每个非空组的每个字段各用一条 WQE，尾组按实际行数发送，空组跳过。超出单条 WQE
+长度上限时分段。Fresh 的 `src_idx` 仍按非空 Channel 发送。多 worker 按原分工逐通道发送。
+这项优化不改变 Payload、FP8 scale、Notify 和无权 Cached Dispatch。
+
+`measurement.json`、`summary.csv` 和 `dispatch_diagnostics.csv` 的 `metadata_group_size`
+表示 Top-K 合并的 Channel 数，单 worker 为 `8`，多 worker 或旧版逐通道路径为 `1`，
+未打包或旧报告未记录时留空。对 BF16/FP16 常规长度，报告按输入路由逐 rank 校验每次
+诊断采样的 `metadata_wqes`。令 `channels` 和 `groups` 分别为对所有远端 peer 求和的非空
+通道数和非空组数，带权 Fresh 应为 `channels + 2 * groups`，带权 Cached 应为 `2 * groups`。
+FP8 的计数还可能包含 scale，只展示实测值。`metadata_flushes` 受队列切换和批次容量影响。
+
 两版带宽测试在计时结束后读取最后一次 Dispatch 的打包位置。`measurement.json` 和
 `summary.csv` 的 `metadata_pack_storage` 字段用 `shmem` 表示复用工作区尾部，
 `tensor` 表示使用临时张量。未按通道打包时留空，各 rank 路径不同时汇总为 `mixed`。

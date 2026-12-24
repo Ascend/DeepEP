@@ -153,7 +153,35 @@ def _decode(row, fields, version, rate, op, rank, core):
     return bool(values["whole_channel"]), metrics
 
 
-def summarize(case, records, rank_dir):
+def _expected_metadata_wqes(routes, rank, config, operators):
+    """Count nonempty remote peer spans using the source routes, independently of the device trace."""
+    groups = {op: operators[op].get("metadata_group_size") for op in ("dispatch", "cached-dispatch-weighted")}
+    # FP8 may also submit packed scales through the metadata queue. Legacy reports lack group sizes.
+    if not any(groups.values()) or config["dtype"] == "fp8":
+        return {}
+    channels = config["num_channels"]
+    length = (len(routes) + channels - 1) // channels
+    # Very large spans may need several WQEs per field to fit a 32-bit byte count.
+    if length * max(g or 0 for g in groups.values()) * config["num_topk"] * 8 >= 1 << 32:
+        return {}
+    per_rank = config["experts_per_rank"]
+    peers = []
+    for ch in range(channels):
+        rows = routes[ch * length : (ch + 1) * length]
+        remote = {expert // per_rank for token in rows for expert in token if expert >= 0}
+        remote.discard(rank)
+        peers.append(remote)
+    expected = {}
+    for op, group in groups.items():
+        if group is None:
+            continue
+        # Both benchmark calls carry indices and weights. Fresh also sends src_idx per channel.
+        spans = sum(len(set().union(*peers[i : i + group])) for i in range(0, channels, group))
+        expected[op] = 2 * spans + (sum(map(len, peers)) if op == "dispatch" else 0)
+    return expected
+
+
+def summarize(case, records, rank_dir, *, routes=None):
     """Pool the five samples from every rank and AIV. Only counters are additive."""
     name, aiv = case["name"], case["aiv"]
     statuses = {r["dispatch_diagnostics"]["status"] for r in records}
@@ -182,18 +210,27 @@ def summarize(case, records, rank_dir):
             schema = fields, rate, version
         if schema != (fields, rate, version) or set(raw["samples"]) != set(OPS) or not _REQUIRED.issubset(fields):
             raise ValueError(f"Dispatch diagnostic schema or operators changed: {path}")
+        expected_wqes = (
+            _expected_metadata_wqes(routes[rank], rank, record["config"], record["operators"])
+            if routes is not None
+            else {}
+        )
         for op, samples in raw["samples"].items():
             if len(samples) != SAMPLES or any(len(rows) != aiv for rows in samples):
                 raise ValueError(f"{path}: expected {SAMPLES} {op} samples with {aiv} AIVs")
             # Pre-v5 host launch metadata reported a setting. The device recorded the actual path.
             selected = record["operators"][op].get("whole_channel")
-            for rows in samples:
+            for sample, rows in enumerate(samples, 1):
+                wqes = 0
                 for core, row in enumerate(rows):
                     whole, metrics = _decode(row, fields, version, rate, op, rank, core)
                     if paths.setdefault(op, whole) != whole or (selected is not None and selected != whole):
                         raise ValueError(f"{path}: inconsistent {op} whole_channel")
+                    wqes += metrics["metadata_wqes"]
                     for key, value in metrics.items():
                         columns[op][key].append(value)
+                if op in expected_wqes and wqes != expected_wqes[op]:
+                    raise ValueError(f"{path}: {op} sample {sample} metadata_wqes={wqes}, expected {expected_wqes[op]}")
 
     summary = []
     for op, metrics in columns.items():
@@ -210,6 +247,7 @@ def summarize(case, records, rank_dir):
                     status="captured",
                     op=op,
                     whole_channel=paths[op],
+                    metadata_group_size=records[0]["operators"][op].get("metadata_group_size"),
                     metric=key,
                     samples_per_rank=SAMPLES,
                     observations=n,

@@ -21,7 +21,7 @@ def fake_dist():
     return SimpleNamespace(get_world_size=lambda: 1, all_gather_object=lambda dest, data: dest.__setitem__(0, data))
 
 
-def capture_rank(bench, directory, rank, *, tiled=False, aiv=2):
+def capture_rank(bench, directory, rank, *, tiled=False, aiv=2, metadata=None):
     torch = pytest.importorskip("torch")
     diag = bench.dispatch_diagnostics
     # Shuffle named columns and include the reserved slot from the real device output.
@@ -55,6 +55,7 @@ def capture_rank(bench, directory, rank, *, tiled=False, aiv=2):
                 wqe_build_cycles=80,
                 credit_blocked_cycles=90,
                 wqes=point,
+                metadata_wqes=metadata[op][core] if metadata else 0,
             )
             rows.append([values.get(key, 0) for key in fields] + [0] * (64 - len(fields)))
         pending = torch.tensor(rows, dtype=torch.int64)
@@ -83,6 +84,49 @@ def capture_rank(bench, directory, rank, *, tiled=False, aiv=2):
     )
     assert calls == [event for op in diag.OPS for _ in range(5) for event in ("barrier", op, "wait", "sync", "take")]
     return identity
+
+
+@pytest.mark.parametrize("ep", [256, 512])
+def test_dense_metadata_wqes(bench, ep):
+    config = dict(dtype="bf16", num_channels=32, num_topk=8, experts_per_rank=1024 // ep)
+    # Each of 32 channels covers every peer, with both repeated hits and local routes.
+    channel = [[(token * 8 + k) % 1024 for k in range(8)] for token in range(512)]
+    for group, fresh, cached in ((1, 96, 64), (8, 40, 8)):
+        ops = {op: dict(metadata_group_size=group) for op in ("dispatch", "cached-dispatch-weighted")}
+        assert bench.dispatch_diagnostics._expected_metadata_wqes(channel * 32, ep - 1, config, ops) == {
+            "dispatch": fresh * (ep - 1),
+            "cached-dispatch-weighted": cached * (ep - 1),
+        }
+
+
+@pytest.mark.parametrize("group,counts", [(8, (9, 4)), (1, (15, 10))])
+def test_metadata_wqes_per_sample(bench, tmp_path, group, counts):
+    diag = bench.dispatch_diagnostics
+    # Peer 1 has data in channels 0, 1 and 4. Peer 2 has data in 0 and 3.
+    # Ignore self, masked experts and repeated hits on one peer. Channel 7 is empty.
+    routes = [[2, 3, 4], [2, 0, -1], [-1] * 3, [4, 5, -1], [3, -1, -1]] + [[-1] * 3] * 3
+    config = dict(dtype="bf16", num_channels=8, num_topk=3, experts_per_rank=2)
+    fresh, cached = counts
+    metadata = {"dispatch": (fresh - 2, 2), "cached-dispatch": (0, 0), "cached-dispatch-weighted": (1, cached - 1)}
+    ops = {op: dict(metadata_group_size=None if op == "cached-dispatch" else group) for op in diag.OPS}
+    ref = capture_rank(bench, tmp_path, 0, metadata=metadata)
+    record = dict(rank=0, config=config, operators=ops, dispatch_diagnostics=ref)
+    case = dict(name="metadata", aiv=2)
+    summary = diag.summarize(case, [record], lambda _: tmp_path, routes=[routes])
+    for row in summary:
+        if row["metric"] == "metadata_wqes":
+            assert row["metadata_group_size"] == ops[row["op"]]["metadata_group_size"]
+            assert row["mean_per_rank_sum"] == sum(metadata[row["op"]])
+    # A single wrong sample must fail even if the timing and artifact identity are valid.
+    path = tmp_path / diag.RAW_FILE
+    raw = json.loads(path.read_text())
+    raw["samples"]["cached-dispatch-weighted"][4][1][raw["fields"].index("metadata_wqes")] += 1
+    bench.write_json(path, raw)
+    ref["artifact"] = bench.file_identity(path)
+    with pytest.raises(ValueError, match="cached-dispatch-weighted sample 5 metadata_wqes"):
+        diag.summarize(case, [record], lambda _: tmp_path, routes=[routes])
+    config["dtype"] = "fp8"
+    assert diag._expected_metadata_wqes(routes, 0, config, ops) == {}
 
 
 @pytest.mark.parametrize("tiled", [False, True])

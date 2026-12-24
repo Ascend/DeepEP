@@ -491,12 +491,14 @@ def measure_operators(args, buffer, functions, wait, counts, rank, device, desti
         whole_channel = None
         channel_metadata = False
         metadata_pack_storage = None
+        metadata_group_size = None
         if op in dispatch_diagnostics.OPS:
             native = load_native_module()
             # Older wheels report an experiment setting, even for a tiled launch.
             pipeline_version = getattr(native, "clos_sender_pipeline_version", 0)
-            if pipeline_version >= 5:
-                whole_channel = bool(native.last_dispatch_launch()[6])
+            launch = native.last_dispatch_launch() if pipeline_version >= 5 else None
+            if launch is not None:
+                whole_channel = bool(launch[6])
                 # Older wheels used source tiles for FP8 before v6 and Fresh FP16 before v7.
                 expected = buffer.udma_schedule == "peer"
                 if pipeline_version < 6 and args.dtype == "fp8":
@@ -507,6 +509,13 @@ def measure_operators(args, buffer, functions, wait, counts, rank, device, desti
                     raise RuntimeError(f"{op} whole_channel={whole_channel}, expected {expected}")
             channel_metadata = bool(native.last_dispatch_channel_metadata())
             if channel_metadata:
+                # The worker count is per peer, independent of the payload schedule and AIV count.
+                grouped = (
+                    launch is not None
+                    and launch[2] == 1
+                    and getattr(native, "dispatch_channel_metadata_version", 0) >= 5
+                )
+                metadata_group_size = 8 if grouped else 1
                 # Fresh reports SHMEM in bit 3. Cached weight packing (bit 0) always uses SHMEM.
                 shmem_bit = 1 << 3 if op == "dispatch" else 1
                 metadata_pack_storage = "shmem" if native.last_dispatch_metadata_options() & shmem_bit else "tensor"
@@ -515,6 +524,7 @@ def measure_operators(args, buffer, functions, wait, counts, rank, device, desti
             whole_channel=whole_channel,
             channel_metadata=channel_metadata,
             metadata_pack_storage=metadata_pack_storage,
+            metadata_group_size=metadata_group_size,
             caller_us=caller,
             bytes=byte_ledger(
                 counts,
@@ -1088,7 +1098,9 @@ def report(root):
         )
         if diagnostic_samples is not None:
             diagnostics.extend(
-                dispatch_diagnostics.summarize(case, records, lambda rank: rank_directory(path, rank, plan))
+                dispatch_diagnostics.summarize(
+                    case, records, lambda rank: rank_directory(path, rank, plan), routes=raw_routes
+                )
             )
         completed.append(case["name"])
     if diagnostics:
@@ -1175,6 +1187,11 @@ def report(root):
     if diagnostics:
         print(f"DISPATCH_DIAGNOSTICS {root / 'dispatch_diagnostics.csv'} (separate from bandwidth)")
         for row in diagnostics:
+            if row.get("metric") in ("metadata_wqes", "metadata_flushes"):
+                print(
+                    f"{row['case']} / {row['op']} / {row['metric']} mean_per_rank={row['mean_per_rank_sum']:.1f} "
+                    f"metadata_group_size={row['metadata_group_size']}"
+                )
             if row.get("metric") in (
                 "begin_us",
                 "list_us",

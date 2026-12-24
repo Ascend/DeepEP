@@ -863,6 +863,7 @@ def summarize(records):
                 op=op,
                 whole_channel=data.get("whole_channel"),
                 metadata_pack_storage=data.get("metadata_pack_storage"),
+                metadata_group_size=data.get("metadata_group_size"),
                 **data["bytes"],
             )
             for key in samples[0]:
@@ -891,11 +892,15 @@ def summarize(records):
         paths = {row["whole_channel"] for row in local}
         if len(paths) != 1:
             raise ValueError(f"ranks selected different whole-channel paths for {op}")
+        groups = {row["metadata_group_size"] for row in local}
+        if len(groups) != 1:
+            raise ValueError(f"ranks selected different metadata group sizes for {op}")
         storage = {row["metadata_pack_storage"] for row in local}
         job = dict(
             rank="all",
             op=op,
             whole_channel=paths.pop(),
+            metadata_group_size=groups.pop(),
             metadata_pack_storage=storage.pop() if len(storage) == 1 else "mixed",
         )
         job["official_logical_rows"] = sum(r["official_logical_rows"] for r in local)
