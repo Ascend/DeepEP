@@ -1,4 +1,5 @@
 # Copyright (c) 2026, Lu Lu
+from datetime import datetime
 import hashlib
 from itertools import product
 import json
@@ -225,6 +226,106 @@ int aclrtGetDeviceInfo(int device, aclDeviceInfo attr, int64_t* value) {
             self.assertEqual(output.strip(), "4,5,6,7 6,7")
             self.assertEqual(config.read_text(), "DEEPEP_CI_DEVICES=6,7\n")
             self.assertTrue((root / "deepep-1-1/default/mesh_pcie-dispatch-t32/rank-0.json").is_file())
+            self.assertFalse((root / "deepep-1-1/daily-cann.log").exists())
+
+    def test_container_preserves_daily_cann_output_and_installer_exit_code(self):
+        for status in (12, 0):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as location:
+                root = Path(location)
+                (root / "source").mkdir()
+                ci = root / "trusted-ci/ci"
+                ci.mkdir(parents=True)
+                (ci / "install_daily_cann.py").write_text(
+                    "import os, sys\nfrom pathlib import Path\n"
+                    'work = Path(os.environ["DEEPEP_CI_WORK"])\n'
+                    'parent = Path("/opt") if os.geteuid() == 0 else Path.home()\n'
+                    "assert Path(sys.argv[1]) == parent / work.name\n"
+                    'assert os.environ["DEEPEP_CI_DAILY_ROOT"] == sys.argv[1]\n'
+                    "assert work.stat().st_mode & 0o777 == 0o700\n"
+                    'print("download", flush=True)\nprint("installer", file=sys.stderr)\n'
+                    f"sys.exit({status})\n"
+                )
+                (ci / "run_a5.sh").write_text('touch "$HOME/a5-started"\n')
+                result = subprocess.run(
+                    [
+                        "bash",
+                        "-c",
+                        'mktemp() { mkdir -p -m 700 "$HOME/tmp/deepep.test" && '
+                        'echo "$HOME/tmp/deepep.test"; }; source "$1"',
+                        "test",
+                        ROOT / "ci/run_a5_container.sh",
+                    ],
+                    cwd=root,
+                    env=dict(
+                        HOME=location,
+                        GITHUB_WORKSPACE=location,
+                        GITHUB_RUN_ID="42",
+                        GITHUB_RUN_ATTEMPT="2",
+                        ASCEND_VISIBLE_DEVICES="0,1",
+                        DEEPEP_CI_DAILY_CANN="true",
+                    ),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, status, result.stdout)
+                self.assertEqual((root / "a5-started").exists(), status == 0)
+                self.assertEqual(result.stdout, "download\ninstaller\n")
+                self.assertEqual((root / "deepep-42-2/daily-cann.log").read_text(), result.stdout)
+
+    def test_daily_cann_overrides_the_runner_sdk_only_for_daily_builds(self):
+        with tempfile.TemporaryDirectory() as location:
+            root = Path(location)
+            config = root / "deepep-ci/runner.env"
+            config.parent.mkdir()
+            # Stop at the machine lock, before building SHMEM or touching any devices.
+            config.write_text(
+                'export ASCEND_HOME_PATH="$HOME/image" ASCEND_OPP_PATH="$HOME/image/opp"\n'
+                "DEEPEP_CI_DEVICES=0,1 DEEPEP_CI_MASTER_PORT=19090 DEEPEP_CI_SHMEM_PORT=19091\n"
+                'SHMEM_ROOT="$HOME/shmem" DEEPEP_CI_LOCK="$HOME/lock"\n'
+                'flock() { echo "$ASCEND_HOME_PATH"; exit 0; }\n'
+            )
+
+            def selected_sdk(daily, daily_root=str(root / "Ascend")):
+                return subprocess.check_output(
+                    ["bash", ROOT / "ci/run_a5.sh"],
+                    env=dict(
+                        PATH=os.environ["PATH"],
+                        HOME=location,
+                        DEEPEP_CI_DAILY_ROOT=daily_root,
+                        DEEPEP_CI_DAILY_CANN=daily,
+                    ),
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                ).splitlines()[-1]
+
+            for layout in ("ascend-toolkit", "cann"):
+                sdk = root / "Ascend" / layout
+                compiler = sdk / "tools/bisheng_compiler/bin/bisheng"
+                compiler.parent.mkdir(parents=True)
+                compiler.touch()
+                (sdk / "opp").mkdir()
+                (sdk / "set_env.sh").write_text(
+                    f'export ASCEND_HOME_PATH="$HOME/Ascend/{layout}"\nexport ASCEND_OPP_PATH="$ASCEND_HOME_PATH/opp"\n'
+                )
+                self.assertEqual(selected_sdk("true"), str(sdk))
+            self.assertEqual(selected_sdk("false"), str(root / "image"))
+
+            alias = root / "sdk-link"
+            alias.symlink_to(root / "Ascend", target_is_directory=True)
+            for daily_root in (str(alias), f"{location}//Ascend"):
+                with self.subTest(daily_root=daily_root):
+                    self.assertEqual(selected_sdk("true", daily_root), str(root / "Ascend/cann"))
+
+            outside = root / "image"
+            outside.mkdir()
+            opp = root / "Ascend/cann/opp"
+            opp.rmdir()
+            opp.symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                selected_sdk("true", str(alias))
+            self.assertIn("Daily CANN path missing or outside", error.exception.output)
+            self.assertIn(str(opp), error.exception.output)
 
     def test_discovers_idle_healthy_pair_across_all_runner_devices(self):
         topology = """\
@@ -792,12 +893,32 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
                 any("paths" in trigger for trigger in automatic["on"].values() if isinstance(trigger, dict))
             )
 
+    def test_only_nightly_builds_use_a_beijing_date_tag(self):
+        command = runner["package_command"]
+        clock = mock.Mock()
+        with mock.patch.dict(command.__globals__, datetime=clock):
+            for env in ({}, {"CI_PR": "48"}):
+                self.assertNotIn("--wheel-build-number", command(ROOT, Path("dist"), env))
+            clock.now.assert_not_called()
+            for utc, day in (("15:59:59", "20261222"), ("16:00:00", "20261223")):
+                clock.now.side_effect = datetime.fromisoformat(f"2026-12-22T{utc}+00:00").astimezone
+                args = command(ROOT, Path("dist"), {"CI_PR": ""})
+                self.assertEqual(args[args.index("--wheel-build-number") + 1], day)
+
     def test_daily_workflow_runs_default_suite_without_a_pod_runner(self):
         workflow = ROOT / ".github/workflows/Nightly-CI-v1.0.0_dev-pipeline_deepep.yml"
         daily = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(daily["name"], "DeepEP Nightly CI")
-        self.assertEqual(set(daily["on"]), {"workflow_dispatch"})
-        self.assertFalse(daily["on"]["workflow_dispatch"])
+        self.assertEqual(set(daily["on"]), {"schedule", "workflow_dispatch"})
+        self.assertEqual(daily["on"]["schedule"], [{"cron": "0 22 * * *"}])
+        self.assertEqual(
+            daily["concurrency"], {"group": "deepep-daily-default", "queue": "max", "cancel-in-progress": "false"}
+        )
+        inputs = daily["on"]["workflow_dispatch"]["inputs"]
+        self.assertEqual(set(inputs), {"daily_cann"})
+        self.assertEqual(inputs["daily_cann"]["type"], "boolean")
+        self.assertEqual(inputs["daily_cann"]["default"], "false")
+        self.assertIn("9.3.0", inputs["daily_cann"]["description"])
         self.assertEqual(daily["env"]["CI_MODE"], "default")
         self.assertEqual(daily["env"]["CI_PR"], "")
         self.assertEqual(daily["env"]["CI_HEAD_SHA"], "${{ github.sha }}")
@@ -805,6 +926,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(daily["env"]["CI_TRUSTED_SHA"], "${{ github.workflow_sha }}")
         self.assertEqual(daily["permissions"], {"contents": "read"})
         jobs = daily["jobs"]
+        self.assertIn("github.repository == 'Ascend/DeepEP'", jobs["prepare"]["if"])
         self.assertIn("require('./ci/github.cjs').prepareDaily(", jobs["prepare"]["steps"][1]["with"]["script"])
         self.assertEqual(set(jobs), {"prepare", "a5", "summarize"})
         a5 = jobs["a5"]
@@ -817,24 +939,88 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(source["with"]["ref"], "${{ github.sha }}")
         self.assertNotIn("repository", source["with"])
         self.assertEqual(build["run"], "bash trusted-ci/ci/run_a5_container.sh")
+        self.assertEqual(
+            build["env"]["DEEPEP_CI_DAILY_CANN"],
+            "${{ github.event_name == 'schedule' || inputs.daily_cann }}",
+        )
         self.assertEqual(upload["with"]["name"], "deepep-${{ github.run_id }}-${{ github.run_attempt }}-default")
+        self.assertEqual(upload["if"], "always()")
+        self.assertIn("${{ env.REPORTS }}/*.log", upload["with"]["path"].splitlines())
         self.assertIn("/default/**/*.json", upload["with"]["path"])
         summary = jobs["summarize"]
         self.assertEqual(summary["permissions"], {"contents": "read", "actions": "read"})
         self.assertEqual(summary["needs"], ["prepare", "a5"])
         self.assertEqual(summary["if"], "always() && needs.prepare.result == 'success'")
         self.assertEqual(summary["runs-on"], "ubuntu-24.04")
-        download, validate = summary["steps"][1:]
+        download, validate, archive, obs, publish = summary["steps"][1:]
         self.assertEqual(download["with"], {"name": upload["with"]["name"], "path": "reports"})
         self.assertEqual(validate["env"]["CI_A5_RESULT"], "${{ needs.a5.result }}")
         self.assertEqual(validate["env"]["CI_DOWNLOAD_RESULT"], "${{ steps.reports.outcome }}")
         self.assertIn("require('./ci/github.cjs').finalizeDaily(", validate["with"]["script"])
+        self.assertEqual(archive["uses"], "actions/upload-artifact@v6")
+        self.assertEqual(archive.get("if", "success()"), "success()")
+        self.assertEqual(archive["with"]["path"], "reports/package/dist/*.whl")
+        self.assertEqual(archive["with"]["if-no-files-found"], "error")
+        self.assertEqual(archive["with"]["name"], "ascend-deepep-wheel-${{ github.run_id }}-${{ github.run_attempt }}")
+        self.assertEqual(obs["id"], "obs")
+        self.assertIn("github.repository == 'Ascend/DeepEP'", obs["if"])
+        self.assertIn("github.event_name == 'schedule' || inputs.daily_cann", obs["if"])
+        self.assertEqual(publish["if"], "steps.obs.outputs.enabled == 'true'")
+        self.assertIn(" -I ci/publish_wheel.py", publish["run"])
+        for flag, prefix in (("STAGING", "CI_ARTIFACTS_STAGING"), ("NIGHTLY", "CI_ARTIFACTS_PACKAGES")):
+            for key in ("AK", "SK"):
+                secret = f"secrets.{prefix}_{key}"
+                self.assertEqual(obs["env"][f"{flag}_{key}"], "${{ " + secret + " != '' }}")
+                self.assertEqual(publish["env"][f"{flag}_{key}"], "${{ " + secret + " }}")
+        self.assertEqual(
+            publish["env"]["STAGING_DEST"],
+            "${{ vars.CI_ARTIFACTS_STAGING_DEST || "
+            "'obs://ascend-ci-artifacts-staging/pypi/packages/ascend/repos/pypi/nightly/deepep/' }}",
+        )
+        self.assertEqual(
+            publish["env"]["NIGHTLY_DEST"],
+            "${{ vars.NIGHTLY_OBS_DEST || "
+            "'obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/ascend-deepep/latest/' }}",
+        )
+        self.assertNotIn("secrets.", str([jobs["prepare"], a5, summary["steps"][:4]]))
         for job in jobs.values():
             for step in job["steps"]:
                 if step.get("uses", "").startswith("actions/checkout"):
                     self.assertEqual(step["with"]["persist-credentials"], "false")
                     if step is not source:
                         self.assertEqual(step["with"]["ref"], "${{ github.workflow_sha }}")
+
+    def test_nightly_obs_skips_only_when_all_four_secrets_are_absent(self):
+        workflow = ROOT / ".github/workflows/Nightly-CI-v1.0.0_dev-pipeline_deepep.yml"
+        steps = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)["jobs"]["summarize"]["steps"]
+        prepare = next(step for step in steps if step.get("id") == "obs")
+        scenarios = [(flags, "1", "current") for flags in product(("false", "true"), repeat=4)]
+        scenarios.extend([(("true",) * 4, "2", sha) for sha in ("current", "older")])
+        for flags, attempt, sha in scenarios:
+            with self.subTest(flags=flags, attempt=attempt, sha=sha), tempfile.TemporaryDirectory() as location:
+                output = Path(location) / "outputs"
+                # Replace the remote branch lookup and SDK installation with local fixtures.
+                script = 'python3() { mkdir -p "$3/bin"; ln -s /bin/true "$3/bin/python"; }\n'
+                script += 'git() { printf "current\\trefs/heads/main\\n"; }\n'
+                result = subprocess.run(
+                    ["bash", "-e", "-c", script + prepare["run"]],
+                    env=dict(
+                        zip(prepare["env"], flags),
+                        GITHUB_OUTPUT=str(output),
+                        RUNNER_TEMP=location,
+                        GITHUB_RUN_ATTEMPT=attempt,
+                        GITHUB_SHA=sha,
+                        GITHUB_REF="refs/heads/main",
+                    ),
+                    capture_output=True,
+                    text=True,
+                )
+                ready = all(flag == "true" for flag in flags) and sha == "current"
+                self.assertEqual(result.returncode == 0, len(set(flags)) == 1, result.stderr)
+                self.assertEqual((Path(location) / "obs").exists(), ready)
+                self.assertEqual(output.exists(), ready)
+                if ready:
+                    self.assertIn("enabled=true", output.read_text())
 
 
 if __name__ == "__main__":

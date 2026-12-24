@@ -248,8 +248,11 @@ function requireDailyMode(env) {
 
 async function prepareDaily({ github, context, env }) {
   requireDailyMode(env);
-  const actor = env.CI_TRIGGERING_ACTOR || context.actor;
-  await requireTriggerAccess(github, context.repo, actor, 'write');
+  // Scheduled runs have no manual requester. Keep the access check for manual runs and reruns.
+  if (context.eventName !== 'schedule' || env.GITHUB_RUN_ATTEMPT !== '1') {
+    const actor = env.CI_TRIGGERING_ACTOR || context.actor;
+    await requireTriggerAccess(github, context.repo, actor, 'write');
+  }
   const { data: repo } = await github.rest.repos.get(context.repo);
   if (context.ref !== `refs/heads/${repo.default_branch}`) throw new Error('Run DeepEP Nightly CI on the default branch');
   if (!/^[0-9a-f]{40}$/.test(context.sha) || context.sha !== env.CI_TRUSTED_SHA) {
@@ -283,6 +286,9 @@ async function summarizeRun({ core, env, title, checkRevision }) {
     if (env.CI_DOWNLOAD_RESULT !== 'success') throw new Error('NPU artifact download did not succeed');
     const directory = `${env.GITHUB_WORKSPACE}/reports`;
     if (!fs.existsSync(`${directory}/result.json`)) {
+      if (env.CI_PR === '' && fs.existsSync(`${directory}/daily-cann.log`)) {
+        throw new Error('Missing result.json. Check daily-cann.log in the diagnostic artifact.');
+      }
       throw new Error('Missing report for this attempt. Re-run all jobs');
     }
     const candidate = readReport(`${directory}/result.json`);

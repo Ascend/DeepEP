@@ -239,6 +239,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="New, dedicated artifact directory")
     parser.add_argument("--system-site-packages", action="store_true")
+    parser.add_argument("--wheel-build-number", type=int, help="Optional build tag for the wheel under test")
     parser.add_argument(
         "--wheelhouse",
         type=Path,
@@ -348,6 +349,9 @@ def main():
         source,
         env,
     )
+    build_options = []
+    if args.wheel_build_number is not None:
+        build_options.append(f"--config-setting=--build-option=--build-number={args.wheel_build_number}")
     run(
         [
             python,
@@ -356,6 +360,7 @@ def main():
             "--sdist",
             "--wheel",
             "--no-isolation",
+            *build_options,
             "--outdir",
             output / "dist",
             source,
