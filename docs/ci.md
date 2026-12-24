@@ -175,10 +175,12 @@ GitHub Actions 和 NPU runner 排队可能导致实际开始时间推迟。具�
 两种入口都在 `linux-amd64-a5-4` 上验证 Mesh+PCIe、Global Clos 和 MegaMoE。
 Nightly 不运行 `auto`，结果不写入 PR 状态。
 
-定时任务在构建作业启动后查询 [CANN 公开日包目录](https://ascend-cann-open.obs.cn-north-4.myhuaweicloud.com/?prefix=version_combo_snapshot/latest/run/x86_64-linux/)，
-从 `latest` 选择同版本的 x86_64 Toolkit 和 950 Ops，依次安装到本次容器的临时目录。
-若上游当天尚未更新 `latest`，本次使用的仍是上一次发布的包。
-下载和安装的输出同时写入控制台和诊断包中的 `daily-cann.log`。即使安装失败，也可查看已记录的包名、ETag 和报错。
+定时任务从 [CANN 9.3.0 日包目录](https://ascend-cann-open.obs.cn-north-4.myhuaweicloud.com/?prefix=version_combo_snapshot/9.3.0/latest/run/x86_64-linux/)
+选择同版本的 x86_64 Toolkit 和 950 Ops，依次安装到本次容器的独立目录。
+安装器会检查上级目录权限。root 在 `/opt` 下安装，非 root 在用户主目录下安装，`/tmp` 下的构建工作区保持 `0700`。
+只跟随 `9.3.0/latest` 更新。若该目录当天尚未更新，本次使用的仍是该目录上一次发布的包。
+下载和安装的输出同时写入控制台和诊断包中的 `daily-cann.log`。安装失败时，脚本还会从本次安装新增的
+`ascend_install.log` 末尾最多 16 KiB 中提取警告和错误，便于定位失败的子组件。
 查询目录和下载每个包各最多尝试 3 次。遇到临时网络错误或文件下载不完整时，依次等待 5 秒、10 秒再试。
 重试下载时沿用原 ETag，从头下载当前包，已安装的包不会重复安装。
 缺包、版本不一致、下载中对象发生变化或加载了其他路径的 SDK 时，本次运行会失败。
@@ -193,8 +195,13 @@ Nightly 不运行 `auto`，结果不写入 PR 状态。
 
 运行页面显示对应的源码提交。重跑时请选择 **Re-run all jobs**，新的 `run_attempt` 会区分同一次运行的不同产物。
 若摘要提示缺少 `result.json` 并指向 `daily-cann.log`，请下载本次诊断包，查看其中的下载和安装日志。
+若安装已成功，但设备日志在 `torch.npu.set_device()` 报 `E30009`，请核对报错中的组件及其签名。
+例如设备拒绝未签名的 `aicpu_hccl.tar.gz` 时，需要由 CANN 发布方提供与设备验签要求匹配的包。
 
-不同日期构建的 wheel 可能使用相同的版本号。为避免 pip 跳过安装，先确认目标 Python 环境已具备运行依赖，
+Nightly 用开始打包时的北京时间作为 wheel 构建号，例如
+`ascend_deepep-0.1.0.dev5-20261223-cp312-cp312-linux_x86_64.whl`。
+其中 `20261223` 是构建日期，版本号仍是 `0.1.0.dev5`。普通 PR 和本地默认构建不加日期。
+为避免 pip 跳过同版本的安装，先确认目标 Python 环境已具备运行依赖，
 将本次 wheel 归档解压到空目录，再在该目录执行以下命令。这会重新安装 DeepEP，保留已有依赖。
 
 ```bash
@@ -203,29 +210,47 @@ python -m pip install --force-reinstall --no-deps ./ascend_deepep-*.whl
 
 #### 将通过冒烟的日包发布到 OBS
 
-定时运行和手动勾选 `daily_cann` 的运行会先完成 GitHub 归档，再依次将同一份 wheel 上传到构建桶和发布桶。
+定时运行和手动勾选 `daily_cann` 的运行会先完成 GitHub 归档。通过冒烟的同一份 wheel 先上传到构建桶，
+再写入发布桶的 `YYYYMMDD/` 目录，最后更新同级的 `latest/`。日期目录取自 wheel 的构建号，
+即使设备检查跨过午夜，目录日期也和文件名一致。
+
+例如 12 月 21 日首次发布 A，12 月 22 日冒烟失败，12 月 23 日成功发布 B。
+此时 `20261221/` 保留 A，`20261223/` 和 `latest/` 都存放 B。当天再次发布同名 wheel 时，
+只更新当天的同名文件和 `latest/`，不会改动过去日期的归档。
+
+构建桶只需写权限。每次发布都先写入本次 wheel，避免上次发布中断后留下同名但内容不同的文件。
+发布桶按文件名和内容摘要跳过已成功的上传。若日期目录已归档但更新 `latest/` 失败，
+重传同一份 wheel 时会重写构建桶，发布桶只需补传 `latest/`。两处都匹配时仍会清理 `latest/` 中的旧 DeepEP wheel。
+如果 `latest/` 已有构建日期更晚的日包，重传只更新构建桶并按需补传日期归档，不写入或删除 `latest/` 中的文件。
+例如 12 月 23 日已发布 B，随后补传 12 月 21 日的 A，`latest/` 仍保留 B。
 手动使用镜像内 CANN、在 fork 中运行，或重跑已落后于默认分支的提交时，只保留 GitHub 归档。
 
-向平台申请两对专用访问密钥，安装命令为 `pip install ascend-deepep`。每对密钥只需要对应目录的
-`obs:object:PutObject` 权限。构建桶使用 `nightly/deepep/`，发布桶使用 `nightly/ascend-deepep/latest/`。
+向平台申请两对专用访问密钥，安装命令为 `pip install ascend-deepep`。
+
+- 构建桶在 `nightly/deepep/` 下需要 `obs:object:PutObject`。
+- 发布桶在 `nightly/ascend-deepep/` 的日期目录和 `latest/` 下需要 `obs:bucket:ListBucket` 和
+  `obs:object:PutObject`。只在 `latest/` 下需要 `obs:object:DeleteObject`，用于在新包上传后删除上次发布的旧文件。
 
 | 用途 | 区域 | 对象路径 | GitHub Actions Secrets |
 | --- | --- | --- | --- |
 | 构建 | `cn-southwest-2` | `obs://ascend-ci-artifacts-staging/pypi/packages/ascend/repos/pypi/nightly/deepep/<wheel 文件名>` | `CI_ARTIFACTS_STAGING_AK`、`CI_ARTIFACTS_STAGING_SK` |
-| 发布 | `cn-north-4` | `obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/ascend-deepep/latest/<wheel 文件名>` | `CI_ARTIFACTS_PACKAGES_AK`、`CI_ARTIFACTS_PACKAGES_SK` |
+| 按日归档 | `cn-north-4` | `obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/ascend-deepep/YYYYMMDD/<wheel 文件名>` | `CI_ARTIFACTS_PACKAGES_AK`、`CI_ARTIFACTS_PACKAGES_SK` |
+| 最新版本 | `cn-north-4` | `obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/ascend-deepep/latest/<wheel 文件名>` | 同上 |
 
 在上游仓库 **Settings → Secrets and variables → Actions** 中配置。
 
 1. 若授权路径与上表不同，先在 **Variables** 下设置 `CI_ARTIFACTS_STAGING_DEST` 或 `NIGHTLY_OBS_DEST`，
-   填入完整的 `obs://桶名/目录/`，保留末尾的斜杠，省略文件名。区域可用 `CI_ARTIFACTS_STAGING_REGION`
+   填入完整的 `obs://桶名/目录/`，省略文件名。`NIGHTLY_OBS_DEST` 须以 `/latest/` 结尾，脚本自动推导日期目录。
+   区域可用 `CI_ARTIFACTS_STAGING_REGION`
    和 `NIGHTLY_OBS_REGION` 覆盖。
 2. 在 **Secrets** 下按表中名称分别添加访问密钥 ID（AK）和秘密访问密钥（SK）。
    四项都为空时跳过 OBS。只配置部分密钥时任务报错，两个桶都不会写入。
-3. 在 **Run workflow** 勾选 `daily_cann`，检查两个上传步骤打印的对象路径。
+3. 在 **Run workflow** 勾选 `daily_cann`，检查发布步骤打印的对象路径。
    每个桶遇到临时连接中断或 HTTP 503 等错误时，OBS SDK 最多重试 3 次（含首次共 4 次），不跟随重定向。
-   构建桶写入失败时跳过发布。任一上传最终失败会使任务失败，GitHub 归档仍可下载。
+   构建桶写入失败时不更新 `latest/`。任一上传最终失败会使任务失败，GitHub 归档仍可下载。
 
-上传保留 wheel 原文件名，同名对象会更新，不删除其他文件。构建和 NPU 测试步骤不接收 OBS 密钥。
+GitHub 和 OBS 保留相同的带日期文件名。新包上传成功后才从 `latest/` 删除其他 DeepEP wheel。
+构建和 NPU 测试步骤不接收 OBS 密钥。
 
 ### 各模式的测试范围
 

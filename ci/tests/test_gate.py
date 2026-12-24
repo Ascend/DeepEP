@@ -1,4 +1,5 @@
 # Copyright (c) 2026, Lu Lu
+from datetime import datetime
 import hashlib
 from itertools import product
 import json
@@ -235,7 +236,13 @@ int aclrtGetDeviceInfo(int device, aclDeviceInfo attr, int64_t* value) {
                 ci = root / "trusted-ci/ci"
                 ci.mkdir(parents=True)
                 (ci / "install_daily_cann.py").write_text(
-                    'import sys\nprint("download", flush=True)\nprint("installer", file=sys.stderr)\n'
+                    "import os, sys\nfrom pathlib import Path\n"
+                    'work = Path(os.environ["DEEPEP_CI_WORK"])\n'
+                    'parent = Path("/opt") if os.geteuid() == 0 else Path.home()\n'
+                    "assert Path(sys.argv[1]) == parent / work.name\n"
+                    'assert os.environ["DEEPEP_CI_DAILY_ROOT"] == sys.argv[1]\n'
+                    "assert work.stat().st_mode & 0o777 == 0o700\n"
+                    'print("download", flush=True)\nprint("installer", file=sys.stderr)\n'
                     f"sys.exit({status})\n"
                 )
                 (ci / "run_a5.sh").write_text('touch "$HOME/a5-started"\n')
@@ -243,7 +250,8 @@ int aclrtGetDeviceInfo(int device, aclDeviceInfo attr, int64_t* value) {
                     [
                         "bash",
                         "-c",
-                        'mktemp() { mkdir "$HOME/work" && echo "$HOME/work"; }; source "$1"',
+                        'mktemp() { mkdir -p -m 700 "$HOME/tmp/deepep.test" && '
+                        'echo "$HOME/tmp/deepep.test"; }; source "$1"',
                         "test",
                         ROOT / "ci/run_a5_container.sh",
                     ],
@@ -278,12 +286,16 @@ int aclrtGetDeviceInfo(int device, aclDeviceInfo attr, int64_t* value) {
                 'flock() { echo "$ASCEND_HOME_PATH"; exit 0; }\n'
             )
 
-            def selected_sdk(daily):
+            def selected_sdk(daily, daily_root=str(root / "Ascend")):
                 return subprocess.check_output(
                     ["bash", ROOT / "ci/run_a5.sh"],
                     env=dict(
-                        PATH=os.environ["PATH"], HOME=location, DEEPEP_CI_WORK=location, DEEPEP_CI_DAILY_CANN=daily
+                        PATH=os.environ["PATH"],
+                        HOME=location,
+                        DEEPEP_CI_DAILY_ROOT=daily_root,
+                        DEEPEP_CI_DAILY_CANN=daily,
                     ),
+                    stderr=subprocess.STDOUT,
                     text=True,
                 ).splitlines()[-1]
 
@@ -298,6 +310,22 @@ int aclrtGetDeviceInfo(int device, aclDeviceInfo attr, int64_t* value) {
                 )
                 self.assertEqual(selected_sdk("true"), str(sdk))
             self.assertEqual(selected_sdk("false"), str(root / "image"))
+
+            alias = root / "sdk-link"
+            alias.symlink_to(root / "Ascend", target_is_directory=True)
+            for daily_root in (str(alias), f"{location}//Ascend"):
+                with self.subTest(daily_root=daily_root):
+                    self.assertEqual(selected_sdk("true", daily_root), str(root / "Ascend/cann"))
+
+            outside = root / "image"
+            outside.mkdir()
+            opp = root / "Ascend/cann/opp"
+            opp.rmdir()
+            opp.symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                selected_sdk("true", str(alias))
+            self.assertIn("Daily CANN path missing or outside", error.exception.output)
+            self.assertIn(str(opp), error.exception.output)
 
     def test_discovers_idle_healthy_pair_across_all_runner_devices(self):
         topology = """\
@@ -865,6 +893,18 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
                 any("paths" in trigger for trigger in automatic["on"].values() if isinstance(trigger, dict))
             )
 
+    def test_only_nightly_builds_use_a_beijing_date_tag(self):
+        command = runner["package_command"]
+        clock = mock.Mock()
+        with mock.patch.dict(command.__globals__, datetime=clock):
+            for env in ({}, {"CI_PR": "48"}):
+                self.assertNotIn("--wheel-build-number", command(ROOT, Path("dist"), env))
+            clock.now.assert_not_called()
+            for utc, day in (("15:59:59", "20261222"), ("16:00:00", "20261223")):
+                clock.now.side_effect = datetime.fromisoformat(f"2026-12-22T{utc}+00:00").astimezone
+                args = command(ROOT, Path("dist"), {"CI_PR": ""})
+                self.assertEqual(args[args.index("--wheel-build-number") + 1], day)
+
     def test_daily_workflow_runs_default_suite_without_a_pod_runner(self):
         workflow = ROOT / ".github/workflows/Nightly-CI-v1.0.0_dev-pipeline_deepep.yml"
         daily = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)
@@ -878,6 +918,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(set(inputs), {"daily_cann"})
         self.assertEqual(inputs["daily_cann"]["type"], "boolean")
         self.assertEqual(inputs["daily_cann"]["default"], "false")
+        self.assertIn("9.3.0", inputs["daily_cann"]["description"])
         self.assertEqual(daily["env"]["CI_MODE"], "default")
         self.assertEqual(daily["env"]["CI_PR"], "")
         self.assertEqual(daily["env"]["CI_HEAD_SHA"], "${{ github.sha }}")
@@ -911,7 +952,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(summary["needs"], ["prepare", "a5"])
         self.assertEqual(summary["if"], "always() && needs.prepare.result == 'success'")
         self.assertEqual(summary["runs-on"], "ubuntu-24.04")
-        download, validate, archive, obs, stage, publish = summary["steps"][1:]
+        download, validate, archive, obs, publish = summary["steps"][1:]
         self.assertEqual(download["with"], {"name": upload["with"]["name"], "path": "reports"})
         self.assertEqual(validate["env"]["CI_A5_RESULT"], "${{ needs.a5.result }}")
         self.assertEqual(validate["env"]["CI_DOWNLOAD_RESULT"], "${{ steps.reports.outcome }}")
@@ -924,23 +965,20 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(obs["id"], "obs")
         self.assertIn("github.repository == 'Ascend/DeepEP'", obs["if"])
         self.assertIn("github.event_name == 'schedule' || inputs.daily_cann", obs["if"])
-        for step, flag, prefix in (
-            (stage, "STAGING", "CI_ARTIFACTS_STAGING"),
-            (publish, "NIGHTLY", "CI_ARTIFACTS_PACKAGES"),
-        ):
-            self.assertEqual(step["if"], "steps.obs.outputs.enabled == 'true'")
+        self.assertEqual(publish["if"], "steps.obs.outputs.enabled == 'true'")
+        self.assertIn(" -I ci/publish_wheel.py", publish["run"])
+        for flag, prefix in (("STAGING", "CI_ARTIFACTS_STAGING"), ("NIGHTLY", "CI_ARTIFACTS_PACKAGES")):
             for key in ("AK", "SK"):
                 secret = f"secrets.{prefix}_{key}"
                 self.assertEqual(obs["env"][f"{flag}_{key}"], "${{ " + secret + " != '' }}")
-                self.assertEqual(step["env"][f"OBS_{key}"], "${{ " + secret + " }}")
-            self.assertIn(" -I ci/publish_wheel.py", step["run"])
+                self.assertEqual(publish["env"][f"{flag}_{key}"], "${{ " + secret + " }}")
         self.assertEqual(
-            stage["env"]["OBS_DEST"],
+            publish["env"]["STAGING_DEST"],
             "${{ vars.CI_ARTIFACTS_STAGING_DEST || "
             "'obs://ascend-ci-artifacts-staging/pypi/packages/ascend/repos/pypi/nightly/deepep/' }}",
         )
         self.assertEqual(
-            publish["env"]["OBS_DEST"],
+            publish["env"]["NIGHTLY_DEST"],
             "${{ vars.NIGHTLY_OBS_DEST || "
             "'obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/ascend-deepep/latest/' }}",
         )

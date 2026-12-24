@@ -11,7 +11,7 @@ fi
 source "$config"
 # A custom runner.env can load the image SDK. Select the daily build last.
 if [[ "${DEEPEP_CI_DAILY_CANN:-false}" == true ]]; then
-    daily_root="${DEEPEP_CI_WORK:?Daily CANN requires the job container}/Ascend"
+    daily_root=$(realpath -e -- "${DEEPEP_CI_DAILY_ROOT:?Daily CANN requires the job container}")
     daily_env="$daily_root/cann/set_env.sh"
     if [[ ! -f "$daily_env" ]]; then
         daily_env="$daily_root/ascend-toolkit/set_env.sh"
