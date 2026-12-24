@@ -5,8 +5,6 @@
 #include "../common/mega_moe_panel_schedule.hpp"
 #include <simt_api/device_functions.h>
 #include <simt_api/common_functions.h>
-#include "kernel_operator.h"
-#include "shmem.h"
 
 namespace MegaMoePanel {
 namespace routing {
@@ -157,15 +155,12 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
         if (bucket < buckets) {
             // The routing contract permits at most one visit per token per expert.
             const uint32_t i = asc_atomic_add(length + bucket, 1U);
-            if (i >= Pitch) {
-                // A duplicate expert inside one token overflows both this queue
-                // and the published count field, which would leave the peer
-                // waiting on a tag that can never match. Report it and keep the
-                // slot write in bounds.
-                aclshmemi_kernel_abort("LL: duplicate expert per token, bucket=%u count=%u\n", bucket, i);
-            } else {
-                queue[Pitch * bucket + i] = flat;
-            }
+            // A duplicate expert inside one token would write past this queue and
+            // overflow the published count field. Keep the slot write in bounds;
+            // a __simt_vf__ function may only call __simt_callee__ functions, so
+            // it cannot report the violation itself. validate_inputs enforces the
+            // contract on the host before the launch.
+            if (i < Pitch) queue[Pitch * bucket + i] = flat;
         }
     }
     asc_syncthreads();
