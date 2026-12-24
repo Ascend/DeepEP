@@ -203,7 +203,7 @@ struct MegaMoeOptimizedTilingData {
     uint32_t numMaxTokensPerRank;
     // 物理每机 EP rank 数，rank 按机器连续编号；0 表示未知，仅关闭刀片交错；peer均衡及wave轮换仍有效。
     uint32_t dispatchRanksPerNode;
-    uint32_t variableTokenCounts;  // 全rank使用同一协议标志；本地M可不同，共用direct-count协议并允许-1无效路由。
+    uint32_t variableTokenCounts;  // 全rank使用同一协议标志；本地M可不同，按实际行数协议处理并允许-1无效路由。
     uint32_t a4Schedule{0};
     float rmsEps{0.0F};
     uint64_t peerChannels{0};

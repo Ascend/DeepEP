@@ -112,8 +112,8 @@ class SymmBuffer:
     A8W4 and A4W4 apply route weights after GMM2 by default. Set
     route_weight_before_quant=True to multiply before intermediate MX rounding.
     Set variable_token_counts=True when ranks in one collective use different
-    local batch sizes. The direct-count protocol handles the actual rows without
-    padding. Equal-size calls keep the original fixed-count fast path.
+    local batch sizes. The selected MTE or LL protocol handles actual rows without
+    padding. Equal-size calls keep their original fixed-count or panel fast path.
     Shared experts never use route weights.
     Differentiable BF16 forwards retain independent states for their backwards.
     """

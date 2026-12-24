@@ -60,7 +60,8 @@ void LaunchPanelKernel(uint32_t blocks, uint32_t, void* stream, const MegaMoeOpt
     using MegaMoePanel::Window;
     if (blocks != Window::MatrixCores || !t.peerChannels || !t.bs || t.bs > Window::Rows)
         throw std::invalid_argument("Invalid panel launch");
-    if (Window::singleOwner(t.bs)) LaunchOwners<Four, Trace, true>(stream, t, ffts, io);
+    const uint32_t protocolBs = t.variableTokenCounts ? t.numMaxTokensPerRank : t.bs;
+    if (Window::singleOwner(protocolBs)) LaunchOwners<Four, Trace, true>(stream, t, ffts, io);
     else LaunchOwners<Four, Trace, false>(stream, t, ffts, io);
 }
 

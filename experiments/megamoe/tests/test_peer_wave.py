@@ -71,7 +71,6 @@ def test_peer_wave(peer, experts, mma):
         {"hidden": 8192, "topk": 13, "shared": 1},
         {"mma_type": "fp8xfp8"},
         {"preweighted": False},
-        {"variable": True},
         {"need_grad": True},
     ],
 )
@@ -147,7 +146,8 @@ def test_extended_shapes_support_registered_ll(peer, mma, h, inner, k, experts, 
         (64, 384, 7168, 3072, 6, 1),
     ],
 )
-def test_ll_window_geometry(peer, backend, monkeypatch, mma, world, experts, h, inner, k, shared):
+@pytest.mark.parametrize("variable", [False, True])
+def test_ll_window_geometry(peer, backend, monkeypatch, mma, world, experts, h, inner, k, shared, variable):
     # Exercise the public constructor, including the native registration ABI.
     dist, ext = backend.dist, backend.ext
     ext.ll_device_supported = lambda: True
@@ -173,7 +173,8 @@ def test_ll_window_geometry(peer, backend, monkeypatch, mma, world, experts, h, 
     ext._WaveWindow = window
     monkeypatch.setattr(type(backend.buffer.x), "data_ptr", lambda t: t.data.ctypes.data, raising=False)
     buf = api.SymmBuffer(
-        pg, experts, 32, k, h, inner, shared, mma, ranks_per_node=min(8, world), route_weight_before_quant=True,
+        pg, experts, 32, k, h, inner, shared, mma, ranks_per_node=min(8, world),
+        route_weight_before_quant=True, variable_token_counts=variable,
     )
     try:
         assert calls == [(4096, 2 << 20, packed, "ep64" if world > 8 else "", h, k)]

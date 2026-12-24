@@ -106,7 +106,10 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
         const uint32_t inner = hidden_dim / 2U;
         const uint32_t pack = is_a4w4 ? 2U : 1U;
         t.maxOutputSize = std::min(max_recv, InferenceMaxRecvTokens(bs, world, topk, local_experts));
-        t.numMaxTokensPerRank = Window::Rows;
+        // The registered window keeps the fixed 1024-row physical layout. Store the
+        // shared plan capacity here so every variable-BS rank selects the same
+        // short/full panel protocol. The actual local rows remain t.bs.
+        t.numMaxTokensPerRank = max_tokens;
         t.mGroupsPerWave = 2U;
         t.dispatchBufferConfig.bufferCount = MegaMoePanel::PullLayout::slots(h, is_a4w4);
         t.dispatchBufferConfig.copyBufferBytes = h / pack + h / 32U;
