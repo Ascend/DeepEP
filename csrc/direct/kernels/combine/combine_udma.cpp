@@ -7,6 +7,7 @@
 
 #include "common/launch.h"
 #include "common/types.h"
+#include "kernels/combine/combine_order.h"
 #include "kernels/combine/udma_combine_schedule.h"
 #include "kernels/combine/udma_token_combine_schedule.h"
 #include "kernels/combine/combine_pipeline_impl.h"
@@ -18,7 +19,7 @@ namespace {
 constexpr uint32_t kCombineUbBytes = static_cast<uint32_t>(ascend_deepep::platform::kKernelUbBytes);
 constexpr uint32_t kCombineAlignmentBytes = 32;
 constexpr uint32_t kCombineFloatBytes = sizeof(float);
-constexpr uint32_t kCombineMaxTopk = 128;
+constexpr uint32_t kCombineMaxTopk = ascend_deepep::kCombineRouteLimit;
 // One tile uses 14 bytes per element: two BF16/FP16 input slots, two FP32
 // workspaces, and one BF16/FP16 output. Keep the tile on a 64-element vector
 // repeat boundary and consume the available UB on each architecture.
@@ -212,7 +213,10 @@ __aicore__ inline void CombineUdmaImpl(
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
+        ascend_deepep::CombineOrder<DoCommunication> order;
         for (int32_t token = token_begin; token < token_end; ++token) {
+            order.Prepare(tiling, token);
+            const int32_t contributors = order.count < 0 ? world_size : order.count;
             uint64_t self_input_row = 0;
             const int32_t self_ordinal = tiling.combine_direct_self
                 ? send_head_gm.GetValue(token * world_size + rank) : -1;
@@ -226,7 +230,8 @@ __aicore__ inline void CombineUdmaImpl(
                 AscendC::Duplicate(accumulator_ub, 0.0F, aligned_hidden_count);
                 AscendC::PipeBarrier<PIPE_V>();
 
-                for (int32_t contributor = -2; contributor < world_size; ++contributor) {
+                for (int32_t step = -2; step < contributors; ++step) {
+                    const int32_t contributor = order.Contributor(step);
                     __gm__ uint8_t* contributor_ptr = nullptr;
                     if (contributor == -2) {
                         if (tiling.has_bias_0 == 0) {
