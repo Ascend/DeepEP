@@ -202,5 +202,5 @@ def test_v2_card_hint_uses_migrated_layout(monkeypatch):
     from deep_ep.backends.direct import api as _clos_adapter
 
     monkeypatch.setattr(elastic, "require_native", lambda _: None)
-    monkeypatch.setattr(_clos_adapter.ElasticBuffer, "get_buffer_size_hint", lambda *args: 123456)
+    monkeypatch.setattr(_clos_adapter.ElasticBuffer, "get_buffer_size_hint", lambda *args, **kwargs: 123456)
     assert elastic.ElasticBuffer.get_buffer_size_hint(None, 129, 6144, 8, machine_type="mesh_pcie") == 123456

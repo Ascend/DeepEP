@@ -45,6 +45,16 @@ _MAX_SHMEM_INTRANODE_RANKS = 1024
 _MAX_TOPK = 128
 
 
+def _resolve_udma_schedule(schedule: Optional[str], transport: Optional[str]) -> str:
+    if schedule is None:
+        return "peer"
+    if schedule not in ("peer", "token"):
+        raise ValueError("udma_schedule must be 'peer' or 'token'")
+    if schedule == "token" and transport != "udma":
+        raise ValueError("udma_schedule='token' requires transport='udma'")
+    return schedule
+
+
 def _v2_size_hint(
     num_ranks: int,
     capacity: int,
@@ -264,15 +274,11 @@ class ElasticBuffer(BufferLifecycle):
             udma_qps_per_worker = 1 if udma_qps_per_worker is None else udma_qps_per_worker
             udma_peers_per_worker = 4 if udma_peers_per_worker is None else udma_peers_per_worker
             udma_wqes_per_visit = 8 if udma_wqes_per_visit is None else udma_wqes_per_visit
-        udma_schedule = "peer" if udma_schedule is None else udma_schedule
+        udma_schedule = _resolve_udma_schedule(udma_schedule, transport)
         udma_dispatch_peer_order = "rank" if udma_dispatch_peer_order is None else udma_dispatch_peer_order
         udma_combine_peer_order = "rank" if udma_combine_peer_order is None else udma_combine_peer_order
         if fused_layout_notify and transport != "udma":
             raise ValueError("fused_layout_notify requires UDMA transport")
-        if udma_schedule not in ("peer", "token"):
-            raise ValueError("udma_schedule must be 'peer' or 'token'")
-        if udma_schedule == "token" and transport != "udma":
-            raise ValueError("udma_schedule='token' requires transport='udma'")
         self._udma_config = Config(
             udma_peers_per_worker=udma_peers_per_worker,
             udma_wqes_per_visit=udma_wqes_per_visit,
@@ -492,6 +498,8 @@ class ElasticBuffer(BufferLifecycle):
         allow_hybrid_mode: bool = True,
         allow_multiple_reduction: bool = True,
         transport: Optional[str] = None,
+        *,
+        udma_schedule: Optional[str] = None,
     ) -> int:
         """Estimate 2-MiB-aligned intranode dispatch/combine SHMEM capacity.
 
@@ -501,7 +509,9 @@ class ElasticBuffer(BufferLifecycle):
         It reserves metadata for all supported AIVs, including explicit
         64-AIV launches on Ascend950. UDMA receives payload in owned GM.
         Peer UDMA budgets min(top-k, group size) BF16 returns per source
-        token. Dispatch metadata still covers worst-case receive skew.
+        token. Pass udma_schedule="token" for the manual token scheduler,
+        which needs one return per rank. Dispatch metadata still covers
+        worst-case receive skew.
         """
 
         _, num_ranks, _ = _resolve_group_or_comm(group, None)
@@ -516,7 +526,10 @@ class ElasticBuffer(BufferLifecycle):
         if not allow_multiple_reduction:
             raise NotImplementedError("combine without multiple reduction is not implemented")
 
-        return _v2_size_hint(num_ranks, num_max_tokens_per_rank, hidden, num_topk, use_fp8_dispatch, transport, "peer")
+        schedule = _resolve_udma_schedule(udma_schedule, transport)
+        return _v2_size_hint(
+            num_ranks, num_max_tokens_per_rank, hidden, num_topk, use_fp8_dispatch, transport, schedule
+        )
 
     def _release_local_references(self) -> None:
         self.runtime = None

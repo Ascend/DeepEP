@@ -71,7 +71,9 @@ def test_direct_workspace_hints_retain_combine_and_scale_capacity():
             (64, 128, 8, True, 188, 182, 182), (64, 1536, 0, True, 900, 402, unknown),
         ]:
             token = fixed if topk else 802
-            assert direct._v2_size_hint(world, 4096, hidden, topk, fp8, "udma", "token") == token << 20
+            actual = public.ElasticBuffer.get_buffer_size_hint(
+                world, 4096, hidden, topk, fp8, machine_type="global_clos", udma_schedule="token")
+            assert actual == token << 20
             for machine, expected in [('mesh_pcie', mte), ('global_clos', udma)]:
                 size = public.ElasticBuffer.get_buffer_size_hint(world, 4096, hidden, topk, fp8, machine_type=machine)
                 assert size == expected << 20, (machine, world, hidden, topk, fp8, size)
@@ -97,6 +99,43 @@ def test_direct_workspace_hints_retain_combine_and_scale_capacity():
                     v1 = Config(8).get_nvl_buffer_size_hint(7168 if use_fp8 else 14336, world, 16384,
                         num_topk=k, use_fp8_dispatch=use_fp8, machine_type="global_clos")
                     assert v1 == size
+    """)
+
+
+def test_v2_udma_hint_matches_automatic_allocation_for_each_schedule():
+    run_host("""
+        import pytest
+        from deep_ep import _machine
+        from deep_ep.backends.direct import elastic as direct
+        from deep_ep.buffers import elastic as public
+        public.require_native = lambda name: None
+        _machine.select = lambda machine, *args, **kwargs: dict(machine_type=machine)
+        direct._resolve_group_or_comm = lambda world, comm: (0, world, world)
+        direct._validate_group_consensus = lambda *args: None
+        direct.get_global_comm_stream = lambda: None
+        direct._prepare_shmem_bootstrap = lambda *args, **kwargs: ([], 'test')
+        direct.get_native_class = lambda name: lambda *args: SimpleNamespace(num_device_aiv=lambda: 64)
+        direct.ElasticBuffer.barrier = lambda *args, **kwargs: None
+        hint = public.ElasticBuffer.get_buffer_size_hint
+        for world, tokens in [(64, 16384), (256, 4096)]:
+            shape = dict(group=world, num_max_tokens_per_rank=tokens, hidden=7168, num_topk=8,
+                         machine_type="global_clos")
+            peer = hint(**shape)
+            assert hint(**shape, udma_schedule="peer") == peer
+            token = hint(**shape, udma_schedule="token")
+            assert token >= tokens * world * (7168 * 2 + 8 * 4) > peer
+            manual = dict(udma_auto_policy=False, udma_schedule="token", udma_wqes_per_visit=8)
+            for options, expected in [({}, peer), (manual, token)]:
+                buffer = public.ElasticBuffer(**shape, **options, explicitly_destroy=True)
+                buffer._destroyed = True
+                assert buffer.num_bytes == expected
+        with pytest.raises(ValueError, match="udma_schedule"):
+            hint(**shape, udma_schedule="invalid")
+        for machine in ("mesh_clos", "mesh_pcie"):
+            with pytest.raises(ValueError, match="global_clos"):
+                hint(64, 4096, 7168, 8, machine_type=machine, udma_schedule="token")
+        with pytest.raises(ValueError, match="requires transport"):
+            direct.ElasticBuffer.get_buffer_size_hint(64, 4096, 7168, 8, transport="mte", udma_schedule="token")
     """)
 
 

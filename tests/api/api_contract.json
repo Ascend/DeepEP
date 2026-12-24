@@ -914,6 +914,11 @@
               "name": "rootinfo_path",
               "kind": "KEYWORD_ONLY",
               "default": null
+            },
+            {
+              "name": "udma_schedule",
+              "kind": "KEYWORD_ONLY",
+              "default": null
             }
           ]
         },

@@ -215,6 +215,15 @@ Global Clos V1/V2 的 peer UDMA 启用按通道打包时，fresh dispatch 和带
 
 Global Clos V2 的 `ElasticBuffer` 自动分配和 `get_buffer_size_hint()` 在省略 `num_topk` 或传入 0 时按 32 预留。已知路由宽度时建议显式传入实际值，最大支持 128。Dispatch 仍按 `topk_idx.shape[1]` 校验实际容量。
 
+默认 `peer` 调度的 Combine 每个 Token 预留 `min(EP, num_topk)` 行。手动启用 `token` 调度时，每个 Token 需要预留 EP 行。可省略 `num_bytes` 让构造函数自动计算。需要提前查询时，请为查询和构造传入相同的调度方式。
+
+```python
+shape = dict(group=group, machine_type="global_clos", num_max_tokens_per_rank=4096,
+             hidden=7168, num_topk=8, udma_schedule="token")
+size = ElasticBuffer.get_buffer_size_hint(**shape)
+buffer = ElasticBuffer(**shape, num_bytes=size, udma_auto_policy=False, udma_wqes_per_visit=8)
+```
+
 Global Clos 的 V1 和 V2 在所有 EP 规模下都支持 peer UDMA 紧凑回传。回传区按 `num_max_tokens_per_rank × min(EP, K)` 预留，整个 SHMEM 工作区还要容纳 Dispatch 元数据及可选的 FP8 scale。首次 Dispatch 在 Notify 中生成偏移表，缓存路由复用原表。
 
 V1 调用 `Config.get_nvl_buffer_size_hint(..., machine_type="global_clos", num_topk=K)` 时，`K` 取首次 Dispatch 的 `topk_idx.shape[1]`。将该次 Dispatch 返回的六元组 handle 原样传给 Combine，即使省略 `topk_weights` 也能使用紧凑回传。仅传 rank 掩码、将 handle 转为普通 tuple 或使用 token 调度时，回传仍按 EP 分区，此时容量查询应省略 `num_topk`。
