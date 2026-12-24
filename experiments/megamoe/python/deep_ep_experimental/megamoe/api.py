@@ -113,7 +113,7 @@ class SymmBuffer:
     num_max_tokens_per_rank <= 1024. Pass route_weight_before_quant=False to
     use the LL post-GMM2 route-weight path in that range.
     Set variable_token_counts=False to force the fixed-count protocol. If omitted,
-    W4 low-latency/optimized plans with capacity up to 1152 enable the variable
+    W4 low-latency/optimized plans with capacity up to 1024 enable the variable
     protocol by default. The selected MTE or LL protocol handles actual rows
     without padding. Set variable_token_counts=True explicitly when a larger
     capacity must accept different local batch sizes.
@@ -200,7 +200,7 @@ class SymmBuffer:
                 raise TypeError("route_weight_before_quant must be bool or None")
             if variable_token_counts is None:
                 variable_token_counts = (
-                    mma_type in ("fp8xfp4", "fp4xfp4") and num_max_tokens_per_rank <= 1152
+                    mma_type in ("fp8xfp4", "fp4xfp4") and num_max_tokens_per_rank <= 1024
                 )
             elif type(variable_token_counts) is not bool:
                 raise TypeError("variable_token_counts must be bool or None")

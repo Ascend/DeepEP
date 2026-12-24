@@ -289,8 +289,8 @@ def test_variable_token_counts_accepts_w4_wave(backend, mma, shared):
 
 
 @pytest.mark.parametrize("explicit,expected", [(None, True), (False, False), (True, True)])
-def test_variable_token_counts_w4_default_at_1152(backend, explicit, expected):
-    """W4 optimized plans default to ragged protocol through capacity 1152."""
+def test_variable_token_counts_w4_default_at_1024(backend, explicit, expected):
+    """W4 optimized plans default to ragged protocol through capacity 1024."""
     backend.ext.ll_device_supported = lambda: False
     backend.ext.buffer_size = lambda *args, **kwargs: 2 << 20
     backend.ext.Plan = lambda example, *args, **kwargs: SimpleNamespace(bs=example.shape[0], **kwargs)
@@ -298,7 +298,7 @@ def test_variable_token_counts_w4_default_at_1152(backend, explicit, expected):
     buf = api.SymmBuffer(
         backend.buffer.group,
         128,
-        1152,
+        1024,
         16,
         3584,
         3072,
@@ -320,7 +320,7 @@ def test_variable_token_counts_default_stays_off_for_w8(backend):
     buf = api.SymmBuffer(
         backend.buffer.group,
         128,
-        1152,
+        1024,
         16,
         3584,
         3072,
