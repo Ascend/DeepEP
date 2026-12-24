@@ -49,6 +49,11 @@ def parse_args(argv=None):
     parser.add_argument("--input", choices=("fp8", "bf16"), default="fp8")
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
     parser.add_argument("--mode", choices=("perf", "accuracy"), default="perf")
+    parser.add_argument(
+        "--require-ll",
+        action="store_true",
+        help="Require every rank to execute the registered LL panel path",
+    )
     parser.add_argument("--no-timer", action="store_true", help="Disable timer collection and parsing")
     timer_parse = parser.add_mutually_exclusive_group()
     timer_parse.add_argument(
@@ -125,6 +130,7 @@ def make_plan(args):
         route_weight_before_quant=getattr(args, "route_weight_before_quant", None),
         routing=args.routing,
         mode=args.mode,
+        require_ll=args.require_ll,
         timer=not args.no_timer,
         parse_timer=not args.no_timer and args.parse_timer is not False,
         wheel=wheel,
@@ -264,6 +270,18 @@ def summarize(run_dir, batches, world):
         samples = report["per_rank_rounds_us"]
         rounds = report["rounds"]
         recorded_rounds = report.get("recorded_rounds", 0)
+        critical = report.get("rank_max_all_rounds")
+        if (
+            not isinstance(critical, dict)
+            or critical.get("aggregation") != "all_rounds_max_rank"
+            or critical.get("recorded_rounds") != recorded_rounds
+            or not math.isfinite(critical.get("p50_us", float("nan")))
+            or not math.isfinite(critical.get("p95_us", float("nan")))
+            or critical["p50_us"] <= 0
+            or critical["p95_us"] <= 0
+            or len(critical.get("rank_max_rounds_us", ())) != recorded_rounds
+        ):
+            raise ValueError(f"Missing/invalid all-rounds rank-max summary: {path}")
         if (
             report.get("iteration_selection") != "tail_half_ceil"
             or recorded_rounds < 1
@@ -279,10 +297,11 @@ def summarize(run_dir, batches, world):
         ):
             raise ValueError(f"Incomplete/invalid performance rounds: {path}")
         lines.append(
-            f"[PERF] EP={world} BS={bs} MegaMoe E2E={mean:.3f}us "
-            f"rank-max-mean={report['rank_max_mean_us']:.3f}us "
-            f"rounds={rounds}/{recorded_rounds} (last ceil(iters/2)) "
-            f"kernel-Duration rank-min-mean timer=off"
+            f"[PERF] EP={world} BS={bs} "
+            f"rank-max-all-rounds P50={critical['p50_us']:.3f}us "
+            f"P95={critical['p95_us']:.3f}us "
+            f"backend={report.get('backend', '')} ll={report.get('last_launched_ll', False)} "
+            f"rounds={rounds}/{recorded_rounds} (all rounds; kernel-Duration timer=off)"
         )
         breakdown = run_dir / f"bs_{bs}/bs_{bs}/timer/timer_breakdown.txt"
         if breakdown.exists():

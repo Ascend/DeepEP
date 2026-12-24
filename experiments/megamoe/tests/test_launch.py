@@ -104,6 +104,8 @@ def test_worker_ranks_follow_launch_plan(configuration, tmp_path, monkeypatch, w
         override = launcher.make_plan(launcher.parse_args([*configuration[:3], str(world), flag]))
         assert flag in worker.benchmark_command(override, tmp_path, rank, 32)
         assert flag in worker.golden_command(override, tmp_path, rank, 32)
+    required = launcher.make_plan(launcher.parse_args([*configuration[:3], str(world), "--require-ll"]))
+    assert "--require-ll" in worker.benchmark_command(required, tmp_path, rank, 32)
 
 
 @pytest.mark.parametrize("world,expected", [(4, 0), (8, 0), (16, 16), (24, 24), (32, 32), (64, 32)])

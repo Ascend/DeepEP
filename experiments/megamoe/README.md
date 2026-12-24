@@ -109,6 +109,7 @@ A8W4 和 A4W4 在构造 `SymmBuffer` 时用 `route_weight_before_quant` 选择�
 - H 为 1024～8192 的 512 倍数，I 为 256～4096 的 128 倍数。BF16 归并帧满足 `2 * H * (K + S) <= 208 * 1024`。I 未按 256 对齐时，首次预热在私有权重副本中补齐 Gate、Up、Down 和量化尺度。调用方仍传原始 I。
 - LL 支持量化前乘权和 GMM2 后乘权的 A8W4、A4W4、标准 SwiGLU（可选正限幅）、缓冲区内的量化输入和同宽 A8W8 共享专家。权重可用连续的预处理张量或 A8W4 连续 `PreparedWeights`。TensorList、训练、软限幅和融合 RMSNorm 继续按各自能力选路。
 - LL 窗口占用 `38 MiB + 4 * 1024 * H * K` 字节，包含两个回传区。普通 Wave 支持同一配置时，单精度缓冲区为其保留独立地址。各 rank 在预热时共同确定执行路径。更换权重、输入来源或融合操作后，同序执行 `prepare(B)` 并重新预热。图捕获与计时期间复用同一组权重和缓冲区。LL 需要实时路由，计算回放使用普通 MTE。
+- 在 `torch.inference_mode()` 下原地更新权重或 scale 后，所有 rank 必须同序调用 `buffer.invalidate_ll_weights()`，再调用 `prepare(B)` 并完成一次预热，避免复用旧的 LL 权重 panel。
 - 普通 MTE 的 A4W4 支持 EP2～128、每卡 1～128 个专家、S0/S1、固定容量 1～1024、H 按 256 对齐、I 为 256～4096 的 128 倍数。使用 `mma_type="fp4xfp4"`，按 `layout="a4w4_nd"` 准备权重，调用 `fp4_fp4_mega_moe`。
 
 例如，以下命令在单机四卡上执行动态 W4 内核。预先设置 `DEEPEP_SHMEM_ENDPOINT` 为所有参与 rank 可达的空闲 TCP 端口。
@@ -116,7 +117,7 @@ A8W4 和 A4W4 在构造 `SymmBuffer` 时用 `route_weight_before_quant` 选择�
 ```bash
 torchrun --standalone --nproc-per-node=4 \
   --module deep_ep_experimental.megamoe.benchmark --config ep64_ll_a8w4_e384 \
-  --mode perf --input fp8 --bs-values 32,96 --output-dir ./ll-results
+  --mode perf --require-ll --input fp8 --bs-values 32,96 --output-dir ./ll-results
 ```
 
 多机使用 torchrun 的 `--nnodes`、`--node-rank`、`--master-addr` 和 `--master-port`，每机 `--nproc-per-node=8`。配置中的 `numerics` 可选 `deepll-a8w4` 或 `deepll-a4w4`。`last_launched_backend` 沿用主干的 `mte_legacy`、`mte_optimized` 和 `urma`。`uses_ll` 表示已注册窗口，`last_launched_ll` 表示最近的前向实际使用了 LL。性能统计先取每轮最慢 rank 的时延，再计算 P50、P95。
@@ -314,6 +315,7 @@ python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --
 | `--input fp8\|bf16` | 默认 fp8；只改变输入类型，权重仍为 FP4 |
 | `--config NAME或路径` | 默认 `deepseek_v4_pro`；可传模型 JSON 路径 |
 | `--bs-values 96,4096` | 覆盖 JSON 中 BS 列表；每个 BS 单独启动 |
+| `--require-ll` | LL 专项验收时要求所有 rank 在 warmup 后实际使用 LL panel，任一 rank 回退即失败 |
 | `--routing balanced\|random\|skewed` | 默认 balanced；random/skewed 用于精度压力测试 |
 | `--no-timer` | 关闭打点和解析；默认自动保存、解析主节点 rank0～7 |
 | `--no-parse-timer` | 跳过自动流水解析，保留原始 timer 和耗时拆分 |

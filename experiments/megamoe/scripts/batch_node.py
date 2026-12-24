@@ -89,6 +89,7 @@ def benchmark_command(plan, run_dir, rank, bs):
         str(bs),
         "--mode",
         plan["mode"],
+        *(["--require-ll"] if plan.get("require_ll") else []),
         "--input",
         plan["input"],
         *route_weight_options(plan),

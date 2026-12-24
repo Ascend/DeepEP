@@ -484,6 +484,18 @@ class SymmBuffer:
             return None
         return panels
 
+    def invalidate_ll_weights(self):
+        """Drop cached LL weight panels after an in-place weight or scale update.
+
+        Inference-mode tensors do not expose a useful version counter. Call this
+        method on every rank, in the same order, before the next warmup when any
+        routed or shared weight/scale tensor was modified in place.
+        """
+        with self._lock:
+            self._ll_panels = None
+            self._agreed_ll = None
+            self._wire_pair = None
+
     def _bind_window(self, *, other=None):
         """Publish the LL view only after every rank can use both planes."""
         if not self._use_ll:
@@ -1419,6 +1431,7 @@ def mega_moe(
     out=None,
     timer=None,
     activation_clamp=None,
+    activation="swiglu",
 ):
     """Explicit-input convenience API; prefer fp8_fp4_mega_moe for DeepGEMM-style use.
 
@@ -1427,6 +1440,9 @@ def mega_moe(
     Routed work uses the prefill scheduler; W4 shared strategy switches at B=256.
     No backward or graph guarantee yet.
     """
+    if activation not in ("swiglu", "swiglu_soft_clamp"):
+        raise NotImplementedError("Only SwiGLU and swiglu_soft_clamp are supported")
+    soft_clamp = activation == "swiglu_soft_clamp" or getattr(sym_buffer, "activation", None) == "swiglu_soft_clamp"
     return _run(
         x,
         topk_idx,
@@ -1439,6 +1455,7 @@ def mega_moe(
         out=out,
         timer=timer,
         activation_clamp=activation_clamp,
+        soft_clamp=soft_clamp,
     )
 
 
@@ -1465,6 +1482,7 @@ def _run(
 
     if not isinstance(sym_buffer, SymmBuffer):
         raise TypeError("sym_buffer must be this installation's MegaMoE SymmBuffer")
+    soft_clamp = soft_clamp or getattr(sym_buffer, "activation", None) == "swiglu_soft_clamp"
     if activation_clamp is not None:
         if (
             isinstance(activation_clamp, bool)

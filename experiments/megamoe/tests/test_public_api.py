@@ -54,6 +54,30 @@ def test_timer_disabled_and_destroyed_buffer_fail_explicitly(backend):
         api.fp8_fp4_mega_moe(Tensor(np.zeros((17, 1024)), "bfloat16"), *weights(), backend.buffer)
 
 
+def test_ll_weight_invalidation_drops_cached_panels(backend):
+    b = backend.buffer
+    b._ll_panels = ("sources", "versions", "panels")
+    b._agreed_ll = True
+    b._wire_pair = (1, 2)
+    b.invalidate_ll_weights()
+    assert b._ll_panels is None
+    assert b._agreed_ll is None
+    assert b._wire_pair is None
+
+
+def test_mega_moe_propagates_soft_clamp_from_buffer(backend, monkeypatch):
+    captured = {}
+
+    def fake_run(*args, **kwargs):
+        captured.update(kwargs)
+        return None
+
+    monkeypatch.setattr(api, "_run", fake_run)
+    backend.buffer.activation = "swiglu_soft_clamp"
+    api.mega_moe(Tensor(np.zeros((17, 1024)), "bfloat16"), *weights(), backend.buffer)
+    assert captured["soft_clamp"] is True
+
+
 def test_fp8_weights_remain_nd_without_fp4_format_cast(backend):
     pair = (Tensor(np.zeros((1, 128, 128)), "float8_e4m3fn"), Tensor(np.full((1, 128, 2, 2), 127), "float8_e8m0fnu"))
     for weight, scale in api.transform_weights_for_mega_moe(pair, pair):

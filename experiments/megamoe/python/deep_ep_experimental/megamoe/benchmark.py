@@ -195,6 +195,11 @@ def main():
     parser.add_argument("--config", default="smoke", help="Packaged name or JSON path")
     parser.add_argument("--bs-values", help="Override batch sizes, e.g. 96,4096")
     parser.add_argument("--mode", choices=("accuracy", "perf"), default="accuracy")
+    parser.add_argument(
+        "--require-ll",
+        action="store_true",
+        help="Fail the case unless every rank used the registered LL panel path after warmup",
+    )
     parser.add_argument("--input", choices=("bf16", "fp8"), help="Defaults to fp8 for A4W4 and DeepGEMM presets")
     parser.add_argument("--route-weight-before-quant", action=argparse.BooleanOptionalAction)
     parser.add_argument(
@@ -421,6 +426,11 @@ def run(args, config, group):
         for _ in range(max(config["warmup"], int(buffer.uses_ll))):
             call()
         torch.npu.synchronize()
+        ll_ranks = group.all_gather(bool(buffer.last_launched_ll), f"LL path BS={bs}")
+        if getattr(args, "require_ll", False) and not all(ll_ranks):
+            raise RuntimeError(
+                f"BS={bs}: --require-ll requested, but ranks reported LL flags {ll_ranks}"
+            )
         # The collective warmup may have selected a fallback plan.
         resources = dict(
             workspace_bytes=buffer.workspace_bytes,
@@ -429,6 +439,8 @@ def run(args, config, group):
             schedule=buffer.flash_schedule,
             prepared_bs=bs,
             max_tokens=buffer.num_max_tokens_per_rank,
+            require_ll=getattr(args, "require_ll", False),
+            ll_ranks=ll_ranks,
         )
         (case / "resources.json").write_text(json.dumps(resources, indent=2), encoding="utf-8")
         group.barrier(f"warmup BS={bs}")
@@ -437,6 +449,7 @@ def run(args, config, group):
             stats = torch.full((model["num_experts"] // world,), 7, dtype=torch.int32, device="npu")
             call(stats=stats)
             counts = stats - 7
+            result.fill_(float("nan"))
             call(stats=stats)  # 非零初值和重复累加，验证公开接口而非内部 forward。
             torch.npu.synchronize()
             reports = accuracy(
@@ -490,12 +503,13 @@ def run(args, config, group):
             report["kernel_names"] = sorted({sample["name"] for sample in samples})
             (case / "profiling.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
             if rank == 0:
+                critical = report["rank_max_all_rounds"]
                 print(
                     f"[PERF] BS={bs} backend={buffer.last_launched_backend} ll={buffer.last_launched_ll} "
-                    f"MegaMoe E2E={report['mean_us']:.3f}us "
-                    f"rank-max-mean={report['rank_max_mean_us']:.3f}us "
+                    f"rank-max-all-rounds P50={critical['p50_us']:.3f}us "
+                    f"P95={critical['p95_us']:.3f}us "
                     f"rounds={report['rounds']}/{report['recorded_rounds']} "
-                    f"(last ceil(iters/2); kernel Duration; rank-min mean; timer off)",
+                    f"(all rounds; kernel Duration; timer off)",
                     flush=True,
                 )
         if args.timer:
