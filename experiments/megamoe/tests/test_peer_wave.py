@@ -337,12 +337,19 @@ def test_variable_token_counts_default_stays_off_for_w8(backend):
 
 def test_mte_keeps_legacy_hidden_alignment_for_post_weighting(backend):
     group = backend.buffer.group
-    buf = api.SymmBuffer(
-        group, 128, 32, 16, 1152, 3072, route_weight_before_quant=False, variable_token_counts=False
-    )
-    buf.destroy()
+    # The automatic variable default must fall back instead of breaking this
+    # legacy post-weighted shape, whose H is 64-aligned but not 256-aligned.
+    buf = api.SymmBuffer(group, 128, 32, 16, 1152, 3072, route_weight_before_quant=False)
+    try:
+        assert buf.variable_token_counts is False
+    finally:
+        buf.destroy()
     with pytest.raises(ValueError, match="H aligned to 256"):
         api.SymmBuffer(group, 128, 32, 16, 1152, 3072, route_weight_before_quant=True)
+    with pytest.raises(ValueError, match="H aligned to 256"):
+        api.SymmBuffer(
+            group, 128, 32, 16, 1152, 3072, route_weight_before_quant=False, variable_token_counts=True
+        )
 
 
 def test_mixed_views_share_main_mte_runtime_without_ll(backend):

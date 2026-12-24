@@ -45,6 +45,11 @@ def parse_args(argv=None):
     parser.add_argument("--shared-code", type=Path, default=Path(os.environ.get("SHARED_CODE", ROOT)))
     parser.add_argument("--config", default="deepseek_v4_pro")
     parser.add_argument("--bs-values", default=os.environ.get("BS_VALUES"))
+    parser.add_argument(
+        "--capacity",
+        type=int,
+        help="Shared SymmBuffer capacity; defaults to the largest requested BS",
+    )
     parser.add_argument("--route-weight-before-quant", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--input", choices=("fp8", "bf16"), default="fp8")
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
@@ -98,6 +103,9 @@ def make_plan(args):
         raise ValueError("BS values must be distinct integers in [1,65536]")
     if config["model"]["num_experts"] % args.ep_size:
         raise ValueError("Global experts must divide EP size")
+    capacity = args.capacity if args.capacity is not None else max(batches)
+    if not max(batches) <= capacity <= 65536:
+        raise ValueError("capacity must be an integer in [largest BS, 65536]")
     if (
         not all(1024 <= port <= 65535 for port in (args.master_port, args.shmem_port))
         or args.master_port == args.shmem_port
@@ -126,7 +134,7 @@ def make_plan(args):
         ep_size=args.ep_size,
         ranks_per_node=min(args.ep_size, 8),
         config=config,
-        capacity=max(batches),
+        capacity=capacity,
         input=args.input,
         route_weight_before_quant=getattr(args, "route_weight_before_quant", None),
         routing=args.routing,

@@ -198,6 +198,7 @@ class SymmBuffer:
                 )
             elif type(route_weight_before_quant) is not bool:
                 raise TypeError("route_weight_before_quant must be bool or None")
+            variable_auto = variable_token_counts is None
             if variable_token_counts is None:
                 variable_token_counts = (
                     mma_type in ("fp8xfp4", "fp4xfp4") and num_max_tokens_per_rank <= 1024
@@ -239,7 +240,13 @@ class SymmBuffer:
                 urma_capable = session_backend == "urma"
                 if (mma_type == "fp8xfp4" and hidden % 256 and not urma_capable
                         and (route_weight_before_quant or variable_token_counts)):
-                    raise ValueError("Preweighted or variable-length A8W4 on MTE requires H aligned to 256")
+                    if variable_auto and not route_weight_before_quant:
+                        # The automatic default must not break shapes that worked
+                        # before it existed. An explicit variable_token_counts=True
+                        # still fails here, and pre-quant weighting is unchanged.
+                        variable_token_counts = False
+                    else:
+                        raise ValueError("Preweighted or variable-length A8W4 on MTE requires H aligned to 256")
                 if urma_capable:
                     raw_urma_clos = os.environ.get("DEEPEP_MEGAMOE_URMA_CLOS", "").strip()
                     if raw_urma_clos not in ("", "0", "1"):
@@ -502,7 +509,9 @@ class SymmBuffer:
         with self._lock:
             self._ll_panels = None
             self._agreed_ll = None
-            self._wire_pair = None
+            # Keep _wire_pair: the registered input tensors are unchanged by a
+            # weight update, and clearing it would make every later forward
+            # incompatible with LL until the window is rebound.
 
     def _bind_window(self, *, other=None):
         """Publish the LL view only after every rank can use both planes."""

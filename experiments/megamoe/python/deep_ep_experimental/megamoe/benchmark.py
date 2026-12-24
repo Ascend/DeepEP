@@ -94,12 +94,15 @@ def accuracy(
     golden_dir,
     input_kind,
     buffer=None,
+    capacity=None,
 ):
     import numpy as np
     from .golden import cache_path, compare, contract, load
     from .reference import error_metrics
 
-    spec = contract(config, world, bs, input_kind, routing, check_tokens)
+    # The Golden cache key carries the shared capacity. Omitting it here would
+    # load the max(bs_values) contract instead of the one this run prepared.
+    spec = contract(config, world, bs, input_kind, routing, check_tokens, capacity=capacity)
     expected, expected_local, selected = load(golden_dir, spec, rank)
     actual = output.float().cpu().numpy()[selected]
     report = compare(actual, expected)
@@ -477,6 +480,7 @@ def run(args, config, group):
                 golden_dir=args.golden_dir,
                 input_kind=args.input,
                 buffer=buffer,
+                capacity=capacity,
             )
             if any(row["last_launched_ll"] != buffer.last_launched_ll for row in reports):
                 raise RuntimeError("Ranks disagree on the executed communication path")

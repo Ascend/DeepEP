@@ -99,8 +99,8 @@ def test_worker_ranks_follow_launch_plan(configuration, tmp_path, monkeypatch, w
     assert int(golden[golden.index("--ep-size") + 1]) == world
     assert golden[golden.index("--ranks") + 1] == f"{world - local}-{world - 1}"
     assert command[command.index("--bs-values") + 1] == "32"
-    assert command[command.index("--capacity") + 1] == "32"
-    assert golden[golden.index("--capacity") + 1] == "32"
+    assert command[command.index("--capacity") + 1] == str(plan["capacity"])
+    assert golden[golden.index("--capacity") + 1] == str(plan["capacity"])
     for flag in ("--route-weight-before-quant", "--no-route-weight-before-quant"):
         assert flag not in command and flag not in golden
         override = launcher.make_plan(launcher.parse_args([*configuration[:3], str(world), flag]))
@@ -108,6 +108,15 @@ def test_worker_ranks_follow_launch_plan(configuration, tmp_path, monkeypatch, w
         assert flag in worker.golden_command(override, tmp_path, rank, 32)
     required = launcher.make_plan(launcher.parse_args([*configuration[:3], str(world), "--require-ll"]))
     assert "--require-ll" in worker.benchmark_command(required, tmp_path, rank, 32)
+    sized = launcher.make_plan(launcher.parse_args([*configuration[:3], str(world), "--capacity", "8192"]))
+    assert plan["capacity"] == max(plan["config"]["bs_values"])
+    assert sized["capacity"] == 8192
+    sized_command = worker.benchmark_command(sized, tmp_path, rank, 32)
+    sized_golden = worker.golden_command(sized, tmp_path, rank, 32)
+    assert sized_command[sized_command.index("--capacity") + 1] == "8192"
+    assert sized_golden[sized_golden.index("--capacity") + 1] == "8192"
+    with pytest.raises(ValueError, match="capacity"):
+        launcher.make_plan(launcher.parse_args([*configuration[:3], str(world), "--capacity", "32"]))
 
 
 @pytest.mark.parametrize("world,expected", [(4, 0), (8, 0), (16, 16), (24, 24), (32, 32), (64, 32)])

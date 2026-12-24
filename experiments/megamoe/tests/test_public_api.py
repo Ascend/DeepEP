@@ -62,7 +62,7 @@ def test_ll_weight_invalidation_drops_cached_panels(backend):
     b.invalidate_ll_weights()
     assert b._ll_panels is None
     assert b._agreed_ll is None
-    assert b._wire_pair is None
+    assert b._wire_pair == (1, 2)
 
 
 def test_mega_moe_propagates_soft_clamp_from_buffer(backend, monkeypatch):
