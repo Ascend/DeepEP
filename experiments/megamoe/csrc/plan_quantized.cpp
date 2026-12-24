@@ -42,10 +42,11 @@ void CheckLlPlan(int64_t world, int64_t experts, int64_t tokens, int64_t topk, i
                  int64_t intermediate, int64_t ranks_per_node, bool w4, bool preweighted, bool variable)
 {
     CheckLlWindow(world, experts, tokens, topk, hidden, shared);
+    (void)preweighted;
     (void)variable;
-    TORCH_CHECK(ranks_per_node == std::min<int64_t>(world, 8) && w4 && preweighted &&
+    TORCH_CHECK(ranks_per_node == std::min<int64_t>(world, 8) && w4 &&
                     intermediate >= 256 && intermediate <= 4096 && intermediate % 128 == 0,
-                "LL requires one local group or eight ranks per node, preweighted W4 and fixed window geometry with "
+                "LL requires one local group or eight ranks per node, W4 and fixed window geometry with "
                 "intermediate_hidden=256..4096 aligned to 128");
 }
 

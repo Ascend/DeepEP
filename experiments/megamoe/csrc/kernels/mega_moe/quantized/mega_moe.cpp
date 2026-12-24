@@ -84,16 +84,16 @@ __schedmode__(1) __global__
 }
 
 // Keep profiling and production variants on the same launch ABI.
-template <bool Packed, bool Trace>
+template <bool Packed, bool Trace, bool Preweight>
 void LaunchPanelKernel(uint32_t blocks, uint32_t ub, void* stream,
                              const MegaMoeOptimizedTilingData& t, uint64_t ffts, uint8_t** io);
 
-template <bool Packed>
+template <bool Packed, bool Preweight>
 static void LaunchPanel(uint32_t blocks, uint32_t ub, void* stream, const MegaMoeOptimizedTilingData& t,
                              uint64_t ffts, uint8_t** io)
 {
-    if (io[16]) LaunchPanelKernel<Packed, true>(blocks, ub, stream, t, ffts, io);
-    else LaunchPanelKernel<Packed, false>(blocks, ub, stream, t, ffts, io);
+    if (io[16]) LaunchPanelKernel<Packed, true, Preweight>(blocks, ub, stream, t, ffts, io);
+    else LaunchPanelKernel<Packed, false, Preweight>(blocks, ub, stream, t, ffts, io);
 }
 
 extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel_do(
@@ -118,8 +118,13 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
                       weight1, weight2, weight_scales1, weight_scales2, shared_weight1, shared_weight2,
                       shared_weight_scales1, shared_weight_scales2, y, expert_token_nums, workspace, timer,
                       packed ? x : nullptr, packed ? x_scales : nullptr};
-        if (packed) LaunchPanel<true>(block_dim, ub_bytes, stream, tiling, ffts_addr, io);
-        else LaunchPanel<false>(block_dim, ub_bytes, stream, tiling, ffts_addr, io);
+        if (packed) {
+            if (tiling.topkWeightsPrefetch) LaunchPanel<true, true>(block_dim, ub_bytes, stream, tiling, ffts_addr, io);
+            else LaunchPanel<true, false>(block_dim, ub_bytes, stream, tiling, ffts_addr, io);
+        } else {
+            if (tiling.topkWeightsPrefetch) LaunchPanel<false, true>(block_dim, ub_bytes, stream, tiling, ffts_addr, io);
+            else LaunchPanel<false, false>(block_dim, ub_bytes, stream, tiling, ffts_addr, io);
+        }
         return;
     }
     if (packed && (!x_fp4 || !x_fp4_sf || compute_replay)) throw std::invalid_argument("Invalid A4W4 input");

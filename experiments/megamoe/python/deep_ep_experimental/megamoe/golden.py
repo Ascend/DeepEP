@@ -15,7 +15,7 @@ from pathlib import Path
 import tempfile
 
 DEFAULT_WORKERS = min(16, os.cpu_count() or 1)
-NUMERICS = ("ascend", "deepgemm-a8w4", "deepgemm-a4w4")
+NUMERICS = ("ascend", "deepll-a8w4", "deepll-a4w4")
 
 
 def token_indices(bs, check_tokens):
@@ -38,9 +38,12 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
     numerics = config.get("numerics", "ascend")
     if numerics not in NUMERICS:
         raise ValueError(f"Unknown numerics {numerics!r}, expected one of {NUMERICS}")
-    requested = numerics.removeprefix("deepgemm-") if numerics.startswith("deepgemm-") else None
+    requested = numerics.removeprefix("deepll-") if numerics.startswith("deepll-") else None
     mode = config.get("routed_mode", requested or "a8w4")
-    pre = config.get("route_weight_before_quant", requested is not None)
+    if "route_weight_before_quant" in config:
+        pre = config["route_weight_before_quant"]
+    else:
+        pre = requested is not None or (mode in ("a8w4", "a4w4") and bs <= 1024)
     if type(pre) is not bool or (requested is not None and requested != mode):
         raise ValueError("Inconsistent numerical mode and route_weight_before_quant")
     if mode not in ("a8w4", "a4w4", "a8w8") or (mode == "a8w8" and pre):
@@ -72,7 +75,7 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
         input=input_kind,
         routing=routing,
         check_tokens=check_tokens,
-        numerical_contract=(f"deepgemm_{mode}_pre_quant_v1" if pre else
+        numerical_contract=(f"deepll_{mode}_pre_quant_v1" if pre else
                             "a4w4_post_gmm2_route_weight_v1" if mode == "a4w4" else "ascend_post_gmm2_route_weight_v1"),
         deepgemm_input=mx_input and input_kind == "fp8",
         route_weight_before_quant=pre,

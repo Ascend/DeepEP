@@ -203,7 +203,7 @@ def _ll_geometry(world, per_host, experts, shared, width, inner, topk, capacity,
         and 1024 <= width <= 8192 and width % 512 == 0
         and 256 <= inner <= 4096 and inner % 128 == 0
         and 1 <= topk <= min(16, experts) and (topk + shared) * width * 2 <= 208 * 1024
-        and mma in ("fp8xfp4", "fp4xfp4") and pre and not training
+        and mma in ("fp8xfp4", "fp4xfp4") and not training
     )
 
 

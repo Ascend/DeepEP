@@ -477,11 +477,16 @@ __aicore__ inline void rearm(const Flow& f)
     asc_copy_ub2gm_align(dst, ub<uint8_t>(Fill), n, Marker, asc_store_l2_cache_mode::NOTALLOC_CLEAN, Segment, 0U);
 }
 
+template<bool Weighted>
 __simd_callee__ inline void addRow(vector_float& left, vector_float& right, vector_bfloat16_t& row,
-                                   vector_bfloat16_t& zero, vector_bool wide)
+                                   vector_bfloat16_t& zero, vector_bool wide, float weight = 1.0F)
 {
     vector_float l, h;
     asc_intlv(reinterpret_cast<vector_bfloat16_t&>(l), reinterpret_cast<vector_bfloat16_t&>(h), zero, row);
+    if constexpr (Weighted) {
+        asc_mul_scalar(l, l, weight, wide);
+        asc_mul_scalar(h, h, weight, wide);
+    }
     asc_add(left, left, l, wide);
     asc_add(right, right, h, wide);
 }
@@ -490,8 +495,9 @@ __simd_callee__ inline void addRow(vector_float& left, vector_float& right, vect
 // the optional shared row. C310 delivers 512-byte segments. The second vector in
 // every segment includes its protected 32-byte marker. Inputs are finite,
 // so the reserved 0xffff BF16 NaN cannot arise from a valid routed row.
+template<bool Preweight>
 __simd_vf__ inline void combine(__ubuf__ bfloat16_t* rows, __ubuf__ uint16_t* status,
-                                uint32_t width, uint32_t routed, uint32_t shared)
+                                __ubuf__ float* routeWeights, uint32_t width, uint32_t routed, uint32_t shared)
 {
     constexpr uint32_t V = Segment / (2U * sizeof(bfloat16_t));
     const auto all = asc_create_mask_b16(PAT_ALL);
@@ -512,6 +518,10 @@ __simd_vf__ inline void combine(__ubuf__ bfloat16_t* rows, __ubuf__ uint16_t* st
             if (half) asc_max(even, even, reinterpret_cast<vector_uint16_t&>(first), all);
             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(left),
                       reinterpret_cast<vector_bfloat16_t&>(right), zero, first);
+            if constexpr (!Preweight) {
+                asc_mul_scalar(left, left, routeWeights[0], wide);
+                asc_mul_scalar(right, right, routeWeights[0], wide);
+            }
             // Split only the marker dependency. The two adds still retire in route order.
             for (uint32_t r = 1; r + 1U < routed; r += 2U) {
                 vector_bfloat16_t a, b;
@@ -521,19 +531,19 @@ __simd_vf__ inline void combine(__ubuf__ bfloat16_t* rows, __ubuf__ uint16_t* st
                     asc_max(odd, odd, reinterpret_cast<vector_uint16_t&>(a), all);
                     asc_max(even, even, reinterpret_cast<vector_uint16_t&>(b), all);
                 }
-                addRow(left, right, a, zero, wide);
-                addRow(left, right, b, zero, wide);
+                addRow<!Preweight>(left, right, a, zero, wide, routeWeights[r]);
+                addRow<!Preweight>(left, right, b, zero, wide, routeWeights[r + 1U]);
             }
             if (!(routed & 1U)) {
                 vector_bfloat16_t last;
                 asc_loadalign(last, rows + (routed - 1U) * width + x);
                 if (half) asc_max(odd, odd, reinterpret_cast<vector_uint16_t&>(last), all);
-                addRow(left, right, last, zero, wide);
+                addRow<!Preweight>(left, right, last, zero, wide, routeWeights[routed - 1U]);
             }
             if (shared) {
                 vector_bfloat16_t val;
                 asc_loadalign(val, rows + routed * width + x);
-                addRow(left, right, val, zero, wide);
+                addRow<false>(left, right, val, zero, wide);
             }
             vector_bfloat16_t a, b, out, unused;
             asc_float2bfloat16_rn(a, left, wide, ASC_POSITION_EVEN);
@@ -596,6 +606,7 @@ struct Frames {
         depth = 3U * stride <= Samples - Start ? 3U : (2U * stride <= Samples - Start ? 2U : 1U);
     }
 
+    template<bool Preweight>
     __aicore__ inline void launch(const Flow& f, uint32_t first, uint32_t i)
     {
         const uint32_t token = first + i * Workers;
@@ -609,8 +620,16 @@ struct Frames {
         if (f.sharedN()) {
             load(tile + f.routesN() * f.width(), f.output(true, token / 256U) + (token % 256U) * f.width(), bytes);
         }
+        auto* routeWeights = ub<float>(State + MaxDepth * Marker);
+        if constexpr (!Preweight) {
+            asc_copy_gm2ub_align(routeWeights, f.a.gates + token * f.routesN(), 1U,
+                                 f.routesN() * sizeof(float), 0U, 0U, false,
+                                 asc_load_l2_cache_mode::NOTALLOC_KEEP,
+                                 f.routesN() * sizeof(float), f.routesN() * sizeof(float));
+        }
         fence<PIPE_MTE2, PIPE_V>(id);
-        combine(tile, ub<uint16_t>(State + tail * Marker), f.width(), f.routesN(), f.sharedN());
+        combine<Preweight>(tile, ub<uint16_t>(State + tail * Marker), routeWeights,
+                           f.width(), f.routesN(), f.sharedN());
         signal<PIPE_V, PIPE_MTE3>(id);
         signal<PIPE_V, PIPE_S>(id);
         indices[tail] = i;
@@ -640,7 +659,7 @@ struct Frames {
 };
 }  // namespace striped
 
-template<bool Trace, class Tail = void>
+template<bool Trace, bool Preweight, class Tail = void>
 __aicore__ inline void reduce(const Flow& f, Clock<Trace>& clock, uint32_t sub, Tail* tail = nullptr)
 {
     const uint32_t first = 2U * f.core + sub;
@@ -662,7 +681,7 @@ __aicore__ inline void reduce(const Flow& f, Clock<Trace>& clock, uint32_t sub, 
         signal<PIPE_MTE3, PIPE_MTE2>(4);
         for (;;) {
             striped::Frames token{};
-            token.launch(f, first, 0);
+            token.template launch<Preweight>(f, first, 0);
             if (!token.retire(f, first)) break;
             // A sample only decides when to retry. Every contributing
             // 512-byte segment is rechecked by the vector reduction.
@@ -698,7 +717,7 @@ __aicore__ inline void reduce(const Flow& f, Clock<Trace>& clock, uint32_t sub, 
         uint32_t ready = pending & shared & admitted;
         while (frames.count < frames.depth && ready) {
             const uint32_t i = striped::lowest(ready);
-            frames.launch(f, first, i);
+            frames.template launch<Preweight>(f, first, i);
             pending &= ~(1U << i);
             ready &= ready - 1U;
         }

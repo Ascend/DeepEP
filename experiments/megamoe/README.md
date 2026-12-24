@@ -83,7 +83,7 @@ buffer = SymmBuffer(
 )
 ```
 
-填入输入和路由后，依次调用 `buffer.validate_inputs(B)`、`buffer.prepare(B)` 和 `fp8_fp4_mega_moe(...)`。直接传 BF16 激活时，预检和算子调用都传 `x=x_bf16`。各 rank 按相同顺序、相同 B 调用；切换 B 时在计时前集体调用 `prepare(B)`。它会核对各 rank 的 B，确保使用同一握手策略。所有 rank 使用结束后同序调用 `buffer.destroy()`、`group.close()`。完整调用及异常处理见 [example.py](python/deep_ep_experimental/megamoe/example.py)。
+填入输入和路由后，依次调用 `buffer.validate_inputs(B)`、`buffer.prepare(B)` 和 `fp8_fp4_mega_moe(...)`。直接传 BF16 激活时，预检和算子调用都传 `x=x_bf16`。各 rank 按相同顺序调用；固定 BS 时切换 B 在计时前集体调用 `prepare(B)`，变长 BS 时使用 `variable_token_counts=True` 并让每个 rank 传入自己的实际 B。它会确保各 rank 使用同一通信协议。所有 rank 使用结束后同序调用 `buffer.destroy()`、`group.close()`。完整调用及异常处理见 [example.py](python/deep_ep_experimental/megamoe/example.py)。
 
 量化推理支持 EP=2～128，E 须能被 EP 整除，每卡最多 128 个路由专家。B=1～65536，H=1024～8192 且为 64 的倍数，I=256～4096 且为 128 的倍数，1≤K≤min(32,E)。默认各 rank 使用相同的 B，W4A8 可选用变长 token。同一缓冲区内的前向与图重放应串行提交。
 
@@ -95,19 +95,19 @@ A8W4 和 A4W4 在构造 `SymmBuffer` 时用 `route_weight_before_quant` 选择�
 
 | 参数 | 路由专家计算顺序 | 执行路径 |
 |---|---|---|
-| `False`（API 默认） | SwiGLU → 量化 → GMM2 → 乘权 → 归并 | 按普通路径能力选路，A4W4 使用 MTE Wave |
+| `False` | SwiGLU → 量化 → GMM2 → 乘权 → 归并 | BS≤1024 时使用 LL post-GMM2 优化路径 |
 | `True` | SwiGLU → 乘权 → 量化 → GMM2 → 归并 | 符合下节条件时可使用 LL |
 
-两种模式的量化舍入不同。benchmark、CPU Golden 和级联验证应指定相同的 `--route-weight-before-quant` 或 `--no-route-weight-before-quant`。省略参数时沿用配置，`deepgemm-a8w4` 和 `deepgemm-a4w4` 预设默认前乘。`SymmBuffer.mixed_ll` 的 W4 路径沿用前乘。
+两种模式的量化舍入不同。benchmark、CPU Golden 和级联验证应指定相同的 `--route-weight-before-quant` 或 `--no-route-weight-before-quant`。省略参数时沿用配置，`deepll-a8w4` 和 `deepll-a4w4` 预设默认前乘。`SymmBuffer.mixed_ll` 的 W4 路径沿用前乘。
 
 #### W4 低时延推理
 
 `SymmBuffer` 沿用主干的 MTE 和 URMA Runtime。LL 是 MTE 内部的低时延执行路径，按实际输入、拓扑和资源自动选择。单机用 MTE 回传，多机可同时使用独占 UDMA 队列。EP4/8 沿用主干的大批量 URMA 选择条件。
 
 - 单机支持 2～8 个 rank，多机支持 2～8 个完整的 8 卡节点。按节点连续排列 rank，通过 `ranks_per_node` 或 torchrun 的 `LOCAL_WORLD_SIZE` 提供每机卡数。多机 LL 需要同序 HCCL 进程组和两条带宽比为 3∶1 的 CLOS 平面。计算侧需要 32 个 AIC 和 64 个 AIV。
-- 路由专家均匀切分，总数不超过 1024，每卡 1～128 个，K 为 1～16，S 为 0 或 1。所有 rank 的 BS 相同，缓冲区容量为 1～1024。每个 token 的路由专家不重复。
+- 路由专家均匀切分，总数不超过 1024，每卡 1～128 个，K 为 1～16，S 为 0 或 1。缓冲区容量为 1～1024，支持各 rank 使用不同本地 BS，panel 协议按 capacity 统一。每个 token 的路由专家不重复。
 - H 为 1024～8192 的 512 倍数，I 为 256～4096 的 128 倍数。BF16 归并帧满足 `2 * H * (K + S) <= 208 * 1024`。I 未按 256 对齐时，首次预热在私有权重副本中补齐 Gate、Up、Down 和量化尺度。调用方仍传原始 I。
-- LL 支持量化前乘权的 A8W4 和 A4W4、标准 SwiGLU（可选正限幅）、缓冲区内的量化输入和同宽 A8W8 共享专家。权重可用连续的预处理张量或 A8W4 连续 `PreparedWeights`。默认后乘权、TensorList、变长、训练、软限幅和融合 RMSNorm 继续按各自的能力选路。
+- LL 支持量化前乘权和 GMM2 后乘权的 A8W4、A4W4、标准 SwiGLU（可选正限幅）、缓冲区内的量化输入和同宽 A8W8 共享专家。权重可用连续的预处理张量或 A8W4 连续 `PreparedWeights`。TensorList、训练、软限幅和融合 RMSNorm 继续按各自能力选路。
 - LL 窗口占用 `38 MiB + 4 * 1024 * H * K` 字节，包含两个回传区。普通 Wave 支持同一配置时，单精度缓冲区为其保留独立地址。各 rank 在预热时共同确定执行路径。更换权重、输入来源或融合操作后，同序执行 `prepare(B)` 并重新预热。图捕获与计时期间复用同一组权重和缓冲区。LL 需要实时路由，计算回放使用普通 MTE。
 - 普通 MTE 的 A4W4 支持 EP2～128、每卡 1～128 个专家、S0/S1、固定容量 1～1024、H 按 256 对齐、I 为 256～4096 的 128 倍数。使用 `mma_type="fp4xfp4"`，按 `layout="a4w4_nd"` 准备权重，调用 `fp4_fp4_mega_moe`。
 
@@ -119,7 +119,7 @@ torchrun --standalone --nproc-per-node=4 \
   --mode perf --input fp8 --bs-values 32,96 --output-dir ./ll-results
 ```
 
-多机使用 torchrun 的 `--nnodes`、`--node-rank`、`--master-addr` 和 `--master-port`，每机 `--nproc-per-node=8`。配置中的 `numerics` 可选 `deepgemm-a8w4` 或 `deepgemm-a4w4`。`last_launched_backend` 沿用主干的 `mte_legacy`、`mte_optimized` 和 `urma`。`uses_ll` 表示已注册窗口，`last_launched_ll` 表示最近的前向实际使用了 LL。性能统计先取每轮最慢 rank 的时延，再计算 P50、P95。
+多机使用 torchrun 的 `--nnodes`、`--node-rank`、`--master-addr` 和 `--master-port`，每机 `--nproc-per-node=8`。配置中的 `numerics` 可选 `deepll-a8w4` 或 `deepll-a4w4`。`last_launched_backend` 沿用主干的 `mte_legacy`、`mte_optimized` 和 `urma`。`uses_ll` 表示已注册窗口，`last_launched_ll` 表示最近的前向实际使用了 LL。性能统计先取每轮最慢 rank 的时延，再计算 P50、P95。
 
 #### 共享专家策略
 

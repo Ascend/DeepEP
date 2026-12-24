@@ -103,7 +103,7 @@ def test_rms_rounding_and_worst_row():
 @pytest.mark.parametrize("pre", [False, True])
 def test_golden_uses_fp8_for_shared_with_no_local_routes(monkeypatch, pre):
     model = dict(hidden=64, intermediate_hidden=64, num_experts=2, num_topk=1, num_shared_experts=1)
-    cfg = dict(model=model, seed=81, numerics="deepgemm-a4w4", route_weight_before_quant=pre, rms_eps=1e-5)
+    cfg = dict(model=model, seed=81, numerics="deepll-a4w4", route_weight_before_quant=pre, rms_eps=1e-5)
     x = ref.bf16(np.linspace(-1, 1, 192).reshape(3, 64))
     ids = np.zeros((3, 1), dtype=np.int32)
     monkeypatch.setattr(benchmark, "inputs", lambda *args, **kwargs: (x, ids, np.zeros_like(ids, dtype=np.float32)))

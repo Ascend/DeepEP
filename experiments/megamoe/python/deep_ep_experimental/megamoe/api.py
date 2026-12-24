@@ -109,8 +109,9 @@ class SymmBuffer:
 
     num_experts is global; intermediate_hidden is the post-SwiGLU width.
     Calls use nonempty batches and serialize on one device stream per buffer.
-    A8W4 and A4W4 apply route weights after GMM2 by default. Set
-    route_weight_before_quant=True to multiply before intermediate MX rounding.
+    A8W4 and A4W4 use the LL pre-quant route-weight path by default when
+    num_max_tokens_per_rank <= 1024. Pass route_weight_before_quant=False to
+    use the LL post-GMM2 route-weight path in that range.
     Set variable_token_counts=True when ranks in one collective use different
     local batch sizes. The selected MTE or LL protocol handles actual rows without
     padding. Equal-size calls keep their original fixed-count or panel fast path.
@@ -156,7 +157,7 @@ class SymmBuffer:
         max_recv_tokens: int | None = None,
         debug_collectives: bool = False,
         save_dispatched_x: bool = True,
-        route_weight_before_quant: bool = False,
+        route_weight_before_quant: bool | None = None,
         variable_token_counts: bool = False,
     ):
         import torch
@@ -189,11 +190,17 @@ class SymmBuffer:
 
             if activation == "swiglu_soft_clamp" and mma_type != "fp8xfp4":
                 raise ValueError("Soft clamp requires FP8xFP4")
+            if route_weight_before_quant is None:
+                route_weight_before_quant = (
+                    mma_type in ("fp8xfp4", "fp4xfp4") and num_max_tokens_per_rank <= 1024
+                )
+            elif type(route_weight_before_quant) is not bool:
+                raise TypeError("route_weight_before_quant must be bool or None")
             shape = (
                 size, num_experts, num_max_tokens_per_rank, num_topk, hidden,
                 intermediate_hidden, mma_type, num_shared_experts,
             )
-            if route_weight_before_quant and activation == "swiglu":
+            if activation == "swiglu" and mma_type in ("fp8xfp4", "fp4xfp4"):
                 local = ranks_per_node or int(os.environ.get("LOCAL_WORLD_SIZE") or 0)
                 use_ll = ll_eligible(
                     size, local, num_experts, num_shared_experts, hidden, intermediate_hidden,

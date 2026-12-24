@@ -143,7 +143,7 @@ def test_store_group_public_configuration_and_prepare_without_process_group(back
 
     monkeypatch.setattr(backend.dist, "get_world_size", forbidden)
     monkeypatch.setattr(backend.dist, "all_gather_object", forbidden)
-    buffer = api.SymmBuffer(group, 4, 17, 2, 1024, 256)
+    buffer = api.SymmBuffer(group, 4, 17, 2, 1024, 256, route_weight_before_quant=False)
     buffer.topk_idx.data[:] = [0, 1]
     buffer.topk_weights.data[:] = [0.4, 0.6]
     buffer.validate_inputs(17)
@@ -244,7 +244,7 @@ def test_urma_clos_env_validation_and_consensus(backend, monkeypatch):
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "urma")
 
     def make_urma_buf():
-        buf = api.SymmBuffer(Group4(), 16, 128, 2, 1024, 256)
+        buf = api.SymmBuffer(Group4(), 16, 128, 2, 1024, 256, route_weight_before_quant=False)
         buf.topk_idx.data[:] = [0, 1]
         buf.topk_weights.data[:] = [0.4, 0.6]
         return buf

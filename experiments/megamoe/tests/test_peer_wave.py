@@ -147,7 +147,8 @@ def test_extended_shapes_support_registered_ll(peer, mma, h, inner, k, experts, 
     ],
 )
 @pytest.mark.parametrize("variable", [False, True])
-def test_ll_window_geometry(peer, backend, monkeypatch, mma, world, experts, h, inner, k, shared, variable):
+@pytest.mark.parametrize("pre", [False, True])
+def test_ll_window_geometry(peer, backend, monkeypatch, mma, world, experts, h, inner, k, shared, variable, pre):
     # Exercise the public constructor, including the native registration ABI.
     dist, ext = backend.dist, backend.ext
     ext.ll_device_supported = lambda: True
@@ -174,7 +175,7 @@ def test_ll_window_geometry(peer, backend, monkeypatch, mma, world, experts, h, 
     monkeypatch.setattr(type(backend.buffer.x), "data_ptr", lambda t: t.data.ctypes.data, raising=False)
     buf = api.SymmBuffer(
         pg, experts, 32, k, h, inner, shared, mma, ranks_per_node=min(8, world),
-        route_weight_before_quant=True, variable_token_counts=variable,
+        route_weight_before_quant=pre, variable_token_counts=variable,
     )
     try:
         assert calls == [(4096, 2 << 20, packed, "ep64" if world > 8 else "", h, k)]
@@ -242,7 +243,7 @@ def test_w4_mte_weight_placement_without_registered_window(backend, mma, shared,
     backend.ext.Plan = lambda *args, **kwargs: SimpleNamespace(pre=args[13], **kwargs)
     buf = api.SymmBuffer(
         backend.buffer.group, 128, 32, 16, 3584, 3072, shared, mma, ranks_per_node=2,
-        **({"route_weight_before_quant": True} if pre else {}),
+        route_weight_before_quant=pre,
     )
     try:
         buf.prepare(32)

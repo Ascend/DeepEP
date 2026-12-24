@@ -10,7 +10,7 @@
 
 namespace MegaMoePanel {
 
-template<uint32_t Half, bool Trace>
+template<uint32_t Half, bool Trace, bool Preweight>
 __aicore__ inline void activate(const Flow& f, const Tile& tile, Clock<Trace>& clock, uint32_t sequence = 0)
 {
     constexpr uint32_t lane = Packed && Half == 0 ? 0 : 1;
@@ -32,6 +32,7 @@ __aicore__ inline void activate(const Flow& f, const Tile& tile, Clock<Trace>& c
     // For the lower A4 consumer, FIX proves routing-weight visibility
     // even when it can run ahead of the cube issue watermark.
     if constexpr (Packed && Half == 0) take<PIPE_V>(lane, slot.credit());
+    if constexpr (Preweight) {
     if (!tile.shared && (Packed || Half == 0)) {
         // FIX credits cover the payload, not this independently prefetched
         // route-weight buffer. Wait for its previous vector consumer.
@@ -43,13 +44,14 @@ __aicore__ inline void activate(const Flow& f, const Tile& tile, Clock<Trace>& c
         asc_copy_gm2ub_align(weights, f.weights(tile.block) + offset, 1, bytes, 0, 0, false, hint, stride, stride);
         signal<PIPE_MTE2, PIPE_V>(1);
     }
+    }
     if constexpr (!Packed || Half != 0) take<PIPE_V>(lane, slot.credit());
     if (tile.shared) {
         MegaMoeOptimizedImpl::DeepInferSwiGluQuant<false, false, false, true>(
             input, input + 128, data, exponents, nullptr, rows, 128, 256, 128, f.a.clamp);
     } else {
-        if constexpr (Packed || Half == 0) waitFlag<PIPE_MTE2, PIPE_V>(1);
-        MegaMoeOptimizedImpl::DeepInferSwiGluQuant<true, Packed, false, true>(
+        if constexpr (Preweight && (Packed || Half == 0)) waitFlag<PIPE_MTE2, PIPE_V>(1);
+        MegaMoeOptimizedImpl::DeepInferSwiGluQuant<Preweight, Packed, false, true>(
             input, input + 128, data, exponents, weights, rows, 128, 256, 128, f.a.clamp);
     }
     fence<PIPE_V, PIPE_MTE3>(1);
@@ -86,7 +88,7 @@ __aicore__ inline void initDelta(const Flow& f)
     fence<PIPE_S, PIPE_MTE3>(0);
 }
 
-template<bool Trace>
+template<bool Trace, bool Preweight>
 __aicore__ inline void lower(const Flow& f, Clock<Trace>& clock)
 {
     initDelta(f);
@@ -99,7 +101,7 @@ __aicore__ inline void lower(const Flow& f, Clock<Trace>& clock)
     // every G1 tile and never depends on an input it must pull itself.
     while (tasks.next(f, t)) {
         if (!t.up) continue;
-        activate<0>(f, t, clock, upSerial++);
+        activate<0, Trace, Preweight>(f, t, clock, upSerial++);
         publishActivation(f, t, false);
     }
 }
@@ -125,14 +127,14 @@ struct Consumer {
         valid = false;
     }
 
-    template<bool Trace>
+    template<bool Trace, bool Preweight>
     __aicore__ inline bool step(const Flow& f, Clock<Trace>& clock, bool deferSharedUp)
     {
         if (!issued(f) || (deferSharedUp && t.shared && t.up)) return false;
         if (t.up) {
             // A8 uses the global issue sequence already maintained by Cube.
-            if constexpr (!Packed) activate<0>(f, t, clock, retired);
-            if (t.rows > 128) activate<1>(f, t, clock, upSerial);
+            if constexpr (!Packed) activate<0, Trace, Preweight>(f, t, clock, retired);
+            if (t.rows > 128) activate<1, Trace, Preweight>(f, t, clock, upSerial);
             // Include lower-only M tails so the next two-half tile agrees with AIC.
             if constexpr (Packed) ++upSerial;
             if (!Packed || t.rows > 128) publishActivation(f, t, Packed);
@@ -149,7 +151,7 @@ struct Consumer {
     }
 };
 
-template<bool Trace>
+template<bool Trace, bool Preweight>
 __aicore__ inline void service(const Flow& f, Clock<Trace>& clock)
 {
     if constexpr (!Packed) arrive<PIPE_MTE3>(1, 0);
@@ -169,7 +171,7 @@ __aicore__ inline void service(const Flow& f, Clock<Trace>& clock)
     const bool singleWave = sharedTasks <= Window::MatrixCores;
     while (!consumer.tasks.done || !pull.done || !send.done) {
         const bool leading = !pull.done && pull.block < pull.firstWave;
-        const bool consumed = !consumer.tasks.done && consumer.step(f, clock, leading && singleWave);
+        const bool consumed = !consumer.tasks.done && consumer.step<Trace, Preweight>(f, clock, leading && singleWave);
         const bool pulled = !pull.done && pull.step(f, clock);
         const bool sent = !send.done && send.step(f, clock, consumed || pulled);
         if (!consumed && !pulled && !sent) Flow::backoff();
@@ -180,7 +182,7 @@ __aicore__ inline void service(const Flow& f, Clock<Trace>& clock)
     }
     pull.finish(f);
     asc_sync_pipe(PIPE_ALL);
-    reduce(f, clock, 1, &consumer);
+    reduce<Trace, Preweight>(f, clock, 1, &consumer);
     // A tail owner can have no tokens or finish on an earlier shared M.
     while (!consumer.tasks.done) {
         if (consumer.issued(f)) consumer.acknowledgeDown(f);
@@ -213,7 +215,7 @@ __aicore__ inline void retire(const Flow& f, uint32_t sub)
     asc_sync_data_barrier(DSB_DDR);
 }
 
-template<bool Trace, bool SingleOwner>
+template<bool Trace, bool SingleOwner, bool Preweight>
 __aicore__ inline void run(const Args& a)
 {
     const uint32_t core = block_idx;
@@ -236,13 +238,13 @@ __aicore__ inline void run(const Args& a)
         if (sub == 0) {
             publish<SingleOwner>(f, clock);
             asc_sync_pipe(PIPE_ALL);
-            if constexpr (Packed) lower(f, clock);
+            if constexpr (Packed) lower<Trace, Preweight>(f, clock);
             else expand(f, clock);
             asc_sync_pipe(PIPE_ALL);
-            reduce(f, clock, 0);
+            reduce<Trace, Preweight>(f, clock, 0);
             take<PIPE_S>(0, 7);
         } else {
-            service(f, clock);
+            service<Trace, Preweight>(f, clock);
         }
         retire(f, sub);
         clock.stop(Lifetime);

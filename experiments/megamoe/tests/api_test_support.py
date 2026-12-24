@@ -187,7 +187,7 @@ def quantized_backend(monkeypatch):
         small_batch_max_tokens=256,
     )
     monkeypatch.setattr(api, "_extension", lambda: ext)
-    buffer = api.SymmBuffer(Group(), 4, 17, 2, 1024, 256)
+    buffer = api.SymmBuffer(Group(), 4, 17, 2, 1024, 256, route_weight_before_quant=False)
     buffer.topk_idx.data[:] = [0, 1]
     buffer.topk_weights.data[:] = [0.4, 0.6]
     yield SimpleNamespace(buffer=buffer, events=events, ext=ext, dist=dist)

@@ -11,7 +11,7 @@
 #include <stdexcept>
 #include <cstdint>
 
-template<bool Four, bool Trace, bool SingleOwner>
+template<bool Four, bool Trace, bool SingleOwner, bool Preweight>
 __global__ __mix__(1, 2) void mega_moe_panel_kernel(
     GM_ADDR context, GM_ADDR input, GM_ADDR sf, GM_ADDR ids, GM_ADDR gates,
     GM_ADDR w1, GM_ADDR w2, GM_ADDR s1, GM_ADDR s2,
@@ -39,21 +39,21 @@ __global__ __mix__(1, 2) void mega_moe_panel_kernel(
         reinterpret_cast<__gm__ int32_t*>(ids), reinterpret_cast<__gm__ int32_t*>(counts),
         reinterpret_cast<__gm__ float*>(gates), reinterpret_cast<__gm__ bfloat16_t*>(y), channels,
         Trace ? reinterpret_cast<__gm__ int64_t*>(timer) : nullptr, h, inner, k, local, shared, world};
-    MegaMoePanel::run<Trace, SingleOwner>(args);
+    MegaMoePanel::run<Trace, SingleOwner, Preweight>(args);
 #endif
 }
 
-template<bool Four, bool Trace, bool SingleOwner>
+template<bool Four, bool Trace, bool SingleOwner, bool Preweight>
 static void LaunchOwners(void* stream, const MegaMoeOptimizedTilingData& t, uint64_t ffts, uint8_t** io)
 {
-    mega_moe_panel_kernel<Four, Trace, SingleOwner><<<MegaMoePanel::Window::MatrixCores, 0, stream>>>(
+    mega_moe_panel_kernel<Four, Trace, SingleOwner, Preweight><<<MegaMoePanel::Window::MatrixCores, 0, stream>>>(
         io[0], Four ? io[17] : io[1], Four ? io[18] : io[2], io[3], io[4],
         io[5], io[6], io[7], io[8], io[9], io[10], io[11], io[12],
         io[13], io[14], io[15], io[16], t.bs, t.clampLimit, t.peerChannels, ffts,
         t.h, t.hiddenDim / 2U, t.topK, t.moeExpertPerRank, t.sharedExpertNum, t.epWorldSize);
 }
 
-template<bool Four, bool Trace>
+template<bool Four, bool Trace, bool Preweight>
 void LaunchPanelKernel(uint32_t blocks, uint32_t, void* stream, const MegaMoeOptimizedTilingData& t,
                        uint64_t ffts, uint8_t** io)
 {
@@ -61,11 +61,15 @@ void LaunchPanelKernel(uint32_t blocks, uint32_t, void* stream, const MegaMoeOpt
     if (blocks != Window::MatrixCores || !t.peerChannels || !t.bs || t.bs > Window::Rows)
         throw std::invalid_argument("Invalid panel launch");
     const uint32_t protocolBs = t.variableTokenCounts ? t.numMaxTokensPerRank : t.bs;
-    if (Window::singleOwner(protocolBs)) LaunchOwners<Four, Trace, true>(stream, t, ffts, io);
-    else LaunchOwners<Four, Trace, false>(stream, t, ffts, io);
+    if (Window::singleOwner(protocolBs)) LaunchOwners<Four, Trace, true, Preweight>(stream, t, ffts, io);
+    else LaunchOwners<Four, Trace, false, Preweight>(stream, t, ffts, io);
 }
 
-template void LaunchPanelKernel<DEEPEP_PANEL_FP4, true>(
+template void LaunchPanelKernel<DEEPEP_PANEL_FP4, true, true>(
     uint32_t, uint32_t, void*, const MegaMoeOptimizedTilingData&, uint64_t, uint8_t**);
-template void LaunchPanelKernel<DEEPEP_PANEL_FP4, false>(
+template void LaunchPanelKernel<DEEPEP_PANEL_FP4, false, true>(
+    uint32_t, uint32_t, void*, const MegaMoeOptimizedTilingData&, uint64_t, uint8_t**);
+template void LaunchPanelKernel<DEEPEP_PANEL_FP4, true, false>(
+    uint32_t, uint32_t, void*, const MegaMoeOptimizedTilingData&, uint64_t, uint8_t**);
+template void LaunchPanelKernel<DEEPEP_PANEL_FP4, false, false>(
     uint32_t, uint32_t, void*, const MegaMoeOptimizedTilingData&, uint64_t, uint8_t**);
