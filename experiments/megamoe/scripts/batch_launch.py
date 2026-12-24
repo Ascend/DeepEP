@@ -126,6 +126,7 @@ def make_plan(args):
         ep_size=args.ep_size,
         ranks_per_node=min(args.ep_size, 8),
         config=config,
+        capacity=max(batches),
         input=args.input,
         route_weight_before_quant=getattr(args, "route_weight_before_quant", None),
         routing=args.routing,

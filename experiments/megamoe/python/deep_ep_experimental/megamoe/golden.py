@@ -26,12 +26,16 @@ def token_indices(bs, check_tokens):
     return np.arange(bs) if check_tokens == 0 else np.unique(np.linspace(0, bs - 1, min(bs, check_tokens)).astype(int))
 
 
-def contract(config, world, bs, input_kind, routing, check_tokens):
+def contract(config, world, bs, input_kind, routing, check_tokens, *, capacity=None):
     from . import reference
     from .benchmark import inputs
 
     if world <= 0 or config["model"]["num_experts"] % world:
         raise ValueError("Global experts must divide positive EP size")
+    if capacity is None:
+        capacity = max(config["bs_values"])
+    if type(capacity) is not int or not 0 < capacity <= 65536 or bs > capacity:
+        raise ValueError("capacity must be an integer in [BS,65536]")
     token_indices(bs, check_tokens)
     # 权重/输入或参考算法变化自动失效；编译参数、性能轮数不影响 Golden。
     source = inspect.getsource(reference) + inspect.getsource(inputs) + Path(__file__).read_text(encoding="utf-8")
@@ -43,7 +47,7 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
     if "route_weight_before_quant" in config:
         pre = config["route_weight_before_quant"]
     else:
-        pre = requested is not None or (mode in ("a8w4", "a4w4") and bs <= 1024)
+        pre = requested is not None or (mode in ("a8w4", "a4w4") and capacity <= 1024)
     if type(pre) is not bool or (requested is not None and requested != mode):
         raise ValueError("Inconsistent numerical mode and route_weight_before_quant")
     if mode not in ("a8w4", "a4w4", "a8w8") or (mode == "a8w8" and pre):
@@ -72,6 +76,7 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
         seed=config["seed"],
         world=world,
         bs=bs,
+        capacity=capacity,
         input=input_kind,
         routing=routing,
         check_tokens=check_tokens,
@@ -290,8 +295,9 @@ def prepare(
     check_tokens=0,
     workers=DEFAULT_WORKERS,
     chunk_tokens=256,
+    capacity=None,
 ):
-    spec = contract(config, world, bs, input_kind, routing, check_tokens)
+    spec = contract(config, world, bs, input_kind, routing, check_tokens, capacity=capacity)
     missing = []
     for rank in ranks:
         if cache_path(directory, spec, rank).exists():
@@ -344,6 +350,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="smoke")
     parser.add_argument("--bs-values")
+    parser.add_argument("--capacity", type=int, help="Shared SymmBuffer capacity used for route-weight selection")
     parser.add_argument("--numerics", choices=NUMERICS)
     parser.add_argument("--activation", choices=("swiglu", "swiglu_soft_clamp"))
     parser.add_argument("--activation-clamp", type=float)
@@ -369,6 +376,9 @@ def main():
     from .timer.__main__ import parse_ranks
 
     config, ranks = load_config(args.config, args.bs_values), parse_ranks(args.ranks)
+    capacity = args.capacity if args.capacity is not None else max(config["bs_values"])
+    if capacity < max(config["bs_values"]):
+        parser.error("capacity must be at least the largest requested BS")
     for key in ("numerics", "activation", "activation_clamp", "rms_eps", "route_weight_before_quant"):
         if getattr(args, key) is not None:
             config[key] = getattr(args, key)
@@ -387,6 +397,7 @@ def main():
             check_tokens=args.check_tokens,
             workers=args.workers,
             chunk_tokens=args.chunk_tokens,
+            capacity=capacity,
         )
 
 

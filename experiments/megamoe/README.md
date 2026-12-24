@@ -315,6 +315,7 @@ python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --
 | `--input fp8\|bf16` | 默认 fp8；只改变输入类型，权重仍为 FP4 |
 | `--config NAME或路径` | 默认 `deepseek_v4_pro`；可传模型 JSON 路径 |
 | `--bs-values 96,4096` | 覆盖 JSON 中 BS 列表；每个 BS 单独启动 |
+| `--capacity 1024` | 指定 API 和 Golden 共同使用的 SymmBuffer capacity，默认取 BS 列表最大值 |
 | `--require-ll` | LL 专项验收时要求所有 rank 在 warmup 后实际使用 LL panel，任一 rank 回退即失败 |
 | `--routing balanced\|random\|skewed` | 默认 balanced；random/skewed 用于精度压力测试 |
 | `--no-timer` | 关闭打点和解析；默认自动保存、解析主节点 rank0～7 |

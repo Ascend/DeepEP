@@ -99,6 +99,8 @@ def test_worker_ranks_follow_launch_plan(configuration, tmp_path, monkeypatch, w
     assert int(golden[golden.index("--ep-size") + 1]) == world
     assert golden[golden.index("--ranks") + 1] == f"{world - local}-{world - 1}"
     assert command[command.index("--bs-values") + 1] == "32"
+    assert command[command.index("--capacity") + 1] == "32"
+    assert golden[golden.index("--capacity") + 1] == "32"
     for flag in ("--route-weight-before-quant", "--no-route-weight-before-quant"):
         assert flag not in command and flag not in golden
         override = launcher.make_plan(launcher.parse_args([*configuration[:3], str(world), flag]))

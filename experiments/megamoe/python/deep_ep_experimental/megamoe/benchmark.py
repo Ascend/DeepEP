@@ -194,6 +194,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="smoke", help="Packaged name or JSON path")
     parser.add_argument("--bs-values", help="Override batch sizes, e.g. 96,4096")
+    parser.add_argument("--capacity", type=int, help="Shared SymmBuffer capacity used for route-weight selection")
     parser.add_argument("--mode", choices=("accuracy", "perf"), default="accuracy")
     parser.add_argument(
         "--require-ll",
@@ -250,7 +251,12 @@ def run(args, config, group):
     from .validation import collective_check
 
     rank, world = group.rank(), group.size()
-    policy = contract(config, world, config["bs_values"][0], args.input, args.routing, args.check_tokens)
+    capacity = args.capacity if args.capacity is not None else max(config["bs_values"])
+    if capacity < max(config["bs_values"]):
+        raise ValueError("capacity must be at least the largest requested BS")
+    policy = contract(
+        config, world, config["bs_values"][0], args.input, args.routing, args.check_tokens, capacity=capacity
+    )
     args.input = policy["input"]
     packed = policy["routed_mode"] == "a4w4"
     eight = policy["routed_mode"] == "a8w8"
@@ -258,7 +264,6 @@ def run(args, config, group):
     per_host = int(os.environ["LOCAL_WORLD_SIZE"])
     # As in main, a direct multi-BS run reuses one buffer. The batch launcher
     # runs each BS separately when capacity-specific measurements are wanted.
-    capacity = max(config["bs_values"])
     hccl = _needs_hccl(policy, world, per_host, capacity)
     if eight and (config["model"]["num_shared_experts"] or pre):
         raise ValueError("A8W8 requires a post-weighted S0 plan")
@@ -276,6 +281,7 @@ def run(args, config, group):
             args.timer_ranks,
             args.check_tokens,
             args.relative_rmse, args.clock_align, args.clock_align_lead_us, hccl, per_host,
+            capacity, getattr(args, "require_ll", False),
         ),
     )
     timer_ranks = args.timer_ranks if args.timer_ranks is not None else list(range(min(world, 8)))
@@ -289,7 +295,11 @@ def run(args, config, group):
         error = None
         try:
             for bs in config["bs_values"]:
-                load(args.golden_dir, contract(config, world, bs, args.input, args.routing, args.check_tokens), rank)
+                load(
+                    args.golden_dir,
+                    contract(config, world, bs, args.input, args.routing, args.check_tokens, capacity=capacity),
+                    rank,
+                )
         except Exception as failure:
             error = f"rank={rank} Golden validation: {failure}"
         collective_check(group, "accuracy Golden cache", error)
@@ -317,6 +327,7 @@ def run(args, config, group):
         api=forward.__name__,
         numerical_contract=policy["numerical_contract"],
         route_weight_before_quant=pre,
+        capacity=capacity,
         deepgemm_input=policy["deepgemm_input"],
         measurement="full_moe",
         weight_storage=policy["weight_storage"],
