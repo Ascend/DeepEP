@@ -48,11 +48,13 @@ def _make_x(rank: int, args, delta: float = 0.0) -> torch.Tensor:
 
 
 def _dispatch_values(values, rank, args, delta, tokens=None):
-    payload = (values * 0.01 + rank * 16.0 + delta).to(_compute_dtype(args))
+    # Keep even 128 FP16 contributions from rank 511 within the finite range.
+    rank_stride = 0.5 if args.dtype == "fp16" else 16.0
+    payload = (values * 0.01 + rank * rank_stride + delta).to(_compute_dtype(args))
     # The periodic pattern repeats entire rows for widths such as 6144.
-    # Encode the source in bytes (all exactly representable in BF16) away
+    # Encode the source in bytes (exact in BF16 and FP16) away
     # from the leading columns overwritten by Combine contributor checks.
-    if args.dtype == "bf16" and args.hidden >= 7:
+    if args.dtype in ("bf16", "fp16") and args.hidden >= 7:
         if tokens is None:
             tokens = torch.arange(args.num_tokens)
         for byte in range(4):

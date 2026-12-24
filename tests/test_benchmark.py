@@ -49,17 +49,21 @@ METADATA = dict(
 
 
 @pytest.mark.parametrize("packed,slots", [(False, 3), (True, 6)])
-def test_clos_weighted_cached_metadata_bytes(packed, slots):
+@pytest.mark.parametrize("dtype", ["bf16", "fp16"])
+def test_clos_weighted_cached_metadata_bytes(packed, slots, dtype):
     from benchmarks.clos.stage_metrics import byte_ledger, route_counts
 
     counts = route_counts([[[0, 2, 3], [2, 1, -1]], [[0, 1, 2], [3, -1, -1]]], 2)
 
     def ledger(op):
         return byte_ledger(
-            counts, 0, tokens=2, hidden=128, topk=3, dtype="bf16", idx_bytes=8, op=op, channel_metadata=packed
+            counts, 0, tokens=2, hidden=128, topk=3, dtype=dtype, idx_bytes=8, op=op, channel_metadata=packed
         )
 
     fresh, cached, weighted = map(ledger, ("dispatch", "cached-dispatch", "cached-dispatch-weighted"))
+    for row in (fresh, cached, weighted, ledger("combine_weighted"), ledger("combine_unweighted")):
+        assert row["remote_x_bytes"] == row["remote_tx_rows"] * 128 * 2
+        assert row["remote_scale_bytes"] == 0
     assert fresh["remote_src_idx_bytes"] == 8 and weighted["remote_src_idx_bytes"] == 0
     assert weighted["remote_topk_idx_bytes"] == slots * 8
     assert weighted["remote_weight_bytes"] == slots * 4
@@ -266,6 +270,13 @@ def test_profile_rejects_obsolete_kernel_names(tmp_path, current, obsolete):
             writer.writerow(dict(zip(fields, (obsolete if name == current else name, i * 10, 3, 0, 1, 8))))
     with pytest.raises(ValueError, match="kernel counts"):
         parse_profile(tmp_path, "combine_unweighted" if combine else "cached-dispatch", expanded, 1, 0, 8)
+
+
+def test_v2_bandwidth_rejects_fp16():
+    from benchmarks.clos.bench_v2_bandwidth import arguments
+
+    with pytest.raises(SystemExit):
+        arguments(["--dtypes", "fp16"])
 
 
 def test_bandwidth_report_rejects_obsolete_format(tmp_path):

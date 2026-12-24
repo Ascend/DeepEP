@@ -10,14 +10,17 @@ import pytest
 from tests.utils.cpp import cpp_functions
 
 
-def test_bf16_payload_distinguishes_source_rows():
+@pytest.mark.parametrize("dtype", ["bf16", "fp16"])
+def test_two_byte_payload_distinguishes_source_rows(dtype):
     torch = pytest.importorskip("torch")
     from tests.clos import common as golden
 
-    args = SimpleNamespace(dtype="bf16", hidden=6144, num_tokens=514)
+    args = SimpleNamespace(dtype=dtype, hidden=6144, num_tokens=514)
     tokens = torch.tensor([0, 1, 255, 256, 512, 513])
     expected = golden._make_x_rows(511, args, tokens, delta=1)
     actual = golden._make_x(511, args, delta=1)[tokens]
+    assert actual.dtype == (torch.bfloat16 if dtype == "bf16" else torch.float16)
+    assert torch.isfinite(actual * 128).all()
     golden._assert_equal("cached payload", actual, expected)
     assert actual[:, -7:].tolist() == [[t % 256, t // 256, 0, 0, 255, 1, 1] for t in tokens.tolist()]
     for wrong in (
@@ -65,13 +68,12 @@ def test_dispatch_peer_payload(tmp_path):
         pytest.skip("a C++17 compiler is required")
     direct = Path(__file__).resolve().parents[2] / "csrc/direct"
     source = (direct / "kernels/dispatch/udma_dispatch_schedule.h").read_text(encoding="utf-8")
-    kernel = cpp_functions(source, "ReuseDispatchIndexWindow", "DispatchIndexLowerBound", "DispatchPeerPayload")
+    kernel = cpp_functions(source, "DispatchPeerPayload")
     program = tmp_path / "peer_payload.cpp"
     program.write_text(
         r"""
 #include "common/types.h"
 #include "common/udma_schedule.h"
-#include "ops/dispatch_channel_metadata.h"
 using namespace ascend_deepep;
 using namespace ascend_deepep::udma;
 #define __aicore__ constexpr
@@ -82,7 +84,6 @@ enum class HardEvent { S_MTE2, MTE2_S };
 template<class T> struct LocalTensor {
     T* ptr;
     constexpr T* operator[](uint32_t i) const { return ptr + i; }
-    constexpr T GetValue(uint32_t i) const { return ptr[i]; }
     constexpr T* GetPhyAddr() const { return ptr; }
 };
 template<class T> using GlobalTensor = LocalTensor<T>;
@@ -146,13 +147,8 @@ struct Sender {
         + kernel.replace("reinterpret_cast<const __ubuf__ int32_t*>", "static_cast<const int32_t*>")
         + r"""
 enum Payload { BF16, FP8Packed, FP8PerRow, FP16 };
-using ascend_deepep::ops::UseWholeChannelDispatch;
-static_assert(!UseWholeChannelDispatch(false, 1, false, false));
-static_assert(!UseWholeChannelDispatch(false, 1, false, true));
-static_assert(!UseWholeChannelDispatch(false, 2, true, true));
 constexpr bool check(uint32_t world, uint32_t peers, uint32_t visit, bool cached, Payload format) {
     const bool fp8 = format == FP8Packed || format == FP8PerRow;
-    const bool whole = format != FP16 || cached;
     DispatchTilingData td{};
     td.world_size = world;
     td.num_tokens = width*channels - 2;
@@ -161,8 +157,7 @@ constexpr bool check(uint32_t world, uint32_t peers, uint32_t visit, bool cached
     td.udma_wqes_per_visit = visit;
     td.cached_mode = cached;
     td.x_element_bytes = fp8 ? 1 : 2;
-    td.whole_channel = UseWholeChannelDispatch(true, td.x_element_bytes, format == BF16, cached);
-    if (td.whole_channel != whole) return false;
+    td.whole_channel = 1;
     td.has_x_scales = fp8;
     td.num_scales = fp8 ? 56 : 0;
     td.scale_element_bytes = fp8 ? 4 : 0;
@@ -186,15 +181,14 @@ constexpr bool check(uint32_t world, uint32_t peers, uint32_t visit, bool cached
     AscendC::LocalTensor<int32_t> lists{ub};
     AscendC::GlobalTensor<int32_t> gm{plan};
     DispatchDeviceTrace trace{};
-    DispatchPeerPayload<kMaxRankPeers>(sender, prefixes, lists, gm, td, 0, width, stride, trace);
+    DispatchPeerPayload<kMaxRankPeers>(sender, prefixes, lists, gm, td, 0, stride, trace);
     if (sender.saves != sender.fences) return false;
-    if (whole && (sender.fences != 4 || trace.windows != 4)) return false;
-    if (!whole && trace.windows != (world == 512 ? 15 : 9)) return false;
+    if (sender.fences != 4 || trace.windows != 4) return false;
     for (uint32_t p = 0; p < peers; ++p) {
         if (sender.sent[p] != sender.fields*prefixes.End(p,2)) return false;
         const uint32_t first = prefixes.End(p,0), last = prefixes.End(p,2)-first;
         const auto visits = (first*sender.fields + visit-1)/visit + (last*sender.fields + visit-1)/visit;
-        if (whole && sender.visits[p] != visits) return false;
+        if (sender.visits[p] != visits) return false;
     }
     return true;
 }
@@ -204,8 +198,12 @@ static_assert(check(256, 32, 16, false, BF16));
 static_assert(check(512, 16, 32, true, BF16));
 static_assert(check(512, 64, 64, false, BF16));
 static_assert(check(512, 64, 128, true, BF16));
-static_assert(check(512, 16, 8, false, FP16));
-static_assert(check(256, 8, 16, true, FP16));
+static_assert(check(128, 8, 4, false, FP16));
+static_assert(check(128, 8, 8, true, FP16));
+static_assert(check(256, 8, 16, false, FP16));
+static_assert(check(256, 32, 32, true, FP16));
+static_assert(check(512, 16, 64, false, FP16));
+static_assert(check(512, 64, 128, true, FP16));
 static_assert(check(128, 8, 4, false, FP8Packed));
 static_assert(check(128, 8, 8, true, FP8PerRow));
 static_assert(check(256, 8, 16, false, FP8PerRow));

@@ -14,7 +14,8 @@ DIRECT = Path(__file__).resolve().parents[2] / "csrc/direct"
 
 
 @pytest.mark.parametrize("expanded", [False, True])
-def test_combine_precision_distinguishes_contributors_and_rank_order(monkeypatch, expanded):
+@pytest.mark.parametrize("dtype", ["bf16", "fp16"])
+def test_combine_precision_distinguishes_contributors_and_rank_order(monkeypatch, expanded, dtype):
     torch = pytest.importorskip("torch")
     from tests.clos import common as golden
 
@@ -26,7 +27,7 @@ def test_combine_precision_distinguishes_contributors_and_rank_order(monkeypatch
         hidden=128,
         num_aiv=8,
         expert_alignment=1,
-        dtype="bf16",
+        dtype=dtype,
         seed=0,
     )
     routes = torch.tensor([[4, 0, 2, -1], [1, 4, 0, -1], [-1] * 4, [1, -1, -1, -1]])
@@ -36,12 +37,12 @@ def test_combine_precision_distinguishes_contributors_and_rank_order(monkeypatch
     bias0, bias1 = torch.full_like(source, 0.5), torch.full_like(source, 0.25)
     # All four sources send tokens 0, 1 and 3 to rank 0. Both experts
     # receive token 1, so the expanded buffer has one extra row per source.
-    owned = torch.full((16 if expanded else 12, args.hidden), -7, dtype=torch.bfloat16)
+    owned = torch.full((16 if expanded else 12, args.hidden), -7, dtype=source.dtype)
     tags = [golden._combine_tags(peer, args, expanded) for peer in range(4)]
     width = tags[0].size(1)
 
     def combine(weighted):
-        assert torch.equal(owned[:, :width], tags[0].bfloat16().repeat_interleave(8 if expanded else 12, dim=0))
+        assert torch.equal(owned[:, :width], tags[0].to(source.dtype).repeat_interleave(8 if expanded else 12, dim=0))
         assert torch.all(owned[:, width:] == -7)
         # Independent hand-routed local experts, grouped in rank order.
         first = [(0, [0]), (1, [0]), (2, [0])]
@@ -60,12 +61,12 @@ def test_combine_precision_distinguishes_contributors_and_rank_order(monkeypatch
                 outputs = tags[peer][local if expanded else [0]]
                 rows = source[token].float().repeat(len(outputs), 1)
                 rows[:, :width] = outputs
-                acc[token] += rows.sum(0).bfloat16().float()
+                acc[token] += rows.sum(0).to(source.dtype).float()
         if not weighted and fault in (None, "order"):
             assert acc[0, 0] == (0 if fault is None else 2**-24)
             assert acc[1, 0] == int(expanded)
             assert not acc[2].any()
-        return acc.bfloat16(), weights if weighted else None
+        return acc.to(source.dtype), weights if weighted else None
 
     faults = [None, "order", "missing", "duplicate"]
     if expanded:

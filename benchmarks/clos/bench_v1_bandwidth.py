@@ -28,9 +28,7 @@ REPO = shared.REPO
 
 
 def arguments(argv=None):
-    args = shared.arguments(argv, description=__doc__)
-    args.api = "v1"
-    return args
+    return shared.arguments(argv, description=__doc__, api="v1")
 
 
 class V1Operations:
@@ -151,6 +149,7 @@ def worker(args):
         dist.init_process_group("gloo", timeout=datetime.timedelta(seconds=args.rendezvous_timeout))
         config = Config(args.num_aiv)
         fp8 = args.dtype == "fp8"
+        compute_dtype = golden._compute_dtype(args)
         args.num_bytes = config.get_nvl_buffer_size_hint(
             args.hidden * (1 if fp8 else 2),
             args.ep_size,
@@ -279,7 +278,7 @@ def worker(args):
                     )
                 elif expansion[1] is not None:
                     raise AssertionError("payload-only cached expand returned weights")
-            return golden._dequantize_x(expected, torch.bfloat16)
+            return golden._dequantize_x(expected, compute_dtype)
 
         fresh = wait(operations.dispatch(x))
         expert_ref = check_dispatch(fresh)
@@ -294,7 +293,7 @@ def worker(args):
         handles = (dispatched[4], expansion[2] if expanded else None)
         recv = expansion[0] if expanded else dispatched[0]
         recv_weights = expansion[1] if expanded else dispatched[2]
-        owned = golden._dequantize_x(recv, torch.bfloat16).clone()
+        owned = golden._dequantize_x(recv, compute_dtype).clone()
         golden._assert_equal("expert input", owned, expert_ref)
         del expert_ref
         cached = wait(operations.dispatch(cached_x, handles))
@@ -306,13 +305,13 @@ def worker(args):
         del cached
         bias0 = bias1 = bias = None
         if args.combine_bias == "two":
-            bias0 = torch.full((args.num_tokens, args.hidden), 0.5, dtype=torch.bfloat16)
+            bias0 = torch.full((args.num_tokens, args.hidden), 0.5, dtype=compute_dtype)
             bias1 = (
                 torch.arange(args.num_tokens * args.hidden, dtype=torch.float32)
                 .remainder_(2048)
                 .reshape(args.num_tokens, args.hidden)
                 * 0.001
-            ).to(torch.bfloat16)
+            ).to(compute_dtype)
             bias = (bias0.to("npu"), bias1.to("npu"))
 
         def combine(weighted):

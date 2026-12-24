@@ -45,10 +45,9 @@ def submit_dispatch(buffer, args, rank, delta, handle=None, reuse_bytes=0, *, we
 
     def launch(**options):
         result = buffer.dispatch(x, **options)
-        if args.dtype == "fp8":
-            native = load_native_module()
-            assert native.clos_sender_pipeline_version >= 6, "rebuild the Clos extension for whole-channel FP8"
-            assert native.last_dispatch_launch()[6] == 1, "FP8 peer dispatch used source-token tiles"
+        native = load_native_module()
+        assert native.clos_sender_pipeline_version >= 7, "rebuild the Clos extension for whole-channel dispatch"
+        assert native.last_dispatch_launch()[6] == 1, "peer dispatch used source-token tiles"
         return result
 
     if handle is not None:
@@ -437,6 +436,8 @@ def main():
     p.add_argument("--inject-error", action="store_true")
     p.add_argument("--expand", action="store_true", help="V2 expert-expanded dispatch and aggregate/combine")
     args = p.parse_args()
+    if args.dtype == "fp16" and args.api != "v1":
+        p.error("--dtype fp16 requires --api v1")
     if args.expand and args.api != "v2":
         p.error("--expand requires --api v2")
     if args.nnodes < 1 or args.ep_size < 2 or args.ep_size % args.nnodes:

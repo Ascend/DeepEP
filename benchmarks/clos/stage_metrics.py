@@ -177,7 +177,7 @@ BANDWIDTH_OPERATORS = (
 
 def byte_ledger(counts, rank, *, tokens, hidden, topk, dtype, idx_bytes, op, channel_metadata=False):
     """Matches peer sender WQE lengths and sparse SIMT stores, not padded HBM strides."""
-    if dtype not in ("bf16", "fp8") or idx_bytes not in (4, 8):
+    if dtype not in ("bf16", "fp16", "fp8") or idx_bytes not in (4, 8):
         raise ValueError("unsupported byte-accounting contract")
     if op not in BANDWIDTH_OPERATORS:
         raise ValueError(op)
@@ -186,7 +186,7 @@ def byte_ledger(counts, rank, *, tokens, hidden, topk, dtype, idx_bytes, op, cha
     tx = [counts["rows"][p][rank] for p in range(world)] if combine else counts["rows"][rank]
     rx = counts["rows"][rank] if combine else [counts["rows"][p][rank] for p in range(world)]
     remote_rows = sum(tx) - tx[rank]
-    element_bytes = 2 if combine or dtype == "bf16" else 1
+    element_bytes = 1 if not combine and dtype == "fp8" else 2
     payload = remote_rows * hidden * element_bytes
     scales = remote_rows * ((hidden + 127) // 128) * 4 if not combine and dtype == "fp8" else 0
     fresh = op == "dispatch"

@@ -381,7 +381,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.attr("dispatch_overlap_version") = 1;
     // Since v5 last_dispatch_launch()[6] reports the selected payload path.
     // v6 schedules FP8 peer payloads by whole channel for both scale paths.
-    m.attr("clos_sender_pipeline_version") = 6;
+    // v7 schedules every peer payload by whole channel, including V1 Fresh FP16.
+    m.attr("clos_sender_pipeline_version") = 7;
     m.def("last_dispatch_metadata_options", [] { return ascend_deepep::ops::LastDispatchMetadataOptions(); });
     m.attr("dispatch_metadata_output_version") = 2;
     m.attr("dispatch_device_timing_version") = 2;

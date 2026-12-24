@@ -52,11 +52,11 @@ from bandwidth_multinode import PeerGroup, collection_manifest, content_identity
 REPO = Path(__file__).resolve().parents[2]
 
 
-def arguments(argv=None, *, description=None):
+def arguments(argv=None, *, description=None, api="v2"):
     p = argparse.ArgumentParser(
         description=description or __doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.set_defaults(api="v2", udma_auto_policy=True)
+    p.set_defaults(api=api, udma_auto_policy=True)
     p.add_argument(
         "--flush-l2-cache",
         action=argparse.BooleanOptionalAction,
@@ -112,7 +112,8 @@ def arguments(argv=None, *, description=None):
         default=32,
         help="Fresh Notify cores/channels (default 32, 0 inherits --aiv)",
     )
-    p.add_argument("--dtypes", choices=("bf16", "fp8"), nargs="+", default=["bf16", "fp8"])
+    dtypes = ("bf16", "fp8", "fp16") if api == "v1" else ("bf16", "fp8")
+    p.add_argument("--dtypes", choices=dtypes, nargs="+", default=["bf16", "fp8"])
     p.add_argument("--expand", type=int, choices=(0, 1), nargs="+", default=[0, 1])
     for name, default in [
         ("num-tokens", 8192),
@@ -495,8 +496,12 @@ def measure_operators(args, buffer, functions, wait, counts, rank, device, desti
             pipeline_version = getattr(native, "clos_sender_pipeline_version", 0)
             if pipeline_version >= 5:
                 whole_channel = bool(native.last_dispatch_launch()[6])
-                # v5 reported the selected path but only scheduled BF16 by whole channel.
-                expected = buffer.udma_schedule == "peer" and (args.dtype == "bf16" or pipeline_version >= 6)
+                # Older wheels used source tiles for FP8 before v6 and Fresh FP16 before v7.
+                expected = buffer.udma_schedule == "peer"
+                if pipeline_version < 6 and args.dtype == "fp8":
+                    expected = False
+                if pipeline_version < 7 and args.dtype == "fp16" and op == "dispatch":
+                    expected = False
                 if whole_channel != expected:
                     raise RuntimeError(f"{op} whole_channel={whole_channel}, expected {expected}")
             channel_metadata = bool(native.last_dispatch_channel_metadata())

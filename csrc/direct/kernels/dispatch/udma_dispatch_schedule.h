@@ -171,47 +171,25 @@ struct NoDispatchOverlapWork {
     __aicore__ void operator()(uint32_t) {}
 };
 
-// A cached suffix is sufficient if it contains all remaining rows, at least
-// the maximum possible hits in this input-token tile, or its last token reaches
-// the next tile. Lists are sorted and contain each token at most once per peer.
-__aicore__ inline bool ReuseDispatchIndexWindow(uint32_t available, uint32_t left,
-    uint32_t tile_tokens, uint32_t last_token, uint32_t limit)
-{
-    return available == left || available >= tile_tokens || (available && last_token >= limit);
-}
-
-__aicore__ inline uint32_t DispatchIndexLowerBound(AscendC::LocalTensor<int32_t> lists,
-    uint32_t offset, uint32_t count, uint32_t limit)
-{
-    uint32_t first = 0, last = count;
-    while (first < last) {
-        const uint32_t mid = first + (last - first) / 2U;
-        if (uint32_t(lists.GetValue(offset + mid)) < limit) first = mid + 1U;
-        else last = mid;
-    }
-    return first;
-}
-
 template <uint32_t Capacity, class Sender, class Trace>
 __aicore__ inline void DispatchPeerPayload(Sender& sender, DispatchPrefixCache& prefixes,
     AscendC::LocalTensor<int32_t>& lists, AscendC::GlobalTensor<int32_t>& plan_gm,
-    const DispatchTilingData& td, uint32_t core, uint32_t channel_tokens, uint32_t plan_stride, Trace& trace)
+    const DispatchTilingData& td, uint32_t core, uint32_t plan_stride, Trace& trace)
 {
-    const bool whole_channel = td.whole_channel;
     trace.Set(DispatchDeviceTrace::PayloadPeers, sender.Count());
-    trace.Set(DispatchDeviceTrace::WholeChannel, whole_channel);
-    // BF16 and FP8 use valid row ordinals. Only legacy V1 payloads can
-    // still require the input-token bounds below.
-    const uint32_t max_tile = whole_channel ? kTileTokens :
-        (65536U / td.world_size < kTileTokens ? 65536U / td.world_size : kTileTokens);
+    trace.Set(DispatchDeviceTrace::WholeChannel, td.whole_channel);
+#if DEEPEP_CLOS_DEBUG
+    const uint32_t channel_tokens = (td.num_tokens + td.num_channels - 1U) / td.num_channels;
+#endif
     const uint32_t scale_bytes = td.num_scales * td.scale_element_bytes;
     const uint32_t fields = td.has_x_scales && scale_bytes && !td.packed_peer_scales ? 2U : 1U;
     // Lanes own disjoint existing notify channels; destination row order is unchanged.
     for (uint32_t ch = core % td.udma_workers_per_peer; sender.Count() && ch < td.num_channels; ch += td.udma_workers_per_peer) {
+#if DEEPEP_CLOS_DEBUG
         const uint32_t begin = ch * channel_tokens < td.num_tokens ? ch * channel_tokens : td.num_tokens;
         const uint32_t end = begin + channel_tokens < td.num_tokens ? begin + channel_tokens : td.num_tokens;
-        uint32_t row[Capacity]{}, consumed[Capacity]{}, total[Capacity]{};
-        uint32_t loaded_first[Capacity]{}, loaded_count[Capacity]{};
+#endif
+        uint32_t row[Capacity]{}, total[Capacity]{};
         uint64_t plan_base[Capacity]{};
         uint32_t max_rows = 0;
         for (uint32_t p = 0; p < sender.Count(); ++p) {
@@ -236,80 +214,39 @@ __aicore__ inline void DispatchPeerPayload(Sender& sender, DispatchPrefixCache& 
         // Each index covers one row, including both WQEs for unpacked FP8.
         // All legal visits divide kTileTokens * fields, so dense peers reach
         // the same UB boundary together and share a single refill fence.
-        const uint32_t limit = whole_channel ? max_rows : end;
-        for (uint32_t start = whole_channel ? 0U : begin; start < limit; start += max_tile) {
-            const uint32_t size = limit - start < max_tile ? limit - start : max_tile;
+        for (uint32_t first = 0; first < max_rows; first += kTileTokens) {
             uint32_t counts[Capacity]{}, cursor[Capacity]{}, field[Capacity]{}, remaining = 0;
             const uint64_t list_started = trace.Now();
             trace.Count(DispatchDeviceTrace::ListWindows);
-            bool refill[Capacity]{}, any_refill = whole_channel;
-            if (!whole_channel) {
-                // Retain unconsumed indices when they already cover this input tile.
-                for (uint32_t p = 0; p < sender.Count(); ++p) {
-                    const uint32_t available = loaded_first[p] + loaded_count[p] - consumed[p];
-                    const uint32_t last = available ? uint32_t(lists.GetValue(p * kTileTokens + loaded_count[p] - 1U)) : 0U;
-                    refill[p] = !ReuseDispatchIndexWindow(available, total[p] - consumed[p], size, last, start + size);
-                    any_refill |= refill[p];
-                }
+            // Pending WQEs may still point at the previous window or channel.
+            sender.PreserveIndices();
+            AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
+            for (uint32_t p = 0; p < sender.Count(); ++p) {
+                if (first >= total[p]) continue;
+                const uint32_t left = total[p] - first;
+                const uint32_t load = left < kTileTokens ? left : kTileTokens;
+                AscendC::DataCopyPad(
+                    lists[p * kTileTokens], plan_gm[plan_base[p] + first],
+                    AscendC::DataCopyExtParams{1, load * uint32_t(sizeof(int32_t)), 0, 0, 0},
+                    AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                counts[p] = load;
+                remaining += load;
             }
-            if (any_refill) {
-                // Saving a short pending tail does not submit it. All prior
-                // built batches completed their UB->SQ read in SubmitBatch.
-                sender.PreserveIndices();
-                AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
-                AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
-                for (uint32_t p = 0; p < sender.Count(); ++p) {
-                    if (whole_channel ? consumed[p] == total[p] : !refill[p]) continue;
-                    const uint32_t left = total[p] - consumed[p];
-                    const uint32_t load = left < size ? left : size;
-                    AscendC::DataCopyPad(
-                        lists[p * kTileTokens], plan_gm[plan_base[p] + consumed[p]],
-                        AscendC::DataCopyExtParams{1, load * uint32_t(sizeof(int32_t)), 0, 0, 0},
-                        AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-                    loaded_first[p] = consumed[p];
-                    loaded_count[p] = load;
-                    if (whole_channel) {
-                        counts[p] = load;
-                        consumed[p] += load;
-                        remaining += load;
-                    }
-                }
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
-            }
-            if (!whole_channel) {
-                for (uint32_t p = 0; p < sender.Count(); ++p) {
-                    const uint32_t offset = consumed[p] - loaded_first[p];
-                    counts[p] = DispatchIndexLowerBound(lists, p * kTileTokens + offset,
-                        loaded_count[p] - offset, start + size);
-                    remaining += counts[p];
-                    consumed[p] += counts[p];
-#if DEEPEP_CLOS_DEBUG
-                    // Negative padding compares above the tile's upper bound.
-                    // Diagnose a skipped suffix before publishing the channel.
-                    if (start + size == end && consumed[p] != total[p]) {
-                        DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=channel_drain rank=%u core=%u peer=%u channel=%u "
-                                        "cached=%u begin=%u end=%u consumed=%u expected=%u\n",
-                                        td.rank, core, sender.Rank(p), ch, td.cached_mode, begin, end, consumed[p], total[p]);
-                        trap();
-                        return;
-                    }
-#endif
-                }
-            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
             trace.Add(DispatchDeviceTrace::ListCycles, list_started);
             while (remaining) {
                 for (uint32_t p = 0; p < sender.Count(); ++p) {
                     uint32_t visit = td.udma_wqes_per_visit;
                     if (cursor[p] < counts[p]) sender.BeginVisit(p);
                     while (visit && cursor[p] < counts[p]) {
-                        const uint32_t ordinal = consumed[p] - counts[p] + cursor[p];
                         const uint32_t available = (counts[p] - cursor[p]) * fields - field[p];
                         trace.Count(DispatchDeviceTrace::PutRowsCalls);
                         const uint32_t request = available < visit ? available : visit;
                         const uint32_t count = sender.PutRowsUb(p,
                             reinterpret_cast<const __ubuf__ int32_t*>(lists.GetPhyAddr()) +
-                                p * kTileTokens + (ordinal - loaded_first[p]), row[p], field[p], request);
+                                p * kTileTokens + cursor[p], row[p], field[p], request);
                         const uint32_t rows = (field[p] + count) / fields;
                         field[p] = (field[p] + count) % fields;
                         cursor[p] += rows;
@@ -340,7 +277,7 @@ __aicore__ inline void DispatchRemoteImpl(
         DispatchLiveSendUbBytes(Capacity, Qps));
     const uint32_t channel_tokens = (td.num_tokens + td.num_channels - 1) / td.num_channels;
     const uint32_t plan_stride = (channel_tokens + 7U) / 8U * 8U;
-    DispatchPeerPayload<Capacity>(sender, prefixes, lists, plan_gm, td, core, channel_tokens, plan_stride, trace);
+    DispatchPeerPayload<Capacity>(sender, prefixes, lists, plan_gm, td, core, plan_stride, trace);
     if (td.packed_peer_scales) {
         // Both builders reuse the same UB: drain payload requests first.
         sender.Flush();

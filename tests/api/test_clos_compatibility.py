@@ -1183,9 +1183,12 @@ def test_v1_bandwidth_forwards_stage_cores_and_reports_the_actual_sender_plan():
         options = ['--ep-size','512','--node-rank','31','--master-addr','192.0.2.1',
                    '--run-id','split','--aiv','32','--notify-aiv','16','--combine-aiv','8','--reduce-aiv','16']
         args = bench.arguments(options)
-        case = dict(name='bf16_expand1_aiv32', aiv=32, dtype='bf16', expand=1)
+        assert args.dtypes == ['bf16', 'fp8']
+        args = bench.arguments(options + ['--dtypes', 'fp16'])
+        case = dict(name='fp16_expand1_aiv32', aiv=32, dtype='fp16', expand=1)
         cmd = bench.shared.worker_command(args, case, args.output, entrypoint=bench.__file__)
         worker = bench.arguments(cmd[cmd.index('--worker'):])
+        assert worker.dtypes == args.dtypes == ['fp16']
         assert (worker.api, worker.aiv, worker.notify_aiv, worker.combine_aiv, worker.reduce_aiv) == ('v1',[32],16,8,16)
         policy = resolve_udma_policy(True,512,'udma',None,None,None,None,None)
         def layout(idx, experts, **kwargs):
@@ -1267,11 +1270,14 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
         bench.parse_profile_collective = parse
         def launch(op):
             native.options = metadata_options.get(op)
+            native.whole_channel = int(paths.get(op) is True)
             log.append(op)
         ops = {op:(lambda op=op: launch(op)) for op in
             ('dispatch','cached-dispatch','cached-dispatch-weighted','combine_unweighted','combine_weighted')}
         prep = ['flush','compute','sync',('barrier',1),'sync','comm']
         for api, fresh_options, storage, dtype, version, expected in [
+            ('v1', 8, 'shmem', 'fp16', 7, True), ('v1', 8, 'shmem', 'fp16', 6, False),
+            ('v2', 10, 'shmem', 'bf16', 7, True), ('v2', 2, 'tensor', 'fp8', 7, True),
             ('v1', 8, 'shmem', 'bf16', 6, True), ('v2', 10, 'shmem', 'bf16', 6, True),
             ('v1', 8, 'shmem', 'fp8', 6, True), ('v2', 2, 'tensor', 'fp8', 6, True),
             ('v1', 8, 'shmem', 'bf16', 5, True), ('v2', 10, 'shmem', 'bf16', 5, True),
@@ -1279,7 +1285,9 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
             ('v2', 8, 'shmem', 'bf16', 4, None),
         ]:
             native.clos_sender_pipeline_version = version
-            native.whole_channel = int(expected is not False)
+            paths = {'dispatch': expected, 'cached-dispatch': expected, 'cached-dispatch-weighted': expected}
+            if dtype == 'fp16':  # Cached already used whole channels before v7.
+                paths['cached-dispatch'] = paths['cached-dispatch-weighted'] = True
             metadata_options = {'dispatch': fresh_options, 'cached-dispatch-weighted': 1}
             args = bench.arguments(['--aiv','8','--warmup','1','--iterations','1'])
             args.api, args.num_aiv, args.dtype = api, 8, dtype
@@ -1287,21 +1295,23 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
             log.clear()
             samples = bench.measure_operators(args,buffer,ops,lambda x:x,None,0,0,Path('.'),8)
             for op in ops:
-                assert samples[op]['whole_channel'] is (expected if 'dispatch' in op else None)
+                assert samples[op]['whole_channel'] is paths.get(op)
             assert samples['dispatch']['metadata_pack_storage'] == storage
             assert samples['cached-dispatch-weighted']['metadata_pack_storage'] == 'shmem'
             assert samples['cached-dispatch']['metadata_pack_storage'] is None
             assert samples['combine_weighted']['metadata_pack_storage'] is None
             assert log == [item for op in ops for item in
                 (*prep,'marker',op, *prep,op, *prep,'timer',op,'timer')]
-        # A new FP8 binary accidentally taking the old path must fail validation.
-        native.clos_sender_pipeline_version, native.whole_channel, args.dtype = 6, 0, 'fp8'
-        try:
-            bench.measure_operators(args,buffer,ops,lambda x:x,None,0,0,Path('.'),8)
-        except RuntimeError as exc:
-            assert 'dispatch whole_channel=False' in str(exc)
-        else:
-            raise AssertionError("tiled FP8 peer launch accepted")
+        # Reject a binary that reports source tiles on a whole-channel peer path.
+        paths = {'dispatch': False}
+        for api, version, dtype in [('v2', 6, 'fp8'), ('v1', 7, 'fp16')]:
+            native.clos_sender_pipeline_version, args.api, args.dtype = version, api, dtype
+            try:
+                bench.measure_operators(args,buffer,ops,lambda x:x,None,0,0,Path('.'),8)
+            except RuntimeError as exc:
+                assert 'dispatch whole_channel=False' in str(exc)
+            else:
+                raise AssertionError(f"tiled {dtype} peer launch accepted")
     """)
 
 
