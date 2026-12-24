@@ -66,13 +66,9 @@ public:
     }
     // Only automatic rank plans have an exact reservation. Manual, token and
     // tuning sessions keep their cyclic traversal and SDK control QP.
-    bool ExplicitQps() const
-    {
-        return !masks_.empty();
-    }
     uint32_t DeviceOrder() const
     {
-        return ExplicitQps() ? kXorRankOrder : kRankOrder;
+        return masks_.empty() ? kRankOrder : kXorRankOrder;
     }
     bool Allows(uint32_t order, uint32_t p, uint32_t w, uint32_t q) const
     {

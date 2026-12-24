@@ -133,7 +133,7 @@ python tests/clos/source/test_metadata_address.py --metadata-mode dynamic \
 - 同一构建 Python 环境安装匹配的 Torch/torch_npu；Clos Host 扩展需要其头文件和库，构建指纹记录框架版本及 C++ ABI。
 - 由本仓子模块构建或使用外部固定提交的 SHMEM SDK（见 `dependencies.lock.json`），安装根包含 `include/`、
   `lib/libshmem.so` 以及 `src/device`、`src/device_simt` 等 Device 头文件。
-- 普通（HT）dispatch/combine 依赖 SHMEM 的 shared-jetty 支持和 `aclshmemx_set_udma_explicit_qp_masks` 接口。使用锁文件固定的 `udma-on-demand-qp0` 提交，切换前已构建过 SDK 的用户需用 `python scripts/build_shmem.py --rebuild` 重建 SDK，再重建 wheel。
+- 普通（HT）dispatch/combine 使用 SHMEM 的 shared jetty 和 `aclshmemx_set_udma_peer_qp_masks`。Global Clos 自动调度需要该接口允许按 peer 省略 QP0。旧版 SDK 即使有同名接口，也可能在初始化时拒绝这类掩码。请使用锁文件固定的 SHMEM 提交，切换版本后用 `python scripts/build_shmem.py --rebuild` 重建 SDK，再重建 wheel。
 - 构建时 CANN 安装中须包含 `tools/bisheng_compiler/bin/bisheng`。使用 Dispatch JIT 时运行节点也需要 Bisheng 和 ld.lld。
 - CPU 测试使用 `requirements-dev.txt` 和 PyTorch，安装命令见[测试说明](../tests/README.md#cpu-回归)。wheel 构建依赖固定在 `pyproject.toml`。
 - wheel 构建不自动下载/编译外部 SDK。构建时将所选 SHMEM SDK 的运行库打入 wheel；驱动和 CANN 仍由部署环境提供。

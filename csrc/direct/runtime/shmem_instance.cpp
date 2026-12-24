@@ -476,12 +476,8 @@ void ShmemInstance::InitRuntime()
             const auto qp_count = shared_jetty_ ? ascend_deepep::udma::kQpCount : kUdmaQpCount;
             ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, qp_count));
             const auto masks = shared_jetty_ ? PeerQpMasks() : std::vector<uint64_t>{};
-            if (qp_reservation_.ExplicitQps()) {
-                ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_udma_explicit_qp_masks(masks.data(), masks.size()));
-            } else {
-                ASCEND_DEEPEP_CHECK_SHMEM(
-                    aclshmemx_set_udma_peer_qp_masks(masks.empty() ? nullptr : masks.data(), masks.size()));
-            }
+            ASCEND_DEEPEP_CHECK_SHMEM(
+                aclshmemx_set_udma_peer_qp_masks(masks.empty() ? nullptr : masks.data(), masks.size()));
         }
         if (udma) {
             attributes.runtime_config.udma_shared_jetty =

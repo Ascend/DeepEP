@@ -649,7 +649,7 @@ void check_reservation(uint32_t world, std::initializer_list<Schedule> plans, ui
   for (uint32_t src=0; src<world; ++src) {
     const auto& res=reservations[src];
     const auto order=res.DeviceOrder();
-    assert(res.ExplicitQps() && order==kXorRankOrder);
+    assert(res.Masks().size()==world && order==kXorRankOrder);
     for (auto [p,lanes] : plans) {
       assert(res.Allows(kRankOrder,p,1,lanes) && res.Allows(kRankOrder,p,lanes,1));
       std::vector<bool> seen(world);
@@ -688,12 +688,16 @@ void check_reservation(uint32_t world, std::initializer_list<Schedule> plans, ui
       zero+=mask&1;
       for (auto bits=mask; bits; bits&=bits-1) ++entries;
     }
-    if (channels) assert(entries==channels && zero==qp0);
+    if (channels) {
+      assert(entries==channels && zero==qp0);
+      // Each automatic plan retains QP0 for some peers and omits it for others.
+      assert(zero>0 && zero<world-1);
+    }
     if (world==512 && channels) assert(!reservations[rank].Allows(kRankOrder,32,1,1));
   }
 }
 int main() {
-  assert(!QpReservation().ExplicitQps() && QpReservation().DeviceOrder()==kRankOrder);
+  assert(QpReservation().DeviceOrder()==kRankOrder);
   check_reservation(16,{{2,1},{2,2},{4,2}},44,4);
   check_reservation(32,{{4,1}},31,4);
   check_reservation(64,{{4,1},{8,1}},94,8);
