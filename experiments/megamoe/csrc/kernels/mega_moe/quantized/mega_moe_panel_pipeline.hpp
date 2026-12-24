@@ -151,7 +151,7 @@ struct Consumer {
     }
 };
 
-template<bool Trace, bool Preweight>
+template<bool Trace, bool Preweight, bool SingleOwner, bool Variable>
 __aicore__ inline void service(const Flow& f, Clock<Trace>& clock)
 {
     if constexpr (!Packed) arrive<PIPE_MTE3>(1, 0);
@@ -160,7 +160,7 @@ __aicore__ inline void service(const Flow& f, Clock<Trace>& clock)
     arrive<PIPE_S>(1, 2);
     arrive<PIPE_S>(1, 3);
     initDelta(f);
-    Puller pull{};
+    Puller<SingleOwner> pull{};
     Sender send{};
     Consumer consumer{};
     pull.init(f);
@@ -182,7 +182,7 @@ __aicore__ inline void service(const Flow& f, Clock<Trace>& clock)
     }
     pull.finish(f);
     asc_sync_pipe(PIPE_ALL);
-    reduce<Trace, Preweight>(f, clock, 1, &consumer);
+    reduce<Trace, Preweight, Variable>(f, clock, 1, &consumer);
     // A tail owner can have no tokens or finish on an earlier shared M.
     while (!consumer.tasks.done) {
         if (consumer.issued(f)) consumer.acknowledgeDown(f);
@@ -215,7 +215,7 @@ __aicore__ inline void retire(const Flow& f, uint32_t sub)
     asc_sync_data_barrier(DSB_DDR);
 }
 
-template<bool Trace, bool SingleOwner, bool Preweight>
+template<bool Trace, bool SingleOwner, bool Preweight, bool Variable>
 __aicore__ inline void run(const Args& a)
 {
     const uint32_t core = block_idx;
@@ -241,10 +241,10 @@ __aicore__ inline void run(const Args& a)
             if constexpr (Packed) lower<Trace, Preweight>(f, clock);
             else expand(f, clock);
             asc_sync_pipe(PIPE_ALL);
-            reduce<Trace, Preweight>(f, clock, 0);
+            reduce<Trace, Preweight, Variable>(f, clock, 0);
             take<PIPE_S>(0, 7);
         } else {
-            service<Trace, Preweight>(f, clock);
+            service<Trace, Preweight, SingleOwner, Variable>(f, clock);
         }
         retire(f, sub);
         clock.stop(Lifetime);

@@ -40,8 +40,10 @@ def peer(monkeypatch):
 
 @pytest.mark.parametrize("experts", [384, 448])
 @pytest.mark.parametrize("mma", ["fp8xfp4", "fp4xfp4"])
-def test_peer_wave(peer, experts, mma):
-    peer.update(experts=experts, mma_type=mma)
+@pytest.mark.parametrize("pre", [False, True])
+@pytest.mark.parametrize("variable", [False, True])
+def test_peer_wave(peer, experts, mma, pre, variable):
+    peer.update(experts=experts, mma_type=mma, preweighted=pre, variable=variable)
     assert backend.ll_eligible(**peer)
     assert backend.mte_config_supported(64, experts, 1024, 6, 5120, 2304, mma, 1)
 
@@ -70,7 +72,6 @@ def test_peer_wave(peer, experts, mma):
         {"topk": 17},
         {"hidden": 8192, "topk": 13, "shared": 1},
         {"mma_type": "fp8xfp8"},
-        {"preweighted": False},
         {"need_grad": True},
     ],
 )
@@ -259,12 +260,12 @@ def test_w4_mte_weight_placement_without_registered_window(backend, mma, shared,
         buf.destroy()
 
 
-
 @pytest.mark.parametrize("mma,shared", [("fp8xfp4", 0), ("fp4xfp4", 1)])
 def test_variable_token_counts_accepts_w4_wave(backend, mma, shared):
     """Ragged ranks use the direct-count Wave protocol without padding rows."""
     backend.ext.ll_device_supported = lambda: False
     backend.ext.buffer_size = lambda *args, **kwargs: 2 << 20
+    backend.ext.Plan = lambda example, *args, **kwargs: SimpleNamespace(bs=example.shape[0], **kwargs)
     buf = api.SymmBuffer(
         backend.buffer.group,
         128,
@@ -281,13 +282,15 @@ def test_variable_token_counts_accepts_w4_wave(backend, mma, shared):
         assert buf.variable_token_counts
         assert buf._session_backend == "mte"
         buf.prepare(7)
-        assert buf._plan_bs == 7
+        assert buf._plan_bs == buf._plan.bs == 7
+        assert not buf.uses_ll and getattr(buf._plan, "is_a4w4", False) == (mma == "fp4xfp4")
     finally:
         buf.destroy()
 
+
 def test_mte_keeps_legacy_hidden_alignment_for_post_weighting(backend):
     group = backend.buffer.group
-    buf = api.SymmBuffer(group, 128, 32, 16, 1152, 3072)
+    buf = api.SymmBuffer(group, 128, 32, 16, 1152, 3072, route_weight_before_quant=False)
     buf.destroy()
     with pytest.raises(ValueError, match="H aligned to 256"):
         api.SymmBuffer(group, 128, 32, 16, 1152, 3072, route_weight_before_quant=True)

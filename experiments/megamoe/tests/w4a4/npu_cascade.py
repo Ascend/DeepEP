@@ -42,10 +42,15 @@ def arguments(mixed=False):
     if not mixed:
         parser.add_argument("--mode", choices=("a8w4", "a4w4"), required=True)
         parser.add_argument("--bs-values", default=",".join(map(str, BATCHES)))
+        parser.add_argument("--variable-ll-capacity", type=int,
+                            help="Exercise unequal local BS on one LL window and fail on fallback")
+        parser.add_argument("--mask-routes", action="store_true", help="Mask whole tokens and individual slots")
         parser.add_argument("--route-weight-before-quant", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
     if args.seed < 0 or not np.isfinite(args.activation_clamp) or args.activation_clamp <= 0:
         parser.error("Use a nonnegative seed and positive finite activation clamp")
+    if not mixed and args.mask_routes and not args.variable_ll_capacity:
+        parser.error("--mask-routes requires --variable-ll-capacity")
     return args
 
 
@@ -71,15 +76,21 @@ def launch(args, run):
         kind = getattr(args, "mode", "mixed")
         if kind != "mixed":
             config["route_weight_before_quant"] = args.route_weight_before_quant
+            if args.variable_ll_capacity is not None:
+                config["variable_ll_capacity"] = args.variable_ll_capacity
+                config["mask_routes"] = args.mask_routes
+        capacity = config.get("variable_ll_capacity", max(config["bs_values"]))
         hccl = world > per_host and ll_eligible(
             world, per_host, args.experts, model["num_shared_experts"], model["hidden"],
-            model["intermediate_hidden"], model["num_topk"], max(config["bs_values"]),
+            model["intermediate_hidden"], model["num_topk"], capacity,
             MODES.get(kind, MODES["a8w4"]), config.get("route_weight_before_quant", True),
         )
         collective_check(group, "acceptance", None, (config, kind, args.routing, args.activation_clamp, per_host, hccl))
         if args.experts <= 0 or args.experts % world:
             raise ValueError("Positive expert count must divide evenly across ranks")
         suffix = "" if config.get("route_weight_before_quant", True) else "_post"
+        if "variable_ll_capacity" in config:
+            suffix += f"_variable{capacity}" + ("_masked" if args.mask_routes else "")
         root = args.output_dir / f"e{args.experts}_{kind}_{args.routing}{suffix}"
         path = root / f"rank_{group.rank()}"
         path.mkdir(parents=True, exist_ok=False)
@@ -118,13 +129,40 @@ class Batch:
     ctp_rows: int
 
 
+# EP32 reproductions preserve the global token count. Other sizes alternate
+# across ranks so --bs-values 1,65,257 also exercises tails and bank reuse.
+EP32_SIZES = {
+    32: (35, 30, 35, 34, 32, 31, 32, 30, 33, 33, 33, 34, 33, 35, 34, 29,
+         31, 33, 32, 31, 29, 29, 32, 30, 32, 29, 35, 31, 31, 29, 35, 32),
+    64: (63, 63, 61, 63, 63, 65, 66, 63, 61, 61, 59, 63, 64, 64, 69, 65,
+         63, 62, 65, 65, 67, 66, 62, 65, 65, 65, 65, 65, 67, 67, 63, 63),
+}
+
+
 def build_batches(group, config, routing):
     result = {}
     rank, world = group.rank(), group.size()
     experts = config["model"]["num_experts"]
     for bs in config["bs_values"]:
-        x, ids, probs = inputs(config, rank, bs, routing, world=world)
-        histogram = np.bincount(ids.ravel(), minlength=experts)
+        variable = "variable_ll_capacity" in config
+        sizes = [bs] * world
+        if variable:
+            sizes = EP32_SIZES.get(bs) if world == 32 else None
+            if sizes is None:
+                sizes = [max(1, bs - (r % 2)) for r in range(world)]
+            if not max(sizes) <= config["variable_ll_capacity"] <= 1024:
+                raise ValueError("Each local BS must fit the LL capacity in [1, 1024]")
+        x, ids, probs = inputs(config, rank, sizes[rank], routing, world=world)
+        if variable and routing == "balanced":
+            k = ids.shape[1]
+            q = np.arange(ids.size) + sum(sizes[:rank]) * k
+            ids[:] = ((q % world) * (experts // world) + (q // world) % (experts // world)).reshape(ids.shape)
+        if config.get("mask_routes"):
+            ids[::4] = -1
+            ids[1::4, 0] = -1
+            ids[2::4, -1] = -1
+            probs[ids < 0] = 0
+        histogram = np.bincount(ids[ids >= 0], minlength=experts)
         counts = np.asarray(group.all_gather(histogram.tolist(), f"route histogram BS={bs}"))
         local = counts.reshape(world, world, -1)[:, rank, :]
         ctp = expected_ctp_rows(local, rank)
@@ -165,7 +203,8 @@ def prepare_weights(raw, mode):
 def standalone(group, config, mode):
     pre = mode != "a8w8" and config.get("route_weight_before_quant", True)
     model = dict(config["model"], num_shared_experts=int(mode != "a8w8"))
-    return SymmBuffer(group, **model, num_max_tokens_per_rank=max(config["bs_values"]),
+    return SymmBuffer(group, **model, num_max_tokens_per_rank=config.get("variable_ll_capacity", max(config["bs_values"])),
+                      variable_token_counts="variable_ll_capacity" in config,
                       ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
                       mma_type=MODES[mode], route_weight_before_quant=pre)
 
@@ -201,7 +240,7 @@ def forward(view, mode, batch, weights, clamp, *, preflight=True, counter=None, 
     expected = batch.ctp_rows if ll else 0
     correct_path = backend in ("mte_optimized", "mte_legacy") or (mode == "a8w4" and backend == "urma")
     if ll:
-        correct_path = view.route_weight_before_quant and mode != "a8w8" and backend == "mte_optimized"
+        correct_path = mode != "a8w8" and backend == "mte_optimized"
     report = dict(
         mode=mode, bs=bs, backend=backend, uses_ll=view.uses_ll, last_launched_ll=ll,
         route_weight_before_quant=view.route_weight_before_quant,
@@ -248,7 +287,7 @@ def _mx_roundtrip(values, fp4, *, native_fp8=False):
     return (groups.sign() * rounded * scale).reshape_as(values).to(torch.bfloat16)
 
 
-def _expert(x, weights, index, mode, clamp, pre, prob=None):
+def _expert(x, weights, index, mode, clamp, pre, prob=None, *, panel=False):
     import torch
 
     bits = 8 if prob is None else 4
@@ -262,7 +301,7 @@ def _expert(x, weights, index, mode, clamp, pre, prob=None):
     if pre and prob is not None:
         hidden = hidden * prob
     packed = mode == "a4w4" and prob is not None
-    return _mx_roundtrip(hidden, packed, native_fp8=mode == "a8w4" and not pre) @ matrix(weights[1]).T
+    return _mx_roundtrip(hidden, packed, native_fp8=mode == "a8w4" and not pre and not panel) @ matrix(weights[1]).T
 
 
 def _exchange(tensor):
@@ -274,7 +313,7 @@ def _exchange(tensor):
     return target
 
 
-def cascade(batch, raw, mode, rank, clamp, pre):
+def cascade(batch, raw, mode, rank, clamp, pre, *, panel=False):
     """Use fixed-size pairwise blocks for HCCL, even on empty peer edges."""
     import torch
 
@@ -287,10 +326,11 @@ def cascade(batch, raw, mode, rank, clamp, pre):
     world = len(batch.histogram)
     counts = batch.histogram.reshape(world, world, -1)
     lengths = counts.sum(axis=2)
-    width = int(lengths.max())
+    width = max(1, int(lengths.max()))
     # Stable destination/expert order is reversible and does not require
     # the production kernel's dispatch indices or result layout.
-    order = np.argsort(batch.ids.ravel(), kind="stable")
+    active = np.flatnonzero(batch.ids.ravel() >= 0)
+    order = active[np.argsort(batch.ids.ravel()[active], kind="stable")]
     valid = np.arange(width)[None, :] < lengths[rank, :, None]
     send = np.zeros((world, width, h + 8), dtype=np.float32)
     send[:, :, :h][valid] = x[order // topk]
@@ -312,12 +352,16 @@ def cascade(batch, raw, mode, rank, clamp, pre):
             stop = start + length
             block = grouped[start:stop]
             reply[start:stop] = _expert(block[:, :h].to(torch.bfloat16), routed, idx, mode, clamp, pre,
-                                        block[:, h:h + 1])
+                                        block[:, h:h + 1], panel=panel)
             start = stop
     reply = reply.index_select(0, torch.from_numpy(np.argsort(permutation)).npu())
     returned = _exchange(reply.reshape(world, width, h))
     indices = np.flatnonzero(valid)[np.argsort(order)]
-    routes = returned.reshape(-1, h).index_select(0, torch.from_numpy(indices).npu()).reshape(bs, topk, h)
+    routes = torch.zeros((bs * topk, h), device="npu", dtype=torch.bfloat16)
+    if active.size:
+        replies = returned.reshape(-1, h).index_select(0, torch.from_numpy(indices).npu())
+        routes.index_copy_(0, torch.from_numpy(active).npu(), replies)
+    routes = routes.reshape(bs, topk, h)
     weights = None if pre else torch.from_numpy(batch.weights).npu()
     result = torch.zeros((bs, h), device="npu", dtype=torch.float32)
     for slot in range(topk):
@@ -325,7 +369,7 @@ def cascade(batch, raw, mode, rank, clamp, pre):
         if weights is not None:
             value = value * weights[:, slot:slot + 1]
         result.add_(value)
-    result.add_(_expert(_operand(x8), shared, 0, mode, clamp, pre).float())
+    result.add_(_expert(_operand(x8), shared, 0, mode, clamp, pre, panel=panel).float())
     return result.to(torch.bfloat16).cpu()
 
 
@@ -362,7 +406,10 @@ def run_cascade(group, args, config, path):
     reports = []
     for bs, batch in batches.items():
         actual, item = observed[bs]
-        reference = cascade(batch, raw, args.mode, group.rank(), args.activation_clamp, args.route_weight_before_quant)
+        if "variable_ll_capacity" in config:
+            item["passed"] &= item["last_launched_ll"]
+        reference = cascade(batch, raw, args.mode, group.rank(), args.activation_clamp,
+                            args.route_weight_before_quant, panel=item["last_launched_ll"])
         item["cascade"] = relative_errors(actual, reference)
         item["passed"] &= item["cascade"]["passed"]
         reports.append(item)

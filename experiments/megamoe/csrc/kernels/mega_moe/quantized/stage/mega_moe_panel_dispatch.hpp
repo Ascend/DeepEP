@@ -291,6 +291,9 @@ __aicore__ inline void publish(const Flow& f, Clock<Trace>& clock)
     clock.stop(Metadata);
 }
 
+// Only the short directory embeds ordinal zero in Heads. The local
+// output length says nothing about the format written by remote peers.
+template<bool SingleOwner>
 struct Puller : PullLayout {
     uint32_t stages = 0, firstWave = 0, reported = 0;
     bool done = false;
@@ -455,7 +458,7 @@ struct Puller : PullLayout {
         const uint32_t peer = locate(f, begin, end);
         const uint32_t ordinal = pos - begin;
         auto* table = routing::list(f.a.window, f.epoch);
-        const bool head = Window::singleOwner(f.a.bs) && !ordinal;
+        const bool head = SingleOwner && !ordinal;
         auto* heads = reinterpret_cast<__gm__ uint64_t*>(f.a.window + routing::headOffset(f.epoch));
         auto* ptr = head ? heads + peer * f.locals() + expert
                          : table + routing::address(peer, expert, ordinal, f.locals());
@@ -472,7 +475,7 @@ struct Puller : PullLayout {
         __gm__ uint64_t* other = nullptr;
         uint64_t b = 0;
         if (block < firstWave && !head && cursor + routing::Owners < limit && next >= begin && next < end &&
-            !(Window::singleOwner(f.a.bs) && next == begin)) {
+            !(SingleOwner && next == begin)) {
             other = table + routing::address(peer, expert, next - begin, f.locals());
             b = asc_load_dev(other);
             const uint32_t second = (static_cast<uint32_t>(b) & routing::Mask) / f.routesN();

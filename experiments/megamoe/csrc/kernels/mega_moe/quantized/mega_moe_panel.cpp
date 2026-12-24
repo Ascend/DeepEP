@@ -11,7 +11,7 @@
 #include <stdexcept>
 #include <cstdint>
 
-template<bool Four, bool Trace, bool SingleOwner, bool Preweight>
+template<bool Four, bool Trace, bool SingleOwner, bool Preweight, bool Variable>
 __global__ __mix__(1, 2) void mega_moe_panel_kernel(
     GM_ADDR context, GM_ADDR input, GM_ADDR sf, GM_ADDR ids, GM_ADDR gates,
     GM_ADDR w1, GM_ADDR w2, GM_ADDR s1, GM_ADDR s2,
@@ -22,10 +22,12 @@ __global__ __mix__(1, 2) void mega_moe_panel_kernel(
 {
 #if defined(__NPU_DEVICE__)
     static_assert(Four == MegaMoePanel::Packed);
-    // Only the number of local output tokens is bounded. A hot expert
-    // may still receive full M256 panels from every peer.
-    if constexpr (SingleOwner) __builtin_assume(bs > 0U && bs <= MegaMoePanel::Window::VectorCores);
-    else __builtin_assume(bs > MegaMoePanel::Window::VectorCores && bs <= MegaMoePanel::Window::Rows);
+    // The directory format is common to all ranks. A full directory can
+    // serve a short local batch when another rank has more than 64 tokens.
+    using MegaMoePanel::Window;
+    __builtin_assume(bs > 0U && bs <= Window::Rows);
+    if constexpr (SingleOwner) __builtin_assume(bs <= Window::VectorCores);
+    else if constexpr (!Variable) __builtin_assume(bs > Window::VectorCores);
     asc_init();
     util_set_ffts_config(ffts);
     // Mc2MoeContext: EP rank precedes the 16-byte aligned peer address array.
@@ -39,14 +41,14 @@ __global__ __mix__(1, 2) void mega_moe_panel_kernel(
         reinterpret_cast<__gm__ int32_t*>(ids), reinterpret_cast<__gm__ int32_t*>(counts),
         reinterpret_cast<__gm__ float*>(gates), reinterpret_cast<__gm__ bfloat16_t*>(y), channels,
         Trace ? reinterpret_cast<__gm__ int64_t*>(timer) : nullptr, h, inner, k, local, shared, world};
-    MegaMoePanel::run<Trace, SingleOwner, Preweight>(args);
+    MegaMoePanel::run<Trace, SingleOwner, Preweight, Variable>(args);
 #endif
 }
 
-template<bool Four, bool Trace, bool SingleOwner, bool Preweight>
+template<bool Four, bool Trace, bool SingleOwner, bool Preweight, bool Variable>
 static void LaunchOwners(void* stream, const MegaMoeOptimizedTilingData& t, uint64_t ffts, uint8_t** io)
 {
-    mega_moe_panel_kernel<Four, Trace, SingleOwner, Preweight><<<MegaMoePanel::Window::MatrixCores, 0, stream>>>(
+    mega_moe_panel_kernel<Four, Trace, SingleOwner, Preweight, Variable><<<MegaMoePanel::Window::MatrixCores, 0, stream>>>(
         io[0], Four ? io[17] : io[1], Four ? io[18] : io[2], io[3], io[4],
         io[5], io[6], io[7], io[8], io[9], io[10], io[11], io[12],
         io[13], io[14], io[15], io[16], t.bs, t.clampLimit, t.peerChannels, ffts,
@@ -60,9 +62,15 @@ void LaunchPanelKernel(uint32_t blocks, uint32_t, void* stream, const MegaMoeOpt
     using MegaMoePanel::Window;
     if (blocks != Window::MatrixCores || !t.peerChannels || !t.bs || t.bs > Window::Rows)
         throw std::invalid_argument("Invalid panel launch");
-    const uint32_t protocolBs = t.variableTokenCounts ? t.numMaxTokensPerRank : t.bs;
-    if (Window::singleOwner(protocolBs)) LaunchOwners<Four, Trace, true, Preweight>(stream, t, ffts, io);
-    else LaunchOwners<Four, Trace, false, Preweight>(stream, t, ffts, io);
+    if (t.variableTokenCounts) {
+        if (t.bs > t.numMaxTokensPerRank || t.numMaxTokensPerRank > Window::Rows)
+            throw std::invalid_argument("Invalid variable panel capacity");
+        if (Window::singleOwner(t.numMaxTokensPerRank)) LaunchOwners<Four, Trace, true, Preweight, true>(stream, t, ffts, io);
+        else LaunchOwners<Four, Trace, false, Preweight, true>(stream, t, ffts, io);
+    } else {
+        if (Window::singleOwner(t.bs)) LaunchOwners<Four, Trace, true, Preweight, false>(stream, t, ffts, io);
+        else LaunchOwners<Four, Trace, false, Preweight, false>(stream, t, ffts, io);
+    }
 }
 
 template void LaunchPanelKernel<DEEPEP_PANEL_FP4, true, true>(
