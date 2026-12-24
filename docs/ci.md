@@ -195,7 +195,8 @@ Nightly 不运行 `auto`，结果不写入 PR 状态。
 | `ascend-deepep-wheel-<run_id>-<run_attempt>` | 检查通过且完整文件名和 SHA-256 与构建记录一致后才归档。解压得到 `.whl`，保留时间沿用仓库设置。 |
 | `deepep-<run_id>-<run_attempt>-default-<YYYYMMDD>-<N>` | 诊断包，包含报告、日志和构建产物。即使设备检查失败也会尝试上传，保留 7 天。 |
 
-运行页面显示对应的源码提交。重跑时请选择 **Re-run all jobs**，新的 `run_attempt` 会区分同一次运行的不同产物。
+运行页面显示对应的源码提交。重新构建请选择 **Re-run all jobs**，新的 `run_attempt` 会区分同一次运行的不同产物。
+如果只有 OBS 准备或上传失败，请按下文补传原包。
 若摘要提示缺少 `result.json` 并指向 `daily-cann.log`，请下载本次诊断包，查看其中的下载和安装日志。
 若安装已成功，但设备日志在 `torch.npu.set_device()` 报 `E30009`，请核对报错中的组件及其签名。
 例如设备拒绝未签名的 `aicpu_hccl.tar.gz` 时，需要由 CANN 发布方提供与设备验签要求匹配的包。
@@ -260,6 +261,27 @@ python -m pip install --force-reinstall --no-deps ./ascend_deepep-*.whl
    构建桶写入失败时跳过发布桶。任一上传最终失败会使任务失败，GitHub 归档仍可下载。
 
 构建和 NPU 测试步骤不接收 OBS 密钥。
+
+#### 补传 Nightly 原包
+
+在上游仓库的 **Actions → DeepEP Nightly CI → Run workflow** 选择默认分支，
+在 `retry_run_id` 填原任务链接中 `/runs/` 后的数字，例如 `51587039539`。默认补传第 1 次尝试，
+第 2 次尝试填 `51587039539/2`。自动去除编号首尾的空白。只输入空白或在编号中间加空格会报错。
+补传时忽略 `daily_cann`，留空 `retry_run_id` 则正常构建。
+
+仅接受默认分支上 A5 成功的 Nightly 任务。OBS 上传失败、取消或超时可补传。
+如果 OBS 准备阶段失败、取消或超时，导致上传步骤被跳过，也可补传，例如安装 OBS SDK 失败。
+这种情况下，若原任务是第 2 次或之后的尝试，原提交仍须是默认分支的最新提交。
+正常跳过 OBS 发布的任务不能补传。请在原诊断包的 7 天保留期内操作。
+补传按原提交和尝试编号复核报告、文件名及 SHA-256，再按原名依次写入两个桶。已成功的同名对象也会被同一份内容覆盖。
+补传跳过 A5，不占用新构建序号，也不重复归档。若默认分支已有新提交，重跑旧补传任务会报错。
+请从最新默认分支选择 **Run workflow**，填写相同的 `retry_run_id`。
+
+`summarize` 作业限时 15 分钟。上传日志逐桶显示目标、字节数和耗时。单次上传满 60 秒会输出一次 Python 调用栈，上传仍会继续。
+任务摘要和上传日志中的 Runner 指执行本次上传的机器，补传时以本次补传任务为准。
+例如 `OBS runner=AWS/us-west-2 staging_region=cn-southwest-2 nightly_region=cn-north-4` 中，
+后两项分别是构建桶和发布桶的区域。若 Runner 区域显示 `unknown`，上传照常进行，
+可在 `summarize → Set up job → Runner Image Provisioner` 中核对 Cloud 和 Region。
 
 ### 按分支构建正式版 wheel（仅手动，暂不发布）
 

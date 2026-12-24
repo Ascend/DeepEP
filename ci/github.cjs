@@ -1,6 +1,7 @@
 // Copyright (c) 2026, Lu Lu
 const fs = require('node:fs');
 const crypto = require('node:crypto');
+const path = require('node:path');
 const standardChecks = {
   // Preserve the existing required context configured in branch protection.
   gate: 'DeepEP / A5 HT',
@@ -255,6 +256,46 @@ async function prepareDaily({ github, context, env }) {
   await requireDefaultWorkflow({ github, context, env });
 }
 
+async function nightlyRetry({ github, context, core, env }) {
+  const match = /^([1-9]\d*)(?:\/([1-9]\d*))?$/.exec(context.payload.inputs.retry_run_id.trim());
+  if (!match) throw new Error('Expected a Nightly run ID or ID/attempt');
+  const [, id, attempt = '1'] = match;
+  const source = { ...context.repo, run_id: id, attempt_number: attempt };
+  const { data: run } = await github.rest.actions.getWorkflowRunAttempt(source);
+  if (env.GITHUB_REPOSITORY !== 'Ascend/DeepEP' || run.head_repository?.id !== context.payload.repository.id ||
+      run.head_branch !== context.payload.repository.default_branch || run.status !== 'completed' ||
+      !['schedule', 'workflow_dispatch'].includes(run.event) ||
+      env.GITHUB_WORKFLOW_REF !== `${env.GITHUB_REPOSITORY}/${run.path}@${context.ref}`) {
+    throw new Error('Expected a completed Nightly run on the upstream default branch');
+  }
+  // A manual build with the image SDK also archives a wheel, but cannot publish it.
+  const { data: { jobs } } = await github.rest.actions.listJobsForWorkflowRunAttempt(source);
+  const a5 = jobs.find(job => job.name === 'a5');
+  const steps = jobs.find(job => job.name === 'summarize')?.steps ?? [];
+  const prepare = steps.find(step => step.name === 'Prepare optional OBS uploads');
+  const upload = steps.find(step => step.name === 'Upload the verified wheel to staging and nightly');
+  const failures = ['failure', 'cancelled', 'timed_out'];
+  const setupFailed = failures.includes(prepare?.conclusion) && upload?.conclusion === 'skipped';
+  const uploadFailed = failures.includes(upload?.conclusion);
+  if (a5?.conclusion !== 'success' || (!setupFailed && !uploadFailed)) {
+    throw new Error('Expected a successful A5 job and a failed, cancelled or timed-out OBS setup or upload');
+  }
+  // A rerun can fail during OBS setup before it checks the default branch head.
+  if (setupFailed && attempt !== '1') {
+    const { data: branch } = await github.rest.repos.getBranch({ ...context.repo, branch: run.head_branch });
+    if (branch.name !== run.head_branch || branch.commit?.sha !== run.head_sha) {
+      throw new Error('The original rerun must still match the default branch head');
+    }
+  }
+  core.info(`Retrying OBS for Nightly ${id}/${attempt} at ${run.head_sha}`);
+  core.setOutput('run_id', id);
+  core.setOutput('pattern', `deepep-${id}-${attempt}-default-*`);
+  return {
+    GITHUB_RUN_ID: id, GITHUB_RUN_ATTEMPT: attempt, CI_A5_RESULT: a5.conclusion,
+    CI_HEAD_SHA: run.head_sha, CI_BASE_SHA: run.head_sha, CI_TRUSTED_SHA: run.head_sha,
+  };
+}
+
 async function requireDefaultWorkflow({ github, context, env }) {
   // Scheduled runs have no manual requester. Keep the access check for manual runs and reruns.
   if (context.eventName !== 'schedule' || env.GITHUB_RUN_ATTEMPT !== '1') {
@@ -335,6 +376,7 @@ async function summarizeRun({ core, env, title, checkRevision }) {
       if (env.CI_PR === '' && fs.existsSync(`${directory}/daily-cann.log`)) {
         throw new Error('Missing result.json. Check daily-cann.log in the diagnostic artifact.');
       }
+      if (env.CI_RETRY) throw new Error('Missing original Nightly reports. Check the attempt and 7-day artifact retention');
       throw new Error('Missing report for this attempt. Re-run all jobs');
     }
     const candidate = readReport(`${directory}/result.json`);
@@ -406,9 +448,30 @@ async function finalize({ github, context, core, env }) {
   }
 }
 
+function nightlyRunnerLocation(nodePath = process.execPath) {
+  // GitHub runs JavaScript actions with <runner>/externals/node*/bin/node.
+  // Read only the public provisioner fields shown in "Set up job".
+  try {
+    const file = path.resolve(path.dirname(nodePath), '../../../.setup_info');
+    const groups = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    const info = groups.find(item => (item?.group ?? item?.Group) === 'Runner Image Provisioner');
+    const detail = info?.detail ?? info?.Detail ?? '';
+    const cloud = detail.match(/^Cloud: ([A-Za-z0-9-]+)$/m)?.[1];
+    const region = detail.match(/^Region: ([A-Za-z0-9-]+)$/m)?.[1];
+    if (cloud && region) return `${cloud}/${region}`;
+  } catch {
+    // Runner metadata is optional and must never prevent a Nightly upload.
+  }
+  return 'unknown';
+}
+
 async function finalizeDaily({ core, env }) {
   requireDefaultSuite(env);
-  await summarizeRun({ core, env, title: 'DeepEP Nightly CI' });
+  const location = nightlyRunnerLocation();
+  core.setOutput('runner_location', location);
+  // Validate the archived reports against their original run, using the current trusted CI code.
+  if (env.CI_RETRY) env = { ...env, ...JSON.parse(env.CI_RETRY) };
+  await summarizeRun({ core, env, title: `DeepEP Nightly CI · summarize runner: ${location}` });
 }
 
 async function finalizeRelease({ core, env }) {
@@ -417,7 +480,8 @@ async function finalizeRelease({ core, env }) {
 }
 
 module.exports = {
-  markPending, dispatchFromComment, prepare, finalize, prepareDaily, finalizeDaily, prepareRelease, finalizeRelease,
+  markPending, dispatchFromComment, prepare, finalize,
+  prepareDaily, nightlyRetry, nightlyRunnerLocation, finalizeDaily, prepareRelease, finalizeRelease,
   nextNightlyBuild: args => nextWheelBuild(args, 'default'),
   nextReleaseBuild: args => nextWheelBuild(args, 'release'),
   request, validateReport, validateArtifacts, expectedStages,

@@ -5,11 +5,13 @@ import argparse
 import base64
 from contextlib import closing
 from datetime import datetime
+import faulthandler
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import time
 
 VERSION_PART = r"(?:0|[1-9][0-9]*)"
 RELEASE_DEST = "obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/ascend-deepep/"
@@ -90,12 +92,29 @@ def _put(client, bucket, key, path, digest):
     from obs import PutObjectHeader
 
     headers = PutObjectHeader(md5=base64.b64encode(digest).decode("ascii"))
-    response = client.putFile(bucket, key, str(path), headers=headers)
-    if not 200 <= response.status < 300:
-        raise RuntimeError(
-            f"OBS upload failed: HTTP {response.status}, {response.errorCode}, request {response.requestId}"
-        )
-    print(f"Uploaded obs://{bucket}/{key}")
+    target = f"obs://{bucket}/{key}"
+    print(f"Uploading {target} ({path.stat().st_size} bytes)")
+    start = time.monotonic()
+    trace_scheduled = False
+    try:
+        faulthandler.dump_traceback_later(60)
+        trace_scheduled = True
+    except (AttributeError, OSError, RuntimeError, ValueError) as error:
+        # Captured stderr may not have a file descriptor. Keep the upload independent of diagnostics.
+        print(f"Skipping slow upload traceback ({type(error).__name__})")
+    try:
+        response = client.putFile(bucket, key, str(path), headers=headers)
+        if not 200 <= response.status < 300:
+            raise RuntimeError(
+                f"OBS upload failed: HTTP {response.status}, {response.errorCode}, request {response.requestId}"
+            )
+    except Exception as error:
+        print(f"Failed {target} after {time.monotonic() - start:.2f}s ({type(error).__name__})")
+        raise
+    finally:
+        if trace_scheduled:
+            faulthandler.cancel_dump_traceback_later()
+    print(f"Uploaded {target} in {time.monotonic() - start:.2f}s (request {response.requestId})")
 
 
 def upload(reports):
@@ -106,6 +125,11 @@ def upload(reports):
         raise ValueError("Wheel does not match a successful Nightly report")
     stage_bucket, stage_prefix = _target("STAGING")
     bucket, prefix = _target("NIGHTLY")
+    print(f"Verified {wheel.name} SHA256={sha256}")
+    print(
+        f"OBS runner={os.environ.get('CI_OBS_RUNNER') or 'unknown'} "
+        f"staging_region={os.environ['STAGING_REGION']} nightly_region={os.environ['NIGHTLY_REGION']}"
+    )
 
     with _client("STAGING") as staging, _client("NIGHTLY") as packages:
         _put(staging, stage_bucket, stage_prefix + wheel.name, wheel, digest)

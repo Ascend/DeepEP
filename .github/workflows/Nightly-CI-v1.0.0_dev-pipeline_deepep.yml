@@ -11,6 +11,9 @@ on:
         description: Use the CANN 9.3.0 x86_64 daily toolkit and Ascend 950 ops instead of the image SDK
         type: boolean
         default: false
+      retry_run_id:
+        description: Retry OBS only, skipping A5. Enter the original Nightly run ID or ID/attempt (default attempt 1)
+        type: string
 
 permissions:
   contents: read
@@ -46,6 +49,7 @@ jobs:
 
   a5:
     needs: prepare
+    if: ${{ !inputs.retry_run_id }}
     permissions:
       actions: read
       contents: read
@@ -123,21 +127,33 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
+      - name: Check the original Nightly upload
+        if: inputs.retry_run_id
+        id: retry
+        uses: actions/github-script@v8
+        with:
+          script: |
+            return await require('./ci/github.cjs').nightlyRetry({ github, context, core, env: process.env });
       - uses: actions/download-artifact@v6
         id: reports
         continue-on-error: true
         with:
-          name: deepep-${{ github.run_id }}-${{ github.run_attempt }}-default-${{ needs.a5.outputs.build }}
+          github-token: ${{ inputs.retry_run_id && github.token || '' }}
+          run-id: ${{ steps.retry.outputs.run_id || github.run_id }}
+          pattern: ${{ steps.retry.outputs.pattern || format('deepep-{0}-{1}-default-{2}', github.run_id, github.run_attempt, needs.a5.outputs.build) }}
           path: reports
       - name: Validate results
+        id: validate
         uses: actions/github-script@v8
         env:
           CI_A5_RESULT: ${{ needs.a5.result }}
           CI_DOWNLOAD_RESULT: ${{ steps.reports.outcome }}
+          CI_RETRY: ${{ steps.retry.outputs.result }}
         with:
           script: |
             await require('./ci/github.cjs').finalizeDaily({ core, env: process.env });
       - name: Archive the verified wheel
+        if: ${{ !inputs.retry_run_id }}
         uses: actions/upload-artifact@v6
         with:
           name: ascend-deepep-wheel-${{ github.run_id }}-${{ github.run_attempt }}
@@ -148,8 +164,9 @@ jobs:
         id: obs
         if: >-
           github.repository == 'Ascend/DeepEP' &&
-          (github.event_name == 'schedule' || inputs.daily_cann)
+          (github.event_name == 'schedule' || inputs.daily_cann || inputs.retry_run_id)
         env:
+          RETRY_RUN_ID: ${{ inputs.retry_run_id }}
           STAGING_AK: ${{ secrets.CI_ARTIFACTS_STAGING_AK != '' }}
           STAGING_SK: ${{ secrets.CI_ARTIFACTS_STAGING_SK != '' }}
           NIGHTLY_AK: ${{ secrets.CI_ARTIFACTS_PACKAGES_AK != '' }}
@@ -157,6 +174,10 @@ jobs:
         run: |
           case "$STAGING_AK:$STAGING_SK:$NIGHTLY_AK:$NIGHTLY_SK" in
             false:false:false:false)
+              if [[ -n "$RETRY_RUN_ID" ]]; then
+                echo "::error::OBS credentials are required for a retry." >&2
+                exit 1
+              fi
               echo "::notice::OBS credentials are not configured. The wheel is available in GitHub Actions."
               exit 0 ;;
             true:true:true:true) ;;
@@ -166,6 +187,10 @@ jobs:
           if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
             head=$(git ls-remote --exit-code origin "$GITHUB_REF")
             if [[ "${head%%[[:space:]]*}" != "$GITHUB_SHA" ]]; then
+              if [[ -n "$RETRY_RUN_ID" ]]; then
+                echo "::error::Start a new run on the latest default branch with the same retry_run_id." >&2
+                exit 1
+              fi
               echo "::notice::The default branch has advanced. Keeping this rerun in GitHub Actions only."
               exit 0
             fi
@@ -176,6 +201,7 @@ jobs:
       - name: Upload the verified wheel to staging and nightly
         if: steps.obs.outputs.enabled == 'true'
         env:
+          CI_OBS_RUNNER: ${{ steps.validate.outputs.runner_location }}
           STAGING_AK: ${{ secrets.CI_ARTIFACTS_STAGING_AK }}
           STAGING_SK: ${{ secrets.CI_ARTIFACTS_STAGING_SK }}
           STAGING_REGION: ${{ vars.CI_ARTIFACTS_STAGING_REGION || 'cn-southwest-2' }}
@@ -184,4 +210,4 @@ jobs:
           NIGHTLY_SK: ${{ secrets.CI_ARTIFACTS_PACKAGES_SK }}
           NIGHTLY_REGION: ${{ vars.NIGHTLY_OBS_REGION || 'cn-north-4' }}
           NIGHTLY_DEST: ${{ vars.NIGHTLY_OBS_DEST || 'obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/ascend-deepep/' }}
-        run: '"$RUNNER_TEMP/obs/bin/python" -I ci/publish_wheel.py'
+        run: '"$RUNNER_TEMP/obs/bin/python" -I -u ci/publish_wheel.py'
