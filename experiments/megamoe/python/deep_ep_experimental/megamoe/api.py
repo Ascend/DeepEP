@@ -112,9 +112,11 @@ class SymmBuffer:
     A8W4 and A4W4 use the LL pre-quant route-weight path by default when
     num_max_tokens_per_rank <= 1024. Pass route_weight_before_quant=False to
     use the LL post-GMM2 route-weight path in that range.
-    Set variable_token_counts=True when ranks in one collective use different
-    local batch sizes. The selected MTE or LL protocol handles actual rows without
-    padding. Equal-size calls keep their original fixed-count or panel fast path.
+    Set variable_token_counts=False to force the fixed-count protocol. If omitted,
+    W4 low-latency/optimized plans with capacity up to 1152 enable the variable
+    protocol by default. The selected MTE or LL protocol handles actual rows
+    without padding. Set variable_token_counts=True explicitly when a larger
+    capacity must accept different local batch sizes.
     Shared experts never use route weights.
     Differentiable BF16 forwards retain independent states for their backwards.
     """
@@ -158,7 +160,7 @@ class SymmBuffer:
         debug_collectives: bool = False,
         save_dispatched_x: bool = True,
         route_weight_before_quant: bool | None = None,
-        variable_token_counts: bool = False,
+        variable_token_counts: bool | None = None,
     ):
         import torch
         import torch.distributed as dist
@@ -196,6 +198,12 @@ class SymmBuffer:
                 )
             elif type(route_weight_before_quant) is not bool:
                 raise TypeError("route_weight_before_quant must be bool or None")
+            if variable_token_counts is None:
+                variable_token_counts = (
+                    mma_type in ("fp8xfp4", "fp4xfp4") and num_max_tokens_per_rank <= 1152
+                )
+            elif type(variable_token_counts) is not bool:
+                raise TypeError("variable_token_counts must be bool or None")
             shape = (
                 size, num_experts, num_max_tokens_per_rank, num_topk, hidden,
                 intermediate_hidden, mma_type, num_shared_experts,

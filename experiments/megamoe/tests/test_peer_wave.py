@@ -288,9 +288,58 @@ def test_variable_token_counts_accepts_w4_wave(backend, mma, shared):
         buf.destroy()
 
 
+@pytest.mark.parametrize("explicit,expected", [(None, True), (False, False), (True, True)])
+def test_variable_token_counts_w4_default_at_1152(backend, explicit, expected):
+    """W4 optimized plans default to ragged protocol through capacity 1152."""
+    backend.ext.ll_device_supported = lambda: False
+    backend.ext.buffer_size = lambda *args, **kwargs: 2 << 20
+    backend.ext.Plan = lambda example, *args, **kwargs: SimpleNamespace(bs=example.shape[0], **kwargs)
+    kwargs = {} if explicit is None else {"variable_token_counts": explicit}
+    buf = api.SymmBuffer(
+        backend.buffer.group,
+        128,
+        1152,
+        16,
+        3584,
+        3072,
+        0,
+        "fp8xfp4",
+        ranks_per_node=2,
+        **kwargs,
+    )
+    try:
+        assert buf.variable_token_counts is expected
+        assert buf._session_backend == "mte"
+    finally:
+        buf.destroy()
+
+
+def test_variable_token_counts_default_stays_off_for_w8(backend):
+    backend.ext.ll_device_supported = lambda: False
+    backend.ext.buffer_size = lambda *args, **kwargs: 2 << 20
+    buf = api.SymmBuffer(
+        backend.buffer.group,
+        128,
+        1152,
+        16,
+        3584,
+        3072,
+        0,
+        "fp8xfp8",
+        ranks_per_node=2,
+        route_weight_before_quant=False,
+    )
+    try:
+        assert buf.variable_token_counts is False
+    finally:
+        buf.destroy()
+
+
 def test_mte_keeps_legacy_hidden_alignment_for_post_weighting(backend):
     group = backend.buffer.group
-    buf = api.SymmBuffer(group, 128, 32, 16, 1152, 3072, route_weight_before_quant=False)
+    buf = api.SymmBuffer(
+        group, 128, 32, 16, 1152, 3072, route_weight_before_quant=False, variable_token_counts=False
+    )
     buf.destroy()
     with pytest.raises(ValueError, match="H aligned to 256"):
         api.SymmBuffer(group, 128, 32, 16, 1152, 3072, route_weight_before_quant=True)
