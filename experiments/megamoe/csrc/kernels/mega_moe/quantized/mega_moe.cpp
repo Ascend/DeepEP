@@ -16,7 +16,8 @@
 #include <string>
 #include <type_traits>
 #if defined(__NPU_DEVICE__)
-#include "mega_moe_wave_mx.hpp"
+#include "mega_moe_wave_a4w4.hpp"
+#include "mega_moe_wave_a8w8.hpp"
 #include "mega_moe_wave_a8w4.hpp"
 #endif
 
@@ -58,7 +59,7 @@ __schedmode__(1) __global__
     }
     const auto traceBuffer = RoutedOnly ? nullptr : timer;
     if constexpr (IsA4W4) {
-        MegaMoeOptimizedImpl::MegaMoeMxWave<MegaMoeOptimizedImpl::E2M1_QUANT, Preweight> op;
+        MegaMoeOptimizedImpl::MegaMoeA4W4Wave<Preweight> op;
         op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
                 shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
                 workspace, &tiling, nullptr, shared_x, shared_sf, traceBuffer);
@@ -72,7 +73,8 @@ __schedmode__(1) __global__
         op.SetComputeReplay(!RoutedOnly && compute_replay);
         op.Process();
     } else {
-        MegaMoeOptimizedImpl::MegaMoeMxWave<kDispatchE4M3> op;
+        MegaMoeOptimizedImpl::MegaMoeA8W8Wave<bfloat16_t, bfloat16_t, float, fp8_e4m3fn_t,
+                                              kDispatchE4M3> op;
         op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
                 shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
                 workspace, &tiling, nullptr);

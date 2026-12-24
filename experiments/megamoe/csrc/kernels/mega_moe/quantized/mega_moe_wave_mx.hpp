@@ -20,6 +20,8 @@
 #include "common/mega_moe_workspace.hpp"
 #include "common/mega_moe_utils.hpp"
 #include "common/mega_moe_exception_dump_policy.hpp"
+#include "common/mega_moe_a4w4_completion.hpp"
+#include "common/mega_moe_a4w4_policy.hpp"
 #include "epilogue/block_epilogue_activation_mx_quant.hpp"
 #include "stage/mega_moe_token_quant.hpp"
 #include "stage/mega_moe_send_mask.hpp"
@@ -42,6 +44,7 @@ template <int32_t QuantMode, bool Preweight = false>
 class MegaMoeMxWave {
     static_assert(QuantMode == E2M1_QUANT || QuantMode == MXFP8_E4M3_COMM_QUANT || QuantMode == E5M2_QUANT);
     static constexpr bool A4W4 = QuantMode == E2M1_QUANT;
+    using A4W4Policy = MegaMoeA4W4Policy;
     static_assert(!Preweight || A4W4, "Only routed FP4 supports preweighting in MX Wave");
     using SharedType = std::conditional_t<QuantMode == E5M2_QUANT, fp8_e5m2_t, fp8_e4m3fn_t>;
     using QuantOutType = std::conditional_t<A4W4, fp4x2_e2m1_t, SharedType>;
@@ -136,11 +139,11 @@ private:
     bool rowCombine_ = false;
     bool splitRows_ = false;
 
-    enum A4Option : uint32_t { ASYNC_DOWN = 1, WHOLE_ROWS = 2, OVERLAP_SHARED = 4, SPLIT_ROWS = 8 };
+    using A4Option = A4W4Policy::Option;
 
     __aicore__ inline bool Enabled(A4Option option) const
     {
-        return A4W4 && (params_.tilingData->a4Schedule & option);
+        return A4W4Policy::Enabled(A4W4, params_.tilingData->a4Schedule, option);
     }
 
     /*
@@ -254,13 +257,13 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::Init(
     if constexpr (A4W4) {
         params_.workspaceInfo.sharedExpertInputDataPtr = sharedX;
         params_.workspaceInfo.sharedExpertInputScalePtr = sharedScales;
-        rowCombine_ = (tilingData->a4Schedule & WHOLE_ROWS) != 0;
+        rowCombine_ = (tilingData->a4Schedule & A4W4Policy::WHOLE_ROWS) != 0;
         // Tile Combine uses UB [64,192) KiB. Only the compact row ring
         // releases enough space for the upper half of the GMM1 tile.
         constexpr uint32_t ringBudget = MegaMoeImpl::GmmKernel::FP4_PAIR_UB - WAVE_COMBINE_UB_BASE;
         const uint32_t stride =
             Ops::Base::CeilAlign(static_cast<uint32_t>(k_ * sizeof(bfloat16_t)), static_cast<uint32_t>(ALIGN_32));
-        splitRows_ = rowCombine_ && (tilingData->a4Schedule & SPLIT_ROWS) &&
+        splitRows_ = rowCombine_ && (tilingData->a4Schedule & A4W4Policy::SPLIT_ROWS) &&
                      Aiv1AsyncEvents::CombineSlots * stride <= ringBudget;
         static_assert(MegaMoeImpl::GmmKernel::FP4_PAIR_ROWS == L1_TILE_M_128);
         static_assert(MegaMoeImpl::GmmKernel::FP4_PAIR_UB +
@@ -730,7 +733,7 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessGmm2Wave(
                 gmm2Cursor.tokenIndexInExpert, &params_);
             if constexpr (g_coreType == AIC) {
                 if (gmm2AddrInfo.a4TileEvents) {
-                    A4Gmm2Completion::Publish(gmm2TileSequence++);
+                    MegaMoeA4W4Gmm2Completion::Publish(gmm2TileSequence++);
                 } else {
                     AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
                     AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
@@ -738,7 +741,7 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessGmm2Wave(
                 }
             } else if (GetSubBlockIdx() == 1U) {
                 if (gmm2AddrInfo.a4TileEvents && contributes) {
-                    A4Gmm2Completion::Consume(gmm2TileSequence++);
+                    MegaMoeA4W4Gmm2Completion::Consume(gmm2TileSequence++);
                     NotifyTokenCombineSliceReady<true>(params_, gmm2Cursor.expertIdx, gmm2Cursor.tokenIndexInExpert);
                 }
                 RunTokenCombineSlice(commonConfig_, waveCombineJob_, params_, gmm2ExpertContext,
@@ -774,7 +777,7 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessMoeExpertStag
         reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.expertRevTokenNumsPtr));
     DispatchBuffInit();
     if constexpr (A4W4) {
-        if (Enabled(ASYNC_DOWN)) A4Gmm2Completion::Init();
+        if (Enabled(A4W4Policy::ASYNC_DOWN)) MegaMoeA4W4Gmm2Completion::Init();
         if constexpr (g_coreType == AIV) {
             if (rowCombine_ && GetSubBlockIdx() == 1U) {
                 combineBuffers_ =
@@ -795,7 +798,7 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessMoeExpertStag
     gmm1AddrInfo.timer = timer_.Enabled() ? &timer_ : nullptr;
     gmm2AddrInfo.timer = gmm1AddrInfo.timer;
     gmm1AddrInfo.a4SplitRows = gmm2AddrInfo.a4SplitRows = splitRows_;
-    gmm2AddrInfo.a4TileEvents = Enabled(ASYNC_DOWN);
+    gmm2AddrInfo.a4TileEvents = Enabled(A4W4Policy::ASYNC_DOWN);
     ExpertContext gmm1ExpertContext = CreateExpertContext(commonConfig_);
     ExpertContext gmm2ExpertContext = CreateExpertContext(commonConfig_);
     int32_t vecSetSyncCom = 0;
@@ -854,7 +857,7 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessMoeExpertStag
     EndSync<false>(vecSetSyncCom, gmm1PingPongIdx_);
     if constexpr (A4W4 && g_coreType == AIC) {
         if (vecSetSyncCom == 2) WaitForVector(GmmKernel::FP4_AIV1);
-        if (Enabled(ASYNC_DOWN)) A4Gmm2Completion::Drain();
+        if (Enabled(A4W4Policy::ASYNC_DOWN)) MegaMoeA4W4Gmm2Completion::Drain();
     }
     if constexpr (A4W4 && g_coreType == AIV) {
         if (rowCombine_ && GetSubBlockIdx() == 1U) {
@@ -868,7 +871,7 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessMoeExpertStag
 template <int32_t QuantMode, bool Preweight>
 __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessGmmPipeline()
 {
-    const bool overlap = Enabled(OVERLAP_SHARED) && sharedExpertNum_ != 0U &&
+    const bool overlap = Enabled(A4W4Policy::OVERLAP_SHARED) && sharedExpertNum_ != 0U &&
                          params_.workspaceInfo.flagSharedActivationDonePtr != nullptr;
     if (overlap) {
         // The MTE count table uses a world handshake. Complete it before
