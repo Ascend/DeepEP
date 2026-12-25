@@ -98,7 +98,7 @@ A8W4 和 A4W4 在构造 `SymmBuffer` 时用 `route_weight_before_quant` 选择�
 | `False` | SwiGLU → 量化 → GMM2 → 乘权 → 归并 | 符合下节条件时可使用 LL |
 | `True` | SwiGLU → 乘权 → 量化 → GMM2 → 归并 | 符合下节条件时可使用 LL |
 
-benchmark、CPU Golden 和级联验证应指定相同的 `--route-weight-before-quant` 或 `--no-route-weight-before-quant`。省略参数时沿用配置，`deepll-a8w4` 和 `deepll-a4w4` 预设默认前乘。`SymmBuffer.mixed_ll` 的 W4 路径沿用前乘。
+benchmark、CPU Golden 和级联验证应指定相同的 `--route-weight-before-quant` 或 `--no-route-weight-before-quant`。省略参数时沿用配置，`deepll-a8w4` 和 `deepll-a4w4` 预设默认前乘。`SymmBuffer.mixed_ll` 的 W4 路径默认前乘，设 `route_weight_before_quant=False` 可切换到 GMM2 后乘权。
 
 A8W4 后乘权时，LL 和普通 MTE 对中间激活使用不同的 FP8 缩放规则。CPU Golden 命令在两条路径均可能执行时分别生成参考结果，benchmark 根据预热后实际启动的路径读取缓存。仅验证其中一条时，可在生成参考结果时使用 `--panel`（LL）或 `--no-panel`（普通路径）。升级后请重新生成缓存。
 
@@ -121,7 +121,28 @@ A8W4 后乘权时，LL 和普通 MTE 对中间激活使用不同的 FP8 缩放�
 
 为避免不同卡读写不同的路由格式，`SymmBuffer.prepare(B)` 在原有的集体检查中收集本轮各卡的实际 BS。最大 BS 不超过 64 时 LL 把首条路由和计数合并发布，超过 64 时分开发布。容量不超过 1024 且各卡 BS 不同时，接收上界向上取到最接近的 2 的幂，并限制在容量内，让相近的最大 BS 复用执行计划。各卡只处理真实行数。等长时使用本地 BS。报告中的 `max_bs` 是协商得到的实际最大值，`protocol_bs` 是执行计划使用的上界。
 
-从未执行 `prepare` 的变长 buffer 始终使用共享容量。开始集体准备后，只要任一卡的 BS 改变，所有 rank 都应在下一次前向前同序调用 `prepare`，包括本地 BS 未变的 rank。单卡检查无法发现其他卡的 BS 已改变。混合精度视图按约定在各卡使用相同 BS，可轮换已准备的尺寸。
+从未执行 `prepare` 的单精度变长 buffer 始终使用共享容量。开始集体准备后，只要任一卡的 BS 改变，所有 rank 都应在下一次前向前同序调用 `prepare`，包括本地 BS 未变的 rank。单卡检查无法发现其他卡的 BS 已改变。
+
+**在同一会话交替执行 A4W4 和 A8W4**
+
+两种精度共用通信会话和工作流，各自保留输入、工作区和执行计划。只用 W4 时可通过 `modes` 省去 A8W8 的分配。各卡须选择相同的精度集合，并按相同顺序调用前向。
+
+```python
+owner = SymmBuffer.mixed_ll(
+    group, num_experts=384, num_max_tokens_per_rank=2249, num_topk=6,
+    hidden=5120, intermediate_hidden=2304, num_shared_experts=1,
+    modes=("a4w4", "a8w4"), variable_token_counts=True, route_weight_before_quant=False,
+)
+try:
+    owner.prepare(local_bs)
+    # 分别填写 owner.a4w4 和 owner.a8w4 的输入，再调用各自的前向。
+finally:
+    owner.destroy()
+```
+
+- 首次变长前向前及任一卡 BS 改变时，所有卡调用 `owner.prepare(local_bs)`。各卡一次协商两种精度的接收上界，全部准备成功后一起切换计划。BS 不变时可直接交替前向。容量不超过 1024 时默认支持变长，更大容量须显式开启。
+- 所有 LL 视图已预热，且仅改变 BS 或路由值时，可用 `owner.prepare(local_bs, reuse_ll=True)` 复用各卡已确认的 LL 选择。更换输入存储、权重布局或融合操作时，使用默认值重新预热。
+- 省略 `modes` 时仍创建 A8W4、A4W4 和 A8W8。未选择的视图为 `None`。A8W8 只支持等长，变长后需在所有卡以相同 BS 调用 `owner.prepare` 才能恢复使用。等长时仍可轮换已准备的等长尺寸。
 
 仅更改 BS 或路由值时，普通变长 W4 buffer 可使用 `prepare(B, reuse_ll=True)`。只有所有 rank 都请求复用且此前均已选中 LL 才跳过下一次 LL 能力确认。更换输入存储、权重布局或融合操作时使用默认的 `prepare(B)` 并重新预热。原地更新权重仍须按上文调用 `invalidate_ll_weights()`。
 

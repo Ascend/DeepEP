@@ -448,6 +448,145 @@ def test_mixed_views_share_main_mte_runtime_without_ll(backend):
         owner.destroy()
 
 
+@pytest.fixture
+def mixed(backend):
+    backend.ext.ll_device_supported = lambda: False
+    backend.ext.buffer_size = lambda *args, **kwargs: 2 << 20
+
+    def create(capacity=1024, **kwargs):
+        return api.SymmBuffer.mixed_ll(backend.buffer.group, 4, capacity, 2, 1024, 384, **kwargs)
+
+    return create
+
+
+@pytest.mark.parametrize("capacity,remote,bound", [(1024, 64, 64), (1024, 65, 128), (2249, 2049, 2049)])
+@pytest.mark.parametrize("pre", [True, False])
+def test_mixed_w4_prepare_once(backend, mixed, capacity, remote, bound, pre):
+    owner = mixed(capacity, modes=("a4w4", "a8w4"), variable_token_counts=True, route_weight_before_quant=pre)
+    calls = []
+    native = backend.ext.Plan
+
+    def plan(*args, **kwargs):
+        assert args[13:15] == (pre, True)
+        return native(*args, **kwargs)
+
+    def gather(out, value, **kwargs):
+        calls.append(value)
+        out[:] = [value, (None, remote, value[2]) if len(value) == 3 else value]
+
+    backend.ext.Plan = plan
+    backend.dist.all_gather_object = gather
+    try:
+        assert owner.a8w8 is None and owner.symmetric_buffer_bytes == 4 << 20
+        assert owner.prepare(63) is owner
+        assert len(calls) == 2
+        for view in (owner.a4w4, owner.a8w4):
+            assert view._plan.bs == 63 and view._plan.plan_kwargs["protocol_bs"] == bound
+            assert view._plan.plan_kwargs["all_equal"] is False
+            assert view._prepared_protocol.max_bs == remote
+            with pytest.raises(ValueError, match="Local BS changed"):
+                view._prepare(64)
+            with pytest.raises(ValueError, match="owner.prepare"):
+                view.prepare(64)
+        old = [v._plan for v in owner._layers]
+        owner.prepare(63)
+        assert [v._plan for v in owner._layers] == old
+        assert old[0].workspace_tensor is not old[1].workspace_tensor
+    finally:
+        owner.destroy()
+
+
+def test_mixed_equal_ragged_equal_and_failed_prepare(backend, mixed):
+    owner = mixed()
+    peer = 32
+    failure = None
+
+    def gather(out, value, **kwargs):
+        out[:] = [value, (None, peer, False) if len(value) == 3 else (failure, None)]
+
+    backend.dist.all_gather_object = gather
+    try:
+        owner.prepare(32)
+        original = [v._plan for v in owner._layers]
+        peer = 65
+        failure = "plan creation failed"
+        with pytest.raises(ValueError, match="rank=1: plan creation failed"):
+            owner.prepare(32)
+        assert [v._plan for v in owner._layers] == original
+        assert all(v._prepared_protocol is None for v in owner._layers)
+        failure = None
+        owner.prepare(32)
+        for v in (owner.a8w4, owner.a4w4):
+            assert v._plan.plan_kwargs["protocol_bs"] == 128
+        assert owner.a8w8._plan is original[2]
+        with pytest.raises(ValueError, match="requires equal BS"):
+            owner.a8w8._prepare(32)
+        with pytest.raises(ValueError, match="rank=0"):
+            owner.prepare(0)
+        peer = 32
+        owner.prepare(32)
+        assert [v._plan for v in owner._layers] == original
+        peer = 64
+        owner.prepare(64)
+        for v, plan in zip(owner._layers, original):
+            v._prepare(32)
+            assert v._plan is plan
+    finally:
+        owner.destroy()
+
+
+@pytest.mark.parametrize("modes", [(), "a8w4", ("a8w4", "a8w4"), ("unknown",)])
+def test_mixed_invalid_modes(mixed, modes):
+    with pytest.raises(ValueError, match="modes"):
+        mixed(modes=modes)
+
+
+def test_mixed_reuse_requires_every_ll_view_and_rank(backend, mixed):
+    owner = mixed(modes=("a8w4", "a4w4"))
+    remote_ready = True
+
+    def gather(out, value, **kwargs):
+        out[:] = [value, (None, 33, remote_ready) if len(value) == 3 else value]
+
+    backend.dist.all_gather_object = gather
+    try:
+        for view in owner._layers:
+            view._use_ll, view._ll_channels = True, 1
+        for local, remote_ready in ((True, True), (False, True), (True, False)):
+            owner.a8w4._agreed_ll = True
+            owner.a4w4._agreed_ll = local
+            owner.prepare(32, reuse_ll=True)
+            expected = True if local and remote_ready else None
+            assert all(v._agreed_ll is expected for v in owner._layers)
+    finally:
+        owner.destroy()
+
+
+def test_mixed_fixed_rejects_different_counts(backend, mixed):
+    owner = mixed(variable_token_counts=False)
+    try:
+        owner.prepare(32)
+
+        def disagree(out, value, **kwargs):
+            out[:] = [value, (None, 33)]
+
+        backend.dist.all_gather_object = disagree
+        with pytest.raises(ValueError, match="ranks disagree"):
+            owner.prepare(32)
+        assert all(v._plan.bs == 32 and not v.variable_token_counts for v in owner._layers)
+    finally:
+        owner.destroy()
+
+
+def test_mixed_modes_must_agree_before_partition(backend, mixed):
+    def disagree(out, value, **kwargs):
+        out[:] = [value, (None, ("a4w4",))]
+
+    backend.dist.all_gather_object = disagree
+    with pytest.raises(ValueError, match="mixed modes: ranks disagree"):
+        mixed(modes=("a8w4",))
+
+
 def test_ll_and_wave_use_independent_protocol_state(backend):
     buf = backend.buffer
     buf._fallback_bytes = 3 << 20

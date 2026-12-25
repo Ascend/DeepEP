@@ -146,12 +146,17 @@ class SymmBuffer:
         *,
         ranks_per_node=None,
         timeout=120,
+        variable_token_counts: bool | None = None,
+        route_weight_before_quant: bool = True,
+        modes: tuple[str, ...] = ("a8w4", "a4w4", "a8w8"),
     ):
         """Share one MTE session across .a4w4/.a8w4 (S0/S1) and .a8w8 (S0).
 
-        All ranks must prepare and submit the same modes and sizes in the same
-        order. Use the matching public forward with each view. Call destroy()
-        on the owner after all three views have finished.
+        Only selected views are allocated. The other attributes are None.
+        Weighting and variable counts apply to W4 only. Counts may vary by default
+        up to capacity 1024. Call owner.prepare(local_bs) on every rank when
+        any count changes. A8W8 requires an equal-size prepare. Submit modes
+        in the same order on all ranks and destroy the owner when finished.
         """
         from .mixed_ll import MixedLL
 
@@ -167,6 +172,9 @@ class SymmBuffer:
             num_shared_experts,
             ranks_per_node,
             timeout,
+            variable_token_counts,
+            route_weight_before_quant,
+            modes,
         )
 
     def __init__(
@@ -763,8 +771,10 @@ class SymmBuffer:
         protocol = None
         if not collective:
             prepared = self._prepared_protocol
-        if self._ll_view and self.variable_token_counts:
-            # MixedLL requires equal sizes and allows cycling prewarmed views.
+        if self._ll_view and prepared is not None and self.mma_type == "fp8xfp8":
+            raise ValueError("Mixed A8W8 requires equal BS. Call owner.prepare on all ranks with the same BS")
+        if self._ll_view and self.variable_token_counts and prepared is None:
+            # Equal-size mixed sessions can cycle prewarmed sizes.
             protocol = (bs, True)
         elif prepared is not None and call_backend == "mte":
             if bs != prepared.local_bs:
@@ -933,6 +943,24 @@ class SymmBuffer:
         equal = min(sizes) == maximum
         return maximum, equal, all(value[2] for value in peers)
 
+    def _negotiate_protocol(self, error, bs, reuse_ll=False):
+        maximum, equal, keep_ll = self._prepare_gather(error, bs, reuse_ll)
+        bound = maximum
+        if not equal and self.num_max_tokens_per_rank <= 1024:
+            # A power-of-two receive bound preserves the LL (64) and
+            # Wave (256) cutoffs. The actual token rows are untouched.
+            bound = min(self.num_max_tokens_per_rank, 1 << (maximum - 1).bit_length())
+        return _PreparedProtocol(bs, bound, equal, maximum), keep_ll
+
+    def _commit_prepared(self, candidate, prepared, keep_ll=False):
+        if candidate is not None:
+            if self._plan is not None:
+                self._plan.disable_compute_replay()
+            self._plan, self._plan_bs, self._plan_key = candidate
+        self._prepared_protocol = prepared
+        if not keep_ll:
+            self._agreed_ll = None
+
     def prepare(self, bs: int, *, reuse_ll: bool = False) -> SymmBuffer:
         """Prepare collectively before timing and whenever any rank changes BS.
 
@@ -954,13 +982,7 @@ class SymmBuffer:
             keep_ll = False
             if self.variable_token_counts and not self._ll_view and self.mma_type in ("fp8xfp4", "fp4xfp4"):
                 # One collective reports failures and agrees the protocol bound.
-                maximum, equal, keep_ll = self._prepare_gather(error, bs, reuse_ll)
-                bound = maximum
-                if not equal and self.num_max_tokens_per_rank <= 1024:
-                    # A power-of-two receive bound preserves the LL (64) and
-                    # Wave (256) cutoffs. The actual token rows are untouched.
-                    bound = min(self.num_max_tokens_per_rank, 1 << (maximum - 1).bit_length())
-                prepared = _PreparedProtocol(bs, bound, equal, maximum)
+                prepared, keep_ll = self._negotiate_protocol(error, bs, reuse_ll)
             else:
                 collective_check(self.group, "prepare", error, signature)
             candidate = None
@@ -977,13 +999,7 @@ class SymmBuffer:
                 error = str(failure)
             stage = "prepare complete" if self.variable_token_counts else f"prepare BS={bs}"
             collective_check(self.group, stage, error)
-            if candidate is not None:
-                if self._plan is not None:
-                    self._plan.disable_compute_replay()
-                self._plan, self._plan_bs, self._plan_key = candidate
-            self._prepared_protocol = prepared
-            if not keep_ll:
-                self._agreed_ll = None
+            self._commit_prepared(candidate, prepared, keep_ll)
         return self
 
     @staticmethod
