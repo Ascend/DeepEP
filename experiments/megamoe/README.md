@@ -285,6 +285,9 @@ python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --
 | `--routing balanced\|random\|skewed` | 默认 balanced；random/skewed 用于精度压力测试 |
 | `--no-timer` | 关闭打点和解析；默认自动保存、解析主节点 rank0～7 |
 | `--no-parse-timer` | 跳过自动流水解析，保留原始 timer 和耗时拆分 |
+| `--clock-align 1` | 每轮校准设备时钟并定时放行，默认 0 |
+| `--clock-align-lead-us N` | 从最后一次校准采样到放行的预留时间，默认 200000 µs，范围 1～1000000 |
+| `--flush-l2` | 在每个正式样本前调用 `aclrtDeviceL2CacheFlush`，默认关闭 |
 | `--ep-size 32\|64\|128` | 默认64；分别为4/8/16台八卡机器 |
 | `--hosts-file 路径 / --master-ip IP` | 必填机器列表 JSON / 覆盖列表内的主节点 |
 | `--master-port / --shmem-port` | 默认29654 / 26733，必须不同且未占用 |
@@ -308,6 +311,27 @@ python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --
 # EP128：将 HOSTS_FILE 改为包含16个节点的配置。
 python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --ep-size 128
 ```
+
+#### 逐轮对齐与冷缓存测试
+
+批量启动器和 `deep_ep_experimental.megamoe.benchmark` 支持相同的两个独立开关。默认保留一批前置 Exp 和连续执行。
+开启任一开关后，跳过前置 Exp 和它的临时张量。预热和精度校验保持原样。正式 profiler 轮次和独立 timer 批次逐轮使用相同设置，timer 仍只记录所选 rank 的最后一轮。
+
+```bash
+python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" \
+    --ep-size 64 --mode perf --input fp8 --bs-values 96 --clock-align 1 --flush-l2
+```
+
+同时开启时，先等上一轮完成，用 9 次 SHMEM 屏障间的 10 个设备时间戳估算各 rank 相对 rank 0 的时钟偏移。
+随后显式清当前设备 L2，通过 TCPStore 汇总返回码和时间戳，在各卡当前流上等待同一目标时刻，再执行 MegaMoE。
+只开 `--flush-l2` 时各 rank 汇总清理结果后直接发起计算。仅在支持该接口的独占物理设备上使用，例如 Ascend 950PR/950DT。
+接口不可用、清理失败、校准无效或有 rank 错过放行时间时，该次测试报错。若错过放行时间，可调大 `--clock-align-lead-us`。
+
+性能只统计 timer 关闭时的 MegaMoE kernel Duration。清缓存、校时、等待和前置 Exp 均在计时范围外。
+`profiling.json` 中 `rank_max_all_rounds` 对全部正式轮次逐轮取最慢 rank，再线性插值计算 P50/P95。
+原有 `mean_us` 仍为后半轮次逐轮最短耗时的均值。启用逐轮控制时，同目录的 `clock_profile.json` 和可选的 `clock_timer.json` 保存执行参数和轮次。
+启用校时后，`release_skew_bound_us` 表示考虑时钟偏移不确定度的放行时差上界，不代表算子实际起始时差。
+逐轮间隔会影响设备负载和频率，比较版本时请固定开关和预留时间，另用连续模式观察持续负载。
 
 #### 模型和共享专家配置
 

@@ -89,6 +89,10 @@ def benchmark_command(plan, run_dir, rank, bs):
         "--output-dir",
         str(run_dir / f"bs_{bs}"),
     ]
+    if plan.get("clock_align"):
+        command += ["--clock-align", "1", "--clock-align-lead-us", str(plan["clock_align_lead_us"])]
+    if plan.get("flush_l2"):
+        command.append("--flush-l2")
     if plan["mode"] == "accuracy":
         command += ["--check-tokens", "0", "--golden-dir", str(Path(plan["root"]) / "benchmark-golden")]
     if plan["timer"]:

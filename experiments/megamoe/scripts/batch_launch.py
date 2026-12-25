@@ -48,6 +48,9 @@ def parse_args(argv=None):
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
     parser.add_argument("--mode", choices=("perf", "accuracy"), default="perf")
     parser.add_argument("--no-timer", action="store_true", help="Disable timer collection and parsing")
+    parser.add_argument("--clock-align", type=int, choices=(0, 1), default=0, help="Gate each round by device clock")
+    parser.add_argument("--clock-align-lead-us", type=int, default=200000)
+    parser.add_argument("--flush-l2", action="store_true", help="Flush device L2 before every measured call")
     timer_parse = parser.add_mutually_exclusive_group()
     timer_parse.add_argument(
         "--parse-timer",
@@ -75,6 +78,10 @@ def parse_args(argv=None):
 
 
 def make_plan(args):
+    if not 0 < args.clock_align_lead_us <= 1_000_000:
+        raise ValueError("--clock-align-lead-us must be in [1, 1000000]")
+    if args.mode == "accuracy" and args.no_timer and (args.clock_align or args.flush_l2):
+        raise ValueError("Per-round controls require perf or timer collection")
     root = args.shared_code.resolve(strict=True)
     config_path = Path(args.config)
     if not config_path.is_file():
@@ -120,6 +127,9 @@ def make_plan(args):
         input=args.input,
         routing=args.routing,
         mode=args.mode,
+        clock_align=args.clock_align,
+        clock_align_lead_us=args.clock_align_lead_us,
+        flush_l2=args.flush_l2,
         timer=not args.no_timer,
         parse_timer=not args.no_timer and args.parse_timer is not False,
         wheel=wheel,
@@ -273,11 +283,20 @@ def summarize(run_dir, batches, world):
             or not math.isclose(report["rank_max_mean_us"], sum(max(row) for row in zip(*samples)) / rounds)
         ):
             raise ValueError(f"Incomplete/invalid performance rounds: {path}")
+        critical = report.get("rank_max_all_rounds")
+        extra = ""
+        if critical:
+            alignment = report["alignment"]
+            extra = (
+                f"rank-max-all-rounds P50={critical['p50_us']:.3f}us P95={critical['p95_us']:.3f}us "
+                f"clock_align={int(alignment.get('device_clock', False))} "
+                f"flush_l2={alignment.get('flush_l2', False)} "
+            )
         lines.append(
             f"[PERF] EP={world} BS={bs} MegaMoe E2E={mean:.3f}us "
             f"rank-max-mean={report['rank_max_mean_us']:.3f}us "
             f"rounds={rounds}/{recorded_rounds} (last ceil(iters/2)) "
-            f"kernel-Duration rank-min-mean timer=off"
+            f"kernel-Duration rank-min-mean timer=off {extra}".rstrip()
         )
         breakdown = run_dir / f"bs_{bs}/bs_{bs}/timer/timer_breakdown.txt"
         if breakdown.exists():

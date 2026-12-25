@@ -10,11 +10,15 @@
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_constants.hpp"
 
+namespace deepep::megamoe {
+void BindClock(pybind11::module_&);
+}
 namespace py = pybind11;
 
 PYBIND11_MODULE(_C, module)
 {
     module.attr("api_protocol") = 9;
+    deepep::megamoe::BindClock(module);
     module.attr("quantized_enabled") = true;
     module.attr("jit_enabled") = true;
     module.def("init_megamoe_jit", &deepep::megamoe::init_mega_moe_jit, py::arg("package_root"),
