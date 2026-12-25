@@ -406,20 +406,7 @@ struct DirectUrmaContext {
                 }
             }
 
-            CommMem region{};
-            region.type = COMM_MEM_TYPE_DEVICE;
-            region.addr = reinterpret_cast<void*>(symmetric_address);
-            region.size = symmetric_bytes;
-            for (uint32_t idx = 0U; idx < static_cast<uint32_t>(endpoints.size()); ++idx) {
-                auto& ep = endpoints[idx];
-                CheckHcomm(static_cast<int>(HcommEndpointCreate(&ep.descriptor, &ep.handle)), "HcommEndpointCreate");
-                const std::string memTag = "mm_du_w" + std::to_string(idx);
-                CheckHcomm(static_cast<int>(HcommMemReg(ep.handle, memTag.c_str(), &region, &ep.memory)),
-                           "HcommMemReg");
-                CheckHcomm(static_cast<int>(HcommEndpointGetListenPort(ep.handle, &ep.port)),
-                           "HcommEndpointGetListenPort");
-            }
-
+            RegisterEndpoints(symmetric_address, symmetric_bytes, "mm_du_w");
             const size_t kBootBytes = static_cast<size_t>(world) * sizeof(PeerTarget);
             if (kBootBytes > symmetric_bytes) {
                 throw std::runtime_error("DirectUrma: symmetric buffer too small for bootstrap");
@@ -468,116 +455,9 @@ struct DirectUrmaContext {
             aclrtDestroyStream(stream);
             stream = nullptr;
 
-            std::vector<uint32_t> peerRanks;
-            peerRanks.reserve(world - 1U);
-            for (uint32_t p = 0U; p < world; ++p) {
-                if (p != rank) peerRanks.push_back(p);
-            }
-            const uint32_t numPeers = static_cast<uint32_t>(peerRanks.size());
-            const uint32_t qpsPerPeer = hybridClosMesh ? 2U : 1U;
-            const uint32_t totalChannels = numPeers * qpsPerPeer;
-            channels.assign(totalChannels, 0U);
-            names.resize(totalChannels);
-            std::vector<HcommChannelDesc> descs(totalChannels);
-            CheckHcomm(static_cast<int>(HcommChannelDescInit(descs.data(), totalChannels)), "HcommChannelDescInit");
-            for (uint32_t q = 0U; q < qpsPerPeer; ++q) {
-                const std::string prefix = (q == 0U) ? "mm_du/" : ("mm_du_q" + std::to_string(q) + "/");
-                // On EP4 with CLOS enabled, QP0 uses 6-port CLOS (2/3 traffic) and QP1 uses FullMesh P2P (1/3 traffic).
-                const bool useMeshForQp = (q == 1U && hybridClosMesh);
-                for (uint32_t ps = 0U; ps < numPeers; ++ps) {
-                    const uint32_t chIdx = q * numPeers + ps;
-                    const uint32_t p = peerRanks[ps];
-                    auto& ep = endpoints[useMeshForQp ? peerMeshEndpointIdx[p] : peerEndpointIdx[p]];
-                    names[chIdx] = prefix + std::to_string(std::min(rank, p)) + "-" + std::to_string(std::max(rank, p));
-                    auto& d = descs[chIdx];
-                    d.remoteEndpoint = useMeshForQp ? remoteForMe[p].meshDescriptor : remoteForMe[p].descriptor;
-                    d.notifyNum = 3;
-                    d.memHandles = &ep.memory;
-                    d.memHandleNum = 1;
-                    d.role = rank < p ? HCOMM_SOCKET_ROLE_SERVER : HCOMM_SOCKET_ROLE_CLIENT;
-                    const uint32_t peerPort = useMeshForQp ? remoteForMe[p].meshPort : remoteForMe[p].port;
-                    d.port = rank < p ? ep.port : peerPort;
-                    d.channelName = names[chIdx].c_str();
-                }
-            }
-
-            if (endpoints.size() == 1U) {
-                CheckHcomm(static_cast<int>(HcommChannelCreate(endpoints[0].handle, COMM_ENGINE_AIV, descs.data(),
-                                                               totalChannels, channels.data())),
-                           "HcommChannelCreate");
-            } else {
-                for (uint32_t q = 0U; q < qpsPerPeer; ++q) {
-                    const bool useMeshForQp = (q == 1U && hybridClosMesh);
-                    for (uint32_t ps = 0U; ps < numPeers; ++ps) {
-                        const uint32_t chIdx = q * numPeers + ps;
-                        const uint32_t p = peerRanks[ps];
-                        auto& ep = endpoints[useMeshForQp ? peerMeshEndpointIdx[p] : peerEndpointIdx[p]];
-                        CheckHcomm(static_cast<int>(HcommChannelCreate(ep.handle, COMM_ENGINE_AIV, &descs[chIdx], 1U,
-                                                                       &channels[chIdx])),
-                                   "HcommChannelCreate");
-                    }
-                }
-            }
-
-            constexpr uint32_t kMaxReadyPolls = 60000U;
-            std::vector<int32_t> statuses(totalChannels, HCOMM_CHANNEL_STATUS_CONNECTING);
-            bool allChannelsReady = false;
-            for (uint32_t poll = 0U; poll < kMaxReadyPolls; ++poll) {
-                bool ready = true;
-                if (endpoints.size() == 1U) {
-                    const auto rc = HcommChannelGetStatus(channels.data(), totalChannels, statuses.data());
-                    if (rc == 0) {
-                        for (int32_t s : statuses) {
-                            if (s >= HCOMM_CHANNEL_STATUS_FAILED_INTERNAL) {
-                                throw std::runtime_error("DirectUrma HcommChannelGetStatus failed: status=" +
-                                                         std::to_string(s));
-                            }
-                            ready &= (s == HCOMM_CHANNEL_STATUS_READY);
-                        }
-                    } else if (rc == HCCL_E_AGAIN) {
-                        ready = false;
-                    } else {
-                        CheckHcomm(static_cast<int>(rc), "HcommChannelGetStatus");
-                    }
-                } else {
-                    for (uint32_t chIdx = 0U; chIdx < totalChannels; ++chIdx) {
-                        if (statuses[chIdx] == HCOMM_CHANNEL_STATUS_READY) continue;
-                        const auto rc = HcommChannelGetStatus(&channels[chIdx], 1U, &statuses[chIdx]);
-                        if (rc == 0) {
-                            if (statuses[chIdx] >= HCOMM_CHANNEL_STATUS_FAILED_INTERNAL) {
-                                throw std::runtime_error("DirectUrma HcommChannelGetStatus failed: status=" +
-                                                         std::to_string(statuses[chIdx]));
-                            }
-                            ready &= (statuses[chIdx] == HCOMM_CHANNEL_STATUS_READY);
-                        } else if (rc == HCCL_E_AGAIN) {
-                            ready = false;
-                        } else {
-                            CheckHcomm(static_cast<int>(rc), "HcommChannelGetStatus");
-                        }
-                    }
-                }
-                if (ready) {
-                    allChannelsReady = true;
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            }
-            if (!allChannelsReady) {
-                throw std::runtime_error("DirectUrma HcommChannelGetStatus timed out");
-            }
-
-            std::vector<ChannelHandle> table(static_cast<size_t>(qpsPerPeer) * world, 0);
-            for (uint32_t q = 0U; q < qpsPerPeer; ++q) {
-                for (uint32_t ps = 0U; ps < numPeers; ++ps) {
-                    table[static_cast<size_t>(q) * world + peerRanks[ps]] = channels[q * numPeers + ps];
-                }
-            }
-            // Encode asymmetric CLOS+FullMesh flag in the otherwise-unused self-rank entry table[rank].
-            table[rank] = hybridClosMesh ? 1ULL : 0ULL;
-            const size_t tableBytes = table.size() * sizeof(ChannelHandle);
-            CheckAcl(aclrtMalloc(&dev_table, tableBytes, ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc(dev_table)");
-            CheckAcl(aclrtMemcpy(dev_table, tableBytes, table.data(), tableBytes, ACL_MEMCPY_HOST_TO_DEVICE),
-                     "copy_dev_table");
+            ChannelBatch batch;
+            PostChannels(batch, remoteForMe, peerEndpointIdx, peerMeshEndpointIdx, hybridClosMesh, 0);
+            FinishChannels(batch, hybridClosMesh);
         } catch (...) {
             if (stream != nullptr) {
                 aclrtDestroyStream(stream);
@@ -585,6 +465,158 @@ struct DirectUrmaContext {
             Destroy();
             throw;
         }
+    }
+
+    void RegisterEndpoints(uint64_t symmetric_address, uint64_t symmetric_bytes, const std::string& prefix)
+    {
+        CommMem region{};
+        region.type = COMM_MEM_TYPE_DEVICE;
+        region.addr = reinterpret_cast<void*>(symmetric_address);
+        region.size = symmetric_bytes;
+        for (uint32_t idx = 0U; idx < static_cast<uint32_t>(endpoints.size()); ++idx) {
+            auto& ep = endpoints[idx];
+            CheckHcomm(static_cast<int>(HcommEndpointCreate(&ep.descriptor, &ep.handle)), "HcommEndpointCreate");
+            const std::string memTag = prefix + std::to_string(idx);
+            CheckHcomm(static_cast<int>(HcommMemReg(ep.handle, memTag.c_str(), &region, &ep.memory)), "HcommMemReg");
+            CheckHcomm(static_cast<int>(HcommEndpointGetListenPort(ep.handle, &ep.port)), "HcommEndpointGetListenPort");
+        }
+    }
+
+    // The descriptor storage outlives the asynchronous HcommChannelCreate.
+    // LL coordinates rank-local failures between post and status polling.
+    struct ChannelBatch {
+        std::vector<uint32_t> peers;
+        std::vector<HcommChannelDesc> descriptors;
+    };
+
+    void PostChannels(ChannelBatch& batch, const std::vector<PeerTarget>& remoteForMe,
+                      const std::vector<uint32_t>& peerEndpointIdx, const std::vector<uint32_t>& peerMeshEndpointIdx,
+                      bool hybridClosMesh, int llView)
+    {
+        const bool ll = llView != 0;
+        auto& peerRanks = batch.peers;
+        peerRanks.reserve(world - 1U);
+        for (uint32_t p = 0U; p < world; ++p) {
+            if (ll ? p / 8 != rank / 8 : p != rank) peerRanks.push_back(p);
+        }
+        const uint32_t numPeers = static_cast<uint32_t>(peerRanks.size());
+        const uint32_t qpsPerPeer = (hybridClosMesh || ll) ? 2U : 1U;
+        const uint32_t totalChannels = numPeers * qpsPerPeer;
+        channels.assign(totalChannels, 0U);
+        names.resize(totalChannels);
+        auto& descs = batch.descriptors;
+        descs.resize(totalChannels);
+        CheckHcomm(static_cast<int>(HcommChannelDescInit(descs.data(), totalChannels)), "HcommChannelDescInit");
+        for (uint32_t q = 0U; q < qpsPerPeer; ++q) {
+            const std::string prefix = ll          ? "mw" + std::to_string(llView) + "/" + std::to_string(q) + "/"
+                                       : (q == 0U) ? "mm_du/"
+                                                   : ("mm_du_q" + std::to_string(q) + "/");
+            // On EP4 with CLOS enabled, QP0 uses 6-port CLOS (2/3 traffic) and QP1 uses FullMesh P2P (1/3 traffic).
+            const bool useMeshForQp = (q == 1U && (ll || hybridClosMesh));
+            for (uint32_t ps = 0U; ps < numPeers; ++ps) {
+                const uint32_t chIdx = q * numPeers + ps;
+                const uint32_t p = peerRanks[ps];
+                auto& ep = endpoints[useMeshForQp ? peerMeshEndpointIdx[p] : peerEndpointIdx[p]];
+                names[chIdx] = prefix + std::to_string(std::min(rank, p)) + "-" + std::to_string(std::max(rank, p));
+                auto& d = descs[chIdx];
+                d.remoteEndpoint = useMeshForQp ? remoteForMe[p].meshDescriptor : remoteForMe[p].descriptor;
+                d.notifyNum = 3;
+                d.memHandles = &ep.memory;
+                d.memHandleNum = 1;
+                d.role = rank < p ? HCOMM_SOCKET_ROLE_SERVER : HCOMM_SOCKET_ROLE_CLIENT;
+                const uint32_t peerPort = useMeshForQp ? remoteForMe[p].meshPort : remoteForMe[p].port;
+                d.port = rank < p ? ep.port : peerPort;
+                d.channelName = names[chIdx].c_str();
+            }
+        }
+
+        if (endpoints.size() == 1U) {
+            CheckHcomm(static_cast<int>(HcommChannelCreate(endpoints[0].handle, COMM_ENGINE_AIV, descs.data(),
+                                                           totalChannels, channels.data())),
+                       "HcommChannelCreate");
+        } else {
+            for (uint32_t q = 0U; q < qpsPerPeer; ++q) {
+                const bool useMeshForQp = (q == 1U && (ll || hybridClosMesh));
+                for (uint32_t ps = 0U; ps < numPeers; ++ps) {
+                    const uint32_t chIdx = q * numPeers + ps;
+                    const uint32_t p = peerRanks[ps];
+                    auto& ep = endpoints[useMeshForQp ? peerMeshEndpointIdx[p] : peerEndpointIdx[p]];
+                    CheckHcomm(static_cast<int>(
+                                   HcommChannelCreate(ep.handle, COMM_ENGINE_AIV, &descs[chIdx], 1U, &channels[chIdx])),
+                               "HcommChannelCreate");
+                }
+            }
+        }
+    }
+
+    void FinishChannels(const ChannelBatch& batch, bool hybridClosMesh)
+    {
+        const auto& peerRanks = batch.peers;
+        const uint32_t numPeers = static_cast<uint32_t>(peerRanks.size());
+        const uint32_t totalChannels = static_cast<uint32_t>(channels.size());
+        if (!numPeers || !totalChannels || totalChannels != batch.descriptors.size() || totalChannels % numPeers) {
+            throw std::logic_error("DirectUrma requires a complete channel batch");
+        }
+        const uint32_t qpsPerPeer = totalChannels / numPeers;
+        constexpr uint32_t kMaxReadyPolls = 60000U;
+        std::vector<int32_t> statuses(totalChannels, HCOMM_CHANNEL_STATUS_CONNECTING);
+        bool allChannelsReady = false;
+        for (uint32_t poll = 0U; poll < kMaxReadyPolls; ++poll) {
+            bool ready = true;
+            if (endpoints.size() == 1U) {
+                const auto rc = HcommChannelGetStatus(channels.data(), totalChannels, statuses.data());
+                if (rc == 0) {
+                    for (int32_t s : statuses) {
+                        if (s >= HCOMM_CHANNEL_STATUS_FAILED_INTERNAL) {
+                            throw std::runtime_error("DirectUrma HcommChannelGetStatus failed: status=" +
+                                                     std::to_string(s));
+                        }
+                        ready &= (s == HCOMM_CHANNEL_STATUS_READY);
+                    }
+                } else if (rc == HCCL_E_AGAIN) {
+                    ready = false;
+                } else {
+                    CheckHcomm(static_cast<int>(rc), "HcommChannelGetStatus");
+                }
+            } else {
+                for (uint32_t chIdx = 0U; chIdx < totalChannels; ++chIdx) {
+                    if (statuses[chIdx] == HCOMM_CHANNEL_STATUS_READY) continue;
+                    const auto rc = HcommChannelGetStatus(&channels[chIdx], 1U, &statuses[chIdx]);
+                    if (rc == 0) {
+                        if (statuses[chIdx] >= HCOMM_CHANNEL_STATUS_FAILED_INTERNAL) {
+                            throw std::runtime_error("DirectUrma HcommChannelGetStatus failed: status=" +
+                                                     std::to_string(statuses[chIdx]));
+                        }
+                        ready &= (statuses[chIdx] == HCOMM_CHANNEL_STATUS_READY);
+                    } else if (rc == HCCL_E_AGAIN) {
+                        ready = false;
+                    } else {
+                        CheckHcomm(static_cast<int>(rc), "HcommChannelGetStatus");
+                    }
+                }
+            }
+            if (ready) {
+                allChannelsReady = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if (!allChannelsReady) {
+            throw std::runtime_error("DirectUrma HcommChannelGetStatus timed out");
+        }
+
+        std::vector<ChannelHandle> table(static_cast<size_t>(qpsPerPeer) * world, 0);
+        for (uint32_t q = 0U; q < qpsPerPeer; ++q) {
+            for (uint32_t ps = 0U; ps < numPeers; ++ps) {
+                table[static_cast<size_t>(q) * world + peerRanks[ps]] = channels[q * numPeers + ps];
+            }
+        }
+        // Encode asymmetric CLOS+FullMesh flag in the otherwise-unused self-rank entry table[rank].
+        table[rank] = hybridClosMesh ? 1ULL : 0ULL;
+        const size_t tableBytes = table.size() * sizeof(ChannelHandle);
+        CheckAcl(aclrtMalloc(&dev_table, tableBytes, ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc(dev_table)");
+        CheckAcl(aclrtMemcpy(dev_table, tableBytes, table.data(), tableBytes, ACL_MEMCPY_HOST_TO_DEVICE),
+                 "copy_dev_table");
     }
 };
 

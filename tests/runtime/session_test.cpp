@@ -636,11 +636,17 @@ int main(int argc, char** argv)
                                                        false, "urma");
         assert(missing->peer_access_error().find("without UDMA transport: 1") != std::string::npos);
         missing->close();
+        fault = "no-mapping";
+        auto unmapped = deepep::megamoe::create_runtime(0, expected_world, expected_bytes, "tcp://127.0.0.1:19091", 30,
+                                                        false, "urma");
+        assert(unmapped->peer_access_error().find("without MTE mappings: 1") != std::string::npos);
+        unmapped->close();
         assert(!deepep::Session::busy());
     } else if (mode == "megamoe-train") {
         // Training has its own range/window contract and shares process exclusion.
         expected_world = 768;
         expected_bytes = 3ULL << 30;
+        fails([]() { deepep::megamoe::create_runtime(0, 2, 2 << 20, "tcp://127.0.0.1:19091", 30, true, "urma"); });
         fails([]() {
             deepep::Session s(0, 2, 2 << 20, "tcp://127.0.0.1:19091", 30, true, false, false, false, false, {}, true);
         });

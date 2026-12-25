@@ -20,10 +20,13 @@ def alignment_config(config):
     return value
 
 
-def enqueue_batch(call, torch, prefix, alignment, iterations, timer=None):
+def enqueue_batch(call, torch, prefix, alignment, iterations, timer=None, *, gate=None):
     """No host barriers, synchronize, or D2H between collective launches."""
-    for _ in range(alignment["repeats"]):
-        torch.exp(prefix, out=prefix)
+    if gate is None:
+        for _ in range(alignment["repeats"]):
+            torch.exp(prefix, out=prefix)
+    else:
+        gate.arm(iterations, timer is not None)
     for iteration in range(iterations):
         # 所有 rank 排入同样次数；只在最后一轮、选中的 rank 上打点。
         call(timer if iteration + 1 == iterations else None)
@@ -115,7 +118,7 @@ def summarize_rounds(per_rank, ranks_per_node=None):
     return report
 
 
-def collect_profile(call, group, torch, config, prefix, directory, bs):
+def collect_profile(call, group, torch, config, prefix, directory, bs, *, gate=None):
     import torch_npu
 
     profiler = torch_npu.profiler
@@ -139,8 +142,10 @@ def collect_profile(call, group, torch, config, prefix, directory, bs):
         # profiler 本身可能初始化很慢，必须在进入后对齐；不能逐轮打断设备队列。
         torch.npu.synchronize()
         group.barrier(f"profiler ready BS={bs}")
-        enqueue_batch(call, torch, prefix, config["alignment"], config["iters"])
+        enqueue_batch(call, torch, prefix, config["alignment"], config["iters"], gate=gate)
         torch.npu.synchronize()
         print(f"[PROFILE] BS={bs} batch complete; exporting {directory}", flush=True)
         prof.step()
+    if gate is not None:
+        gate.finish("profile")
     return read_kernel_samples(directory, config["iters"])
