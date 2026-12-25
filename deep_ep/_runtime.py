@@ -102,7 +102,8 @@ class Runtime:
         global _OWNERS
         native = require_native("Runtime.__init__")
         megamoe_backend = getattr(self, "_megamoe_backend", "mte")
-        max_capacity = ((32 << 30) if megamoe_backend == "urma" else (1 << 30)) if self._megamoe else (1 << 63) - 1
+        megamoe_limit = (32 if megamoe_backend in ("urma", "urma_combine") else 1) << 30
+        max_capacity = megamoe_limit if self._megamoe else (1 << 63) - 1
         integer("capacity", capacity, 2 << 20, max_capacity)
         if capacity % (2 << 20):
             raise ValueError("capacity must be aligned to 2 MiB")
@@ -239,7 +240,10 @@ class Runtime:
                     + 8 * int(use_1g_huge_pages)
                     + 16 * int(debug_collectives)
                     + 32 * int(self._megamoe_train)
+                    # Combine-only and MegaMoE sessions are mutually exclusive. The
+                    # spare combination identifies W4A4 without consuming an instance bit.
                     + 64 * int(self._megamoe and megamoe_backend == "urma")
+                    + 66 * int(self._megamoe and megamoe_backend == "urma_combine")
                     + 128 * int(dynamic_meta)
                 )
                 if store_group:

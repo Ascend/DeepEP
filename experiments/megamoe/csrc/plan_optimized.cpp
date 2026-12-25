@@ -25,7 +25,8 @@ namespace optimized = MegaMoeOptimizedImpl;
 uint32_t DispatchCopyBytes(const MegaMoeOptimizedTilingData& t)
 {
     // The optimized communication record reserves 32 bytes for route weights.
-    return AlignUp(t.h, 256U) + AlignUp(CeilDiv(t.h, 32U), 32U) + 32U;
+    const uint32_t pack = t.groupedMatmulMode == optimized::GROUPED_MATMUL_MODE_A4W4 ? 2U : 1U;
+    return static_cast<uint32_t>(optimized::CalcQuantTokenScaleBytes(t.h, pack));
 }
 
 void SetSendMaskConfigs(MegaMoeOptimizedTilingData& t, uint64_t flag_elements, uint32_t ub)
@@ -34,7 +35,9 @@ void SetSendMaskConfigs(MegaMoeOptimizedTilingData& t, uint64_t flag_elements, u
     const uint32_t reset_count =
         std::min(reset_per_core, static_cast<uint32_t>(MegaMoeOptimized::DISPATCH_RESET_BATCH));
     const uint32_t reset_bytes = AlignUp(reset_count, uint32_t{optimized::INT32_PER_256B}) * 4U;
-    const uint32_t quant_out = DispatchCopyBytes(t);
+    // Shared experts consume an independent FP8 quantization of the same BF16 input.
+    const uint32_t quant_out =
+        t.sharedExpertNum ? static_cast<uint32_t>(optimized::CalcQuantTokenScaleBytes(t.h, 1U)) : DispatchCopyBytes(t);
     const uint32_t quant_in = AlignUp(t.h, 128U) * 2U;
     const auto input_mode =
         optimized::SelectInputPreparationMode(t.groupedMatmulMode == optimized::GROUPED_MATMUL_MODE_A8W4,
@@ -60,7 +63,8 @@ void SetSendMaskConfigs(MegaMoeOptimizedTilingData& t, uint64_t flag_elements, u
 OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, uint32_t topk, uint32_t local_experts,
                                 uint32_t world, uint32_t max_tokens, uint32_t max_recv, bool is_a8w4,
                                 uint32_t shared_experts, uint32_t ranks_per_node, const PlatformInfo& platform,
-                                bool route_weight_before_quant, bool variable_token_counts)
+                                bool route_weight_before_quant, bool variable_token_counts, bool native_a4,
+                                uint64_t combine_local_peers)
 {
     static_assert(sizeof(MegaMoeOptimizedTilingData) == 224, "Optimized MegaMoE tiling ABI changed");
     auto tiling = std::make_shared<MegaMoeOptimizedTilingData>();
@@ -78,6 +82,10 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     t.combineQuantMode = optimized::COMBINE_NO_QUANT;
     t.clampLimit = std::numeric_limits<float>::max();
     t.groupedMatmulMode = is_a8w4 ? optimized::GROUPED_MATMUL_MODE_A8W4 : optimized::GROUPED_MATMUL_MODE_GENERAL;
+    if (native_a4) {
+        t.groupedMatmulMode = optimized::GROUPED_MATMUL_MODE_A4W4;
+        t.combineLocalPeers = combine_local_peers;
+    }
     t.topoType = optimized::TOPO_TYPE_MTE;
     t.sharedExpertNum = shared_experts;
     t.topkWeightsPrefetch = route_weight_before_quant ? 1 : 0;
@@ -97,9 +105,10 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     return {std::move(tiling), layout.workspaceSize};
 }
 
-int64_t OptimizedBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden)
+int64_t OptimizedBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
+                            uint32_t pack)
 {
-    const optimized::PeermemSizeParams params{tokens, topk, hidden, experts, world, 2, 1, true};
+    const optimized::PeermemSizeParams params{tokens, topk, hidden, experts, world, 2, pack, true};
     return AlignUp<int64_t>(optimized::EXCEPTION_DUMP_REGION_SIZE + optimized::CalcPeermemLeastSize(params), 2LL << 20);
 }
 

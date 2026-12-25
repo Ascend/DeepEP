@@ -109,6 +109,10 @@ def prepare(csrc, output, catlass, shmem):
         if protocol.is_file():
             shutil.copyfile(protocol, view_root / "megamoe_combine_config.hpp")
         verify(view_root)
+    native = csrc.parent / "vendor" / "native_a4"
+    if native.is_dir():
+        shutil.copytree(native / "include", output / "native_a4/include", dirs_exist_ok=True)
+        shutil.copyfile(native / "LICENSE", output / "native_a4/LICENSE")
     print(f"Prepared URMA device header view for {len(headers)} headers under {output}")
 
 

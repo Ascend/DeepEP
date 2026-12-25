@@ -122,6 +122,26 @@ __aicore__ inline void PackFp8LocalTokens(const WorkRange& range, uint32_t hidde
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
 }
 
+// Reuse the BF16 input tile while it is still in UB. Shared experts must never
+// consume a dequantized copy of the lower precision routed activation.
+__aicore__ inline void QuantizeSharedFp8(const Params& params, uint32_t row, uint32_t hidden,
+                                        __ubuf__ bfloat16_t* input, __ubuf__ uint16_t* maxExp,
+                                        __ubuf__ uint16_t* reciprocal, LocalTensor<uint8_t> output, TEventID event)
+{
+    const uint32_t groups = hidden / ALIGN_32;
+    auto scale = output[hidden];
+    MegaMoeImpl::Mxfp8::ComputeFp8Token<bfloat16_t, fp8_e4m3fn_t>(
+        input, maxExp, reinterpret_cast<__ubuf__ uint16_t*>(scale.GetPhyAddr()), reciprocal,
+        reinterpret_cast<__ubuf__ int8_t*>(output.GetPhyAddr()), hidden, groups);
+    GlobalTensor<uint8_t> dataGm, scaleGm;
+    dataGm.SetGlobalBuffer(params.workspaceInfo.sharedExpertInputDataPtr);
+    scaleGm.SetGlobalBuffer(params.workspaceInfo.sharedExpertInputScalePtr);
+    SetFlag<HardEvent::V_MTE3>(event);
+    WaitFlag<HardEvent::V_MTE3>(event);
+    DataCopy(dataGm[static_cast<uint64_t>(row) * hidden], output, hidden);
+    DataCopyPad(scaleGm[static_cast<uint64_t>(row) * groups], scale, {1, static_cast<uint16_t>(groups), 0, 0, 0});
+}
+
 template <int32_t QuantMode, typename QuantOutType, typename ActivationType, typename TopkWeightsType,
           bool TopkWeightsPrefetch>
 __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeStageCommonConfig& common,
@@ -191,6 +211,15 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
         auto xOutBytesTensor = xOutTensor.template ReinterpretCast<uint8_t>();
         DataCopyPad(dstGlobalTensor[static_cast<uint64_t>(index) * config.quantTokenScaleAlignBytes], xOutBytesTensor,
                     xCopyOutParams);
+        if constexpr (QuantMode == E2M1_QUANT) {
+            if (common.sharedExpertNum != 0U) {
+                // The routed record must retire before the FP8 producer reuses this slot.
+                SetFlag<HardEvent::MTE3_V>(event);
+                WaitFlag<HardEvent::MTE3_V>(event);
+                QuantizeSharedFp8(params, tokenRange.start + index, hiddenDim, srcAddr, maxExpAddr, halfScaleAddr,
+                                  xOutBytesTensor, event);
+            }
+        }
         SetFlag<AscendC::HardEvent::MTE3_MTE2>(event);
     }
     WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);

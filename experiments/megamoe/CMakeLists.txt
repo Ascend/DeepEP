@@ -164,3 +164,19 @@ add_dependencies(megamoe_ext megamoe_device)
 
 install(TARGETS megamoe_ext LIBRARY DESTINATION ../deep_ep_experimental/megamoe)
 install(FILES "${kernel_library}" DESTINATION ../deep_ep_experimental/megamoe)
+
+# Native A4 uses a separate header closure so its templates and cache key
+# never alter the W4A8 / W8A8 kernels.
+set(_a4_root "${CMAKE_CURRENT_SOURCE_DIR}/vendor/native_a4")
+file(GLOB_RECURSE _a4_headers CONFIGURE_DEPENDS "${_a4_root}/*.hpp")
+set(_a4_identity "")
+foreach(_header IN LISTS _a4_headers)
+    file(SHA256 "${_header}" _digest)
+    string(APPEND _a4_identity "${_digest}")
+endforeach()
+string(SHA256 _a4_signature "${_a4_identity}")
+target_sources(megamoe_ext PRIVATE csrc/native_a4.cpp)
+set_source_files_properties(csrc/native_a4.cpp PROPERTIES
+    INCLUDE_DIRECTORIES "${_a4_root}/include"
+    COMPILE_DEFINITIONS "DEEPEP_A4_SIGNATURE=\"${_a4_signature}\"")
+target_link_libraries(megamoe_ext PRIVATE hccl_fwk hccl)

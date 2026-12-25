@@ -92,9 +92,11 @@ def mte_config_supported(
     mma_type: str,
     num_shared_experts: int,
 ) -> bool:
-    if mma_type not in ("fp8xfp4", "fp8xfp8"):
+    if mma_type not in ("fp8xfp4", "fp8xfp8", "fp4xfp4"):
         return False
     if not (2 <= world <= 128 and 1 <= max_tokens <= 65536 and 1 <= topk <= 32):
+        return False
+    if mma_type == "fp4xfp4" and topk > num_experts:
         return False
     if num_experts % world != 0 or not (1 <= num_experts // world <= 128):
         return False
@@ -102,9 +104,65 @@ def mte_config_supported(
         return False
     if not (256 <= intermediate <= 4096 and intermediate % 128 == 0):
         return False
-    if not (0 <= num_shared_experts <= 8) or (num_shared_experts > 0 and mma_type != "fp8xfp4"):
+    if not (0 <= num_shared_experts <= 8) or (num_shared_experts > 0 and mma_type == "fp8xfp8"):
         return False
     return True
+
+
+def w4a4_local_mask(hosts, rank):
+    """Zero means no LL topology. Single-host EP8 still uses URMA for all other ranks."""
+    from collections import Counter
+
+    if not hosts or not all(hosts):
+        return 0
+    counts = Counter(hosts)
+    if len(counts) == 1:
+        return (1 << rank) if len(hosts) == 8 else 0
+    per_host = counts[hosts[rank]]
+    if len(set(counts.values())) != 1 or per_host & (per_host - 1):
+        return 0
+    return sum(1 << peer for peer, host in enumerate(hosts) if host == hosts[rank])
+
+
+def w4a4_combine_mask(group, capacity, low_latency, override, *, extended=False):
+    """Collective at construction only. No routing decisions from a rank-local forward BS."""
+    from deep_ep._runtime import _host_boot_id
+    from deep_ep._store import StoreGroup
+
+    world = group.size()
+    if low_latency is not None and type(low_latency) is not bool:
+        raise TypeError("low_latency must be True, False or None")
+    if low_latency is not None and override is not None and (override == "urma") != low_latency:
+        raise ValueError("low_latency conflicts with DEEPEP_MEGAMOE_BACKEND")
+    if low_latency is False or override == "mte":
+        if extended:
+            raise ValueError("This W4A4 shape requires URMA")
+        return 0
+    required = low_latency is True or override == "urma" or extended
+    if world not in (8, 16, 32, 64) and not extended:
+        if required:
+            raise ValueError("W4A4 LL Combine requires EP8/16/32/64")
+        return 0
+    if capacity > 4096 and not required:
+        return 0
+    record = (_host_boot_id(), _board_supports_udma())
+    if isinstance(group, StoreGroup):
+        records = group.all_gather(record, "W4A4 Combine topology")
+    else:
+        import torch.distributed as dist
+
+        records = [None] * world
+        dist.all_gather_object(records, record, group=group)
+    hosts = [host for host, _ in records]
+    mask = w4a4_local_mask(hosts, group.rank())
+    if extended and all(hosts) and len(set(hosts)) == 1 and not mask:
+        # The original URMA-only shape domain also covers single-host EP4 and EP16.
+        mask = 1 << group.rank()
+    if not mask or not all(available for _, available in records):
+        if required:
+            raise ValueError("W4A4 URMA needs a supported topology and UDMA on every rank")
+        return 0
+    return mask
 
 
 def select_session_backend(

@@ -72,7 +72,7 @@ constexpr uint32_t META_INFO_SIZE = 8U;
 constexpr uint8_t GROUPED_MATMUL_MODE_GENERAL = 0U;
 constexpr uint8_t GROUPED_MATMUL_MODE_A8W4 = 1U;
 constexpr uint8_t GROUPED_MATMUL_MODE_A8W8_NZ = 2U;
-// a4w4 混合场景：GMM1 走 generic a4w4，GMM2 走 A8W4。
+// 原生 A4W4 的两段路由 GMM 都使用 MXFP4，独立的共享专家使用 MXFP8。
 constexpr uint8_t GROUPED_MATMUL_MODE_A4W4 = 3U;
 constexpr uint8_t GROUPED_MATMUL_MODE_A4W4_NZ = 4U;
 

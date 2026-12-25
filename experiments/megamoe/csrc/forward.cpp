@@ -51,6 +51,10 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     CheckTensor(weight2, 3, "weight2");
     CheckTensor(weight_scales1, 4, "weight_scales1");
     CheckTensor(weight_scales2, 4, "weight_scales2");
+    const bool native_a4 = optimized_available() &&
+                           optimized_tiling_->groupedMatmulMode == MegaMoeImpl::GROUPED_MATMUL_MODE_A4W4;
+    TORCH_CHECK(!native_a4 || (use_optimized && !x_scales.has_value() && !timer.has_value()),
+                "W4A4 requires BF16 input, the MX wave kernel and no W4A8 timer");
     const bool prequantized = x_scales.has_value();
     TORCH_CHECK(x.scalar_type() == (prequantized ? c10::ScalarType::Float8_e4m3fn : torch::kBFloat16),
                 "x must be BF16, or FP8 E4M3 with E8M0 scales");
@@ -97,10 +101,10 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     const int64_t stored_experts = routed_table.has_value() ? 1 : experts;
     const int64_t hidden = weight1.size(1);
     TORCH_CHECK(weight1.size(0) == stored_experts, "weight1 leading dimension does not match routed_table mode");
-    TORCH_CHECK(bs > 0 && h >= 1024 && h <= 8192 && h % 32 == 0, "invalid x shape for A5 MegaMoE");
+    TORCH_CHECK(bs > 0 && h >= (native_a4 ? 256 : 1024) && h <= 8192 && h % 32 == 0, "invalid x shape for A5 MegaMoE");
     TORCH_CHECK(topk >= 1 && topk <= 32 && topk_ids.sizes() == topk_weights.sizes() && topk_ids.size(0) == bs,
                 "top-k tensors must have matching [bs, topk] shapes");
-    TORCH_CHECK(hidden >= 512 && hidden <= 8192 && hidden % 256 == 0, "invalid weight1 hiddenDim");
+    TORCH_CHECK(hidden >= 512 && hidden <= (native_a4 ? 32768 : 8192) && hidden % 256 == 0, "invalid weight1 hiddenDim");
     const int64_t weight1_last = is_a8w4 ? h / 2 : h;
     const int64_t weight2_last = is_a8w4 ? hidden / 4 : hidden / 2;
     TORCH_CHECK(weight1.size(2) == weight1_last,
@@ -182,6 +186,9 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     auto opt = [&](const c10::optional<torch::Tensor>& tensor) { return tensor ? ptr(*tensor) : nullptr; };
     const auto launch = use_optimized ? mega_moe_optimized_kernel_do : mega_moe_kernel_do;
     last_launched_backend_ = use_optimized ? "mte_optimized" : "mte_legacy";
+    if (native_a4 && optimized_tiling_->combineLocalPeers != 0) {
+        last_launched_backend_ = "urma_combine";
+    }
     const auto* tiling = use_optimized ? reinterpret_cast<const uint8_t*>(optimized_tiling_.get())
                                        : reinterpret_cast<const uint8_t*>(&tiling_);
     MegaMoeTilingData local_legacy_tiling;
@@ -247,7 +254,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     if (local_buffer_.defined()) {
         c10_npu::NPUCachingAllocator::recordStream(local_buffer_.storage().data_ptr(), stream);
     }
-    if (use_optimized && is_a8w4 && !has_shared) {
+    if (use_optimized && is_a8w4 && !native_a4 && !has_shared) {
         replay_counts_ = expert_tokens;
     } else {
         replay_counts_ = torch::Tensor();

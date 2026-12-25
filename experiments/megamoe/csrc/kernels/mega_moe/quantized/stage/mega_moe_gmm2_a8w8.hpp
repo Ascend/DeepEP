@@ -54,6 +54,13 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
             // GMM2 tile 与配对 AIV1 的 Combine tile 一对一通知。
             AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
             AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+            if constexpr (Std::IsSame<typename Config::KernelConfig::ElementAType, fp4x2_e2m1_t>::value) {
+                if (gmmAddrInfo.gmm2CombineSyncCounter != nullptr) {
+                    // The URMA sender needs all N tiles of this row group, not just the paired AIC's tile.
+                    AscendC::AtomicAdd(gmmAddrInfo.gmm2CombineSyncCounter + mLoc / L1_TILE_M_256 * INT_CACHELINE, 1);
+                    continue;
+                }
+            }
             AscendC::WriteGmByPassDCache(gmmAddrInfo.gmmToEpilogueFlag, ++(*gmTileSequence));
         } else if constexpr (IsShared) {
             NotifySharedExpertTileCompletion(mLoc, gmmAddrInfo.sharedExpertGmm2TileCounter);
@@ -113,6 +120,9 @@ __aicore__ inline void Gmm2ExecGeneric(Scheduler& scheduler, const GMMAddrInfo& 
                                                                             rowOffsetInExpert, gmTileSequence);
         }
     } else if constexpr (NotifyCombineTileReady) {
+        if constexpr (Std::IsSame<ElementA, fp4x2_e2m1_t>::value) {
+            if (gmmAddrInfo.gmm2CombineSyncCounter != nullptr) return;
+        }
         if (GetSubBlockIdx() == 1U) {
             using MakeLayoutC = typename KernelConfig::MakeLayoutC;
             CombineTokenRange<ElementC, MakeLayoutC>(workSet.scheduler, workSet.gmC, *params, gmmAddrInfo,

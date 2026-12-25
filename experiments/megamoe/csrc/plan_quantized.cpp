@@ -198,11 +198,16 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
            uint64_t symmetric_address, int64_t symmetric_bytes, int64_t local_rank, bool route_weight_before_quant,
            bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint, const std::string& backend,
-           c10::optional<torch::Tensor> context_hint, int64_t shared_intermediate)
+           c10::optional<torch::Tensor> context_hint, int64_t shared_intermediate, bool native_a4,
+           uint64_t combine_local_peers)
     : backend_name_(backend), ffts_(ffts)
 {
     TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE backend: ", backend);
     CheckTensor(example, 2, "plan input");
+    // The legacy Plan argument is_a8w4 identifies packed W4 weights at the Python boundary.
+    // Only the optimized plan selects the routed activation and its packed wire layout.
+    TORCH_CHECK(!native_a4 || (is_a8w4 && backend == "mte" && local_rank == -1),
+                "Native W4A4 needs packed FP4 weights and a distributed MTE plan");
     if (backend == "urma") {
         TORCH_CHECK(local_rank == -1, "URMA does not support local compute replay");
         urma_plan_ =
@@ -214,14 +219,28 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     }
     TORCH_CHECK(example.size(0) > 0 && example.size(0) <= max_tokens && max_tokens <= 65536,
                 "Plan BS must be in [1, max_tokens], max_tokens <= 65536");
-    TORCH_CHECK(intermediate >= 256 && intermediate <= 4096 && intermediate % 128 == 0,
+    const bool urma_combine = combine_local_peers != 0;
+    const bool extended = urma_combine && native_a4 &&
+                          urma_shape_supported(world, experts, max_tokens, topk, example.size(1), intermediate,
+                                               true, shared_experts);
+    if (urma_combine) {
+        TORCH_CHECK(native_a4 && (extended || ((world == 8 || world == 16 || world == 32 || world == 64) &&
+                                               example.size(0) <= 4096)), "Invalid W4A4 URMA configuration");
+        const int rank = aclshmem_my_pe();
+        TORCH_CHECK(rank >= 0 && rank < world && (combine_local_peers & (1ULL << rank)),
+                    "W4A4 local peer mask must contain this rank");
+    }
+    TORCH_CHECK(extended || (intermediate >= 256 && intermediate <= 4096 && intermediate % 128 == 0),
                 "Plan intermediate_hidden must be divisible by 128, in [256,4096]");
     TORCH_CHECK(shared_experts >= 0 && shared_experts <= 8 && (is_a8w4 || shared_experts == 0),
                 "Plan shared experts require W4A8, with count in [0,8]");
     TORCH_CHECK(ranks_per_node == 0 || (ranks_per_node > 0 && ranks_per_node <= world && world % ranks_per_node == 0),
                 "Plan ranks_per_node must divide EP");
-    const auto required = LegacyBufferSize(world, experts, max_tokens, topk, example.size(1));
-    const auto optimized_required = OptimizedBufferSize(world, experts, max_tokens, topk, example.size(1));
+    const auto required = native_a4 ? buffer_size(world, experts, max_tokens, topk, example.size(1), true,
+                                                 urma_combine ? "a4_urma" : "a4_mte", route_weight_before_quant)
+                                    : LegacyBufferSize(world, experts, max_tokens, topk, example.size(1));
+    const auto optimized_required =
+        native_a4 ? required : OptimizedBufferSize(world, experts, max_tokens, topk, example.size(1));
     TORCH_CHECK(local_rank >= -1 && local_rank < world, "Local rank must be -1 or a valid virtual EP rank");
     TORCH_CHECK(local_rank == -1 || (is_a8w4 && shared_experts == 0),
                 "Local compute requires W4A8 and no shared experts");
@@ -229,8 +248,8 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     TORCH_CHECK(!route_weight_before_quant || (is_a8w4 && topk <= MegaMoeImpl::META_INFO_SIZE),
                 "pre-quant routing requires A8W4 and topK<=8");
     TORCH_CHECK(!variable_token_counts || is_a8w4, "variable_token_counts requires A8W4");
-    requires_optimized_ = local_rank >= 0 || route_weight_before_quant || variable_token_counts;
-    const bool optimized_shape = !is_a8w4 || example.size(1) % 256 == 0;
+    requires_optimized_ = native_a4 || local_rank >= 0 || route_weight_before_quant || variable_token_counts;
+    const bool optimized_shape = native_a4 || !is_a8w4 || example.size(1) % 256 == 0;
     TORCH_CHECK(!requires_optimized_ || optimized_shape, "This MegaMoE mode requires a supported optimized shape");
     if (local_rank >= 0) {
         symmetric_bytes = std::max(required, optimized_required);
@@ -244,13 +263,17 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                          shared_experts, platform_);
     tiling_.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node);
     static_assert(sizeof(MegaMoeTilingData) == 224, "MegaMoE tiling ABI changed");
-    const MegaMoeImpl::WorkspaceInfo info(nullptr, &tiling_);
-    int64_t workspace_bytes = info.workspaceSize;
+    int64_t workspace_bytes = 0;
+    if (!native_a4) {
+        const MegaMoeImpl::WorkspaceInfo info(nullptr, &tiling_);
+        workspace_bytes = info.workspaceSize;
+    }
     if (optimized_shape && symmetric_bytes >= optimized_required) {
         auto optimized = MakeOptimizedPlan(
             tiling_.bs, tiling_.h, tiling_.hiddenDim, tiling_.topK, tiling_.moeExpertPerRank, tiling_.epWorldSize,
-            tiling_.numMaxTokensPerRank, tiling_.maxOutputSize, is_a8w4, tiling_.sharedExpertNum,
-            tiling_.dispatchRanksPerNode, platform_, route_weight_before_quant, variable_token_counts);
+            tiling_.numMaxTokensPerRank, tiling_.maxOutputSize, is_a8w4 && !native_a4, tiling_.sharedExpertNum,
+            tiling_.dispatchRanksPerNode, platform_, route_weight_before_quant, variable_token_counts,
+            native_a4, combine_local_peers);
         workspace_bytes = std::max(workspace_bytes, optimized.workspace_bytes);
         optimized_tiling_ = std::move(optimized.tiling);
     }
@@ -298,6 +321,18 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
                     bool require_optimized, const std::string& backend, bool route_weight_before_quant)
 {
+    if (backend == "a4_mte" || backend == "a4_urma") {
+        const bool urma = backend == "a4_urma";
+        const bool small_h = urma && (world == 4 || world == 8 || world == 16) && hidden % 256 == 0 &&
+                             topk <= 8 && tokens <= 16384;
+        TORCH_CHECK(world >= 2 && world <= 128 && experts >= 1 && experts <= 128 && tokens >= 1 && tokens <= 65536 &&
+                        topk >= 1 && topk <= 32 && topk <= world * experts && hidden >= (small_h ? 256 : 1024) &&
+                        hidden <= 8192 && hidden % 64 == 0, "Invalid W4A4 buffer shape");
+        const int64_t bytes = OptimizedBufferSize(world, experts, tokens, topk, hidden, 2);
+        TORCH_CHECK(bytes <= (urma ? (32LL << 30) : Session::kMegaMoeCapacityLimit),
+                    "W4A4 symmetric window exceeds transport capacity: ", bytes);
+        return bytes;
+    }
     TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE backend: ", backend);
     if (backend == "urma") {
         return urma_buffer_size(world, experts, tokens, topk, hidden, route_weight_before_quant);
