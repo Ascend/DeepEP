@@ -49,7 +49,7 @@ def raise_if_notify_aborted(buffer, error):
 
 
 class BufferLifecycle:
-    # Only V2 has a device barrier after creating its new runtime.
+    # V2 has a communication-stream barrier in addition to the shared instance barrier.
     _prepare_rebuild_barrier = None
 
     @property

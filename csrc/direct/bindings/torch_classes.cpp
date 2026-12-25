@@ -27,7 +27,7 @@ static auto buffer_runtime_registry =
     torch::jit::class_<BufferRuntime>("AscendDeepEP", "BufferRuntime")
         .def(torch::jit::init<int64_t, int64_t, int64_t, std::string, bool, std::string, bool, std::vector<int64_t>,
                               std::string, bool, bool, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, bool,
-                              std::string, bool, bool, int64_t>(),
+                              std::string, bool, bool, int64_t, bool>(),
              "",
              {torch::arg("rank"),
               torch::arg("num_ranks"),
@@ -50,7 +50,8 @@ static auto buffer_runtime_registry =
               torch::arg("auto_qp_plans") = "",
               torch::arg("combine_notify") = false,
               torch::arg("fused_layout_notify") = false,
-              torch::arg("shmem_init_timeout_secs") = 600})
+              torch::arg("shmem_init_timeout_secs") = 600,
+              torch::arg("defer_for_rebuild") = false})
         .def("is_initialized", &BufferRuntime::IsInitialized)
         .def("_configure_tuning", &BufferRuntime::ConfigureTuning)
         .def("barrier", &BufferRuntime::Barrier)
@@ -58,6 +59,13 @@ static auto buffer_runtime_registry =
         .def("abort_initialization", &BufferRuntime::AbortInitialization)
         .def("abort_host_wait", &BufferRuntime::AbortHostWait)
         .def("_enable_fast_recovery", &BufferRuntime::EnableFastRecovery)
+        .def("_connect_for_rebuild", &BufferRuntime::ConnectForRebuild)
+        .def("_submit_instance_barrier", &BufferRuntime::SubmitInstanceBarrier)
+        .def("_finish_instance_barrier", &BufferRuntime::FinishInstanceBarrier)
+        .def("_allocate_rebuild_meta", &BufferRuntime::AllocateRebuildMeta)
+        .def("_allocate_rebuild_control", &BufferRuntime::AllocateRebuildControl)
+        .def("_finish_rebuild_setup", &BufferRuntime::FinishRebuildSetup)
+        .def("_commit_rebuild", &BufferRuntime::CommitRebuild)
         .def("_synchronize_rebuild_stream", &BufferRuntime::SynchronizeRebuildStream)
         .def("_submit_rebuild_barrier", &BufferRuntime::SubmitRebuildBarrier)
 #ifdef DEEPEP_TEST_STOP_DEVICE

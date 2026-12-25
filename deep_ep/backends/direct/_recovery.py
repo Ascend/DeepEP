@@ -62,6 +62,10 @@ def _gather(group, size, vote):
     return votes.tolist()
 
 
+class _StageRejected(RuntimeError):
+    """All ranks reported a result. A failed control collective gives no such assurance."""
+
+
 @contextmanager
 def _rebuild_stage(group, size, name):
     """Do not enter the next collective when another rank failed locally."""
@@ -75,7 +79,7 @@ def _rebuild_stage(group, size, name):
     status = torch.tensor([int(error is None)], dtype=torch.int64, device="cpu")
     failed = [rank for rank, (ok,) in enumerate(_gather(group, size, status)) if ok != 1]
     if failed:
-        raise RuntimeError(f"Buffer rebuild failed during {name} on EP ranks {failed}") from error
+        raise _StageRejected(f"Buffer rebuild failed during {name} on EP ranks {failed}") from error
 
 
 def _rebuild(buffer, group):
@@ -89,12 +93,31 @@ def _rebuild(buffer, group):
         with _rebuild_stage(group, size, "local release"):
             buffer.abort_local()
 
-        tracked = False
+        tracked = submitted = False
         try:
-            with _rebuild_stage(group, size, "runtime setup"):
+            with _rebuild_stage(group, size, "local preparation"):
                 recovery = Recovery(buffer)
-                buffer._native = buffer._runtime_factory()
-                buffer._native._enable_fast_recovery(recovery.generation)
+                # The deferred constructor reserves local resources only.
+                native = buffer._native = buffer._runtime_factory(rebuild=True)
+                commit = native._commit_rebuild
+            with _rebuild_stage(group, size, "SHMEM initialization"):
+                native._connect_for_rebuild()
+
+            # Both APIs need this instance barrier, before any symmetric malloc.
+            # The V2 communication-stream barrier below is a separate operation.
+            submitted = True
+            with _rebuild_stage(group, size, "instance barrier submission"):
+                native._submit_instance_barrier()
+            with _rebuild_stage(group, size, "instance barrier completion"):
+                native._finish_instance_barrier()
+            submitted = False
+            with _rebuild_stage(group, size, "metadata allocation"):
+                native._allocate_rebuild_meta()
+            with _rebuild_stage(group, size, "output control allocation"):
+                native._allocate_rebuild_control()
+            with _rebuild_stage(group, size, "runtime setup"):
+                native._finish_rebuild_setup()
+                native._enable_fast_recovery(recovery.generation)
                 tracked = True
                 buffer._bind_runtime()
                 token = object()
@@ -111,17 +134,17 @@ def _rebuild(buffer, group):
             if buffer._trace_enabled:
                 with _rebuild_stage(group, size, "trace attachment"):
                     buffer._attach_runtime_trace()
-        except Exception:
-            # A partial runtime must never take the collective GC path. Once
-            # device work may have started, only explicit, fenced cleanup is safe.
+        except Exception as error:
+            # A missing vote can leave peers beyond the last known stage.
+            # Keep uncommitted native resources for explicit, fenced abort.
             if tracked:
                 buffer._native._freeze()
                 buffer._release_local_references()
-            elif buffer._native is not None:
-                # Tracking failed before any new device operation could be issued.
+            elif buffer._native is not None and not submitted and isinstance(error, _StageRejected):
                 buffer.abort_local()
             raise
 
+        commit()
         buffer._handle_token = token
         buffer._recovery = recovery
         buffer._locally_aborted = buffer._host_wait_aborted = False

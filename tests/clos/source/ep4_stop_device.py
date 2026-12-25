@@ -1,7 +1,7 @@
 """Interrupt a live EP4 Global Clos operation with torch_npu, one phase per torchrun.
 
-Use dedicated, disposable devices. See docs/machine_backends.md for the test build,
-isolation contract and external timeout. Never use the stopped EP for coordination.
+Use dedicated, disposable devices. See RECOVERY.md for the test build and
+isolation contract. Never use the stopped EP for coordination.
 
 On four isolated, restartable test devices, run outside torchrun:
     python tests/clos/source/ep4_stop_device.py --exclusive-devices --experimental-resume --suite results
@@ -319,6 +319,8 @@ def run(args):
     # A stopped task may have been replayed on restart. Check the exact
     # ticket and the notify wait state before letting anyone attempt reuse.
     state = buf._get_recovery_state()
+    if args.api == "v1" and buf.is_available():
+        raise AssertionError("frozen V1 Buffer still reports available")
     emit("frozen", state=state, marker=final, expected_reuse=phase in REUSABLE)
     slot = getattr(buf, "_slot", None)
     valid = (
@@ -357,6 +359,8 @@ def run(args):
     current_stream = alias.get_comm_stream()
     if buf is not alias or not current_address:
         raise AssertionError("original Buffer is not ready")
+    if args.api == "v1" and not buf.is_available():
+        raise AssertionError("resumed V1 Buffer is unavailable")
     # A rebuilt heap can be allocated at exactly the old address.
     if reused and (current_address != address or current_stream is not stream or stream.npu_stream != stream_address):
         raise AssertionError("reuse changed workspace or communication stream")

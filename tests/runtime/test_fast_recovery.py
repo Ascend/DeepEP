@@ -259,6 +259,7 @@ def test_buffer_recovery_is_opt_in(monkeypatch, api):
     def native(*args):
         return SimpleNamespace(
             _enable_fast_recovery=lambda generation: calls.append(generation),
+            is_initialized=lambda: True,
             num_device_aiv=lambda: 64,
             destroy=lambda: None,
             abort_host_wait=lambda: calls.append("cancel"),
@@ -279,6 +280,8 @@ def test_buffer_recovery_is_opt_in(monkeypatch, api):
         calls.clear()
     enabled = ctor(object(), **options, enable_fast_recovery=True)
     assert enabled.enable_fast_recovery and len(calls) == 1 and calls[0] > 0
+    if api == "Buffer":
+        assert enabled.is_available()
     assert not hasattr(enabled, "freeze")
     assert not inspect.signature(enabled.abort_host_wait).parameters
     assert list(inspect.signature(enabled.resume).parameters) == ["control_group"]
@@ -296,6 +299,8 @@ def test_buffer_recovery_is_opt_in(monkeypatch, api):
         waiter.result(timeout=5)
     enabled.abort_host_wait()
     assert calls[1:] == ["freeze"]
+    if api == "Buffer":
+        assert not enabled.is_available()
     assert enabled._recovery.round == 1 and enabled._recovery.frozen and enabled._host_wait_aborted
     with pytest.raises(NotifyWaitAborted):
         enabled.dispatch(None)
@@ -385,6 +390,20 @@ def test_freeze_during_submission(monkeypatch, api, operation):
             "release",
             "peer_release",
             "construct",
+            "peer_prepare",
+            "connect",
+            "peer_connect",
+            "lost_connect",
+            "instance_submit",
+            "peer_instance_submit",
+            "lost_instance_submit",
+            "instance_wait",
+            "peer_instance_wait",
+            "metadata",
+            "peer_metadata",
+            "control",
+            "peer_control",
+            "workspace",
             "enable",
             "peer_setup",
             "peer_ready",
@@ -408,9 +427,17 @@ def test_resume_rebuild_in_place(monkeypatch, api, failure):
     group = object()
     stream = SimpleNamespace(synchronize=lambda: None)
     calls, releases, barriers, preparations, commits = [], [], [], [], []
-    stages = 0
-    ready_stage = 2 if v1 else 4
-    syncs = []
+    stages = ["release", "prepare", "connect", "instance_submit", "instance_wait", "metadata", "control", "setup"]
+    if not v1:
+        stages += ["submit", "timeout"]
+    ready = stages[-1]
+    if failure in ("none", "trace"):
+        stages.append("trace")
+    votes, steps, syncs, rebuilt = [], [], [], []
+
+    def current_stage():
+        return stages[len(votes) % len(stages)]
+
     traces = []
 
     def attach(*args, **kwargs):
@@ -432,7 +459,6 @@ def test_resume_rebuild_in_place(monkeypatch, api, failure):
     monkeypatch.setattr(dist, "get_world_size", lambda _: 4)
 
     def gather(out, value, group):
-        nonlocal stages
         assert group is buf.group
         if value.numel() == 7:
             for rank, part in enumerate(out):
@@ -441,13 +467,14 @@ def test_resume_rebuild_in_place(monkeypatch, api, failure):
                 if rank == 3 and interrupt:
                     part[5] -= 1
             return
-        stages += 1
+        stage = current_stage()
+        votes.append(stage)
         assert buf._recovery.frozen and buf._host_wait_aborted
-        if (failure == "lost_ready" and stages == ready_stage) or (failure == "lost_submit" and stages == 3):
+        if failure == "lost_" + stage or (failure == "lost_ready" and stage == ready):
             raise TimeoutError("lost vote")
         for part in out:
             part.copy_(value)
-        if stages == {"peer_release": 1, "peer_setup": 2, "peer_submit": 3, "peer_ready": ready_stage}.get(failure):
+        if failure == "peer_" + stage or (failure == "peer_ready" and stage == ready):
             out[2].zero_()
 
     def native(*args):
@@ -465,21 +492,39 @@ def test_resume_rebuild_in_place(monkeypatch, api, failure):
                 raise RuntimeError("enable failed")
             instance.generation = generation
 
+        def step(name):
+            assert current_stage() == ("setup" if name == "workspace" else name)
+            assert buf._destroyed and buf._recovery.frozen
+            steps.append(name)
+            if failure == name:
+                raise RuntimeError(f"local {name} failure")
+
         def submit():
-            assert buf._destroyed and buf._recovery.frozen and instance is not barriers[-1]
-            assert stages % (ready_stage + 1) == 2
+            assert instance is not barriers[-1] and current_stage() == "submit"
             if failure == "submit":
                 raise RuntimeError("barrier launch failed")
             barriers.append(instance)
 
         def synchronize():
-            stage = stages % (ready_stage + 1)
+            stage = current_stage()
+            assert stage in ("setup", "timeout")
             syncs.append(stage)
-            assert stage in (1, 3)
-            if (stage == 1 and failure == "pre_sync") or (stage == 3 and failure == "timeout"):
+            if (stage == "setup" and failure == "pre_sync") or (stage == "timeout" and failure == "timeout"):
                 raise TimeoutError("stream timeout")
 
+        def commit():
+            assert votes[-1] == stages[-1] and not len(votes) % len(stages)
+            rebuilt.append(instance)
+
         instance = SimpleNamespace(
+            _connect_for_rebuild=lambda: step("connect"),
+            _submit_instance_barrier=lambda: step("instance_submit"),
+            _finish_instance_barrier=lambda: step("instance_wait"),
+            _allocate_rebuild_meta=lambda: step("metadata"),
+            _allocate_rebuild_control=lambda: step("control"),
+            _finish_rebuild_setup=lambda: step("workspace"),
+            _commit_rebuild=commit,
+            is_initialized=lambda: True,
             _enable_fast_recovery=enable,
             _submit_rebuild_barrier=submit,
             _synchronize_rebuild_stream=synchronize,
@@ -532,28 +577,57 @@ def test_resume_rebuild_in_place(monkeypatch, api, failure):
             old_handle._buffer_token = token
         interrupt = True
         buf.abort_host_wait()
+        if v1:
+            assert not buf.is_available()
         if failure != "none":
             with pytest.raises((RuntimeError, TimeoutError), match="Buffer rebuild failed|lost vote"):
                 buf.resume()
-            assert not commits and buf._recovery.refused and buf._host_wait_aborted
+            assert not commits and not rebuilt and buf._recovery.refused and buf._host_wait_aborted
             with pytest.raises(RuntimeError):
                 alias.get_comm_stream()
-            assert len(calls) == (1 if failure in ("release", "peer_release", "construct") else 2)
-            if failure not in ("release", "peer_release", "construct", "enable"):
-                assert buf._native.frozen
-                assert (buf._slot._native_resources if v1 else buf.runtime) is None
-                assert releases == [old]  # Never free a potentially active new instance.
-            if failure == "enable":
+            if v1:
+                assert not alias.is_available()
+            failed = failure.removeprefix("peer_").removeprefix("lost_")
+            failed = {
+                "construct": "prepare",
+                "enable": "setup",
+                "workspace": "setup",
+                "pre_sync": "setup",
+                "event": "setup",
+                "ready": ready,
+            }.get(failed, failed)
+            assert votes == stages[: stages.index(failed) + 1]
+            assert steps == [("workspace" if name == "setup" else name) for name in votes[2:8]]
+            if failure in ("release", "peer_release", "construct"):
+                assert len(calls) == 1 and releases == [old]
+            elif failure in (
+                "peer_prepare",
+                "connect",
+                "peer_connect",
+                "metadata",
+                "peer_metadata",
+                "control",
+                "peer_control",
+                "workspace",
+                "enable",
+            ):
+                # All ranks voted before the next launch. Local abort is safe.
                 assert buf._native is None and len(releases) == 2
-            submitted = failure in ("peer_submit", "lost_submit", "timeout", "peer_ready", "lost_ready", "trace")
-            assert len(barriers) == (0 if v1 else 1 + int(submitted))
+            else:
+                # Neither a timeout nor a lost vote proves a peer's device is idle.
+                assert buf._native is not None and releases == [old]
+                if "setup" in votes:
+                    assert buf._native.frozen
+                    assert (buf._slot._native_resources if v1 else buf.runtime) is None
+                buf.abort_local()  # Simulate the framework fencing the new domain.
+                assert buf._native is None and len(releases) == 2
             if not v1:
-                expected = [] if failure in ("release", "peer_release", "construct", "enable", "event") else [1]
-                if failure in ("timeout", "peer_ready", "lost_ready", "trace"):
-                    expected.append(3)
-                assert syncs == expected
-                if failure in ("event", "pre_sync", "submit", "peer_submit", "lost_submit", "timeout"):
-                    assert stages == {"event": 2, "pre_sync": 2, "timeout": 4}.get(failure, 3)
+                assert len(barriers) == 1 + int("submit" in votes and failure != "submit")
+                assert syncs == [
+                    s
+                    for s in votes
+                    if s == "timeout" or (s == "setup" and failure not in ("workspace", "enable", "event"))
+                ]
             return
 
         assert alias.resume() is True
@@ -563,23 +637,27 @@ def test_resume_rebuild_in_place(monkeypatch, api, failure):
         assert buf._recovery.generation == buf._native.generation != old.generation
         assert buf._recovery.round == 0 and not buf._locally_aborted
         assert buf._handle_token is not token and releases[-1] is old and preparations[-1] is old
-        assert calls[-1][7] != calls[0][7] and calls[-1][:7] + calls[-1][8:] == calls[0][:7] + calls[0][8:]
+        assert calls[-1][-1] is True and calls[-1][7] != calls[0][7]
+        assert calls[-1][:7] + calls[-1][8:-1] == calls[0][:7] + calls[0][8:]
+        assert rebuilt[-1] is buf._native and votes == stages * attempt
         if v1:
-            assert buf._slot.owner is buf and buf._slot._native_resources is buf._native
+            assert buf.is_available() and buf._slot.owner is buf and buf._slot._native_resources is buf._native
             with pytest.raises(ValueError, match="different Buffer"):
                 buf._validate_slot(old_slot)
             with pytest.raises(ValueError, match="current V1 handle"):
                 buffer._validate_v1_owner(buf, old_handle)
         else:
             assert buf.runtime is buf._native is barriers[-1]
-            assert syncs == [1, 3] * attempt
+            assert syncs == ["setup", "timeout"] * attempt
             with pytest.raises(ValueError, match="different ElasticBuffer"):
                 buf._validate_handle(old_handle)
         # The very next recovery can take the fast path on the new generation.
         interrupt = False
         buf.abort_host_wait()
         assert buf.resume() is True and commits[-1] is buf._native
-        assert stages == attempt * (ready_stage + 1) and len(releases) == len(commits) == attempt
+        assert votes == stages * attempt and len(releases) == len(commits) == attempt
+        if v1:
+            assert buf.is_available()
     buf.abort_local()
 
 

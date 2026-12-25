@@ -244,7 +244,7 @@ class Buffer(BufferLifecycle):
         auto_policy = self._udma_auto_policy
 
         # Capture the resolved configuration, never the old SHMEM UID or runtime.
-        def create_native():
+        def create_native(*, rebuild=False):
             unique_id, bootstrap_key = _prepare_shmem_bootstrap(
                 resolved_group,
                 comm,
@@ -284,6 +284,7 @@ class Buffer(BufferLifecycle):
                 combine_notify,
                 False,  # V1 does not fuse layout/notify.
                 shmem_init_timeout_secs,
+                *((True,) if rebuild else ()),
             )
 
         with _BOOTSTRAP_LOCK:
@@ -390,7 +391,10 @@ class Buffer(BufferLifecycle):
         return self.get_comm_stream()
 
     def is_available(self) -> bool:
-        return not self._destroyed and bool(self._native.is_initialized())
+        """Report local availability. A frozen Buffer stays unavailable until resume succeeds."""
+        if self._destroyed or (self.enable_fast_recovery and self._recovery.frozen):
+            return False
+        return bool(self._native.is_initialized())
 
     def acquire_slot(self) -> Slot:
         with self._lock:

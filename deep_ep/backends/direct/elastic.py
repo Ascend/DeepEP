@@ -335,7 +335,7 @@ class ElasticBuffer(BufferLifecycle):
         auto_policy = self._udma_auto_policy
 
         # Capture the resolved configuration, never the old SHMEM UID or runtime.
-        def create_native():
+        def create_native(*, rebuild=False):
             unique_id, bootstrap_key = _prepare_shmem_bootstrap(
                 resolved_group,
                 None,
@@ -375,6 +375,7 @@ class ElasticBuffer(BufferLifecycle):
                 combine_notify,
                 fused_layout_notify,
                 shmem_init_timeout_secs,
+                *((True,) if rebuild else ()),
             )
 
         with _BOOTSTRAP_LOCK:

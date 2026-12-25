@@ -43,6 +43,17 @@ public:
     // Unlike the destructor, propagate cleanup errors to the caller.
     void DestroyAfterBarrier();
     void AbortLocal();
+    // Rebuilds have a CPU agreement between setup, launch and completion.
+    void DeferForRebuild();
+    void ConnectForRebuild();
+    void SubmitInstanceBarrier();
+    void FinishInstanceBarrier();
+    void CommitRebuild();
+    bool Rebuilding() const
+    {
+        return rebuild_ != nullptr;
+    }
+    void WaitRebuildStream(aclrtStream stream) const;
     bool LocalAbortStarted() const
     {
         return local_abort_started_;
@@ -143,7 +154,11 @@ private:
     uint32_t notify_host_timeout_seconds_ = 0;
 
     std::vector<uint64_t> PeerQpMasks() const;
+    struct InitArgs;
+    std::unique_ptr<InitArgs> rebuild_;
     void InitRuntime();
+    void ConnectRuntime(InitArgs& args);
+    void CheckIdentity();
     aclrtContext device_context_ = nullptr;
     void AllocateHugePageWorkspace();
     void ReleaseHugePageWorkspace();

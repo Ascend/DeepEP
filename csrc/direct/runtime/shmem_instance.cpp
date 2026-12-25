@@ -73,6 +73,15 @@ void FillInitAttributes(int rank, int world_size, uint64_t local_mem_size, const
 
 }  // namespace
 
+// The SDK stores a pointer to uid in attributes. Keep both at a stable address
+// across the CPU vote, without holding the instance lock or changing the environment.
+struct ShmemInstance::InitArgs {
+    aclshmemx_init_attr_t attributes{};
+    aclshmemx_uniqueid_t uid{};
+    aclrtStream stream = nullptr;
+    bool submitted = false;
+};
+
 std::vector<int64_t> GetShmemUniqueId()
 {
     deepep::InstanceLock lock(deepep::instance_mutex());
@@ -293,14 +302,8 @@ void ShmemInstance::Init()
     deepep::InstanceLock lock(deepep::instance_mutex());
     try {
         InitRuntime();
-        deepep::select_instance(instance_id_);
-        ffts_addr_ = shmemx_get_ffts_config();
-        const int actual_rank = aclshmem_my_pe();
-        const int actual_world_size = aclshmem_n_pes();
-        if (actual_rank != rank_ || actual_world_size != world_size_) {
-            throw std::runtime_error("CANN SHMEM PE information does not match the process group");
-        }
-
+        if (Rebuilding()) return;
+        CheckIdentity();
         deepep_instance_barrier(instance_id_, ffts_addr_);
         initialized_ = true;
     } catch (...) {
@@ -447,22 +450,19 @@ void ShmemInstance::InitRuntime()
     TORCH_CHECK(!LocalAbortStarted(), "locally aborted instance cannot be reinitialized");
     instance_id_ = deepep_reserve_instance(config.str().c_str());
     sdk_released_ = false;
-    bool runtime_started = false;
     try {
         const bool udma = (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0;
         if (first && shared_jetty_ && world_size_ > static_cast<int>(ascend_deepep::udma::kQpCount * 8 + 1))
             throw std::invalid_argument("shared Jetty supports at most 257 ranks");
-        aclshmemx_init_attr_t attributes{};
+        InitArgs local;
+        auto& args = rebuild_ ? *rebuild_ : local;
+        auto& attributes = args.attributes;
         FillInitAttributes(rank_, world_size_, local_mem_size_, ip_port_, data_op_engine_type_, &attributes);
-        // Keep an aligned, rank-local copy alive throughout both initialization paths.
-        aclshmemx_uniqueid_t uid{};
-        auto init_flags = ACLSHMEMX_INIT_WITH_DEFAULT;
         if (!unique_id_.empty()) {
-            auto* bytes = reinterpret_cast<unsigned char*>(&uid);
+            auto* bytes = reinterpret_cast<unsigned char*>(&args.uid);
             std::copy(unique_id_.begin(), unique_id_.end(), bytes);
             ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_attr_uniqueid_args(
-                rank_, world_size_, static_cast<int64_t>(local_mem_size_), &uid, &attributes));
-            init_flags = ACLSHMEMX_INIT_WITH_UNIQUEID;
+                rank_, world_size_, static_cast<int64_t>(local_mem_size_), &args.uid, &attributes));
         }
 
         // Set after UID attribute setup, which may restore SDK defaults.
@@ -483,39 +483,16 @@ void ShmemInstance::InitRuntime()
                 shared_jetty_ ? ACLSHMEM_CONFIG_ENABLED : ACLSHMEM_CONFIG_DISABLED;
         }
         attributes.instance_id = instance_id_;
-        deepep::InstanceEndpoint endpoint(attributes);
-        {
-            if (use_1g_huge_pages_) {
-                AllocateHugePageWorkspace();
-                aclshmemx_buffer_optional_attr_t optional_attributes{};
-                optional_attributes.mem_handle = workspace_handle_;
-                aclshmemx_buffer_desc_t descriptor{};
-                descriptor.addr = workspace_source_ptr_;
-                descriptor.size = workspace_allocation_size_;
-                descriptor.optional_attr = &optional_attributes;
-                // One descriptor keeps every existing kernel offset unchanged: workspace byte 0 is
-                // symmetric-heap byte 0, and padding exists only beyond the public workspace capacity.
-                ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_init_attr_with_buffers(init_flags, &attributes, &descriptor, 1));
-                runtime_started = true;
-                workspace_ptr_ = aclshmemx_get_buffer_ptr(workspace_source_ptr_);
-                if (workspace_ptr_ == nullptr) {
-                    throw std::runtime_error("CANN SHMEM failed to translate the 1 GiB huge-page workspace");
-                }
-            } else {
-                ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_init_attr(init_flags, &attributes));
-                runtime_started = true;
-            }
-        }
-        bootstrap_keys.emplace(instance_id_, bootstrap_key_);
-        acquired_global_runtime_ = true;
+        if (use_1g_huge_pages_) AllocateHugePageWorkspace();
+        if (Rebuilding()) return;  // Local preparation only. All ranks vote before SDK initialization.
+        ConnectRuntime(args);
     } catch (...) {
         const auto original_error = std::current_exception();
         // The selected SDK rolls back a failed init itself. Never finalize a
         // different live instance. A failed finalize retains both its reservation
         // and backing memory, including through Init's outer DestroyNoThrow().
-        if (runtime_started && aclshmemx_finalize(instance_id_) != 0) {
-            acquired_global_runtime_ = true;
-        } else {
+        if (!acquired_global_runtime_ || aclshmemx_finalize(instance_id_) == 0) {
+            acquired_global_runtime_ = false;
             deepep_release_instance(instance_id_);
             try {
                 ReleaseHugePageWorkspace();
@@ -524,6 +501,91 @@ void ShmemInstance::InitRuntime()
         }
         std::rethrow_exception(original_error);
     }
+}
+
+void ShmemInstance::ConnectRuntime(InitArgs& args)
+{
+    const auto init_flags = unique_id_.empty() ? ACLSHMEMX_INIT_WITH_DEFAULT : ACLSHMEMX_INIT_WITH_UNIQUEID;
+    auto& attributes = args.attributes;
+    deepep::InstanceEndpoint endpoint(attributes);
+    if (use_1g_huge_pages_) {
+        aclshmemx_buffer_optional_attr_t optional_attributes{};
+        optional_attributes.mem_handle = workspace_handle_;
+        aclshmemx_buffer_desc_t descriptor{};
+        descriptor.addr = workspace_source_ptr_;
+        descriptor.size = workspace_allocation_size_;
+        descriptor.optional_attr = &optional_attributes;
+        ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_init_attr_with_buffers(init_flags, &attributes, &descriptor, 1));
+        acquired_global_runtime_ = true;
+        workspace_ptr_ = aclshmemx_get_buffer_ptr(workspace_source_ptr_);
+        TORCH_CHECK(workspace_ptr_, "CANN SHMEM failed to translate the 1 GiB huge-page workspace");
+    } else {
+        ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_init_attr(init_flags, &attributes));
+        acquired_global_runtime_ = true;
+    }
+    bootstrap_keys.emplace(instance_id_, bootstrap_key_);
+}
+
+void ShmemInstance::CheckIdentity()
+{
+    deepep::select_instance(instance_id_);
+    ffts_addr_ = shmemx_get_ffts_config();
+    if (aclshmem_my_pe() != rank_ || aclshmem_n_pes() != world_size_) {
+        throw std::runtime_error("CANN SHMEM PE information does not match the process group");
+    }
+}
+
+void ShmemInstance::DeferForRebuild()
+{
+    TORCH_CHECK(!initialized_ && !acquired_global_runtime_ && !rebuild_, "invalid SHMEM rebuild");
+    rebuild_ = std::make_unique<InitArgs>();
+}
+
+void ShmemInstance::ConnectForRebuild()
+{
+    deepep::InstanceLock lock(deepep::instance_mutex());
+    TORCH_CHECK(rebuild_ && !acquired_global_runtime_, "missing SHMEM rebuild preparation");
+    ConnectRuntime(*rebuild_);
+    CheckIdentity();
+#ifdef DEEPEP_TEST_RECOVERY_INJECTION
+    if (std::getenv("DEEPEP_TEST_FAIL_REBUILD_STREAM")) {
+        throw std::runtime_error("injected instance barrier stream creation failure");
+    }
+#endif
+    aclrtStream stream = nullptr;
+    ASCEND_DEEPEP_CHECK_ACL(aclrtCreateStream(&stream));
+    rebuild_->stream = stream;
+}
+
+void ShmemInstance::SubmitInstanceBarrier()
+{
+    TORCH_CHECK(rebuild_ && rebuild_->stream && !rebuild_->submitted, "missing instance barrier stream");
+    rebuild_->submitted = true;
+    (void)aclrtGetLastError(ACL_RT_THREAD_LEVEL);
+    deepep_instance_sync_do(rebuild_->stream, instance_id_, ffts_addr_, false);
+    ASCEND_DEEPEP_CHECK_ACL(aclrtGetLastError(ACL_RT_THREAD_LEVEL));
+}
+
+void ShmemInstance::WaitRebuildStream(aclrtStream stream) const
+{
+    const auto timeout_ms = npu_timeout_cycles_ / (1000 * ascend_deepep::kNpuSystemCyclesPerUs);
+    TORCH_CHECK(timeout_ms > 0 && timeout_ms <= std::numeric_limits<int32_t>::max(), "invalid rebuild timeout");
+    ASCEND_DEEPEP_CHECK_ACL(aclrtSynchronizeStreamWithTimeout(stream, static_cast<int32_t>(timeout_ms)));
+}
+
+void ShmemInstance::FinishInstanceBarrier()
+{
+    TORCH_CHECK(rebuild_ && rebuild_->stream && rebuild_->submitted, "missing instance barrier submission");
+    WaitRebuildStream(rebuild_->stream);
+    ASCEND_DEEPEP_CHECK_ACL(aclrtDestroyStream(rebuild_->stream));
+    rebuild_->stream = nullptr;
+    initialized_ = true;
+}
+
+void ShmemInstance::CommitRebuild()
+{
+    TORCH_CHECK(rebuild_ && initialized_ && recovery_, "incomplete SHMEM rebuild");
+    rebuild_.reset();
 }
 
 void ShmemInstance::Barrier()
@@ -674,10 +736,23 @@ void ShmemInstance::ReleaseNotifyHostCounts()
 void ShmemInstance::AbortLocal()
 {
     deepep::InstanceLock lock(deepep::instance_mutex());
-    if (!acquired_global_runtime_) return;
+    if (!acquired_global_runtime_ && !rebuild_) return;
     aclrtContext current = nullptr;
     ASCEND_DEEPEP_CHECK_ACL(aclrtGetCurrentContext(&current));
     TORCH_CHECK(current && current == device_context_, "abort_local requires the original Buffer device context");
+    if (rebuild_ && rebuild_->stream) {
+        // A failed submission or wait may still have work in flight. Only
+        // the owner may enter this path after fencing the new instance.
+        ASCEND_DEEPEP_CHECK_ACL(aclrtDestroyStream(rebuild_->stream));
+        rebuild_->stream = nullptr;
+    }
+    if (!acquired_global_runtime_) {
+        // SDK init was skipped or rolled back. Never abort the active sibling.
+        ReleaseHugePageWorkspace();
+        deepep_release_instance(instance_id_);
+        rebuild_.reset();
+        return;
+    }
     // An earlier attempt may have removed the context before returning an error.
     // Resolve the reserved ID again so a retry cannot abort the fallback instance.
     if (!sdk_released_) deepep::select_instance(instance_id_);
@@ -693,11 +768,13 @@ void ShmemInstance::AbortLocal()
     bootstrap_keys.erase(instance_id_);
     deepep_release_instance(instance_id_);
     acquired_global_runtime_ = false;
+    rebuild_.reset();
     ffts_addr_ = 0;
 }
 
 void ShmemInstance::DestroyImpl(bool synchronize)
 {
+    TORCH_CHECK(!Rebuilding(), "cannot collectively destroy an uncommitted SHMEM instance");
     TORCH_CHECK(!LocalAbortStarted(), "cannot collectively destroy a locally aborted SHMEM instance");
     if (!initialized_ && !acquired_global_runtime_ && workspace_source_ptr_ == nullptr &&
         workspace_handle_ == nullptr) {
@@ -734,7 +811,7 @@ void ShmemInstance::DestroyNoThrow() noexcept
 {
     // A frozen domain may contain an interrupted collective. Its owner
     // must explicitly isolate and abort it, never finalize it from GC.
-    if (LocalAbortStarted() || (recovery_ && recovery_->Frozen())) return;
+    if (Rebuilding() || LocalAbortStarted() || (recovery_ && recovery_->Frozen())) return;
     try {
         DestroyImpl(false);
     } catch (...) {
@@ -753,7 +830,7 @@ bool ShmemInstance::Initialized() const
 
 bool ShmemInstance::IsAvailable() const
 {
-    return initialized_;
+    return initialized_ && !Rebuilding() && !(recovery_ && recovery_->Frozen());
 }
 
 int64_t ShmemInstance::Rank() const

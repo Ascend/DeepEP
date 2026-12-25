@@ -1,4 +1,4 @@
-"""EP4 Global Clos recovery. See docs/machine_backends.md for the test build.
+"""EP4 Global Clos recovery. See RECOVERY.md for the test build.
 
 Use --smoke for a normal wheel. Full injection never terminates a device kernel.
 """
@@ -75,6 +75,7 @@ def main():
     os.environ["DEEPEP_CLOS_NOTIFY_HOST_POLL"] = "1"
     os.environ.pop("DEEPEP_TEST_CANCEL_NOTIFY", None)
     os.environ.pop("DEEPEP_TEST_DROP_DISPATCH_ACK", None)
+    os.environ.pop("DEEPEP_TEST_FAIL_REBUILD_STREAM", None)
     rank = int(os.environ["RANK"])
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("hccl")
@@ -99,6 +100,8 @@ def main():
         return state
 
     def assert_closed(owner):
+        if args.api == "v1":
+            assert not owner.is_available()
         try:
             owner.barrier()
         except NotifyWaitAborted:
@@ -143,6 +146,8 @@ def main():
         # before exercising communication on the recovered Buffer.
         dist.barrier(group=control)
         assert buf._native is native and native.get_workspace_ptr() == address
+        if args.api == "v1":
+            assert buf.is_available()
         check_old_handle(buf, cfg, rank, previous)
         previous = check_pair(buf, 2.0 * round_id)[3]
         expected += 6
@@ -180,6 +185,8 @@ def main():
             raise AssertionError("rebuild did not complete")
         dist.barrier(group=control)
         assert alias is buf and alias._native is not native
+        if args.api == "v1":
+            assert alias.is_available()
         assert alias._recovery.generation != generation and alias._native.get_workspace_ptr()
         check_old_handle(alias, cfg, rank, previous)
         check_pair(alias, 10.0)
@@ -190,7 +197,28 @@ def main():
             raise AssertionError("new runtime could not be reused")
         dist.barrier(group=control)
         check_pair(buf, 12.0)
-        buf.destroy()
+        # A failure after SDK initialization must be reported by all peers
+        # before any of them launches the new instance's device barrier.
+        if rank == 0:
+            os.environ["DEEPEP_TEST_DROP_DISPATCH_ACK"] = "1"
+            os.environ["DEEPEP_TEST_FAIL_REBUILD_STREAM"] = "1"
+        try:
+            checks.dispatch(buf, cfg, rank, 14.0)
+            state = stop_and_inspect(buf, 2)
+            assert state["submitted_seq"] - state["completed_seq"] == int(rank == 0)
+            try:
+                buf.resume(control)
+            except RuntimeError as exc:
+                if "SHMEM initialization on EP ranks [0]" not in str(exc):
+                    raise
+            else:
+                raise AssertionError("new instance admitted after rank 0 stream failure")
+            assert buf._destroyed and buf._native is None
+            if args.api == "v1":
+                assert not buf.is_available()
+        finally:
+            os.environ.pop("DEEPEP_TEST_DROP_DISPATCH_ACK", None)
+            os.environ.pop("DEEPEP_TEST_FAIL_REBUILD_STREAM", None)
     dist.barrier(group=control)
     check_pair(other, 32.0)
     other.destroy()
