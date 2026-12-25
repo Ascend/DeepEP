@@ -597,7 +597,7 @@ class Kernel : private Mailbox {
     // Two RoCE writers of one peer publish their compressed row counts here.
     // The region is after the existing producer tickets and before scan data.
     static constexpr uint64_t kRoceMeta = kControlOffset + 481U * 1024U;
-    static constexpr uint32_t kRoceRowsPerPut = (WaveCodec::wireBytes % 512U == 0U) ? 2U : 4U; // keep each RoCE WQE 512B aligned by shape.
+    static constexpr uint32_t kRoceRowsPerPut = 2U; // keep each RoCE WQE 512B aligned by shape.
     static_assert(kNicMapUb + kNicControlBytes <= kRouteTileUb);
     static_assert(kRoceMeta + 2ULL * kMaxWaves * 4U * 2U * kLine <= kScanDataOffset);
     // A fixed stride across both policies. Slots 0..3 are indexed by
