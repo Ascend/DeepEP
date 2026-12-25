@@ -90,7 +90,8 @@ public:
     {
         if constexpr (TopkWeightsPrefetch) {
             GlobalTensor<float> src;
-            src.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(metadata) + static_cast<uint64_t>(row) * META_INFO_SIZE);
+            src.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(metadata) +
+                                static_cast<uint64_t>(row) * META_INFO_SIZE);
             DataCopy(weightUb_, src, count * META_INFO_SIZE);
         }
     }
@@ -481,9 +482,9 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
                     ubPointers.firstInput, ubPointers.secondInput, output, scales, RouteWeights(), tileRowCount,
                     tileColumnCount, TileN, outputRowStrideElements, -clampLimit_);
             } else {
-                DeepInferSwiGluQuant<TopkWeightsPrefetch>(
-                    ubPointers.firstInput, ubPointers.secondInput, output, scales, RouteWeights(), tileRowCount,
-                    tileColumnCount, TileN, outputRowStrideElements, clampLimit_);
+                DeepInferSwiGluQuant<TopkWeightsPrefetch>(ubPointers.firstInput, ubPointers.secondInput, output, scales,
+                                                          RouteWeights(), tileRowCount, tileColumnCount, TileN,
+                                                          outputRowStrideElements, clampLimit_);
             }
             compat = true;
         }

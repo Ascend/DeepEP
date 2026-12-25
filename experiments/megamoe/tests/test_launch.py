@@ -160,9 +160,13 @@ def test_benchmark_only_provisions_hccl_for_capable_cross_host_w4(monkeypatch, w
     monkeypatch.setattr(backend, "_board_supports_udma", lambda: True)
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "auto")
     monkeypatch.setenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "dedicated")
-    policy = dict(model=dict(hidden=2560, intermediate_hidden=640, num_topk=10,
-                             num_experts=512, num_shared_experts=1),
-                  routed_mode=mode, activation="swiglu", activation_clamp=10.0, route_weight_before_quant=True)
+    policy = dict(
+        model=dict(hidden=2560, intermediate_hidden=640, num_topk=10, num_experts=512, num_shared_experts=1),
+        routed_mode=mode,
+        activation="swiglu",
+        activation_clamp=10.0,
+        route_weight_before_quant=True,
+    )
 
     def needs_hccl(**changes):
         return benchmark._needs_hccl({**policy, **changes}, world, min(8, world), 1024)

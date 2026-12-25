@@ -168,9 +168,7 @@ def test_store_group_public_configuration_and_prepare_without_process_group(back
 
     monkeypatch.setattr(backend.dist, "get_world_size", forbidden)
     monkeypatch.setattr(backend.dist, "all_gather_object", forbidden)
-    buffer = api.SymmBuffer(
-        group, 4, 17, 2, 1024, 256, route_weight_before_quant=False, variable_token_counts=False
-    )
+    buffer = api.SymmBuffer(group, 4, 17, 2, 1024, 256, route_weight_before_quant=False, variable_token_counts=False)
     buffer.topk_idx.data[:] = [0, 1]
     buffer.topk_weights.data[:] = [0.4, 0.6]
     buffer.validate_inputs(17)

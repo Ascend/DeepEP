@@ -10,7 +10,7 @@
 
 namespace MegaMoePanel {
 
-template<uint32_t Half, bool Trace, bool Preweight>
+template <uint32_t Half, bool Trace, bool Preweight>
 __aicore__ inline void activate(const Flow& f, const Tile& tile, Clock<Trace>& clock, uint32_t sequence = 0)
 {
     constexpr uint32_t lane = Packed && Half == 0 ? 0 : 1;
@@ -33,22 +33,22 @@ __aicore__ inline void activate(const Flow& f, const Tile& tile, Clock<Trace>& c
     // even when it can run ahead of the cube issue watermark.
     if constexpr (Packed && Half == 0) take<PIPE_V>(lane, slot.credit());
     if constexpr (Preweight) {
-    if (!tile.shared && (Packed || Half == 0)) {
-        // FIX credits cover the payload, not this independently prefetched
-        // route-weight buffer. Wait for its previous vector consumer.
-        fence<PIPE_V, PIPE_MTE2>(6U + Half);
-        constexpr auto hint = Packed ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
-                                     : asc_load_l2_cache_mode::NOTALLOC_KEEP;
-        const uint32_t bytes = (Packed ? rows : tile.rows) * sizeof(float);
-        constexpr uint32_t stride = Packed ? 512 : 1024;
-        asc_copy_gm2ub_align(weights, f.weights(tile.block) + offset, 1, bytes, 0, 0, false, hint, stride, stride);
-        signal<PIPE_MTE2, PIPE_V>(1);
-    }
+        if (!tile.shared && (Packed || Half == 0)) {
+            // FIX credits cover the payload, not this independently prefetched
+            // route-weight buffer. Wait for its previous vector consumer.
+            fence<PIPE_V, PIPE_MTE2>(6U + Half);
+            constexpr auto hint =
+                Packed ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP;
+            const uint32_t bytes = (Packed ? rows : tile.rows) * sizeof(float);
+            constexpr uint32_t stride = Packed ? 512 : 1024;
+            asc_copy_gm2ub_align(weights, f.weights(tile.block) + offset, 1, bytes, 0, 0, false, hint, stride, stride);
+            signal<PIPE_MTE2, PIPE_V>(1);
+        }
     }
     if constexpr (!Packed || Half != 0) take<PIPE_V>(lane, slot.credit());
     if (tile.shared) {
-        MegaMoeOptimizedImpl::DeepInferSwiGluQuant<false, false, false, true>(
-            input, input + 128, data, exponents, nullptr, rows, 128, 256, 128, f.a.clamp);
+        MegaMoeOptimizedImpl::DeepInferSwiGluQuant<false, false, false, true>(input, input + 128, data, exponents,
+                                                                              nullptr, rows, 128, 256, 128, f.a.clamp);
     } else {
         if constexpr (Preweight && (Packed || Half == 0)) waitFlag<PIPE_MTE2, PIPE_V>(1);
         MegaMoeOptimizedImpl::DeepInferSwiGluQuant<Preweight, Packed, false, true>(
@@ -57,8 +57,7 @@ __aicore__ inline void activate(const Flow& f, const Tile& tile, Clock<Trace>& c
     fence<PIPE_V, PIPE_MTE3>(1);
     const uint32_t bytes = Packed && !tile.shared ? 64 : 128;
     auto* dst = f.input(tile.shared, false, tile.block) + (offset * f.upCols() + tile.column) * bytes;
-    auto* sf = reinterpret_cast<__gm__ int16_t*>(f.scales(tile.shared, false, tile.block)) +
-               tile.column * 512 + offset;
+    auto* sf = reinterpret_cast<__gm__ int16_t*>(f.scales(tile.shared, false, tile.block)) + tile.column * 512 + offset;
     // G2 is read across all column owners, not just the preceding FIX owner.
     constexpr auto store = static_cast<asc_store_l2_cache_mode>(12);  // shared, write-through
     asc_copy_ub2gm_align(dst, data, rows, bytes, store, f.upCols() * bytes, bytes);
@@ -75,8 +74,7 @@ __aicore__ inline void publishActivation(const Flow& f, const Tile& tile, bool u
     const auto phase = tile.shared ? (upper ? SharedUpper : SharedUp) : (upper ? Upper : Up);
     asc_sync_pipe(PIPE_MTE3);
     asc_set_atomic_add_int32();
-    asc_copy_ub2gm_align(f.line(phase, tile.block), value, 1, 32,
-                         asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, 32, 32);
+    asc_copy_ub2gm_align(f.line(phase, tile.block), value, 1, 32, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, 32, 32);
     asc_set_atomic_none();
 }
 
@@ -88,7 +86,7 @@ __aicore__ inline void initDelta(const Flow& f)
     fence<PIPE_S, PIPE_MTE3>(0);
 }
 
-template<bool Trace, bool Preweight>
+template <bool Trace, bool Preweight>
 __aicore__ inline uint32_t lower(const Flow& f, Clock<Trace>& clock)
 {
     initDelta(f);
@@ -128,7 +126,7 @@ struct Consumer {
         valid = false;
     }
 
-    template<bool Trace, bool Preweight>
+    template <bool Trace, bool Preweight>
     __aicore__ inline bool step(const Flow& f, Clock<Trace>& clock, bool deferSharedUp)
     {
         if (!issued(f) || (deferSharedUp && t.shared && t.up)) return false;
@@ -152,7 +150,7 @@ struct Consumer {
     }
 };
 
-template<bool Trace, bool Preweight, bool SingleOwner, bool Variable>
+template <bool Trace, bool Preweight, bool SingleOwner, bool Variable>
 __aicore__ inline void service(const Flow& f, Clock<Trace>& clock)
 {
     if constexpr (!Packed) arrive<PIPE_MTE3>(1, 0);
@@ -217,7 +215,7 @@ __aicore__ inline void retire(const Flow& f, uint32_t sub)
     asc_sync_data_barrier(DSB_DDR);
 }
 
-template<bool Trace, bool SingleOwner, bool Preweight, bool Variable>
+template <bool Trace, bool SingleOwner, bool Preweight, bool Variable>
 __aicore__ inline void run(const Args& a)
 {
     const uint32_t core = block_idx;
@@ -241,8 +239,10 @@ __aicore__ inline void run(const Args& a)
             publish<SingleOwner, Variable>(f, clock);
             asc_sync_pipe(PIPE_ALL);
             uint32_t encoded;
-            if constexpr (Packed) encoded = lower<Trace, Preweight>(f, clock);
-            else encoded = expand(f, clock);
+            if constexpr (Packed)
+                encoded = lower<Trace, Preweight>(f, clock);
+            else
+                encoded = expand(f, clock);
             asc_sync_pipe(PIPE_ALL);
             reduce<Trace, Preweight, Variable>(f, clock, 0, encoded);
             take<PIPE_S>(0, 7);

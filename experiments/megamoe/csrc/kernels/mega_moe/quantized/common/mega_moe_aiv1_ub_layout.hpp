@@ -66,15 +66,15 @@ MEGAMOE_UB_PLAN_INLINE Aiv1ResidentUbLayout MakeAiv1ResidentUbLayout(uint32_t hi
             metaBase + uint64_t(Aiv1ResidentUbLayout::CombineMetaRows) * Aiv1ResidentUbLayout::MetaWords * 4U,
             combineSlots,
             hidden != 0U && world != 0U && experts != 0U && routeItems != 0U && dispatchSlots >= 1U &&
-                dispatchSlots <= 6U && combineSlots >= 1U && combineSlots <= 6U &&
-                tokenScaleBytes != 0U && tokenScaleBytes == record.quantTokenScaleAlignBytes};
+                dispatchSlots <= 6U && combineSlots >= 1U && combineSlots <= 6U && tokenScaleBytes != 0U &&
+                tokenScaleBytes == record.quantTokenScaleAlignBytes};
 }
 
 // Dispatch shares UB with the 128-row activation tile and the Combine ring.
 // Preserve the slot count whenever a single aligned route batch still fits.
 template <typename Tiling>
 constexpr void FitAiv1Dispatch(Tiling& t, uint32_t ubBytes, int32_t minSlots, uint32_t combineSlots,
-                              uint32_t elemsPerByte = 1U)
+                               uint32_t elemsPerByte = 1U)
 {
     constexpr uint32_t step = 256U;
     const uint32_t limit = ubBytes < 256U * 1024U ? ubBytes : 256U * 1024U;

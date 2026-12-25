@@ -28,8 +28,14 @@ static_assert(Pages + ScalePages <= 8);
 struct UpSlot {
     uint32_t half, sequence;
     bool alternate;
-    __aicore__ inline uint32_t bank() const { return Packed || alternate ? (sequence & 1U) : half; }
-    __aicore__ inline uint32_t credit() const { return Packed ? half + 4U * bank() : bank(); }
+    __aicore__ inline uint32_t bank() const
+    {
+        return Packed || alternate ? (sequence & 1U) : half;
+    }
+    __aicore__ inline uint32_t credit() const
+    {
+        return Packed ? half + 4U * bank() : bank();
+    }
 };
 
 // A W4 routed panel and its SF panel use identical (expert, column) keys.
@@ -67,7 +73,7 @@ __aicore__ inline void nz(uint32_t stride)
 // Weight and activation exponents are kept as adjacent E8M0 pairs. Every
 // matrix gets one 32-pair slot, including the short last chunk of G2.
 __aicore__ inline void readExponents(uint32_t bytes, __gm__ int16_t* src, uint32_t pairs, uint32_t rows,
-                                    uint32_t rowBytes, asc_load_l2_cache_mode hint)
+                                     uint32_t rowBytes, asc_load_l2_cache_mode hint)
 {
     nz(ScalePairs);
     auto* dst = l1<int16_t>(bytes);
@@ -116,8 +122,8 @@ struct Matrix {
     }
 
     __aicore__ static inline void multiply(const Flow& f, const Tile& t, uint32_t serial, uint32_t page,
-                                          uint32_t sfPage, uint32_t aBank, uint32_t k, bool last,
-                                          uint32_t inputPage, bool second = false)
+                                           uint32_t sfPage, uint32_t aBank, uint32_t k, bool last, uint32_t inputPage,
+                                           bool second = false)
     {
         const uint32_t aligned = (t.rows + 15U) & ~15U;
         // Both A and B remain in NZ with a 256-row stride. The second
@@ -147,12 +153,12 @@ struct Matrix {
                 if (!t.shared && !n && !kFractal) take<PIPE_MTE1>(0, page);
             }
             asc_copy_l12l0b(b, l1<Operand>(BBase + page * Page), n * N / 16, kFractal, N / 16, K / Frac, 16, N / 16);
-            asc_copy_l12l0b_mx(bBank * Bank / 16, l1<fp8_e8m0_t>(BExp + sfPage * ScalePage), n * N / 16, sf,
-                               N / 16, Pairs, ScalePairs, Pairs);
+            asc_copy_l12l0b_mx(bBank * Bank / 16, l1<fp8_e8m0_t>(BExp + sfPage * ScalePage), n * N / 16, sf, N / 16,
+                               Pairs, ScalePairs, Pairs);
             fence<PIPE_MTE1, PIPE_M>(bBank);
             asc_mmad_mx(accum(n), a, b, aligned, K, N,
-                        last ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP,
-                        true, false, k == 0);
+                        last ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP, true, false,
+                        k == 0);
             signal<PIPE_M, PIPE_MTE1>(bBank);
             if (last) fix(f, t, serial, n, aligned);
         }
@@ -167,9 +173,9 @@ struct Matrix {
             const uint32_t event = 2U + (serial & 1U);
             auto* dst = f.output(t.shared, t.block) + t.column * Columns + n * N;
             if (!n) take<PIPE_FIX>(1, event);
-            asc_copy_l0c2gm(dst, accum(n), N, t.rows, f.width(), aligned,
-                            asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, asc_unit_flag_mode::ENABLE_UPDATE,
-                            asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE, false, true, false, false);
+            asc_copy_l0c2gm(dst, accum(n), N, t.rows, f.width(), aligned, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                            asc_unit_flag_mode::ENABLE_UPDATE, asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE, false,
+                            true, false, false);
             if (n + 1 == Stripes) arrive<PIPE_FIX>(1, event);
             return;
         }

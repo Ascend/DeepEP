@@ -15,17 +15,32 @@ constexpr uint32_t PanelUbBytes = 228U << 10;
 // "not ready", including when there are no incoming panels. The high bit
 // describes this rank's outgoing routes, independent of the peer protocol.
 constexpr uint32_t MaskedRoutes = 1U << 31;
-MEGAMOE_PANEL_FN uint32_t panelCount(uint32_t encoded) { return (encoded & ~MaskedRoutes) - 1U; }
-MEGAMOE_PANEL_FN bool hasMaskedRoutes(uint32_t encoded) { return (encoded & MaskedRoutes) != 0U; }
+MEGAMOE_PANEL_FN uint32_t panelCount(uint32_t encoded)
+{
+    return (encoded & ~MaskedRoutes) - 1U;
+}
+MEGAMOE_PANEL_FN bool hasMaskedRoutes(uint32_t encoded)
+{
+    return (encoded & MaskedRoutes) != 0U;
+}
 
 // Every interior cut is M16 aligned. Use one low bit of the first-row
 // field for the expert boundary so Cube and the weight feeder agree on B reuse.
 using Panel = uint32_t;
 constexpr uint32_t LastPanel = 1U << 16;
 static_assert(Window::MaxLocal <= 128U && Window::Peers * Window::Rows <= 65536U);
-MEGAMOE_PANEL_FN uint32_t panelExpert(Panel p) { return p & 127U; }
-MEGAMOE_PANEL_FN uint32_t panelRows(Panel p) { return (p >> 7) & 511U; }
-MEGAMOE_PANEL_FN uint32_t panelFirst(Panel p) { return (p & ~LastPanel) >> 16; }
+MEGAMOE_PANEL_FN uint32_t panelExpert(Panel p)
+{
+    return p & 127U;
+}
+MEGAMOE_PANEL_FN uint32_t panelRows(Panel p)
+{
+    return (p >> 7) & 511U;
+}
+MEGAMOE_PANEL_FN uint32_t panelFirst(Panel p)
+{
+    return (p & ~LastPanel) >> 16;
+}
 
 // Each credit owns one strided DMA, including its optional second row.
 // Both the plan and the vector kernel use these byte offsets.

@@ -189,8 +189,7 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::InitInputPrepareConf
 }
 
 template <int32_t QuantMode, bool Preweight>
-__aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::InitGmmConfigs(
-    int32_t dispatchFlagSlotsPerExpert)
+__aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::InitGmmConfigs(int32_t dispatchFlagSlotsPerExpert)
 {
     gmmExecutionConfig_ = {.blockJob = {.jobIndex = blockIdx_, .totalJobs = blockNum_},
                            .groupedMatmulMode = params_.tilingData->groupedMatmulMode,
@@ -560,9 +559,10 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::DispatchNextWave(Exp
     uint32_t groups = 0;
     ExpertTokenRange range{dispatchPosition, dispatchPosition};
     while (range.end.expertIdx < moeExpertPerRank_ && groups < mGroupsPerWave_) {
-        range.end = PlanNextExpertTokenRangeInWave<WAVE_ROWS>(
-            params_.workspaceInfo.expertRevTokenNumsPtr, countWorkspace_, moeExpertPerRank_, mGroupsPerWave_,
-            groups, range.end).end;
+        range.end =
+            PlanNextExpertTokenRangeInWave<WAVE_ROWS>(params_.workspaceInfo.expertRevTokenNumsPtr, countWorkspace_,
+                                                      moeExpertPerRank_, mGroupsPerWave_, groups, range.end)
+                .end;
     }
     DispatchTokenRange<ActivationType, QuantScaleOutType, WAVE_ROWS, Preweight>(
         tokenDispatchConfig_, commonConfig_, gmmExecutionConfig_.blockJob, syncWorkspaceLayout_, params_,

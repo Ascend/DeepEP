@@ -81,11 +81,7 @@ static constexpr int TOTAL_BUFFER_SIZE = WAVE_ID_OFFSET + WAVE_ID_TOTAL_SIZE;
 
 // Keep every existing event ID and stride. These optional AIV intervals and
 // one row count use only the alignment padding after the last dynamic slot.
-enum TailTiming {
-    AIV_EARLY_REDUCE = N_TIMING_ITEM_PER_CORE,
-    AIV_COMBINE_RECYCLE,
-    TAIL_TIMING_END
-};
+enum TailTiming { AIV_EARLY_REDUCE = N_TIMING_ITEM_PER_CORE, AIV_COMBINE_RECYCLE, TAIL_TIMING_END };
 static constexpr int EARLY_REDUCED_ROWS = TAIL_TIMING_END * 2;
 static_assert(EARLY_REDUCED_ROWS < N_TIMING_COUNTER_PER_CORE_ALIGN, "Timer counter padding exhausted");
 static_assert(TAIL_TIMING_END <= WAVE_ID_PER_CORE_ALIGN, "Timer wave padding exhausted");

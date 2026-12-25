@@ -35,8 +35,14 @@ def test_route_weight_enters_swiglu_before_mx_rounding(mode, soft):
     eye = np.eye(64, dtype=np.float32)
     w = np.array([-0.31, 0.0], dtype=np.float32)
     output = ref.expert_forward(
-        x, np.vstack([eye, -eye]), eye, route_weight=w, route_weight_before_quant=True,
-        routed_mode=mode, activation_clamp=2, soft_clamp=soft,
+        x,
+        np.vstack([eye, -eye]),
+        eye,
+        route_weight=w,
+        route_weight_before_quant=True,
+        routed_mode=mode,
+        activation_clamp=2,
+        soft_clamp=soft,
     )
     gate = 2 * np.tanh(x / 2) if soft else np.minimum(x, 2)
     up = -gate if soft else np.clip(-x, -2, 2)
@@ -193,22 +199,43 @@ def test_shifted_mix_and_both_mx_outputs(torch):
     dst = torch.full((t, h), 53, dtype=torch.bfloat16)
     state = torch.empty_like(source)
     buf = SimpleNamespace(
-        _runtime=SimpleNamespace(ensure_alive=lambda: None), num_max_tokens_per_rank=t + 1,
-        hidden=h, mma_type="fp4xfp4",
+        _runtime=SimpleNamespace(ensure_alive=lambda: None),
+        num_max_tokens_per_rank=t + 1,
+        hidden=h,
+        mma_type="fp4xfp4",
     )
     for name, width, dtype in (
-        ("x", h, torch.float8_e4m3fn), ("x_sf", h // 32, torch.float8_e8m0fnu),
-        ("x_fp4", h // 2, torch.uint8), ("x_fp4_sf", h // 32, torch.float8_e8m0fnu),
+        ("x", h, torch.float8_e4m3fn),
+        ("x_sf", h // 32, torch.float8_e8m0fnu),
+        ("x_fp4", h // 2, torch.uint8),
+        ("x_fp4_sf", h // 32, torch.float8_e8m0fnu),
     ):
         setattr(buf, name, torch.full((t + 1, width), 71, dtype=torch.uint8).view(dtype))
     outputs = mhc.mhc_outputs(buf, t)
     args = dict(
-        x=torch.zeros_like(dst), residual=source, shifted_prev_mix=use, post_mix=torch.zeros_like(use),
-        comb_res_mix=mix, fn=torch.zeros(24, 4 * h), mix_scales=torch.ones(3), mix_bases=torch.zeros(24),
-        hc_mult=4, hc_norm_eps=1e-5, hc_pre_eps=0, hc_post_scale=1, sinkhorn_eps=1e-5, num_sinkhorn_iters=2,
-        rmsnorm_weight=torch.ones(h), rmsnorm_eps=1 / h, rmsnorm_scale=1.0, new_residual=state,
-        new_prev_mix=torch.empty_like(use), new_post_mix=torch.empty_like(use), new_comb_res_mix=torch.empty_like(mix),
-        y_bf16=dst, **outputs,
+        x=torch.zeros_like(dst),
+        residual=source,
+        shifted_prev_mix=use,
+        post_mix=torch.zeros_like(use),
+        comb_res_mix=mix,
+        fn=torch.zeros(24, 4 * h),
+        mix_scales=torch.ones(3),
+        mix_bases=torch.zeros(24),
+        hc_mult=4,
+        hc_norm_eps=1e-5,
+        hc_pre_eps=0,
+        hc_post_scale=1,
+        sinkhorn_eps=1e-5,
+        num_sinkhorn_iters=2,
+        rmsnorm_weight=torch.ones(h),
+        rmsnorm_eps=1 / h,
+        rmsnorm_scale=1.0,
+        new_residual=state,
+        new_prev_mix=torch.empty_like(use),
+        new_post_mix=torch.empty_like(use),
+        new_comb_res_mix=torch.empty_like(mix),
+        y_bf16=dst,
+        **outputs,
     )
     with pytest.raises(ValueError, match="overlap"):
         mhc.mega_mhc(**dict(args, new_prev_mix=use))

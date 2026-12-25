@@ -403,10 +403,10 @@ template <typename QuantOutType, typename ActivationOutType, typename QuantScale
           uint32_t EpilogueTileM, bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false, bool IsShared = false,
           typename BlockEpilogue>
 __aicore__ inline void RunGmm1Mx(const GmmExecutionConfig& gmmConfig, const Params& gmmParams,
-                                   BlockEpilogue& epilogueOp, const GMMAddrInfo& gmmAddrInfo,
-                                   const ProblemShape& problemShape, uint32_t globalTokenStartIndex,
-                                   GmmRuntimeState& runtimeState, uint32_t expertIdx,
-                                   void* persistentBlockMmadContext = nullptr, bool allowWeightL2Bypass = false)
+                                 BlockEpilogue& epilogueOp, const GMMAddrInfo& gmmAddrInfo,
+                                 const ProblemShape& problemShape, uint32_t globalTokenStartIndex,
+                                 GmmRuntimeState& runtimeState, uint32_t expertIdx,
+                                 void* persistentBlockMmadContext = nullptr, bool allowWeightL2Bypass = false)
 {
     if constexpr (PackedElementTraits<QuantOutType>::ELEMENTS_PER_BYTE == 1U) {
         if (gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ) {

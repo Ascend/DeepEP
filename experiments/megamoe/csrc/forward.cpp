@@ -30,21 +30,22 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     c10::optional<torch::Tensor> shared_table, bool shared_is_nz, c10::optional<torch::Tensor> x_fp4,
     c10::optional<torch::Tensor> x_fp4_sf, c10::optional<torch::Tensor> rms_weight, double rms_eps, bool soft_clamp)
 {
-    TORCH_CHECK(!(soft_clamp || rms_weight) || (use_optimized && optimized_tiling_ &&
-                !compute_replay_ && !urma_plan_ && !optimized_tiling_->panelPipeline),
+    TORCH_CHECK(!(soft_clamp || rms_weight) || (use_optimized && optimized_tiling_ && !compute_replay_ && !urma_plan_ &&
+                                                !optimized_tiling_->panelPipeline),
                 "Extended epilogues require an ordinary optimized Wave plan");
     TORCH_CHECK(!soft_clamp || (!is_a4w4_ && activation_clamp.has_value() &&
-                optimized_tiling_->groupedMatmulMode == MegaMoeOptimizedImpl::GROUPED_MATMUL_MODE_A8W4),
+                                optimized_tiling_->groupedMatmulMode == MegaMoeOptimizedImpl::GROUPED_MATMUL_MODE_A8W4),
                 "Soft clamp requires A8W4 and a positive finite clamp");
     if (rms_weight) {
         CheckTensor(*rms_weight, 1, "rms_weight");
         TORCH_CHECK(rms_weight->device() == x.device() && rms_weight->scalar_type() == torch::kFloat32 &&
-                    rms_weight->numel() == tiling_.h && std::isfinite(rms_eps) && static_cast<float>(rms_eps) > 0 &&
-                    std::isfinite(static_cast<float>(rms_eps)), "RMSNorm requires FP32 gamma[H] and positive epsilon");
+                        rms_weight->numel() == tiling_.h && std::isfinite(rms_eps) && static_cast<float>(rms_eps) > 0 &&
+                        std::isfinite(static_cast<float>(rms_eps)),
+                    "RMSNorm requires FP32 gamma[H] and positive epsilon");
     }
     if (optimized_tiling_ && optimized_tiling_->panelPipeline) {
-        TORCH_CHECK(use_optimized && !compute_replay_ && !routed_table && !shared_table &&
-                    x_scales && optimized_tiling_->peerChannels,
+        TORCH_CHECK(use_optimized && !compute_replay_ && !routed_table && !shared_table && x_scales &&
+                        optimized_tiling_->peerChannels,
                     "LL requires prequantized inputs and direct prepared weights");
     }
     TORCH_CHECK(x_fp4.has_value() == is_a4w4_ && x_fp4_sf.has_value() == is_a4w4_,
@@ -263,14 +264,15 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     }
     const bool launch_flag = use_optimized ? compute_replay_ : shared_weight_fp8;
     if (use_optimized) {
-        mega_moe_optimized_kernel_do(
-            platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x), opt(x_scales),
-            ptr(topk_ids), ptr(topk_weights), w1_ptr, w2_ptr, s1_ptr, s2_ptr, sw1_ptr, sw2_ptr, ss1_ptr, ss2_ptr, ptr(y),
-            ptr(expert_tokens), ptr(workspace_), opt(timer), tiling, ffts_, launch_flag, opt(x_fp4), opt(x_fp4_sf));
+        mega_moe_optimized_kernel_do(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x),
+                                     opt(x_scales), ptr(topk_ids), ptr(topk_weights), w1_ptr, w2_ptr, s1_ptr, s2_ptr,
+                                     sw1_ptr, sw2_ptr, ss1_ptr, ss2_ptr, ptr(y), ptr(expert_tokens), ptr(workspace_),
+                                     opt(timer), tiling, ffts_, launch_flag, opt(x_fp4), opt(x_fp4_sf));
     } else {
-        mega_moe_kernel_do(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x), opt(x_scales),
-           ptr(topk_ids), ptr(topk_weights), w1_ptr, w2_ptr, s1_ptr, s2_ptr, sw1_ptr, sw2_ptr, ss1_ptr, ss2_ptr, ptr(y),
-           ptr(expert_tokens), ptr(workspace_), opt(timer), tiling, ffts_, launch_flag);
+        mega_moe_kernel_do(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x),
+                           opt(x_scales), ptr(topk_ids), ptr(topk_weights), w1_ptr, w2_ptr, s1_ptr, s2_ptr, sw1_ptr,
+                           sw2_ptr, ss1_ptr, ss2_ptr, ptr(y), ptr(expert_tokens), ptr(workspace_), opt(timer), tiling,
+                           ffts_, launch_flag);
     }
     // The direct kernel launch bypasses the PyTorch dispatcher; record that
     // every argument remains live until the current NPU stream reaches it.

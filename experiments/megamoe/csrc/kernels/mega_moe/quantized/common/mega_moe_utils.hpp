@@ -487,7 +487,8 @@ __aicore__ inline int32_t WaitUntilGmFlagIsNonZero(__gm__ int32_t* flagAddr)
  * 的 Dispatch 数据就绪依赖由 WaitForGmm1InputReady 处理。
  */
 __aicore__ inline int32_t WaitForMoeExpertTokenCountReady(GM_ADDR tokenCountReadyFlagWorkspace,
-                                                       const BlockWorkspaceContext& countWorkspace, uint32_t expertIdx)
+                                                          const BlockWorkspaceContext& countWorkspace,
+                                                          uint32_t expertIdx)
 {
     __gm__ int32_t* tokenCountReadyFlag = reinterpret_cast<__gm__ int32_t*>(tokenCountReadyFlagWorkspace) +
                                           static_cast<uint64_t>(expertIdx) * countWorkspace.blockNum * INT_CACHELINE +

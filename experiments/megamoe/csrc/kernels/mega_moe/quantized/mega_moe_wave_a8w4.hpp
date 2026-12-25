@@ -19,7 +19,8 @@ namespace MegaMoeOptimizedImpl {
 #define TemplateMegaMoeA8W4WaveTypeClass                                                                    \
     typename XType, typename OutputType, typename TopkWeightsType, typename Weight1Type, int32_t QuantMode, \
         bool FuseGateUp, bool Preweight
-#define TemplateMegaMoeA8W4WaveTypeFunc XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, FuseGateUp, Preweight
+#define TemplateMegaMoeA8W4WaveTypeFunc \
+    XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, FuseGateUp, Preweight
 
 template <TemplateMegaMoeA8W4WaveTypeClass>
 class MegaMoeA8W4Wave : public MegaMoe<XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, Preweight> {
@@ -555,12 +556,14 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::MOE_GMM1_ACTIVATION);
     DispatchBuffInit();
     if (!computeReplay_) {
-        const int32_t produced = PrepareMoeExpertTokenCountTable<false, true>(
-            commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
+        const int32_t produced = PrepareMoeExpertTokenCountTable<false, true>(commonConfig_, countWorkspace_, params_,
+                                                                              tokenDispatchScratch_);
         // Only AIV1 can return a nonzero publication. All external readers
         // still wait for the matching local table before using GM counts.
-        const int32_t readyState = produced != 0 ? produced : WaitForMoeExpertTokenCountReady(
-            params_.workspaceInfo.flagSendCntCalToUpdParamsPtr, countWorkspace_, 0U);
+        const int32_t readyState = produced != 0
+                                       ? produced
+                                       : WaitForMoeExpertTokenCountReady(
+                                             params_.workspaceInfo.flagSendCntCalToUpdParamsPtr, countWorkspace_, 0U);
         if (readyState == 1) {
             // 本rank无routed任务，不创建空wave和三个逐专家游标。
             // shared与跨卡输出握手仍必须执行；不能直接返回整个kernel。

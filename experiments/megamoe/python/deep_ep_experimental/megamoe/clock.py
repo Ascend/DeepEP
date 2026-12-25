@@ -77,9 +77,7 @@ class ClockGate:
             raise RuntimeError("Previous clock batch was not retired")
         self._marks(self.samples, 0, self.rank, self.world)
         local = self.samples.cpu().tolist()
-        records = self.group.all_gather(
-            [local, self.lead_us, iterations, use_timer], f"clock calibration BS={self.bs}"
-        )
+        records = self.group.all_gather([local, self.lead_us, iterations, use_timer], f"clock calibration BS={self.bs}")
         if any((lead, count) != (self.lead_us, iterations) for _, lead, count, _ in records):
             raise ValueError("Clock lead and iteration count must match on all ranks")
         rows = [record[0] for record in records]
@@ -118,10 +116,7 @@ class ClockGate:
         ]
         # Target-relative skew alone is overly optimistic. The conservative
         # upper bound retains the uncertainty of the barrier calibration.
-        windows = [
-            (end - high, end - low)
-            for (_, end), (low, high) in zip(release, report["offset_bounds_ticks"])
-        ]
+        windows = [(end - high, end - low) for (_, end), (low, high) in zip(release, report["offset_bounds_ticks"])]
         span = max(end for _, end in windows) - min(start for start, _ in windows)
         report.update(
             batch=name,

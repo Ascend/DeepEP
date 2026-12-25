@@ -14,7 +14,17 @@ import os
 import numpy as np
 
 from deep_ep_experimental.megamoe import SymmBuffer
-from npu_cascade import BATCHES, MODES, arguments, build_batches, forward, launch, prepare_weights, raw_weights, standalone
+from npu_cascade import (
+    BATCHES,
+    MODES,
+    arguments,
+    build_batches,
+    forward,
+    launch,
+    prepare_weights,
+    raw_weights,
+    standalone,
+)
 
 
 def schedule():
@@ -34,9 +44,17 @@ def schedule():
 
 def identity(view):
     """Take a snapshot with no tensor references that might defeat teardown."""
-    return (id(view._runtime), id(view._registered), id(view._plan), view._plan.workspace_tensor.data_ptr(),
-            view.x.data_ptr(), view.x_sf.data_ptr(), view.topk_idx.data_ptr(), view.topk_weights.data_ptr(),
-            view.x_fp4.data_ptr() if view.x_fp4 is not None else None)
+    return (
+        id(view._runtime),
+        id(view._registered),
+        id(view._plan),
+        view._plan.workspace_tensor.data_ptr(),
+        view.x.data_ptr(),
+        view.x_sf.data_ptr(),
+        view.topk_idx.data_ptr(),
+        view.topk_weights.data_ptr(),
+        view.x_fp4.data_ptr() if view.x_fp4 is not None else None,
+    )
 
 
 def run_mixed(group, args, config, path):
@@ -55,8 +73,12 @@ def run_mixed(group, args, config, path):
         view.destroy()
         group.barrier(f"single-mode {mode} released")
     (path / "standalone.json").write_text(json.dumps(cases, indent=2), encoding="utf-8")
-    owner = SymmBuffer.mixed_ll(group, **config["model"], num_max_tokens_per_rank=max(BATCHES),
-                                ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]))
+    owner = SymmBuffer.mixed_ll(
+        group,
+        **config["model"],
+        num_max_tokens_per_rank=max(BATCHES),
+        ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
+    )
     views = {name: getattr(owner, name) for name in MODES}
     identities = {}
     for bs in BATCHES:
@@ -80,8 +102,16 @@ def run_mixed(group, args, config, path):
             if previous is not None:
                 edges[f"{previous}->{mode}"] += 1
             view = views[mode]
-            y, report = forward(view, mode, batches[bs], layers[mode], args.activation_clamp, preflight=False,
-                                counter=counters[mode], prior=cumulative[mode])
+            y, report = forward(
+                view,
+                mode,
+                batches[bs],
+                layers[mode],
+                args.activation_clamp,
+                preflight=False,
+                counter=counters[mode],
+                prior=cumulative[mode],
+            )
             cumulative[mode] += batches[bs].local_counts
             bitwise = torch.equal(y.view(torch.int16), reference[mode, bs])
             reused = identity(view) == identities[mode, bs]
@@ -94,13 +124,24 @@ def run_mixed(group, args, config, path):
             if step % 18 == 0:
                 log.flush()
     owner.destroy()
-    released = owner._runtime.closed and all(v._registered is None and v._plan is None and v.x is None
-                                              and not v._plans_by_key for v in views.values())
+    released = owner._runtime.closed and all(
+        v._registered is None and v._plan is None and v.x is None and not v._plans_by_key for v in views.values()
+    )
     expected = {f"{a}->{b}": 102 for a, b in permutations(MODES, 2)}
     passed = valid and not failed and dict(edges) == expected and released
-    return dict(passed=passed, rank=group.rank(), standalone=len(reference), calls=len(calls),
-                switches=dict(edges), shared_runtime=shared_runtime, isolated_workspaces=isolated,
-                isolated_windows=windows, released=released, symmetric_bytes=capacity, failed_steps=failed)
+    return dict(
+        passed=passed,
+        rank=group.rank(),
+        standalone=len(reference),
+        calls=len(calls),
+        switches=dict(edges),
+        shared_runtime=shared_runtime,
+        isolated_workspaces=isolated,
+        isolated_windows=windows,
+        released=released,
+        symmetric_bytes=capacity,
+        failed_steps=failed,
+    )
 
 
 if __name__ == "__main__":

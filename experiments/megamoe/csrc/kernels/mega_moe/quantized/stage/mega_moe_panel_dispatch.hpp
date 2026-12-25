@@ -87,7 +87,7 @@ constexpr __aicore__ __attribute__((always_inline)) uint32_t cut(uint32_t n, uin
 }
 
 constexpr __aicore__ __attribute__((always_inline)) Panel describe(uint32_t expert, uint32_t n, uint32_t count,
-                                                                  uint32_t index)
+                                                                   uint32_t index)
 {
     const uint32_t first = cut(n, count, index);
     const uint32_t rows = cut(n, count, index + 1U) - first;
@@ -103,8 +103,8 @@ constexpr __aicore__ __attribute__((always_inline)) uint32_t ticket(uint32_t epo
 
 // A source owns one list per local expert. Group the first sixteen entries
 // of those lists together. Each page has space for world * local lists.
-constexpr __aicore__ __attribute__((always_inline)) uint32_t address(uint32_t peer, uint32_t expert,
-                                                                     uint32_t ordinal, uint32_t local)
+constexpr __aicore__ __attribute__((always_inline)) uint32_t address(uint32_t peer, uint32_t expert, uint32_t ordinal,
+                                                                     uint32_t local)
 {
     return (peer * Window::Rows + (ordinal & ~15U)) * local + expert * 16U + (ordinal & 15U);
 }
@@ -119,14 +119,11 @@ __aicore__ inline __gm__ uint64_t* list(__gm__ uint8_t* base, uint32_t epoch)
 // Keep one SIMT entry per directory format. A second full queue for a
 // CheckMasks specialization would alone take the static UB past 256 KiB.
 template <bool Short>
-__simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* ids, __gm__ uint32_t* gates,
-                                                                __gm__ uint64_t* peers, __gm__ uint8_t* window,
-                                                                __gm__ uint32_t* prefix, __gm__ Panel* panels,
-                                                                __gm__ int32_t* counts, __gm__ uint32_t* total,
-                                                                uint32_t items, uint32_t rank, uint32_t core,
-                                                                uint32_t epoch, uint32_t local, uint32_t world,
-                                                                uint32_t checkMasks, uint32_t bs, uint32_t width,
-                                                                __gm__ uint64_t* resultBank)
+__simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(
+    __gm__ int32_t* ids, __gm__ uint32_t* gates, __gm__ uint64_t* peers, __gm__ uint8_t* window,
+    __gm__ uint32_t* prefix, __gm__ Panel* panels, __gm__ int32_t* counts, __gm__ uint32_t* total, uint32_t items,
+    uint32_t rank, uint32_t core, uint32_t epoch, uint32_t local, uint32_t world, uint32_t checkMasks, uint32_t bs,
+    uint32_t width, __gm__ uint64_t* resultBank)
 {
     constexpr uint32_t Pitch = (Short ? Window::VectorCores : Window::Rows) + 1U;
     constexpr uint32_t MaxBuckets = Buckets;
@@ -203,7 +200,8 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
     if (core < local) asc_syncthreads();
     for (uint32_t id = warp; id < buckets; id += Threads / 32U) {
         auto* target = reinterpret_cast<__gm__ uint8_t*>(destinations[id]);
-        auto* records = reinterpret_cast<__gm__ uint64_t*>(target + Window::Records + (epoch & 1U) * Window::RecordPage);
+        auto* records =
+            reinterpret_cast<__gm__ uint64_t*>(target + Window::Records + (epoch & 1U) * Window::RecordPage);
         const uint32_t expert = (base + id) % local;
         const uint32_t n = length[id] < bs ? length[id] : bs;
         for (uint32_t i = lane + uint32_t(Short); i < n; i += 32U) {
@@ -315,14 +313,14 @@ __aicore__ inline void publish(const Flow& f, Clock<Trace>& clock)
         f.prefix(0), f.panels(), a.counts, f.total(), a.bs * f.routesN(), a.rank, owner, f.epoch, f.locals(), a.world,
         static_cast<uint32_t>(CheckMasks), a.bs, f.width(),
         reinterpret_cast<__gm__ uint64_t*>(a.window + Window::Results +
-            (f.epoch & 1U) * Window::bankBytes(f.width(), f.routesN())));
+                                           (f.epoch & 1U) * Window::bankBytes(f.width(), f.routesN())));
     fence<PIPE_V, PIPE_S>(0);
     clock.stop(Metadata);
 }
 
 // Only the short directory embeds ordinal zero in Heads. The local
 // output length says nothing about the format written by remote peers.
-template<bool SingleOwner>
+template <bool SingleOwner>
 struct Puller : PullLayout {
     uint32_t stages = 0, firstWave = 0, reported = 0;
     bool done = false;
@@ -465,10 +463,9 @@ struct Puller : PullLayout {
                              sfStride);
         fence<PIPE_MTE2, PIPE_MTE3>(stage);
         const uint32_t rowStep = n == 2 ? routing::Owners : 1U;
-        asc_copy_ub2gm_align(f.input(false, true, block) + cursor * Width, data, n, Width, store,
-                             rowStep * Width, Width);
-        asc_copy_ub2gm_align(f.scales(false, true, block) + cursor * SF, scale, n, SF, store,
-                             rowStep * SF, sfStride);
+        asc_copy_ub2gm_align(f.input(false, true, block) + cursor * Width, data, n, Width, store, rowStep * Width,
+                             Width);
+        asc_copy_ub2gm_align(f.scales(false, true, block) + cursor * SF, scale, n, SF, store, rowStep * SF, sfStride);
         signal<PIPE_MTE3, PIPE_MTE2>(stage);
         stage = (stage + 1U) & (stages - 1U);
     }
@@ -489,12 +486,13 @@ struct Puller : PullLayout {
         auto* table = routing::list(f.a.window, f.epoch);
         const bool head = SingleOwner && !ordinal;
         auto* heads = reinterpret_cast<__gm__ uint64_t*>(f.a.window + routing::headOffset(f.epoch));
-        auto* ptr = head ? heads + peer * f.locals() + expert
-                         : table + routing::address(peer, expert, ordinal, f.locals());
+        auto* ptr =
+            head ? heads + peer * f.locals() + expert : table + routing::address(peer, expert, ordinal, f.locals());
         const uint32_t tag = routing::ticket(f.epoch);
         uint64_t a = asc_load_dev(ptr);
         if (head ? (static_cast<uint32_t>(a) & routing::HeadMask) != routing::headTag(f.epoch)
-                 : (static_cast<uint32_t>(a) & ~routing::Mask) != tag) return false;
+                 : (static_cast<uint32_t>(a) & ~routing::Mask) != tag)
+            return false;
         uint32_t token = (static_cast<uint32_t>(a) & routing::Mask) / f.routesN();
 
         // On the first wave a second ready ticket from this owner can
@@ -564,7 +562,8 @@ struct Puller : PullLayout {
         const uint32_t before = cursor;
         // Bound a turn by one panel. A missing ticket yields to FIX and
         // return traffic without consuming the ticket or advancing the row.
-        while (cursor < limit && issue(f)) {}
+        while (cursor < limit && issue(f)) {
+        }
         if (cursor < limit) return cursor != before;
         release(f);
         clock.stop(Pull);

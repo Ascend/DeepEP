@@ -188,10 +188,10 @@ __aicore__ inline void RunGmm2Generic(const AscendC::Shape<int64_t, int64_t, int
 template <typename GenericElementA, typename QuantScaleType, uint32_t Gmm1TileM, bool IsShared,
           bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false, bool NotifyCombineTileReady = false>
 __aicore__ inline void RunGmm2Mx(const GmmExecutionConfig& gmmConfig, const GMMAddrInfo& gmmAddrInfo,
-                                   const ProblemShape& problemShape, GmmRuntimeState& runtimeState,
-                                   void* persistentBlockMmadContext = nullptr, bool allowWeightL2Bypass = false,
-                                   uint32_t rowOffsetInExpert = 0U, const Params* params = nullptr,
-                                   int32_t* gmTileSequence = nullptr)
+                                 const ProblemShape& problemShape, GmmRuntimeState& runtimeState,
+                                 void* persistentBlockMmadContext = nullptr, bool allowWeightL2Bypass = false,
+                                 uint32_t rowOffsetInExpert = 0U, const Params* params = nullptr,
+                                 int32_t* gmTileSequence = nullptr)
 {
     if constexpr (PackedElementTraits<GenericElementA>::ELEMENTS_PER_BYTE == 1U) {
         if (gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ) {

@@ -49,7 +49,7 @@ __aicore__ inline void FinishWaveRms(const TokenUnpermuteConfig& config, const M
         Cast(wide, row, RoundMode::CAST_NONE, h);
         PipeBarrier<PIPE_V>();
         asc_vf_call<RowSquareMean>(reinterpret_cast<__ubuf__ float*>(wide.GetPhyAddr()),
-                                    reinterpret_cast<__ubuf__ float*>(sum.GetPhyAddr()), h, t.rmsEps);
+                                   reinterpret_cast<__ubuf__ float*>(sum.GetPhyAddr()), h, t.rmsEps);
         PipeBarrier<PIPE_V>();
         Sqrt(root, sum, 1U);
         SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID0>();

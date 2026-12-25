@@ -34,20 +34,29 @@ struct Window {
     static constexpr uint32_t Statistics = 35 << 20;
     static constexpr uint32_t Results = 38 << 20;
 
-    MEGAMOE_WINDOW_FN bool singleOwner(uint32_t bs) { return bs <= VectorCores; }
+    MEGAMOE_WINDOW_FN bool singleOwner(uint32_t bs)
+    {
+        return bs <= VectorCores;
+    }
 
     MEGAMOE_WINDOW_FN bool validGroup(int64_t world, int64_t local)
     {
-        return world >= 2 && world <= Peers && (world <= 8 || world % 8 == 0) &&
-               local >= 1 && local <= MaxLocal && world * local <= MaxExperts;
+        return world >= 2 && world <= Peers && (world <= 8 || world % 8 == 0) && local >= 1 && local <= MaxLocal &&
+               world * local <= MaxExperts;
     }
     MEGAMOE_WINDOW_FN bool fits(int64_t h, int64_t k, int64_t shared = 0)
     {
-        return h >= 1024 && h <= MaxWidth && h % 512 == 0 && k >= 1 && k <= MaxRoutes &&
-               (shared == 0 || shared == 1) && (k + shared) * h * 2 <= (208 << 10);
+        return h >= 1024 && h <= MaxWidth && h % 512 == 0 && k >= 1 && k <= MaxRoutes && (shared == 0 || shared == 1) &&
+               (k + shared) * h * 2 <= (208 << 10);
     }
-    MEGAMOE_WINDOW_FN uint32_t bankBytes(uint32_t h, uint32_t k) { return Rows * h * k * 2U; }
-    MEGAMOE_WINDOW_FN uint32_t bytes(uint32_t h, uint32_t k) { return Results + 2U * bankBytes(h, k); }
+    MEGAMOE_WINDOW_FN uint32_t bankBytes(uint32_t h, uint32_t k)
+    {
+        return Rows * h * k * 2U;
+    }
+    MEGAMOE_WINDOW_FN uint32_t bytes(uint32_t h, uint32_t k)
+    {
+        return Results + 2U * bankBytes(h, k);
+    }
 
     static_assert(Records + 2 * RecordPage <= Input);
     static_assert(Input + Rows * (MaxWidth + MaxWidth / 32) <= Ready);

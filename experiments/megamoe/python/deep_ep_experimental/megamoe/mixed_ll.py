@@ -18,8 +18,17 @@ class MixedLL:
         def layer(mma):
             peer = mma != "fp8xfp8"
             return _View(
-                group, experts, capacity, topk, hidden, intermediate, shared if peer else 0, mma,
-                ranks_per_node=ranks_per_node, timeout=timeout, route_weight_before_quant=peer,
+                group,
+                experts,
+                capacity,
+                topk,
+                hidden,
+                intermediate,
+                shared if peer else 0,
+                mma,
+                ranks_per_node=ranks_per_node,
+                timeout=timeout,
+                route_weight_before_quant=peer,
             )
 
         self.a8w4 = layer("fp8xfp4")

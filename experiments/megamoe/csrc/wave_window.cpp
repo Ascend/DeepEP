@@ -102,8 +102,8 @@ public:
         context_.world = aclshmem_n_pes();
         context_.rank = aclshmem_my_pe();
         TORCH_CHECK(context_.world >= 2U && context_.world <= Layout::Peers && context_.rank < context_.world &&
-                        (context_.world <= 8U || context_.world % 8U == 0U) &&
-                        base != 0 && bytes >= Layout::bytes(hidden, topk),
+                        (context_.world <= 8U || context_.world % 8U == 0U) && base != 0 &&
+                        bytes >= Layout::bytes(hidden, topk),
                     "LL requires a complete window and either one host or full eight-rank hosts");
         context_.use_clos = context_.world > 8U;
         DirectUrmaContext::CheckAcl(aclrtMemset(reinterpret_cast<void*>(base), bytes, 0, Layout::Results),
@@ -219,9 +219,9 @@ public:
 void BindWaveWindow(pybind11::module_& mod)
 {
     pybind11::class_<WaveWindow>(mod, "_WaveWindow")
-        .def(pybind11::init<uint64_t, int64_t, bool, const std::string&, int64_t, int64_t>(),
-             pybind11::arg("base"), pybind11::arg("bytes"), pybind11::arg("fp4"), pybind11::arg("name"),
-             pybind11::arg("hidden"), pybind11::arg("topk"))
+        .def(pybind11::init<uint64_t, int64_t, bool, const std::string&, int64_t, int64_t>(), pybind11::arg("base"),
+             pybind11::arg("bytes"), pybind11::arg("fp4"), pybind11::arg("name"), pybind11::arg("hidden"),
+             pybind11::arg("topk"))
         .def("target", &WaveWindow::target)
         .def("post", &WaveWindow::post)
         .def("finish", &WaveWindow::finish)

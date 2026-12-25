@@ -43,7 +43,7 @@ struct Engine {
         fence<PIPE_FIX, PIPE_S>(0);
     }
 
-    template<bool Trace>
+    template <bool Trace>
     __aicore__ inline void depend(const Flow& f, const Tile& t, Clock<Trace>& clock)
     {
         if (t.up && t.shared) return;
@@ -58,7 +58,7 @@ struct Engine {
         clock.stop(event);
     }
 
-    template<bool FourBit, bool Short, bool Compact = false, bool Trace>
+    template <bool FourBit, bool Short, bool Compact = false, bool Trace>
     __aicore__ inline void issue(const Flow& f, const Tile& t, Clock<Trace>& clock)
     {
         using Op = Matrix<FourBit, Short, Compact>;
@@ -93,8 +93,8 @@ struct Engine {
             // input completion. A8 routed B instead comes from the sibling.
             if (!supplied) {
                 waitFlag<PIPE_MTE1, PIPE_MTE2>(page);
-                asc_copy_gm2l1_align(l1<uint8_t>(BBase + page * Page), b.page(k, pack), 1, span * Columns / pack,
-                                     0, 0, false, hint, Page, Page);
+                asc_copy_gm2l1_align(l1<uint8_t>(BBase + page * Page), b.page(k, pack), 1, span * Columns / pack, 0, 0,
+                                     false, hint, Page, Page);
             }
             if (newScales) {
                 waitFlag<PIPE_MTE1, PIPE_MTE2>(Pages + exponent);
@@ -149,7 +149,7 @@ struct Engine {
         clock.stop(event);
     }
 
-    template<bool Trace>
+    template <bool Trace>
     __aicore__ inline void run(const Flow& f, const Tile& t, Clock<Trace>& clock)
     {
         if constexpr (!Packed) {
@@ -171,8 +171,10 @@ struct Engine {
         } else {
             if (!t.shared) {
                 routed = true;
-                if (t.rows <= 128) issue<true, true>(f, t, clock);
-                else issue<true, false>(f, t, clock);
+                if (t.rows <= 128)
+                    issue<true, true>(f, t, clock);
+                else
+                    issue<true, false>(f, t, clock);
                 return;
             }
             if (routed) {
@@ -186,15 +188,18 @@ struct Engine {
         // With a three-page ring the first and last read of a compact
         // group must own the same credit. Other K tails use separate pages.
         const uint32_t remainder = (t.up ? f.width() : f.inner()) % (4U * Slice);
-        if (t.rows <= 64U && remainder <= Slice) issue<false, true, true>(f, t, clock);
-        else if (t.rows <= 128) issue<false, true>(f, t, clock);
-        else issue<false, false>(f, t, clock);
+        if (t.rows <= 64U && remainder <= Slice)
+            issue<false, true, true>(f, t, clock);
+        else if (t.rows <= 128)
+            issue<false, true>(f, t, clock);
+        else
+            issue<false, false>(f, t, clock);
     }
 };
 
 }  // namespace mx
 
-template<bool Trace>
+template <bool Trace>
 __aicore__ inline void compute(const Flow& f, Clock<Trace>& clock)
 {
     mx::Engine engine{};

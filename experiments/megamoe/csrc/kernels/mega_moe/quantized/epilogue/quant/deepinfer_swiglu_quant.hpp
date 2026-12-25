@@ -201,8 +201,8 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
                 asc_intlv(packed, unused, reinterpret_cast<vector_uint8_t&>(bits[0]),
                           reinterpret_cast<vector_uint8_t&>(bits[1]));
                 // The LL projection consumes the pair plane directly in L1.
-                const uint32_t index = PanelLayout ? half * 128U + dstRow :
-                    row * (outputStride / 64U) + col / 64U + pair;
+                const uint32_t index =
+                    PanelLayout ? half * 128U + dstRow : row * (outputStride / 64U) + col / 64U + pair;
                 if (valid) asc_storealign_1st(scales + index, reinterpret_cast<vector_int16_t&>(packed), 0);
             }
             if constexpr (PackedFp4) {

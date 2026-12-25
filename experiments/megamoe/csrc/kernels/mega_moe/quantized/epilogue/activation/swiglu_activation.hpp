@@ -17,8 +17,7 @@ namespace MegaMoeOptimizedImpl {
 namespace Activation {
 // The scalar caller selects a specialization before entering the vector loop.
 // Clamp the exp argument so neither half of the quotient can overflow.
-__simd_callee__ inline void SmoothBound(AscendC::Reg::RegTensor<float>& x, float limit,
-                                      AscendC::Reg::MaskReg mask)
+__simd_callee__ inline void SmoothBound(AscendC::Reg::RegTensor<float>& x, float limit, AscendC::Reg::MaskReg mask)
 {
     constexpr float cut = 1.0F / 128.0F;
     AscendC::Reg::RegTensor<float> z, magnitude, cubic, numerator;

@@ -57,7 +57,10 @@ public:
         c10::optional<torch::Tensor> rms_weight = c10::nullopt, double rms_eps = 1e-6, bool soft_clamp = false);
 
     std::map<std::string, int64_t> flash_schedule() const;
-    bool is_a4w4() const { return is_a4w4_; }
+    bool is_a4w4() const
+    {
+        return is_a4w4_;
+    }
 
     void warmup_jit(uint32_t shared_mode = 0);
     void release_urma_channels() noexcept;

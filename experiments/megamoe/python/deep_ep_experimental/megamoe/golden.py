@@ -105,9 +105,13 @@ def contract(config, world, bs, input_kind, routing, check_tokens, *, capacity=N
         panel = requested == "a8w4" and _post_may_use_panel(spec)
     spec["panel_quant"] = bool(panel and mode == "a8w4" and not pre)
     spec["numerical_contract"] = (
-        f"deepll_{mode}_pre_quant_v1" if pre else
-        "deepll_a8w4_post_gmm2_route_weight_v1" if spec["panel_quant"] else
-        "a4w4_post_gmm2_route_weight_v1" if mode == "a4w4" else "ascend_post_gmm2_route_weight_v1"
+        f"deepll_{mode}_pre_quant_v1"
+        if pre
+        else "deepll_a8w4_post_gmm2_route_weight_v1"
+        if spec["panel_quant"]
+        else "a4w4_post_gmm2_route_weight_v1"
+        if mode == "a4w4"
+        else "ascend_post_gmm2_route_weight_v1"
     )
     return spec
 
@@ -118,12 +122,26 @@ def _post_may_use_panel(spec):
 
     model, world = spec["model"], spec["world"]
     return (
-        spec["routed_mode"] == "a8w4" and not spec["route_weight_before_quant"]
-        and spec["input"] == "fp8" and spec["activation"] == "swiglu" and "rms_eps" not in spec
+        spec["routed_mode"] == "a8w4"
+        and not spec["route_weight_before_quant"]
+        and spec["input"] == "fp8"
+        and spec["activation"] == "swiglu"
+        and "rms_eps" not in spec
         and (not model["num_shared_experts"] or spec["weight_storage"]["shared"] == "FP8_E4M3")
-        and _ll_geometry(world, min(world, 8), model["num_experts"], model["num_shared_experts"],
-                         model["hidden"], model["intermediate_hidden"], model["num_topk"],
-                         spec["capacity"], "fp8xfp4", False, False, False)
+        and _ll_geometry(
+            world,
+            min(world, 8),
+            model["num_experts"],
+            model["num_shared_experts"],
+            model["hidden"],
+            model["intermediate_hidden"],
+            model["num_topk"],
+            spec["capacity"],
+            "fp8xfp4",
+            False,
+            False,
+            False,
+        )
     )
 
 
@@ -201,8 +219,15 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
     import numpy as np
     from .benchmark import inputs
     from .reference import (
-        bf16, combine_rms_norm, dequantize_input, expert_forward, make_weights,
-        quantize_deepgemm, quantize_input, rms_weight_data, unpack_weight,
+        bf16,
+        combine_rms_norm,
+        dequantize_input,
+        expert_forward,
+        make_weights,
+        quantize_deepgemm,
+        quantize_input,
+        rms_weight_data,
+        unpack_weight,
     )
 
     if workers < 1 or chunk_tokens < 1 or not ranks or len(set(ranks)) != len(ranks):
@@ -271,7 +296,9 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
         for start in range(0, len(token), chunk_tokens):
             stop = start + chunk_tokens
             result[start:stop] = expert_forward(
-                data[token[start:stop]], w1, w2,
+                data[token[start:stop]],
+                w1,
+                w2,
                 route_weight=None if shared else route_weight[start:stop],
                 route_weight_before_quant=pre,
                 routed_mode=mode,
@@ -382,8 +409,11 @@ def main():
     parser.add_argument("--bs-values")
     parser.add_argument("--capacity", type=int, help="Shared SymmBuffer capacity used for route-weight selection")
     parser.add_argument("--numerics", choices=NUMERICS)
-    parser.add_argument("--panel", action=argparse.BooleanOptionalAction,
-                        help="Choose LL or ordinary A8W4 post-GMM2 scales. Auto prepares both when LL is possible.")
+    parser.add_argument(
+        "--panel",
+        action=argparse.BooleanOptionalAction,
+        help="Choose LL or ordinary A8W4 post-GMM2 scales. Auto prepares both when LL is possible.",
+    )
     parser.add_argument("--activation", choices=("swiglu", "swiglu_soft_clamp"))
     parser.add_argument("--activation-clamp", type=float)
     parser.add_argument("--rms-eps", type=float)
@@ -418,8 +448,14 @@ def main():
         parser.error("ranks must be within EP size")
     print(f"[GOLDEN] workers={args.workers} BLAS_threads={threads} chunk_tokens={args.chunk_tokens}", flush=True)
     for bs in config["bs_values"]:
-        options = dict(input_kind=args.input, routing=args.routing, check_tokens=args.check_tokens,
-                       workers=args.workers, chunk_tokens=args.chunk_tokens, capacity=capacity)
+        options = dict(
+            input_kind=args.input,
+            routing=args.routing,
+            check_tokens=args.check_tokens,
+            workers=args.workers,
+            chunk_tokens=args.chunk_tokens,
+            capacity=capacity,
+        )
         spec = prepare(config, args.ep_size, bs, ranks, args.golden_dir, panel=args.panel, **options)
         if args.panel is None and _post_may_use_panel(spec):
             prepare(config, args.ep_size, bs, ranks, args.golden_dir, panel=not spec["panel_quant"], **options)

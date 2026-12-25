@@ -61,12 +61,12 @@ struct Tile {
 };
 enum Stage : uint32_t { Pulled, Up, Upper, Down, SharedUp, SharedUpper, SharedDown };
 
-template<pipe_t Pipe>
+template <pipe_t Pipe>
 __aicore__ inline void arrive(uint32_t sub, uint32_t id)
 {
     asc_sync_intra_arrive(Pipe, (sub << 4U) | id);
 }
-template<pipe_t Pipe>
+template <pipe_t Pipe>
 __aicore__ inline void take(uint32_t sub, uint32_t id)
 {
     if ASCEND_IS_AIC {
@@ -75,17 +75,17 @@ __aicore__ inline void take(uint32_t sub, uint32_t id)
         asc_sync_intra_wait(Pipe, id);
     }
 }
-template<pipe_t From, pipe_t To>
+template <pipe_t From, pipe_t To>
 __aicore__ inline void signal(uint32_t id)
 {
     asc_sync_notify(From, To, static_cast<event_t>(id));
 }
-template<pipe_t From, pipe_t To>
+template <pipe_t From, pipe_t To>
 __aicore__ inline void waitFlag(uint32_t id)
 {
     asc_sync_wait(From, To, static_cast<event_t>(id));
 }
-template<pipe_t From, pipe_t To>
+template <pipe_t From, pipe_t To>
 __aicore__ inline void fence(uint32_t id)
 {
     signal<From, To>(id);
@@ -98,16 +98,46 @@ struct Flow {
     const Args& a;
     uint32_t core, epoch;
     static constexpr uint32_t Packing = Packed ? 2U : 1U;
-    __aicore__ inline uint32_t width() const { return a.h; }
-    __aicore__ inline uint32_t inner() const { return a.i; }
-    __aicore__ inline uint32_t routesN() const { return a.k; }
-    __aicore__ inline uint32_t locals() const { return a.experts; }
-    __aicore__ inline uint32_t sharedN() const { return a.shared; }
-    __aicore__ inline uint32_t upCols() const { return inner() / 128U; }
-    __aicore__ inline uint32_t downCols() const { return width() / 256U; }
-    __aicore__ inline uint32_t inputBytes() const { return width() / Packing; }
-    __aicore__ inline uint32_t activationPitch() const { return inputBytes() + width() / 32U; }
-    __aicore__ inline uint32_t midPitch() const { return inner() / Packing + inner() / 32U; }
+    __aicore__ inline uint32_t width() const
+    {
+        return a.h;
+    }
+    __aicore__ inline uint32_t inner() const
+    {
+        return a.i;
+    }
+    __aicore__ inline uint32_t routesN() const
+    {
+        return a.k;
+    }
+    __aicore__ inline uint32_t locals() const
+    {
+        return a.experts;
+    }
+    __aicore__ inline uint32_t sharedN() const
+    {
+        return a.shared;
+    }
+    __aicore__ inline uint32_t upCols() const
+    {
+        return inner() / 128U;
+    }
+    __aicore__ inline uint32_t downCols() const
+    {
+        return width() / 256U;
+    }
+    __aicore__ inline uint32_t inputBytes() const
+    {
+        return width() / Packing;
+    }
+    __aicore__ inline uint32_t activationPitch() const
+    {
+        return inputBytes() + width() / 32U;
+    }
+    __aicore__ inline uint32_t midPitch() const
+    {
+        return inner() / Packing + inner() / 32U;
+    }
     __aicore__ inline uint32_t panelBytes() const
     {
         return 256U * (activationPitch() + midPitch() + 2U * width() + 8U);
@@ -212,7 +242,8 @@ struct Flow {
     __aicore__ static inline void backoff()
     {
         const auto start = asc_get_system_cycle();
-        while (asc_get_system_cycle() - start < 64U) {}
+        while (asc_get_system_cycle() - start < 64U) {
+        }
     }
     __aicore__ inline void wait(uint32_t phase, uint32_t block, uint32_t expect) const
     {
@@ -255,8 +286,7 @@ struct Schedule {
                 // fit those lanes. All three consumers use this iterator.
                 const uint32_t light = step - upEnd % step;
                 const uint32_t rest = downEnd % step;
-                const bool shortTail = !Packed && groups == 1U && d <= light &&
-                                       rest > light && rest <= 2U * light;
+                const bool shortTail = !Packed && groups == 1U && d <= light && rest > light && rest <= 2U * light;
                 // Cover the next G2 turn, then keep two G1 panels ahead.
                 const uint32_t last = down + step < downEnd ? down + step : downEnd;
                 const uint32_t required = (last + d - 1U) / d;
@@ -297,8 +327,8 @@ struct Schedule {
                 out = {m, n, 0, left < 256U ? left : 256U, true, first, !m, m + 1U == groups};
             } else {
                 const Panel panel = asc_load_dev(f.panels() + m);
-                out = {m, n, panelExpert(panel), panelRows(panel), false, first,
-                       panelFirst(panel) == 0, (panel & LastPanel) != 0};
+                out = {m,     n,     panelExpert(panel),     panelRows(panel),
+                       false, first, panelFirst(panel) == 0, (panel & LastPanel) != 0};
             }
             return true;
         }
@@ -313,12 +343,27 @@ struct Schedule {
     }
 };
 
-enum Event : uint32_t { Metadata, Pull, Push, Finalize, Reduce, SharedG1, SharedG2, G1, G2, WaitG1, WaitG2,
-                        Expand, Activate, Lifetime, EventCount };
+enum Event : uint32_t {
+    Metadata,
+    Pull,
+    Push,
+    Finalize,
+    Reduce,
+    SharedG1,
+    SharedG2,
+    G1,
+    G2,
+    WaitG1,
+    WaitG2,
+    Expand,
+    Activate,
+    Lifetime,
+    EventCount
+};
 
 // The public timer uses an AIC, AIV0, AIV1 triplet per matrix core.
 // Keep one interval list per event. The normal launch eliminates all writes.
-template<bool Trace>
+template <bool Trace>
 struct Clock {
     __gm__ int64_t* data;
     uint32_t lane;
@@ -338,12 +383,25 @@ struct Clock {
         if constexpr (Trace) {
             using namespace AscendTimer;
             const auto end = static_cast<int64_t>(asc_get_system_cycle());
-            constexpr uint32_t types[] = {0, AIV_DISPATCH_ISSUE, AIV_COMBINE_ISSUE, AIV_COMBINE_WAIT, 0,
-                AIC_SHARED_GMM1, AIC_SHARED_GMM2, AIC_GMM1_ISSUE, AIC_GMM2_ISSUE, AIC_GMM1_WAIT,
-                AIC_GMM2_WAIT, AIV_GMM1_PROLOGUE, AIV_SWIGLU_ISSUE, 0};
+            constexpr uint32_t types[] = {0,
+                                          AIV_DISPATCH_ISSUE,
+                                          AIV_COMBINE_ISSUE,
+                                          AIV_COMBINE_WAIT,
+                                          0,
+                                          AIC_SHARED_GMM1,
+                                          AIC_SHARED_GMM2,
+                                          AIC_GMM1_ISSUE,
+                                          AIC_GMM2_ISSUE,
+                                          AIC_GMM1_WAIT,
+                                          AIC_GMM2_WAIT,
+                                          AIV_GMM1_PROLOGUE,
+                                          AIV_SWIGLU_ISSUE,
+                                          0};
             uint32_t slot = KERNEL_TIMING;
-            if (event == Metadata) slot = AIV_ROUTE_MASK;
-            else if (event == Reduce) slot = AIV_UNPERMUTE;
+            if (event == Metadata)
+                slot = AIV_ROUTE_MASK;
+            else if (event == Reduce)
+                slot = AIV_UNPERMUTE;
             else if (event != Lifetime) {
                 if (slots[event] == MAX_DYNAMIC_ITER) return;
                 const uint32_t type = types[event];

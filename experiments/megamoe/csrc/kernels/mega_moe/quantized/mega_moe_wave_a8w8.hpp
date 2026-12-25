@@ -8,8 +8,7 @@ namespace MegaMoeOptimizedImpl {
 
 // Keep the historical class name available to downstream launchers. The
 // implementation now lives in MegaMoeMxWave, which also owns the A4W4 path.
-template <typename XType, typename OutputType, typename TopkWeightsType, typename Weight1Type,
-          int32_t QuantMode>
+template <typename XType, typename OutputType, typename TopkWeightsType, typename Weight1Type, int32_t QuantMode>
 class MegaMoeA8W8Wave : public MegaMoeMxWave<QuantMode, false> {
     using Base = MegaMoeMxWave<QuantMode, false>;
 

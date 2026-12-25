@@ -98,9 +98,8 @@ __aicore__ inline void AccumulateMoeExpertsForToken(const TokenUnpermuteConfig& 
         LocalTensor<bfloat16_t> dataInBf16 =
             scratch.dataResTensor[(inputBufferIdx + 1) * bufferConfig.bf16SlotElementCount];
         // 前乘直接将第一条有效路由展开到累加槽，避免读权重或重乘 1.0。
-        const uint32_t fp32Offset = Preweight && !hasRoutedValue
-                                        ? 0U
-                                        : (inputBufferIdx + 1) * bufferConfig.fp32SlotElementCount;
+        const uint32_t fp32Offset =
+            Preweight && !hasRoutedValue ? 0U : (inputBufferIdx + 1) * bufferConfig.fp32SlotElementCount;
         LocalTensor<float> dataInFp32 = scratch.dataResFp32Tensor[fp32Offset];
         uint64_t expertInputIndex = static_cast<uint64_t>(tokenIdx) * common.topK + expertIdx;
         LoadMoeExpertInput<CombineMode>(context, common, scratch, expandedX, expertInputIndex, event, dataInBf16,
@@ -264,7 +263,7 @@ __aicore__ inline MegaMoeUnpermuteBufferConfig CreateTokenUnpermuteBuffers(const
 // whether a local route has no producer. Reuse the idle tile prefix before
 // either the fused or the sparse path starts using it.
 __aicore__ inline bool HasOnlyValidRoutes(const Params& params, const WorkRange& range, uint32_t topK,
-                                         uint32_t prefixBytes)
+                                          uint32_t prefixBytes)
 {
     const uint32_t items = range.count * topK;
     // Large prefill ranges can exceed the prefix. Keep the sparse path there.
@@ -301,8 +300,8 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
     uint32_t chunk = (capacity / 128U) * 128U;
     chunk = chunk < common.tokenHiddenDim ? chunk : common.tokenHiddenDim;
     // 非整向量尾部保留原实现；不能越界读GM或使用未初始化的BF16 lane。
-    if (common.sharedExpertNum != sharedRows ||
-        common.tokenHiddenDim % 128U != 0U || chunk == 0U || common.topK > 65535U) {
+    if (common.sharedExpertNum != sharedRows || common.tokenHiddenDim % 128U != 0U || chunk == 0U ||
+        common.topK > 65535U) {
         return false;
     }
     if (params.tilingData->variableTokenCounts && !HasOnlyValidRoutes(params, range, common.topK, prefixBytes)) {
@@ -328,7 +327,8 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
             const uint64_t token = range.start + batch + local;
             __ubuf__ float* weights = nullptr;
             if constexpr (!Preweight) {
-                weights = reinterpret_cast<__ubuf__ float*>(scratch.topKWeightsTensor.GetPhyAddr()) + local * common.topK;
+                weights =
+                    reinterpret_cast<__ubuf__ float*>(scratch.topKWeightsTensor.GetPhyAddr()) + local * common.topK;
             }
             if constexpr (HasSharedOutput) {
                 const uint32_t group = token / Gmm1TileM;
@@ -400,14 +400,13 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
         // 3510下DISABLE映射硬件mode4=NOTALLOC_KEEP，与DS归并读策略一致。
         // 保留已有L2命中、不为一次性消费分配新行；不改完成边界或数据布局。
         expandedX.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-        if (TryFusedTokenUnpermute<false, Preweight, Gmm1TileM>(
-                common, params, scratch, bufferConfig, tokenRange, expandedX, output)) {
+        if (TryFusedTokenUnpermute<false, Preweight, Gmm1TileM>(common, params, scratch, bufferConfig, tokenRange,
+                                                                expandedX, output)) {
             return;
         }
 #if defined(DEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE)
-        if (common.sharedExpertNum == 1U &&
-            TryFusedTokenUnpermute<true, Preweight, Gmm1TileM>(
-                common, params, scratch, bufferConfig, tokenRange, expandedX, output)) {
+        if (common.sharedExpertNum == 1U && TryFusedTokenUnpermute<true, Preweight, Gmm1TileM>(
+                                                common, params, scratch, bufferConfig, tokenRange, expandedX, output)) {
             return;
         }
 #endif

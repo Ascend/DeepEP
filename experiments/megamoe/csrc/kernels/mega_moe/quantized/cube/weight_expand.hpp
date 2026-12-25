@@ -67,7 +67,7 @@ struct Feeder {
         target = target + 1 == Pages ? 0 : target + 1;
     }
 
-    template<bool Trace>
+    template <bool Trace>
     __aicore__ inline uint32_t run(const Flow& f, Clock<Trace>& clock)
     {
         asc_set_gm2ub_loop_size(1, 1);
@@ -81,8 +81,10 @@ struct Feeder {
             if (task.shared) continue;
             const Projection b(f, task);
             auto hint = asc_load_l2_cache_mode::NOTALLOC_KEEP;
-            if (!task.lastPanel) hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
-            else if (!task.firstPanel) hint = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
+            if (!task.lastPanel)
+                hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+            else if (!task.firstPanel)
+                hint = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
             clock.start(Expand, task.block, task.column);
             for (uint32_t k = 0; k < b.k; k += Slice) send(b.page(k, 2), hint);
             clock.stop(Expand);
@@ -102,7 +104,7 @@ struct Feeder {
 };
 }  // namespace mx
 
-template<bool Trace>
+template <bool Trace>
 __aicore__ inline uint32_t expand(const Flow& f, Clock<Trace>& clock)
 {
     if constexpr (!Packed) {

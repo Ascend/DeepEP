@@ -39,9 +39,8 @@ void SetSendMaskConfigs(MegaMoeOptimizedTilingData& t, uint64_t flag_elements, u
     const uint32_t reset_bytes = AlignUp(reset_count, uint32_t{optimized::INT32_PER_256B}) * 4U;
     const uint32_t quant_out = DispatchCopyBytes(t);
     const uint32_t quant_in = AlignUp(t.h, 128U) * 2U;
-    const auto input_mode =
-        optimized::SelectInputPreparationMode(t.groupedMatmulMode == optimized::GROUPED_MATMUL_MODE_A8W4,
-                                              t.sharedExpertNum, t.protocolBs);
+    const auto input_mode = optimized::SelectInputPreparationMode(
+        t.groupedMatmulMode == optimized::GROUPED_MATMUL_MODE_A8W4, t.sharedExpertNum, t.protocolBs);
     const uint32_t route_cores =
         input_mode == optimized::InputPreparationMode::Aiv1RouteOverlap ? t.aicNum : t.blockAivNum;
     const uint32_t max_experts = optimized::CalcSendMaskExpertCapacity(&t, route_cores);
@@ -81,8 +80,9 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     t.blockAivNum = platform.aiv;
     t.combineQuantMode = optimized::COMBINE_NO_QUANT;
     t.clampLimit = std::numeric_limits<float>::max();
-    t.groupedMatmulMode = is_a4w4 ? optimized::GROUPED_MATMUL_MODE_A4W4 :
-                          is_a8w4 ? optimized::GROUPED_MATMUL_MODE_A8W4 : optimized::GROUPED_MATMUL_MODE_GENERAL;
+    t.groupedMatmulMode = is_a4w4   ? optimized::GROUPED_MATMUL_MODE_A4W4
+                          : is_a8w4 ? optimized::GROUPED_MATMUL_MODE_A8W4
+                                    : optimized::GROUPED_MATMUL_MODE_GENERAL;
     t.topoType = optimized::TOPO_TYPE_MTE;
     t.sharedExpertNum = shared_experts;
     t.peerChannels = ll_channels;
@@ -108,8 +108,8 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
         using MegaMoePanel::Window;
         TORCH_CHECK(platform.aic == 32 && platform.aiv == 64 && platform.block_dim == 32,
                     "LL requires 32 AIC and 64 AIV");
-        TORCH_CHECK(platform.ub >= MegaMoePanel::PanelUbBytes, "Panel pipeline requires ",
-                    MegaMoePanel::PanelUbBytes, " bytes of UB per AIV");
+        TORCH_CHECK(platform.ub >= MegaMoePanel::PanelUbBytes, "Panel pipeline requires ", MegaMoePanel::PanelUbBytes,
+                    " bytes of UB per AIV");
         const uint32_t inner = hidden_dim / 2U;
         const uint32_t pack = is_a4w4 ? 2U : 1U;
         // A short receiver can own hot experts selected by every other rank.
@@ -154,14 +154,13 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     return {std::move(tiling), static_cast<int64_t>(layout.workspaceSize)};
 }
 
-int64_t OptimizedBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
-                            bool is_a4w4, bool ll, bool preweighted)
+int64_t OptimizedBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden, bool is_a4w4,
+                            bool ll, bool preweighted)
 {
     if (ll) return MegaMoePanel::Window::bytes(hidden, topk);
     const uint32_t weight_count = preweighted ? static_cast<uint32_t>(topk) : 0U;
     const optimized::PeermemSizeParams params{tokens, topk, hidden, experts, world, 2, is_a4w4 ? 2U : 1U, weight_count};
-    return AlignUp<int64_t>(optimized::EXCEPTION_DUMP_REGION_SIZE + optimized::CalcPeermemLeastSize(params),
-                            2LL << 20);
+    return AlignUp<int64_t>(optimized::EXCEPTION_DUMP_REGION_SIZE + optimized::CalcPeermemLeastSize(params), 2LL << 20);
 }
 
 std::map<std::string, int64_t> Plan::flash_schedule() const
@@ -169,20 +168,24 @@ std::map<std::string, int64_t> Plan::flash_schedule() const
     if (!optimized_tiling_) return {};
     const auto& t = *optimized_tiling_;
     const auto& c = t.dispatchBufferConfig;
-    const auto metadata = AlignUp(t.epWorldSize * t.moeExpertPerRank * 4U, 32U) +
-                          AlignUp(t.moeExpertPerRank * 4U, 32U);
+    const auto metadata = AlignUp(t.epWorldSize * t.moeExpertPerRank * 4U, 32U) + AlignUp(t.moeExpertPerRank * 4U, 32U);
     using MegaMoePanel::PullLayout;
     const auto dispatch = t.panelPipeline
-        ? PullLayout::endOffset(is_a4w4_) - PullLayout::Bases + 32U
-        : metadata + c.routeItemsPerBatch * 4U + c.bufferCount * (c.copyBufferBytes + 32U);
+                              ? PullLayout::endOffset(is_a4w4_) - PullLayout::Bases + 32U
+                              : metadata + c.routeItemsPerBatch * 4U + c.bufferCount * (c.copyBufferBytes + 32U);
     const auto remote = t.panelPipeline && t.epWorldSize > 8U ? t.epWorldSize - 8U : 0U;
-    return {{"uses_ll", t.panelPipeline}, {"ctp_planes", remote ? 2 : 0},
-            {"variable_token_counts", t.variableTokenCounts}, {"all_equal", t.allEqual},
+    return {{"uses_ll", t.panelPipeline},
+            {"ctp_planes", remote ? 2 : 0},
+            {"variable_token_counts", t.variableTokenCounts},
+            {"all_equal", t.allEqual},
             {"protocol_bs", t.protocolBs},
             {"ll_short", t.panelPipeline && MegaMoePanel::Window::singleOwner(t.protocolBs)},
             {"ctp_owners", std::min(remote, 24U) + std::min(remote, 8U)},
-            {"a4_mte_schedule", t.a4Schedule}, {"wave_groups", t.mGroupsPerWave}, {"dispatch_slots", c.bufferCount},
-            {"row_bytes", c.copyBufferBytes}, {"dispatch_ub_bytes", dispatch},
+            {"a4_mte_schedule", t.a4Schedule},
+            {"wave_groups", t.mGroupsPerWave},
+            {"dispatch_slots", c.bufferCount},
+            {"row_bytes", c.copyBufferBytes},
+            {"dispatch_ub_bytes", dispatch},
             {"ub_capacity_bytes", platform_.ub},
             {"combine_banks", 1 + t.panelPipeline},
             {"combine_bank_bytes", int64_t(t.numMaxTokensPerRank) * t.topK * t.h * 2},

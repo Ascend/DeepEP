@@ -39,8 +39,7 @@ MEGAMOE_RECORD_INLINE QuantProcessConfig MakeMxDispatchRecord(uint32_t hidden, u
     // The wire carries all K weights. The expert metadata only keeps
     // the one selected by the token's routing slot.
     const uint32_t weightBytes = (weightCount * sizeof(float) + 31U) / 32U * 32U;
-    return {tokenBytes, scaleBytes, tokenBytes + scaleBytes + weightBytes, scaleCount,
-            hidden / elemsPerByte};
+    return {tokenBytes, scaleBytes, tokenBytes + scaleBytes + weightBytes, scaleCount, hidden / elemsPerByte};
 }
 
 #undef MEGAMOE_RECORD_INLINE

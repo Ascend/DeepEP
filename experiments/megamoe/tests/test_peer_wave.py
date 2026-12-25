@@ -168,15 +168,28 @@ def test_ll_window_geometry(peer, backend, monkeypatch, mma, world, experts, h, 
     def window(*args):
         calls.append(args)
         return SimpleNamespace(
-            channels=42 if world > 8 else 1, target=lambda: b"1" if world > 8 else b"", post=lambda *args: None, finish=lambda: None,
-            input=lambda data, scale: data, close=lambda: None,
+            channels=42 if world > 8 else 1,
+            target=lambda: b"1" if world > 8 else b"",
+            post=lambda *args: None,
+            finish=lambda: None,
+            input=lambda data, scale: data,
+            close=lambda: None,
         )
 
     ext._WaveWindow = window
     monkeypatch.setattr(type(backend.buffer.x), "data_ptr", lambda t: t.data.ctypes.data, raising=False)
     buf = api.SymmBuffer(
-        pg, experts, 32, k, h, inner, shared, mma, ranks_per_node=min(8, world),
-        route_weight_before_quant=pre, variable_token_counts=variable,
+        pg,
+        experts,
+        32,
+        k,
+        h,
+        inner,
+        shared,
+        mma,
+        ranks_per_node=min(8, world),
+        route_weight_before_quant=pre,
+        variable_token_counts=variable,
     )
     try:
         assert calls == [(4096, 2 << 20, packed, "ep64" if world > 8 else "", h, k)]
@@ -214,7 +227,9 @@ def test_ll_forward_agreement_is_collective_and_cached(backend, other_rank, monk
 def test_ll_rejects_inconsistent_legacy_fallback(backend):
     buf = backend.buffer
     buf._fallback_bytes = 2 << 20
-    backend.dist.all_gather_object = lambda rows, value, **kw: rows.__setitem__(slice(None), [value, (False, None, True)])
+    backend.dist.all_gather_object = lambda rows, value, **kw: rows.__setitem__(
+        slice(None), [value, (False, None, True)]
+    )
     with pytest.raises(ValueError, match="legacy layout"):
         buf._ll_streams(False, (), (), False, False)
     assert buf._agreed_ll is None
@@ -229,7 +244,9 @@ def test_ll_conversion_failure_precedes_collective_selection(backend, automatic,
         raise ValueError("unrepresentable exponent")
 
     monkeypatch.setattr(ll_weights, "streams", unavailable)
-    backend.dist.all_gather_object = lambda rows, value, **kw: rows.__setitem__(slice(None), [value, (True, None, False)])
+    backend.dist.all_gather_object = lambda rows, value, **kw: rows.__setitem__(
+        slice(None), [value, (True, None, False)]
+    )
     if automatic:
         assert buf._ll_streams(True, (), (), False, False) is None
         assert buf._agreed_ll is False
@@ -252,7 +269,15 @@ def test_w4_mte_weight_placement_without_registered_window(backend, mma, shared,
     backend.ext.buffer_size = size
     backend.ext.Plan = lambda *args, **kwargs: SimpleNamespace(pre=args[13], **kwargs)
     buf = api.SymmBuffer(
-        backend.buffer.group, 128, 32, 16, 3584, 3072, shared, mma, ranks_per_node=2,
+        backend.buffer.group,
+        128,
+        32,
+        16,
+        3584,
+        3072,
+        shared,
+        mma,
+        ranks_per_node=2,
         route_weight_before_quant=pre,
     )
     try:
@@ -361,9 +386,7 @@ def test_mte_keeps_legacy_hidden_alignment_for_post_weighting(backend):
     with pytest.raises(ValueError, match="H aligned to 256"):
         api.SymmBuffer(group, 128, 32, 16, 1152, 3072, route_weight_before_quant=True)
     with pytest.raises(ValueError, match="H aligned to 256"):
-        api.SymmBuffer(
-            group, 128, 32, 16, 1152, 3072, route_weight_before_quant=False, variable_token_counts=True
-        )
+        api.SymmBuffer(group, 128, 32, 16, 1152, 3072, route_weight_before_quant=False, variable_token_counts=True)
 
 
 def test_mixed_views_share_main_mte_runtime_without_ll(backend):
@@ -470,6 +493,7 @@ def test_s0_ll_streams_and_cache(monkeypatch, packed):
         pytest.skip("CPU torch lacks E8M0")
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_format_cast=lambda x, fmt: x))
     owner = SimpleNamespace(num_shared_experts=0)
+
     # I=256 exercises an incomplete K512 tile in the down projection.
     def projection(n, k):
         w = torch.arange(n * k // 2, dtype=torch.uint8).reshape(1, n, k // 2)
@@ -508,8 +532,10 @@ def test_ll_pads_gate_up_and_down_as_one_layer(monkeypatch, packed):
                 if up:
                     halves = x.reshape(2, inner, -1)
                     return torch.nn.functional.pad(halves, (0, 0, 0, 128), value=fill).reshape(1, -1, *x.shape[2:])
-                return torch.nn.functional.pad(x.flatten(2), (0, 128 * x.flatten(2).size(2) // inner), value=fill).reshape(
-                    1, n, -1, *x.shape[3:])
+                return torch.nn.functional.pad(
+                    x.flatten(2), (0, 128 * x.flatten(2).size(2) // inner), value=fill
+                ).reshape(1, n, -1, *x.shape[3:])
+
             data = extend(data, 0)
             scale = extend(scale, 127 if dense or packed else 121)
         if not dense and up:

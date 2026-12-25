@@ -142,8 +142,17 @@ def make_weights(experts, hidden, intermediate, seed, *, weight_bits=4):
 
 
 def expert_forward(
-    x, w1, w2, *, route_weight=None, route_weight_before_quant=False, routed_mode="a8w4",
-    activation_clamp=None, soft_clamp=False, shared=False, panel=False,
+    x,
+    w1,
+    w2,
+    *,
+    route_weight=None,
+    route_weight_before_quant=False,
+    routed_mode="a8w4",
+    activation_clamp=None,
+    soft_clamp=False,
+    shared=False,
+    panel=False,
 ):
     """Evaluate a projection from dequantized input and planar weights.
 
@@ -186,8 +195,17 @@ def expert_forward(
 
 
 def local_reference(
-    x, indices, weights, l1, l2, first_expert, *,
-    route_weight_before_quant=False, routed_mode="a8w4", activation_clamp=None, soft_clamp=False,
+    x,
+    indices,
+    weights,
+    l1,
+    l2,
+    first_expert,
+    *,
+    route_weight_before_quant=False,
+    routed_mode="a8w4",
+    activation_clamp=None,
+    soft_clamp=False,
 ):
     """One owner's contribution, before adding shared results or normalizing."""
     result = np.zeros_like(x, dtype=np.float32)
@@ -195,7 +213,9 @@ def local_reference(
         token, slot = np.where(indices == first_expert + local)
         if token.size:
             contribution = expert_forward(
-                x[token], l1[local], l2[local],
+                x[token],
+                l1[local],
+                l2[local],
                 route_weight=weights[token, slot],
                 route_weight_before_quant=route_weight_before_quant,
                 routed_mode=routed_mode,

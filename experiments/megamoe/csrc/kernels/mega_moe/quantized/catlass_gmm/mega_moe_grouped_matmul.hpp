@@ -299,8 +299,8 @@ protected:
     __aicore__ inline bool NativeSharedB() const
     {
         // NZ loads need complete MX groups and a representable DMA stride.
-        return !IsGmm2 && C::IS_SHARED && std::is_same_v<W, __fp8e4m3> && !AivWriteback &&
-               config_.k % 64U == 0 && config_.n % 256U == 0 && config_.n <= 0xffffU;
+        return !IsGmm2 && C::IS_SHARED && std::is_same_v<W, __fp8e4m3> && !AivWriteback && config_.k % 64U == 0 &&
+               config_.n % 256U == 0 && config_.n <= 0xffffU;
     }
     template <class InputReady = Catlass::EmptyClass>
     __aicore__ inline void ComputeProjection(uint32_t m, uint32_t weightN, uint32_t rows, uint32_t cols,
@@ -324,13 +324,13 @@ protected:
                     tla::MakeTensor(ub, tla::MakeLayout<Out, LayoutC>(rows, L1_TILE_N), Catlass::Arch::PositionUB{});
                 auto tileC = tla::GetTile(ubC, tla::MakeCoord(0, 0), tla::MakeShape(rows, cols));
                 block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB, config_.m < 256U,
-                       Catlass::EmptyClass{}, inputReady,
-                       NativeSharedB() ? addr_.bGlobal : nullptr, config_.n, weightN);
+                       Catlass::EmptyClass{}, inputReady, NativeSharedB() ? addr_.bGlobal : nullptr, config_.n,
+                       weightN);
             } else {
                 auto tileC = tla::GetTile(c, tla::MakeCoord(m, outputN), tla::MakeShape(rows, cols));
                 block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB, config_.m < 256U,
-                       Catlass::EmptyClass{}, inputReady, NativeSharedB() ? addr_.bGlobal : nullptr,
-                       config_.n, weightN);
+                       Catlass::EmptyClass{}, inputReady, NativeSharedB() ? addr_.bGlobal : nullptr, config_.n,
+                       weightN);
             }
         };
         if (blockedWeightScales_) {

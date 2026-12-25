@@ -87,7 +87,7 @@ def test_parallel_chunked_matches_old_oracle(config, routing, check_tokens, shar
 
 
 def test_route_weight_default_follows_shared_capacity(config):
-    config.pop('route_weight_before_quant')
+    config.pop("route_weight_before_quant")
     post = golden.contract(config, 2, 7, "fp8", "balanced", 0, capacity=2048)
     pre = golden.contract(config, 2, 7, "fp8", "balanced", 0, capacity=1024)
     assert post["capacity"] == 2048 and not post["route_weight_before_quant"]

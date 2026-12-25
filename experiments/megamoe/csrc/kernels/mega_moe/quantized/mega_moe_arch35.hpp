@@ -34,8 +34,9 @@ namespace MegaMoeOptimizedImpl {
 
 using namespace AscendC;
 
-#define TemplateMegaMoeTypeClass \
-    typename XType, typename OutputType, typename TopkWeightsType, typename Weight1Type, int32_t QuantMode, bool Preweight
+#define TemplateMegaMoeTypeClass                                                                            \
+    typename XType, typename OutputType, typename TopkWeightsType, typename Weight1Type, int32_t QuantMode, \
+        bool Preweight
 #define TemplateMegaMoeTypeFunc XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, Preweight
 
 template <TemplateMegaMoeTypeClass>
@@ -111,7 +112,8 @@ protected:
     __aicore__ inline void PublishSharedStore(SharedActivationCursor& cursor)
     {
         WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.flagSharedActivationDonePtr) +
-                                blockIdx_ * INT_CACHELINE, 1);
+                                blockIdx_ * INT_CACHELINE,
+                            1);
         cursor.done = true;
     }
     template <typename Derived>
@@ -344,10 +346,10 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::DispatchBuffInit()
     }
 
     const uint32_t combineSlots = Aiv1AsyncEvents::CombineSlots;
-    const auto resident = MakeAiv1ResidentUbLayout(
-        commonConfig_.tokenHiddenDim, commonConfig_.worldSize, commonConfig_.moeExpertPerRank,
-        bufferConfig.routeItemsPerBatch, bufferConfig.bufferCount, context.quantTokenScaleAlignBytes, combineSlots,
-        A_ELEMS_PER_BYTE, Preweight ? commonConfig_.topK : 0U);
+    const auto resident = MakeAiv1ResidentUbLayout(commonConfig_.tokenHiddenDim, commonConfig_.worldSize,
+                                                   commonConfig_.moeExpertPerRank, bufferConfig.routeItemsPerBatch,
+                                                   bufferConfig.bufferCount, context.quantTokenScaleAlignBytes,
+                                                   combineSlots, A_ELEMS_PER_BYTE, Preweight ? commonConfig_.topK : 0U);
     uint32_t cumsumInfoTensorAddr = static_cast<uint32_t>(resident.dispatchBase);
     scratch.cumsumInfoTensor =
         LocalTensor<int32_t>(TPosition::VECCALC, cumsumInfoTensorAddr, cumsumInfoTensorSize / sizeof(int32_t));

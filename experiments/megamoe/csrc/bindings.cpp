@@ -38,8 +38,7 @@ PYBIND11_MODULE(_C, module)
                py::arg("intermediate"), py::arg("is_a8w4"), py::arg("shared_experts"));
     module.def("buffer_size", &deepep::megamoe::buffer_size, py::arg("world"), py::arg("experts"), py::arg("tokens"),
                py::arg("topk"), py::arg("hidden"), py::arg("require_optimized") = false, py::arg("backend") = "mte",
-               py::arg("route_weight_before_quant") = false, py::arg("is_a4w4") = false,
-               py::arg("native_ll") = false);
+               py::arg("route_weight_before_quant") = false, py::arg("is_a4w4") = false, py::arg("native_ll") = false);
     module.def("max_workspace_bytes", &deepep::megamoe::max_workspace_bytes, py::arg("hidden"), py::arg("intermediate"),
                py::arg("topk"), py::arg("experts"), py::arg("world"), py::arg("max_tokens"), py::arg("is_a8w4"),
                py::arg("shared_experts"), py::arg("ranks_per_node"), py::arg("route_weight_before_quant") = false,
@@ -65,9 +64,9 @@ PYBIND11_MODULE(_C, module)
              py::arg("timer"), py::arg("shared_weight1"), py::arg("shared_weight2"), py::arg("shared_weight_scales1"),
              py::arg("shared_weight_scales2"), py::arg("out"), py::arg("use_optimized") = false,
              py::arg("activation_clamp") = py::none(), py::arg("routed_table") = py::none(),
-             py::arg("shared_table") = py::none(), py::arg("shared_is_nz") = false,
-             py::arg("x_fp4") = py::none(), py::arg("x_fp4_sf") = py::none(), py::arg("rms_weight") = py::none(),
-             py::arg("rms_eps") = 1e-6, py::arg("soft_clamp") = false)
+             py::arg("shared_table") = py::none(), py::arg("shared_is_nz") = false, py::arg("x_fp4") = py::none(),
+             py::arg("x_fp4_sf") = py::none(), py::arg("rms_weight") = py::none(), py::arg("rms_eps") = 1e-6,
+             py::arg("soft_clamp") = false)
         .def_property_readonly("is_a4w4", &Plan::is_a4w4)
         .def("warmup_jit", &Plan::warmup_jit, py::arg("shared_mode") = 0)
         .def("release_urma_channels", &Plan::release_urma_channels)

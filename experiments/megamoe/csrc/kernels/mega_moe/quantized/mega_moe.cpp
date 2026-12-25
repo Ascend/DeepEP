@@ -36,7 +36,8 @@ __schedmode__(1) __global__
                                                  GM_ADDR shared_weight2, GM_ADDR shared_weight_scales1,
                                                  GM_ADDR shared_weight_scales2, GM_ADDR y, GM_ADDR expert_token_nums,
                                                  GM_ADDR workspace, GM_ADDR timer, MegaMoeOptimizedTilingData launch,
-                                                 uint64_t ffts_addr, bool compute_replay, GM_ADDR shared_x, GM_ADDR shared_sf)
+                                                 uint64_t ffts_addr, bool compute_replay, GM_ADDR shared_x,
+                                                 GM_ADDR shared_sf)
 {
 #if defined(__NPU_DEVICE__)
     InitSocState();
@@ -73,7 +74,8 @@ __schedmode__(1) __global__
                 workspace, &tiling, nullptr, shared_x, shared_sf, traceBuffer);
         op.Process();
     } else if constexpr (IsA8W4) {
-        MegaMoeOptimizedImpl::MegaMoeA8W4Wave<bfloat16_t, bfloat16_t, float, fp4x2_e2m1_t, kDispatchE4M3, true, Preweight>
+        MegaMoeOptimizedImpl::MegaMoeA8W4Wave<bfloat16_t, bfloat16_t, float, fp4x2_e2m1_t, kDispatchE4M3, true,
+                                              Preweight>
             op;
         op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
                 shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
@@ -81,8 +83,7 @@ __schedmode__(1) __global__
         op.SetComputeReplay(!RoutedOnly && compute_replay);
         op.Process();
     } else {
-        MegaMoeOptimizedImpl::MegaMoeA8W8Wave<bfloat16_t, bfloat16_t, float, fp8_e4m3fn_t,
-                                              kDispatchE4M3> op;
+        MegaMoeOptimizedImpl::MegaMoeA8W8Wave<bfloat16_t, bfloat16_t, float, fp8_e4m3fn_t, kDispatchE4M3> op;
         op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
                 shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
                 workspace, &tiling, nullptr);
@@ -93,15 +94,17 @@ __schedmode__(1) __global__
 
 // Keep profiling and production variants on the same launch ABI.
 template <bool Packed, bool Trace, bool Preweight>
-void LaunchPanelKernel(uint32_t blocks, uint32_t ub, void* stream,
-                             const MegaMoeOptimizedTilingData& t, uint64_t ffts, uint8_t** io);
+void LaunchPanelKernel(uint32_t blocks, uint32_t ub, void* stream, const MegaMoeOptimizedTilingData& t, uint64_t ffts,
+                       uint8_t** io);
 
 template <bool Packed, bool Preweight>
-static void LaunchPanel(uint32_t blocks, uint32_t ub, void* stream, const MegaMoeOptimizedTilingData& t,
-                             uint64_t ffts, uint8_t** io)
+static void LaunchPanel(uint32_t blocks, uint32_t ub, void* stream, const MegaMoeOptimizedTilingData& t, uint64_t ffts,
+                        uint8_t** io)
 {
-    if (io[16]) LaunchPanelKernel<Packed, true, Preweight>(blocks, ub, stream, t, ffts, io);
-    else LaunchPanelKernel<Packed, false, Preweight>(blocks, ub, stream, t, ffts, io);
+    if (io[16])
+        LaunchPanelKernel<Packed, true, Preweight>(blocks, ub, stream, t, ffts, io);
+    else
+        LaunchPanelKernel<Packed, false, Preweight>(blocks, ub, stream, t, ffts, io);
 }
 
 extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel_do(
@@ -117,21 +120,40 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
     if (tiling.panelPipeline) {
         if (!tiling.peerChannels || compute_replay || !x_scales || (packed && (!x_fp4 || !x_fp4_sf)) ||
             !MegaMoePanel::Window::fits(tiling.h, tiling.topK, tiling.sharedExpertNum) ||
-            !MegaMoePanel::Window::validGroup(tiling.epWorldSize, tiling.moeExpertPerRank) ||
-            tiling.hiddenDim < 512 || tiling.hiddenDim > 8192 || tiling.hiddenDim % 512 ||
-            (tiling.sharedExpertNum && (!shared_weight1 || !shared_weight2 ||
-                                         !shared_weight_scales1 || !shared_weight_scales2)))
+            !MegaMoePanel::Window::validGroup(tiling.epWorldSize, tiling.moeExpertPerRank) || tiling.hiddenDim < 512 ||
+            tiling.hiddenDim > 8192 || tiling.hiddenDim % 512 ||
+            (tiling.sharedExpertNum &&
+             (!shared_weight1 || !shared_weight2 || !shared_weight_scales1 || !shared_weight_scales2)))
             throw std::invalid_argument("Incomplete native LL plan");
-        uint8_t* io[]{context, packed ? x_fp4 : x, packed ? x_fp4_sf : x_scales, topk_ids, topk_weights,
-                      weight1, weight2, weight_scales1, weight_scales2, shared_weight1, shared_weight2,
-                      shared_weight_scales1, shared_weight_scales2, y, expert_token_nums, workspace, timer,
-                      packed ? x : nullptr, packed ? x_scales : nullptr};
+        uint8_t* io[]{context,
+                      packed ? x_fp4 : x,
+                      packed ? x_fp4_sf : x_scales,
+                      topk_ids,
+                      topk_weights,
+                      weight1,
+                      weight2,
+                      weight_scales1,
+                      weight_scales2,
+                      shared_weight1,
+                      shared_weight2,
+                      shared_weight_scales1,
+                      shared_weight_scales2,
+                      y,
+                      expert_token_nums,
+                      workspace,
+                      timer,
+                      packed ? x : nullptr,
+                      packed ? x_scales : nullptr};
         if (packed) {
-            if (tiling.topkWeightsPrefetch) LaunchPanel<true, true>(block_dim, ub_bytes, stream, tiling, ffts_addr, io);
-            else LaunchPanel<true, false>(block_dim, ub_bytes, stream, tiling, ffts_addr, io);
+            if (tiling.topkWeightsPrefetch)
+                LaunchPanel<true, true>(block_dim, ub_bytes, stream, tiling, ffts_addr, io);
+            else
+                LaunchPanel<true, false>(block_dim, ub_bytes, stream, tiling, ffts_addr, io);
         } else {
-            if (tiling.topkWeightsPrefetch) LaunchPanel<false, true>(block_dim, ub_bytes, stream, tiling, ffts_addr, io);
-            else LaunchPanel<false, false>(block_dim, ub_bytes, stream, tiling, ffts_addr, io);
+            if (tiling.topkWeightsPrefetch)
+                LaunchPanel<false, true>(block_dim, ub_bytes, stream, tiling, ffts_addr, io);
+            else
+                LaunchPanel<false, false>(block_dim, ub_bytes, stream, tiling, ffts_addr, io);
         }
         return;
     }
@@ -158,19 +180,18 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
     // Choose an instantiation on the host. The matrix pipeline and the place
     // where the route weight is consumed are compile-time choices on device.
     const bool pre = tiling.topkWeightsPrefetch != 0;
-    const bool plain = !timer && !compute_replay && !tiling.sharedExpertNum && !pre &&
-                       !tiling.softClamp && !tiling.rmsWeight &&
-                       !tiling.isPerExpertWeightTensor && !tiling.sharedWeightList;
+    const bool plain = !timer && !compute_replay && !tiling.sharedExpertNum && !pre && !tiling.softClamp &&
+                       !tiling.rmsWeight && !tiling.isPerExpertWeightTensor && !tiling.sharedWeightList;
     auto launch = [&](auto mode, auto beforeQuant, auto routedOnly, auto variableRouted) {
         constexpr auto precision = decltype(mode)::value;
         constexpr bool fp4 = precision == WaveMode::A4W4;
         constexpr bool simple = decltype(routedOnly)::value;
         mega_moe_optimized_kernel<precision, decltype(beforeQuant)::value, simple, decltype(variableRouted)::value>
             <<<block_dim, ub_bytes, stream>>>(
-            context, fp4 ? x_fp4 : x, fp4 ? x_fp4_sf : x_scales, topk_ids, topk_weights, weight1, weight2,
-            weight_scales1, weight_scales2, shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2,
-            y, expert_token_nums, workspace, simple ? nullptr : timer, tiling, ffts_addr, compute_replay,
-            fp4 ? x : nullptr, fp4 ? x_scales : nullptr);
+                context, fp4 ? x_fp4 : x, fp4 ? x_fp4_sf : x_scales, topk_ids, topk_weights, weight1, weight2,
+                weight_scales1, weight_scales2, shared_weight1, shared_weight2, shared_weight_scales1,
+                shared_weight_scales2, y, expert_token_nums, workspace, simple ? nullptr : timer, tiling, ffts_addr,
+                compute_replay, fp4 ? x : nullptr, fp4 ? x_scales : nullptr);
     };
     auto select = [&](auto mode) {
         if constexpr (decltype(mode)::value != WaveMode::A8W8) {
@@ -185,7 +206,10 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
         }
         launch(mode, std::false_type{}, std::false_type{}, std::false_type{});
     };
-    if (packed) select(std::integral_constant<WaveMode, WaveMode::A4W4>{});
-    else if (is_a8w4) select(std::integral_constant<WaveMode, WaveMode::A8W4>{});
-    else select(std::integral_constant<WaveMode, WaveMode::A8W8>{});
+    if (packed)
+        select(std::integral_constant<WaveMode, WaveMode::A4W4>{});
+    else if (is_a8w4)
+        select(std::integral_constant<WaveMode, WaveMode::A8W4>{});
+    else
+        select(std::integral_constant<WaveMode, WaveMode::A8W8>{});
 }
