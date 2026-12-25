@@ -10,12 +10,17 @@
 
 namespace MegaMoeImpl::GmmKernel {
 
-// The stage supplies either GM or AIV0 UB output. Select the CATLASS Fixpipe
-// primitive by destination; UB must explicitly target AIV0, without splitting.
-template <class Base>
+// Paired FP4 activation reserves the same UB band on both AIVs. The memory
+// below it belongs to Dispatch/Combine and the upper region holds peer routes.
+inline constexpr uint32_t FP4_PAIR_UB = 112U * 1024U;
+inline constexpr uint32_t FP4_PAIR_ROWS = 128U;
+
+template <class Base, bool NativeFP4>
 struct MxStageTileCopy : Base {
     template <class TensorC>
     struct CopyL0CToDst {
+        static constexpr AscendC::FixpipeConfig splitFix{AscendC::CO2Layout::ROW_MAJOR, true};
+
         template <class TensorL0C>
         __aicore__ inline void operator()(const TensorC& dst, const TensorL0C& src, uint8_t unitFlag = 0)
         {
@@ -24,6 +29,32 @@ struct MxStageTileCopy : Base {
                                                     Catlass::Gemm::Tile::CopyL0CToUBMode::NO_SPLIT,
                                                     Catlass::Gemm::Tile::ScaleGranularity::NO_QUANT, false>
                     copy;
+                if constexpr (NativeFP4) {
+                    // Keep a single M256 MMAD. The two FIX writes have independent
+                    // destinations but share the original, padded L0C column stride.
+                    const uint32_t m = tla::get<0>(dst.shape());
+                    auto* ub = reinterpret_cast<__ubuf__ bfloat16_t*>(dst.data().GetPhyAddr());
+                    if (m > FP4_PAIR_ROWS && ub == reinterpret_cast<__ubuf__ bfloat16_t*>(FP4_PAIR_UB)) {
+                        AscendC::FixpipeParamsC310<AscendC::CO2Layout::ROW_MAJOR> part{};
+                        AscendC::LocalTensor<bfloat16_t> output(AscendC::TPosition::VECCALC, FP4_PAIR_UB,
+                                                                FP4_PAIR_ROWS * 256U);
+                        part.dualDstCtl = 0U;
+                        part.nSize = tla::get<1>(dst.shape());
+                        part.dstStride = 256U;
+                        part.srcStride = tla::get<1, 1>(src.stride()) / tla::get<0, 0>(src.stride());
+                        part.unitFlag = unitFlag;
+                        part.quantPre = ::QuantMode_t::QF322BF16_PRE;
+                        part.deqScalar = 0x3f800000ULL;  // Native FP4 is not expanded.
+                        for (uint32_t lane = 0; lane < 2U; ++lane) {
+                            const uint32_t start = FP4_PAIR_ROWS * lane;
+                            const auto offset = src.layout()(tla::MakeCoord(start, 0U));
+                            part.subBlockId = lane;
+                            part.mSize = lane == 0U ? FP4_PAIR_ROWS : m - start;
+                            AscendC::Fixpipe<bfloat16_t, float, splitFix>(output, src.data()[offset], part);
+                        }
+                        return;
+                    }
+                }
                 copy(dst, src, false, unitFlag);
             } else {
                 typename Base::template CopyL0CToDst<TensorC> copy;
@@ -35,7 +66,7 @@ struct MxStageTileCopy : Base {
 
 // Adapter for the stage's tensor-API views. Slices already carry their byte
 // offsets; reconstruct TLA views with the parent strides, never compact a tile.
-template <class Config>
+template <class Config, bool NativeFP4 = false>
 class CatlassMxMatmul {
     using A = typename Config::ElementAType;
     using B = typename Config::ElementBType;
@@ -50,10 +81,28 @@ class CatlassMxMatmul {
     // Weight scales are [N, ceil(K/64), 2]: contiguous K-scale pairs for each N.
     using SBLayout = decltype(tla::MakeMxScaleLayout<SB, Col, true>(uint32_t{}, uint32_t{}));
     using TileCopy = MxStageTileCopy<
-        Catlass::Gemm::Tile::PackedMxTileCopyTla<Arch, A, Row, B, BLayout, SA, SALayout, SB, SBLayout, C, Row, void>>;
-    using Policy = Catlass::Gemm::MmadMx<Arch, true, 2, 1, false, 2, 2, 2, 2>;
-    using L1 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<256>>;
-    using L0 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<128>>;
+        Catlass::Gemm::Tile::PackedMxTileCopyTla<Arch, A, Row, B, BLayout, SA, SALayout, SB, SBLayout, C, Row, void>,
+        NativeFP4>;
+    // Keep both double-buffered operands at the FP8 byte footprint. FP4
+    // processes twice as many K elements per transfer and loads longer scale strips.
+    static constexpr uint32_t TILE = 256U;
+    static constexpr uint32_t OPERANDS = 2U * (TILE + TILE) * TILE;
+    static constexpr uint32_t FP4_SCALES =
+        2U * TILE * (sizeof(SA) + sizeof(SB)) * (2U * TILE / Catlass::MX_SCALE_GROUP_NUM);
+
+public:
+    static_assert(!NativeFP4 || (!Config::IS_WEIGHT_NZ && Catlass::SizeOfBits<A>::value == 4U &&
+                                 Catlass::SizeOfBits<B>::value == 4U),
+                  "A4W4 requires packed ND tensors");
+    static_assert(!NativeFP4 || Arch::L1_SIZE >= OPERANDS + FP4_SCALES);
+    static constexpr uint32_t L1K = NativeFP4 ? 2U * TILE : TILE;
+    static constexpr uint32_t L0K = L1K / 2U;
+    static constexpr uint32_t SCALE_STRIPS = NativeFP4 ? (Arch::L1_SIZE - OPERANDS) / FP4_SCALES : 2U;
+
+private:
+    using Policy = Catlass::Gemm::MmadMx<Arch, !NativeFP4, SCALE_STRIPS, 1, false, 2, 2, 2, 2>;
+    using L1 = tla::Shape<tla::Int<TILE>, tla::Int<TILE>, tla::Int<L1K>>;
+    using L0 = tla::Shape<tla::Int<TILE>, tla::Int<TILE>, tla::Int<L0K>>;
     using Block = Catlass::Gemm::Block::MegaMoeBlockMmadMx<Policy, L1, L0, A, B, C, void, TileCopy>;
     Catlass::Gemm::Block::MegaMoeResource resource_;
     Block block_;
@@ -83,8 +132,11 @@ public:
     __aicore__ inline CatlassMxMatmul() : block_(resource_) {}
     __aicore__ inline ~CatlassMxMatmul()
     {
-        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
-        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+        // FP4 disables unit flags. Block drains FIX_M for every L0C slot.
+        if constexpr (!NativeFP4) {
+            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+        }
     }
     __aicore__ inline void Init(const ProblemShape& shape, const BlockShape&, const L1Params&, bool, bool)
     {

@@ -25,6 +25,9 @@ from deep_ep_experimental.megamoe.api import _MegaRuntime
         "engine",
         "bf16",
         "bf16-debug-mismatch",
+        "urma",
+        "urma-mismatch",
+        "mte-capacity",
     ],
 )
 def test_megamoe_bootstrap(monkeypatch, backend, case):
@@ -34,8 +37,11 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
     visible_devices = {"mapping": "7", "invalid-mapping": "4,4"}.get(case, "0,1")
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", visible_devices)
     created = []
+    session_backend = "urma" if case in ("urma", "urma-mismatch") else "mte"
+    capacity = 2 << 30 if case in ("urma", "mte-capacity") else 2 << 20
 
-    def create(*args, bf16=False):
+    def create(*args, bf16=False, backend="mte"):
+        assert backend == session_backend
         created.append((*args, bf16))
         return SimpleNamespace(close=lambda: None)
 
@@ -72,6 +78,9 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
             peer[-1] ^= 16  # Peer enabled debug_collectives.
         elif case == "engine":
             peer[7] = 1
+        elif case == "urma-mismatch":
+            assert local[-1] & 64
+            peer[-1] ^= 64
         return [local, peer]
 
     if backend == "store":
@@ -97,17 +106,19 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
         "device": "distinct local NPU",
         "engine": "runtime engines",
         "bf16-debug-mismatch": "debug_collectives",
+        "urma-mismatch": "runtime engines",
+        "mte-capacity": "capacity",
     }
     bf16 = case in ("bf16", "bf16-debug-mismatch")
     if case in errors:
         with pytest.raises((ValueError, RuntimeError), match=errors[case]):
-            _MegaRuntime(group, 2 << 20, bf16=bf16)
+            _MegaRuntime(group, capacity, bf16=bf16, backend=session_backend)
         assert not created
     else:
-        runtime = _MegaRuntime(group, 2 << 20, bf16=bf16)
+        runtime = _MegaRuntime(group, capacity, bf16=bf16, backend=session_backend)
         try:
             assert len(created) == 1
-            assert created[0][:3] == (0, 2, 2 << 20)
+            assert created[0][:3] == (0, 2, capacity)
             assert created[0][-1] is bf16
             if bf16:
                 with pytest.raises(RuntimeError, match="already owns"):

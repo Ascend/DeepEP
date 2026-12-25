@@ -57,6 +57,7 @@ public:
     static constexpr uint32_t MAX_SINGLE_MN = TileM * TileN;
     static constexpr uint32_t UB_TILE_M = TileM;
     static constexpr uint32_t UB_TILE_N = TileN;
+    static constexpr bool kPreweight = TopkWeightsPrefetch;
 
     struct Arguments {
         GM_ADDR yGmAddr{nullptr};
@@ -67,8 +68,8 @@ public:
         float activationAlpha{1.0f};
         float activationBeta{1.0f};
         uint32_t ubBaseBytes{0U};
-        bool routeWeightBeforeQuant{false};
         bool deepInferQuant{false};
+        bool splitFp4Rows{false};
         Arguments() = default;
     };
 
@@ -85,13 +86,36 @@ public:
 
 public:
     __aicore__ inline void Init(Params const& params);
-    __aicore__ inline auto GetTopkWeightTensor();
     __aicore__ inline void LoadRouteWeights(GM_ADDR metadata, uint32_t row, uint32_t count)
     {
-        if (!routeWeightBeforeQuant_ || metadata == nullptr) return;
-        GlobalTensor<float> src;
-        src.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(metadata) + static_cast<uint64_t>(row) * META_INFO_SIZE);
-        DataCopy(weightUb_, src, count * META_INFO_SIZE);
+        if constexpr (TopkWeightsPrefetch) {
+            GlobalTensor<float> src;
+            src.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(metadata) + static_cast<uint64_t>(row) * META_INFO_SIZE);
+            DataCopy(weightUb_, src, count * META_INFO_SIZE);
+        }
+    }
+    // The routed FP4 tile is one row-major [gate128 | up128] FIX write. Its compact
+    // results occupy separate UB storage, so the caller can return FIX ownership
+    // immediately after quantization while MTE3 drains the result and scales.
+    __aicore__ inline void QuantizeFp4Pair(uint32_t rows)
+    {
+        static_assert(IsInterleaved_ && TileN == 256U && IsSameType<DataTypeOut, fp4x2_e2m1_t>::value);
+        auto* gate = reinterpret_cast<__ubuf__ bfloat16_t*>(l0cOutUbFirst_.GetPhyAddr());
+        DeepInferSwiGluQuant<TopkWeightsPrefetch, true>(
+            gate, gate + TileN / 2U, reinterpret_cast<__ubuf__ uint8_t*>(quantOutput_.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ int16_t*>(quantScaleOutput_.GetPhyAddr()), RouteWeights(), rows, TileN / 2U,
+            TileN, TileN / 2U, clampLimit_);
+    }
+    __aicore__ inline void StoreFp4Pair(uint32_t rows, uint32_t m, uint32_t n)
+    {
+        // StoreQuantOutput takes logical FP4 elements and applies the packing once.
+        const uint64_t offset = m * intermediateHiddenSize_ + n;
+        const uint64_t scaleOffset = m * intermediateHiddenScaleElements_ + n / MXFP_SCALE_GROUP_NUM;
+        SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID0>();
+        StoreQuantOutput(quantOutputGlobal_, quantOutput_, rows, offset, intermediateHiddenSize_, TileN / 2U);
+        StoreQuantScaleCompact(quantScaleGlobal_, quantScaleOutput_, rows, scaleOffset,
+                               intermediateHiddenScaleElements_, TileN / 2U);
+        SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID0>();
     }
     // 计算并写回一个激活/量化 tile，不包含流水通知。
     __aicore__ inline void operator()(const BlockShape& blockShape, const BlockCoord& blockCoord,
@@ -101,6 +125,12 @@ public:
 
 private:
     using UbPointers = Detail::ActivationMxQuantUbPointers<DataTypeIn>;
+
+    __aicore__ inline __ubuf__ float* RouteWeights()
+    {
+        if constexpr (TopkWeightsPrefetch) return reinterpret_cast<__ubuf__ float*>(weightUb_.GetPhyAddr());
+        return nullptr;
+    }
 
     __aicore__ inline void RunMxQuantTile(const UbPointers& ubPointers, uint16_t validRowCount,
                                           uint32_t outputRowStrideElements);
@@ -146,7 +176,6 @@ private:
     uint8_t actSubMode_{static_cast<uint8_t>(ActSubMode::DEFAULT)};
     float activationAlpha_{1.0f};
     float activationBeta_{1.0f};
-    bool routeWeightBeforeQuant_{false};
     bool deepInferQuant_{false};
 };
 
@@ -211,12 +240,25 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
     actSubMode_ = params.actSubMode;
     activationAlpha_ = params.activationAlpha;
     activationBeta_ = params.activationBeta;
-    routeWeightBeforeQuant_ = params.routeWeightBeforeQuant;
     deepInferQuant_ = params.deepInferQuant;
 
     constexpr auto ubOffsets = Detail::BuildActivationMxQuantUbOffsets<DataTypeIn, TileM, TileN, IsInterleaved_>();
     l0cOutUbFirst_ =
         LocalTensor<DataTypeIn>(TPosition::VECIN, params.ubBaseBytes + kUbFirstOffset, kUbInputElementCapacity);
+    if constexpr (IsInterleaved_ && IsSameType<DataTypeOut, fp4x2_e2m1_t>::value) {
+        // In split mode each AIV gets 128 bf16 rows plus its own compact
+        // exponent, data and routing buffers. No cross-lane UB aliasing.
+        const uint32_t rows = params.splitFp4Rows ? TileM / 2U : TileM;
+        const uint32_t elements = rows * TileN;
+        const uint32_t metadata = params.ubBaseBytes + elements * sizeof(DataTypeIn);
+        const uint32_t packed = metadata + rows * META_INFO_SIZE * sizeof(float);
+        const uint32_t scales = packed + elements / 4U;
+        l0cOutUbFirst_ = LocalTensor<DataTypeIn>(TPosition::VECIN, params.ubBaseBytes, elements);
+        weightUb_ = LocalTensor<float>(TPosition::VECCALC, metadata, rows * META_INFO_SIZE);
+        quantOutput_ = LocalTensor<int8_t>(TPosition::VECOUT, packed, elements / 4U);
+        quantScaleOutput_ = LocalTensor<int8_t>(TPosition::VECOUT, scales, elements / (2U * MXFP_SCALE_GROUP_NUM));
+        return;
+    }
     l0cOutUbSecond_ =
         LocalTensor<DataTypeIn>(TPosition::VECIN, params.ubBaseBytes + kUbSecondOffset, kUbInputElementCapacity);
     gluRes_ = LocalTensor<bfloat16_t>(TPosition::VECCALC, params.ubBaseBytes + ubOffsets.activationOutputOffsetBytes,
@@ -325,10 +367,7 @@ BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeig
     gatedActivationContext.gate = firstSrc;
     gatedActivationContext.up = secondSrc;
     gatedActivationContext.output = gluResAddr;
-    {
-        gatedActivationContext.topkWeights =
-            routeWeightBeforeQuant_ ? reinterpret_cast<__ubuf__ float*>(weightUb_.GetPhyAddr()) : nullptr;
-    }
+    gatedActivationContext.topkWeights = RouteWeights();
     gatedActivationContext.gateTail = gateTail;
     gatedActivationContext.upTail = upTail;
     gatedActivationContext.outputTail = outputTail;
@@ -366,12 +405,13 @@ BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeig
         const MegaMoeImpl::Activation::SwiGluOaiParams swiGluOaiParams{clampLimit_, activationAlpha_, activationBeta_};
         MegaMoeImpl::Activation::RunSwiGLUOAI<DataTypeIn, TopkWeightsPrefetch>(gatedActivationContext, swiGluOaiParams);
     } else {
-        const Activation::SwiGluParams swiGluParams{clampLimit_};
-        if (routeWeightBeforeQuant_) {
-            Activation::RunSwiGLU<DataTypeIn, true, false>(gatedActivationContext, swiGluParams);
-        } else {
-            Activation::RunSwiGLU<DataTypeIn, false, false>(gatedActivationContext, swiGluParams);
+        if (clampLimit_ < 0.0F) {
+            const Activation::SwiGluParams smoothParams{-clampLimit_};
+            Activation::RunSwiGLU<DataTypeIn, TopkWeightsPrefetch, false, true>(gatedActivationContext, smoothParams);
+            return;
         }
+        const Activation::SwiGluParams swiGluParams{clampLimit_};
+        Activation::RunSwiGLU<DataTypeIn, TopkWeightsPrefetch, false>(gatedActivationContext, swiGluParams);
     }
 }
 
@@ -400,14 +440,6 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
         MxQuant::QuantizeMxFp4Data<DataTypeOut>(ubPointers.activationOutput, ubPointers.reciprocalScale,
                                                 ubPointers.quantOutput, dataCount, dataLoopCount);
     }
-}
-
-template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t TileN, bool TopkWeightsPrefetch,
-          bool IsInterleaved_>
-__aicore__ inline auto BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeightsPrefetch,
-                                                      IsInterleaved_>::GetTopkWeightTensor()
-{
-    return weightUb_;
 }
 
 template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t TileN, bool TopkWeightsPrefetch,
@@ -442,17 +474,16 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
                   !IsInterleaved_) {
         if (deepInferQuant_) {
             // gate/up每行先完整读入寄存器，再写更小的FP8输出；输出只覆盖已消费的up前缀。
-            if (routeWeightBeforeQuant_) {
-                DeepInferSwiGluQuant<true>(ubPointers.firstInput, ubPointers.secondInput,
-                                           reinterpret_cast<__ubuf__ uint8_t*>(ubPointers.quantOutput),
-                                           reinterpret_cast<__ubuf__ int16_t*>(ubPointers.quantScale),
-                                           reinterpret_cast<__ubuf__ float*>(weightUb_.GetPhyAddr()), tileRowCount,
-                                           tileColumnCount, TileN, outputRowStrideElements, clampLimit_);
+            auto* output = reinterpret_cast<__ubuf__ uint8_t*>(ubPointers.quantOutput);
+            auto* scales = reinterpret_cast<__ubuf__ int16_t*>(ubPointers.quantScale);
+            if (clampLimit_ < 0.0F) {
+                DeepInferSwiGluQuant<TopkWeightsPrefetch, false, true>(
+                    ubPointers.firstInput, ubPointers.secondInput, output, scales, RouteWeights(), tileRowCount,
+                    tileColumnCount, TileN, outputRowStrideElements, -clampLimit_);
             } else {
-                DeepInferSwiGluQuant<false>(ubPointers.firstInput, ubPointers.secondInput,
-                                            reinterpret_cast<__ubuf__ uint8_t*>(ubPointers.quantOutput),
-                                            reinterpret_cast<__ubuf__ int16_t*>(ubPointers.quantScale), nullptr,
-                                            tileRowCount, tileColumnCount, TileN, outputRowStrideElements, clampLimit_);
+                DeepInferSwiGluQuant<TopkWeightsPrefetch>(
+                    ubPointers.firstInput, ubPointers.secondInput, output, scales, RouteWeights(), tileRowCount,
+                    tileColumnCount, TileN, outputRowStrideElements, clampLimit_);
             }
             compat = true;
         }

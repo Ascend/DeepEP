@@ -707,6 +707,9 @@ __aicore__ inline void GatherAndSendExpertCompactRoutes(const AivJobContext& job
                                                         const Params& params, GM_ADDR* winRankAddr,
                                                         const SendMaskConfig& config, SendMaskScratch& scratch)
 {
+    if constexpr (g_coreType == AIC) {
+        return;
+    }
     if (UseDecodeRailRouting(params.tilingData)) {
         GatherAndSendExpertCompactRoutesRail(job, common, params, winRankAddr, config, scratch);
     } else {
