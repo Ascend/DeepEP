@@ -92,16 +92,19 @@ def mte_config_supported(
     mma_type: str,
     num_shared_experts: int,
 ) -> bool:
-    if mma_type not in ("fp8xfp4", "fp8xfp8"):
-        return False
     if not (2 <= world <= 128 and 1 <= max_tokens <= 65536 and 1 <= topk <= 32):
         return False
     if num_experts % world != 0 or not (1 <= num_experts // world <= 128):
+        return False
+    if mma_type not in ("fp4xfp4", "fp8xfp4", "fp8xfp8"):
         return False
     if not (1024 <= hidden <= 8192 and hidden % 64 == 0):
         return False
     if not (256 <= intermediate <= 4096 and intermediate % 128 == 0):
         return False
+    if mma_type == "fp4xfp4":
+        return (hidden % 256 == 0 and max_tokens <= 1024 and topk <= num_experts
+                and num_shared_experts in (0, 1))
     if not (0 <= num_shared_experts <= 8) or (num_shared_experts > 0 and mma_type != "fp8xfp4"):
         return False
     return True
@@ -188,3 +191,46 @@ def select_call_backend(
     if min_bs <= effective_bs <= URMA_MAX_BS:
         return "urma"
     return "mte"
+
+
+def _ll_geometry(world, per_host, experts, shared, width, inner, topk, capacity, mma, pre, variable, training):
+    # The directory holds one list per global expert. The reduction frame
+    # includes every routed BF16 row and the optional shared output.
+    return (
+        2 <= world <= 64 and per_host == min(world, 8) and world % per_host == 0
+        and 1 <= capacity <= 1024 and 1 <= experts <= 1024 and experts % world == 0
+        and experts // world <= 128 and shared in (0, 1)
+        and 1024 <= width <= 8192 and width % 512 == 0
+        and 256 <= inner <= 4096 and inner % 128 == 0
+        and 1 <= topk <= min(16, experts) and (topk + shared) * width * 2 <= 208 * 1024
+        and mma in ("fp8xfp4", "fp4xfp4") and pre and not variable and not training
+    )
+
+
+def _ll_resources(world):
+    if get_backend_override() is not None:
+        return False
+    # Single-host LL publishes directly to SHMEM. It has no CTP queues.
+    return world <= 8 or (
+        _board_supports_udma() and os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "") in ("", "dedicated")
+    )
+
+
+def ll_eligible(world, ranks_per_node, experts, shared, hidden, intermediate, topk, capacity, mma_type,
+                preweighted, variable=False, need_grad=False):
+    if not _ll_geometry(world, ranks_per_node, experts, shared, hidden, intermediate, topk, capacity,
+                        mma_type, preweighted, variable, need_grad):
+        return False
+    if not _ll_resources(world):
+        return False
+    from .api import _extension
+
+    ext = _extension()
+    if not ext.ll_device_supported():
+        return False
+    # Keep the main URMA crossover and its int64 routing.
+    if mma_type == "fp8xfp4" and topk <= 8 and world in (4, 8):
+        return select_session_backend(
+            ext, world, experts, capacity, topk, hidden, intermediate, mma_type, shared
+        ) == "mte"
+    return True

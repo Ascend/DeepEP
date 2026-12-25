@@ -196,12 +196,18 @@ struct MegaMoeOptimizedTilingData {
     // MoE 和共享专家使用相同布局：true 表示每个专家一个二维 tensor，false 表示单个三维堆叠 tensor。
     bool isPerExpertWeightTensor;
     bool sharedWeightList{false};
+    uint8_t panelPipeline{0};
+    uint8_t softClamp{0};
     // 全卡一致的单卡 token 数上界（attr num_max_tokens_per_rank；attr=0 时 host 置为 bs）。
     // 跨卡窗口布局、mask 槽几何与收发批网格一律用该上界，bs 仅描述本卡真实 token 数。
     uint32_t numMaxTokensPerRank;
     // 物理每机 EP rank 数，rank 按机器连续编号；0 表示未知，仅关闭刀片交错；peer均衡及wave轮换仍有效。
     uint32_t dispatchRanksPerNode;
     uint32_t variableTokenCounts;  // 全rank一致：不同本地M共用direct-count协议，允许-1无效路由。
+    uint32_t a4Schedule{0};
+    float rmsEps{0.0F};
+    uint64_t peerChannels{0};
+    uint64_t rmsWeight{0};
 };
 }  // namespace MegaMoeOptimized
 

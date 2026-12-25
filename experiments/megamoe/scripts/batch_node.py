@@ -56,6 +56,13 @@ def existing_wheel(root, installed):
     return candidates[0]
 
 
+def route_weight_options(plan):
+    pre = plan.get("route_weight_before_quant")
+    if pre is None:
+        return []
+    return ["--route-weight-before-quant" if pre else "--no-route-weight-before-quant"]
+
+
 def benchmark_command(plan, run_dir, rank, bs):
     command = [
         sys.executable,
@@ -65,7 +72,7 @@ def benchmark_command(plan, run_dir, rank, bs):
         "--nnodes",
         str(len(plan["hosts"])),
         "--nproc-per-node",
-        "8",
+        str(plan.get("ranks_per_node", 8)),
         "--node-rank",
         str(rank),
         "--master-addr",
@@ -84,6 +91,7 @@ def benchmark_command(plan, run_dir, rank, bs):
         plan["mode"],
         "--input",
         plan["input"],
+        *route_weight_options(plan),
         "--routing",
         plan["routing"],
         "--output-dir",
@@ -92,11 +100,12 @@ def benchmark_command(plan, run_dir, rank, bs):
     if plan["mode"] == "accuracy":
         command += ["--check-tokens", "0", "--golden-dir", str(Path(plan["root"]) / "benchmark-golden")]
     if plan["timer"]:
-        command += ["--timer", "--timer-ranks", "0-7"]
+        command += ["--timer", "--timer-ranks", f"0-{plan.get('ranks_per_node', 8) - 1}"]
     return command
 
 
 def golden_command(plan, run_dir, rank, bs):
+    local = plan.get("ranks_per_node", 8)
     return [
         sys.executable,
         "-I",
@@ -107,11 +116,12 @@ def golden_command(plan, run_dir, rank, bs):
         "--bs-values",
         str(bs),
         "--ep-size",
-        str(len(plan["hosts"]) * 8),
+        str(len(plan["hosts"]) * local),
         "--ranks",
-        f"{rank * 8}-{rank * 8 + 7}",
+        f"{rank * local}-{(rank + 1) * local - 1}",
         "--input",
         plan["input"],
+        *route_weight_options(plan),
         "--routing",
         plan["routing"],
         "--golden-dir",
@@ -163,10 +173,11 @@ with open(sys.argv[1], "w") as f:
 
     interfaces = json.loads(run(["ip", "-j", "-4", "addr", "show", "up"], capture=True))
     interface = interface_for(plan["hosts"][rank], interfaces)
+    local = plan.get("ranks_per_node", 8)
     os.environ.update(
         OMP_NUM_THREADS="1",
         PYTHONUNBUFFERED="1",
-        ASCEND_RT_VISIBLE_DEVICES="0,1,2,3,4,5,6,7",
+        ASCEND_RT_VISIBLE_DEVICES=",".join(map(str, range(local))),
         DEEPEP_SHMEM_ENDPOINT=f"tcp://{plan['hosts'][0]}:{plan['shmem_port']}",
     )
     if args.stage == "preflight":
@@ -179,7 +190,7 @@ with open(sys.argv[1], "w") as f:
                 "-c",
                 "import numpy, torch, torch_npu; "
                 "print(torch.__version__, torch_npu.__version__); "
-                "assert torch.npu.device_count() >= 8, 'Need eight visible NPU devices'",
+                f"assert torch.npu.device_count() >= {local}, 'Need {local} visible NPU devices'",
             ]
         )
         run(["npu-smi", "info"])
@@ -254,7 +265,7 @@ with open(sys.argv[1], "w") as f:
                     "deep_ep_experimental.megamoe.timer",
                     str(run_dir / f"bs_{bs}/bs_{bs}/timer"),
                     "--ranks",
-                    "0-7",
+                    f"0-{local - 1}",
                 ]
             )
 

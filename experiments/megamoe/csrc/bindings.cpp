@@ -3,6 +3,7 @@
 
 #include <torch/extension.h>
 #include "plan.hpp"
+#include "host_utils.hpp"
 #include "plan_urma.hpp"
 #include "jit/mega_moe_jit.hpp"
 #include "shmem.h"
@@ -10,11 +11,21 @@
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_constants.hpp"
 
+namespace deepep::megamoe {
+void BindWaveWindow(pybind11::module_&);
+void BindClock(pybind11::module_&);
+}  // namespace deepep::megamoe
 namespace py = pybind11;
 
 PYBIND11_MODULE(_C, module)
 {
-    module.attr("api_protocol") = 9;
+    module.attr("api_protocol") = 16;
+    deepep::megamoe::BindWaveWindow(module);
+    deepep::megamoe::BindClock(module);
+    module.def("ll_device_supported", []() {
+        const auto p = deepep::megamoe::GetPlatformInfo();
+        return p.aic == 32 && p.aiv == 64 && p.block_dim == 32;
+    });
     module.attr("quantized_enabled") = true;
     module.attr("jit_enabled") = true;
     module.def("init_megamoe_jit", &deepep::megamoe::init_mega_moe_jit, py::arg("package_root"),
@@ -27,30 +38,36 @@ PYBIND11_MODULE(_C, module)
                py::arg("intermediate"), py::arg("is_a8w4"), py::arg("shared_experts"));
     module.def("buffer_size", &deepep::megamoe::buffer_size, py::arg("world"), py::arg("experts"), py::arg("tokens"),
                py::arg("topk"), py::arg("hidden"), py::arg("require_optimized") = false, py::arg("backend") = "mte",
-               py::arg("route_weight_before_quant") = false);
+               py::arg("route_weight_before_quant") = false, py::arg("is_a4w4") = false,
+               py::arg("native_ll") = false);
     module.def("max_workspace_bytes", &deepep::megamoe::max_workspace_bytes, py::arg("hidden"), py::arg("intermediate"),
                py::arg("topk"), py::arg("experts"), py::arg("world"), py::arg("max_tokens"), py::arg("is_a8w4"),
                py::arg("shared_experts"), py::arg("ranks_per_node"), py::arg("route_weight_before_quant") = false,
                py::arg("variable_token_counts") = false, py::arg("include_urma") = false,
-               py::arg("shared_intermediate") = 0, py::arg("include_mte") = true);
+               py::arg("shared_intermediate") = 0, py::arg("include_mte") = true, py::arg("is_a4w4") = false,
+               py::arg("native_ll") = false);
     module.def("allocate_timer", &deepep::megamoe::allocate_timer, py::arg("example"), py::arg("backend") = "mte");
     module.def("_inference_max_recv_tokens", &deepep::megamoe::InferenceMaxRecvTokens);
     py::class_<Plan>(module, "Plan")
         .def(py::init<torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, uint64_t,
                       uint64_t, int64_t, int64_t, bool, bool, c10::optional<torch::Tensor>, const std::string&,
-                      c10::optional<torch::Tensor>, int64_t>(),
+                      c10::optional<torch::Tensor>, int64_t, bool, uint64_t>(),
              py::arg("example"), py::arg("intermediate"), py::arg("topk"), py::arg("experts"), py::arg("world"),
              py::arg("max_tokens"), py::arg("is_a8w4"), py::arg("shared_experts"), py::arg("ranks_per_node"),
              py::arg("ffts"), py::arg("symmetric_address"), py::arg("symmetric_bytes"), py::arg("local_rank") = -1,
              py::arg("route_weight_before_quant") = false, py::arg("variable_token_counts") = false,
              py::arg("workspace_hint") = py::none(), py::arg("backend") = "mte", py::arg("context_hint") = py::none(),
-             py::arg("shared_intermediate") = 0)
+             py::arg("shared_intermediate") = 0, py::arg("is_a4w4") = false, py::arg("ll_channels") = 0)
+        .def_property_readonly("flash_schedule", &Plan::flash_schedule)
         .def("forward", &Plan::forward, py::arg("x"), py::arg("x_scales"), py::arg("topk_ids"), py::arg("topk_weights"),
              py::arg("weight1"), py::arg("weight2"), py::arg("weight_scales1"), py::arg("weight_scales2"),
              py::arg("timer"), py::arg("shared_weight1"), py::arg("shared_weight2"), py::arg("shared_weight_scales1"),
              py::arg("shared_weight_scales2"), py::arg("out"), py::arg("use_optimized") = false,
              py::arg("activation_clamp") = py::none(), py::arg("routed_table") = py::none(),
-             py::arg("shared_table") = py::none(), py::arg("shared_is_nz") = false)
+             py::arg("shared_table") = py::none(), py::arg("shared_is_nz") = false,
+             py::arg("x_fp4") = py::none(), py::arg("x_fp4_sf") = py::none(), py::arg("rms_weight") = py::none(),
+             py::arg("rms_eps") = 1e-6, py::arg("soft_clamp") = false)
+        .def_property_readonly("is_a4w4", &Plan::is_a4w4)
         .def("warmup_jit", &Plan::warmup_jit, py::arg("shared_mode") = 0)
         .def("release_urma_channels", &Plan::release_urma_channels)
         .def("enable_compute_replay", &Plan::enable_compute_replay)

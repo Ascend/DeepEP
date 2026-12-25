@@ -27,16 +27,16 @@
 #include "stage/mega_moe_gmm1_activation.hpp"
 #include "stage/mega_moe_gmm2_combine.hpp"
 #include "stage/mega_moe_unpermute.hpp"
+#include "stage/mega_moe_wave_rms.hpp"
 #include "../mc2_common/quantize_functions.hpp"
 
 namespace MegaMoeOptimizedImpl {
 
 using namespace AscendC;
 
-// 预留：XType OutputType TopkWeightsType Weight1Type
 #define TemplateMegaMoeTypeClass \
-    typename XType, typename OutputType, typename TopkWeightsType, typename Weight1Type, int32_t QuantMode
-#define TemplateMegaMoeTypeFunc XType, OutputType, TopkWeightsType, Weight1Type, QuantMode
+    typename XType, typename OutputType, typename TopkWeightsType, typename Weight1Type, int32_t QuantMode, bool Preweight
+#define TemplateMegaMoeTypeFunc XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, Preweight
 
 template <TemplateMegaMoeTypeClass>
 class MegaMoe {
@@ -108,6 +108,12 @@ protected:
         bool done = false;
     };
     __aicore__ inline bool TryRunSharedExpertActivation(SharedActivationCursor& cursor);
+    __aicore__ inline void PublishSharedStore(SharedActivationCursor& cursor)
+    {
+        WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.flagSharedActivationDonePtr) +
+                                blockIdx_ * INT_CACHELINE, 1);
+        cursor.done = true;
+    }
     template <typename Derived>
     __aicore__ inline void ProcessWave(Derived& derived);
 
@@ -169,9 +175,10 @@ protected:
     static constexpr uint32_t C_ELEMS_PER_BYTE = PackedElementTraits<ActivationQuantOutType>::ELEMENTS_PER_BYTE;
 
     using BlockEpilogue =
+        BlockEpilogueActivationMxQuant<ActivationQuantOutType, bfloat16_t, EPILOGUE_TILE_M, L1_TILE_N, Preweight>;
+    // 共享与路由激活复用同一 UB，只有路由专家读取 top-k 权重。
+    using SharedBlockEpilogue =
         BlockEpilogueActivationMxQuant<ActivationQuantOutType, bfloat16_t, EPILOGUE_TILE_M, L1_TILE_N, false>;
-    // 共享与路由激活串行复用同一64KiB区，不能沿用旧256行共享scratch覆盖常驻通信槽。
-    using SharedBlockEpilogue = BlockEpilogue;
     static constexpr auto ACTIVATION_UB =
         Detail::BuildActivationMxQuantUbOffsets<bfloat16_t, EPILOGUE_TILE_M, L1_TILE_N, false>();
     static_assert(ACTIVATION_UB.secondInputOffsetBytes + ACTIVATION_UB.firstInputElementCapacity * sizeof(bfloat16_t) <=
@@ -194,7 +201,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::InitInputPrepareConfigs
 {
     aivJob_ = {.jobIndex = aivCoreIdx_, .totalJobs = blockAivNum_};
     quantProcessConfig_ =
-        CreateQuantProcessConfig<ActivationType, QuantScaleOutType, false, A_ELEMS_PER_BYTE>(k_, params_);
+        CreateQuantProcessConfig<ActivationType, QuantScaleOutType, Preweight, A_ELEMS_PER_BYTE>(k_, params_);
     sendMaskConfig_ =
         CreateSendMaskConfig(params_, inputMode_ == InputPreparationMode::Aiv1RouteOverlap ? blockIdx_ : aivCoreIdx_);
 }
@@ -242,7 +249,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::Init(
     worldSize_ = tilingData->epWorldSize;
     moeExpertPerRank_ = tilingData->moeExpertPerRank;
     sharedExpertNum_ = tilingData->sharedExpertNum;
-    inputMode_ = SelectInputPreparationMode(ENABLE_A8W4, sharedExpertNum_, tilingData->bs,
+    inputMode_ = SelectInputPreparationMode(ENABLE_A8W4, tilingData->sharedExpertNum, tilingData->bs,
                                             tilingData->variableTokenCounts != 0U);
     mGroupsPerWave_ = tilingData->mGroupsPerWave;
     gmm2PingPongIdx_ = 0;
@@ -276,8 +283,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::Init(
                       .actSubMode = tilingData->actSubMode,
                       .activationAlpha = tilingData->activationAlpha,
                       .activationBeta = tilingData->activationBeta,
-                      .routeWeightBeforeQuant = tilingData->topkWeightsPrefetch != 0U,
-                      .deepInferQuant = tilingData->topkWeightsPrefetch != 0U});
+                      .deepInferQuant = Preweight});
     commonConfig_ = {.rankId = rankId_,
                      .worldSize = worldSize_,
                      .moeExpertPerRank = moeExpertPerRank_,
@@ -341,7 +347,8 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::DispatchBuffInit()
     const uint32_t combineSlots = Aiv1AsyncEvents::CombineSlots;
     const auto resident = MakeAiv1ResidentUbLayout(
         commonConfig_.tokenHiddenDim, commonConfig_.worldSize, commonConfig_.moeExpertPerRank,
-        bufferConfig.routeItemsPerBatch, bufferConfig.bufferCount, context.quantTokenScaleAlignBytes, combineSlots);
+        bufferConfig.routeItemsPerBatch, bufferConfig.bufferCount, context.quantTokenScaleAlignBytes, combineSlots,
+        A_ELEMS_PER_BYTE, Preweight ? commonConfig_.topK : 0U);
     uint32_t cumsumInfoTensorAddr = static_cast<uint32_t>(resident.dispatchBase);
     scratch.cumsumInfoTensor =
         LocalTensor<int32_t>(TPosition::VECCALC, cumsumInfoTensorAddr, cumsumInfoTensorSize / sizeof(int32_t));
@@ -531,7 +538,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertGmm1
     }
 }
 
-// 共享与路由激活复用低64KiB；通信区不重叠。切回共享时重新绑定独立的GM输出视图。
+// 共享与路由激活复用 UB 低地址区。切回共享时重新绑定独立的 GM 输出视图。
 template <TemplateMegaMoeTypeClass>
 __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::InitSharedActivation(ProblemShape& shape)
 {
@@ -543,7 +550,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::InitSharedActivation(Pr
         .actSubMode = params_.tilingData->actSubMode,
         .activationAlpha = params_.tilingData->activationAlpha,
         .activationBeta = params_.tilingData->activationBeta,
-        .deepInferQuant = params_.tilingData->topkWeightsPrefetch != 0U};
+        .deepInferQuant = Preweight};
     sharedEpilogueOp_.Init(epilogueParams);
     Get<M_VALUE>(shape) = commonConfig_.tokenNum;
     Get<N_VALUE>(shape) = commonConfig_.gmm1OutputDim;
@@ -598,17 +605,14 @@ __aicore__ inline bool MegaMoe<TemplateMegaMoeTypeFunc>::TryRunSharedExpertActiv
     if (cursor.expert >= sharedExpertNum_) {
         PipeBarrier<PIPE_ALL>();
         SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID0>();
-        WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.flagSharedActivationDonePtr) +
-                                blockIdx_ * INT_CACHELINE,
-                            1);
-        cursor.done = true;
+        PublishSharedStore(cursor);
     }
     // 返回调度器，先重新检查优先级，再决定是否消费下一个共享 tile。
     return true;
 }
 
 // AIC 等共享 Activation 写完再读；非量化 AIV0 可先做权重 Prologue，L1 槽位仍由跨核事件保护。
-// AIV1 完成本核路由阶段后归还 UB 写回槽，三种角色通过各自的事件独立推进。
+// AIC/AIV0 处理共享 GMM2，AIV1 可以独立结束路由 Combine。
 template <TemplateMegaMoeTypeClass>
 __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertTail()
 {
@@ -617,14 +621,6 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertTail
         if constexpr (g_coreType == AIC) {
             // Includes the deferred final routed GMM2 wave and cores without any owned tiles.
             SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
-
-        } else {
-            if (GetSubBlockIdx() != 0U) {
-                // Routed activation and communication used the same UB. Retire those
-                // transfers before letting the paired AIC write the first shared tile.
-                PipeBarrier<PIPE_ALL>();
-                SharedGmm2AivCompletion::InitConsumer();
-            }
         }
 
         if constexpr (g_coreType == AIC || COMBINE_NO_QUANT != COMBINE_NO_QUANT) {
@@ -634,7 +630,6 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertTail
         // Non-quantized AIV0 enters the weight prologue directly after the previous
         // prologue drains. Existing AIC/AIV0 credits protect L1 reuse without a GM gate.
         ProcessSharedExpertGmm2();
-        if constexpr (g_coreType == AIC) SharedGmm2AivCompletion::DrainProducer();
     }
 }
 
@@ -649,7 +644,8 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertGmm2
     int32_t vecSetSyncCom = 0;
     GmmRuntimeState runtimeState{startBlockIdx, vecSetSyncCom, gmm2PingPongIdx_};
     GMMAddrInfo gmmAddrInfo{};
-    constexpr bool aivWriteback = ENABLE_A8W4;
+    // FIX publishes each shared tile directly to GM before the readiness counter advances.
+    constexpr bool aivWriteback = false;
     for (uint32_t sharedExpertIdx = 0U; sharedExpertIdx < sharedExpertNum_; ++sharedExpertIdx) {
         UpdateSharedExpertGmm2GlobalBuffer<ActivationQuantOutType, SharedWeightType, QuantScaleOutType, GMM1_TILE_M>(
             commonConfig_, gmmExecutionConfig_, params_.workspaceInfo, sharedWeightTensorListAddrs_, gmmAddrInfo,
@@ -722,7 +718,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
         timer_.End(OptimizedAscendTimer::AIV_INPUT_BUFFER_INIT);
         timer_.Start(OptimizedAscendTimer::AIV_QUANT);
     }
-    QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, false>(
+    QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, Preweight>(
         aivJob_, commonConfig_, params_, quantProcessConfig_, quantScratch_);
     if constexpr (g_coreType == AIV) {
         if (inputMode_ == InputPreparationMode::CountEpoch) {
@@ -756,7 +752,6 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
             aivJob_, commonConfig_, params_, quantProcessConfig_, sharedExpertPrepareScratch_);
     }
     if (inputMode_ == InputPreparationMode::CountEpoch) {
-        // 路由已发布 old+1；后续公共屏障使本地消费者看到同一轮 epoch。
         AdvanceInputEpochLocally(params_.peermemInfo.rankSyncInWorldPtr, aivJob_);
     }
 }
@@ -839,8 +834,9 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessOutputStage()
         exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::UNPERMUTE);
         MegaMoeUnpermuteBufferConfig unpermuteBufferConfig = InitTokenUnpermuteBuffers();
         timer_.Start(OptimizedAscendTimer::AIV_UNPERMUTE);
-        UnpermuteTokens<COMBINE_NO_QUANT, TopkWeightsType, false, GMM1_TILE_M>(
+        UnpermuteTokens<COMBINE_NO_QUANT, TopkWeightsType, Preweight, GMM1_TILE_M>(
             tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig);
+        FinishWaveRms(tokenUnpermuteConfig_, commonConfig_, params_);
         timer_.End(OptimizedAscendTimer::AIV_UNPERMUTE);
     }
 }

@@ -4,7 +4,7 @@
 #pragma once
 #include "mega_moe_gmm2_combine.hpp"
 
-// A8W8 的 MX 计算实现。W4A8 不包含此文件，不在主路径继续做权重类型分派。
+// MX projections use FP8 weights or packed ND FP4 weights.
 namespace MegaMoeOptimizedImpl {
 namespace GmmKernel {
 template <typename BlockMmad, bool IsShared, bool NotifyCombineTileReady = false, typename WorkSet, typename Config>
@@ -21,6 +21,9 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
         uint32_t kLoc = Get<K_VALUE>(blockCoord);
+        OptimizedAscendTimerTileScope tile(
+            gmmAddrInfo.timer, IsShared ? OptimizedAscendTimer::AIC_SHARED_GMM2 : OptimizedAscendTimer::AIC_GMM2, mLoc,
+            nLoc, Get<M_VALUE>(actualShape));
 
         // Slice only builds tensor views. Keep it ahead of the synchronization waits so the
         // current tile's address calculation is not inserted into the compute critical path.
@@ -52,9 +55,13 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         blockMmad(gmBlockA, gmBlockB, gmBlockScaleA, gmBlockScaleB, workSet.gmBias, gmBlockC, singleShape);
         if constexpr (NotifyCombineTileReady && !IsShared) {
             // GMM2 tile 与配对 AIV1 的 Combine tile 一对一通知。
-            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
-            AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
-            AscendC::WriteGmByPassDCache(gmmAddrInfo.gmmToEpilogueFlag, ++(*gmTileSequence));
+            if (gmmAddrInfo.a4TileEvents) {
+                A4Gmm2Completion::Publish((*gmTileSequence)++);
+            } else {
+                AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
+                AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+                AscendC::WriteGmByPassDCache(gmmAddrInfo.gmmToEpilogueFlag, ++(*gmTileSequence));
+            }
         } else if constexpr (IsShared) {
             NotifySharedExpertTileCompletion(mLoc, gmmAddrInfo.sharedExpertGmm2TileCounter);
         }
@@ -134,7 +141,10 @@ __aicore__ inline void RunGmm2Generic(const AscendC::Shape<int64_t, int64_t, int
     static_assert(!IsShared || !NotifyCombineTileReady, "Shared expert GMM2 has its own completion counter");
     using GmmConfig = GmmKernel::Config<false, ElementA, ElementB, ElementC, ElementMxScaleA, ElementMxScaleB,
                                         IsWeightNZ, IsShared, IsGmm1Interleaved, IsWaveFlagGrained>;
-    auto config = GmmConfig::BuildGmm2ProblemConfig(problemShape, blockJob, Gmm1TileM);
+    // Each nonempty GMM1 half publishes one credit per gate/up pair. This
+    // leaves the GMM2 M256 ownership unchanged, including partial final rows.
+    uint32_t activationRows = GmmConfig::IS_A4W4 && gmmAddrInfo.a4SplitRows ? L1_TILE_M_128 : Gmm1TileM;
+    auto config = GmmConfig::BuildGmm2ProblemConfig(problemShape, blockJob, activationRows);
 
     GmmKernel::BlockScheduler scheduler({config.m, config.schedulerN, config.k},
                                         GmmKernel::BlockScheduler::Params{Te::MakeCoord(
@@ -177,23 +187,24 @@ __aicore__ inline void RunGmm2Generic(const AscendC::Shape<int64_t, int64_t, int
 
 template <typename GenericElementA, typename QuantScaleType, uint32_t Gmm1TileM, bool IsShared,
           bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false, bool NotifyCombineTileReady = false>
-__aicore__ inline void RunGmm2A8W8(const GmmExecutionConfig& gmmConfig, const GMMAddrInfo& gmmAddrInfo,
+__aicore__ inline void RunGmm2Mx(const GmmExecutionConfig& gmmConfig, const GMMAddrInfo& gmmAddrInfo,
                                    const ProblemShape& problemShape, GmmRuntimeState& runtimeState,
                                    void* persistentBlockMmadContext = nullptr, bool allowWeightL2Bypass = false,
                                    uint32_t rowOffsetInExpert = 0U, const Params* params = nullptr,
                                    int32_t* gmTileSequence = nullptr)
 {
-    if (gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ ||
-        gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ) {
-        RunGmm2Generic<GenericElementA, GenericElementA, bfloat16_t, QuantScaleType, QuantScaleType, true, Gmm1TileM,
-                       IsShared, IsGmm1Interleaved, IsWaveFlagGrained, NotifyCombineTileReady>(
-            problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob, persistentBlockMmadContext,
-            allowWeightL2Bypass, rowOffsetInExpert, params, gmTileSequence);
-    } else {
-        RunGmm2Generic<GenericElementA, GenericElementA, bfloat16_t, QuantScaleType, QuantScaleType, false, Gmm1TileM,
-                       IsShared, IsGmm1Interleaved, IsWaveFlagGrained, NotifyCombineTileReady>(
-            problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob, persistentBlockMmadContext,
-            allowWeightL2Bypass, rowOffsetInExpert, params, gmTileSequence);
+    if constexpr (PackedElementTraits<GenericElementA>::ELEMENTS_PER_BYTE == 1U) {
+        if (gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ) {
+            RunGmm2Generic<GenericElementA, GenericElementA, bfloat16_t, QuantScaleType, QuantScaleType, true,
+                           Gmm1TileM, IsShared, IsGmm1Interleaved, IsWaveFlagGrained, NotifyCombineTileReady>(
+                problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob, persistentBlockMmadContext,
+                allowWeightL2Bypass, rowOffsetInExpert, params, gmTileSequence);
+            return;
+        }
     }
+    RunGmm2Generic<GenericElementA, GenericElementA, bfloat16_t, QuantScaleType, QuantScaleType, false, Gmm1TileM,
+                   IsShared, IsGmm1Interleaved, IsWaveFlagGrained, NotifyCombineTileReady>(
+        problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob, persistentBlockMmadContext,
+        allowWeightL2Bypass, rowOffsetInExpert, params, gmTileSequence);
 }
 }  // namespace MegaMoeOptimizedImpl
