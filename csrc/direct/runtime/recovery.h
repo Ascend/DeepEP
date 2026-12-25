@@ -14,7 +14,7 @@ enum class RecoveryPhase : uint64_t { Notify = 1, CachedNotify, Dispatch, Combin
 
 // Same one-ordered-submitter contract as the symmetric workspace. Freeze
 // competes only with ticket issuance, never waits on an ACL call or a poll.
-// Snapshot/prepare/open require that the owner has joined all submitters.
+// PrepareResume and Open require that the owner has joined all submitters.
 class RecoveryProgress {
 public:
     RecoveryProgress(int64_t generation, void* address) : generation_(generation), address_(address)
@@ -64,6 +64,28 @@ public:
         state_.fetch_or(kClosed, std::memory_order_acq_rel);
     }
 
+    // Return gaps unchanged for the group vote. Only a complete record needs
+    // a second device read, and both snapshots must describe the same boundary.
+    template <typename ReadRecord>
+    std::vector<int64_t> PrepareResume(int64_t generation, ReadRecord read_record) const
+    {
+        auto state = Snapshot(read_record());
+        if (state[0] != generation) throw std::runtime_error("stale Buffer generation");
+        const auto submitted = state[1];
+        if (submitted != state[2]) return state;
+        const auto check = Snapshot(read_record());
+        if (check[0] != generation || check[1] != submitted || check[2] != submitted) {
+            throw std::runtime_error("incomplete or stale DeepEP communication");
+        }
+        return state;
+    }
+
+    void Open()
+    {
+        state_.fetch_and(~kClosed, std::memory_order_release);
+    }
+
+private:
     std::vector<int64_t> Snapshot(const RecoveryRecord& record) const
     {
         const auto state = state_.load(std::memory_order_acquire);
@@ -76,12 +98,6 @@ public:
                 int64_t(digest_ & ~kClosed)};
     }
 
-    void Open()
-    {
-        state_.fetch_and(~kClosed, std::memory_order_release);
-    }
-
-private:
     static constexpr uint64_t kClosed = uint64_t{1} << 63;
     static constexpr uint64_t kPrime = 1099511628211ULL;
     const uint64_t generation_;

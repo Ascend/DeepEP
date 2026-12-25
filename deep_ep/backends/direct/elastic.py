@@ -410,7 +410,7 @@ class ElasticBuffer(BufferLifecycle):
         with _use_comm_stream(self._communication_stream):
             compute_ready = EventHandle(compute_stream)
             compute_ready.current_stream_wait()
-            self._native._synchronize_rebuild_stream()
+            self._native._rebuild_step("stream_wait")
 
     def _attach_runtime_trace(self):
         from ...utils.kernel_trace import attach_trace_session

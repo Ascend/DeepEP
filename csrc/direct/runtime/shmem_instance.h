@@ -67,8 +67,7 @@ public:
     {
         return recovery_.get();
     }
-    std::vector<int64_t> ReadRecoveryState() const;
-    void PrepareResume(int64_t generation, int64_t sequence);
+    std::vector<int64_t> PrepareResume(int64_t generation);
     void CommitResume();
 
     // Serialized fresh dispatches may publish counts before Notify finishes.

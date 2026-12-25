@@ -288,30 +288,22 @@ void BufferRuntime::RebuildStep(std::string stage)
         AllocateWorkspace();
         kernel_trace_ = trace::KernelTrace::Open();
         initialized_ = true;
+    } else if (stage == "stream_wait") {
+        // V2 waits once for the compute dependency and again after the submission vote.
+        auto& shmem = RequireShmem();
+        TORCH_CHECK(shmem.Recovery(), "fast recovery is disabled");
+        shmem.WaitRebuildStream(c10_npu::getCurrentNPUStream().stream());
+    } else if (stage == "stream_submit") {
+        TORCH_CHECK(RequireShmem().Recovery(), "fast recovery is disabled");
+        // Report only this launch's status. Peers must agree before any rank waits.
+        (void)aclrtGetLastError(ACL_RT_THREAD_LEVEL);
+        ElasticBarrier(1);
+        ASCEND_DEEPEP_CHECK_ACL(aclrtGetLastError(ACL_RT_THREAD_LEVEL));
     } else if (stage == "commit") {
         RequireShmem().CommitRebuild();
     } else {
         TORCH_CHECK(false, "unknown SHMEM rebuild stage: ", stage);
     }
-}
-
-void BufferRuntime::SynchronizeRebuildStream()
-{
-    auto& shmem = RequireShmem();
-    TORCH_CHECK(shmem.Recovery(), "fast recovery is disabled");
-    // Use the Buffer's communication deadline for each wait. A timeout
-    // reports failure to the CPU group. It does not cancel an in-flight kernel.
-    shmem.WaitRebuildStream(c10_npu::getCurrentNPUStream().stream());
-}
-
-void BufferRuntime::SubmitRebuildBarrier()
-{
-    TORCH_CHECK(RequireShmem().Recovery(), "fast recovery is disabled");
-    // The launch wrapper returns void. Only report errors from this launch
-    // to the submission vote, leaving completion to the bounded stream wait.
-    (void)aclrtGetLastError(ACL_RT_THREAD_LEVEL);
-    ElasticBarrier(1);
-    ASCEND_DEEPEP_CHECK_ACL(aclrtGetLastError(ACL_RT_THREAD_LEVEL));
 }
 
 void BufferRuntime::Freeze()
@@ -322,14 +314,9 @@ void BufferRuntime::Freeze()
     AbortHostWait();
 }
 
-std::vector<int64_t> BufferRuntime::RecoveryState() const
+std::vector<int64_t> BufferRuntime::PrepareResume(int64_t generation)
 {
-    return RequireShmem().ReadRecoveryState();
-}
-
-void BufferRuntime::PrepareResume(int64_t generation, int64_t sequence)
-{
-    RequireShmem().PrepareResume(generation, sequence);
+    return RequireShmem().PrepareResume(generation);
 }
 
 void BufferRuntime::CommitResume()

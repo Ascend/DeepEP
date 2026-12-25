@@ -50,8 +50,14 @@ int main() {
     publish(first);
     assert(!CanPublishRecovery(first, record));
     progress.Freeze();
-    auto state = progress.Snapshot(record);
-    assert(state[0] == 42 && state[1] == 1 && state[2] == 1);
+    int reads = 0;
+    auto read = [&] { ++reads; return record; };
+    auto state = progress.PrepareResume(42, read);
+    assert(reads == 2 && state[0] == 42 && state[1] == 1 && state[2] == 1);
+    rejects([&] { progress.PrepareResume(43, read); });
+    reads = 0;
+    rejects([&] { progress.PrepareResume(42, [&] { return ++reads == 1 ? record : progress.Initial(); }); });
+    assert(reads == 2);
     try {
         issue(RecoveryPhase::Dispatch);
         assert(false);
@@ -60,15 +66,16 @@ int main() {
     }
     auto torn = record;
     torn.completed_check++;
-    rejects([&] { progress.Snapshot(torn); });
-    rejects([&] { progress.Snapshot({}); });
+    rejects([&] { progress.PrepareResume(42, [&] { return torn; }); });
+    rejects([&] { progress.PrepareResume(42, [] { return RecoveryRecord{}; }); });
     progress.Open();
     publish(issue(RecoveryPhase::Notify));
     issue(RecoveryPhase::Dispatch);  // interrupted before its commit
     assert(!CanPublishRecovery(issue(RecoveryPhase::Barrier), record));
     progress.Freeze();
-    state = progress.Snapshot(record);
-    assert(state[1] == 4 && state[2] == 2);
+    reads = 0;
+    state = progress.PrepareResume(42, read);
+    assert(reads == 1 && state[1] == 4 && state[2] == 2);
     progress.Open();
     rejects([&] { progress.Issue(RecoveryPhase::Combine, 8, 100); });
     NotifyHostWait wait;
@@ -96,7 +103,7 @@ def make_buffer(monkeypatch, request):
         runtime = Mock()
         runtime.is_initialized.return_value = runtime.local_abort_started.return_value = True
         runtime.num_device_aiv.return_value = 64
-        runtime._recovery_state.side_effect = lambda: (runtime._enable_fast_recovery.call_args.args[0], 3, 3, 77, False)
+        runtime._prepare_resume.side_effect = lambda generation: (generation, 3, 3, 77, False)
         return runtime
 
     factory = Mock(side_effect=new_runtime)
@@ -232,7 +239,7 @@ def test_control_group(monkeypatch):
         _resolve_control_group(buf, control)
 
 
-@pytest.mark.parametrize("error", ["missing_stop", "freeze", "busy", "read", "prepare", "lost_vote"])
+@pytest.mark.parametrize("error", ["missing_stop", "freeze", "busy", "stale", "prepare", "lost_vote"])
 def test_refusal_stays_frozen(make_buffer, monkeypatch, error):
     import torch.distributed as dist
 
@@ -247,10 +254,10 @@ def test_refusal_stays_frozen(make_buffer, monkeypatch, error):
         buf.abort_host_wait()
     if error == "busy":
         buf._failed_event_tensors = (object(),)
-    if error == "read":
-        native._recovery_state.side_effect = RuntimeError("lost record")
+    if error == "stale":
+        native._prepare_resume.side_effect = lambda generation: (generation + 1, 3, 3, 77, False)
     if error == "prepare":
-        native._prepare_resume.side_effect = RuntimeError("lost context")
+        native._prepare_resume.side_effect = RuntimeError("record changed during recheck")
 
     def gather(out, value, group):
         if error == "lost_vote" and value[0] == 0:
@@ -265,7 +272,7 @@ def test_refusal_stays_frozen(make_buffer, monkeypatch, error):
     assert buf._recovery.frozen and buf._recovery.refused
     with pytest.raises(RuntimeError, match="unsafe recovery vote"):
         buf.resume()
-    assert native._recovery_state.call_count == int(error in ("read", "prepare", "lost_vote"))
+    assert native._prepare_resume.call_count == int(error in ("stale", "prepare", "lost_vote"))
     native._commit_resume.assert_not_called()
     native.abort_local.assert_not_called()
     buf.abort_local()
@@ -295,14 +302,16 @@ def _collect_votes(monkeypatch, buf, *, change=None, on_stage=None):
     return votes
 
 
-@pytest.mark.parametrize("change", [None, (3, 2, 77), (3, 3, 78), (4, 4, 77)])
-def test_resume_in_place(make_buffer, monkeypatch, change):
-    """Matching history reuses the runtime. A peer's gap or different history replaces it."""
+@pytest.mark.parametrize("completed, change", [(3, None), (2, None), (3, (3, 2, 77)), (3, (3, 3, 78)), (3, (4, 4, 77))])
+def test_resume_in_place(make_buffer, monkeypatch, completed, change):
+    """A local or peer gap, or divergent history, requires rebuilding the runtime."""
     from deep_ep.backends.direct import buffer, elastic
 
     buf = make_buffer(enable_fast_recovery=True, trace=True)
     v1 = isinstance(buf, buffer.Buffer)
     old, token = buf._native, buf._handle_token
+    generation = buf._recovery.generation
+    old._prepare_resume.side_effect = lambda expected: (generation, 3, completed, 77, True)
     stream, trace = buf.get_comm_stream(), buf._trace_session
     if v1:
         slot, handle = buf._slot, buffer._V1Handle((), buf)
@@ -314,7 +323,7 @@ def test_resume_in_place(make_buffer, monkeypatch, change):
     assert buf.resume() is True
     assert buf.get_comm_stream() is stream and buf._handle_token is not token
     old.destroy.assert_not_called()
-    old._prepare_resume.assert_called_once()
+    old._prepare_resume.assert_called_once_with(generation)
     if v1:
         assert buf.is_available() and buf._slot._native_resources is buf._native
         with pytest.raises(ValueError, match="current V1 handle"):
@@ -323,7 +332,7 @@ def test_resume_in_place(make_buffer, monkeypatch, change):
         assert buf.runtime is buf._native
         with pytest.raises(ValueError, match="different ElasticBuffer"):
             buf._validate_handle(handle)
-    if change is None:
+    if completed == 3 and change is None:
         assert votes == [7] and buf._native is old
         old.abort_local.assert_not_called()
         old._commit_resume.assert_called_once()
@@ -333,14 +342,13 @@ def test_resume_in_place(make_buffer, monkeypatch, change):
         assert buf._recovery.generation != old._enable_fast_recovery.call_args.args[0]
         old.abort_local.assert_called_once()
         old._commit_resume.assert_not_called()
-        steps = ["connect", "instance_submit", "instance_wait", "metadata", "control", "workspace", "commit"]
-        assert buf._native._rebuild_step.call_args_list == [call(name) for name in steps]
+        steps = ["connect", "instance_submit", "instance_wait", "metadata", "control", "workspace"]
         if v1:
             with pytest.raises(ValueError, match="different Buffer"):
                 buf._validate_slot(slot)
         else:
-            buf._native._submit_rebuild_barrier.assert_called_once()
-            assert buf._native._synchronize_rebuild_stream.call_count == 2
+            steps += ["stream_wait", "stream_submit", "stream_wait"]
+        assert buf._native._rebuild_step.call_args_list == [call(name) for name in (*steps, "commit")]
         # A completed round on the rebuilt runtime must be reusable.
         votes = _collect_votes(monkeypatch, buf)
         buf.abort_host_wait()
@@ -358,7 +366,7 @@ _FAILURES = (*_STAGES, "lost_connect", "lost_instance_submit", "lost_control", "
     [
         (api, failure)
         for api in ("Buffer", "ElasticBuffer")
-        for failure in (_FAILURES if api == "Buffer" else (*_FAILURES, "submit", "wait"))
+        for failure in (_FAILURES if api == "Buffer" else (*_FAILURES, "submit", "lost_submit", "wait"))
     ],
     indirect=["make_buffer"],
 )
@@ -414,8 +422,11 @@ def test_failed_rebuild(make_buffer, monkeypatch, failure):
     assert call("commit") not in new._rebuild_step.call_args_list
     if failed == "instance_submit":
         assert call("instance_wait") not in new._rebuild_step.call_args_list
+    if failed == "setup":
+        assert call("stream_submit") not in new._rebuild_step.call_args_list
     if failed == "submit":
-        assert new._synchronize_rebuild_stream.call_count == 1  # Only the pre-launch stream dependency.
+        # The pre-launch dependency was drained. Never wait on a rejected or unconfirmed launch.
+        assert new._rebuild_step.call_args_list[-2:] == [call("stream_wait"), call("stream_submit")]
     if failure in ("prepare", "connect", "metadata", "control", "local_workspace"):
         new.abort_local.assert_called_once()
     else:

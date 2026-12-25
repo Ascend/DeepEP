@@ -129,9 +129,9 @@ def _rebuild(buffer, group):
                 # Keep stream selection inside each vote. No rank may wait on
                 # the new device barrier if a peer failed to submit it.
                 with _rebuild_stage(group, size, "barrier submission"), _use_comm_stream(buffer._communication_stream):
-                    buffer._native._submit_rebuild_barrier()
+                    rebuild_step("stream_submit")
                 with _rebuild_stage(group, size, "barrier completion"), _use_comm_stream(buffer._communication_stream):
-                    buffer._native._synchronize_rebuild_stream()
+                    rebuild_step("stream_wait")
             if buffer._trace_enabled:
                 with _rebuild_stage(group, size, "trace attachment"):
                     buffer._attach_runtime_trace()
@@ -199,24 +199,15 @@ class Recovery:
             raise
         self.round += 1
 
-    def snapshot(self, buffer):
+    def _prepare_vote(self, buffer):
         from .buffer import _is_capturing
 
         if not self.frozen or self.pid != os.getpid() or _is_capturing():
             raise RuntimeError("read a frozen Buffer in the original process outside graph capture")
-        generation, submitted, completed, digest, pending = buffer._native._recovery_state()
+        generation, submitted, completed, digest, _ = buffer._native._prepare_resume(self.generation)
         if generation != self.generation:
             raise RuntimeError("stale Buffer generation")
-        return dict(
-            rank=buffer.rank,
-            size=buffer.num_ranks,
-            generation=generation,
-            recovery_id=self.round,
-            submitted_seq=submitted,
-            completed_seq=completed,
-            order_digest=digest,
-            notify_host_pending=bool(pending),
-        )
+        return (buffer.rank, buffer.num_ranks, generation, self.round, submitted, completed, digest)
 
     def resume(self, buffer, control_group=None):
         import torch
@@ -243,11 +234,7 @@ class Recovery:
         idle = slot is None or slot.state.value == "free"
         if eligible and idle and getattr(buffer, "_failed_event_tensors", None) is None:
             try:
-                state = self.snapshot(buffer)
-                candidate = torch.tensor([state[k] for k in _VOTE_FIELDS], dtype=torch.int64, device="cpu")
-                if state["submitted_seq"] == state["completed_seq"]:
-                    buffer._native._prepare_resume(self.generation, state["submitted_seq"])
-                vote = candidate
+                vote = torch.tensor(self._prepare_vote(buffer), dtype=torch.int64, device="cpu")
             except Exception:
                 logging.getLogger(__name__).exception("Failed to prepare recovery on EP rank %s", buffer.rank)
 

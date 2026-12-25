@@ -45,11 +45,8 @@ public:
     void AbortHostWait();
     void EnableFastRecovery(int64_t generation);
     void RebuildStep(std::string stage);
-    void SynchronizeRebuildStream();
-    void SubmitRebuildBarrier();
     void Freeze();
-    std::vector<int64_t> RecoveryState() const;
-    void PrepareResume(int64_t generation, int64_t sequence);
+    std::vector<int64_t> PrepareResume(int64_t generation);
     void CommitResume();
     void AbortLocal();
     bool LocalAbortStarted() const;

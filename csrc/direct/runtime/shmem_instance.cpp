@@ -641,26 +641,23 @@ void ShmemInstance::ReleaseRecovery()
     recovery_.reset();
 }
 
-std::vector<int64_t> ShmemInstance::ReadRecoveryState() const
+std::vector<int64_t> ShmemInstance::PrepareResume(int64_t generation)
 {
-    TORCH_CHECK(initialized_ && recovery_ && recovery_->Frozen(), "a frozen fast-recovery Buffer is required");
-    aclrtContext current = nullptr;
-    ASCEND_DEEPEP_CHECK_ACL(aclrtGetCurrentContext(&current));
-    TORCH_CHECK(current && current == device_context_, "recovery requires the original device context");
-    ascend_deepep::RecoveryRecord record{};
-    ASCEND_DEEPEP_CHECK_ACL(
-        aclrtMemcpy(&record, sizeof(record), recovery_->Address(), sizeof(record), ACL_MEMCPY_DEVICE_TO_HOST));
-    auto result = recovery_->Snapshot(record);
-    result.push_back(notify_host_pending_);
-    return result;
-}
-
-void ShmemInstance::PrepareResume(int64_t generation, int64_t sequence)
-{
-    const auto state = ReadRecoveryState();
-    TORCH_CHECK(state[0] == generation && state[1] == sequence && state[2] == sequence,
-                "incomplete or stale DeepEP communication");
-    resume_prepared_ = true;
+    resume_prepared_ = false;
+    TORCH_CHECK(initialized_ && recovery_, "fast recovery is disabled");
+    auto state = recovery_->PrepareResume(generation, [this] {
+        TORCH_CHECK(recovery_->Frozen(), "a frozen fast-recovery Buffer is required");
+        aclrtContext current = nullptr;
+        ASCEND_DEEPEP_CHECK_ACL(aclrtGetCurrentContext(&current));
+        TORCH_CHECK(current && current == device_context_, "recovery requires the original device context");
+        ascend_deepep::RecoveryRecord record{};
+        ASCEND_DEEPEP_CHECK_ACL(
+            aclrtMemcpy(&record, sizeof(record), recovery_->Address(), sizeof(record), ACL_MEMCPY_DEVICE_TO_HOST));
+        return record;
+    });
+    state.push_back(notify_host_pending_);
+    resume_prepared_ = state[1] == state[2];
+    return state;
 }
 
 void ShmemInstance::CommitResume()
