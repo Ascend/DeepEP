@@ -351,6 +351,8 @@ Fresh 读取本次 Notify 的路由计划，Cached 和带权 Cached 复用 handl
 该 peer 的索引也只加载一次。每次访问的 WQE 上限和目标行顺序保持不变。
 FP8 的一个索引对应一行数据。启用 scale 打包时，先发送 `x`，再按 peer 和通道
 连续发送 scale。未打包时，`x` 和 scale 各用一个 WQE，共用同一行索引。
+启用 scale 打包时，本卡也按通道使用 SIMT 收集 scale。行连续和列连续输入共用同一份路由计划，
+按输入 stride 读取，直接写入最终的 `recv_x_scales`。
 所有 peer 路径均已移除 `65536 / EP` 的源 token 分块限制。Notify 和 Token 调度沿用原有分块策略。
 
 `combine_num_sms`、`reduce_num_sms` 独立控制 Combine 和 Reduce，V1 默认继承本次调用的 `config` 核数，V2 默认继承
@@ -387,6 +389,9 @@ hidden、负零/NaN 位模式，以及 fresh/cached permute 跨核数复用映�
 与通信的实际核数。本参数不改变采样、精度检查或已有多 case 的会话划分。
 
 两个带宽入口默认测试 BF16 和 FP8。V1 还可用 `--dtypes fp16` 验证 FP16，按每元素 2 字节统计。
+V1 和 V2 的 FP8 带宽测试默认使用行连续的 FP32 scale，每个 token 的 128 列量化块按顺序存放。
+各 rank 的 `result.json` 在 `config.fp8_scale_strides` 记录 Fresh 和 Cached 输入在设备上的实际 stride。
+对比历史数据时请核对输入布局。多 Buffer 精度测试同时覆盖行连续和列连续输入。
 BF16 和 FP16 精度测试在输入末尾七列分别记录源 token 编号的四个字节、源 rank 的两个字节和
 本次输入的偏移量。FP8 测试在量化后分别标记 payload 和 scale，逐字节对照 E4M3
 数据并单独校验 scale，检查跨窗口错行、scale 错配和 Cached 复用旧数据。

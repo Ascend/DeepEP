@@ -665,16 +665,19 @@ namespace __asc_simt_vf {
         + kernel
         + r"""
 int main() {
+    struct Strides { uint64_t token, scale; };
     for (uint32_t tokens : {0U, 1U, 37U, 257U})
     for (uint32_t channels : {2U, 8U, 32U})
     for (uint32_t workers : {1U, 3U, 48U})
-    for (uint32_t layout : {0U, 1U, 2U, 3U, 4U}) {
+    for (uint32_t scales : {22U, 48U, 56U})
+    for (auto strides : {Strides{scales, 1}, Strides{1, tokens},
+                         Strides{scales + 3, 1}, Strides{1, tokens + 5},
+                         Strides{0, 1}, Strides{scales + 3, 0}}) {
         mask_reads = reports = 0;
-        const uint32_t world = 8, rank = 3, scales = 56;
+        const auto ts = strides.token, ss = strides.scale;
+        const uint32_t world = 8, rank = 3;
         const uint32_t chunk = (tokens + channels - 1) / channels;
         const uint32_t stride = (chunk + 7) / 8 * 8;
-        const uint64_t ts = layout == 1 ? 1 : layout == 2 ? 0 : layout == 4 ? scales : scales + 3;
-        const uint64_t ss = layout == 1 ? tokens + 5 : layout == 3 ? 0 : 1;
         std::vector<uint32_t> input((uint64_t(tokens) + 1) * ts + scales * ss, 0);
         const uint32_t untouched = 0xdeadbeefU;
         std::vector<uint32_t> output(uint64_t(world) * tokens * scales, untouched);

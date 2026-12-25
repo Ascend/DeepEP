@@ -559,6 +559,15 @@ def measure_operators(
     return operators, diagnostics
 
 
+def make_dispatch_inputs(golden, rank, args):
+    fresh = golden._to_npu(golden._make_dispatch_x(rank, args))
+    cached = golden._to_npu(golden._make_dispatch_x(rank, args, delta=1))
+    if args.dtype == "fp8":
+        # Record the actual device strides without converting older strided inputs.
+        args.fp8_scale_strides = {"fresh": list(fresh[1].stride()), "cached": list(cached[1].stride())}
+    return fresh, cached
+
+
 def configure_local_cores(args, buffer):
     from deep_ep.backends.direct.config import _MAX_NUM_AIV
 
@@ -647,8 +656,7 @@ def worker(args):
         if any(item != identities[0] for item in identities):
             raise RuntimeError("ranks loaded different library bytes or Python modules")
         idx = routes[rank].to("npu")
-        x = golden._to_npu(golden._make_dispatch_x(rank, args))
-        cached_x = golden._to_npu(golden._make_dispatch_x(rank, args, delta=1))
+        x, cached_x = make_dispatch_inputs(golden, rank, args)
         weights = golden._make_weights(rank, args).to("npu")
         x_parts = x if isinstance(x, tuple) else (x,)
         input_bytes = sum(t.numel() * t.element_size() for t in (*x_parts, idx, weights))

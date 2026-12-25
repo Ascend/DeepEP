@@ -230,6 +230,9 @@ __aicore__ inline void DispatchMetadata(
 
     const uint32_t x_bytes = td.hidden * td.x_element_bytes;
     const uint32_t scale_bytes = td.num_scales * td.scale_element_bytes;
+    // Packed peer dispatch keeps the original scale view. Gather self rows
+    // directly into the output for both contiguous and strided inputs.
+    const bool gather_self_scales = td.packed_peer_scales != 0;
     const uint32_t largest = x_bytes > scale_bytes ? x_bytes : scale_bytes;
     const uint32_t stride = (largest + 31U) / 32U * 32U;
     const uint32_t slot_mask = stride * 2U <= stage_bytes ? 1U : 0U;
@@ -328,7 +331,6 @@ __aicore__ inline void DispatchMetadata(
         uint32_t slot = 0;
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
-        const bool gather_self_scales = td.packed_peer_scales && td.needs_x_scales_pack;
         if (td.channel_metadata)
             CopySelfChannelMetadata(resource, plan, workspace, td, ch, row, count, plan_stride, scratch_offset);
         const uint64_t list_base = (uint64_t(td.rank) * td.num_channels + ch) * plan_stride;

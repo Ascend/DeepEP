@@ -44,10 +44,13 @@ def test_fp8_payload_and_scale_rows(monkeypatch, int_scales, delta):
     monkeypatch.setattr(golden, "_dispatch_reference_plan", lambda rank, args: plan)
     expected = golden._dispatch_reference(0, args, delta, use_int_scales=int_scales)["recv_x"]
     x, scales = golden._make_dispatch_x(1, args, delta, use_int_scales=int_scales)
-    assert not scales.is_contiguous()
+    assert scales.stride() == (2, 1)
     raw = x.view(torch.uint8)[tokens]
     selected = raw.view(x.dtype), scales[tokens]
     golden._assert_equal("FP8", selected, expected)
+    column_scales = scales.T.contiguous().T
+    assert column_scales.stride() == (1, args.num_tokens)
+    golden._assert_equal("FP8 column scales", (selected[0], column_scales[tokens]), expected)
     # Equal low token bits across two refills. Swapping only the payload or
     # only the scale must fail independently, including after cached replay.
     swapped = tokens.clone()
@@ -60,6 +63,32 @@ def test_fp8_payload_and_scale_rows(monkeypatch, int_scales, delta):
         fresh = golden._dispatch_reference(0, args, 0, use_int_scales=int_scales)["recv_x"]
         assert not torch.equal(fresh[0].view(torch.uint8), raw)
         assert not torch.equal(fresh[1], selected[1])
+
+
+@pytest.mark.parametrize("hidden", [2816, 6144, 7168])
+def test_fp8_benchmark_scale_layout(monkeypatch, hidden):
+    pytest.importorskip("torch")
+    from tests.clos import common as golden
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks/clos"))
+    import bench_v2_bandwidth as shared
+
+    args = SimpleNamespace(dtype="fp8", hidden=hidden, num_tokens=17)
+    monkeypatch.setattr(golden, "_to_npu", lambda x: x)
+    fresh, cached = shared.make_dispatch_inputs(golden, 1, args)
+    cols = hidden // 128
+    assert args.fp8_scale_strides == {"fresh": [cols, 1], "cached": [cols, 1]}
+    for value in (fresh, cached):
+        assert value[1].shape == (args.num_tokens, cols)
+        assert value[1].is_contiguous()
+
+    # Preserve and report legacy column-contiguous inputs without a hidden copy.
+    monkeypatch.setattr(golden, "_to_npu", lambda x: (x[0], x[1].T.contiguous().T))
+    legacy = shared.make_dispatch_inputs(golden, 1, args)
+    assert args.fp8_scale_strides == {"fresh": [1, args.num_tokens], "cached": [1, args.num_tokens]}
+    for value, original in zip(legacy, (fresh, cached)):
+        assert value[1].stride() == (1, args.num_tokens)
+        golden._assert_equal("FP8 layout", value, original)
 
 
 def test_dispatch_peer_payload(tmp_path):

@@ -36,7 +36,14 @@ def wait(result):
 
 
 def submit_dispatch(buffer, args, rank, delta, handle=None, reuse_bytes=0, *, weighted=True):
-    x = golden._to_npu(golden._make_dispatch_x(rank, args, delta))
+    x = golden._make_dispatch_x(rank, args, delta)
+    # Mix row- and column-contiguous sources in the same Fresh and Cached calls.
+    if args.dtype == "fp8" and rank % 2:
+        x = x[0], x[1].T.contiguous().T
+    x = golden._to_npu(x)
+    if args.dtype == "fp8" and min(x[1].shape) > 1:
+        rows, cols = x[1].shape
+        assert x[1].stride() == ((1, rows) if rank % 2 else (cols, 1))
     kwargs = dict(allocate_on_comm_stream=args.allocate_on_comm_stream)
     if args.api == "v1":
         kwargs.update(config=Config(args.num_aiv), async_finish=True)

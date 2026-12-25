@@ -72,7 +72,7 @@ def _cast_to_fp8(x: torch.Tensor, rank: int, tokens: torch.Tensor, delta: float)
     x_view = x_padded.view(x.size(0), aligned_hidden // 128, 128)
     amax = x_view.abs().float().amax(dim=2).clamp(1e-4)
     quantized = (x_view * (448.0 / amax.unsqueeze(2))).to(torch.float8_e4m3fn)
-    scales = (amax / 448.0).contiguous().T.contiguous().T
+    scales = (amax / 448.0).contiguous()
     payload = quantized.view(x.size(0), aligned_hidden)[:, :hidden].contiguous()
     # Tag the wire tensors separately. Repeated rows and BF16 rounding at
     # large ranks can otherwise hide a swapped token or a stale scale.
@@ -100,9 +100,8 @@ def _make_dispatch_x(
         return x
     x_fp8, scales = _cast_to_fp8(x, rank, torch.arange(args.num_tokens), delta)
     if use_int_scales:
-        scale_values = torch.arange(scales.numel(), dtype=torch.int32).reshape(scales.shape)
-        scale_values += rank * scales.numel() + int(delta * 1000)
-        scales = scale_values.T.contiguous().T
+        scales = torch.arange(scales.numel(), dtype=torch.int32).reshape(scales.shape)
+        scales += rank * scales.numel() + int(delta * 1000)
     return x_fp8, scales
 
 
