@@ -493,6 +493,7 @@ def main(argv=None):
                 print("[TIMER] Parsing master ranks automatically; per-rank JSON only, no global merge", flush=True)
                 call("parse", ranks=[0])
         print(f"[DONE] {'prepared' if args.prepare_only else 'all nodes completed'}: {run_dir}", flush=True)
+        return run_dir
 
 
 def interrupt(*_):

@@ -136,6 +136,25 @@ torchrun --standalone --nproc-per-node=4 \
 
 多机使用 torchrun 的 `--nnodes`、`--node-rank`、`--master-addr` 和 `--master-port`，每机 `--nproc-per-node=8`。配置中的 `numerics` 可选 `deepll-a8w4` 或 `deepll-a4w4`。`last_launched_backend` 沿用主干的 `mte_legacy`、`mte_optimized` 和 `urma`。`uses_ll` 表示已注册窗口，`last_launched_ll` 表示最近的前向实际使用了 LL。性能统计先取每轮最慢 rank 的时延，再计算 P50、P95。
 
+**EP64 LL 标准回归**
+
+`scripts/run_flash_ep64.py` 复用 `batch_launch.py` 一次运行 24 个规格：A8W4 / A4W4 两种精度 × 每卡 6 / 7 个路由专家（E=384 / 448）× BS=32,64,128,256,512,1024。配置为 `ep64_ll_a8w4_*`、`ep64_ll_a4w4_*`，数值规则分别为 `deepll-a8w4`、`deepll-a4w4`；每次前向要求实际命中 LL panel。默认 `--mode both` 先执行 accuracy 再执行 perf，两种模式共用同一组 24 个规格；`--precision a8w4|a4w4` 可只跑一种精度。
+
+```bash
+# 离线打印 24 个规格，不启动设备
+python experiments/megamoe/scripts/run_flash_ep64.py --plan
+# 在控制机部署并运行全部 accuracy 和 perf 用例
+python experiments/megamoe/scripts/run_flash_ep64.py --hosts-file "$HOSTS_FILE"
+# 只运行 A4W4 的性能用例
+python experiments/megamoe/scripts/run_flash_ep64.py --hosts-file "$HOSTS_FILE" --precision a4w4 --mode perf
+```
+
+`--hosts-file`、环境变量和 `--wheel` / `--skip-build` 的要求与 `batch_launch.py` 相同。首个子任务完成后，后续任务直接使用其 `artifacts.json` 记录的 wheel 路径，并检查提交号和 wheel 摘要是否一致。若首次使用 `--skip-build` 时已有多个匹配的安装包，请用 `--wheel` 指定其中一个。
+
+入口只读取所选精度的配置。标准用例固定使用 SwiGLU、限幅 10.0、量化前乘权和容量 1024，不启用 RMSNorm。汇总性能时，控制机从共享目录读取各卡的 `kernel_samples.json`，核对实际内核和调度信息，逐轮重算 64 卡的最大时延，并校验 30 轮统计与保留的后 15 轮逐卡样本。请保留各卡的原始文件直至汇总完成。
+
+完整结果写入 `benchmark-runs/flash_ep64_<编号>.json`，其中 `case_count=24`（仅筛选一个精度时为 12）。混合精度层间切换由 `tests/w4a4/mixed_ll_ep64.py` 单独验证。
+
 #### 共享专家策略
 
 W4A8 路由专家沿用 Prefill 的 Wave 调度。当 S>0 时，共享专家按本次实际 B 选择小 BS 或 Prefill 策略，容量 `num_max_tokens_per_rank` 不参与判断。
