@@ -99,7 +99,8 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     // capacity (variable) or the local BS (fixed-count), exactly as before.
     t.protocolBs = protocol_bs ? protocol_bs : (variable_token_counts ? max_tokens : bs);
     t.allEqual = (!variable_token_counts || all_equal) ? 1U : 0U;
-    TORCH_CHECK(t.protocolBs >= 1U && t.protocolBs <= max_tokens, "Protocol BS must fit the shared capacity");
+    TORCH_CHECK(t.protocolBs >= bs && t.protocolBs <= max_tokens && (!t.allEqual || t.protocolBs == bs),
+                "Protocol BS must cover local BS, match equal batches and fit the shared capacity");
     if (t.panelPipeline) {
         // Native projections read registered rows directly, with separate
         // scale and route-weight streams. Do not budget legacy metadata or
@@ -115,9 +116,8 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
         // Size the receive bound by the negotiated protocol BS: equal calls keep
         // the local-BS bound, ragged calls use the largest local BS on any rank.
         t.maxOutputSize = std::min(max_recv, InferenceMaxRecvTokens(t.protocolBs, world, topk, local_experts));
-        // The registered window keeps the fixed 1024-row physical layout. Store the
-        // shared plan capacity here so every variable-BS rank selects the same
-        // short/full panel protocol. The actual local rows remain t.bs.
+        // The window retains its physical layout. The shared capacity bounds
+        // protocolBs, while t.bs remains the actual number of local rows.
         t.numMaxTokensPerRank = max_tokens;
         t.mGroupsPerWave = 2U;
         t.dispatchBufferConfig.bufferCount = MegaMoePanel::PullLayout::slots(h, is_a4w4);
@@ -177,6 +177,9 @@ std::map<std::string, int64_t> Plan::flash_schedule() const
         : metadata + c.routeItemsPerBatch * 4U + c.bufferCount * (c.copyBufferBytes + 32U);
     const auto remote = t.panelPipeline && t.epWorldSize > 8U ? t.epWorldSize - 8U : 0U;
     return {{"uses_ll", t.panelPipeline}, {"ctp_planes", remote ? 2 : 0},
+            {"variable_token_counts", t.variableTokenCounts}, {"all_equal", t.allEqual},
+            {"protocol_bs", t.protocolBs},
+            {"ll_short", t.panelPipeline && MegaMoePanel::Window::singleOwner(t.protocolBs)},
             {"ctp_owners", std::min(remote, 24U) + std::min(remote, 8U)},
             {"a4_mte_schedule", t.a4Schedule}, {"wave_groups", t.mGroupsPerWave}, {"dispatch_slots", c.bufferCount},
             {"row_bytes", c.copyBufferBytes}, {"dispatch_ub_bytes", dispatch},

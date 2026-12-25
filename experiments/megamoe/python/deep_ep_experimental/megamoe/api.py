@@ -11,7 +11,7 @@ import math
 import numbers
 import os
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from deep_ep._runtime import Runtime, integer, warn_unclosed
 from deep_ep._native import npu_api, require_native
@@ -23,6 +23,13 @@ if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
 
     WeightPair = tuple[Tensor, Tensor]
+
+
+class _PreparedProtocol(NamedTuple):
+    local_bs: int
+    bound: int
+    all_equal: bool
+    max_bs: int
 
 
 @lru_cache(maxsize=1)
@@ -176,8 +183,9 @@ class SymmBuffer:
         use_ll = False
         fallback_bytes = 0
         error = None
-        # Per-BS protocol negotiation results from prepare(), see _negotiate_protocol.
-        self._negotiated = {}
+        # Only the most recent successful collective defines a live protocol.
+        # Cached plans for older local sizes must never select the wire format.
+        self._prepared_protocol = None
         self._graph_protocol = {}
         try:
             integer("num_experts", num_experts, 1, 2048 if bf16 else 16384)
@@ -693,7 +701,15 @@ class SymmBuffer:
             raw_urma_clos = os.environ.get("DEEPEP_MEGAMOE_URMA_CLOS", "").strip()
             if raw_urma_clos not in ("", "0", "1") or (raw_urma_clos == "1") != getattr(self, "_urma_clos", False):
                 raise ValueError("DEEPEP_MEGAMOE_URMA_CLOS changed after SymmBuffer initialization")
-        protocol = self._negotiated.get(bs)
+        protocol = None
+        prepared = self._prepared_protocol
+        if self._ll_view and self.variable_token_counts:
+            # MixedLL requires equal sizes and allows cycling prewarmed views.
+            protocol = (bs, True)
+        elif prepared is not None and call_backend == "mte":
+            if bs != prepared.local_bs:
+                raise ValueError("Local BS changed after collective prepare. Call prepare on all ranks before forward")
+            protocol = (prepared.bound, prepared.all_equal)
         plan_key = (bs, call_backend, force_s0_mte, fallback, protocol)
         default_key = call_backend == "mte" and not force_s0_mte and not fallback
         if self._plan_key == plan_key and self._plan is not None:
@@ -826,7 +842,7 @@ class SymmBuffer:
             self._graph_plans[bs] = self._plan
             self._graph_protocol[bs] = protocol
 
-    def _prepare_gather(self, error, bs: int) -> tuple[int, bool]:
+    def _prepare_gather(self, error, bs: int, reuse_ll: bool) -> tuple[int, bool, bool]:
         """Report prepare failures and negotiate one protocol bound in one collective.
 
         prepare() is already collective and off the hot path, so ragged calls can
@@ -834,7 +850,8 @@ class SymmBuffer:
         capacity. Equal calls negotiate back the local BS and keep the fast
         paths; forwards without a prepare() keep the capacity-based fallback.
         """
-        payload = (error, int(bs))
+        # An invalid local BS must still participate in the collective.
+        payload = (error, 0 if error else int(bs), reuse_ll is True and self._agreed_ll is True)
         if isinstance(self.group, StoreGroup):
             peers = self.group.all_gather(payload, "check:prepare")
         else:
@@ -846,28 +863,44 @@ class SymmBuffer:
         if failures:
             raise ValueError("MegaMoE prepare failed: " + "; ".join(failures))
         sizes = [int(value[1]) for value in peers]
-        return max(sizes), len(set(sizes)) == 1
+        maximum = max(sizes)
+        equal = min(sizes) == maximum
+        return maximum, equal, all(value[2] for value in peers)
 
-    def prepare(self, bs: int) -> SymmBuffer:
-        """Collectively prepare/reuse one BS before timing; all ranks must call together."""
+    def prepare(self, bs: int, *, reuse_ll: bool = False) -> SymmBuffer:
+        """Prepare collectively before timing and whenever any rank changes BS.
+
+        Variable W4 callers may opt into reuse_ll when only sizes or routing
+        values change. Keep the same input storage, weight layout and epilogue.
+        Without any prepare calls the shared capacity is used on every rank.
+        """
         error = None
         with self._lock:
             try:
                 self._runtime.ensure_alive()
                 integer("BS", bs, 1, self.num_max_tokens_per_rank)
+                if type(reuse_ll) is not bool:
+                    raise TypeError("reuse_ll must be bool")
             except Exception as failure:
                 error = str(failure)
             signature = (self.mma_type, bs) if self._ll_view else bs
-            negotiated = None
-            if self.variable_token_counts and self.mma_type in ("fp8xfp4", "fp4xfp4"):
+            prepared = None
+            keep_ll = False
+            if self.variable_token_counts and not self._ll_view and self.mma_type in ("fp8xfp4", "fp4xfp4"):
                 # One collective reports failures and agrees the protocol bound.
-                negotiated = self._prepare_gather(error, bs)
+                maximum, equal, keep_ll = self._prepare_gather(error, bs, reuse_ll)
+                bound = maximum
+                if not equal and self.num_max_tokens_per_rank <= 1024:
+                    # A power-of-two receive bound preserves the LL (64) and
+                    # Wave (256) cutoffs. The actual token rows are untouched.
+                    bound = min(self.num_max_tokens_per_rank, 1 << (maximum - 1).bit_length())
+                prepared = _PreparedProtocol(bs, bound, equal, maximum)
             else:
-                collective_check(self.group, "prepare", error, None if self.variable_token_counts else signature)
+                collective_check(self.group, "prepare", error, signature)
+            previous_protocol = getattr(self, "_prepared_protocol", None)
+            self._prepared_protocol = prepared
             try:
                 runtime = self._runtime
-                if negotiated is not None:
-                    self._negotiated[bs] = negotiated
                 if self.mma_type == "bf16xbf16":
                     runtime.use_bf16_caller_stream()
                     self._prepare(bs)
@@ -878,8 +911,13 @@ class SymmBuffer:
             except Exception as failure:
                 error = str(failure)
             stage = "prepare complete" if self.variable_token_counts else f"prepare BS={bs}"
-            collective_check(self.group, stage, error)
-            self._agreed_ll = None
+            try:
+                collective_check(self.group, stage, error)
+            except Exception:
+                self._prepared_protocol = previous_protocol
+                raise
+            if not keep_ll:
+                self._agreed_ll = None
         return self
 
     @staticmethod
@@ -954,7 +992,10 @@ class SymmBuffer:
 
     @property
     def flash_schedule(self):
-        return dict(getattr(self._plan, "flash_schedule", {}))
+        schedule = dict(getattr(self._plan, "flash_schedule", {}))
+        if self._prepared_protocol is not None and schedule and self._plan_key[1] == "mte":
+            schedule["max_bs"] = self._prepared_protocol.max_bs
+        return schedule
 
     @property
     def routed_mode(self) -> str:
@@ -1079,7 +1120,7 @@ class SymmBuffer:
                     if hasattr(p, "release_urma_channels"):
                         p.release_urma_channels()
             self._clear_layer_resources()
-            self._negotiated = {}
+            self._prepared_protocol = None
             self._graph_protocol = {}
 
     def _clear_layer_resources(self):

@@ -74,7 +74,8 @@ def test_mega_moe_propagates_soft_clamp_from_buffer(backend, monkeypatch):
 
     monkeypatch.setattr(api, "_run", fake_run)
     backend.buffer.activation = "swiglu_soft_clamp"
-    api.mega_moe(Tensor(np.zeros((17, 1024)), "bfloat16"), *weights(), backend.buffer)
+    b = backend.buffer
+    api.mega_moe(Tensor(np.zeros((17, 1024)), "bfloat16"), b.topk_idx, b.topk_weights, *weights(), b)
     assert captured["soft_clamp"] is True
 
 
@@ -253,15 +254,93 @@ def test_prepare_negotiates_ragged_protocol(backend, monkeypatch):
     gather = backend.dist.all_gather_object
 
     def ragged(output, value, **kwargs):
-        if isinstance(value, tuple) and len(value) == 2 and isinstance(value[1], int):
-            output[:] = [value, (value[0], value[1] + 5)]
+        if isinstance(value, tuple) and len(value) == 3 and isinstance(value[1], int):
+            output[:] = [value, (None, 17, False)]
         else:
             gather(output, value, **kwargs)
 
     monkeypatch.setattr(backend.dist, "all_gather_object", ragged)
-    backend.buffer.prepare(17)
-    assert recorded["protocol_bs"] == 22
+    backend.buffer.prepare(12)
+    assert recorded["protocol_bs"] == 17
     assert recorded["all_equal"] is False
+
+
+def test_variable_protocol_is_bound_to_last_collective(backend, monkeypatch):
+    b = api.SymmBuffer(backend.buffer.group, 4, 1024, 2, 1024, 256)
+    peer_bs = 32
+    peer_reuse = False
+    gather = backend.dist.all_gather_object
+
+    def peer(output, value, **kwargs):
+        if isinstance(value, tuple) and len(value) == 3:
+            output[:] = [value, (None, peer_bs, peer_reuse)]
+        else:
+            gather(output, value, **kwargs)
+
+    monkeypatch.setattr(backend.dist, "all_gather_object", peer)
+    try:
+        # Direct calls before the first prepare always use capacity.
+        for bs in (32, 65):
+            b._prepare(bs)
+            assert "protocol_bs" not in b._plan.plan_kwargs
+        b.prepare(32)
+        assert b._plan.plan_kwargs["all_equal"]
+        with pytest.raises(ValueError, match="prepare on all ranks"):
+            b._prepare(65)
+        peer_bs = 64
+        b.prepare(32)
+        assert b._plan.plan_kwargs["protocol_bs"] == 64
+        assert not b._plan.plan_kwargs["all_equal"]
+        peer_bs = 65
+        b.prepare(32)
+        full = b._plan
+        assert full.plan_kwargs["protocol_bs"] == 128
+        full.flash_schedule = {"protocol_bs": 128}
+        assert b.flash_schedule["max_bs"] == 65
+        for peer_bs in (66, 67, 128):
+            b.prepare(32)
+            assert b._plan is full
+            assert b.flash_schedule["max_bs"] == peer_bs
+        peer_bs = 129
+        b.prepare(32)
+        assert b._plan is not full and b._plan.plan_kwargs["protocol_bs"] == 256
+        peer_bs = 257
+        b.prepare(32)
+        assert b._plan.plan_kwargs["protocol_bs"] == 512
+        b._agreed_ll = True
+        b.prepare(32, reuse_ll=True)
+        assert b._agreed_ll is None
+        b._agreed_ll = peer_reuse = True
+        b.prepare(32, reuse_ll=True)
+        assert b._agreed_ll is True
+        b.prepare(32)
+        assert b._agreed_ll is None
+    finally:
+        b.destroy()
+
+
+def test_failed_collective_keeps_previous_protocol(backend, monkeypatch):
+    b = backend.buffer
+    b.variable_token_counts = True
+    b.prepare(17)
+    previous = b._plan
+    gather = backend.dist.all_gather_object
+
+    def fail_complete(output, value, **kwargs):
+        if value == (None, None):
+            output[:] = [value, ("allocation failed", None)]
+        else:
+            gather(output, value, **kwargs)
+
+    monkeypatch.setattr(backend.dist, "all_gather_object", fail_complete)
+    with pytest.raises(ValueError, match="allocation failed"):
+        b.prepare(16)
+    b._prepare(17)
+    assert b._plan is previous
+    with pytest.raises(ValueError, match="prepare on all ranks"):
+        b._prepare(16)
+    with pytest.raises(ValueError, match="prepare.*BS"):
+        b.prepare(None)
 
 
 def test_fixed_count_prepare_keeps_capacity_fallback(backend):
