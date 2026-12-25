@@ -324,7 +324,8 @@ void ShmemInstance::Init(int64_t local_mem_size)
         throw std::runtime_error("ShmemInstance local_mem_size has already been configured differently");
     }
     local_mem_size_ = requested_local_mem_size;
-    Init();
+    // Defer allocation until the rebuilding Buffer owns this instance for cleanup retries.
+    if (!Rebuilding()) Init();
 }
 
 void ShmemInstance::Init(int64_t local_mem_size, int64_t workspace_size)
@@ -489,7 +490,7 @@ void ShmemInstance::InitRuntime()
         try {
             ReleaseRuntime(false);
         } catch (...) {
-            // Keep the reservation and backing storage for a cleanup retry.
+            // Preserve the original error and keep any unfinished cleanup retryable.
         }
         throw;
     }
@@ -703,6 +704,17 @@ void ShmemInstance::AbortLocal()
 // the SDK has relinquished this instance, including on cleanup retries.
 void ShmemInstance::ReleaseRuntime(bool local)
 {
+    // Before SDK initialization the ID is only a local reservation. A failed
+    // VMM cleanup must neither pin that ID nor release it again on retry.
+    if (sdk_state_ == SdkState::Reserved) {
+        deepep_release_instance(instance_id_);
+        sdk_state_ = SdkState::WorkspaceOnly;
+    }
+    if (sdk_state_ == SdkState::WorkspaceOnly) {
+        ReleaseHugePageWorkspace();
+        sdk_state_ = SdkState::Empty;
+        return;
+    }
     if (sdk_state_ == SdkState::Initializing) {
         deepep::finish_failed_init(instance_id_);
     } else if (sdk_state_ == SdkState::Active && local) {

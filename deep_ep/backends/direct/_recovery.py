@@ -112,9 +112,10 @@ def _rebuild(buffer, group):
         try:
             with _rebuild_stage(group, size, "local preparation"):
                 recovery = Recovery(buffer)
-                # The deferred constructor reserves local resources only.
+                # Keep the runtime reachable if both huge-page allocation and rollback fail.
                 native = buffer._native = buffer._runtime_factory(rebuild=True)
                 rebuild_step = native._rebuild_step
+                rebuild_step("prepare")
 
             for stage, name in (
                 ("connect", "SHMEM initialization"),

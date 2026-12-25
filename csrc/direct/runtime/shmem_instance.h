@@ -163,7 +163,7 @@ private:
     std::unique_ptr<ascend_deepep::runtime::RecoveryProgress> recovery_;
     bool resume_prepared_ = false;
     bool local_abort_started_ = false;
-    enum class SdkState { Empty, Reserved, Initializing, Active, Released };
+    enum class SdkState { Empty, Reserved, Initializing, Active, Released, WorkspaceOnly };
     SdkState sdk_state_ = SdkState::Empty;
     void ReleaseRuntime(bool local);
     void DestroyImpl(bool synchronize);

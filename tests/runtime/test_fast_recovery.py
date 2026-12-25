@@ -444,7 +444,7 @@ def test_resume_in_place(make_buffer, monkeypatch, completed, change):
         assert buf._recovery.generation != old._enable_fast_recovery.call_args.args[0]
         old.abort_local.assert_called_once()
         old._commit_resume.assert_not_called()
-        steps = ["connect", "instance_submit", "instance_wait", "metadata", "control", "workspace"]
+        steps = ["prepare", "connect", "instance_submit", "instance_wait", "metadata", "control", "workspace"]
         if v1:
             with pytest.raises(ValueError, match="different Buffer"):
                 buf._validate_slot(slot)
@@ -460,7 +460,8 @@ def test_resume_in_place(make_buffer, monkeypatch, completed, change):
 
 
 _STAGES = ("release", "prepare", "connect", "instance_submit", "instance_wait", "metadata", "control", "setup")
-_FAILURES = (*_STAGES, "rollback", "lost_connect", "lost_instance_submit", "lost_control", "local_workspace", "trace")
+_ROLLBACK = {"huge_pages": "prepare", "rollback": "connect"}
+_FAILURES = (*_STAGES, *_ROLLBACK, "lost_connect", "lost_instance_submit", "lost_control", "local_workspace", "trace")
 
 
 @pytest.mark.parametrize(
@@ -476,25 +477,24 @@ def test_failed_rebuild(make_buffer, monkeypatch, failure):
     """Do not wait on rejected submissions or free a possibly active runtime."""
     from deep_ep.backends.direct import buffer
 
-    buf = make_buffer(enable_fast_recovery=True, trace=True)
+    buf = make_buffer(enable_fast_recovery=True, trace=True, use_1g_huge_pages=failure == "huge_pages")
     old = buf._native
     stages = _STAGES if isinstance(buf, buffer.Buffer) else (*_STAGES, "submit", "wait")
     stages = (*stages, "trace")
-    failed = {"local_workspace": "setup", "rollback": "connect"}.get(failure, failure.removeprefix("lost_"))
+    failed = {**_ROLLBACK, "local_workspace": "setup"}.get(failure, failure.removeprefix("lost_"))
     created = []
     factory = buf._runtime_factory
 
-    def allocate(name):
-        if name == "workspace":
-            raise RuntimeError("workspace allocation failed")
+    def fail_step(name):
+        if name == _ROLLBACK.get(failure, "workspace"):
+            raise RuntimeError(f"{name} failed")
 
     def rebuild(**kwargs):
         runtime = factory(**kwargs)
         created.append(runtime)
-        if failure == "local_workspace":
-            runtime._rebuild_step.side_effect = allocate
-        if failure == "rollback":
-            runtime._rebuild_step.side_effect = RuntimeError("init failed")
+        if failure == "local_workspace" or failure in _ROLLBACK:
+            runtime._rebuild_step.side_effect = fail_step
+        if failure in _ROLLBACK:
             runtime.abort_local.side_effect = [RuntimeError("rollback failed"), None]
             runtime.local_abort_started.return_value = False
         return runtime
@@ -504,7 +504,7 @@ def test_failed_rebuild(make_buffer, monkeypatch, failure):
             return
         if failure.startswith("lost_"):
             raise TimeoutError("lost vote")
-        if failure in ("local_workspace", "rollback"):
+        if failure == "local_workspace" or failure in _ROLLBACK:
             assert out[0].item() == 0
         else:
             out[2].zero_()
@@ -526,6 +526,8 @@ def test_failed_rebuild(make_buffer, monkeypatch, failure):
         return
     (new,) = created
     assert call("commit") not in new._rebuild_step.call_args_list
+    if failed == "prepare":
+        new._rebuild_step.assert_called_once_with("prepare")
     if failed == "instance_submit":
         assert call("instance_wait") not in new._rebuild_step.call_args_list
     if failed == "setup":
@@ -533,7 +535,7 @@ def test_failed_rebuild(make_buffer, monkeypatch, failure):
     if failed == "submit":
         # The pre-launch dependency was drained. Never wait on a rejected or unconfirmed launch.
         assert new._rebuild_step.call_args_list[-2:] == [call("stream_wait"), call("stream_submit")]
-    if failure == "rollback":
+    if failure in _ROLLBACK:
         assert buf._native is new and buf._local_abort_incomplete()
         buf.abort_local()
         assert new.abort_local.call_count == 2

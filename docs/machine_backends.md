@@ -113,7 +113,7 @@ DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛
 自动探测，但不修改 SHMEM 自身的拓扑初始化；依赖的驱动/SDK 仍须支持该环境。
 传入 EP ProcessGroup/MPI communicator 时，构造阶段先核对全组的后端选择和探测错误，
 再进入 SHMEM 初始化。保留 Mesh+Clos 的显式 rank/world_size/MPI 启动方式；没有 EP group 时
-不增加框架进程组，调用方须保证全体 rank 选择一致。
+DeepEP 不会额外创建进程组，调用方须保证全体 rank 选择一致。
 
 后端只在构造时选择一次。全 Clos 按实际 EP group 的 rank 数工作，保留单服务器
 16 卡，不加入 `rank // 8` 的分组假设。rank ID 和物理 device ID 不是同一个编号。

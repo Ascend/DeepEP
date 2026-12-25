@@ -271,7 +271,9 @@ void BufferRuntime::EnableFastRecovery(int64_t generation)
 void BufferRuntime::RebuildStep(std::string stage)
 {
     TORCH_CHECK(shmem_ && shmem_->Rebuilding(), "no SHMEM rebuild in progress");
-    if (stage == "connect") {
+    if (stage == "prepare") {
+        shmem_->Init();
+    } else if (stage == "connect") {
         shmem_->ConnectForRebuild();
     } else if (stage == "instance_submit") {
         shmem_->SubmitInstanceBarrier();

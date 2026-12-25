@@ -139,8 +139,8 @@ class BufferLifecycle:
     def abort_local(self) -> None:
         """Release this rank's Global Clos Buffer without rendezvous with the old peers.
 
-        The recovery framework must first join host calls and guarantee that neither
-        local kernels nor remote transfers can access the old heap. Call outside graph
+        First join all host calls and ensure that neither local kernels nor
+        remote transfers can access the old heap. Call outside graph
         capture, in the original device context. Construct a new Buffer collectively on
         the recovered process group. Never reuse handles or graphs from this Buffer.
         """
