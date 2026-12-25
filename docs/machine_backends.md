@@ -346,83 +346,8 @@ hidden、负零/NaN 位模式，以及 fresh/cached permute 跨核数复用映�
 **通信中断或成员失联后，禁止用旧组的 barrier、`destroy()` 或 `reinitialize()` 探测可用性。**
 旧同步轮次可能已不一致，再次同步可能超时。
 
-### 中断 notify 主机等待、单边释放与重建
+### 快速恢复
 
-Global Clos V1 和 V2 默认关闭 `enable_fast_recovery`。关闭时不分配恢复记录，kernel 不写进度，
-仍可取消 Host 等待和单边释放。仅 `resume()` 要求全组在创建时开启跟踪。部署时配套更新
-Python 包、Host 扩展、设备 kernel 和锁定版本的 SHMEM。
-
-| 接口 | 调用时机 | 结果 |
-|---|---|---|
-| `buf.abort_host_wait()` | 框架停止新提交后，每个存活 rank 执行，即使当前空闲 | 取消本地 notify 计数轮询。开启跟踪时同时冻结提交，同一轮重复调用只记一次 |
-| `buf.resume(control_group=None)` | UCE 恢复，原 EP 全组满足下述条件后调用 | 自动复用或在原对象内重建，成功返回 `True`。失败抛出异常，保持业务暂停 |
-| `buf.abort_local()` | ARF 成员替换或全组跳过自动恢复，已确认可安全清理 | 单边释放本地实例，框架在恢复组上集体创建新 Buffer |
-
-`abort_host_wait()` 仅中断 UDMA fresh dispatch 的映射计数轮询，含融合 notify。
-它不能取消集合通信、阻塞式回读、设备任务或已发出的 WQE。仅在已收到停止请求时，
-框架可将 `deep_ep.NotifyWaitAborted` 视为正常取消。冻结期间 dispatch、combine 和 barrier
-均拒绝提交，V1 的 `is_available()` 返回 `False`。该查询只反映本地状态，不能代替全组判断。
-
-#### 同成员恢复
-
-- 同一进程和设备、EP 成员及顺序不变，原 EP 组仍可用于初始化。仅支持单提交线程、
-  单通信流的 UDMA peer/rank eager 模式。图捕获与重放、token 调度、分段发送、
-  流水 combine、计算流 barrier 和直接调用 native 接口不在支持范围内。
-- 框架先等待旧 Host 调用退出，在旧 SHMEM 域之外确认本地任务和远端 DMA 均不会再访问旧实例，
-  并确认原上下文、内存、流和链路仍有效。单独的设备停止或同步成功不能证明这些条件。
-  多个 Buffer 按全组一致的顺序分别恢复。条件不确定时，全组跳过 `resume()`。
-- 原 EP 组是健康且空闲的 Gloo 组时可省略参数。HCCL 等后端须显式传入预建的 CPU 控制组，
-  支持 CPU `int64` 的 `all_gather`，成员和顺序与 EP 一致。所有 rank 选择相同的组。
-
-```python
-# V2 启动阶段。max_tokens 是全组约定的每 rank 容量上限。
-buf = deep_ep.ElasticBuffer(
-    ep_group, num_bytes, machine_type="global_clos",
-    num_max_tokens_per_rank=max_tokens, enable_fast_recovery=True, explicitly_destroy=True,
-)
-
-# 每个 rank 的停止回调，框架已停止新提交。
-buf.abort_host_wait()
-
-# 框架已等待旧调用退出并确认恢复前提。原组为健康空闲的 Gloo 时可调用 buf.resume()。
-buf.resume(control_group=ep_cpu_group)
-
-# 框架确认全组成功，回滚到同一训练 Step 后，重新执行 fresh dispatch。
-result = buf.dispatch(x, topk_idx=topk_idx, num_experts=256)
-```
-
-V2 显式传入 `num_bytes` 时，首次 fresh dispatch 可协商 `num_max_tokens_per_rank`。
-`abort_host_wait()` 无法取消这次集合通信。恢复表决同时核对容量，全为 0 时继续延迟协商，
-仅有一种正值时所有 rank 沿用该值，包括首次协商完成但本地尚未保存容量的 rank。
-
-| 一次 CPU 表决的结果 | 处理方式 |
-|---|---|
-| 同一实例及恢复轮次，所有提交均已连续完成，提交序号和阶段顺序摘要一致 | 复用原实例，保留通信计数，清除旧 Host 计数和取消标志 |
-| 实例和轮次一致、记录有效，但通信未完成或进度不同 | 单边释放旧实例，按原配置重建新通信域 |
-| 漏调停止、成员顺序或代次不符、容量冲突或为负、手动 Slot 非空闲、提交后完成事件创建或记录失败、记录无效或复核出错 | 拒绝恢复，不自动释放旧实例 |
-
-已记录的 Event 在 Buffer 内等待失败时，调用仍抛出异常并阻止后续提交。满足恢复前提后，
-`resume()` 按通信进度选择复用或重建。Buffer 保留事件和相关张量，直到复用提交成功或旧实例释放成功。
-若等待异常涉及上下文或链路失效，全组跳过 `resume()`。
-
-复用只需上述一次表决。重建时，控制组分阶段确认旧实例释放、本地准备、SHMEM 初始化、
-新实例 barrier 的提交与完成，以及各次对称内存分配。V2 另行确认通信流 barrier 的提交和完成。
-任一 rank 提交失败，其他 rank 跳过该次完成等待。每次本地流等待使用
-`DEEPEP_NPU_TIMEOUT_SECONDS`，默认 10 秒。SHMEM 初始化、建链和控制组通信使用各自的超时。
-
-重建失败时旧实例可能已释放，禁止回退或单独重试。若 SHMEM 初始化回滚未完成，
-仅清理对应实例，清理成功前保留实例编号和大页工作区。若已有任务下发且完成情况不明，或控制组
-表决失败，保留未就绪实例。确认新实例也已隔离后才能单边清理，否则由框架协调进程重启。
-
-恢复成功后继续使用原 Buffer，丢弃旧 dispatch handle、事件、图和工作区视图。
-本地 `PermuteHandle` 不校验通信代次，调用方须丢弃旧映射。通信进度不保证中断步骤的输出有效。
-
-#### 成员替换与单边释放
-
-框架在原设备上下文、图捕获之外调用 `abort_local()`。必须先等待旧调用退出，并确认所有本地
-和远端访问已隔离。该接口只释放选定实例，不等待旧成员，成功后可重复调用。若清理失败，
-保留实例编号和外部大页内存。排除本地故障后可重试单边清理，若 SDK 已移除实例且仍报错，
-由框架重启进程。动态 metadata 旧 SDK 不支持该接口。
-
-框架确认清理完成后，由恢复组集体构造新 Buffer。存在其他旧实例时仍须通过组身份及实例编号校验。
-新通信域从 fresh dispatch 开始。
+Global Clos V1 和 V2 均支持 `abort_host_wait()` 取消 Notify 等待和 `abort_local()` 单边释放实例。
+构造时开启 `enable_fast_recovery=True`（默认关闭）后，同成员恢复可用 `resume()` 自动复用或重建通信域。
+接入步骤与安全前提见[快速恢复指南](fast_recovery.md)。
