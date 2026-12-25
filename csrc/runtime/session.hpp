@@ -20,6 +20,7 @@ struct SessionOptions {
     bool megamoe_train = false;
     bool udma = false;
     bool dedicated_peer_qp = false;
+    uint32_t dedicated_qp_count = 1U;
     uint64_t maximum_bytes = (1ULL << 63) - 1U;
     uint64_t required_peer_transports = 0;
     bool mpi = false;

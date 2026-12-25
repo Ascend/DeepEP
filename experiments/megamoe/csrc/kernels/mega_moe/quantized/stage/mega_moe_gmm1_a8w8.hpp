@@ -191,6 +191,11 @@ __aicore__ inline void Gmm1Aiv0EpilogueTileGeneric(const Config& config, Activat
         0,
         0};
     AscendC::SetCtrlSpr<60, 60>(0);
+    if constexpr (Std::IsSame<typename ActivationQuantOp::DataTypeOut, fp4x2_e2m1_t>::value) {
+        activationQuantOp.LoadRouteWeights(gmmAddrInfo.metaInfoGlobal, mLoc, Get<M_VALUE>(actualShape));
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
+    }
     activationQuantOp(epilogueShape, epilogueOffset);
     NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo.activationToGmm2Flag, mLoc / L1_TILE_M_256);
 }

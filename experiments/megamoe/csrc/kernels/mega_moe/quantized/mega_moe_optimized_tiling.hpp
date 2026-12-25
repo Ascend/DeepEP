@@ -170,8 +170,8 @@ struct MegaMoeOptimizedTilingData {
     int64_t topoType;
     uint32_t sharedExpertNum;  // 独立 dense 路径的共享专家数，不进入 topK/SendMask expert id 空间
 
-    // 每个 MoE 专家固定预留的 GMM2 -> Combine 同步 slot 数。
-    uint64_t combineSyncSlotCountPerExpert;
+    // Previously reserved by the optimized layout. Zero selects MTE. A nonzero mask includes this rank.
+    uint64_t combineLocalPeers;
 
     // Dispatch 的分核不改变 UB 布局，所有 AIV core 共用一套配置；对应 kernel DispatchBuffInit。
     MegaMoeDispatchBufferConfig dispatchBufferConfig;

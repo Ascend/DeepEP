@@ -12,7 +12,7 @@
 namespace deepep::megamoe {
 namespace {
 
-SessionOptions options_for(bool bf16, const std::string& backend)
+SessionOptions options_for(bool bf16, const std::string& backend, int size)
 {
     SessionOptions options;
     if (bf16) {
@@ -28,7 +28,7 @@ SessionOptions options_for(bool bf16, const std::string& backend)
         options.maximum_bytes = Session::kMegaMoeCapacityLimit;
         return options;
     }
-    if (backend != "urma") {
+    if (backend != "urma" && backend != "urma_combine") {
         throw std::invalid_argument("MegaMoE backend must be mte or urma");
     }
 
@@ -36,6 +36,11 @@ SessionOptions options_for(bool bf16, const std::string& backend)
     options.maximum_bytes = 32ULL << 30;
     options.required_peer_transports = ACLSHMEM_TRANSPORT_MTE | ACLSHMEM_TRANSPORT_UDMA;
     options.dedicated_peer_qp = true;
+
+    if (backend == "urma_combine") {
+        options.dedicated_qp_count = (size == 32 || size == 64) ? 2U : 1U;
+        return options;
+    }
 
     const char* resource_mode = std::getenv("DEEPEP_MEGAMOE_RESOURCE_MODE");
     if (resource_mode != nullptr && resource_mode[0] != '\0') {
@@ -54,7 +59,7 @@ SessionOptions options_for(bool bf16, const std::string& backend)
 std::unique_ptr<Session> create_runtime(int rank, int size, uint64_t bytes, const std::string& endpoint,
                                         unsigned timeout, bool bf16, const std::string& backend)
 {
-    return std::make_unique<Session>(rank, size, bytes, endpoint, timeout, options_for(bf16, backend));
+    return std::make_unique<Session>(rank, size, bytes, endpoint, timeout, options_for(bf16, backend, size));
 }
 
 }  // namespace deepep::megamoe

@@ -213,6 +213,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     std::ostringstream config;
     config << "mesh_clos:" << device << ':' << rank << ':' << size << ':' << udma << ':' << combine_only << ':' << dense
            << ':' << megamoe << ':' << mpi << ':' << megamoe_train << ':' << options.dedicated_peer_qp;
+    if (options.dedicated_qp_count > 1U) config << ":qp=" << options.dedicated_qp_count;
     if (!shared_jetty_)
         for (uint32_t host : host_ids) config << ':' << host;
     const bool first = !deepep_has_instances();
@@ -222,8 +223,9 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     try {
         sparse_qp_enabled_ = udma && !options.dedicated_peer_qp && dense != "1";
         if (udma && first) {
-            // MegaMoE dedicated mode uses one independent QP per remote peer.
-            const uint32_t qp_count = options.dedicated_peer_qp ? 1U : ascend_deepep::udma_layout::kQpCount;
+            // Dedicated QPs are private to a peer. The W4A4 dual-lane session requests two.
+            const uint32_t qp_count =
+                options.dedicated_peer_qp ? options.dedicated_qp_count : ascend_deepep::udma_layout::kQpCount;
             check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, qp_count), "aclshmemx_set_qp_num");
             std::vector<uint64_t> masks;
             if (sparse_qp_enabled_) {

@@ -5,17 +5,50 @@ Modified by Joyce_An 2026
 
 # MegaMoE
 
-MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。三条路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。 构建和多机批量测试脚本位于 [scripts/](scripts/)。
+MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。四条路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。构建和多机批量测试脚本位于 [scripts/](scripts/)。
 
 | 路径 | `mma_type` | 公开接口 | 共享专家 |
 | --- | --- | --- | --- |
+| W4A4 推理 | `"fp4xfp4"` | `fp4_fp4_mega_moe` | 每卡 0～8 个 W8A8 |
 | W4A8 推理 | `"fp8xfp4"` | `fp8_fp4_mega_moe` | 每卡 0～8 个 |
 | W8A8 推理 | `"fp8xfp8"` | `fp8_fp4_mega_moe` | 不支持 |
 | BF16 推理与训练 | `"bf16xbf16"` | `bf16_mega_moe` | 不支持 |
 
 ## 1. 输入、输出与公开接口
 
-下文用 `B` 表示每卡输入 token 数，`H` 表示隐藏维度，`I` 表示 SwiGLU 输出宽度（BF16 测试中的 `--ffn`），`K` 表示 TopK。`E` 为全局路由专家数，`L = E / EP` 为每卡路由专家数，`S` 为每卡共享专家数。两个接口均原地写入调用方分配的 BF16 输出 `y[B,H]`，返回 `None`。
+下文用 `B` 表示每卡输入 token 数，`H` 表示隐藏维度，`I` 表示 SwiGLU 输出宽度（BF16 测试中的 `--ffn`），`K` 表示 TopK。`E` 为全局路由专家数，`L = E / EP` 为每卡路由专家数，`S` 为每卡共享专家数。推理接口原地写入调用方分配的 BF16 输出 `y[B,H]`，返回 `None`。
+
+### W4A4 推理接口
+
+使用 HCCL ProcessGroup。路由输入是预先量化的 MXFP4，共享专家独立读取 MXFP8。两个分支各有自己的 E8M0，每 32 个元素一个 scale，两个相邻 scale 按字节顺序存入一个 int16。每字节先低后高存放两个 FP4 E2M1。以下示例启用一个共享专家。
+
+```python
+from deep_ep_experimental.megamoe import SymmBuffer, fp8_fp4_mega_moe
+
+buf = SymmBuffer(group, E, max_bs, K, H, I, num_shared_experts=1, input_dtype=torch.int8)
+w1, w2 = buf.transform_weights(raw_w1, raw_w2)
+sw1, sw2 = buf.transform_weights(raw_shared_w1, raw_shared_w2)
+views = buf.mhc_outputs(B)
+views["y_fp4"].copy_(x4)              # int8 [B,H/2]
+views["y_routed_sf"].copy_(sf4)       # int16 [B,H/64]
+views["y_fp8"].copy_(x8)              # float8_e4m3fn [B,H]
+views["y_fp8_routed_sf"].copy_(sf8)   # int16 [B,H/64]
+buf.topk_idx[:B].copy_(ids)           # int64 [B,K]
+buf.topk_weights[:B].copy_(weights)   # float32 [B,K]
+buf.validate_inputs(B)                # 可选，涉及同步，只用于计时外检查
+fp8_fp4_mega_moe(y, w1, w2, buf, sw1, sw2, y_fp4=views["y_fp4"])
+buf.destroy()
+```
+
+也可用 `mma_type="fp4xfp4"` 构造，调用 `fp4_fp4_mega_moe(y, w1, w2, buf, sw1, sw2)` 直接使用 buf.x_A4。输出 y 为连续 BF16 或 FP32 [B,H]。两次路由 GMM 均为 FP4 输入和 FP4 权重，标准 SwiGLU 后先乘路由权重再量化。共享专家两次使用 FP8。权重转换在初始化时完成，先按 128 行交错 Gate 和 Up，再按 32 字节重排为 NZ。H、I 不匹配内核分块时使用补零后的内部视图。
+
+Dispatch 使用 MTE Pull。默认容量不超过 4096、EP 为 8/16/32/64、各 rank 支持 UDMA 且拓扑适配时，Combine 尝试 URMA V0。同机多节点分组内走 MTE，跨节点按 peer 表发送。单机 EP8 可用 URMA。其他配置走 MTE。通道构造失败将报错，可用 `low_latency=False` 或 `DEEPEP_MEGAMOE_BACKEND=mte` 统一选择 MTE。强制 LL 需可用通道和 B ≤ 4096。实际容量还受注册窗口、设备内存和 JIT 资源限制。
+
+在安装后运行跨卡检查，去掉 `--shared` 可单测路由专家。
+
+```bash
+torchrun --standalone --nproc-per-node=2 experiments/megamoe/tests/w4a4/check_npu.py --shared
+```
 
 ### 量化推理接口（W4A8、W8A8）
 
@@ -215,7 +248,7 @@ AIV 写完本块 dO 后发布 ready。AIC 等本块就绪再算 dHp；SwiGLUGrad
 
 ## 2. 编译安装
 
-W4A8、W8A8 和 BF16 使用同一个 wheel，包含一个 MegaMoE Host 扩展和设备库 `libmegamoe_kernel.so`，沿用根仓选定的 SHMEM 运行库。先准备 Linux、Ascend950、CANN 9.2.0、Python ≥3.11 及匹配的 Torch/torch_npu 环境，再在该环境中运行：
+W4A4、W4A8、W8A8 和 BF16 使用同一个 wheel，包含一个 MegaMoE Host 扩展和设备库 `libmegamoe_kernel.so`，沿用根仓选定的 SHMEM 运行库。先准备 Linux、Ascend950、CANN 9.2.0、Python ≥3.11 及匹配的 Torch/torch_npu 环境，再在该环境中运行：
 
 ```bash
 git clone https://github.com/Ascend/DeepEP.git

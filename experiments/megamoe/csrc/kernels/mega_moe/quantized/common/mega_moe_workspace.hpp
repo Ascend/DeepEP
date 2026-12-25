@@ -64,8 +64,9 @@ private:
                                                uint32_t serverNum)
     {
         workspaceSize = 0;
+        const int64_t pack = tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4 ? 2 : 1;
         dispatchRevDataPtr = base;
-        workspaceSize += Ops::Base::CeilAlign(SIZE_INT_8 * tilingData->maxOutputSize * tilingData->h, ALIGN_512);
+        workspaceSize += Ops::Base::CeilAlign(SIZE_INT_8 * tilingData->maxOutputSize * tilingData->h / pack, ALIGN_512);
         dispatchRevScalePtr = base + workspaceSize;
 
         int64_t dispatchScaleElementsPerToken =
@@ -76,7 +77,7 @@ private:
 
         activationQuantDataPtr = base + workspaceSize;
         workspaceSize += Ops::Base::CeilAlign(
-            SIZE_INT_8 * tilingData->maxOutputSize * tilingData->hiddenDim / ACTIVATION_N_HALF, ALIGN_512);
+            SIZE_INT_8 * tilingData->maxOutputSize * tilingData->hiddenDim / ACTIVATION_N_HALF / pack, ALIGN_512);
 
         activationQuantScalePtr = base + workspaceSize;
         workspaceSize += Ops::Base::CeilAlign(
@@ -122,8 +123,9 @@ private:
             workspaceSize += static_cast<int64_t>(tilingData->aicNum) * INT_CACHELINE * SIZE_INT_32;
         }
 
-        if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4) {
-            // A8W4 非量化 Combine：每个 slice 按首 M-group 独占一个 64B 计数槽。
+        if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 ||
+            (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4 && tilingData->combineLocalPeers != 0)) {
+            // A8W4 按 slice、A4W4 URMA 按 M-group 使用独占的 64B 计数槽。
             // 用最大 M-group 数预留地址，避免跨 wave 复用槽而让快核提前放行旧 slice。
             // 本区位于连续 flag reset 范围内，每次算子调用统一清零。
             gmm2ReadyPtr = base + workspaceSize;
