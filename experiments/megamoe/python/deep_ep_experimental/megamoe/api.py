@@ -176,6 +176,9 @@ class SymmBuffer:
         use_ll = False
         fallback_bytes = 0
         error = None
+        # Per-BS protocol negotiation results from prepare(), see _negotiate_protocol.
+        self._negotiated = {}
+        self._graph_protocol = {}
         try:
             integer("num_experts", num_experts, 1, 2048 if bf16 else 16384)
             integer("num_max_tokens_per_rank", num_max_tokens_per_rank, 1, 16384 if bf16 else 65536)
@@ -690,7 +693,8 @@ class SymmBuffer:
             raw_urma_clos = os.environ.get("DEEPEP_MEGAMOE_URMA_CLOS", "").strip()
             if raw_urma_clos not in ("", "0", "1") or (raw_urma_clos == "1") != getattr(self, "_urma_clos", False):
                 raise ValueError("DEEPEP_MEGAMOE_URMA_CLOS changed after SymmBuffer initialization")
-        plan_key = (bs, call_backend, force_s0_mte, fallback)
+        protocol = self._negotiated.get(bs)
+        plan_key = (bs, call_backend, force_s0_mte, fallback, protocol)
         default_key = call_backend == "mte" and not force_s0_mte and not fallback
         if self._plan_key == plan_key and self._plan is not None:
             if capturing:
@@ -698,6 +702,7 @@ class SymmBuffer:
                     raise RuntimeError("Compute replay cannot run during graph capture")
                 if default_key:
                     self._graph_plans[bs] = self._plan
+                    self._graph_protocol[bs] = protocol
             if call_backend == "urma" and not capturing and hasattr(self._plan, "warmup_jit"):
                 modes = (
                     (shared_mode,) if shared_mode is not None else ((0, 1, 2) if self.num_shared_experts > 0 else (0,))
@@ -706,7 +711,7 @@ class SymmBuffer:
                     self._plan.warmup_jit(m)
             return
         previous = self._plan
-        plan = self._graph_plans.get(bs) if default_key else None
+        plan = self._graph_plans.get(bs) if default_key and self._graph_protocol.get(bs) == protocol else None
         if plan is None:
             plan = self._plans_by_key.get(plan_key)
         if plan is None:
@@ -771,6 +776,9 @@ class SymmBuffer:
                 extra_kwargs["backend"] = call_backend
                 if shared_intermediate > 0:
                     extra_kwargs["shared_intermediate"] = shared_intermediate
+            if protocol is not None:
+                extra_kwargs["protocol_bs"] = protocol[0]
+                extra_kwargs["all_equal"] = protocol[1]
             # The context embeds peer addresses. The fallback window has
             # a different base even though both plans share the MTE runtime.
             if call_backend == "mte" and not fallback and self._mte_context is not None:
@@ -816,6 +824,29 @@ class SymmBuffer:
         self._plan, self._plan_bs, self._plan_key = plan, bs, plan_key
         if capturing and default_key:
             self._graph_plans[bs] = self._plan
+            self._graph_protocol[bs] = protocol
+
+    def _prepare_gather(self, error, bs: int) -> tuple[int, bool]:
+        """Report prepare failures and negotiate one protocol bound in one collective.
+
+        prepare() is already collective and off the hot path, so ragged calls can
+        pick the protocol from the real token counts instead of the shared
+        capacity. Equal calls negotiate back the local BS and keep the fast
+        paths; forwards without a prepare() keep the capacity-based fallback.
+        """
+        payload = (error, int(bs))
+        if isinstance(self.group, StoreGroup):
+            peers = self.group.all_gather(payload, "check:prepare")
+        else:
+            import torch.distributed as dist
+
+            peers = [None] * dist.get_world_size(self.group)
+            dist.all_gather_object(peers, payload, group=self.group)
+        failures = [f"rank={rank}: {value[0]}" for rank, value in enumerate(peers) if value[0]]
+        if failures:
+            raise ValueError("MegaMoE prepare failed: " + "; ".join(failures))
+        sizes = [int(value[1]) for value in peers]
+        return max(sizes), len(set(sizes)) == 1
 
     def prepare(self, bs: int) -> SymmBuffer:
         """Collectively prepare/reuse one BS before timing; all ranks must call together."""
@@ -827,9 +858,16 @@ class SymmBuffer:
             except Exception as failure:
                 error = str(failure)
             signature = (self.mma_type, bs) if self._ll_view else bs
-            collective_check(self.group, "prepare", error, None if self.variable_token_counts else signature)
+            negotiated = None
+            if self.variable_token_counts and self.mma_type in ("fp8xfp4", "fp4xfp4"):
+                # One collective reports failures and agrees the protocol bound.
+                negotiated = self._prepare_gather(error, bs)
+            else:
+                collective_check(self.group, "prepare", error, None if self.variable_token_counts else signature)
             try:
                 runtime = self._runtime
+                if negotiated is not None:
+                    self._negotiated[bs] = negotiated
                 if self.mma_type == "bf16xbf16":
                     runtime.use_bf16_caller_stream()
                     self._prepare(bs)
@@ -867,6 +905,7 @@ class SymmBuffer:
                     del self._plans_by_key[k]
             if not fallback:
                 self._graph_plans[self._plan_bs] = self._plan
+                self._graph_protocol[self._plan_bs] = self._plan_key[4]
             self._retained_replay_bs.add(self._plan_bs)
 
     def enable_compute_replay(self):
@@ -1040,6 +1079,8 @@ class SymmBuffer:
                     if hasattr(p, "release_urma_channels"):
                         p.release_urma_channels()
             self._clear_layer_resources()
+            self._negotiated = {}
+            self._graph_protocol = {}
 
     def _clear_layer_resources(self):
         self._plan = self._plan_bs = self._plan_key = None
@@ -1049,6 +1090,8 @@ class SymmBuffer:
             self._retained_replay_bs.clear()
         if hasattr(self, "_graph_plans"):
             self._graph_plans.clear()
+        if hasattr(self, "_graph_protocol"):
+            self._graph_protocol.clear()
         self._unbind_window()
         if not self._ll_view:
             self._runtime.close()

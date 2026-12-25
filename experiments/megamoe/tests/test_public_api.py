@@ -226,6 +226,50 @@ def test_plan_allocation_failure_is_collective_and_retryable(backend):
     assert backend.buffer._plan_bs == 17
 
 
+def _record_plan_kwargs(backend):
+    recorded = {}
+    original = backend.ext.Plan
+
+    def plan(example, *args, **kwargs):
+        recorded.clear()
+        recorded.update(kwargs)
+        return original(example, *args, **kwargs)
+
+    backend.ext.Plan = plan
+    return recorded
+
+
+def test_prepare_negotiates_equal_protocol(backend):
+    backend.buffer.variable_token_counts = True
+    recorded = _record_plan_kwargs(backend)
+    backend.buffer.prepare(17)
+    assert recorded["protocol_bs"] == 17
+    assert recorded["all_equal"] is True
+
+
+def test_prepare_negotiates_ragged_protocol(backend, monkeypatch):
+    backend.buffer.variable_token_counts = True
+    recorded = _record_plan_kwargs(backend)
+    gather = backend.dist.all_gather_object
+
+    def ragged(output, value, **kwargs):
+        if isinstance(value, tuple) and len(value) == 2 and isinstance(value[1], int):
+            output[:] = [value, (value[0], value[1] + 5)]
+        else:
+            gather(output, value, **kwargs)
+
+    monkeypatch.setattr(backend.dist, "all_gather_object", ragged)
+    backend.buffer.prepare(17)
+    assert recorded["protocol_bs"] == 22
+    assert recorded["all_equal"] is False
+
+
+def test_fixed_count_prepare_keeps_capacity_fallback(backend):
+    recorded = _record_plan_kwargs(backend)
+    backend.buffer.prepare(17)
+    assert "protocol_bs" not in recorded and "all_equal" not in recorded
+
+
 @pytest.mark.parametrize("need_grad,capacity", [(False, None), (False, 80), (True, 80), (True, None)])
 def test_bf16_receive_capacity(backend, need_grad, capacity):
     args = (backend.buffer.group, 8, 17, 3, 1024, 256)

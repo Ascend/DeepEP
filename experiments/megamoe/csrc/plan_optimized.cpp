@@ -41,7 +41,7 @@ void SetSendMaskConfigs(MegaMoeOptimizedTilingData& t, uint64_t flag_elements, u
     const uint32_t quant_in = AlignUp(t.h, 128U) * 2U;
     const auto input_mode =
         optimized::SelectInputPreparationMode(t.groupedMatmulMode == optimized::GROUPED_MATMUL_MODE_A8W4,
-                                              t.sharedExpertNum, t.bs, t.variableTokenCounts != 0U);
+                                              t.sharedExpertNum, t.protocolBs);
     const uint32_t route_cores =
         input_mode == optimized::InputPreparationMode::Aiv1RouteOverlap ? t.aicNum : t.blockAivNum;
     const uint32_t max_experts = optimized::CalcSendMaskExpertCapacity(&t, route_cores);
@@ -64,9 +64,9 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
                                 uint32_t world, uint32_t max_tokens, uint32_t max_recv, bool is_a8w4,
                                 uint32_t shared_experts, uint32_t ranks_per_node, const PlatformInfo& platform,
                                 bool route_weight_before_quant, bool variable_token_counts, bool is_a4w4,
-                                uint64_t ll_channels)
+                                uint64_t ll_channels, uint32_t protocol_bs, bool all_equal)
 {
-    static_assert(sizeof(MegaMoeOptimizedTilingData) == 248, "Optimized MegaMoE tiling ABI changed");
+    static_assert(sizeof(MegaMoeOptimizedTilingData) == 256, "Optimized MegaMoE tiling ABI changed");
     auto tiling = std::make_shared<MegaMoeOptimizedTilingData>();
     auto& t = *tiling;
     t.moeExpertPerRank = local_experts;
@@ -94,6 +94,12 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     t.activationBeta = 1.0F;
     t.dispatchRanksPerNode = ranks_per_node;
     t.variableTokenCounts = variable_token_counts ? 1U : 0U;
+    // One protocol bound for every rank. prepare() negotiates it from the actual
+    // local BS values; without a negotiation this falls back to the shared
+    // capacity (variable) or the local BS (fixed-count), exactly as before.
+    t.protocolBs = protocol_bs ? protocol_bs : (variable_token_counts ? max_tokens : bs);
+    t.allEqual = (!variable_token_counts || all_equal) ? 1U : 0U;
+    TORCH_CHECK(t.protocolBs >= 1U && t.protocolBs <= max_tokens, "Protocol BS must fit the shared capacity");
     if (t.panelPipeline) {
         // Native projections read registered rows directly, with separate
         // scale and route-weight streams. Do not budget legacy metadata or
@@ -106,10 +112,9 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
         const uint32_t inner = hidden_dim / 2U;
         const uint32_t pack = is_a4w4 ? 2U : 1U;
         // A short receiver can own hot experts selected by every other rank.
-        // Keep the capacity-based max_recv for variable plans, even without a workspace hint.
-        if (!variable_token_counts) {
-            t.maxOutputSize = std::min(max_recv, InferenceMaxRecvTokens(bs, world, topk, local_experts));
-        }
+        // Size the receive bound by the negotiated protocol BS: equal calls keep
+        // the local-BS bound, ragged calls use the largest local BS on any rank.
+        t.maxOutputSize = std::min(max_recv, InferenceMaxRecvTokens(t.protocolBs, world, topk, local_experts));
         // The registered window keeps the fixed 1024-row physical layout. Store the
         // shared plan capacity here so every variable-BS rank selects the same
         // short/full panel protocol. The actual local rows remain t.bs.

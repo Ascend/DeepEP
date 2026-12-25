@@ -208,6 +208,11 @@ struct MegaMoeOptimizedTilingData {
     float rmsEps{0.0F};
     uint64_t peerChannels{0};
     uint64_t rmsWeight{0};
+    // 全卡协商后的协议上界与一致性。prepare() 汇总各 rank 实际 BS 后写入；未协商时 host 回退为
+    // 变长按容量、等长按本地 BS。协议选择、输入准备模式、decode rail routing 与接收上界一律用它，
+    // 因此跨卡一致，且等长调用保持原有快路径。
+    uint32_t protocolBs{0};
+    uint32_t allEqual{0};
 };
 }  // namespace MegaMoeOptimized
 

@@ -104,8 +104,8 @@ HOST_DEVICE int64_t CalcRailTopkIdsRecvSize(const MegaMoeOptimizedTilingData* ti
 // falls back to direct routing; single-server EP2..8 is also supported.
 HOST_DEVICE bool UseDecodeRailRouting(const MegaMoeOptimizedTilingData* t)
 {
-    return t->variableTokenCounts == 0U && t->topoType == TOPO_TYPE_MTE &&
-           UsesCountEpochInputReady(t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4, t->bs) &&
+    return t->allEqual != 0U && t->topoType == TOPO_TYPE_MTE &&
+           UsesCountEpochInputReady(t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4, t->protocolBs) &&
            (t->epWorldSize <= MEGA_MOE_SERVER_SIZE || t->epWorldSize % MEGA_MOE_SERVER_SIZE == 0) &&
            t->blockAivNum > CalcServerNum(t->epWorldSize);
 }

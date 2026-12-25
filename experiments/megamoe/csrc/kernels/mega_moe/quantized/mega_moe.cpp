@@ -54,6 +54,8 @@ __schedmode__(1) __global__
         static_assert(!IsA4W4);
         tiling.sharedExpertNum = 0;
         tiling.topkWeightsPrefetch = tiling.variableTokenCounts = 0;
+        tiling.protocolBs = tiling.bs;
+        tiling.allEqual = 1U;
         tiling.softClamp = tiling.rmsWeight = 0;
         tiling.isPerExpertWeightTensor = tiling.sharedWeightList = false;
     }
@@ -104,7 +106,7 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
     const uint8_t* tiling_host, uint64_t ffts_addr, bool compute_replay, uint8_t* x_fp4, uint8_t* x_fp4_sf)
 {
     const auto& tiling = *reinterpret_cast<const MegaMoeOptimizedTilingData*>(tiling_host);
-    static_assert(sizeof(MegaMoeOptimizedTilingData) == 248, "MegaMoE tiling ABI changed");
+    static_assert(sizeof(MegaMoeOptimizedTilingData) == 256, "MegaMoE tiling ABI changed");
     const bool packed = tiling.groupedMatmulMode == MegaMoeOptimizedImpl::GROUPED_MATMUL_MODE_A4W4;
     if (tiling.panelPipeline) {
         if (!tiling.peerChannels || compute_replay || !x_scales || (packed && (!x_fp4 || !x_fp4_sf)) ||

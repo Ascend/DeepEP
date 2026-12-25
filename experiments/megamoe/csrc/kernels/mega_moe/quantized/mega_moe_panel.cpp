@@ -62,15 +62,17 @@ void LaunchPanelKernel(uint32_t blocks, uint32_t, void* stream, const MegaMoeOpt
     using MegaMoePanel::Window;
     if (blocks != Window::MatrixCores || !t.peerChannels || !t.bs || t.bs > Window::Rows)
         throw std::invalid_argument("Invalid panel launch");
-    if (t.variableTokenCounts) {
-        if (t.bs > t.numMaxTokensPerRank || t.numMaxTokensPerRank > Window::Rows)
-            throw std::invalid_argument("Invalid variable panel capacity");
-        if (Window::singleOwner(t.numMaxTokensPerRank)) LaunchOwners<Four, Trace, true, Preweight, true>(stream, t, ffts, io);
-        else LaunchOwners<Four, Trace, false, Preweight, true>(stream, t, ffts, io);
-    } else {
-        if (Window::singleOwner(t.bs)) LaunchOwners<Four, Trace, true, Preweight, false>(stream, t, ffts, io);
-        else LaunchOwners<Four, Trace, false, Preweight, false>(stream, t, ffts, io);
-    }
+    if (!t.protocolBs || t.bs > t.numMaxTokensPerRank || t.protocolBs > t.numMaxTokensPerRank ||
+        t.numMaxTokensPerRank > Window::Rows)
+        throw std::invalid_argument("Invalid panel protocol capacity");
+    // The directory format is common to every rank, so the protocol follows the
+    // negotiated bound. Variable only selects the masked-route kernel variant.
+    const bool variable = t.variableTokenCounts != 0U;
+    const bool single = Window::singleOwner(t.protocolBs);
+    if (single && variable) LaunchOwners<Four, Trace, true, Preweight, true>(stream, t, ffts, io);
+    else if (single) LaunchOwners<Four, Trace, true, Preweight, false>(stream, t, ffts, io);
+    else if (variable) LaunchOwners<Four, Trace, false, Preweight, true>(stream, t, ffts, io);
+    else LaunchOwners<Four, Trace, false, Preweight, false>(stream, t, ffts, io);
 }
 
 template void LaunchPanelKernel<DEEPEP_PANEL_FP4, true, true>(

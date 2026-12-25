@@ -26,12 +26,11 @@ enum class InputPreparationMode {
 
 MEGAMOE_SHARED_POLICY_INLINE constexpr InputPreparationMode SelectInputPreparationMode(bool isA8W4,
                                                                                        uint32_t sharedExperts,
-                                                                                       uint32_t bs,
-                                                                                       bool variableTokenCounts = false)
+                                                                                       uint32_t protocolBs)
 {
-    // ragged ranks可能跨越decode阈值，必须选同一跨rank握手；共享GEMM分块仍可各卡独立。
-    if (variableTokenCounts) return InputPreparationMode::AllAivRankBarrier;
-    if (UsesCountEpochInputReady(isA8W4, bs)) {
+    // protocolBs 是全卡一致的协议上界：跨越 decode 阈值的 ragged 调用也会选同一握手，
+    // 共享GEMM分块仍可各卡独立。
+    if (UsesCountEpochInputReady(isA8W4, protocolBs)) {
         return InputPreparationMode::CountEpoch;
     }
     return isA8W4 && sharedExperts > 0U ? InputPreparationMode::Aiv1RouteOverlap
