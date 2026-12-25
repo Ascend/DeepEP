@@ -106,7 +106,7 @@ def make_buffer(monkeypatch, request):
         runtime._prepare_resume.side_effect = lambda generation: (generation, 3, 3, 77, False)
         return runtime
 
-    factory = Mock(side_effect=new_runtime)
+    factory = Mock()
     stream = Mock()
     backend = buffer if request.param == "Buffer" else elastic
     monkeypatch.setattr(backend, "get_native_class", lambda _: factory)
@@ -125,7 +125,8 @@ def make_buffer(monkeypatch, request):
     monkeypatch.setattr(dist, "get_backend", lambda _: "gloo")
     monkeypatch.setattr(dist, "get_world_size", lambda _: 4)
 
-    def create(*, trace=False, **kwargs):
+    def create(*, trace=False, native=None, **kwargs):
+        factory.side_effect = new_runtime if native is None else [native]
         monkeypatch.setattr(kernel_trace, "_recorder_enabled", lambda: trace)
         monkeypatch.setattr(kernel_trace, "attach_trace_session", lambda *a, **kw: (None, object()))
         return getattr(api, request.param)(
@@ -138,6 +139,31 @@ def make_buffer(monkeypatch, request):
         )
 
     return create
+
+
+@pytest.mark.parametrize("failures", [0, 1, 2])
+def test_constructor_rollback(make_buffer, monkeypatch, failures):
+    from deep_ep.backends.direct import buffer
+
+    native, retained = Mock(), []
+    monkeypatch.setattr(buffer, "_ORPHANED_NATIVE_RESOURCES", retained)
+    errors = [None] * 4
+    errors[0 if failures else 2] = "record allocation failed"
+    gather = Mock(side_effect=[[42] * 4, errors])
+    monkeypatch.setattr(buffer, "_bootstrap_all_gather", gather)
+    if errors[0]:
+        native._enable_fast_recovery.side_effect = RuntimeError(errors[0])
+    native.abort_local.side_effect = [RuntimeError("rollback failed")] * failures + [None]
+    with pytest.raises(RuntimeError, match="record allocation failed") as caught:
+        make_buffer(enable_fast_recovery=True, native=native)
+    assert gather.call_count == 2  # Generation and initialization status only.
+    assert gather.call_args.args[-1] == errors[0]
+    native.abort_initialization.assert_not_called()
+    native.barrier.assert_not_called()
+    assert native.abort_local.call_count == (2 if failures else 1)
+    assert retained == ([(native,)] if failures == 2 else [])
+    if failures == 2:
+        assert "rollback failed" in str(caught.value)
 
 
 def test_recovery_is_opt_in(make_buffer):
@@ -460,7 +486,7 @@ def test_resume_in_place(make_buffer, monkeypatch, completed, change):
 
 
 _STAGES = ("release", "prepare", "connect", "instance_submit", "instance_wait", "metadata", "control", "setup")
-_ROLLBACK = {"huge_pages": "prepare", "rollback": "connect"}
+_ROLLBACK = {"huge_pages": "prepare", "rollback": "connect", "record": "setup"}
 _FAILURES = (*_STAGES, *_ROLLBACK, "lost_connect", "lost_instance_submit", "lost_control", "local_workspace", "trace")
 
 
@@ -492,11 +518,13 @@ def test_failed_rebuild(make_buffer, monkeypatch, failure):
     def rebuild(**kwargs):
         runtime = factory(**kwargs)
         created.append(runtime)
-        if failure == "local_workspace" or failure in _ROLLBACK:
+        if failure == "record":
+            runtime._enable_fast_recovery.side_effect = RuntimeError("record copy failed")
+        elif failure == "local_workspace" or failure in _ROLLBACK:
             runtime._rebuild_step.side_effect = fail_step
         if failure in _ROLLBACK:
             runtime.abort_local.side_effect = [RuntimeError("rollback failed"), None]
-            runtime.local_abort_started.return_value = False
+            runtime.local_abort_started.return_value = failure == "record"
         return runtime
 
     def report(index, out):

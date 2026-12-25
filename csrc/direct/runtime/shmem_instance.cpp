@@ -612,27 +612,24 @@ void ShmemInstance::DestroyAfterBarrier()
 
 void ShmemInstance::EnableFastRecovery(int64_t generation)
 {
-    TORCH_CHECK(initialized_ && !recovery_ && generation > 0 && !token_schedule_ &&
+    TORCH_CHECK(initialized_ && !recovery_page_ && generation > 0 && !token_schedule_ &&
                     (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0,
                 "fast recovery requires an initialized peer UDMA Buffer");
     void* page = nullptr;
     ASCEND_DEEPEP_CHECK_ACL(aclrtMalloc(&page, sizeof(ascend_deepep::RecoveryRecord), ACL_MEM_MALLOC_HUGE_FIRST));
-    try {
-        auto recovery = std::make_unique<ascend_deepep::runtime::RecoveryProgress>(generation, page);
-        const auto initial = recovery->Initial();
-        ASCEND_DEEPEP_CHECK_ACL(
-            aclrtMemcpy(page, sizeof(initial), &initial, sizeof(initial), ACL_MEMCPY_HOST_TO_DEVICE));
-        recovery_ = std::move(recovery);
-    } catch (...) {
-        (void)aclrtFree(page);
-        throw;
-    }
+    // Own the allocation before any further fallible work. Only publish a valid record.
+    recovery_page_ = page;
+    auto recovery = std::make_unique<ascend_deepep::runtime::RecoveryProgress>(generation, page);
+    const auto initial = recovery->Initial();
+    ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpy(page, sizeof(initial), &initial, sizeof(initial), ACL_MEMCPY_HOST_TO_DEVICE));
+    recovery_ = std::move(recovery);
 }
 
 void ShmemInstance::ReleaseRecovery()
 {
-    if (!recovery_) return;
-    ASCEND_DEEPEP_CHECK_ACL(aclrtFree(recovery_->Address()));
+    if (!recovery_page_) return;
+    ASCEND_DEEPEP_CHECK_ACL(aclrtFree(recovery_page_));
+    recovery_page_ = nullptr;
     recovery_.reset();
 }
 
@@ -753,8 +750,8 @@ void ShmemInstance::DestroyImpl(bool synchronize)
         // A failed polling call may leave a writer running. Never unmap its target.
         ASCEND_DEEPEP_CHECK_ACL(aclrtSynchronizeDevice());
         ReleaseNotifyHostCounts();
-        ReleaseRecovery();
     }
+    ReleaseRecovery();
 
     deepep::InstanceLock lock(deepep::instance_mutex());
     ReleaseRuntime(false);

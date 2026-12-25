@@ -183,7 +183,7 @@ class Recovery:
         self.generation = _bootstrap_all_gather(buffer.group, None, buffer.num_ranks, nonce)[0]
 
     def enable_at_construction(self, buffer):
-        from .buffer import _bootstrap_all_gather
+        from .buffer import _ORPHANED_NATIVE_RESOURCES, _bootstrap_all_gather
 
         error = None
         try:
@@ -193,12 +193,21 @@ class Recovery:
         # No rank may enter the initial device barrier on its own.
         failures = _bootstrap_all_gather(buffer.group, None, buffer.num_ranks, error)
         if any(failures):
-            try:
-                buffer._native.abort_initialization()
-            finally:
-                buffer._destroyed = True
-                buffer._native = None
-            raise RuntimeError(f"fast recovery initialization failed: {failures}")
+            # No user work has launched. A failed constructor returns no Buffer
+            # to retry cleanup, so retry once locally without collective frees.
+            buffer._destroyed = True
+            message = f"fast recovery initialization failed: {failures}"
+            for attempt in range(2):
+                try:
+                    buffer._native.abort_local()
+                    break
+                except Exception as exc:
+                    if attempt == 1:
+                        # Never let GC attempt collective teardown on this rank.
+                        _ORPHANED_NATIVE_RESOURCES.append((buffer._native,))
+                        raise RuntimeError(f"{message}. Local rollback failed: {exc}") from exc
+            buffer._native = None
+            raise RuntimeError(message)
 
     def stop(self, buffer):
         # Called under the lifecycle lock, never the dispatch or bootstrap lock.

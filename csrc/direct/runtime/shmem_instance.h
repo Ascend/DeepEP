@@ -160,6 +160,7 @@ private:
     void ReleaseHugePageWorkspace();
     void ReleaseNotifyHostCounts();
     void ReleaseRecovery();
+    void* recovery_page_ = nullptr;
     std::unique_ptr<ascend_deepep::runtime::RecoveryProgress> recovery_;
     bool resume_prepared_ = false;
     bool local_abort_started_ = false;
