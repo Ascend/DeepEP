@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
 from types import ModuleType
 import zipfile
 
@@ -116,8 +117,19 @@ deepep_apply_deepjit(consumer)
 static_assert(__cplusplus >= 202002L);
 int main() { return std::format("{}", deep_jit::hash::FNV1a().get_hex_digest()).empty(); }
 """)
-    subprocess.run([cmake, "-S", str(tmp_path), "-B", str(build_dir), f"-DDEEP_EP_ROOT={ROOT}",
-                    f"-DDEEPJIT_ROOT={deepjit}", f"-DDEEPEP_DEEPJIT_FMT_ROOT={ROOT / 'third-party/fmt'}"], check=True)
+    subprocess.run(
+        [
+            cmake,
+            "-S",
+            str(tmp_path),
+            "-B",
+            str(build_dir),
+            f"-DDEEP_EP_ROOT={ROOT}",
+            f"-DDEEPJIT_ROOT={deepjit}",
+            f"-DDEEPEP_DEEPJIT_FMT_ROOT={ROOT / 'third-party/fmt'}",
+        ],
+        check=True,
+    )
     subprocess.run([cmake, "--build", str(build_dir)], check=True)
     subprocess.run([str(build_dir / "consumer")], check=True)
 
@@ -372,8 +384,8 @@ def test_elastic_wheel_requires_device_library(tmp_path, capability, shmem_wheel
 
 
 @pytest.mark.parametrize(
-    "missing", [None, "deep_ep/libdeepep_kernels.so",
-                "deep_ep/_kernel_src/megamoe/mte/kernels/mega_moe/mega_moe_entry.hpp"]
+    "missing",
+    [None, "deep_ep/libdeepep_kernels.so", "deep_ep/_kernel_src/megamoe/mte/kernels/mega_moe/mega_moe_entry.hpp"],
 )
 def test_combined_elastic_megamoe_wheel_requires_both_payloads(tmp_path, missing, shmem_wheel_payload):
     validator = load(ROOT / "scripts/validate_package.py")
@@ -795,3 +807,146 @@ def test_host_compiler_cann_path_and_missing(build, tmp_path):
     compiler.write_text('#!/bin/sh\necho "bisheng"\n')
     compiler.chmod(0o755)
     assert build.find_host_compiler(env)[0] == str(compiler)
+
+
+@pytest.mark.parametrize(
+    "change,accepted",
+    [
+        ({}, True),
+        ({"sanitizer": True}, True),
+        ({"sanitizer": False}, False),
+        ({"sanitizer": "true"}, False),
+        ({"sanitizer": 1}, False),
+        ({"sanitizer": None}, False),
+        ({"unexpected": True}, False),
+        ({"sanitizer": True, "unexpected": True}, False),
+    ],
+)
+def test_sdk_cmake_accepts_only_normal_or_identified_sanitizer(tmp_path, change, accepted):
+    cmake = shutil.which("cmake")
+    if cmake is None:
+        pytest.skip("Requires CMake")
+    cann, sdk = tmp_path / "cann", tmp_path / "sdk"
+    for path in (
+        cann / "lib64/libascendcl.a",
+        cann / "lib64/libruntime.a",
+        sdk / "lib/libshmem.a",
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"configure-only library fixture")
+    build = {
+        "cann_version": "9.2.0",
+        "cann_timestamp": "20261224",
+        "target": "Ascend950",
+        "source_patches": [],
+        "rdma_backend": "HNS_1825",
+        "hns_1825_pi_on_chip": 1,
+        **change,
+    }
+    (sdk / "deepep-sdk.json").write_text(json.dumps({"build": build}))
+    (tmp_path / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.20)\n"
+        "project(sdk_admission LANGUAGES NONE)\n"
+        'include("${DEEP_EP_ROOT}/cmake/Dependencies.cmake")\n'
+    )
+    result = subprocess.run(
+        [
+            cmake,
+            "-S",
+            str(tmp_path),
+            "-B",
+            str(tmp_path / "build"),
+            f"-DDEEP_EP_ROOT={ROOT}",
+            f"-DASCEND_HOME_PATH={cann}",
+            f"-DSHMEM_ROOT={sdk}",
+            "-DDEEPEP_HOST_PROCESSOR=x86_64",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    (tmp_path / "configure.log").write_text(result.stdout)
+    if accepted:
+        assert result.returncode == 0, result.stdout
+    else:
+        assert result.returncode != 0, result.stdout
+        assert "Require a current native SHMEM SDK identity" in result.stdout
+
+
+@pytest.fixture
+def shmem_preparer(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    spec = importlib.util.spec_from_file_location("shmem_preparer", ROOT / "scripts/build_shmem.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    source = tmp_path / "third-party/shmem"
+    (source / "scripts").mkdir(parents=True)
+    (source / ".git").write_text("fixture")
+    (source / "scripts/build.sh").write_text("fixture")
+    revision = "b" * 40
+    (tmp_path / "dependencies.lock.json").write_text(
+        json.dumps({"shmem": {"revision": revision}, "cann_version": "9.2.0", "target": "Ascend950"})
+    )
+    monkeypatch.setattr(module.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(module.platform, "machine", lambda: "x86_64")
+    monkeypatch.delenv("DEEPEP_HNS_1825_PI_ON_CHIP", raising=False)
+    monkeypatch.setattr(module, "source_patches", lambda _: [])
+    monkeypatch.setattr(module, "cann_version", lambda _: {"Version": "9.2.0", "timestamp": "test"})
+    monkeypatch.setattr(module, "rdma_build_mode", lambda _: 1)
+
+    def git(command, **kwargs):
+        if command[-1] == "--show-toplevel":
+            return str(source)
+        assert command[-1] == "HEAD"
+        return revision
+
+    monkeypatch.setattr(module.subprocess, "check_output", git)
+    identity = dict(
+        cann_version="9.2.0",
+        cann_timestamp="test",
+        target="Ascend950",
+        source_patches=[],
+        rdma_backend="HNS_1825",
+        hns_1825_pi_on_chip=1,
+    )
+    return module, source, revision, identity
+
+
+@pytest.mark.parametrize("recorded,requested", [(False, False), (True, True), (False, True), (True, False)])
+def test_sdk_reuse_requires_the_same_sanitizer_mode(shmem_preparer, monkeypatch, recorded, requested):
+    module, source, revision, identity = shmem_preparer
+    if recorded:
+        identity["sanitizer"] = True
+    manifest = source / "install/shmem/deepep-sdk.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"revision": revision, "build": identity}))
+    validated = []
+    monkeypatch.setitem(
+        sys.modules, "build_support", SimpleNamespace(validate_shmem_sdk=lambda *args: validated.append(args))
+    )
+    monkeypatch.setattr(module.subprocess, "run", lambda *a, **k: pytest.fail("Reuse must not rebuild"))
+    if recorded == requested:
+        assert module.prepare(source.parents[1], if_needed=True, sanitizer=requested) == manifest
+        assert len(validated) == 1
+    else:
+        with pytest.raises(RuntimeError, match="build identity changed"):
+            module.prepare(source.parents[1], if_needed=True, sanitizer=requested)
+        assert not validated
+
+
+@pytest.mark.parametrize("sanitizer", [False, True])
+def test_explicit_sdk_build_records_the_requested_sanitizer_mode(shmem_preparer, monkeypatch, sanitizer):
+    module, source, revision, identity = shmem_preparer
+    commands, recorded = [], []
+    monkeypatch.setattr(module, "seed_cmake_cache", lambda *a: None)
+    monkeypatch.setattr(module.subprocess, "run", lambda command, **kwargs: commands.append(command))
+
+    def record(sdk, revision, *, build_info):
+        recorded.append(build_info)
+        return sdk / "deepep-sdk.json"
+
+    monkeypatch.setattr(module, "record", record)
+    module.prepare(source.parents[1], sanitizer=sanitizer)
+    assert len(commands) == len(recorded) == 1
+    assert ("-mssanitizer" in commands[0]) == sanitizer
+    assert recorded[0] == (dict(identity, sanitizer=True) if sanitizer else identity)

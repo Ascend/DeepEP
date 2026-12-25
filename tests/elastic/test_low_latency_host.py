@@ -41,7 +41,6 @@ def test_no_group_does_not_read_inputs():
     "b,capacity", [(0, 16), (1, 16), (7, 16), (10, 16), (32, 32), (10, 80), (448, 512), (512, 512)]
 )
 def test_ep16_dispatch_for_every_shape(monkeypatch, h, e, k, smooth, capturing, b, capacity):
-
     device = SimpleNamespace(type="npu", index=0)
     caller = SimpleNamespace(device=0, npu_stream=1)
     comm = SimpleNamespace(device=0, npu_stream=2)
@@ -75,11 +74,21 @@ def test_ep16_dispatch_for_every_shape(monkeypatch, h, e, k, smooth, capturing, 
         finally:
             active[0] = previous
 
-    npu = SimpleNamespace(stream=stream, current_device=lambda: 0,
-                          current_stream=lambda _: active[0], Event=Event,
-                          is_current_stream_capturing=lambda: capturing)
-    torch = SimpleNamespace(Tensor=Tensor, empty=Tensor, int8="torch.int8", int32="torch.int32",
-                            int64="torch.int64", float32="torch.float32")
+    npu = SimpleNamespace(
+        stream=stream,
+        current_device=lambda: 0,
+        current_stream=lambda _: active[0],
+        Event=Event,
+        is_current_stream_capturing=lambda: capturing,
+    )
+    torch = SimpleNamespace(
+        Tensor=Tensor,
+        empty=Tensor,
+        int8="torch.int8",
+        int32="torch.int32",
+        int64="torch.int64",
+        float32="torch.float32",
+    )
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setattr(elastic, "npu_api", lambda: npu)
     monkeypatch.setattr(events, "npu_api", lambda: npu)
@@ -92,8 +101,15 @@ def test_ep16_dispatch_for_every_shape(monkeypatch, h, e, k, smooth, capturing, 
     native = SimpleNamespace(dispatch_low_latency=launch)
     monkeypatch.setattr(elastic, "require_native", lambda _: native)
     runtime = SimpleNamespace(
-        rank=0, world_size=16, closed=True, ll_backend="rdma", native=object(), stream=comm,
-        notify_lock=threading.Lock(), notify_failed=False, notify_inflight=None,
+        rank=0,
+        world_size=16,
+        closed=True,
+        ll_backend="rdma",
+        native=object(),
+        stream=comm,
+        notify_lock=threading.Lock(),
+        notify_failed=False,
+        notify_inflight=None,
         low_latency_comm_args=Tensor((1024,), "torch.uint8"),
         prepare_low_latency_dispatch=lambda *args: initializations.append(args),
     )
@@ -221,3 +237,20 @@ int main() { Check<1>(); Check<2>(); Check<3>(); Check<4>(); Check<5>(); Check<6
     assert built.returncode == 0, built.stdout + built.stderr
     checked = subprocess.run([str(binary)], capture_output=True, text=True)
     assert checked.returncode == 0, checked.stdout + checked.stderr
+
+
+def test_closed_buffer_finalizer_survives_cleared_module_helper(monkeypatch):
+    buffer = make_buffer()
+    monkeypatch.setattr(elastic, "warn_unclosed", None)
+    buffer.__del__()
+
+
+def test_unclosed_warning_survives_cleared_warning_module(monkeypatch):
+    from deep_ep import _runtime
+
+    buffer = make_buffer()
+    buffer._runtime.closed = False
+    monkeypatch.setattr(_runtime, "warnings", None)
+    with pytest.warns(ResourceWarning, match="Buffer.destroy"):
+        _runtime.warn_unclosed(buffer)
+    buffer._runtime.closed = True

@@ -167,7 +167,10 @@ __aicore__ inline constexpr uint32_t Ep16PreviousBank(uint32_t bank)
 
 __aicore__ inline constexpr uint32_t Ep16EpochWord(uint32_t invocation)
 {
-    return (invocation + 1U) * 0x9E3779B9U;
+    // Phase UINT32_MAX closes bank 0 before the counter restarts at phase 1.
+    // Reuse phase 0's nonzero stamp; zero remains the uninitialized value.
+    const uint32_t cycle = invocation == UINT32_MAX ? 0U : invocation;
+    return (cycle + 1U) * 0x9E3779B9U;
 }
 
 __aicore__ inline constexpr bool is_sender(uint32_t core)

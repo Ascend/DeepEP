@@ -24,9 +24,18 @@ string(JSON _field_count ERROR_VARIABLE _fields_error LENGTH "${_sdk_identity}" 
 string(JSON _patches_type ERROR_VARIABLE _type_error TYPE "${_sdk_identity}" build source_patches)
 string(JSON _patches_count ERROR_VARIABLE _count_error LENGTH "${_sdk_identity}" build source_patches)
 string(JSON _target ERROR_VARIABLE _target_error GET "${_sdk_identity}" build target)
+string(JSON _sanitizer_type ERROR_VARIABLE _sanitizer_type_error TYPE "${_sdk_identity}" build sanitizer)
+string(JSON _sanitizer ERROR_VARIABLE _sanitizer_error GET "${_sdk_identity}" build sanitizer)
+set(_valid_sdk_field_count FALSE)
+if(_field_count EQUAL 6 AND _sanitizer_type_error)
+    set(_valid_sdk_field_count TRUE)
+elseif(_field_count EQUAL 7 AND NOT _sanitizer_type_error AND NOT _sanitizer_error
+       AND _sanitizer_type STREQUAL "BOOLEAN" AND _sanitizer)
+    set(_valid_sdk_field_count TRUE)
+endif()
 if(_fields_error OR _type_error OR _count_error OR _target_error
    OR NOT _patches_type STREQUAL "ARRAY" OR NOT _target STREQUAL "Ascend950"
-   OR NOT _field_count EQUAL 6)
+   OR NOT _valid_sdk_field_count)
     message(FATAL_ERROR "Require a current native SHMEM SDK identity; stop SDK users and rebuild explicitly")
 endif()
 foreach(_identity_key cann_version cann_timestamp target)

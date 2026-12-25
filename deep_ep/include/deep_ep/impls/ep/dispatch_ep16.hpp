@@ -2244,7 +2244,7 @@ __aicore__ inline void ep16_receive_packets(__gm__ uint8_t* expand_x, __gm__ uin
         }
         ep16_sync<PIPE_V, PIPE_MTE3>();
         ep16_store(send_counts, reinterpret_cast<__ubuf__ uint8_t*>(ub->prefix), 1U, L::kNumExperts * 4U);
-        ep16_sync<PIPE_MTE3, PIPE_S>();
+        // Both output copies use MTE3; retire them together before UB reuse.
         ep16_sync<PIPE_S, PIPE_MTE3>();
         ep16_store(expert_token_nums, reinterpret_cast<__ubuf__ uint8_t*>(ub->totals), 1U, L::kExpertsPerRank * 8U);
         ep16_sync<PIPE_MTE3, PIPE_S>();
@@ -2327,19 +2327,10 @@ __aicore__ inline void run_ep16_dispatch(__gm__ uint8_t* x, __gm__ uint8_t* expe
     *phase_address = phase == UINT32_MAX ? 1U : phase + 1U;
     __asc_aicore::asc_dcci_single(phase_address);
 
-    if (core_idx == kSenderCount && (phase == 0U || epoch == 0U)) {
-        for (uint32_t token = 0U; token < kEp16MaxTokens; ++token) {
-            auto* ready = reinterpret_cast<__gm__ uint32_t*>(local + kEp16MirrorReadyOffset +
-                                                             uint64_t(token) * kEp16MirrorReadyStride);
-            *ready = ~epoch;
-            __asc_aicore::asc_dcci_single(ready);
-        }
-        asc_sync_data_barrier(mem_dsb_t::DSB_DDR);
-    }
-
+    // Session zeros the workspace and epochs are always nonzero. Each Relay
+    // shard owns its readiness rows, including their first publication.
     ep16_prepack_all<L>(x, expert_ids, input_scales, reinterpret_cast<__gm__ uint8_t*>(local), rank, core_idx, mem,
                         num_tokens, epoch);
-    if (phase == 0U || epoch == 0U) AscendC::SyncAll<true>();
     WorkspaceCleanup<L> cleanup(reinterpret_cast<__gm__ uint8_t*>(local), retired, core_idx, ub);
     if (is_sender(core_idx)) {
         ep16_send_prepacked<L>(expert_ids, peer_bases, rank, core_idx, mem, num_tokens, epoch, &ub->workspace.sender,
@@ -3427,8 +3418,7 @@ __aicore__ inline void ep16_receive_packets(__gm__ uint8_t* expand_x, __gm__ uin
         asc_copy_ub2gm_align(send_counts, reinterpret_cast<__ubuf__ uint8_t*>(ub->prefix), 1U, L::kNumExperts * 4U,
                              asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, L::kNumExperts * 4U,
                              static_cast<uint32_t>(math::align(L::kNumExperts * 4U, 32U)));
-        asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
-        asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
+        // Both output copies use MTE3; retire them together before UB reuse.
         asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID0);
         asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID0);
         asc_copy_ub2gm_align(expert_token_nums, reinterpret_cast<__ubuf__ uint8_t*>(ub->totals), 1U,

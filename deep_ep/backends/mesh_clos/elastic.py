@@ -282,8 +282,8 @@ class ElasticBuffer:
             debug_collectives=debug_collectives,
         )
 
-    def __del__(self):
-        warn_unclosed(self)
+    def __del__(self, _warn_unclosed=warn_unclosed):
+        _warn_unclosed(self)
 
     def destroy(self) -> None:
         """Collectively release owned resources; successful repetition is safe."""

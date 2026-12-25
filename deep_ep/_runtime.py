@@ -536,10 +536,10 @@ def runtime_of(buffer):
     return runtime
 
 
-def warn_unclosed(buffer):
+def warn_unclosed(buffer, _warn=warnings.warn):
     runtime = getattr(buffer, "_runtime", None)
     if runtime is not None and not runtime.closed:
-        warnings.warn(
+        _warn(
             "Buffer.destroy() must be called collectively before process-group teardown; "
             "resources are retained to avoid a collective in garbage collection",
             ResourceWarning,
