@@ -18,13 +18,14 @@ namespace MegaMoeOptimizedImpl {
 
 #define TemplateMegaMoeA8W4WaveTypeClass                                                                    \
     typename XType, typename OutputType, typename TopkWeightsType, typename Weight1Type, int32_t QuantMode, \
-        bool FuseGateUp
-#define TemplateMegaMoeA8W4WaveTypeFunc XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, FuseGateUp
+        bool FuseGateUp, bool Preweight
+#define TemplateMegaMoeA8W4WaveTypeFunc \
+    XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, FuseGateUp, Preweight
 
 template <TemplateMegaMoeA8W4WaveTypeClass>
-class MegaMoeA8W4Wave : public MegaMoe<XType, OutputType, TopkWeightsType, Weight1Type, QuantMode> {
+class MegaMoeA8W4Wave : public MegaMoe<XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, Preweight> {
 private:
-    using MegaMoeBase = MegaMoe<XType, OutputType, TopkWeightsType, Weight1Type, QuantMode>;
+    using MegaMoeBase = MegaMoe<XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, Preweight>;
     friend MegaMoeBase;
 
 public:
@@ -210,15 +211,15 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Dispatc
         // 小batch每核仅几行，直接二分源rank，避免空peer配额扫描；索引供给由公共Dispatch叶子负责。
         // 只改变行排列，token metadata 随行写出；GMM 和 Combine 的 slice/ready 边界不变。
         if (stridedSmall) {
-            DispatchStridedSmallExpertSlice<ActivationType, QuantScaleOutType, GMM1_TILE_M>(
+            DispatchStridedSmallExpertSlice<ActivationType, QuantScaleOutType, GMM1_TILE_M, Preweight>(
                 tokenDispatchConfig_, commonConfig_, gmmExecutionConfig_.blockJob, syncWorkspaceLayout_, params_,
                 g_winRankAddr_, tokenDispatchScratch_, slice, dispatchAsync_);
         } else if (commonConfig_.tokenNum <= W4A8_SMALL_BATCH_MAX_TOKENS) {
-            DispatchExpertSlice<ActivationType, QuantScaleOutType, GMM1_TILE_M, false>(
+            DispatchExpertSlice<ActivationType, QuantScaleOutType, GMM1_TILE_M, Preweight>(
                 tokenDispatchConfig_, commonConfig_, dispatchJob, syncWorkspaceLayout_, params_, g_winRankAddr_,
                 tokenDispatchScratch_, slice, &dispatchAsync_);
         } else {
-            DispatchExpertSlice<ActivationType, QuantScaleOutType, GMM1_TILE_M, false, true>(
+            DispatchExpertSlice<ActivationType, QuantScaleOutType, GMM1_TILE_M, Preweight, true>(
                 tokenDispatchConfig_, commonConfig_, dispatchJob, syncWorkspaceLayout_, params_, g_winRankAddr_,
                 tokenDispatchScratch_, slice, &dispatchAsync_);
         }
@@ -490,8 +491,8 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     }
     // 生命周期的唯一收尾。先前slice的ready已发布；不重置仍在飞行的cursor或复用事件。
     Aiv1ActivationUb::Finish();
-    DrainDispatchCopyBuffers<ActivationType, QuantScaleOutType, false>(tokenDispatchConfig_, params_,
-                                                                       tokenDispatchScratch_, dispatchAsync_.progress);
+    DrainDispatchCopyBuffers<ActivationType, QuantScaleOutType, Preweight>(
+        tokenDispatchConfig_, params_, tokenDispatchScratch_, dispatchAsync_.progress);
     DrainCombineRowBuffers(combineRowSequence_, waveCombineBuffers_.rowBufferCount, waveCombineBuffers_.eventBase);
     timer_.ClearSlice();
     timer_.SetWave(OptimizedAscendTimer::NO_WAVE);
@@ -555,11 +556,14 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::MOE_GMM1_ACTIVATION);
     DispatchBuffInit();
     if (!computeReplay_) {
-        PrepareMoeExpertTokenCountTable<false, true>(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
-        WaitForMoeExpertTokenCountReady(params_.workspaceInfo.flagSendCntCalToUpdParamsPtr, countWorkspace_, 0U);
-        const int32_t readyState = AscendC::ReadGmByPassDCache(
-            reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.flagSendCntCalToUpdParamsPtr) +
-            static_cast<uint64_t>(countWorkspace_.blockIdx) * INT_CACHELINE);
+        const int32_t produced = PrepareMoeExpertTokenCountTable<false, true>(commonConfig_, countWorkspace_, params_,
+                                                                              tokenDispatchScratch_);
+        // Only AIV1 can return a nonzero publication. All external readers
+        // still wait for the matching local table before using GM counts.
+        const int32_t readyState = produced != 0
+                                       ? produced
+                                       : WaitForMoeExpertTokenCountReady(
+                                             params_.workspaceInfo.flagSendCntCalToUpdParamsPtr, countWorkspace_, 0U);
         if (readyState == 1) {
             // 本rank无routed任务，不创建空wave和三个逐专家游标。
             // shared与跨卡输出握手仍必须执行；不能直接返回整个kernel。

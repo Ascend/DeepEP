@@ -137,7 +137,9 @@ __aicore__ inline void Gmm1Aiv1EpilogueTileA8W4(ActivationQuantOp& activationQua
             l0cOutGm.Slice(Te::MakeCoord(mLoc + row, upLoc), Te::MakeShape(count, Get<N_VALUE>(actualShape)));
         AscendC::Te::Copy(copyGm2Ub, tensorBlockUbFirst, tensorBlockGmFirst);
         AscendC::Te::Copy(copyGm2Ub, tensorBlockUbSecond, tensorBlockGmSecond);
-        activationQuantOp.LoadRouteWeights(gmmAddrInfo.metaInfoGlobal, mLoc + row, count);
+        if constexpr (ActivationQuantOp::kPreweight) {
+            activationQuantOp.LoadRouteWeights(gmmAddrInfo.metaInfoGlobal, mLoc + row, count);
+        }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
         Std::tuple<int64_t, int64_t, int64_t, int64_t> epilogueShape{count, Get<N_VALUE>(actualShape), 0, 0};
@@ -264,9 +266,6 @@ __aicore__ inline __gm__ int32_t* RunReadyGmm1ActivationTileA8W4(
     using GmmConfig = GmmKernel::Config<true, ElementA, ElementB, ElementC, ElementMxScaleA, ElementMxScaleB, false,
                                         false, false, true, FuseGateUp>;
     auto config = GmmConfig::BuildGmm1ProblemConfig(problemShape, blockJob, Gmm1TileM);
-    auto layouts = GmmConfig::BuildLayouts(config);
-    auto gmC = Te::MakeTensor(
-        Te::MakeMemPtr<Te::Location::GM>(reinterpret_cast<__gm__ ElementC*>(gmmAddrInfo.gmm1OutGlobal)), layouts.c);
     GmmKernel::BlockScheduler scheduler(
         {config.m, config.outputN, config.k},
         GmmKernel::BlockScheduler::Params{
@@ -275,10 +274,13 @@ __aicore__ inline __gm__ int32_t* RunReadyGmm1ActivationTileA8W4(
     auto shape = scheduler.GetBlockShape(coord);
     uint32_t m = Get<M_VALUE>(coord);
     uint32_t n = Get<N_VALUE>(coord);
-    activationQuantOp.UpdateNextProblem({config.m, config.outputN, config.k, 0});
     OptimizedAscendTimerTileScope timer(gmmAddrInfo.timer, timingType, m, n, Get<M_VALUE>(shape),
                                         decltype(config)::GMM1_TILE_N);
     {
+        activationQuantOp.UpdateNextProblem({config.m, config.outputN, config.k, 0});
+        auto layouts = GmmConfig::BuildLayouts(config);
+        auto gmC = Te::MakeTensor(
+            Te::MakeMemPtr<Te::Location::GM>(reinterpret_cast<__gm__ ElementC*>(gmmAddrInfo.gmm1OutGlobal)), layouts.c);
         GmmKernel::Gmm1Aiv1EpilogueTileA8W4<ElementC, typename GmmConfig::MakeLayoutC, true>(
             activationQuantOp, gmC, gmmAddrInfo, config, shape, m, n, deferOutput);
     }
@@ -290,14 +292,16 @@ __aicore__ inline __gm__ int32_t* RunReadyGmm1ActivationTileA8W4(
 // RunGmm1A8W4：执行 A8W4 prologue（W4→W8）、GMM1、SwiGLU 和量化。
 template <typename ElementA, typename ElementB, typename ElementC, typename ElementMxScaleA, typename ElementMxScaleB,
           uint32_t Gmm1TileM = L1_TILE_M_256, uint32_t EpilogueTileM = Gmm1TileM, bool IsShared = false,
-          bool IsWaveFlagGrained = false, bool FuseGateUp = false, typename PersistentKernel = std::nullptr_t>
+          bool IsWaveFlagGrained = false, bool FuseGateUp = false, bool Preweight = false,
+          typename PersistentKernel = std::nullptr_t>
 __aicore__ inline void RunGmm1A8W4(
-    BlockEpilogueActivationMxQuant<ElementA, ElementC, EpilogueTileM, L1_TILE_N, false>& activationQuantOp,
+    BlockEpilogueActivationMxQuant<ElementA, ElementC, EpilogueTileM, L1_TILE_N, Preweight>& activationQuantOp,
     const Params& params, const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
     const GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx, int32_t& gmm1TileReadySequence,
     const BlockJobContext& blockJob, uint32_t expertBeforeCnt, uint32_t expertIdx = 0,
     PersistentKernel* persistentKernel = nullptr)
 {
+    static_assert(!IsShared || !Preweight, "Shared experts have no routing weights");
     static_assert(std::is_same_v<ElementA, __fp8e4m3>, "Activation must be __fp8e4m3");
     static_assert(std::is_same_v<ElementB, __fp4e2m1x2> || (IsShared && std::is_same_v<ElementB, __fp8e4m3>),
                   "Routed weights must be FP4; shared weights may be FP8");
@@ -348,9 +352,9 @@ __aicore__ inline void RunGmm1A8W4(
 
 template <typename ElementA, typename ElementB, typename ElementC, typename ElementMxScaleA, typename ElementMxScaleB,
           uint32_t Gmm1TileM = L1_TILE_M_256, uint32_t EpilogueTileM = Gmm1TileM, bool IsShared = false,
-          bool IsWaveFlagGrained = false, bool FuseGateUp = false>
+          bool IsWaveFlagGrained = false, bool FuseGateUp = false, bool Preweight = false>
 __aicore__ inline void RunGmm1A8W4(
-    BlockEpilogueActivationMxQuant<ElementA, ElementC, EpilogueTileM, L1_TILE_N, false>& activationQuantOp,
+    BlockEpilogueActivationMxQuant<ElementA, ElementC, EpilogueTileM, L1_TILE_N, Preweight>& activationQuantOp,
     const Params& params, const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
     const GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx, int32_t& gmm1TileReadySequence, uint32_t expertBeforeCnt,
     uint32_t expertIdx = 0)
@@ -369,7 +373,8 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
     const ExpertWeightTensorListAddrs& weights, BlockEpilogue& epilogueOp, GMMAddrInfo& gmmAddrInfo,
     const ExpertContext& expertContext, uint32_t rowOffsetInExpert = 0U, uint32_t gmm1TilesPerMGroup = 0U)
 {
-    if constexpr (g_coreType == AIV && !EnableA8W4) {
+    // A4W4 can split activation rows across both AIVs. Only A8W8 skips AIV1 here.
+    if constexpr (g_coreType == AIV && !EnableA8W4 && ActivationElementsPerByte == 1U) {
         if (GetSubBlockIdx() != 0) {
             return;
         }

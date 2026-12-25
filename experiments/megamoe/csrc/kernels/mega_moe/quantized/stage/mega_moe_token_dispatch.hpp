@@ -43,7 +43,7 @@ struct TokenDispatchScratch {
     LocalTensor<int32_t> cumsumInfoTensor;
     // Contiguous runtime-sized ring. A slot view is built from this UB base on demand.
     uint32_t copyTmpBaseAddr;
-    LocalTensor<int32_t> metaInfoTensor;  // 保留现有UB装配ABI；Scalar metadata路径不再读写该视图。
+    LocalTensor<int32_t> metaInfoTensor;  // 缓存各搬运槽的 topkSlot，写回预取权重时读取。
     LocalTensor<int32_t> expertTokenNumsOutTensor;
     int64_t revTokenElemCnt;
     int64_t revScaleElemCnt;
@@ -130,7 +130,9 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     // 与DS相同，DMA进行时由Scalar直接写路由metadata；保留原256B/row ABI，单独隔离协议收益。
     // 该行只有一个owner；真正发布ready前会等待payload写出并执行DDR barrier。
     const int32_t topkSlot = topkIndex % static_cast<int32_t>(params.tilingData->topK);
-    scratch.metaInfoTensor.SetValue(bufferIdx * INT32_PER_256B + TOPK_INDEX, topkSlot);
+    if constexpr (TopkWeightsPrefetch) {
+        scratch.metaInfoTensor.SetValue(bufferIdx * INT32_PER_256B + TOPK_INDEX, topkSlot);
+    }
     auto route = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr) +
                  static_cast<uint64_t>(copyIdx) * INT32_PER_256B;
     WriteGmByPassDCache(route + RANK_ID, remoteRankIdx);
@@ -153,7 +155,7 @@ __aicore__ inline void StoreDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     TEventID eventId = static_cast<TEventID>(bufferIdx);
     WaitFlag<AscendC::HardEvent::MTE2_MTE3>(eventId);
     LocalTensor<ActivationType> tokenScaleBuffer = GetDispatchCopyBuffer(context, scratch, bufferIdx);
-    if (params.tilingData->topkWeightsPrefetch != 0U) {
+    if constexpr (TopkWeightsPrefetch) {
         // payload与权重随同一个MTE2完成；Scalar读UB前需要自己的完成边界。
         // 注意：Fetch 刚通过 WriteGmByPassDCache 写出 TOPK_INDEX，尚未经过 DSB_DDR，
         // 不可立即 ReadGmByPassDCache 回读同一 GM 地址，应直接读取同槽 UB 缓存的 topkSlot。
@@ -530,7 +532,7 @@ __aicore__ inline void DispatchExpertSlice(const TokenDispatchConfig& context, c
 // 只供已验证每专家M<=128的small-linear闭合协议：一个专家只占M256的第0个ready槽。
 // 所有core贡献其真实行数，零行不贡献；sum(ownerRows)==专家实际行数后GMM1才可启动。
 // 源行做DS式互素置换；目标行仍由strided owner分配，metadata记录置换后的真实源token。
-template <typename ActivationType, typename QuantScaleType, uint32_t PipelineTileM>
+template <typename ActivationType, typename QuantScaleType, uint32_t PipelineTileM, bool TopkWeightsPrefetch>
 __aicore__ inline void DispatchStridedSmallExpertSlice(const TokenDispatchConfig& context,
                                                        const MoeStageCommonConfig& common, const BlockJobContext& job,
                                                        const MoeSyncWorkspaceLayout& syncLayout, const Params& params,
@@ -562,13 +564,13 @@ __aicore__ inline void DispatchStridedSmallExpertSlice(const TokenDispatchConfig
         const uint32_t begin =
             prefix == 0U ? 0U : static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(prefix - 1U));
         const PeerTransfer transfer{peer, source - begin, 1U, destination};
-        AppendPeerRouteSegment<ActivationType, QuantScaleType, false>(context, common, params, winRankAddr, scratch,
-                                                                      slice.expertIdx, transfer, batch, async.progress);
+        AppendPeerRouteSegment<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
+            context, common, params, winRankAddr, scratch, slice.expertIdx, transfer, batch, async.progress);
         ++contribution;
     }
     if (contribution == 0U) return;
     // row区间在这里仅表示对第0个ready槽的计数贡献；并不声称strided行是连续区间。
-    FinishDispatchOwnedRows<ActivationType, QuantScaleType, PipelineTileM, false>(
+    FinishDispatchOwnedRows<ActivationType, QuantScaleType, PipelineTileM, TopkWeightsPrefetch>(
         context, syncLayout, params, winRankAddr, scratch, slice.expertIdx,
         {static_cast<uint32_t>(slice.globalRowStart), 0U, contribution}, batch, async.progress, &async);
 }
@@ -703,16 +705,16 @@ __aicore__ inline void LoadMteExpertCounts(const MoeStageCommonConfig& common, c
 // Wave 进入逐专家流水前一次准备完整 count 表；每个物理 block 只发布一次 ready。
 // W4 Wave-ahead 路径同时将 prefix 持久化到 GM，避免后续 Activation 覆盖 UB 后丢失 Dispatch 状态。
 template <bool NeedCumsumReload = false, bool PublishOccupancy = false, typename ActivationType>
-__aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfig& common,
-                                                       const BlockWorkspaceContext& countWorkspace,
-                                                       const Params& params,
-                                                       TokenDispatchScratch<ActivationType>& scratch)
+__aicore__ inline int32_t PrepareMoeExpertTokenCountTable(const MoeStageCommonConfig& common,
+                                                          const BlockWorkspaceContext& countWorkspace,
+                                                          const Params& params,
+                                                          TokenDispatchScratch<ActivationType>& scratch)
 {
     if constexpr (g_coreType == AIC) {
-        return;
+        return 0;
     }
     if (GetSubBlockIdx() != 1U) {
-        return;
+        return 0;
     }
 
     uint32_t rawCountElementCount = common.worldSize * common.moeExpertPerRank;
@@ -770,7 +772,6 @@ __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfi
         DataCopyPad(scratch.cumsumInfoGlobalTensor, scratch.cumsumInfoTensor,
                     {1U, rawCountElementCount * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U});
     }
-    SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID2>();
 
     __gm__ int32_t* countTableReady =
         reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.flagSendCntCalToUpdParamsPtr) +
@@ -781,7 +782,9 @@ __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfi
         // 两者都在原MTE3完成后发布；不能按本地发送token数判断接收侧为空。
         readyState = scratch.cumsumInfoTensor.GetValue(rawCountElementCount - 1U) == 0 ? 1 : 2;
     }
+    SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID2>();
     WriteGmByPassDCache(countTableReady, readyState);
+    return readyState;
 }
 
 /*

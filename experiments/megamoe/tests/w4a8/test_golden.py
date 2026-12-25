@@ -32,6 +32,7 @@ def config():
         schema_version=1,
         model=dict(hidden=64, intermediate_hidden=64, num_experts=4, num_topk=2, num_shared_experts=1),
         bs_values=[7],
+        route_weight_before_quant=False,  # naive() models the original post-GMM2 path.
         seed=13,
         warmup=0,
         iters=1,
@@ -83,6 +84,14 @@ def test_parallel_chunked_matches_old_oracle(config, routing, check_tokens, shar
             np.testing.assert_allclose(a, c, atol=1e-8)
     if routing == "skewed":
         assert not parallel[1][1].any()  # 无本地专家仍需校验本 rank 收到的输出。
+
+
+def test_route_weight_default_follows_shared_capacity(config):
+    config.pop("route_weight_before_quant")
+    post = golden.contract(config, 2, 7, "fp8", "balanced", 0, capacity=2048)
+    pre = golden.contract(config, 2, 7, "fp8", "balanced", 0, capacity=1024)
+    assert post["capacity"] == 2048 and not post["route_weight_before_quant"]
+    assert pre["capacity"] == 1024 and pre["route_weight_before_quant"]
 
 
 def test_cache_reuse_invalidation_and_corruption(config, tmp_path, monkeypatch):

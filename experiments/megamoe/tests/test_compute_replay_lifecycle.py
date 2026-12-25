@@ -10,8 +10,8 @@ from deep_ep_experimental.megamoe import api
 @pytest.fixture
 def replay_buffer(backend, monkeypatch):
     class ReplayPlan(backend.ext.Plan):
-        def __init__(self, example, *args):
-            super().__init__(example, *args)
+        def __init__(self, example, *args, **kwargs):
+            super().__init__(example, *args, **kwargs)
             self.workspace_tensor = args[-1] if args[-1] is not None else object()
             self.compute_replay_enabled = False
             self.primed = False
@@ -39,6 +39,29 @@ def run_forward(buffer, bs):
     output = Tensor(np.zeros((bs, buffer.hidden)), "bfloat16")
     api.fp8_fp4_mega_moe(output, *weights(), buffer)
     return output.data
+
+
+def test_failed_collective_preserves_active_plan_and_replay(replay_buffer, monkeypatch):
+    b = replay_buffer
+    b.variable_token_counts = True
+    b.prepare(4)
+    run_forward(b, 4)
+    b.enable_compute_replay()
+    b._agreed_ll = True
+    previous = (b._plan, b._plan_bs, b._plan_key, b._prepared_protocol)
+
+    def fail_peer(group, stage, error, signature=None):
+        if stage == "prepare complete":
+            raise ValueError("peer failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(api, "collective_check", fail_peer)
+        with pytest.raises(ValueError, match="peer failed"):
+            b.prepare(9)
+    assert (b._plan, b._plan_bs, b._plan_key, b._prepared_protocol) == previous
+    assert b._plan.compute_replay_enabled and b._agreed_ll
+    b.prepare(9)
+    assert b._plan_bs == 9 and not previous[0].compute_replay_enabled
 
 
 def test_switch_restarts_full_forward_of_retained_plan(replay_buffer):
