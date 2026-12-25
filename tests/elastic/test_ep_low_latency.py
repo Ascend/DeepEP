@@ -21,6 +21,8 @@ from pathlib import Path
 import random
 import runpy
 import statistics
+import shutil
+import subprocess
 import sys
 import time
 from datetime import datetime, timedelta
@@ -234,6 +236,7 @@ def make_parser():
     parser.add_argument("--plan", action="store_true", help="Print the case matrix without importing Torch")
     parser.add_argument("--output-dir", default="benchmark-runs", help="Parent for a unique run directory and traces")
     parser.add_argument("--run-name", help="Optional fixed child directory name; existing directory is rejected")
+    parser.add_argument("--deep-ep-package-dir", help="Explicit unpacked wheel directory containing deep_ep")
     parser.add_argument(
         "--backend",
         choices=("mte", "rdma"),
@@ -253,11 +256,17 @@ def make_parser():
     parser.add_argument("--shmem-ip-port", default=None)
     parser.add_argument("--shmem-port", type=int, default=None)
     parser.add_argument(
-        "--num-tokens", nargs="+", action=MatrixValues, type=int, default=16,
+        "--num-tokens",
+        nargs="+",
+        action=MatrixValues,
+        type=int,
+        default=16,
         help="Actual B values, identical on all ranks; reuse one Buffer for the whole list by default",
     )
     parser.add_argument(
-        "--num-max-tokens-per-rank", type=int, default=512,
+        "--num-max-tokens-per-rank",
+        type=int,
+        default=512,
         help="M, default 512; all B values must fit the shared Buffer capacity",
     )
     parser.add_argument("--hidden", nargs="+", action=MatrixValues, type=int, default=7168)
@@ -302,6 +311,30 @@ def make_parser():
     )
     parser.add_argument("--skip-check", action="store_true")
     parser.add_argument("--skip-perf-test", action="store_true")
+    parser.add_argument(
+        "--sanitizer",
+        choices=("memcheck", "racecheck", "initcheck", "synccheck"),
+        help="Run an independent msSanitizer wrapper per torchrun rank; correctness only",
+    )
+    parser.add_argument("--sanitizer-log-dir", help="Directory for per-rank msSanitizer logs")
+    parser.add_argument("--sanitizer-kernel", default="dispatch_jit")
+    parser.add_argument(
+        "--sanitizer-cache-size",
+        type=int,
+        default=100,
+        help="msSanitizer recording buffer per block in MB (1-8192)",
+    )
+    parser.add_argument(
+        "--sanitizer-analysis-timeout-secs",
+        type=int,
+        default=300,
+        help="Bound the CPU wait for all ranks to finish each racecheck analysis",
+    )
+    parser.add_argument(
+        "--sanitizer-report-only",
+        action="store_true",
+        help="Collect all diagnostics for manual classification; does not certify a clean sanitizer result",
+    )
     parser.add_argument("--test-first-only", action="store_true")
     parser.add_argument("--delay-rows", type=int, default=118260)
     parser.add_argument("--delay-cols", type=int, default=30720)
@@ -708,6 +741,17 @@ def validate_args(args, world):
         return max(capacities)
     if args.num_bytes != 8 << 30:
         raise ValueError("LL ST requires --num-bytes 8589934592 (exactly 8 GiB)")
+    if getattr(args, "sanitizer", None):
+        if args.skip_check or not args.dispatch_only or args.clock_align or diagnostic_requested(args):
+            raise ValueError(
+                "Sanitizer requires dispatch-only correctness checks without clock alignment or reference profiling"
+            )
+        if not args.skip_perf_test:
+            raise ValueError("Sanitizer requires --skip-perf-test; instrumented durations are not performance results")
+        if not 1 <= args.sanitizer_analysis_timeout_secs <= 1800:
+            raise ValueError("sanitizer-analysis-timeout-secs must be in [1,1800]")
+        if not 1 <= args.sanitizer_cache_size <= 8192:
+            raise ValueError("sanitizer-cache-size must be in [1,8192]")
     if getattr(args, "smooth", "none") != "none":
         if args.dtype != "bf16" or not args.dispatch_only:
             raise ValueError("Smooth ST requires --dtype bf16 --dispatch-only")
@@ -1096,8 +1140,9 @@ def verify_group4_source_metadata(handle, args, world, rank, routes):
         mask = sum(1 << k for k, is_valid in enumerate(valid) if is_valid)
         weights = [(k + 1) / 32 if valid[k] else 0 for k in range(args.num_topk)]
         for group in range(4):
-            members = [k for k, e in enumerate(selected)
-                       if valid[k] and (e // (args.num_experts // world)) // 4 == group]
+            members = [
+                k for k, e in enumerate(selected) if valid[k] and (e // (args.num_experts // world)) // 4 == group
+            ]
             if group == rank // 4 or len(members) < 2:
                 continue
             for k in members[1:]:
@@ -1121,11 +1166,14 @@ def verify_group4_metadata(handle, args, world, rank, capacity, local, start, ro
     dedup = capacity <= 512 and world == 16 and args.backend == "rdma"
     if hasattr(handle, "num_tokens_per_rank"):
         expert = rank * experts_per_rank + local
-        expected = [[source, token, k]
-                    for source, source_routes in enumerate(routes)
-                    for token, selected in enumerate(source_routes)
-                    for k, selected_expert in enumerate(selected) if selected_expert == expert]
-        actual = handle.destination_index[start:start + len(rows)].cpu()[order].tolist()
+        expected = [
+            [source, token, k]
+            for source, source_routes in enumerate(routes)
+            for token, selected in enumerate(source_routes)
+            for k, selected_expert in enumerate(selected)
+            if selected_expert == expert
+        ]
+        actual = handle.destination_index[start : start + len(rows)].cpu()[order].tolist()
         if sorted(actual) != sorted(expected):
             raise AssertionError("EP16 expert row identity differs from input routes")
         return
@@ -1136,8 +1184,9 @@ def verify_group4_metadata(handle, args, world, rank, capacity, local, start, ro
     for i, (source, token) in enumerate(rows):
         selected = routes[source][token]
         k = selected.index(expert)
-        members = [j for j, e in enumerate(selected)
-                   if 0 <= e < args.num_experts and (e // experts_per_rank) // 4 == rank // 4]
+        members = [
+            j for j, e in enumerate(selected) if 0 <= e < args.num_experts and (e // experts_per_rank) // 4 == rank // 4
+        ]
         reduced = dedup and source // 4 != rank // 4 and len(members) > 1
         expected_type, destination = 1, [source, token, k]
         if reduced:
@@ -1152,8 +1201,11 @@ def verify_group4_metadata(handle, args, world, rank, capacity, local, start, ro
             else:
                 expected_type = 3
                 ordinal = members.index(k)
-                destination = [0, selected[members[0]] // experts_per_rank,
-                               (source * args.num_tokens + token) * args.num_topk + ordinal]
+                destination = [
+                    0,
+                    selected[members[0]] // experts_per_rank,
+                    (source * args.num_tokens + token) * args.num_topk + ordinal,
+                ]
         if types[i] != expected_type or destinations[i] != destination:
             raise AssertionError("Group4 row metadata differs from legacy PUT1")
 
@@ -1214,6 +1266,20 @@ def trace_call(args, label, action, *values, **kwargs):
     enabled = getattr(args, "trace_ops", False)
 
     def report(state):
+        sanitizer_progress = {}
+        if getattr(args, "sanitizer", None) == "racecheck" and label.startswith("dispatch."):
+            rank = getattr(args, "trace_rank", None)
+            if rank is not None:
+                directory = Path(args.sanitizer_log_dir or (Path(args.output_dir) / "sanitizer"))
+                logfile = directory / f"racecheck_rank_{rank:03d}.log"
+                if logfile.exists():
+                    evidence = sanitizer_log_evidence(
+                        logfile.read_text(errors="replace"), "racecheck", args.sanitizer_kernel
+                    )
+                    sanitizer_progress = {
+                        "sanitizer_started_checks": evidence["started_checks"],
+                        "sanitizer_completed_checks": evidence["completed_checks"],
+                    }
         print(
             "[LL ST TRACE] "
             + json.dumps(
@@ -1224,6 +1290,7 @@ def trace_call(args, label, action, *values, **kwargs):
                     "phase": getattr(args, "_case_phase", None),
                     "op": label,
                     "state": state,
+                    **sanitizer_progress,
                 }
             ),
             flush=True,
@@ -2046,6 +2113,7 @@ def graph_clock_alignment(buffer, invoke, args, operation, rank, world, mode, ch
             # Same-stream ordering makes the refreshed table, sentinels and
             # counts visible to the replay without an extra storage flush.
             runtime.stream.synchronize()
+
         profiled = not args.skip_perf_test and replay_id + 1 == replays
         samples = None
         if profiled:
@@ -2396,6 +2464,148 @@ def sample_operation(buffer, invoke, check, args, operation, rank, m, mode, prog
     )
 
 
+def sanitizer_workspace_range(comm_args, rank, world):
+    """Validate the EP16 CommArgs allocation before reporting its true range."""
+    import struct
+
+    if len(comm_args) != 529944 or world != 16 or not 0 <= rank < world:
+        raise ValueError("Scoped memcheck requires the EP16 CommArgs ABI")
+    wire_rank, _, wire_world = struct.unpack_from("<iii", comm_args)
+    capacity = struct.unpack_from("<Q", comm_args, 529888)[0]
+    original = struct.unpack_from("<Q", comm_args, 529904)[0]
+    local = struct.unpack_from("<Q", comm_args, 24 + rank * 8)[0]
+    if (wire_rank, wire_world) != (rank, world) or capacity != 8 << 30:
+        raise ValueError("Scoped memcheck workspace identity differs from the test")
+    # UDMA leaves the RDMA-only address tail zero. peer_buffer_base() adds
+    # rank * 1024 to the symmetric allocation; undo that exact native bias.
+    if not original:
+        original = local - rank * 1024
+    if original <= 0 or local <= 0 or original % 32 or not original <= local < original + capacity:
+        raise ValueError("Scoped memcheck needs the native unbiased workspace address")
+    return original, capacity
+
+
+class SanitizerMemcheckScope:
+    """Scope memcheck ownership to a completed call without moving real memory.
+
+    CANN memcheck retains core ownership across synchronized launches. Report
+    the real workspace before each call, then withdraw it after every rank has
+    completed. In-call collisions are still checked. Other tools retain their
+    cross-call state.
+    """
+
+    def __init__(self, buffer, args, rank, world):
+        import ctypes
+        from deep_ep._native import require_native
+        from deep_ep._runtime import runtime_of
+
+        self.args, self.rank = args, rank
+        self.pointer, self.size = sanitizer_workspace_range(
+            require_native("scoped memcheck").low_latency_comm_args(runtime_of(buffer).native), rank, world
+        )
+        self.hooks = ctypes.CDLL(None)
+        self.allocate = self.hooks.__getattr__("__sanitizer_report_malloc")
+        self.allocate.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+        self.allocate.restype = None
+        self.release = self.hooks.__getattr__("__sanitizer_report_free")
+        self.release.argtypes = [ctypes.c_void_p]
+        self.release.restype = None
+        self.records = []
+        self.path = Path(args.run_directory) / f"memcheck_scopes_rank_{rank:03d}.json"
+
+    def invoke(self, operation):
+        completion_boundary(self.args)
+        self.allocate(self.pointer, self.size)
+        record = dict(call=len(self.records), pointer=self.pointer, bytes=self.size, status="running")
+        self.records.append(record)
+        self.path.write_text(json.dumps(self.records, indent=2) + "\n")
+        result = operation()
+        result[-1].current_stream_wait()
+        completion_boundary(self.args)
+        self.release(self.pointer)
+        record.update(status="completed")
+        self.path.write_text(json.dumps(self.records, indent=2) + "\n")
+        return result
+
+
+class SanitizerRacecheckScope:
+    """Finish host analysis on every rank before reusing the same LL banks."""
+
+    def __init__(self, args, rank):
+        self.args, self.rank = args, rank
+        self.control = args.sanitizer_control_group
+        directory = Path(args.sanitizer_log_dir or (Path(args.output_dir) / "sanitizer"))
+        self.logfile = directory / f"racecheck_rank_{rank:03d}.log"
+        console = os.environ.get("DEEPEP_ST_SANITIZER_CONSOLE_FILE")
+        self.consolefile = Path(console) if console else None
+        evidence = self.read_progress()
+        self.expected = evidence["started_checks"]
+        if self.expected != evidence["completed_checks"] or evidence["record_errors"]:
+            raise RuntimeError(f"Previous racecheck analysis is incomplete: {self.logfile}")
+
+    def read_progress(self):
+        text = self.logfile.read_text(errors="replace") if self.logfile.exists() else ""
+        console = (
+            self.consolefile.read_text(errors="replace")
+            if self.consolefile is not None and self.consolefile.exists()
+            else ""
+        )
+        return sanitizer_log_evidence(text, "racecheck", self.args.sanitizer_kernel, console)
+
+    def wait_analysis(self):
+        started, last_report = time.monotonic(), None
+        while True:
+            evidence = self.read_progress()
+            local = {
+                "started": evidence["started_checks"],
+                "completed": evidence["completed_checks"],
+                "record_errors": evidence["record_errors"],
+                "expired": time.monotonic() - started >= self.args.sanitizer_analysis_timeout_secs,
+            }
+            peers = self.control.all_gather(local, f"racecheck.analysis.{self.expected}")
+            pending = [
+                rank
+                for rank, peer in enumerate(peers)
+                if peer["started"] != self.expected or peer["completed"] != self.expected
+            ]
+            now = time.monotonic()
+            if last_report is None or now - last_report >= 30 or not pending:
+                print(
+                    "[LL ST SANITIZER] "
+                    + json.dumps(
+                        dict(
+                            rank=self.rank,
+                            expected_checks=self.expected,
+                            elapsed_secs=round(now - started, 3),
+                            pending_ranks=pending,
+                            peers=peers,
+                        )
+                    ),
+                    flush=True,
+                )
+                last_report = now
+            if any(
+                peer["record_errors"] or peer["started"] > self.expected or peer["completed"] > peer["started"]
+                for peer in peers
+            ):
+                raise RuntimeError(f"Racecheck records are unreliable: {peers}")
+            if not pending:
+                return
+            if any(peer["expired"] for peer in peers):
+                raise TimeoutError(f"Racecheck analysis did not finish; pending ranks={pending}, peers={peers}")
+            time.sleep(1)
+
+    def invoke(self, operation):
+        import torch
+
+        self.expected += 1
+        result = operation()
+        result[-1].current_stream_wait()
+        trace_call(self.args, "dispatch.analysis.synchronize", torch.npu.synchronize)
+        self.wait_analysis()
+        return result
+
+
 def run_case(buffer, args, rank, world, m, mode):
     import torch
 
@@ -2424,7 +2634,7 @@ def run_case(buffer, args, rank, world, m, mode):
         else smooth_table(args.num_experts, args.hidden, args.smooth).npu()
     )
 
-    def dispatch():
+    def dispatch_impl():
         return buffer.dispatch(
             x,
             topk_idx=indices,
@@ -2438,6 +2648,22 @@ def run_case(buffer, args, rank, world, m, mode):
             num_qps=args.num_qps,
             **({} if smooth is None else {"smooth": smooth}),
         )
+
+    memcheck_scope = (
+        SanitizerMemcheckScope(buffer, args, rank, world)
+        if getattr(args, "sanitizer", None) == "memcheck" and os.environ.get("DEEPEP_ST_SANITIZER_ACTIVE") == "memcheck"
+        else None
+    )
+    racecheck_scope = (
+        SanitizerRacecheckScope(args, rank)
+        if getattr(args, "sanitizer", None) == "racecheck"
+        and os.environ.get("DEEPEP_ST_SANITIZER_ACTIVE") == "racecheck"
+        else None
+    )
+
+    def dispatch():
+        scope = memcheck_scope or racecheck_scope
+        return dispatch_impl() if scope is None else scope.invoke(dispatch_impl)
 
     mapped = {line.split()[-1] for line in Path("/proc/self/maps").read_text().splitlines() if len(line.split()) >= 6}
     classes = [
@@ -2500,7 +2726,7 @@ def run_case(buffer, args, rank, world, m, mode):
         # then restore the declared coefficients before warmup and sampling.
         declared_smooth = smooth
         smooth = torch.zeros_like(declared_smooth)
-        zero_recv, _, _, zero_handle, zero_event = dispatch()
+        zero_recv, _, _, zero_handle, zero_event = trace_call(args, "dispatch.zero.invoke", dispatch)
         zero_event.current_stream_wait()
         trace_call(args, "dispatch.zero.synchronize", torch.npu.synchronize)
 
@@ -2520,7 +2746,7 @@ def run_case(buffer, args, rank, world, m, mode):
 
         agree_check(check_smooth_zero, args, rank)
         smooth = declared_smooth
-        recv, recv_idx, recv_weights, handle, event = dispatch()
+        recv, recv_idx, recv_weights, handle, event = trace_call(args, "dispatch.restore.invoke", dispatch)
         event.current_stream_wait()
         trace_call(args, "dispatch.restore.synchronize", torch.npu.synchronize)
         agree_check(lambda: verify_dispatch(recv, handle, entries, args, world, m), args, rank)
@@ -2664,6 +2890,25 @@ def run_case(buffer, args, rank, world, m, mode):
     return result
 
 
+def import_test_package(directory=None):
+    if directory is None:
+        helpers = runpy.run_path(str(Path(__file__).with_name("test_dispatch.py")))
+        return helpers["_import_installed_deep_ep"]()
+    from importlib.machinery import PathFinder
+    import importlib
+
+    root = Path(directory).resolve()
+    spec = PathFinder.find_spec("deep_ep", [str(root)])
+    expected = root / "deep_ep/__init__.py"
+    if spec is None or spec.origin is None or Path(spec.origin).resolve() != expected:
+        raise RuntimeError(f"No unpacked deep_ep wheel in {root}")
+    sys.path.insert(0, str(root))
+    package = importlib.import_module("deep_ep")
+    if Path(package.__file__).resolve() != expected:
+        raise RuntimeError(f"deep_ep was loaded from {package.__file__}; expected {expected}")
+    return package
+
+
 def worker(local_rank, args):
     import torch
     import torch.distributed as dist
@@ -2676,13 +2921,16 @@ def worker(local_rank, args):
     cases = list(matrix_cases(args))
     torch.npu.set_device(local_rank)
     torch.set_num_threads(1)
-    helpers = runpy.run_path(str(Path(__file__).with_name("test_dispatch.py")))
-    deep_ep = helpers["_import_installed_deep_ep"]()
+    deep_ep = import_test_package(args.deep_ep_package_dir)
+    if getattr(args, "sanitizer", None):
+        require_sanitizer_sdk(deep_ep)
     if rank == 0:
         print(f"[LL ST] Python: {sys.executable}; installed package: {deep_ep.__file__}", flush=True)
     from deep_ep._native import require_native
 
     native = require_native("LL ST")
+    if args.deep_ep_package_dir and Path(native.__file__).resolve().parent != Path(deep_ep.__file__).resolve().parent:
+        raise RuntimeError("Native extension is outside the explicitly selected wheel")
     if not callable(getattr(native, "dispatch_low_latency", None)):
         raise RuntimeError("Installed wheel has no LL native entry; rebuild and install the migrated package")
     if args.clock_align and getattr(args, "clock_align_mode", "stream") == "graph":
@@ -2716,6 +2964,16 @@ def worker(local_rank, args):
             world_size=world,
             timeout=timedelta(seconds=args.num_cpu_timeout_secs),
         )
+    sanitizer_control = None
+    if args.sanitizer == "racecheck" and os.environ.get("DEEPEP_ST_SANITIZER_ACTIVE") == "racecheck":
+        if control is not None:
+            sanitizer_control = control
+        else:
+            from deep_ep._store import StoreGroup
+
+            sanitizer_control = StoreGroup.from_env(timeout=args.num_cpu_timeout_secs, namespace="racecheck-analysis")
+        for case in cases:
+            case.sanitizer_control_group = sanitizer_control
     buffer = None
     failed = False
     try:
@@ -2820,8 +3078,7 @@ def worker(local_rank, args):
             buffer = create_buffer(args)
             if rank == 0:
                 print(
-                    f"[LL ST] sharing one ElasticBuffer across {len(cases)} cases, "
-                    f"M={validate_args(args, world)}",
+                    f"[LL ST] sharing one ElasticBuffer across {len(cases)} cases, M={validate_args(args, world)}",
                     flush=True,
                 )
         with torch.no_grad():
@@ -2877,7 +3134,11 @@ def worker(local_rank, args):
                 "world_size": world,
                 "case_count": len(cases),
                 "result_count": len(results),
-                "config": {key: value for key, value in vars(args).items() if key != "control_group"},
+                "config": {
+                    key: value
+                    for key, value in vars(args).items()
+                    if key not in ("control_group", "sanitizer_control_group")
+                },
                 "package": deep_ep.__file__,
                 "measurement": "torch_npu profiler kernel tasks; per-rank statistics and slowest rank mean",
                 "alignment": (
@@ -2912,6 +3173,8 @@ def worker(local_rank, args):
             try:
                 if buffer is not None:
                     buffer.destroy()
+                if sanitizer_control is not None and sanitizer_control is not control:
+                    sanitizer_control.close()
                 if control is not None:
                     control.close()
             except Exception as error:
@@ -2939,7 +3202,230 @@ def configure_endpoints(args, environ):
     environ.update(MASTER_ADDR=address, MASTER_PORT=str(port), DEEPEP_SHMEM_ENDPOINT=endpoint)
 
 
+def sanitizer_log_evidence(text, tool, kernel, console_text=""):
+    """Require completed target checks and reject warnings even after a clean summary."""
+    lines = text.splitlines()
+    kernel_pattern = re.compile(r"\b" + re.escape(kernel) + r"\b")
+    selected = [line for line in lines if kernel_pattern.search(line)]
+    starts = [line for line in selected if f"Start {tool} sanitizer on kernel " in line]
+    finishes = [line for line in selected if "Sanitizer finished on kernel " in line]
+    clean = [line for line in finishes if "No error detected." in line]
+    # The tool mirrors some log entries to stdout, but emits cache-loss warnings
+    # only there. Merge diagnostics, counting target launches only from the log.
+    lines = list(dict.fromkeys([*lines, *console_text.splitlines()]))
+    injection_error = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]\s+\[\d+\]\s+\[[^\]]+:\d+\]\s+\[ERROR\]")
+    diagnostics = [
+        line
+        for line in lines
+        if line.startswith(("====== ERROR:", "====== WARNING:"))
+        or injection_error.match(line)
+        or re.search(
+            r"\[mssanitizer\].*(?:ERROR:|\[error\]|See all detected errors above|"
+            r"Parse record failed|exceed the max record buffer size|records? undetected)",
+            line,
+            re.IGNORECASE,
+        )
+        or (
+            "[mssanitizer]" in line
+            and kernel_pattern.search(line)
+            and any(marker in line for marker in ("No active sanitizer tool", "not supported", "ignored"))
+        )
+    ]
+    record_errors = [
+        line
+        for line in lines
+        if injection_error.match(line)
+        or (
+            "[mssanitizer]" in line
+            and re.search(
+                r"Parse record failed|Unknown RecordType|exceed the max record buffer size|"
+                r"records? (?:were |was )?discarded|records? undetected|"
+                r"detection result (?:may(?:be| be)|is) unreliable",
+                line,
+                re.IGNORECASE,
+            )
+        )
+    ]
+    covered = bool(starts) and len(starts) == len(finishes) and not record_errors
+    status = (
+        "clean"
+        if covered and len(clean) == len(finishes) and not diagnostics
+        else "error"
+        if diagnostics or (finishes and len(clean) != len(finishes))
+        else "coverage_missing"
+    )
+    return dict(
+        coverage="confirmed" if covered else "missing",
+        diagnostics_status=status,
+        started_checks=len(starts),
+        completed_checks=len(finishes),
+        clean_checks=len(clean),
+        diagnostics=diagnostics,
+        record_errors=record_errors,
+    )
+
+
+def run_sanitizer(command, environment, consolefile):
+    """Persist each rank's console before forwarding it to the launcher."""
+    with (
+        consolefile.open("w", encoding="utf-8", buffering=1) as console,
+        subprocess.Popen(
+            command,
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        ) as process,
+    ):
+        for line in process.stdout:
+            console.write(line)
+            console.flush()
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        return process.wait()
+
+
+def require_sanitizer_sdk(package):
+    path = Path(package.__file__).with_name("_build_info.json")
+    try:
+        info = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        raise RuntimeError("Sanitizer requires a verified wheel with a Sanitizer SHMEM SDK") from error
+    shmem = info.get("shmem", {}) if isinstance(info, dict) else {}
+    build = shmem.get("build", {}) if isinstance(shmem, dict) else {}
+    if not isinstance(build, dict) or build.get("sanitizer") is not True:
+        raise RuntimeError("Sanitizer requires a wheel built with a Sanitizer SHMEM SDK")
+    return info
+
+
+def sanitizer_expected_checks(args):
+    checks = 0
+    for case in matrix_cases(args):
+        repeats = case.correctness_repeats
+        if repeats < 1:
+            raise ValueError("Sanitizer requires positive correctness-repeats")
+        checks += repeats + int(repeats > 1) + (2 if case.smooth != "none" else 0)
+    return checks
+
+
+def check_sanitizer_count(metadata, expected):
+    metadata["expected_checks"] = expected
+    if metadata.get("started_checks") != expected or metadata.get("completed_checks") != expected:
+        metadata["coverage"] = "missing"
+
+
+def launch_sanitizer(args, argv):
+    """Launch a fresh instrumented worker; tool exit zero alone cannot certify it."""
+    executable = shutil.which("mssanitizer")
+    if executable is None:
+        raise RuntimeError("mssanitizer is not on PATH; source the CANN environment")
+    if "LOCAL_RANK" not in os.environ:
+        raise ValueError("Use torchrun for --sanitizer so each rank has an independent wrapper and log")
+    directory = Path(args.sanitizer_log_dir or (Path(args.output_dir) / "sanitizer")).resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    rank = int(os.environ["RANK"])
+    logfile = directory / f"{args.sanitizer}_rank_{rank:03d}.log"
+    consolefile = directory / f"{args.sanitizer}_rank_{rank:03d}.console.log"
+    success_file = directory / f"worker_{rank:03d}_{args.sanitizer}.completed.json"
+    for path in (logfile, consolefile, success_file):
+        if path.exists():
+            raise FileExistsError(path)
+    command = [
+        executable,
+        "--tool",
+        args.sanitizer,
+        "--kernel-name",
+        args.sanitizer_kernel,
+        "--log-file",
+        str(logfile),
+        "--log-level",
+        "info",
+        "--cache-size",
+        str(args.sanitizer_cache_size),
+        "--",
+        sys.executable,
+        str(Path(__file__).resolve()),
+        *argv,
+    ]
+    environment = dict(
+        os.environ,
+        PYTORCH_NO_NPU_MEMORY_CACHING="1",
+        DEEPEP_JIT_SANITIZER="1",
+        DEEPEP_ST_SANITIZER_ACTIVE=args.sanitizer,
+        DEEPEP_ST_SANITIZER_SUCCESS_FILE=str(success_file),
+        DEEPEP_ST_SANITIZER_CONSOLE_FILE=str(consolefile),
+    )
+    metadata = dict(
+        rank=rank,
+        command=command,
+        status="running",
+        allocator_environment={"PYTORCH_NO_NPU_MEMORY_CACHING": "1"},
+        sanitizer_cache_size_mb=args.sanitizer_cache_size,
+        console_file=str(consolefile),
+        test_script_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+    )
+    tool_root = Path(executable).resolve().parent.parent
+    tool_files = [
+        Path(executable).resolve(),
+        tool_root / "bin/mssanitizer.bin",
+        *sorted((tool_root / "lib64").glob("*.so*")),
+    ]
+    metadata["tool_identity"] = {
+        "root": str(tool_root),
+        "files_sha256": {
+            str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in tool_files if path.is_file()
+        },
+    }
+    static_root = os.environ.get("DEEPEP_EP16_STATIC_TEST_ROOT")
+    if static_root:
+        kernel_dir = Path(static_root) / f"h{args.hidden}-e{args.num_experts}-m{args.num_max_tokens_per_rank}"
+        metadata["static_kernel"] = {
+            "directory": str(kernel_dir),
+            "files_sha256": {
+                name: hashlib.sha256((kernel_dir / name).read_bytes()).hexdigest()
+                for name in ("kernel.o", "kernel.asc", "meta.json", "kernel.json")
+            },
+        }
+    expected_checks = sanitizer_expected_checks(args)
+    evidence = directory / f"{args.sanitizer}_rank_{rank:03d}.json"
+    evidence.write_text(json.dumps(metadata, indent=2) + "\n")
+    returncode = run_sanitizer(command, environment, consolefile)
+    metadata.update(
+        returncode=returncode,
+        status="finished",
+        log_exists=logfile.exists(),
+        console_sha256=hashlib.sha256(consolefile.read_bytes()).hexdigest(),
+    )
+    worker_success = json.loads(success_file.read_text()) if success_file.exists() else None
+    metadata["worker_success"] = worker_success
+    if logfile.exists():
+        metadata.update(
+            sanitizer_log_evidence(
+                logfile.read_text(errors="replace"),
+                args.sanitizer,
+                args.sanitizer_kernel,
+                consolefile.read_text(errors="replace"),
+            )
+        )
+    check_sanitizer_count(metadata, expected_checks)
+    evidence.write_text(json.dumps(metadata, indent=2) + "\n")
+    if returncode:
+        raise SystemExit(returncode)
+    if not logfile.exists() or not logfile.stat().st_size:
+        raise RuntimeError(f"msSanitizer produced no diagnostics: {logfile}")
+    if metadata["coverage"] != "confirmed":
+        raise RuntimeError(f"msSanitizer did not complete target checks: {logfile}")
+    if metadata["diagnostics_status"] != "clean" and not args.sanitizer_report_only:
+        raise RuntimeError(f"msSanitizer {metadata['diagnostics_status']} for {args.sanitizer_kernel}: {logfile}")
+    if worker_success != {"rank": rank, "status": "passed"}:
+        raise RuntimeError(f"msSanitizer worker did not finish successfully: {success_file}")
+
+
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
     args = parse_args(argv)
     world, _, local = launch_config(args, os.environ)
     validate_args(args, world)
@@ -2979,6 +3465,8 @@ def main(argv=None):
             )
         )
         return
+    if args.sanitizer and os.environ.get("DEEPEP_ST_SANITIZER_ACTIVE") != args.sanitizer:
+        return launch_sanitizer(args, argv)
     configure_endpoints(args, os.environ)
     if local is not None:
         worker(local, args)
@@ -2986,6 +3474,14 @@ def main(argv=None):
         import torch.multiprocessing as mp
 
         mp.spawn(worker, args=(args,), nprocs=args.num_processes, join=True)
+    if args.sanitizer and os.environ.get("DEEPEP_ST_SANITIZER_ACTIVE") == args.sanitizer:
+        import gc
+
+        gc.collect()
+        success_file = Path(os.environ["DEEPEP_ST_SANITIZER_SUCCESS_FILE"])
+        with success_file.open("x") as stream:
+            json.dump({"rank": int(os.environ["RANK"]), "status": "passed"}, stream)
+            stream.write("\n")
 
 
 if __name__ == "__main__":

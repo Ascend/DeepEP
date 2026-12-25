@@ -87,7 +87,9 @@ def seed_cmake_cache(source, processor, mode_info):
     (build / "CMakeCache.txt").write_text("\n".join(entries) + "\n", encoding="utf-8")
 
 
-def prepare(root=ROOT, *, rebuild=False, if_needed=False, allow_local_changes=False, rdma_backend="HNS_1825"):
+def prepare(
+    root=ROOT, *, rebuild=False, if_needed=False, allow_local_changes=False, rdma_backend="HNS_1825", sanitizer=False
+):
     if rdma_backend not in {"NONE", "XSCALE", "HNS_1825"}:
         raise ValueError("rdma_backend must be NONE, XSCALE or HNS_1825")
     # New HNS1825 firmware requires PI-on-chip. Make this reproducible, including
@@ -146,6 +148,7 @@ def prepare(root=ROOT, *, rebuild=False, if_needed=False, allow_local_changes=Fa
             "source_patches": patches,
             "rdma_backend": rdma_backend,
             **mode_info,
+            **({"sanitizer": True} if sanitizer else {}),
         }
         # SDKs recorded before the RoCE option are MTE-only builds.
         recorded_build = dict(identity.get("build", {}))
@@ -204,6 +207,8 @@ def prepare(root=ROOT, *, rebuild=False, if_needed=False, allow_local_changes=Fa
         command = ["bash", "-e", "scripts/build.sh", "-soc_type", lock["target"]]
         if rdma_backend != "NONE":
             command.extend(["-enable_rdma", "-rdma_backend", rdma_backend])
+        if sanitizer:
+            command.append("-mssanitizer")
         subprocess.run(
             command,
             cwd=source,
@@ -228,6 +233,7 @@ def prepare(root=ROOT, *, rebuild=False, if_needed=False, allow_local_changes=Fa
             "source_patches": patches,
             "rdma_backend": rdma_backend,
             **mode_info,
+            **({"sanitizer": True} if sanitizer else {}),
         },
     )
     print(f"[SHMEM] SDK identity: {manifest}", flush=True)
@@ -239,6 +245,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rebuild", action="store_true", help="Regenerate this submodule's build/install artifacts")
     parser.add_argument("--if-needed", action="store_true", help="Reuse a verified SDK from this CANN build")
+    parser.add_argument("--sanitizer", action="store_true", help="Build SHMEM memory and queue registration hooks")
     parser.add_argument(
         "--rdma-backend",
         choices=("NONE", "XSCALE", "HNS_1825"),
@@ -256,4 +263,5 @@ if __name__ == "__main__":
         if_needed=args.if_needed,
         allow_local_changes=args.allow_local_changes,
         rdma_backend=args.rdma_backend,
+        sanitizer=args.sanitizer,
     )

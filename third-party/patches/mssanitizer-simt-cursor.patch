@@ -1,0 +1,44 @@
+diff --git a/csrc/plugin/shadow_memory_online.h b/csrc/plugin/shadow_memory_online.h
+--- a/csrc/plugin/shadow_memory_online.h
++++ b/csrc/plugin/shadow_memory_online.h
+@@ -459,11 +459,12 @@
+         uint64_t l0TblNum = (ONLINE_GLOBAL_MEM_MASK + ONLINE_LOCAL_MEM_MASK - 1U) / ONLINE_LOCAL_MEM_MASK;
+         uint64_t l1TblNum = (ONLINE_LOCAL_MEM_MASK + ONLINE_ONE_SM_STAND_FOR_BYTE - 1U) / ONLINE_ONE_SM_STAND_FOR_BYTE;
+         __gm__ uint64_t *l0TblPtr = reinterpret_cast<__gm__ uint64_t *>(heapAddr_ + sizeof(ShadowMemoryHeapHead));
++        uint64_t entryUseSize = simdBlockHead_->blockInfo.simtEntryUseSize;
+         auto memInfoSimtEntryHead = reinterpret_cast<__gm__ SimtEntryBlockHead*>(memInfoSimtEntry_ +
+-            simdBlockHead_->blockInfo.simtEntryUseSize);
++            entryUseSize);
+         auto gmEntryRecord = reinterpret_cast<__gm__ SimtEntryRecord*>(memInfoSimtEntryHead + 1);
+         SimtEntryBlockHead entryHead{};
+-        simdBlockHead_->blockInfo.simtEntryUseSize += sizeof(SimtEntryBlockHead);
++        entryUseSize += sizeof(SimtEntryBlockHead);
+         uint8_t l1OneBits = CountOneBits(ONLINE_LOCAL_MEM_MASK);
+         uint8_t l2OneBits = CountOneBits(ONLINE_ONE_SM_STAND_FOR_BYTE - 1);
+         for (size_t l0Idx = 0; l0Idx < l0TblNum; ++l0Idx) {
+@@ -477,7 +478,7 @@
+                 for (size_t l2Idx = 0; l2Idx < ONLINE_ONE_SM_STAND_FOR_BYTE; ++l2Idx) {
+                     uint64_t l2Val = l2TblPtr[l2Idx];
+                     if (!MemoryByteStatusParser<ByteStatus_t>::StatusIsValid(l2Val)) continue;
+-                    if (simdBlockHead_->blockInfo.simtEntryUseSize + sizeof(SimtEntryRecord) <=
++                    if (entryUseSize + sizeof(SimtEntryRecord) <=
+                         globalHead_->offsetInfo.simtEntryInfo.size) {
+                         SimtEntryRecord entryRecord{};
+                         entryRecord.addr = (l0Idx << l1OneBits) | (l1Idx << l2OneBits) | l2Idx;
+@@ -493,7 +494,7 @@
+                             CopyRecordToGm(gmEntryRecord + entryHead.recordWriteCount, &entryRecord);
+                             entryHead.recordWriteCount++;
+                             entryHead.recordCount++;
+-                            simdBlockHead_->blockInfo.simtEntryUseSize += sizeof(SimtEntryRecord);
++                            entryUseSize += sizeof(SimtEntryRecord);
+                         }
+                     } else {
+                         entryHead.exceedSize += sizeof(SimtEntryRecord);
+@@ -505,6 +506,7 @@
+                 }
+             }
+         }
++        simdBlockHead_->blockInfo.simtEntryUseSize = entryUseSize;
+         memInfoSimtEntryHead->recordCount = entryHead.recordCount;
+         memInfoSimtEntryHead->recordWriteCount = entryHead.recordWriteCount;
+         memInfoSimtEntryHead->mainScalarPc = GetSimtCallPc();

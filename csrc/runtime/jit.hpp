@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -36,7 +37,19 @@ inline void init_jit(const std::string& root_path)
     };
     const deep_jit::Config config(root, "EP", "", include_dirs, {"deep_ep/", "ubx/kernels/"});
     jit = deep_jit::LazyInit<deep_jit::Runtime<deep_jit::Ascend>>([config] {
-        return std::make_shared<deep_jit::Runtime<deep_jit::Ascend>>(config);
+        auto runtime = std::make_shared<deep_jit::Runtime<deep_jit::Ascend>>(config);
+        if (const char* sanitizer = std::getenv("DEEPEP_JIT_SANITIZER");
+            sanitizer != nullptr && std::string(sanitizer) == "1") {
+            // Include both flags in DeepJIT's cache key. The relocations keep
+            // PC-relative constants valid when msSanitizer instruments the ELF.
+            runtime->default_compiler_options.debug_info = true;
+            const auto report_include =
+                runtime->backend.toolkit.bisheng.parent_path().parent_path() / "tools/mssanitizer/include";
+            runtime->default_compiler_options.extra_bisheng_flags.emplace_back("-I" + report_include.string());
+            runtime->default_compiler_options.extra_bisheng_flags.emplace_back("--cce-enable-sanitizer");
+            runtime->default_compiler_options.extra_linker_flags.emplace_back("--emit-relocs");
+        }
+        return runtime;
     });
 }
 
