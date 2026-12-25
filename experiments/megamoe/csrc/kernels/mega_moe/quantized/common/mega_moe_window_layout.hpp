@@ -12,9 +12,13 @@ namespace MegaMoePanel {
 struct Window {
     static constexpr uint32_t Rows = 1024;
     // Fixed storage bounds. The number of ranks and the expert pitch come
-    // from the plan; output assignment still uses both AIVs on 32 cores.
+    // from the plan; output assignment still uses both AIVs per core.
     static constexpr uint32_t Peers = 64;
-    static constexpr uint32_t MatrixCores = 32;
+    #ifndef DEEPEP_PANEL_CORES
+#define DEEPEP_PANEL_CORES 32
+#endif
+    static constexpr uint32_t MatrixCores = DEEPEP_PANEL_CORES;
+    static_assert(MatrixCores == 28 || MatrixCores == 32);
     static constexpr uint32_t VectorCores = 2 * MatrixCores;
     static constexpr uint32_t MaxExperts = 1024;
     static constexpr uint32_t MaxLocal = 128;

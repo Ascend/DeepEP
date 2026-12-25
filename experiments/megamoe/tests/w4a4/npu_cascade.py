@@ -286,7 +286,7 @@ def forward(view, mode, batch, weights, clamp, *, preflight=True, counter=None, 
     backend = view.last_launched_backend
     ll = view.last_launched_ll
     rows = int(view.ctp_rows) if ll else 0
-    expected = batch.ctp_rows if ll else 0
+    expected = batch.ctp_rows if ll and view.flash_schedule["ctp_planes"] else 0
     correct_path = backend in ("mte_optimized", "mte_legacy") or (mode == "a8w4" and backend == "urma")
     if ll:
         correct_path = mode != "a8w8" and backend == "mte_optimized"

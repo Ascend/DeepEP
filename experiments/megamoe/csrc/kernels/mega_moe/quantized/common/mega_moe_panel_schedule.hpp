@@ -155,7 +155,7 @@ struct Flow {
     static_assert(BookOffset + BookPanels * 1024U <= (512U << 10));
     __aicore__ inline bool booked(uint32_t block) const
     {
-        return !Packed && a.bs * routesN() > 3U * 256U * locals() && block < BookPanels;
+        return Window::MatrixCores == 32 && !Packed && a.bs * routesN() > 3U * 256U * locals() && block < BookPanels;
     }
     __aicore__ inline __gm__ uint32_t* returnTag(uint32_t block, uint32_t row) const
     {
@@ -234,7 +234,7 @@ struct Schedule {
         const uint32_t u = f.upCols() / 2U, d = f.downCols() / 2U;
         const uint32_t sharedUp = u * groups;
         for (;;) {
-            uint32_t base, count, origin, step = 16;
+            uint32_t base, count, origin, step = Window::MatrixCores / 2U;
             bool shared, first;
             if (head < sharedUp) {
                 shared = first = true;
@@ -286,12 +286,13 @@ struct Schedule {
                     return false;
                 }
             }
-            const uint32_t lane = (f.core - origin) & 15U;
+            constexpr uint32_t halfCores = Window::MatrixCores / 2U;
+            const uint32_t lane = (f.core + halfCores - origin % halfCores) % halfCores;
             const uint32_t i = lane + base;
             if (lane >= step || i >= count) continue;
             const uint32_t width = first ? u : d;
             const uint32_t m = i / width;
-            const uint32_t n = (f.core >> 4) * width + i % width;
+            const uint32_t n = (f.core / halfCores) * width + i % width;
             if (shared) {
                 const uint32_t left = f.a.bs - m * 256U;
                 out = {m, n, 0, left < 256U ? left : 256U, true, first, !m, m + 1U == groups};

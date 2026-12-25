@@ -525,7 +525,7 @@ class SymmBuffer:
             # incompatible with LL until the window is rebound.
 
     def _bind_window(self, *, other=None):
-        """Publish the LL view only after every rank can use both planes."""
+        """Publish the LL view only after every rank agrees on the transport."""
         if not self._use_ll:
             return
         import torch
@@ -544,14 +544,24 @@ class SymmBuffer:
             collective_check(self.group, f"LL {name}", error, (name, *signature))
             return result
 
+        def gather(value, label):
+            if isinstance(self.group, StoreGroup):
+                return self.group.all_gather(value, label)
+            records = [None] * self.group.size()
+            dist.all_gather_object(records, value, group=self.group)
+            return records
+
+        def communicator():
+            pg = _matching_hccl(dist, self.group)
+            if pg is None:
+                raise RuntimeError("Multi-host LL needs an HCCL group with matching rank order and size")
+            name = pg._get_backend(torch.device("npu")).get_hccl_comm_name(pg.rank())
+            if not name:
+                raise RuntimeError("Missing HCCL communicator name")
+            return name
+
         def register():
             nonlocal lane
-            comm_name = ""
-            if self.group.size() > 8:
-                pg = _matching_hccl(dist, self.group)
-                if pg is None:
-                    raise RuntimeError("Multi-host LL needs an HCCL group with matching rank order and size")
-                comm_name = pg._get_backend(torch.device("npu")).get_hccl_comm_name(pg.rank())
             raw = require_native("MegaMoE").megamoe_workspace_address(self._runtime.native)
             lane = _extension()._WaveWindow(
                 raw + self._ll_heap_offset, self._mte_symm_bytes, packed, comm_name, self.hidden, self.num_topk
@@ -561,11 +571,7 @@ class SymmBuffer:
         def post():
             # StoreGroup accepts JSON control data only. No peer SHMEM read
             # or device barrier is needed to exchange EIDs and listen ports.
-            if isinstance(self.group, StoreGroup):
-                records = self.group.all_gather(target, "LL endpoints")
-            else:
-                records = [None] * self.group.size()
-                dist.all_gather_object(records, target, group=self.group)
+            records = gather(target, "LL endpoints")
             lane.post(bytes.fromhex("".join(records)), other)
 
         def finish():
@@ -576,6 +582,13 @@ class SymmBuffer:
 
         try:
             try:
+                comm_name = ""
+                if self.group.size() > 8:
+                    comm_name = phase("communicator", communicator)
+                    layers = _extension()._ll_direct_layers(comm_name, self.group.rank(), self.group.size())
+                    # Only a common direct layer lets every rank skip CLOS registration.
+                    if set.intersection(*(set(ids) for ids in gather(layers, "LL direct layers"))):
+                        comm_name = ""
                 target = phase("register", register)
             except ValueError as exc:
                 # Registration is still local. All ranks saw the same failure

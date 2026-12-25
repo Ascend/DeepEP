@@ -11,7 +11,7 @@ namespace striped {
 using Lane = MegaMoeUrma::DirectUrmaLane;
 constexpr uint32_t Segment = 512U;
 constexpr uint32_t Marker = 32U;
-constexpr uint32_t Cores = 32U;
+constexpr uint32_t Cores = Window::MatrixCores;
 constexpr uint32_t Workers = 2U * Cores;
 constexpr uint32_t MaxRow = Window::MaxWidth * sizeof(bfloat16_t);
 constexpr uint32_t MaxRoutes = Window::MaxRoutes;
@@ -23,7 +23,7 @@ constexpr uint32_t Panels = Batch + (Burst + 1U) * Lane::kWqeBytes;
 constexpr uint32_t Tags = PanelUbBytes - 256U * sizeof(uint32_t);
 constexpr uint32_t Cache = Window::Ready + 65536U;
 constexpr uint32_t CacheStride = 8192U;
-static_assert(Workers == 64U && MaxRow % Segment == 0);
+static_assert(MaxRow % Segment == 0);
 static_assert(Cache + Cores * CacheStride <= Window::Statistics);
 static_assert(Panels % 32U == 0U && Page * sizeof(Panel) % 32U == 0U);
 static_assert(Panels + Page * sizeof(Panel) <= Tags);
@@ -100,8 +100,8 @@ struct Transmitter {
         // Each plane has one SQ per remote rank. Compact the 3:1 stripes
         // into unique indices on that plane, skipping this host. Unassigned
         // AIVs use symmetric MTE aliases for every row, including remote rows.
-        if (f.a.world <= 8U) return;
-        const uint32_t lane = (f.core + (f.a.rank >> 3U)) & 31U;
+        if (f.a.world <= 8U || f.a.channels == 1U) return;
+        const uint32_t lane = (f.core + (f.a.rank >> 3U)) % Cores;
         const uint32_t plane = uint32_t((lane & 3U) == 3U);
         const uint32_t slot = plane ? (lane >> 2U) : (lane >> 2U) * 3U + (lane & 3U);
         if (slot >= f.a.world - 8U) return;
@@ -310,9 +310,9 @@ struct Sender {
     // barrier with loadTags; a miss never waits for the next panel.
     __aicore__ inline bool acquireShortTail(const Flow& f, uint32_t count, uint32_t lastRows)
     {
-        const uint32_t next = (cursor + Flow::StripeStep) & 31U;
+        const uint32_t next = (cursor + Flow::StripeStep) % striped::Cores;
         const bool single = next < lastRows && next + striped::Cores >= lastRows;
-        const bool valid = single && f.ready(Pulled, block + 1U, lastRows < 32U ? lastRows : 32U);
+        const bool valid = single && f.ready(Pulled, block + 1U, lastRows < striped::Cores ? lastRows : striped::Cores);
         loadTags(f, count);
         if (next >= lastRows) return true;
         if (!valid) return false;
@@ -357,7 +357,7 @@ struct Sender {
                 auto* p = striped::ub<volatile Panel>(striped::Panels) + (block % striped::Page);
                 // Rotate the partial stripe independently of route order.
                 const uint32_t phase = (f.a.rank >> 1) + 2U * (f.a.rank >> 3) + 3U;
-                cursor = (f.core + Flow::StripeStep * block - phase) & 31U;
+                cursor = (f.core + Flow::StripeStep * block + striped::Cores - phase % striped::Cores) % striped::Cores;
                 const uint32_t count = panelRows(p[0]);
                 if (cursor < count) {
                     if (!f.ready(Down, block, f.downCols())) {
@@ -442,7 +442,7 @@ constexpr uint32_t State = 256;
 constexpr uint32_t Fill = 512;
 constexpr uint32_t Start = 4096;
 constexpr uint32_t Samples = 216U << 10;
-constexpr uint32_t MaxTokens = Window::Rows / Workers;
+constexpr uint32_t MaxTokens = (Window::Rows + Workers - 1U) / Workers;
 // Keep per-frame weights live until that frame's vector consumer retires.
 // The remaining space before Start holds one strided ID batch per owner.
 constexpr uint32_t Weights = Fill + Marker;
@@ -771,7 +771,13 @@ __aicore__ inline void reduceRoutes(const Flow& f, Clock<Trace>& clock, uint32_t
             if (!tail->tasks.done && tail->issued(f)) tail->acknowledgeDown(f);
         }
         if (pending & ~shared) {
-            // Four tokens at stride 64 always share a GMM2 panel.
+            // At stride 56 a group of four can cross a 256-row panel boundary.
+            if constexpr (striped::Workers != 64U) {
+                for (uint32_t i = 0; i < n; ++i) {
+                    const uint32_t panel = (first + i * striped::Workers) / 256U;
+                    if (!(shared & (1U << i)) && f.ready(SharedDown, panel, f.downCols())) shared |= 1U << i;
+                }
+            } else
             for (uint32_t i = 0; i < n; i += 4U) {
                 if (!(shared & (1U << i)) && f.ready(SharedDown, i / 4U, f.downCols())) shared |= 15U << i;
             }

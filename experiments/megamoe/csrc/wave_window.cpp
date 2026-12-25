@@ -1,5 +1,6 @@
 // A view owns both of its link planes. No rank-global channel cache here:
 // FP4 and FP8 views may have identical shapes but disjoint registrations.
+#include <algorithm>
 #include <torch/extension.h>
 #include <hccl/hccl_comm.h>
 #include <hccl/hccl_rank_graph.h>
@@ -8,6 +9,46 @@
 
 namespace deepep::megamoe {
 namespace {
+// Only a direct UB memory link on a common non-Clos layer qualifies.
+// SHMEM reachability alone also holds on systems using switched planes.
+std::vector<uint32_t> DirectLayers(const std::string& name, uint32_t rank, uint32_t world)
+{
+    HcclComm comm = nullptr;
+    uint32_t self = 0, size = 0, count = 0;
+    uint32_t* ids = nullptr;
+    if (HcclCommGetHandleWithName(name.c_str(), &comm) != HCCL_SUCCESS || !comm ||
+        HcclGetRankId(comm, &self) != HCCL_SUCCESS || self != rank ||
+        HcclGetRankSize(comm, &size) != HCCL_SUCCESS || size != world ||
+        HcclRankGraphGetLayers(comm, &ids, &count) != HCCL_SUCCESS || !ids || !count)
+        return {};
+
+    const std::vector<uint32_t> layers(ids, ids + count);
+    std::vector<uint32_t> direct;
+    for (auto layer : layers) {
+        CommTopo topology = COMM_TOPO_RESERVED;
+        if (HcclRankGraphGetTopoTypeByLayer(comm, layer, &topology) != HCCL_SUCCESS ||
+            (topology != COMM_TOPO_CUSTOM && topology != COMM_TOPO_1DMESH))
+            continue;
+        bool complete = true;
+        for (uint32_t peer = 0; peer < world; ++peer) {
+            if (peer == rank) continue;
+            CommLink* links = nullptr;
+            uint32_t n = 0;
+            if (HcclRankGraphGetLinks(comm, layer, rank, peer, &links, &n) != HCCL_SUCCESS ||
+                !links || !std::any_of(links, links + n, [](const CommLink& link) {
+                    return link.linkAttr.hop == 1 && link.linkAttr.linkProtocol == COMM_PROTOCOL_UB_MEM &&
+                           link.srcEndpointDesc.protocol == COMM_PROTOCOL_UB_MEM &&
+                           link.dstEndpointDesc.protocol == COMM_PROTOCOL_UB_MEM;
+                })) {
+                complete = false;
+                break;
+            }
+        }
+        if (complete) direct.push_back(layer);
+    }
+    return direct;
+}
+
 // Hcomm owns device registration. HCCL's borrowed rank graph identifies
 // which local EIDs form cross-host CLOS planes and supplies their weights.
 void ResolveClos(const std::string& name, DirectUrmaContext& context)
@@ -105,7 +146,7 @@ public:
                         (context_.world <= 8U || context_.world % 8U == 0U) &&
                         base != 0 && bytes >= Layout::bytes(hidden, topk),
                     "LL requires a complete window and either one host or full eight-rank hosts");
-        context_.use_clos = context_.world > 8U;
+        context_.use_clos = context_.world > 8U && !name.empty();
         DirectUrmaContext::CheckAcl(aclrtMemset(reinterpret_cast<void*>(base), bytes, 0, Layout::Results),
                                     "clear LL directory and completion words");
         // The first invocation can use either result bank. A finite BF16
@@ -218,6 +259,7 @@ public:
 
 void BindWaveWindow(pybind11::module_& mod)
 {
+    mod.def("_ll_direct_layers", &DirectLayers);
     pybind11::class_<WaveWindow>(mod, "_WaveWindow")
         .def(pybind11::init<uint64_t, int64_t, bool, const std::string&, int64_t, int64_t>(),
              pybind11::arg("base"), pybind11::arg("bytes"), pybind11::arg("fp4"), pybind11::arg("name"),

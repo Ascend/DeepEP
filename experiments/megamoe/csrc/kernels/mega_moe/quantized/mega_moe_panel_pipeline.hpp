@@ -204,7 +204,7 @@ __aicore__ inline void retire(const Flow& f, uint32_t sub)
     const uint32_t blocks = panelCount(asc_load_dev(f.total()));
     const Flow previous{f.a, f.core, f.epoch ^ 1U};
     asc_sync_pipe(PIPE_ALL);
-    for (uint32_t i = id; i < 4 * extent + 12; i += 64U) {
+    for (uint32_t i = id; i < 4 * extent + 12; i += Window::VectorCores) {
         const uint32_t shift = i < 12 ? SharedSlots + i : i - 12;
         auto* p = previous.counter(shift);
 #pragma unroll

@@ -494,7 +494,7 @@ def run(args, config, group):
                 import numpy as np
                 hist = np.bincount(ids.ravel(), minlength=model["num_experts"])
                 counts = np.asarray(group.all_gather(hist.tolist(), f"routes BS={bs}")).reshape(world, world, -1)
-                expected = expected_ctp_rows(counts[:, rank, :], rank)
+                expected = expected_ctp_rows(counts[:, rank, :], rank) if buffer.flash_schedule["ctp_planes"] else 0
                 sent = group.all_gather((buffer.ctp_rows, expected), f"CTP rows BS={bs}")
                 for row in reports:
                     row["ctp_rows"], row["expected_ctp_rows"] = sent[row["rank"]]

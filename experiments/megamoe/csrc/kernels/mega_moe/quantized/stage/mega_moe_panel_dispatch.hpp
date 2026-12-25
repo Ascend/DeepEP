@@ -302,7 +302,7 @@ __aicore__ inline void publish(const Flow& f, Clock<Trace>& clock)
     clock.start(Metadata);
     // Leave the first shared G1 consumers available while receivers poll counts.
     const uint32_t shift = Packed && f.sharedN() && a.bs <= 256U ? f.upCols() / 2U : 0U;
-    const uint32_t owner = (f.core + routing::Owners - shift) & (routing::Owners - 1U);
+    const uint32_t owner = (f.core + routing::Owners - shift % routing::Owners) % routing::Owners;
     asc_vf_call<routing::exchange<Short>>(
         dim3(routing::Threads, 1, 1), a.ids, reinterpret_cast<__gm__ uint32_t*>(a.gates), a.peers, a.window,
         f.prefix(0), f.panels(), a.counts, f.total(), a.bs * f.routesN(), a.rank, owner, f.epoch, f.locals(), a.world,

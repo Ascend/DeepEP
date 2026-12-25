@@ -92,7 +92,7 @@ __schedmode__(1) __global__
 }
 
 // Keep profiling and production variants on the same launch ABI.
-template <bool Packed, bool Trace, bool Preweight>
+template <unsigned Cores, bool Packed, bool Trace, bool Preweight>
 void LaunchPanelKernel(uint32_t blocks, uint32_t ub, void* stream,
                              const MegaMoeOptimizedTilingData& t, uint64_t ffts, uint8_t** io);
 
@@ -100,8 +100,13 @@ template <bool Packed, bool Preweight>
 static void LaunchPanel(uint32_t blocks, uint32_t ub, void* stream, const MegaMoeOptimizedTilingData& t,
                              uint64_t ffts, uint8_t** io)
 {
-    if (io[16]) LaunchPanelKernel<Packed, true, Preweight>(blocks, ub, stream, t, ffts, io);
-    else LaunchPanelKernel<Packed, false, Preweight>(blocks, ub, stream, t, ffts, io);
+    if (blocks == 28) {
+        if (io[16]) LaunchPanelKernel<28, Packed, true, Preweight>(blocks, ub, stream, t, ffts, io);
+        else LaunchPanelKernel<28, Packed, false, Preweight>(blocks, ub, stream, t, ffts, io);
+    } else {
+        if (io[16]) LaunchPanelKernel<32, Packed, true, Preweight>(blocks, ub, stream, t, ffts, io);
+        else LaunchPanelKernel<32, Packed, false, Preweight>(blocks, ub, stream, t, ffts, io);
+    }
 }
 
 extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel_do(

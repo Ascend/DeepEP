@@ -106,8 +106,8 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
         // scale and route-weight streams. Do not budget legacy metadata or
         // apply the ordinary Wave's packed-prefix and UB constraints here.
         using MegaMoePanel::Window;
-        TORCH_CHECK(platform.aic == 32 && platform.aiv == 64 && platform.block_dim == 32,
-                    "LL requires 32 AIC and 64 AIV");
+        TORCH_CHECK((platform.aic == 28 || platform.aic == 32) && platform.aiv == 2 * platform.aic && platform.block_dim == platform.aic,
+                    "LL build and device core counts differ");
         TORCH_CHECK(platform.ub >= MegaMoePanel::PanelUbBytes, "Panel pipeline requires ",
                     MegaMoePanel::PanelUbBytes, " bytes of UB per AIV");
         const uint32_t inner = hidden_dim / 2U;
@@ -175,11 +175,11 @@ std::map<std::string, int64_t> Plan::flash_schedule() const
     const auto dispatch = t.panelPipeline
         ? PullLayout::endOffset(is_a4w4_) - PullLayout::Bases + 32U
         : metadata + c.routeItemsPerBatch * 4U + c.bufferCount * (c.copyBufferBytes + 32U);
-    const auto remote = t.panelPipeline && t.epWorldSize > 8U ? t.epWorldSize - 8U : 0U;
+    const auto remote = t.panelPipeline && t.peerChannels != 1U && t.epWorldSize > 8U ? t.epWorldSize - 8U : 0U;
     return {{"uses_ll", t.panelPipeline}, {"ctp_planes", remote ? 2 : 0},
             {"variable_token_counts", t.variableTokenCounts}, {"all_equal", t.allEqual},
             {"protocol_bs", t.protocolBs},
-            {"ll_short", t.panelPipeline && MegaMoePanel::Window::singleOwner(t.protocolBs)},
+            {"ll_short", t.panelPipeline && t.protocolBs <= 2U * t.aicNum},
             {"ctp_owners", std::min(remote, 24U) + std::min(remote, 8U)},
             {"a4_mte_schedule", t.a4Schedule}, {"wave_groups", t.mGroupsPerWave}, {"dispatch_slots", c.bufferCount},
             {"row_bytes", c.copyBufferBytes}, {"dispatch_ub_bytes", dispatch},
