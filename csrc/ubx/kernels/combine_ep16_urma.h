@@ -742,8 +742,10 @@ class Kernel : private Mailbox {
         const uint32_t highN = Split ? (high ? n : uint32_t(meta.GetValue(2U))) : 0U;
         const uint32_t otherMinKey = Split ? uint32_t(meta.GetValue(3U) & 0xFFFFULL) : 0U;
         const uint32_t otherMaxKey = Split ? uint32_t(meta.GetValue(3U) >> 16U) : 0U;
+        const bool otherEmpty = high ? (lowN == 0U) : (highN == 0U);
         const bool rangesOrdered =
-            !Split || !n || ((high && otherMaxKey < localMinKey) || (!high && localMaxKey < otherMinKey));
+            !Split || !n || otherEmpty ||
+            ((high && otherMaxKey < localMinKey) || (!high && localMaxKey < otherMinKey));
         const uint64_t otherPacked = Split ? meta.GetValue(1U) : 0ULL;
         const uint32_t otherPackedN = __popc(uint32_t(otherPacked)) + __popc(uint32_t(otherPacked >> 32U));
         const bool joined = Split && lowN + highN <= kWaveTokens && rangesOrdered &&
