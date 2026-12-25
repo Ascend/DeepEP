@@ -690,26 +690,43 @@ __simd_callee__ inline void ep16_smooth_product(__ubuf__ bfloat16_t* token, __ub
 }
 
 __simd_callee__ inline void ep16_smooth_product_four(__ubuf__ bfloat16_t* tokens, __ubuf__ float* smooth,
-                                                     __ubuf__ float* products, vector_float* totals)
+                                                     __ubuf__ float* products, vector_float& total0,
+                                                     vector_float& total1, vector_float& total2, vector_float& total3)
 {
     const auto active = asc_create_mask_b32(PAT_ALL);
-    vector_bfloat16_t source[4];
-    vector_float input[4], coefficient[4], product[4], absolute[4];
-#pragma unroll
-    for (uint16_t part = 0U; part < 4U; ++part) asc_loadalign_unpack(source[part], tokens + part * 64U);
-#pragma unroll
-    for (uint16_t part = 0U; part < 4U; ++part)
-        asc_bfloat162float(input[part], source[part], active, ASC_POSITION_EVEN);
-#pragma unroll
-    for (uint16_t part = 0U; part < 4U; ++part) asc_loadalign(coefficient[part], smooth + part * 64U);
-#pragma unroll
-    for (uint16_t part = 0U; part < 4U; ++part) asc_mul(product[part], input[part], coefficient[part], active);
-#pragma unroll
-    for (uint16_t part = 0U; part < 4U; ++part) asc_storealign(products + part * 64U, product[part], active);
-#pragma unroll
-    for (uint16_t part = 0U; part < 4U; ++part) asc_abs(absolute[part], product[part], active);
-#pragma unroll
-    for (uint16_t part = 0U; part < 4U; ++part) asc_max(totals[part], totals[part], absolute[part], active);
+    vector_bfloat16_t source0, source1, source2, source3;
+    vector_float input0, input1, input2, input3;
+    vector_float coefficient0, coefficient1, coefficient2, coefficient3;
+    vector_float product0, product1, product2, product3;
+    vector_float absolute0, absolute1, absolute2, absolute3;
+    asc_loadalign_unpack(source0, tokens + 0U);
+    asc_loadalign_unpack(source1, tokens + 64U);
+    asc_loadalign_unpack(source2, tokens + 128U);
+    asc_loadalign_unpack(source3, tokens + 192U);
+    asc_bfloat162float(input0, source0, active, ASC_POSITION_EVEN);
+    asc_bfloat162float(input1, source1, active, ASC_POSITION_EVEN);
+    asc_bfloat162float(input2, source2, active, ASC_POSITION_EVEN);
+    asc_bfloat162float(input3, source3, active, ASC_POSITION_EVEN);
+    asc_loadalign(coefficient0, smooth + 0U);
+    asc_loadalign(coefficient1, smooth + 64U);
+    asc_loadalign(coefficient2, smooth + 128U);
+    asc_loadalign(coefficient3, smooth + 192U);
+    asc_mul(product0, input0, coefficient0, active);
+    asc_mul(product1, input1, coefficient1, active);
+    asc_mul(product2, input2, coefficient2, active);
+    asc_mul(product3, input3, coefficient3, active);
+    asc_storealign(products + 0U, product0, active);
+    asc_storealign(products + 64U, product1, active);
+    asc_storealign(products + 128U, product2, active);
+    asc_storealign(products + 192U, product3, active);
+    asc_abs(absolute0, product0, active);
+    asc_abs(absolute1, product1, active);
+    asc_abs(absolute2, product2, active);
+    asc_abs(absolute3, product3, active);
+    asc_max(total0, total0, absolute0, active);
+    asc_max(total1, total1, absolute1, active);
+    asc_max(total2, total2, absolute2, active);
+    asc_max(total3, total3, absolute3, active);
 }
 
 __simd_callee__ inline void ep16_quant_store(__ubuf__ int8_t* output, __ubuf__ float* products, vector_float alpha,
@@ -729,21 +746,32 @@ __simd_callee__ inline void ep16_quant_store(__ubuf__ int8_t* output, __ubuf__ f
 __simd_callee__ inline void ep16_quant_store_four(__ubuf__ int8_t* output, __ubuf__ float* products, vector_float alpha)
 {
     const auto active = asc_create_mask_b32(PAT_ALL);
-    vector_float values[4];
-    vector_int32_t rounded[4];
-#pragma unroll
-    for (uint16_t part = 0U; part < 4U; ++part) asc_loadalign(values[part], products + part * 64U);
-#pragma unroll
-    for (uint16_t part = 0U; part < 4U; ++part) asc_mul(values[part], values[part], alpha, active);
-#pragma unroll
-    for (uint16_t part = 0U; part < 4U; ++part) asc_float2int32_rn_sat(rounded[part], values[part], active);
-#pragma unroll
-    for (uint16_t part = 0U; part < 4U; ++part) asc_max_scalar(rounded[part], rounded[part], int32_t(-128), active);
-#pragma unroll
-    for (uint16_t part = 0U; part < 4U; ++part) asc_min_scalar(rounded[part], rounded[part], int32_t(127), active);
-#pragma unroll
-    for (uint16_t part = 0U; part < 4U; ++part)
-        asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ int32_t*>(output + part * 64U), rounded[part], active);
+    vector_float values0, values1, values2, values3;
+    vector_int32_t rounded0, rounded1, rounded2, rounded3;
+    asc_loadalign(values0, products + 0U);
+    asc_loadalign(values1, products + 64U);
+    asc_loadalign(values2, products + 128U);
+    asc_loadalign(values3, products + 192U);
+    asc_mul(values0, values0, alpha, active);
+    asc_mul(values1, values1, alpha, active);
+    asc_mul(values2, values2, alpha, active);
+    asc_mul(values3, values3, alpha, active);
+    asc_float2int32_rn_sat(rounded0, values0, active);
+    asc_float2int32_rn_sat(rounded1, values1, active);
+    asc_float2int32_rn_sat(rounded2, values2, active);
+    asc_float2int32_rn_sat(rounded3, values3, active);
+    asc_max_scalar(rounded0, rounded0, int32_t(-128), active);
+    asc_max_scalar(rounded1, rounded1, int32_t(-128), active);
+    asc_max_scalar(rounded2, rounded2, int32_t(-128), active);
+    asc_max_scalar(rounded3, rounded3, int32_t(-128), active);
+    asc_min_scalar(rounded0, rounded0, int32_t(127), active);
+    asc_min_scalar(rounded1, rounded1, int32_t(127), active);
+    asc_min_scalar(rounded2, rounded2, int32_t(127), active);
+    asc_min_scalar(rounded3, rounded3, int32_t(127), active);
+    asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ int32_t*>(output + 0U), rounded0, active);
+    asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ int32_t*>(output + 64U), rounded1, active);
+    asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ int32_t*>(output + 128U), rounded2, active);
+    asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ int32_t*>(output + 192U), rounded3, active);
 }
 
 template <class L>
@@ -765,30 +793,46 @@ __simd_vf__ inline void ep16_quantize_pack_tokens_vf(__ubuf__ uint8_t* output, _
         __ubuf__ float* row_products = products + uint32_t(t) * Hidden;
         __ubuf__ bfloat16_t* row_token = tokens + uint32_t(t) * Hidden;
         ep16_pack_token_regs<L>(reinterpret_cast<__ubuf__ uint32_t*>(row_output), routes, seen, first_token + t, rank);
-        vector_float totals[4];
-        for (uint16_t part = 0U; part < 4U; ++part) asc_duplicate_scalar(totals[part], 0.0f, all);
+        vector_float total0, total1, total2, total3;
+        asc_duplicate_scalar(total0, 0.0f, all);
+        asc_duplicate_scalar(total1, 0.0f, all);
+        asc_duplicate_scalar(total2, 0.0f, all);
+        asc_duplicate_scalar(total3, 0.0f, all);
         if constexpr (Hidden % 256U == 0U) {
             for (uint16_t i = 0U; i < Hidden / 256U; ++i) {
                 const uint32_t offset = uint32_t(i) * 256U;
-                ep16_smooth_product_four(row_token + offset, smooth + offset, row_products + offset, totals);
+                ep16_smooth_product_four(row_token + offset, smooth + offset, row_products + offset, total0, total1,
+                                         total2, total3);
             }
         } else {
             for (uint16_t i = 0U; i < (kChunks + 3U) / 4U; ++i) {
-#pragma unroll
-                for (uint16_t part = 0U; part < 4U; ++part) {
-                    const uint32_t offset = uint32_t(i) * 256U + part * 64U;
-                    if (offset >= Hidden) continue;
+                if (const uint32_t offset = uint32_t(i) * 256U + 0U; offset < Hidden) {
                     uint32_t elements = math::min(64U, Hidden - offset);
-                    ep16_smooth_product(row_token + offset, smooth + offset, row_products + offset, totals[part],
+                    ep16_smooth_product(row_token + offset, smooth + offset, row_products + offset, total0,
+                                        asc_update_mask_b32(elements));
+                }
+                if (const uint32_t offset = uint32_t(i) * 256U + 64U; offset < Hidden) {
+                    uint32_t elements = math::min(64U, Hidden - offset);
+                    ep16_smooth_product(row_token + offset, smooth + offset, row_products + offset, total1,
+                                        asc_update_mask_b32(elements));
+                }
+                if (const uint32_t offset = uint32_t(i) * 256U + 128U; offset < Hidden) {
+                    uint32_t elements = math::min(64U, Hidden - offset);
+                    ep16_smooth_product(row_token + offset, smooth + offset, row_products + offset, total2,
+                                        asc_update_mask_b32(elements));
+                }
+                if (const uint32_t offset = uint32_t(i) * 256U + 192U; offset < Hidden) {
+                    uint32_t elements = math::min(64U, Hidden - offset);
+                    ep16_smooth_product(row_token + offset, smooth + offset, row_products + offset, total3,
                                         asc_update_mask_b32(elements));
                 }
             }
         }
-        asc_max(totals[0], totals[0], totals[1], all);
-        asc_max(totals[2], totals[2], totals[3], all);
-        asc_max(totals[0], totals[0], totals[2], all);
+        asc_max(total0, total0, total1, all);
+        asc_max(total2, total2, total3, all);
+        asc_max(total0, total0, total2, all);
         vector_float reduced, maximum;
-        asc_reduce_max(reduced, totals[0], all);
+        asc_reduce_max(reduced, total0, all);
         asc_duplicate(maximum, reduced, all);
         asc_select(group_maximum, maximum, group_maximum, asc_eq_scalar(scale_lanes, int32_t(t), all));
     }
@@ -971,7 +1015,7 @@ public:
     {
         EP_DEVICE_ASSERT(prepared_index_ == UINT32_MAX);
         // Empty queues produce no CQE. Every used physical SQ has one final
-        // data WQE requesting a CQE; the following operator retires it.
+        // data WQE requesting a CQE; the SDK retires earlier CQEs on credit pressure.
         EP_DEVICE_ASSERT(submitted_ == signaled_);
     }
 
