@@ -755,6 +755,25 @@ def summarize_bandwidth(records):
     return result
 
 
+def _split_timer(buffer):
+    """Native allocate_urma_timer places coarse counters before trace headers."""
+    if buffer.ndim != 1 or buffer.size < 3 * (HEADER_WORDS + 8 * 16):
+        raise ValueError("Invalid combined timer buffer")
+    # plan_urma.cpp allocates kTraceMaxCapacity records per engine.
+    per_engine = 8 * 16 + HEADER_WORDS + 65536 * RECORD_WORDS
+    if buffer.size % per_engine == 0:
+        count = buffer.size // per_engine * 8 * 16
+        if int(buffer[count]) == TRACE_SCHEMA and int(buffer[count + 1]) == 65536:
+            return buffer[count:], buffer[:count]
+    # Keep reading earlier, trace-first diagnostic buffers.
+    capacity = int(buffer[1])
+    per_engine = HEADER_WORDS + capacity * RECORD_WORDS + 8 * 16
+    if int(buffer[0]) != TRACE_SCHEMA or not 1 <= capacity <= 65536 or buffer.size % per_engine:
+        raise ValueError("Invalid combined timer buffer size")
+    count = buffer.size // per_engine * 8 * 16
+    return buffer[:-count], buffer[-count:]
+
+
 def export_diagnostics(group, trace, directory, *, timer_ranks):
     """Export selected ranks, then propagate failures through every rank."""
     from .validation import collective_check
@@ -762,15 +781,7 @@ def export_diagnostics(group, trace, directory, *, timer_ranks):
     failure = None
     if trace is not None:
         try:
-            buffer = trace.cpu().numpy()
-            if buffer.ndim != 1 or buffer.size < 3 * (HEADER_WORDS + 8 * 16):
-                raise ValueError("Invalid combined timer buffer")
-            capacity = int(buffer[1])
-            per_engine = HEADER_WORDS + capacity * RECORD_WORDS + 8 * 16
-            if capacity < 1 or buffer.size % per_engine != 0:
-                raise ValueError("Invalid combined timer buffer size")
-            timer_numel = (buffer.size // per_engine) * 8 * 16
-            raw, counters = buffer[:-timer_numel], buffer[-timer_numel:]
+            raw, counters = _split_timer(trace.cpu().numpy())
             raw.astype("<i8", copy=False).tofile(directory / "urma_trace.bin")
             export_trace(raw, directory / "urma_trace.json", rank=group.rank(), clock_mhz=1000.0)
             timing = communication_bandwidth(counters, group.rank(), world=group.size(), clock_mhz=1000.0)

@@ -516,6 +516,7 @@ def run(args, config, group):
         # The collective warmup may have selected a fallback plan.
         resources = dict(
             numerical_contract=actual["numerical_contract"],
+            backend=buffer.last_launched_backend,
             workspace_bytes=buffer.workspace_bytes,
             symmetric_buffer_bytes=buffer.symmetric_buffer_bytes,
             uses_ll=buffer.uses_ll,
@@ -626,23 +627,28 @@ def run(args, config, group):
                 (case / "timer_accuracy.json").write_text(json.dumps(comparisons, indent=2), encoding="utf-8")
                 if any(not item["finite"] or item["relative_rmse"] > args.relative_rmse for item in comparisons):
                     raise AssertionError(f"BS={bs}: timer-on/off output mismatch")
-            timer_dir = args.output_dir / f"bs_{bs}" / "timer"
-            breakdown = None
-            if timer is not None:
-                from .timer.w4a8.breakdown import compact_events, rank_breakdown
+            if buffer.last_launched_backend == "urma":
+                from .urma_trace import export_diagnostics
 
-                timer_dir.mkdir(parents=True, exist_ok=True)
-                raw_timer = timer.cpu().numpy().astype("<i8", copy=False).reshape(-1)
-                raw_timer.tofile(timer_dir / f"rank_{rank}_npu_time.bin")
-                breakdown = rank_breakdown(compact_events(raw_timer, rank), rank)
-                del raw_timer
-                print(f"[TIMER] rank={rank} BS={bs} raw saved; offline parse required", flush=True)
-            records = group.all_gather(breakdown, f"timer breakdown BS={bs}")
-            if rank == 0:
-                from .timer.w4a8.breakdown import write_breakdown
+                export_diagnostics(group, timer, case, timer_ranks=timer_ranks)
+            else:
+                timer_dir = args.output_dir / f"bs_{bs}" / "timer"
+                breakdown = None
+                if timer is not None:
+                    from .timer.w4a8.breakdown import compact_events, rank_breakdown
 
-                timer_dir.mkdir(parents=True, exist_ok=True)
-                write_breakdown([r for r in records if r is not None], timer_dir, f"BS={bs}")
+                    timer_dir.mkdir(parents=True, exist_ok=True)
+                    raw_timer = timer.cpu().numpy().astype("<i8", copy=False).reshape(-1)
+                    raw_timer.tofile(timer_dir / f"rank_{rank}_npu_time.bin")
+                    breakdown = rank_breakdown(compact_events(raw_timer, rank), rank)
+                    del raw_timer
+                    print(f"[TIMER] rank={rank} BS={bs} raw saved; offline parse required", flush=True)
+                records = group.all_gather(breakdown, f"timer breakdown BS={bs}")
+                if rank == 0:
+                    from .timer.w4a8.breakdown import write_breakdown
+
+                    timer_dir.mkdir(parents=True, exist_ok=True)
+                    write_breakdown([r for r in records if r is not None], timer_dir, f"BS={bs}")
             del timer
         del prefix
         group.barrier(f"case complete BS={bs}")

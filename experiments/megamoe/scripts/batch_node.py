@@ -265,6 +265,10 @@ with open(sys.argv[1], "w") as f:
         if rank != 0:
             raise ValueError("Only the master parses the selected timer ranks")
         for bs in plan["config"]["bs_values"]:
+            resources = run_dir / f"bs_{bs}/rank_0/bs_{bs}/resources.json"
+            if resources.exists() and read_json(resources).get("backend") == "urma":
+                # The benchmark already exported the per-rank URMA traces.
+                continue
             run(
                 [
                     sys.executable,
