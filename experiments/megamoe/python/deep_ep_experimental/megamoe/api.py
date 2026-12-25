@@ -483,6 +483,8 @@ class SymmBuffer:
         # A captured plan can outlive its cache entry when another plan
         # retains their shared scratch. Pin each distinct instance.
         self._graph_plans = {}
+        self._ll_panels = None
+        self._ll_graph_panels = {}
         self.x = self.x_sf = self.topk_idx = self.topk_weights = None
         error = None
         try:
@@ -568,7 +570,6 @@ class SymmBuffer:
             raise ValueError("All ranks must agree on the A8W4 legacy layout before LL fallback")
         self._agreed_ll = all(ready for ready, _, _ in choices)
         if not self._agreed_ll:
-            self._ll_panels = None
             return None
         return panels
 
@@ -1225,6 +1226,7 @@ class SymmBuffer:
         self._fallback_workspace = None
         self._mte_context = None
         self._ll_panels = None
+        self._ll_graph_panels = {}
         self.x = self.x_sf = self.x_fp4 = self.x_fp4_sf = self.topk_idx = self.topk_weights = None
 
     def __del__(self):
@@ -2086,6 +2088,10 @@ def _run(
                 cumulative_stats.add_(result[1])
                 cumulative_stats.record_stream(runtime.stream)
         if capturing:
+            if ll:
+                # Graph replay reads the converted tensors by address, even
+                # after eager weights are replaced or explicitly invalidated.
+                b._ll_graph_panels[id(panels)] = panels
             # Recording a complete forward does not execute its dispatch.
             b._plan.disable_compute_replay()
         caller.wait_stream(runtime.stream)

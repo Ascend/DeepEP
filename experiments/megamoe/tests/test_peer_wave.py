@@ -808,3 +808,62 @@ def test_ll_pads_gate_up_and_down_as_one_layer(monkeypatch, packed):
     for actual, expected in zip(convert(False), convert(True)):
         assert actual.dtype == expected.dtype
         assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_ll_multilayer_capture_and_release(monkeypatch, packed, with_shared):
+    import gc
+    import weakref
+
+    torch = pytest.importorskip("torch")
+    if not hasattr(torch, "float8_e8m0fnu"):
+        pytest.skip("CPU torch lacks E8M0")
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_format_cast=lambda x, fmt: x))
+    owner = SimpleNamespace(num_shared_experts=int(with_shared))
+
+    def layer(seed, dense=False):
+        def projection(n, k):
+            w = torch.full((1, n, k if dense else k // 2), seed, dtype=torch.uint8)
+            sf = torch.full((1, n, k // 64, 2), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+            if dense:
+                w = w.view(torch.float8_e4m3fn)
+            elif not packed:
+                w = api._tilepack_fp4_for_nz_cast(w)
+                sf = api._pack_weight_scale_blocks(sf)
+            return w, sf
+
+        u, su = projection(512, 1024)
+        v, sv = projection(1024, 256)
+        return u, v, su, sv
+
+    shared = layer(3, True) if with_shared else (None,) * 4
+    a, b = layer(1), layer(2)
+    first = ll_weights.streams(owner, a, shared, packed, False)
+    second = ll_weights.streams(owner, b, shared, packed, False)
+    assert ll_weights.streams(owner, a, shared, packed, True) is first
+    assert ll_weights.streams(owner, b, shared, packed, False) is second
+    assert not torch.equal(first[0][0], second[0][0])
+    if with_shared:
+        other = layer(4, True)
+        with pytest.raises(RuntimeError, match="Warm up"):
+            ll_weights.streams(owner, a, other, packed, True)
+        ll_weights.streams(owner, a, other, packed, False)
+        assert ll_weights.streams(owner, a, shared, packed, True) is first
+        del other
+
+    # Only B has changed. Its old version must not remain in the cache.
+    stale = weakref.ref(second[0][0])
+    del second
+    b[2].view(torch.uint8).add_(1)
+    with pytest.raises(RuntimeError, match="Warm up"):
+        ll_weights.streams(owner, b, shared, packed, True)
+    ll_weights.streams(owner, b, shared, packed, False)
+    gc.collect()
+    assert stale() is None
+    assert ll_weights.streams(owner, a, shared, packed, True) is first
+    source, panel = weakref.ref(a[0]), weakref.ref(first[0][0])
+    del a, first
+    gc.collect()
+    assert source() is None and panel() is None
+    ll_weights.streams(owner, b, shared, packed, True)
