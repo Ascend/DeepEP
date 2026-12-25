@@ -934,17 +934,8 @@ class ElasticBuffer(BufferLifecycle):
                     rank_prefix_matrix, channel_prefix_matrix, _, _, is_token_in_rank, _ = dispatch_layout
                     num_tokens_per_rank = None
                     num_tokens_per_expert = None
-                    kernel_topk_idx = None
-                    if topk_weights is not None:
-                        # Native dispatch needs topk_idx to route weights and derives the expert
-                        # count from this tensor's length. Cached notify ignores its
-                        # contents, since the prefix matrices are already available.
-                        import torch
-
-                        kernel_topk_idx = resolved_topk_idx
-                        num_tokens_per_expert = torch.empty(
-                            (resolved_num_experts,), dtype=torch.int32, device=x_tensor.device
-                        )
+                    # Routing weights needs the input experts, but no new expert-count tensor.
+                    kernel_topk_idx = resolved_topk_idx if topk_weights is not None else None
                 else:
                     kernel_topk_idx = resolved_topk_idx
                     # Layout stores its resident index tile together with the mask.
@@ -1046,7 +1037,13 @@ class ElasticBuffer(BufferLifecycle):
                 if probe is not None:
                     probe.mark("args_ready")
                 if cached_mode:
-                    extra = _cached_metadata_args(topk_weights, handle._dispatch_layout[5], not do_expand, split_notify)
+                    # Cached Permute consumes the handle's mapping even for expanded dispatch.
+                    weighted = topk_weights is not None
+                    extra = _cached_metadata_args(
+                        topk_weights, handle._dispatch_layout[5], True, split_notify or weighted
+                    )
+                    if weighted:
+                        notify_args = (resolved_notify_sms if split_notify else 0, resolved_num_experts)
                     try:
                         # Cached calls reuse the original handle's Combine plan.
                         *result, _ = record_native(

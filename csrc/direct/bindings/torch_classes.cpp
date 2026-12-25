@@ -126,7 +126,8 @@ static auto buffer_runtime_registry =
               torch::arg("launch_plan") = std::vector<int64_t>{},
               torch::arg("cached_send_head") = c10::IValue(),
               torch::arg("allow_omit_topk_output") = false,
-              torch::arg("notify_num_aiv") = 0})
+              torch::arg("notify_num_aiv") = 0,
+              torch::arg("cached_num_experts") = 0})
         .def("intranode_dispatch_with_handle", &BufferRuntime::IntranodeDispatchWithHandle, "",
              {torch::arg("x"),
               torch::arg("x_scales"),

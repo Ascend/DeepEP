@@ -98,12 +98,13 @@ def test_packed_scale_wqes_per_sample(bench, tmp_path, workers, scales):
     config = dict(dtype="fp8", hidden=2816, num_channels=8, num_topk=3, experts_per_rank=2)
     group = 8 if workers == 1 else 1
     topk = 4 if group == 8 else 10
-    metadata = {"dispatch": (topk, 0), "cached-dispatch": (0, 0), "cached-dispatch-weighted": (0, topk)}
+    metadata = {"dispatch": (topk, 0), "cached-dispatch": (0, 0), "cached-dispatch-weighted": (0, topk // 2)}
     ops = {
         op: dict(
             metadata_group_size=None if op == "cached-dispatch" else group,
             packed_scale_workers=workers,
             sends_src_idx=False,
+            sends_topk_idx=op == "dispatch",
         )
         for op in diag.OPS
     }
@@ -115,6 +116,7 @@ def test_packed_scale_wqes_per_sample(bench, tmp_path, workers, scales):
 
     rows = summarize()
     assert {r["packed_scale_workers"] for r in rows} == {workers}
+    assert all(r["sends_topk_idx"] == (r["op"] == "dispatch") for r in rows)
     totals = {(r["op"], r["metric"]): r["mean_per_rank_sum"] for r in rows}
     for op in diag.OPS:
         assert totals[op, "packed_scale_wqes"] == sum(scales)
@@ -159,9 +161,10 @@ def test_dense_metadata_wqes(bench, ep):
         }
 
         ops["dispatch"]["sends_src_idx"] = False
+        ops["cached-dispatch-weighted"]["sends_topk_idx"] = False
         assert bench.dispatch_diagnostics._expected_metadata_wqes(channel * 32, ep - 1, config, ops) == {
             "dispatch": cached * (ep - 1),
-            "cached-dispatch-weighted": cached * (ep - 1),
+            "cached-dispatch-weighted": (cached // 2) * (ep - 1),
         }
 
 

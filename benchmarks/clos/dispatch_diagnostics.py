@@ -207,7 +207,9 @@ def _expected_metadata_wqes(routes, rank, config, operators):
         # Older Fresh launches and indexed routes also send one source list per nonempty channel.
         spans = sum(len(set().union(*peers[i : i + group])) for i in range(0, channels, group))
         send_src = op == "dispatch" and operators[op].get("sends_src_idx", True)
-        expected[op] = 2 * spans + (sum(map(len, peers)) if send_src else 0)
+        # Weighted Cached uses one field per group when the index is omitted.
+        fields = 2 if op == "dispatch" or operators[op].get("sends_topk_idx", True) else 1
+        expected[op] = fields * spans + (sum(map(len, peers)) if send_src else 0)
     return expected
 
 
@@ -300,6 +302,7 @@ def summarize(case, records, rank_dir, *, routes=None):
                     metadata_group_size=records[0]["operators"][op].get("metadata_group_size"),
                     packed_scale_workers=scale_workers,
                     sends_src_idx=records[0]["operators"][op].get("sends_src_idx", op == "dispatch"),
+                    sends_topk_idx=records[0]["operators"][op].get("sends_topk_idx", op != "cached-dispatch"),
                     metric=key,
                     samples_per_rank=SAMPLES,
                     observations=n,

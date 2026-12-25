@@ -13,6 +13,7 @@
 namespace ascend_deepep::udma {
 // Separate list windows from the sender's in-flight WQE staging region.
 constexpr uint32_t kListsOffset = kDispatchSenderBytes;
+static_assert(platform::kMaxNumAiv <= 64, "packed scale producer mask must fit uint64_t");
 static_assert(kListsOffset + kMaxPeers * kTileTokens * sizeof(int32_t) <= platform::kKernelUbBytes);
 #if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
 
@@ -84,15 +85,17 @@ struct SubmitDispatchChannelMetadata {
         const uint32_t weight_bytes = td.num_topk * uint32_t(sizeof(float));
         // Host validation bounds one channel. Split an exceptionally large group
         // before narrowing either field to the WQE's 32-bit byte count.
-        const uint32_t width = index_bytes > weight_bytes ? index_bytes : weight_bytes;
+        const uint32_t width = !td.omit_topk_output && index_bytes > weight_bytes ? index_bytes : weight_bytes;
         while (count) {
             const uint32_t rows = uint64_t(count) * width <= UINT32_MAX ? count : UINT32_MAX / width;
-            const uint64_t topk_source = td.packed_channel_indices + slot * index_bytes;
-            if (td.metadata_direct_output && !td.omit_topk_output)
-                sender.PutChannelOutput(p, kOutputTopkWord, row, topk_source, rows);
-            else
-                sender.PutChannelField(p, workspace, td.topk_idx_buffer_offset + row * index_bytes,
-                                       topk_source, rows * index_bytes);
+            if (!td.omit_topk_output) {
+                const uint64_t topk_source = td.packed_channel_indices + slot * index_bytes;
+                if (td.metadata_direct_output)
+                    sender.PutChannelOutput(p, kOutputTopkWord, row, topk_source, rows);
+                else
+                    sender.PutChannelField(p, workspace, td.topk_idx_buffer_offset + row * index_bytes,
+                                           topk_source, rows * index_bytes);
+            }
             if (td.has_topk_weights) {
                 const uint64_t source = td.packed_channel_weights + slot * weight_bytes;
                 if (td.metadata_direct_output)
@@ -145,8 +148,8 @@ struct SubmitDispatchChannelMetadata {
     }
 };
 
-// Each producer owns one 512-byte local flag slot. Before Begin, zero is
-// drained by every core. After their packed scale writes drain, producers publish one.
+// Each helper clears its own cache-isolated flag before Begin and publishes
+// one after its packed scale writes drain. Sender flags are never consumed.
 template <class Resource>
 __aicore__ inline void StorePackedScaleReady(Resource& resource, const DispatchTilingData& td,
     uint32_t core, uint64_t value)
@@ -163,12 +166,38 @@ __aicore__ inline void StorePackedScaleReady(Resource& resource, const DispatchT
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
 }
 
-__aicore__ inline void WaitPackedScaleReady(const DispatchTilingData& td, uint32_t core, uint32_t cores)
+// PackDispatchPeerScalesVf assigns task (peer * channels + ch) to task % helpers.
+// The sender reads the already resident UB prefixes. Empty channels contribute
+// no rows, and overlapping producer sets across peers need only one poll each.
+template <class Sender>
+__aicore__ inline uint64_t PackedScaleProducerMask(Sender& sender, DispatchPrefixCache& prefixes,
+    uint32_t channels, uint32_t begin, uint32_t end, uint32_t helpers)
 {
-    const uint32_t first = MetadataFirst(td.world_size, td.udma_peers_per_worker, cores,
-        td.udma_peer_order, td.udma_ranks_per_group, td.udma_workers_per_peer);
+    // The host enables helpers only for a nonempty suffix of at most 64 AIVs.
+    const uint64_t all = UINT64_MAX >> (64U - helpers);
+    uint64_t mask = 0;
+    for (uint32_t p = 0; p < sender.Count(); ++p) {
+        uint32_t previous = prefixes.First(p, begin);
+        uint32_t producer = (sender.Rank(p) * channels + begin) % helpers;
+        for (uint32_t ch = begin; ch < end; ++ch) {
+            const uint32_t last = prefixes.End(p, ch);
+            if (last != previous) {
+                mask |= uint64_t{1} << producer;
+                if (mask == all) return mask;
+            }
+            previous = last;
+            if (++producer == helpers) producer = 0;
+        }
+    }
+    return mask;
+}
+
+__aicore__ inline void WaitPackedScaleReady(const DispatchTilingData& td, uint32_t core,
+                                           uint32_t first, uint64_t mask)
+{
     const uint64_t started = static_cast<uint64_t>(AscendC::GetSystemCycle());
-    for (uint32_t producer = first; producer < cores; ++producer) {
+    for (uint32_t producer = first; mask; ++producer, mask >>= 1U) {
+        if (!(mask & 1U)) continue;
         auto* address = reinterpret_cast<__gm__ uint64_t*>(td.packed_scale_ready + uint64_t(producer) * 512U);
         AscendC::GlobalTensor<uint64_t> flag;
         flag.SetGlobalBuffer(address);
@@ -297,6 +326,13 @@ __aicore__ inline void DispatchPeerScales(
     const uint32_t worker = core % workers;
     const uint32_t begin = td.num_channels * worker / workers;
     const uint32_t end = td.num_channels * (worker + 1U) / workers;
+    if (td.packed_scale_ready && sender.Count()) {
+        const uint32_t first = MetadataFirst(td.world_size, td.udma_peers_per_worker, td.block_dim,
+            td.udma_peer_order, td.udma_ranks_per_group, workers);
+        const uint64_t mask = PackedScaleProducerMask(sender, prefixes, td.num_channels, begin, end,
+                                                       td.block_dim - first);
+        if (mask) WaitPackedScaleReady(td, core, first, mask);
+    }
     // The host bounds a nonempty scale row by the staging capacity. SHMEM
     // limits each UDMA PUT to 256 MiB, even though the SGE length is 32 bits.
     constexpr uint32_t max_put_bytes = 256U * 1024U * 1024U;
@@ -352,8 +388,6 @@ __aicore__ inline void DispatchRemoteImpl(
     if (td.packed_peer_scales) {
         // Both builders reuse the same UB: drain payload requests first.
         sender.Flush();
-        if (td.packed_scale_ready && sender.Count())
-            WaitPackedScaleReady(td, core, cores);
         DispatchPeerScales(sender, prefixes, td, core, reinterpret_cast<const __gm__ uint32_t*>(scales),
             reinterpret_cast<__gm__ uint32_t*>(td.packed_peer_scales), reinterpret_cast<const __gm__ int32_t*>(plan),
             reinterpret_cast<const __gm__ int32_t*>(channel_prefix), plan_stride);

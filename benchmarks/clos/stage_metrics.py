@@ -176,7 +176,18 @@ BANDWIDTH_OPERATORS = (
 
 
 def byte_ledger(
-    counts, rank, *, tokens, hidden, topk, dtype, idx_bytes, op, channel_metadata=False, sends_src_idx=True
+    counts,
+    rank,
+    *,
+    tokens,
+    hidden,
+    topk,
+    dtype,
+    idx_bytes,
+    op,
+    channel_metadata=False,
+    sends_src_idx=True,
+    sends_topk_idx=True,
 ):
     """Matches peer sender WQE lengths and sparse SIMT stores, not padded HBM strides."""
     if dtype not in ("bf16", "fp16", "fp8") or idx_bytes not in (4, 8):
@@ -193,13 +204,13 @@ def byte_ledger(
     scales = remote_rows * ((hidden + 127) // 128) * 4 if not combine and dtype == "fp8" else 0
     fresh = op == "dispatch"
     remote_slots = sum(counts["slots"][rank]) - counts["slots"][rank][rank]
-    # The channel sender transfers full K-wide rows even when the cached
-    # caller omits the receive index output (the destination is then SHMEM).
-    # Sparse SIMT scatter writes only the slots owned by each remote rank.
+    # Each active field has K-wide rows on the channel path. Sparse SIMT
+    # scatter writes only slots owned by the destination. Pre-v9 cached
+    # launches sent indices even when the return tensor was omitted.
     metadata_slots = remote_rows * topk if channel_metadata else remote_slots
     send_routes = fresh or op == "cached-dispatch-weighted"
     src = remote_rows * 4 if fresh and sends_src_idx else 0
-    idx = metadata_slots * idx_bytes if send_routes else 0
+    idx = metadata_slots * idx_bytes if fresh or (op == "cached-dispatch-weighted" and sends_topk_idx) else 0
     weights = remote_rows * topk * 4 if op == "combine_weighted" else metadata_slots * 4 if send_routes else 0
     # Peer scheduling publishes one uint64 SO marker per non-self peer, even if empty.
     markers = (world - 1) * 8
@@ -868,6 +879,7 @@ def summarize(records):
                 metadata_group_size=data.get("metadata_group_size"),
                 packed_scale_workers=data.get("packed_scale_workers"),
                 sends_src_idx=data.get("sends_src_idx", op == "dispatch"),
+                sends_topk_idx=data.get("sends_topk_idx", op in ("dispatch", "cached-dispatch-weighted")),
                 **data["bytes"],
             )
             for key in samples[0]:
@@ -899,6 +911,9 @@ def summarize(records):
         src_modes = {row["sends_src_idx"] for row in local}
         if len(src_modes) != 1:
             raise ValueError(f"ranks disagree on source index transmission for {op}")
+        index_modes = {row["sends_topk_idx"] for row in local}
+        if len(index_modes) != 1:
+            raise ValueError(f"ranks disagree on TopK index transmission for {op}")
         groups = {row["metadata_group_size"] for row in local}
         if len(groups) != 1:
             raise ValueError(f"ranks selected different metadata group sizes for {op}")
@@ -911,6 +926,7 @@ def summarize(records):
             metadata_group_size=groups.pop(),
             packed_scale_workers=scale_workers.pop() if len(scale_workers) == 1 else "mixed",
             sends_src_idx=src_modes.pop(),
+            sends_topk_idx=index_modes.pop(),
             metadata_pack_storage=storage.pop() if len(storage) == 1 else "mixed",
         )
         job["official_logical_rows"] = sum(r["official_logical_rows"] for r in local)

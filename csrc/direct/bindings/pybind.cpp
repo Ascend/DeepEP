@@ -385,7 +385,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     // v6 schedules FP8 peer payloads by whole channel for both scale paths.
     // v7 schedules every peer payload by whole channel, including V1 Fresh FP16.
     // v8 groups packed scales per peer worker. Metadata options bit 4 reports active packing.
-    m.attr("clos_sender_pipeline_version") = 8;
+    // v9 omits the index transfer when cached metadata options bit 2 is set.
+    m.attr("clos_sender_pipeline_version") = 9;
     m.def("last_dispatch_metadata_options", [] { return ascend_deepep::ops::LastDispatchMetadataOptions(); });
     m.attr("dispatch_metadata_output_version") = 2;
     m.attr("dispatch_device_timing_version") = 2;

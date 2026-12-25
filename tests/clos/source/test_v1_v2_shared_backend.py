@@ -49,6 +49,13 @@ def wait(result):
     return result
 
 
+def check_cached_weight_path():
+    native = load_native_module()
+    assert native.clos_sender_pipeline_version >= 9, "rebuild the Clos extension for weights-only cached dispatch"
+    expected = os.environ.get("DEEPEP_CLOS_CACHED_OMIT_TOPK_OUTPUT", "1") == "1"
+    assert bool(native.last_dispatch_metadata_options() & (1 << 2)) == expected
+
+
 def check_cached_weight_replay(buffer, handle, x, weights, ref, args, config):
     static_x = x.clone()
     static_weights = weights.clone()
@@ -77,6 +84,7 @@ def check_cached_weight_replay(buffer, handle, x, weights, ref, args, config):
     eager_x, _, eager_weights, _, _ = dispatch()
     torch.npu.synchronize()
     assert load_native_module().last_dispatch_metadata_options() & 1, "eager dispatch did not pack weights"
+    check_cached_weight_path()
     golden._assert_equal("cached payload", eager_x[:count], ref["recv_x"])
     golden._assert_equal("cached weights", eager_weights[:count], ref["recv_topk_weights"])
     graph = torch.npu.NPUGraph()
@@ -84,6 +92,7 @@ def check_cached_weight_replay(buffer, handle, x, weights, ref, args, config):
     with torch.npu.graph(graph, stream=caller):
         recv_x, _, recv_weights, _, _ = dispatch()
     assert load_native_module().last_dispatch_metadata_options() & 1, "capture did not use cached weight packing"
+    check_cached_weight_path()
     for factor in (2.0, 0.5, 4.0, 1.0):
         with torch.npu.stream(caller):
             static_x.copy_(x * factor)
@@ -384,6 +393,7 @@ def run_rank(rank, args):
         changed = weights * 2
         updated, cached_idx, routed, _, _ = wait(dispatch(cached_x, handle, cached_weights=changed))
         check_payload_path()
+        check_cached_weight_path()
         assert cached_idx is None
         golden._assert_equal("weighted cached payload", updated[:count], cached_ref["recv_x"])
         golden._assert_equal("changed cached weights", routed[:count], ref["recv_topk_weights"] * 2)

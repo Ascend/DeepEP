@@ -30,13 +30,13 @@ __aicore__ inline void CopySelfChannelMetadata(Resource& resource, GM_ADDR plan,
               uint64_t(row) * sizeof(int32_t);
     }
     const uint64_t weights = td.metadata_weight_output;
-    // Omitted top-k stays in the internal consumer region; direct top-k uses
-    // the final tensor shared with the handle builder. Weight
-    // always uses its final tensor; src uses it when all-source direct mode is
-    // enabled. No local packed-GM write/read round trip in either mode.
+    // Cached weights still need the input expert mask. There is no local
+    // index destination when the handle supplies the routing layout.
+    const uint64_t indices = td.omit_topk_output ? 0 :
+        (td.metadata_direct_output ? td.metadata_topk_output : base + td.topk_idx_buffer_offset) +
+            uint64_t(row) * td.num_topk * sizeof(topk_idx_t);
     ascend_deepep::PackPeerChannelMetadata(resource, plan, td, td.rank, channel, count, stride,
-        (td.metadata_direct_output && !td.omit_topk_output ? td.metadata_topk_output : base + td.topk_idx_buffer_offset) +
-            uint64_t(row) * td.num_topk * sizeof(topk_idx_t),
+        indices,
         td.has_topk_weights ? weights + uint64_t(row) * td.num_topk * sizeof(float) : 0,
         src, scratch_offset);
 }
@@ -125,18 +125,17 @@ __simt_vf__ __launch_bounds__(Threads) inline void DispatchTopkScatterSimtVf(
         }
 #endif
         const uint64_t recv_position = uint64_t(rank_base) + previous + uint32_t(ordinal);
-        const ascend_deepep::topk_idx_t local_expert =
-            expert - static_cast<ascend_deepep::topk_idx_t>(dst_rank * experts_per_rank);
-        __gm__ ascend_deepep::topk_idx_t* remote_topk_idx = reinterpret_cast<__gm__ ascend_deepep::topk_idx_t*>(
-            symmetric_buffer + topk_idx_buffer_offset + static_cast<uint64_t>(recv_position) * topk_idx_row_stride);
-        if constexpr (sizeof(ascend_deepep::topk_idx_t) == sizeof(int64_t)) {
-            simt::aclshmem_int64_p(
-                reinterpret_cast<__gm__ int64_t*>(remote_topk_idx) + topk, static_cast<int64_t>(local_expert),
-                dst_rank);
-        } else {
-            simt::aclshmem_int32_p(
-                reinterpret_cast<__gm__ int32_t*>(remote_topk_idx) + topk, static_cast<int32_t>(local_expert),
-                dst_rank);
+        if (topk_idx_row_stride) {
+            const auto local_expert = expert - static_cast<ascend_deepep::topk_idx_t>(dst_rank * experts_per_rank);
+            auto* remote_topk_idx = symmetric_buffer + topk_idx_buffer_offset +
+                                     static_cast<uint64_t>(recv_position) * topk_idx_row_stride;
+            if constexpr (sizeof(ascend_deepep::topk_idx_t) == sizeof(int64_t)) {
+                simt::aclshmem_int64_p(reinterpret_cast<__gm__ int64_t*>(remote_topk_idx) + topk,
+                                       static_cast<int64_t>(local_expert), dst_rank);
+            } else {
+                simt::aclshmem_int32_p(reinterpret_cast<__gm__ int32_t*>(remote_topk_idx) + topk,
+                                       static_cast<int32_t>(local_expert), dst_rank);
+            }
         }
         if (scatter_topk_weights != 0U) {
             simt::aclshmem_float_p(
@@ -166,13 +165,12 @@ __aicore__ inline void InitializeDispatchTopk(
     auto fill_int32 = resource.template GetBufferByByte<int32_t>(0);
     AscendC::GlobalTensor<uint8_t> local;
     local.SetGlobalBuffer(workspace);
-    for (uint32_t field = 0; field < (td.has_topk_weights ? 2U : 1U); ++field) {
+    for (uint32_t field = td.omit_topk_output ? 1U : 0U; field < (td.has_topk_weights ? 2U : 1U); ++field) {
         const uint32_t element_bytes = field == 0 ? sizeof(topk_idx_t) : sizeof(float);
         const uint64_t row_bytes = uint64_t(td.num_topk) * element_bytes;
         const uint64_t base = field == 1 && td.metadata_direct_output ? td.metadata_weight_output :
             reinterpret_cast<uint64_t>(workspace) + (field == 0 ? td.topk_idx_buffer_offset : td.topk_weights_buffer_offset);
-        const uint64_t target = field == 0 && td.metadata_direct_output && !td.omit_topk_output
-            ? td.metadata_topk_output : base;
+        const uint64_t target = field == 0 && td.metadata_direct_output ? td.metadata_topk_output : base;
         local.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(target));
         const uint64_t offset = uint64_t(begin) * row_bytes;
         AscendC::Duplicate(fill_int32, int32_t(field == 0 ? -1 : 0), fill_bytes / sizeof(int32_t));
@@ -274,13 +272,14 @@ __aicore__ inline void DispatchMetadata(
         }
         if (publish_metadata && td.num_topk && experts_per_rank && !td.channel_metadata) {
             const uint64_t started = trace.Now();
+            const uint32_t index_stride = td.omit_topk_output ? 0U : td.num_topk * uint32_t(sizeof(topk_idx_t));
             if (td.metadata_topk_threads == 256) {
                 asc_vf_call<DispatchTopkScatterSimtVf<256>>(
                     dim3(256), reinterpret_cast<__gm__ topk_idx_t*>(topk_idx),
                     reinterpret_cast<__gm__ float*>(topk_weights), workspace, reinterpret_cast<__gm__ int32_t*>(send_head),
                     rank_ptr, channel_ptr, int32_t(td.rank), int32_t(td.num_channels), int32_t(ch), int32_t(begin),
                     int32_t(end - begin), int32_t(td.num_topk), int32_t(world), int32_t(experts_per_rank),
-                    td.topk_idx_buffer_offset, td.topk_weights_buffer_offset, td.num_topk * uint32_t(sizeof(topk_idx_t)),
+                    td.topk_idx_buffer_offset, td.topk_weights_buffer_offset, index_stride,
                     td.num_topk * uint32_t(sizeof(float)), td.has_topk_weights,
 #if DEEPEP_CLOS_DEBUG
                     td.num_max_tokens_per_rank,
@@ -292,7 +291,7 @@ __aicore__ inline void DispatchMetadata(
                     reinterpret_cast<__gm__ float*>(topk_weights), workspace, reinterpret_cast<__gm__ int32_t*>(send_head),
                     rank_ptr, channel_ptr, int32_t(td.rank), int32_t(td.num_channels), int32_t(ch), int32_t(begin),
                     int32_t(end - begin), int32_t(td.num_topk), int32_t(world), int32_t(experts_per_rank),
-                    td.topk_idx_buffer_offset, td.topk_weights_buffer_offset, td.num_topk * uint32_t(sizeof(topk_idx_t)),
+                    td.topk_idx_buffer_offset, td.topk_weights_buffer_offset, index_stride,
                     td.num_topk * uint32_t(sizeof(float)), td.has_topk_weights,
 #if DEEPEP_CLOS_DEBUG
                     td.num_max_tokens_per_rank,

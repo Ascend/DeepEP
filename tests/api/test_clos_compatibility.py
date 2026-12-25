@@ -535,7 +535,9 @@ def test_cached_core_override_preserves_handle_and_native_channel_layout(channel
         m._try_record_event = lambda _: None
         m._use_stream_after_event = lambda *a: nullcontext()
         m.torch = torch
-        torch.empty = lambda *a, **k: object()
+        def no_expert_placeholder(*a, **k):
+            raise AssertionError('cached dispatch allocated a tensor instead of passing the expert count')
+        torch.empty = no_expert_placeholder
         x = SimpleNamespace(size=lambda dim: (129, 2816)[dim], element_size=lambda: 2,
                             dtype='torch.bfloat16', device='npu:0')
         topk = SimpleNamespace(size=lambda dim: (129, 8)[dim], shape=(129, 8), new_empty=lambda shape: object())
@@ -559,9 +561,12 @@ def test_cached_core_override_preserves_handle_and_native_channel_layout(channel
             assert args[3] is weights
             assert args[12] == counts[-1]
             split = counts[-1] != {channels}
-            assert len(args) == (25 if split else 24 if {weighted} else 22)
-            if split: assert args[-1] == {channels}
-            if {weighted}: assert args[22] is layout[5] and args[23] == (not {expanded})
+            assert len(args) == (26 if {weighted} else 25 if split else 22)
+            assert args[6] is None
+            if split: assert args[24] == {channels}
+            if {weighted}:
+                assert args[2] is topk and args[22] is layout[5] and args[23] is True
+                assert args[24:] == (({channels} if split else 0), handle.num_experts)
             elif split: assert args[22:24] == (None, False)
             raise Submitted
         obj = SimpleNamespace(_ensure_alive=lambda: None, _validate_handle=lambda _: None,
@@ -1287,6 +1292,8 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
             ('dispatch','cached-dispatch','cached-dispatch-weighted','combine_unweighted','combine_weighted')}
         prep = ['flush','compute','sync',('barrier',1),'sync','comm']
         for api, fresh_options, storage, dtype, version, expected in [
+            ('v1', 8, 'shmem', 'bf16', 9, True), ('v2', 10, 'shmem', 'fp8', 9, True),
+            ('v2', 2, 'tensor', 'fp8', 9, True),
             ('v1', 8, 'shmem', 'fp8', 8, True), ('v2', 10, 'shmem', 'fp8', 8, True),
             ('v2', 2, 'tensor', 'fp8', 8, True),
             ('v1', 8, 'shmem', 'fp16', 7, True), ('v1', 8, 'shmem', 'fp16', 6, False),
@@ -1304,7 +1311,8 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
             paths = {'dispatch': expected, 'cached-dispatch': expected, 'cached-dispatch-weighted': expected}
             if dtype == 'fp16':  # Cached already used whole channels before v7.
                 paths['cached-dispatch'] = paths['cached-dispatch-weighted'] = True
-            metadata_options = {'dispatch': fresh_options, 'cached-dispatch-weighted': 1}
+            cached_options = 5 if version >= 8 and storage == 'shmem' else 1
+            metadata_options = {'dispatch': fresh_options, 'cached-dispatch-weighted': cached_options}
             args = bench.arguments(['--aiv','8','--warmup','1','--iterations','1'])
             args.api, args.num_aiv, args.dtype = api, 8, dtype
             args.permute_aiv = args.unpermute_aiv = 64
@@ -1316,8 +1324,11 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
             for op in ops:
                 assert samples[op]['whole_channel'] is paths.get(op)
                 assert samples[op]['sends_src_idx'] == (sends_src and op == 'dispatch')
+                sends_idx = op == 'dispatch' or (op == 'cached-dispatch-weighted' and
+                                                  (version < 9 or not cached_options & 4))
+                assert samples[op]['sends_topk_idx'] == sends_idx
                 scale_workers = None
-                if version >= 8 and op in paths:
+                if version >= 8 and dtype == 'fp8' and op in paths:
                     scale_workers = native.workers if native.scale_options else 0
                 assert samples[op]['packed_scale_workers'] == scale_workers
                 group = 8 if version >= 7 and native.workers == 1 else 1

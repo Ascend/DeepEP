@@ -67,6 +67,8 @@ static_assert(packed.weights_offset == idx_bytes && packed.bytes == idx_bytes + 
 static_assert(MakePackedChannelLayout(3*10*8, 7, false).bytes == idx_bytes);
 static_assert(MakePackedChannelLayout(0, 7, true).bytes == 0);
 static_assert(MakePackedChannelLayout(1, 3, true).weights_offset == 32);
+constexpr auto only_weights = MakePackedChannelLayout(3*10*8, 7, true, false);
+static_assert(only_weights.weights_offset == 0 && only_weights.bytes == 3*10*8*7*4);
 
 constexpr int64_t base = 64*512 + 34304; // control + aligned fresh notify for 256 experts
 constexpr auto layout(int64_t bytes, bool pack, bool cached = false, bool weighted = true, bool omit_src_idx = false) {
@@ -90,7 +92,7 @@ static_assert(fresh.packed_weights_offset == exact - elements*4 && cached.packed
 static_assert(layout(exact+31, true).packed_end_offset == exact);
 static_assert(layout(exact+32, true).packed_indices_offset == front+32);
 
-// Compact handles don't stage source rows. Fresh and Cached must agree on the packed tail.
+// Compact handles don't stage source rows. Legacy cached calls can still return indices.
 constexpr auto compact = layout(2<<20, false, false, true, true);
 static_assert(compact.topk_idx_buffer_offset == receive.src_idx_buffer_offset);
 static_assert(compact.total_bytes + 64*4 == receive.total_bytes);
@@ -98,6 +100,14 @@ constexpr auto compact_exact = exact - 64*4;
 static_assert(layout(compact_exact, true, false, true, true).packed_indices_offset == front-64*4);
 static_assert(layout(compact_exact, true, true, true, true).packed_indices_offset == front-64*4);
 static_assert(layout(compact_exact-1, true, true, true, true).total_bytes == 0);
+
+// A weights-only cached call omits both the receive and packed index regions.
+constexpr auto weight_front = base + compact.total_bytes - 64*16*sizeof(INDEX_TYPE);
+constexpr auto weight_exact = weight_front + elements*4;
+constexpr auto weight_layout = MakeDispatchWorkspaceLayout(
+    base, 64, 32, 64, 3072, 16, false, true, 0, 0, true, 1, weight_exact, true, true);
+static_assert(weight_layout.topk_weights_buffer_offset == compact.topk_idx_buffer_offset);
+static_assert(weight_layout.packed_weights_offset == weight_front && weight_layout.packed_end_offset == weight_exact);
 
 // No weight rows at either end of the workspace for an unweighted fresh dispatch.
 constexpr int64_t unweighted_front = front - 64*16*4;
@@ -578,7 +588,7 @@ constexpr bool check_plan_order(int32_t first, int32_t second) {
 static_assert(check_plan_order(7,8) && check_plan_order(8,8) && check_plan_order(8,7));
 
 // Run all lanes with a nonzero cache cursor, an empty peer and a short tail.
-template<uint32_t K, uint32_t rows = 33, bool grouped = false>
+template<uint32_t K, uint32_t rows = 33, bool grouped = false, bool omit = false>
 constexpr bool check_rows(bool weighted, int32_t last_token = 6 + 2 * rows) {
     constexpr uint32_t inputs = 2 * rows, stride = rows + 7;
     constexpr uint32_t first = grouped ? 2 : stride + 2, base = 2 * stride + first;
@@ -596,9 +606,9 @@ constexpr bool check_rows(bool weighted, int32_t last_token = 6 + 2 * rows) {
     for (auto& value : remote) value = -2;
     for (uint32_t t = 0; t < 128; ++t) {
         MetadataLane lane{{t}};
-        lane.PackPlanMetadataVf(plan+1, indices, weighted ? weights : nullptr, local,
+        lane.PackPlanMetadataVf(plan+1, indices, weighted ? weights : nullptr, omit ? nullptr : local,
             weighted ? local_w : nullptr, src, rows, INPUT_WINDOW(7, inputs), K, 1, 4, weighted);
-        lane.PackRemoteMetadataVf(plan, descriptors, indices, weighted ? weights : nullptr, remote,
+        lane.PackRemoteMetadataVf(plan, descriptors, indices, weighted ? weights : nullptr, omit ? nullptr : remote,
             weighted ? remote_w : nullptr, 2, rows+1, INPUT_WINDOW(7, inputs), K, 4, 2, 1, stride, weighted);
     }
     for (uint32_t row = 0; row < rows; ++row) {
@@ -607,7 +617,7 @@ constexpr bool check_rows(bool weighted, int32_t last_token = 6 + 2 * rows) {
         for (uint32_t k = 0; k < K; ++k) {
             const uint32_t i = row*K + k, j = (2*row+1)*K + k;
             const bool valid = indices[j] >= 4 && indices[j] < 8;
-            const int64_t id = bad ? -2 : valid ? indices[j] - 4 : -1;
+            const int64_t id = bad || omit ? -2 : valid ? indices[j] - 4 : -1;
             const float w = !bad && weighted && valid ? weights[j] : 0;
             if (local[i] != id || remote[base*K+i] != id ||
                 local_w[i] != w || remote_w[base*K+i] != w) return false;
@@ -619,6 +629,7 @@ static_assert(check_rows<8>(true) && check_rows<8>(false));
 static_assert(check_rows<8, 1>(true) && check_rows<8, 128>(false));
 static_assert(check_rows<8, 129>(true));
 static_assert(check_rows<8, 33, true>(true) && check_rows<8, 33, true>(false));
+static_assert(check_rows<8, 33, true, true>(true) && check_rows<8, 33, false, true>(true));
 #if DEEPEP_CLOS_DEBUG
 static_assert(check_rows<8>(true, -1) && check_rows<8>(false, 73) && check_rows<8, 129>(true, 265));
 #endif

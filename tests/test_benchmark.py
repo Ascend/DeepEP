@@ -49,21 +49,32 @@ METADATA = dict(
 
 
 @pytest.mark.parametrize("packed,slots", [(False, 3), (True, 6)])
-@pytest.mark.parametrize("dtype", ["bf16", "fp16"])
+@pytest.mark.parametrize("dtype", ["bf16", "fp16", "fp8"])
 def test_clos_weighted_cached_metadata_bytes(packed, slots, dtype):
     from benchmarks.clos.stage_metrics import byte_ledger, route_counts
 
     counts = route_counts([[[0, 2, 3], [2, 1, -1]], [[0, 1, 2], [3, -1, -1]]], 2)
 
-    def ledger(op):
+    def ledger(op, sends_idx=True):
         return byte_ledger(
-            counts, 0, tokens=2, hidden=128, topk=3, dtype=dtype, idx_bytes=8, op=op, channel_metadata=packed
+            counts,
+            0,
+            tokens=2,
+            hidden=128,
+            topk=3,
+            dtype=dtype,
+            idx_bytes=8,
+            op=op,
+            channel_metadata=packed,
+            sends_topk_idx=sends_idx,
         )
 
     fresh, cached, weighted = map(ledger, ("dispatch", "cached-dispatch", "cached-dispatch-weighted"))
-    for row in (fresh, cached, weighted, ledger("combine_weighted"), ledger("combine_unweighted")):
-        assert row["remote_x_bytes"] == row["remote_tx_rows"] * 128 * 2
-        assert row["remote_scale_bytes"] == 0
+    for op in ("dispatch", "cached-dispatch", "cached-dispatch-weighted", "combine_weighted", "combine_unweighted"):
+        row = ledger(op)
+        fp8 = dtype == "fp8" and not op.startswith("combine")
+        assert row["remote_x_bytes"] == row["remote_tx_rows"] * 128 * (1 if fp8 else 2)
+        assert row["remote_scale_bytes"] == (row["remote_tx_rows"] * 4 if fp8 else 0)
     assert fresh["remote_src_idx_bytes"] == 8 and weighted["remote_src_idx_bytes"] == 0
     compact = byte_ledger(
         counts,
@@ -83,6 +94,11 @@ def test_clos_weighted_cached_metadata_bytes(packed, slots, dtype):
     assert weighted["remote_weight_bytes"] == slots * 4
     assert weighted["remote_application_bytes"] == cached["remote_application_bytes"] + slots * 12
     assert fresh["official_logical_bytes"] == cached["official_logical_bytes"] == weighted["official_logical_bytes"]
+    weights_only = ledger("cached-dispatch-weighted", False)
+    assert weights_only["remote_topk_idx_bytes"] == 0
+    assert weights_only["remote_weight_bytes"] == slots * 4
+    assert weights_only["remote_application_bytes"] == cached["remote_application_bytes"] + slots * 4
+    assert weights_only["official_logical_bytes"] == weighted["official_logical_bytes"]
 
 
 @pytest.mark.parametrize(
@@ -286,20 +302,26 @@ def test_profile_rejects_obsolete_kernel_names(tmp_path, current, obsolete):
         parse_profile(tmp_path, "combine_unweighted" if combine else "cached-dispatch", expanded, 1, 0, 8)
 
 
-def test_v2_bandwidth_rejects_fp16():
-    from benchmarks.clos.bench_v2_bandwidth import arguments
+@pytest.fixture
+def bandwidth_cli(monkeypatch):
+    # Run with the same sibling imports as python benchmarks/clos/bench_v2_bandwidth.py.
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "benchmarks" / "clos"))
+    import bench_v2_bandwidth
+
+    return bench_v2_bandwidth
+
+
+def test_v2_bandwidth_rejects_fp16(bandwidth_cli):
 
     with pytest.raises(SystemExit):
-        arguments(["--dtypes", "fp16"])
+        bandwidth_cli.arguments(["--dtypes", "fp16"])
 
 
-def test_bandwidth_report_rejects_obsolete_format(tmp_path):
-    from benchmarks.clos.bench_v2_bandwidth import arguments, report
-
-    assert arguments([]).api == "v2"
+def test_bandwidth_report_rejects_obsolete_format(tmp_path, bandwidth_cli):
+    assert bandwidth_cli.arguments([]).api == "v2"
     (tmp_path / "plan.json").write_text(json.dumps({"format_version": 1, "api": "v2"}))
     with pytest.raises(ValueError, match="unsupported benchmark report format"):
-        report(tmp_path)
+        bandwidth_cli.report(tmp_path)
 
 
 @pytest.mark.parametrize("stage", ["permute", "unpermute"])

@@ -35,6 +35,10 @@ using GM_ADDR = uint64_t;
 constexpr unsigned kDispatchScalePackThreads = 128;
 constexpr unsigned dim3(unsigned n) { return n; }
 struct PackDispatchPeerScalesVf {};
+constexpr void WaitPackedScaleReady(const DispatchTilingData& td, uint32_t, uint32_t first, uint64_t mask) {
+    if (!mask || first != 16 * td.udma_workers_per_peer || mask != td.packed_scale_ready)
+        throw "unexpected scale producer set";
+}
 template<class VF>
 constexpr void asc_vf_call(unsigned threads, const uint32_t*, uint32_t* packed, const int32_t*, const int32_t*,
                            unsigned, unsigned channels, unsigned, unsigned, unsigned, uint64_t, uint64_t,
@@ -57,7 +61,7 @@ template<class T> struct LocalTensor {
 """
         + prefix
         + submit
-        + cpp_functions(source, "DispatchPeerScales")
+        + cpp_functions(source, "PackedScaleProducerMask", "DispatchPeerScales")
         + r"""
 constexpr uint64_t plan = 1ULL << 36, workspace = 2 * plan;
 constexpr uint64_t src = 0x1000, idx = 0x2000, weight = 0x10000;
@@ -137,9 +141,9 @@ constexpr bool check(unsigned channels, unsigned workers, bool cached, bool weig
                 if (!count) continue;
                 const unsigned first = before + rows(p, c) - count;
                 const uint64_t pos = slab + (workers == 1 ? first : c * stride);
-                expected += 1 + weights;
-                if (!sender.match(p, kOutputTopkWord, direct && !omit, idx, index_bytes, base + first,
-                                  t.packed_channel_indices + pos * index_bytes, count)) return false;
+                expected += unsigned(!omit) + weights;
+                if (!omit && !sender.match(p, kOutputTopkWord, direct, idx, index_bytes, base + first,
+                                          t.packed_channel_indices + pos * index_bytes, count)) return false;
                 if (weights && !sender.match(p, kOutputWeightWord, direct, weight, weight_bytes, base + first,
                                              t.packed_channel_weights + pos * weight_bytes, count)) return false;
             }
@@ -155,6 +159,9 @@ static_assert(check(2, 1, false, true, false, false));
 static_assert(check(8, 1, false, false, true, false));
 static_assert(check(18, 1, false, true, true, false));
 static_assert(check(18, 1, true, true, true, true));
+static_assert(check(32, 1, true, true, false, true));
+static_assert(check(18, 2, true, true, false, true));
+static_assert(check(32, 2, true, true, true, true));
 static_assert(check(32, 1, false, true, true, false));
 static_assert(check(32, 1, true, true, false, false));
 static_assert(check(64, 1, false, true, false, false));
@@ -180,7 +187,8 @@ static_assert(split_span());
 // Local peer slots and remote ranks deliberately have different indices.
 constexpr bool scale_ranges(unsigned channels, unsigned workers, bool helpers) {
     DispatchTilingData t{};
-    t.num_channels = channels; t.udma_workers_per_peer = workers; t.packed_scale_ready = helpers;
+    t.num_channels = channels; t.udma_workers_per_peer = workers;
+    t.world_size = 512; t.udma_peers_per_worker = 32; t.block_dim = workers * 16 + 26;
     t.num_tokens = 16384; t.num_scales = 22; t.scale_element_bytes = 4;
     int32_t bases[512]{}, ends[2 * 64]{};
     bases[511] = 101; bases[1] = 23;
@@ -191,9 +199,15 @@ constexpr bool scale_ranges(unsigned channels, unsigned workers, bool helpers) {
     for (unsigned lane = 0; lane < workers; ++lane) {
         Sender sender;
         uint32_t packed[1024]{};
-        DispatchPeerScales(sender, prefixes, t, 3 * workers + lane, nullptr, packed, nullptr, nullptr, 8);
         const unsigned begin = lane ? channels / 2 : 0;
         const unsigned end = workers == 2 && !lane ? channels / 2 : channels;
+        uint64_t expected_mask = 0;
+        for (unsigned p = 0; p < 2; ++p)
+            for (unsigned c = begin; c < end; ++c)
+                if (rows(p, c)) expected_mask |= 1ULL << ((sender.Rank(p) * channels + c) % 26);
+        if (PackedScaleProducerMask(sender, prefixes, channels, begin, end, 26) != expected_mask) return false;
+        t.packed_scale_ready = helpers ? expected_mask : 0;
+        DispatchPeerScales(sender, prefixes, t, 3 * workers + lane, nullptr, packed, nullptr, nullptr, 8);
         unsigned n = 0;
         for (unsigned p = 0; p < 2; ++p) {
             const unsigned peer = sender.Rank(p);
@@ -215,11 +229,31 @@ static_assert(scale_ranges(32, 1, true) && scale_ranges(8, 1, false));
 static_assert(scale_ranges(18, 2, false) && scale_ranges(18, 2, true)); // empty second half for peer 1
 static_assert(scale_ranges(64, 2, true) && scale_ranges(32, 2, false));
 
+constexpr bool scale_helpers() {
+    struct OnePeer {
+        constexpr unsigned Count() const { return 1; }
+        constexpr unsigned Rank(unsigned) const { return 3; }
+    } sender;
+    int32_t ends[64]{};
+    DispatchPrefixCache prefixes{{nullptr}, {ends}, 64, true};
+    if (PackedScaleProducerMask(sender, prefixes, 32, 0, 16, 26)) return false;
+    for (int i = 0; i < 64; ++i) ends[i] = i + 1;
+    // EP4 / 32 AIVs: 6 senders and 26 producers. Each half needs only 16,
+    // including wraparound from producer 25 to 0.
+    const auto lo = PackedScaleProducerMask(sender, prefixes, 32, 0, 16, 26);
+    const auto hi = PackedScaleProducerMask(sender, prefixes, 32, 16, 32, 26);
+    return lo == ((0xffULL << 18) | 0xffU) && hi == (0xffffULL << 8) &&
+        PackedScaleProducerMask(sender, prefixes, 32, 0, 32, 1) == 1 &&
+        PackedScaleProducerMask(sender, prefixes, 64, 0, 64, 63) == (UINT64_MAX >> 1);
+}
+static_assert(scale_helpers());
+
 constexpr bool large_scales() {
     constexpr unsigned limit = (256U << 20) / 88U;
     DispatchTilingData t{};
     t.num_tokens = limit + 3; t.num_scales = 22; t.scale_element_bytes = 4;
-    t.num_channels = 8; t.udma_workers_per_peer = 1; t.packed_scale_ready = 1;
+    t.num_channels = 8; t.udma_workers_per_peer = 1; t.packed_scale_ready = 1ULL << 15;
+    t.world_size = 512; t.udma_peers_per_worker = 32; t.block_dim = 32;
     int32_t ends[16]{};
     ends[7] = limit + 3; ends[15] = limit;
     DispatchPrefixCache prefixes{{nullptr}, {ends}, 8, true};

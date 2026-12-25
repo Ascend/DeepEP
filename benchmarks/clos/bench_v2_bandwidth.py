@@ -503,6 +503,7 @@ def measure_operators(
         metadata_pack_storage = None
         metadata_group_size = None
         packed_scale_workers = None
+        sends_topk_idx = op in ("dispatch", "cached-dispatch-weighted")
         if op in dispatch_diagnostics.OPS:
             native = load_native_module()
             # Older wheels report an experiment setting, even for a tiled launch.
@@ -519,9 +520,13 @@ def measure_operators(
                 if whole_channel != expected:
                     raise RuntimeError(f"{op} whole_channel={whole_channel}, expected {expected}")
             channel_metadata = bool(native.last_dispatch_channel_metadata())
+            options = native.last_dispatch_metadata_options() if channel_metadata or pipeline_version >= 8 else 0
+            if pipeline_version >= 9 and op == "cached-dispatch-weighted":
+                # Before v9 bit 2 omitted the return tensor, but indices still went to SHMEM.
+                sends_topk_idx = not bool(options & (1 << 2))
             if pipeline_version >= 8 and args.dtype == "fp8":
                 # Zero denotes per-row fallback. Older wheels didn't report scale packing.
-                packed_scale_workers = launch[2] if native.last_dispatch_metadata_options() & (1 << 4) else 0
+                packed_scale_workers = launch[2] if options & (1 << 4) else 0
             if channel_metadata:
                 # The worker count is per peer, independent of the payload schedule and AIV count.
                 grouped = (
@@ -532,11 +537,12 @@ def measure_operators(
                 metadata_group_size = 8 if grouped else 1
                 # Fresh reports SHMEM in bit 3. Cached weight packing (bit 0) always uses SHMEM.
                 shmem_bit = 1 << 3 if op == "dispatch" else 1
-                metadata_pack_storage = "shmem" if native.last_dispatch_metadata_options() & shmem_bit else "tensor"
+                metadata_pack_storage = "shmem" if options & shmem_bit else "tensor"
         sends_src_idx = op == "dispatch" and fresh_has_src_idx
         operators[op] = dict(
             profile=profile,
             sends_src_idx=sends_src_idx,
+            sends_topk_idx=sends_topk_idx,
             whole_channel=whole_channel,
             channel_metadata=channel_metadata,
             metadata_pack_storage=metadata_pack_storage,
@@ -554,6 +560,7 @@ def measure_operators(
                 op=op,
                 channel_metadata=channel_metadata,
                 sends_src_idx=sends_src_idx,
+                sends_topk_idx=sends_topk_idx,
             ),
         )
         write_json(destination / op / "measurement.json", operators[op])
@@ -1082,6 +1089,7 @@ def report(root):
                     op=op,
                     channel_metadata=data.get("channel_metadata", False),
                     sends_src_idx=data.get("sends_src_idx", op == "dispatch"),
+                    sends_topk_idx=data.get("sends_topk_idx", True),
                 )
                 if data["bytes"] != expected:
                     raise ValueError("byte ledger changed")
@@ -1232,7 +1240,7 @@ def report(root):
             if row.get("metric") in ("metadata_wqes", "metadata_flushes"):
                 print(
                     f"{row['case']} / {row['op']} / {row['metric']} mean_per_rank={row['mean_per_rank_sum']:.1f} "
-                    f"metadata_group_size={row['metadata_group_size']}"
+                    f"metadata_group_size={row['metadata_group_size']} sends_topk_idx={row['sends_topk_idx']}"
                 )
             if row.get("metric") in (
                 "begin_us",

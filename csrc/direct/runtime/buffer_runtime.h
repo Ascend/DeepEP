@@ -106,7 +106,7 @@ public:
         c10::optional<int64_t> num_max_tokens_per_rank = c10::nullopt, int64_t udma_peers_per_worker = 4,
         int64_t udma_wqes_per_visit = 8, c10::optional<torch::Tensor> cached_dispatch_plan = c10::nullopt,
         const std::vector<int64_t>& launch_plan = {}, c10::optional<torch::Tensor> cached_send_head = c10::nullopt,
-        bool allow_omit_topk_output = false, int64_t notify_num_aiv = 0);
+        bool allow_omit_topk_output = false, int64_t notify_num_aiv = 0, int64_t cached_num_experts = 0);
 
     std::tuple<ascend_deepep::ops::DispatchResult, std::vector<torch::Tensor>> IntranodeDispatchWithHandle(
         torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<torch::Tensor> topk_idx,

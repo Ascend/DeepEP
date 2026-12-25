@@ -351,8 +351,10 @@ Fresh 读取本次 Notify 的路由计划，Cached 和带权 Cached 复用 handl
 该 peer 的索引也只加载一次。每次访问的 WQE 上限和目标行顺序保持不变。
 FP8 的一个索引对应一行数据。启用 scale 打包时，先提交 `x`，再按 peer 合并连续的 scale。
 单 worker 发送整个 peer，双 worker 各发前半或后半段逻辑 Channel。每个非空区间用一条 WQE，
-超过 256 MiB 时按完整行拆分。打包由辅助核完成时复用已有的就绪信号。没有辅助核时，各发送核只打包自己
-负责的连续区间。空区间跳过数据发送，保留原有的完成标记。未打包时，`x` 和 scale 各用一个 WQE。
+超过 256 MiB 时按完整行拆分。只有辅助核清零并发布各自的就绪信号。发送核从 UB 前缀中找出
+自己负责的非空 Channel，按 `(peer * num_channels + channel) % num_helpers` 计算辅助核编号，
+合并多个 peer 对同一辅助核的依赖。没有辅助核时，各发送核只打包自己负责的连续区间。
+空区间跳过数据发送，保留原有的完成标记。未打包时，`x` 和 scale 各用一个 WQE。
 启用 scale 打包时，本卡也按通道使用 SIMT 收集 scale。行连续和列连续输入共用同一份路由计划，
 按输入 stride 读取，直接写入最终的 `recv_x_scales`。
 所有 peer 路径均已移除 `65536 / EP` 的源 token 分块限制。Notify 和 Token 调度沿用原有分块策略。
@@ -428,17 +430,23 @@ Cached Dispatch、带权 Cached Dispatch 各采样 5 次。命令不变。正常
 的 V1 Fresh FP16 应为 `false`，其余 peer 路径应为 `true`。Combine 和无法提供该信息的早期版本留空。
 
 V1/V2 的 Fresh 和带权 Cached Dispatch 在 peer UDMA 通道打包路径上，
-每个 peer 只有一个 worker 时，每 8 个连续 Channel 合并发送一次 Top-K 索引和权重。
+每个 peer 只有一个 worker 时，每 8 个连续 Channel 合并发送一次所需的 Top-K 字段。
 每个非空组的每个字段各用一条 WQE，尾组按实际行数发送，空组跳过。超出单条 WQE
 长度上限时分段。多 worker 按原分工逐通道发送。紧凑 Combine 的回传计划由 Notify 生成，
 Fresh Dispatch 无需分配、发送或回拷 `recv_src_idx`。本卡打包和 SIMT 元数据路径也跳过该字段。
 Payload 和 Top-K 保持各自的通道分工。Scale 合并适用于 Fresh、无权 Cached 和带权 Cached。
 
+带权 Cached 从 handle 读取输入专家索引，继续将不属于目标 rank 的权重置零。默认只生成和发送权重，
+本卡也跳过接收索引的写入。V2 展开时复用已保存的 Permute 映射。V2 直接向内部接口传递专家总数，
+无需为每次 Cached 调用分配专家计数占位张量。Buffer 容量仍需覆盖 Fresh。
+
 `measurement.json`、`summary.csv` 和 `dispatch_diagnostics.csv` 的 `metadata_group_size`
 表示 Top-K 合并的 Channel 数，单 worker 为 `8`，多 worker 或旧版逐通道路径为 `1`，
 未打包或旧报告未记录时留空。对 BF16/FP16 常规长度，报告按输入路由逐 rank 校验每次
 诊断采样的 `metadata_wqes`。令 `channels` 和 `groups` 分别为对所有远端 peer 求和的非空
-通道数和非空组数，紧凑布局下带权 Fresh 和带权 Cached 均应为 `2 * groups`。
+通道数和非空组数，紧凑布局下带权 Fresh 应为 `2 * groups`。发送流水版本 9 起，带权 Cached
+默认只发送权重，应为 `groups`。`sends_topk_idx` 记录实际是否发送索引。旧版带权 Cached 即使
+不返回索引张量，仍向 SHMEM 发送索引，按 `2 * groups` 统计。逻辑带宽分子不随传输字段变化。
 `sends_src_idx` 标记实际是否传输源索引。旧版或索引布局的 Fresh 还要加上 `channels` 条 WQE。
 紧凑 Fresh 的 `remote_src_idx_bytes` 为 0，官方逻辑带宽分子保持不变。
 从发送流水版本 8 起，FP8 的 `measurement.json`、`summary.csv` 和 `dispatch_diagnostics.csv` 用 `packed_scale_workers`

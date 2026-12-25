@@ -40,6 +40,7 @@ DispatchResult Dispatch(
     void* dispatch_output_control = nullptr, const std::vector<int64_t>& launch_plan = {},
     c10::optional<torch::Tensor> cached_send_head = c10::nullopt, bool allow_omit_topk_output = false,
     bool layout_inputs_prepared = false, int64_t notify_num_aiv = 0, trace::KernelTrace* trace_sink = nullptr,
-    c10::optional<torch::Tensor>* v1_combine_plan = nullptr, c10::optional<torch::Tensor> topk_snapshot = c10::nullopt);
+    c10::optional<torch::Tensor>* v1_combine_plan = nullptr, c10::optional<torch::Tensor> topk_snapshot = c10::nullopt,
+    int64_t cached_num_experts = 0);
 
 }  // namespace ascend_deepep::ops

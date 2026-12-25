@@ -99,7 +99,11 @@ __aicore__ inline void DispatchUdmaKernelImpl(
     rank_prefix_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rank_prefix_matrix));
     local_shmem_gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(symmetric_buffer));
 
-    const bool overlap_scales = tiling.packed_scale_ready != 0;
+    const uint32_t scale_first = tiling.packed_scale_ready
+        ? ascend_deepep::udma::MetadataFirst(world_size, tiling.udma_peers_per_worker, core_num,
+              tiling.udma_peer_order, tiling.udma_ranks_per_group, tiling.udma_workers_per_peer)
+        : uint32_t(core_num);
+    const bool scale_producer = uint32_t(core_idx) >= scale_first;
     if (tiling.has_x_scales && tiling.needs_x_scales_pack && !tiling.packed_peer_scales) {
         dispatch_scales = symmetric_buffer + tiling.x_scales_input_buffer_offset;
         asc_vf_call<ascend_deepep::PackDispatchScalesSimtVf>(
@@ -111,7 +115,7 @@ __aicore__ inline void DispatchUdmaKernelImpl(
     const uint32_t staging_capacity = kDispatchStageBytes;
     const int32_t staging_buffer_mask = staging_buffer_stride * 2U <= staging_capacity ? 1 : 0;
     ascend_deepep::UbWorkspace resource;
-    if (overlap_scales)
+    if (scale_producer)
         ascend_deepep::udma::StorePackedScaleReady(resource, tiling, uint32_t(core_idx), 0U);
     auto staging_pingpong_ub = resource.template GetBufferByByte<uint8_t>(0);
     AscendC::DataCopyPadExtParams<uint8_t> uint8_pad_params{false, 0, 0, 0};
@@ -143,24 +147,20 @@ __aicore__ inline void DispatchUdmaKernelImpl(
         tiling.udma_token_schedule ? ascend_deepep::udma::TokenWorkers(core_num) : tiling.udma_workers_per_peer * tiling.udma_qps_per_worker);
 
     trace.Mark(Trace::BeginDone);
-    if (overlap_scales) {
-        const uint32_t first = ascend_deepep::udma::MetadataFirst(world_size, tiling.udma_peers_per_worker,
-            core_num, tiling.udma_peer_order, tiling.udma_ranks_per_group, tiling.udma_workers_per_peer);
-        if (uint32_t(core_idx) >= first) {
-            const uint32_t worker = uint32_t(core_idx) - first, workers = uint32_t(core_num) - first;
-            const uint32_t channel_tokens = (tiling.num_tokens + tiling.num_channels - 1U) / tiling.num_channels;
-            asc_vf_call<ascend_deepep::PackDispatchPeerScalesVf>(dim3(128),
-                reinterpret_cast<const __gm__ uint32_t*>(x_scales),
-                reinterpret_cast<__gm__ uint32_t*>(tiling.packed_peer_scales),
-                reinterpret_cast<const __gm__ int32_t*>(dispatch_plan),
-                reinterpret_cast<const __gm__ int32_t*>(channel_prefix_matrix),
-                tiling.rank, tiling.num_channels, (channel_tokens + 7U) / 8U * 8U,
-                tiling.num_tokens, tiling.num_scales, tiling.scale_token_stride, tiling.scale_hidden_stride,
-                worker, tiling.world_size * tiling.num_channels, workers);
-            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
-            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
-            ascend_deepep::udma::StorePackedScaleReady(resource, tiling, uint32_t(core_idx), 1U);
-        }
+    if (scale_producer) {
+        const uint32_t worker = uint32_t(core_idx) - scale_first, workers = uint32_t(core_num) - scale_first;
+        const uint32_t channel_tokens = (tiling.num_tokens + tiling.num_channels - 1U) / tiling.num_channels;
+        asc_vf_call<ascend_deepep::PackDispatchPeerScalesVf>(dim3(128),
+            reinterpret_cast<const __gm__ uint32_t*>(x_scales),
+            reinterpret_cast<__gm__ uint32_t*>(tiling.packed_peer_scales),
+            reinterpret_cast<const __gm__ int32_t*>(dispatch_plan),
+            reinterpret_cast<const __gm__ int32_t*>(channel_prefix_matrix),
+            tiling.rank, tiling.num_channels, (channel_tokens + 7U) / 8U * 8U,
+            tiling.num_tokens, tiling.num_scales, tiling.scale_token_stride, tiling.scale_hidden_stride,
+            worker, tiling.world_size * tiling.num_channels, workers);
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
+        ascend_deepep::udma::StorePackedScaleReady(resource, tiling, uint32_t(core_idx), 1U);
     }
 
     // Dedicated helpers copy while payload owners start UDMA. In shared mode

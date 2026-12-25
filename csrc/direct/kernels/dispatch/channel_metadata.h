@@ -39,7 +39,8 @@ __simt_vf__ __launch_bounds__(128) inline void PackPlanMetadataVf(
         const topk_idx_t expert = indices[input];
         const bool valid =
             expert >= topk_idx_t(peer * experts_per_rank) && expert < topk_idx_t((peer + 1U) * experts_per_rank);
-        output_indices[item] = valid ? expert - topk_idx_t(peer * experts_per_rank) : topk_idx_t(-1);
+        if (output_indices)
+            output_indices[item] = valid ? expert - topk_idx_t(peer * experts_per_rank) : topk_idx_t(-1);
         if (has_weights) output_weights[item] = valid ? weights[input] : 0.0f;
         if (output_src != nullptr && k == 0) output_src[row] = int32_t(token);
     }
@@ -92,7 +93,8 @@ __simt_vf__ __launch_bounds__(128) inline void PackRemoteMetadataVf(
             const topk_idx_t expert = indices[input];
             const bool valid =
                 expert >= topk_idx_t(peer * experts_per_rank) && expert < topk_idx_t((peer + 1U) * experts_per_rank);
-            output_indices[base + item] = valid ? expert - topk_idx_t(peer * experts_per_rank) : topk_idx_t(-1);
+            if (output_indices)
+                output_indices[base + item] = valid ? expert - topk_idx_t(peer * experts_per_rank) : topk_idx_t(-1);
             if (has_weights) output_weights[base + item] = valid ? weights[input] : 0.0f;
         }
     }
@@ -395,7 +397,8 @@ __aicore__ inline void PackPeerChannelMetadata(Resource& resource, GM_ADDR plan,
             dim3(128), reinterpret_cast<__ubuf__ int32_t*>(tokens.GetPhyAddr()),
             reinterpret_cast<__ubuf__ topk_idx_t*>(indices.GetPhyAddr()),
             reinterpret_cast<__ubuf__ float*>(weights.GetPhyAddr()),
-            reinterpret_cast<__gm__ topk_idx_t*>(output_indices) + uint64_t(row) * td.num_topk,
+            output_indices ? reinterpret_cast<__gm__ topk_idx_t*>(output_indices) + uint64_t(row) * td.num_topk
+                           : nullptr,
             td.has_topk_weights ? reinterpret_cast<__gm__ float*>(output_weights) + uint64_t(row) * td.num_topk
                                 : nullptr,
             output_src ? reinterpret_cast<__gm__ int32_t*>(output_src) + row : nullptr, window.rows, window.input_begin,

@@ -120,10 +120,12 @@ DispatchRouteLayout MakeDispatchRouteLayout(int64_t ranks, int64_t channels, int
     return layout;
 }
 
-PackedChannelLayout MakePackedChannelLayout(int64_t plan_elements, int64_t topk, bool has_weights)
+PackedChannelLayout MakePackedChannelLayout(int64_t plan_elements, int64_t topk, bool has_weights,
+                                            bool has_indices = true)
 {
     const auto elements = CheckedMulInt64(plan_elements, topk, "metadata elements");
-    const auto index_bytes = CheckedMulInt64(elements, sizeof(ascend_deepep::topk_idx_t), "packed indices");
+    const auto index_bytes =
+        has_indices ? CheckedMulInt64(elements, sizeof(ascend_deepep::topk_idx_t), "packed indices") : 0;
     if (!has_weights) return {0, index_bytes};
     const auto weights_offset = AlignUpInt64(index_bytes, kDispatchWorkspaceAlignment);
     const auto weight_bytes = CheckedMulInt64(elements, sizeof(float), "packed weights");
@@ -206,7 +208,7 @@ DispatchWorkspaceLayout MakeDispatchWorkspaceLayout(int64_t base_offset, int64_t
     // Each channel rounds its token slice up to eight rows, even when T < channels.
     const auto padded_tokens = AlignUpInt64(pack_capacity, num_channels * kDispatchLayoutAlignElems);
     const auto packed_rows = CheckedMulInt64(world_size, padded_tokens, "packed metadata rows");
-    const auto packed = MakePackedChannelLayout(packed_rows, num_topk, has_topk_weights);
+    const auto packed = MakePackedChannelLayout(packed_rows, num_topk, has_topk_weights, has_topk_idx);
     cursor = AppendWorkspaceRegion(cursor, packed.bytes, "packed metadata");
     if (static_cast<std::size_t>(cursor) > workspace_bytes) {
         // Explicitly sized buffers may have room only for the receive regions.
@@ -385,7 +387,8 @@ DispatchResult Dispatch(
     std::vector<torch::Tensor>* public_handle, bool defer_public_expert_prefix, void* dispatch_output_control,
     const std::vector<int64_t>& launch_plan, c10::optional<torch::Tensor> cached_send_head, bool allow_omit_topk_output,
     bool layout_inputs_prepared, int64_t notify_num_aiv, trace::KernelTrace* trace_sink,
-    c10::optional<torch::Tensor>* v1_combine_plan, c10::optional<torch::Tensor> topk_snapshot)
+    c10::optional<torch::Tensor>* v1_combine_plan, c10::optional<torch::Tensor> topk_snapshot,
+    int64_t cached_num_experts)
 {
     DispatchHostTiming host_timing;
     trace::HostDispatchProbe probe(rank,
@@ -447,7 +450,7 @@ DispatchResult Dispatch(
         return value ? std::strcmp(value, "1") == 0 : default_value;
     };
     const bool direct_metadata = enabled_option("DEEPEP_CLOS_DISPATCH_METADATA_DIRECT", true);
-    const bool omit_topk_output = use_udma && cached_mode && topk_weights.has_value() && allow_omit_topk_output &&
+    const bool omit_topk_output = cached_mode && topk_weights.has_value() && allow_omit_topk_output &&
                                   enabled_option("DEEPEP_CLOS_CACHED_OMIT_TOPK_OUTPUT", true);
     const bool metadata_src_256 = enabled_option("DEEPEP_CLOS_DISPATCH_SRC_IDX_256");
     const bool metadata_topk_256 = enabled_option("DEEPEP_CLOS_DISPATCH_TOPK_256");
@@ -572,7 +575,13 @@ DispatchResult Dispatch(
         TORCH_CHECK(workers <= resolved_num_aiv && workers * udma_launch.qps <= ascend_deepep::udma::kQpCount,
                     "UDMA peer grouping exceeds the AIV or 32-QP pool budget");
     }
-    const int64_t num_experts = num_tokens_per_expert.has_value() ? num_tokens_per_expert->numel() : 0;
+    // V2 already knows the global expert count. Cached Notify never reads the count tensor.
+    TORCH_CHECK(cached_num_experts == 0 ||
+                    (cached_mode && topk_weights && !num_tokens_per_expert && cached_num_experts > 0),
+                "cached_num_experts is only valid for weighted cached dispatch without an expert count tensor");
+    const int64_t num_experts = num_tokens_per_expert ? num_tokens_per_expert->numel() : cached_num_experts;
+    TORCH_CHECK(!cached_mode || !topk_weights || (num_experts > 0 && num_experts % world_size == 0),
+                "weighted cached dispatch requires a positive expert count divisible by world_size");
     TORCH_CHECK(cached_mode || num_experts > 0, "num_tokens_per_expert must not be empty");
     TORCH_CHECK(num_tokens <= std::numeric_limits<int32_t>::max(), "num_tokens must fit int32 dispatch tiling");
     TORCH_CHECK(hidden <= std::numeric_limits<int32_t>::max(), "hidden must fit int32 dispatch tiling");
@@ -620,9 +629,10 @@ DispatchResult Dispatch(
     const bool peer_handle = peer_dispatch && (public_handle || v1_combine_plan);
     const bool build_combine_plan = peer_handle && !cached_mode && num_topk > 0;
     const bool omit_src_idx = build_combine_plan || (peer_handle && cached_mode);
+    const bool return_topk = topk_idx.has_value() && !omit_topk_output;
     const DispatchWorkspaceLayout dispatch_workspace = MakeDispatchWorkspaceLayout(
         CheckedAddInt64(control_bytes, reserved_notify_workspace_bytes, "dispatch workspace base"), world_size,
-        num_channels, recv_buffer_tokens, hidden_bytes, num_topk, topk_idx.has_value(), topk_weights.has_value(),
+        num_channels, recv_buffer_tokens, hidden_bytes, num_topk, return_topk, topk_weights.has_value(),
         scale_row_bytes,
         CheckedMulInt64(
             // Reserve from capacity, including ranks with T=0.
@@ -740,13 +750,14 @@ DispatchResult Dispatch(
         tiling.channel_metadata_tile_tokens = metadata_tile.tokens;
         LastDispatchChannelMetadataTileTokens() = metadata_tile.tokens;
         const int64_t length = CheckedAddInt64(num_tokens, num_channels - 1, "metadata channel length") / num_channels;
-        const int64_t row_bytes = CheckedMulInt64(num_topk, sizeof(ascend_deepep::topk_idx_t), "metadata index row");
+        const int64_t row_bytes = CheckedMulInt64(
+            num_topk, return_topk ? sizeof(ascend_deepep::topk_idx_t) : sizeof(float), "metadata output row");
         TORCH_CHECK(CheckedMulInt64(length, row_bytes, "metadata channel WQE bytes") <= UINT32_MAX,
                     "channel metadata exceeds WQE byte-count capacity");
         TORCH_CHECK(!cached_weight_pack || symmetric_buffer, "cached weight packing requires a symmetric workspace");
         TORCH_CHECK(!cached_weight_pack || packed_in_shmem, "cached dispatch input overlaps its packed SHMEM metadata");
         if (packed_in_shmem) {
-            tiling.packed_channel_indices = packed_begin;
+            if (return_topk) tiling.packed_channel_indices = packed_begin;
             if (topk_weights) tiling.packed_channel_weights = workspace_base + dispatch_workspace.packed_weights_offset;
         }
         tiling.channel_metadata = 1;
@@ -1034,7 +1045,6 @@ DispatchResult Dispatch(
     torch::Tensor recv_x;
     c10::optional<torch::Tensor> recv_x_scales, recv_topk_idx, recv_topk_weights, recv_src_idx;
     const auto scale_options = x_scales ? x_scales->options() : torch::TensorOptions{};
-    const bool return_topk = topk_idx.has_value() && !omit_topk_output;
     allocator.EmptyBatch({
         {&recv_x, {num_recv_tokens, hidden}, x.options()},
         {x_scales ? &recv_x_scales.emplace() : nullptr, {num_recv_tokens, num_scales}, scale_options},

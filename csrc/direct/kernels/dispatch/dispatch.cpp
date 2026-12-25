@@ -288,7 +288,8 @@ __aicore__ inline void DispatchMteKernelImpl(
                     for (int32_t topk = 0; topk < num_topk; ++topk) {
                         const int32_t expert = static_cast<int32_t>(topk_idx_gm.GetValue(token * num_topk + topk));
                         const bool is_local = expert >= local_expert_begin && expert < local_expert_end;
-                        topk_idx_ub.SetValue(topk, is_local ? expert - local_expert_begin : -1);
+                        if (!tiling.omit_topk_output)
+                            topk_idx_ub.SetValue(topk, is_local ? expert - local_expert_begin : -1);
                         if (tiling.has_topk_weights != 0) {
                             topk_weights_ub.SetValue(
                                 topk, is_local ? topk_weights_gm.GetValue(token * num_topk + topk) : 0.0F);
@@ -297,12 +298,13 @@ __aicore__ inline void DispatchMteKernelImpl(
 
                     AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID3);
                     AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID3);
-                    AscendC::DataCopyExtParams topk_idx_store_params(1, topk_idx_row_bytes, 0, 0, 0);
-                    AscendC::DataCopyPad(
-                        remote_shmem_gm
-                            [tiling.topk_idx_buffer_offset +
-                             static_cast<uint64_t>(recv_position) * topk_idx_row_stride],
-                        topk_idx_bytes_ub, topk_idx_store_params);
+                    if (!tiling.omit_topk_output) {
+                        AscendC::DataCopyExtParams topk_idx_store_params(1, topk_idx_row_bytes, 0, 0, 0);
+                        AscendC::DataCopyPad(
+                            remote_shmem_gm[tiling.topk_idx_buffer_offset +
+                                            static_cast<uint64_t>(recv_position) * topk_idx_row_stride],
+                            topk_idx_bytes_ub, topk_idx_store_params);
+                    }
 
                     if (tiling.has_topk_weights != 0) {
                         AscendC::DataCopyExtParams topk_weights_store_params(1, topk_weights_row_bytes, 0, 0, 0);
@@ -451,10 +453,12 @@ __aicore__ inline void DispatchMteKernelImpl(
             static_cast<uint64_t>(worker_tokens) * scale_row_bytes, staging_pingpong_ub, staging_capacity);
     }
     if (num_topk > 0) {
-        ascend_deepep::CopyDispatchRecvToGm(
-            recv_topk_idx, symmetric_buffer, tiling.topk_idx_buffer_offset,
-            static_cast<uint64_t>(recv_token_begin) * topk_idx_row_bytes,
-            static_cast<uint64_t>(worker_tokens) * topk_idx_row_bytes, staging_pingpong_ub, staging_capacity);
+        if (!tiling.omit_topk_output) {
+            ascend_deepep::CopyDispatchRecvToGm(
+                recv_topk_idx, symmetric_buffer, tiling.topk_idx_buffer_offset,
+                static_cast<uint64_t>(recv_token_begin) * topk_idx_row_bytes,
+                static_cast<uint64_t>(worker_tokens) * topk_idx_row_bytes, staging_pingpong_ub, staging_capacity);
+        }
         if (tiling.has_topk_weights != 0) {
             ascend_deepep::CopyDispatchRecvToGm(
                 recv_topk_weights, symmetric_buffer, tiling.topk_weights_buffer_offset,
@@ -480,7 +484,8 @@ __aicore__ inline void DispatchMteKernelImpl(
             output_scales_gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(recv_x_scales));
         }
         if (num_topk > 0) {
-            output_topk_idx_gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(recv_topk_idx));
+            if (!tiling.omit_topk_output)
+                output_topk_idx_gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(recv_topk_idx));
             if (tiling.has_topk_weights != 0) {
                 output_weights_gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(recv_topk_weights));
             }
@@ -498,7 +503,7 @@ __aicore__ inline void DispatchMteKernelImpl(
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
 
-        if (num_topk > 0) {
+        if (num_topk > 0 && !tiling.omit_topk_output) {
             for (int32_t topk = 0; topk < num_topk; ++topk) {
                 topk_idx_ub.SetValue(topk, static_cast<ascend_deepep::topk_idx_t>(-1));
             }
@@ -521,9 +526,11 @@ __aicore__ inline void DispatchMteKernelImpl(
                     zero_staging_ub, zero_scale_store_params);
             }
             if (num_topk > 0) {
-                AscendC::DataCopyPad(
-                    output_topk_idx_gm[static_cast<uint64_t>(padding_token) * topk_idx_row_stride],
-                    topk_idx_bytes_ub, invalid_topk_store_params);
+                if (!tiling.omit_topk_output) {
+                    AscendC::DataCopyPad(
+                        output_topk_idx_gm[static_cast<uint64_t>(padding_token) * topk_idx_row_stride],
+                        topk_idx_bytes_ub, invalid_topk_store_params);
+                }
                 if (tiling.has_topk_weights != 0) {
                     AscendC::DataCopyPad(
                         output_weights_gm[static_cast<uint64_t>(padding_token) * topk_weights_row_stride],
