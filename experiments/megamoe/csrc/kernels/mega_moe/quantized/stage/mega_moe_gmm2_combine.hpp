@@ -360,7 +360,11 @@ __aicore__ inline void CombineTokenRange(Scheduler& scheduler, TensorC& l0cOutGm
         int32_t expectedReadySequence = gmTileSequence + 1;
         {
             OptimizedAscendTimerWaitScope wait(gmmAddrInfo.timer, OptimizedAscendTimer::AIV_COMBINE_WAIT);
-            WaitUntilGmFlagAtLeast(gmmAddrInfo.gmmToEpilogueFlag, expectedReadySequence);
+            if (gmmAddrInfo.a4TileEvents) {
+                A4Gmm2Completion::Consume(gmTileSequence);
+            } else {
+                WaitUntilGmFlagAtLeast(gmmAddrInfo.gmmToEpilogueFlag, expectedReadySequence);
+            }
         }
         auto tensorBlockGm = l0cOutGm.Slice(Te::MakeCoord(mLoc, nLoc),
                                             Te::MakeShape(Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape)));

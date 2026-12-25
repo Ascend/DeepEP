@@ -85,6 +85,13 @@ def test_parallel_chunked_matches_old_oracle(config, routing, check_tokens, shar
         assert not parallel[1][1].any()  # 无本地专家仍需校验本 rank 收到的输出。
 
 
+def test_route_weight_default_follows_shared_capacity(config):
+    post = golden.contract(config, 2, 7, "fp8", "balanced", 0, capacity=2048)
+    pre = golden.contract(config, 2, 7, "fp8", "balanced", 0, capacity=1024)
+    assert post["capacity"] == 2048 and not post["route_weight_before_quant"]
+    assert pre["capacity"] == 1024 and pre["route_weight_before_quant"]
+
+
 def test_cache_reuse_invalidation_and_corruption(config, tmp_path, monkeypatch):
     spec = golden.prepare(config, 2, 7, [0, 1], tmp_path)
     original = golden.load(tmp_path, spec, 0)

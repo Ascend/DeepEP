@@ -164,9 +164,10 @@ def quantized_backend(monkeypatch):
     monkeypatch.setattr(api, "_MegaRuntime", Runtime)
 
     class Plan:
-        def __init__(self, example, *args):
+        def __init__(self, example, *args, **kwargs):
             self.bs, self.workspace_bytes = example.shape[0], 4096
             self.workspace_tensor = args[-1] if args[-1] is not None else object()
+            self.plan_kwargs = kwargs
             events.append(("prepare", self.bs))
 
         def disable_compute_replay(self):
@@ -187,7 +188,9 @@ def quantized_backend(monkeypatch):
         small_batch_max_tokens=256,
     )
     monkeypatch.setattr(api, "_extension", lambda: ext)
-    buffer = api.SymmBuffer(Group(), 4, 17, 2, 1024, 256)
+    buffer = api.SymmBuffer(
+        Group(), 4, 17, 2, 1024, 256, route_weight_before_quant=False, variable_token_counts=False
+    )
     buffer.topk_idx.data[:] = [0, 1]
     buffer.topk_weights.data[:] = [0.4, 0.6]
     yield SimpleNamespace(buffer=buffer, events=events, ext=ext, dist=dist)

@@ -10,8 +10,8 @@ from deep_ep_experimental.megamoe import api
 @pytest.fixture
 def replay_buffer(backend, monkeypatch):
     class ReplayPlan(backend.ext.Plan):
-        def __init__(self, example, *args):
-            super().__init__(example, *args)
+        def __init__(self, example, *args, **kwargs):
+            super().__init__(example, *args, **kwargs)
             self.workspace_tensor = args[-1] if args[-1] is not None else object()
             self.compute_replay_enabled = False
             self.primed = False

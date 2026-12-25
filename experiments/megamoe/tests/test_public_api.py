@@ -1,6 +1,7 @@
 # Copyright (c) 2026, Lu Lu
 # Modified by SimpleBright_Man 2026
 
+from contextlib import nullcontext
 from unittest.mock import Mock
 
 import numpy as np
@@ -53,12 +54,101 @@ def test_timer_disabled_and_destroyed_buffer_fail_explicitly(backend):
         api.fp8_fp4_mega_moe(Tensor(np.zeros((17, 1024)), "bfloat16"), *weights(), backend.buffer)
 
 
+def test_ll_weight_invalidation_drops_cached_panels(backend):
+    b = backend.buffer
+    b._ll_panels = ("sources", "versions", "panels")
+    b._agreed_ll = True
+    b._wire_pair = (1, 2)
+    b.invalidate_ll_weights()
+    assert b._ll_panels is None
+    assert b._agreed_ll is None
+    assert b._wire_pair == (1, 2)
+
+
+def test_mega_moe_propagates_soft_clamp_from_buffer(backend, monkeypatch):
+    captured = {}
+
+    def fake_run(*args, **kwargs):
+        captured.update(kwargs)
+        return None
+
+    monkeypatch.setattr(api, "_run", fake_run)
+    backend.buffer.activation = "swiglu_soft_clamp"
+    b = backend.buffer
+    api.mega_moe(Tensor(np.zeros((17, 1024)), "bfloat16"), b.topk_idx, b.topk_weights, *weights(), b)
+    assert captured["soft_clamp"] is True
+
+
 def test_fp8_weights_remain_nd_without_fp4_format_cast(backend):
     pair = (Tensor(np.zeros((1, 128, 128)), "float8_e4m3fn"), Tensor(np.full((1, 128, 2, 2), 127), "float8_e8m0fnu"))
     for weight, scale in api.transform_weights_for_mega_moe(pair, pair):
         assert weight is pair[0]
         np.testing.assert_array_equal(scale.data, pair[1].data)
     assert not any(isinstance(event, tuple) and event[0] == "format_cast" for event in backend.events)
+
+
+@pytest.mark.parametrize("table", [None, "routed", "shared"])
+def test_ll_prepared_weight_layout(backend, monkeypatch, table):
+    import torch
+    from deep_ep_experimental.megamoe import ll_weights, prepare_weights_for_mega_moe
+
+    monkeypatch.setattr(torch, "Tensor", Tensor, raising=False)
+    monkeypatch.setattr(torch, "int16", "int16", raising=False)
+    monkeypatch.setattr(Tensor, "data_ptr", lambda t: t.data.ctypes.data, raising=False)
+    monkeypatch.setattr(api.npu_api(), "device", nullcontext, raising=False)
+    b = backend.buffer
+    b._use_ll, b._ll_channels, b.num_shared_experts, b._fallback_bytes = True, 1, 1, 4096
+    b._wire_pair = (b.x.data_ptr(), b.x_sf.data_ptr())
+    y = Tensor(np.zeros((17, 1024)), "bfloat16")
+    forward = Mock(return_value=(y,))
+    backend.ext.Plan.optimized_available = True
+    backend.ext.Plan.forward = forward
+    backend.ext.Plan.last_launched_backend = "mte_optimized"
+    plan = backend.ext.Plan
+    backend.ext.Plan = lambda example, *args, **kwargs: plan(example, *args)
+
+    def raw(e, n, k, shared=False):
+        w = Tensor(np.zeros((e, n, k if shared else k // 2)), "float8_e4m3fn" if shared else "uint8")
+        return w, Tensor(np.full((e, n, k // 64, 2), 127), "float8_e8m0fnu")
+
+    routed = prepare_weights_for_mega_moe(raw(2, 512, 1024), raw(2, 1024, 256))
+    shared = prepare_weights_for_mega_moe(raw(1, 512, 1024, True), raw(1, 1024, 256, True), shared=True)
+    args = (y, routed.l1, routed.l2, b, shared.l1, shared.l2)
+    panels = tuple(object() for _ in range(4)), tuple(object() for _ in range(4))
+    convert = Mock(return_value=panels)
+    monkeypatch.setattr(ll_weights, "streams", convert)
+    if table:
+        # A TensorList provides only the first expert and a pointer table to all entries.
+        owner = routed if table == "routed" else shared
+        p1, p2, _ = owner.select_for_call("tiled")
+        for w, s in (p1, p2):
+            w.data, s.data = w.data[:1], s.data[:1]
+        pointers = Tensor(np.zeros((4, owner.count)), "int64")
+        owner.select_for_call = Mock(return_value=(p1, p2, pointers))
+        api.fp8_fp4_mega_moe(*args, activation_clamp=10)
+        convert.assert_not_called()
+        assert b.last_launched_backend == "mte_optimized" and not b.last_launched_ll
+        assert forward.call_args.args[-2 if table == "routed" else -1] is pointers
+        return
+
+    api.fp8_fp4_mega_moe(*args)
+    assert b.last_launched_ll
+    (w1, s1), (w2, s2), _ = routed.select_for_call("tiled")
+    (u1, t1), (u2, t2), _ = shared.select_for_call("tiled")
+    convert.assert_called_once_with(b, (w1, w2, s1, s2), (u1, u2, t1, t2), False, False)
+    assert forward.call_args.args[4:8] == panels[0] and forward.call_args.args[9:13] == panels[1]
+    with monkeypatch.context() as patch:
+        patch.setattr(y, "untyped_storage", routed._continuous[0]._planar[0].untyped_storage)
+        with pytest.raises(ValueError, match="overlap"):
+            api.fp8_fp4_mega_moe(*args, activation_clamp=10)
+    with monkeypatch.context() as patch:
+        patch.setattr(b, "mma_type", "fp4xfp4")
+        with pytest.raises(ValueError, match="a4w4_nd"):
+            api.fp4_fp4_mega_moe(*args)
+    s2.add_(s2)
+    with pytest.raises(ValueError, match="modified in-place"):
+        api.fp8_fp4_mega_moe(*args, activation_clamp=10)
+    forward.assert_called_once()
 
 
 def test_store_group_public_configuration_and_prepare_without_process_group(backend, monkeypatch):
@@ -78,7 +168,9 @@ def test_store_group_public_configuration_and_prepare_without_process_group(back
 
     monkeypatch.setattr(backend.dist, "get_world_size", forbidden)
     monkeypatch.setattr(backend.dist, "all_gather_object", forbidden)
-    buffer = api.SymmBuffer(group, 4, 17, 2, 1024, 256)
+    buffer = api.SymmBuffer(
+        group, 4, 17, 2, 1024, 256, route_weight_before_quant=False, variable_token_counts=False
+    )
     buffer.topk_idx.data[:] = [0, 1]
     buffer.topk_weights.data[:] = [0.4, 0.6]
     buffer.validate_inputs(17)
@@ -135,6 +227,128 @@ def test_plan_allocation_failure_is_collective_and_retryable(backend):
     assert backend.buffer._plan_bs == 17
 
 
+def _record_plan_kwargs(backend):
+    recorded = {}
+    original = backend.ext.Plan
+
+    def plan(example, *args, **kwargs):
+        recorded.clear()
+        recorded.update(kwargs)
+        return original(example, *args, **kwargs)
+
+    backend.ext.Plan = plan
+    return recorded
+
+
+def test_prepare_negotiates_equal_protocol(backend):
+    backend.buffer.variable_token_counts = True
+    recorded = _record_plan_kwargs(backend)
+    backend.buffer.prepare(17)
+    assert recorded["protocol_bs"] == 17
+    assert recorded["all_equal"] is True
+
+
+def test_prepare_negotiates_ragged_protocol(backend, monkeypatch):
+    backend.buffer.variable_token_counts = True
+    recorded = _record_plan_kwargs(backend)
+    gather = backend.dist.all_gather_object
+
+    def ragged(output, value, **kwargs):
+        if isinstance(value, tuple) and len(value) == 3 and isinstance(value[1], int):
+            output[:] = [value, (None, 17, False)]
+        else:
+            gather(output, value, **kwargs)
+
+    monkeypatch.setattr(backend.dist, "all_gather_object", ragged)
+    backend.buffer.prepare(12)
+    assert recorded["protocol_bs"] == 17
+    assert recorded["all_equal"] is False
+
+
+def test_variable_protocol_is_bound_to_last_collective(backend, monkeypatch):
+    b = api.SymmBuffer(backend.buffer.group, 4, 1024, 2, 1024, 256)
+    peer_bs = 32
+    peer_reuse = False
+    gather = backend.dist.all_gather_object
+
+    def peer(output, value, **kwargs):
+        if isinstance(value, tuple) and len(value) == 3:
+            output[:] = [value, (None, peer_bs, peer_reuse)]
+        else:
+            gather(output, value, **kwargs)
+
+    monkeypatch.setattr(backend.dist, "all_gather_object", peer)
+    try:
+        # Direct calls before the first prepare always use capacity.
+        for bs in (32, 65):
+            b._prepare(bs)
+            assert "protocol_bs" not in b._plan.plan_kwargs
+        b.prepare(32)
+        assert b._plan.plan_kwargs["all_equal"]
+        with pytest.raises(ValueError, match="prepare on all ranks"):
+            b._prepare(65)
+        peer_bs = 64
+        b.prepare(32)
+        assert b._plan.plan_kwargs["protocol_bs"] == 64
+        assert not b._plan.plan_kwargs["all_equal"]
+        peer_bs = 65
+        b.prepare(32)
+        full = b._plan
+        assert full.plan_kwargs["protocol_bs"] == 128
+        full.flash_schedule = {"protocol_bs": 128}
+        assert b.flash_schedule["max_bs"] == 65
+        for peer_bs in (66, 67, 128):
+            b.prepare(32)
+            assert b._plan is full
+            assert b.flash_schedule["max_bs"] == peer_bs
+        peer_bs = 129
+        b.prepare(32)
+        assert b._plan is not full and b._plan.plan_kwargs["protocol_bs"] == 256
+        peer_bs = 257
+        b.prepare(32)
+        assert b._plan.plan_kwargs["protocol_bs"] == 512
+        b._agreed_ll = True
+        b.prepare(32, reuse_ll=True)
+        assert b._agreed_ll is None
+        b._agreed_ll = peer_reuse = True
+        b.prepare(32, reuse_ll=True)
+        assert b._agreed_ll is True
+        b.prepare(32)
+        assert b._agreed_ll is None
+    finally:
+        b.destroy()
+
+
+def test_failed_collective_keeps_previous_protocol(backend, monkeypatch):
+    b = backend.buffer
+    b.variable_token_counts = True
+    b.prepare(17)
+    previous = b._plan
+    gather = backend.dist.all_gather_object
+
+    def fail_complete(output, value, **kwargs):
+        if value == (None, None):
+            output[:] = [value, ("allocation failed", None)]
+        else:
+            gather(output, value, **kwargs)
+
+    monkeypatch.setattr(backend.dist, "all_gather_object", fail_complete)
+    with pytest.raises(ValueError, match="allocation failed"):
+        b.prepare(16)
+    b._prepare(17)
+    assert b._plan is previous
+    with pytest.raises(ValueError, match="prepare on all ranks"):
+        b._prepare(16)
+    with pytest.raises(ValueError, match="prepare.*BS"):
+        b.prepare(None)
+
+
+def test_fixed_count_prepare_keeps_capacity_fallback(backend):
+    recorded = _record_plan_kwargs(backend)
+    backend.buffer.prepare(17)
+    assert "protocol_bs" not in recorded and "all_equal" not in recorded
+
+
 @pytest.mark.parametrize("need_grad,capacity", [(False, None), (False, 80), (True, 80), (True, None)])
 def test_bf16_receive_capacity(backend, need_grad, capacity):
     args = (backend.buffer.group, 8, 17, 3, 1024, 256)
@@ -179,7 +393,7 @@ def test_urma_clos_env_validation_and_consensus(backend, monkeypatch):
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "urma")
 
     def make_urma_buf():
-        buf = api.SymmBuffer(Group4(), 16, 128, 2, 1024, 256)
+        buf = api.SymmBuffer(Group4(), 16, 128, 2, 1024, 256, route_weight_before_quant=False)
         buf.topk_idx.data[:] = [0, 1]
         buf.topk_weights.data[:] = [0.4, 0.6]
         return buf

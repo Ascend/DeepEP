@@ -3,8 +3,8 @@
 
 """Small NumPy oracle; no custom operators and no communication implementation.
 
-Finite test data only. BF16/GMM output rounding and MXFP8 intermediate rounding
-are modeled; this is not a bitwise emulator of Cube accumulation or exp.
+Models finite BF16, MXFP4 and MXFP8 data. Cube accumulation and elementary
+functions may round differently from the host.
 """
 
 import numpy as np
@@ -32,13 +32,62 @@ def fp8_encode(x):
     x = np.asarray(x, dtype=np.float32)
     if not np.isfinite(x).all():
         raise ValueError("FP8 conversion requires finite values")
-    value = np.minimum(np.abs(x), 448)
-    upper = np.searchsorted(FP8_POSITIVE, value).clip(0, 126)
+    return _nearest_even(x, FP8_POSITIVE, 7)
+
+
+def _nearest_even(x, levels, sign_bit):
+    """Round magnitudes with ties resolved by the low bit of the encoding."""
+    value = np.minimum(np.abs(x), levels[-1])
+    upper = np.searchsorted(levels, value)
     lower = np.maximum(upper - 1, 0)
-    dl, du = value - FP8_POSITIVE[lower], FP8_POSITIVE[upper] - value
+    dl, du = value - levels[lower], levels[upper] - value
     choose_low = (dl < du) | ((dl == du) & ((lower % 2) == 0))
     code = np.where(choose_low, lower, upper).astype(np.uint8)
-    return code | (np.signbit(x).astype(np.uint8) << 7)
+    return code | (np.signbit(x).astype(np.uint8) << sign_bit)
+
+
+def quantize_deepgemm(x, fp4=False):
+    """Encode MX rows, retaining FP32 until the payload is rounded.
+
+    Each 32-column group has its own upward-rounded E8M0 scale. The zero
+    group in E2M1 has scale byte zero. FP8 uses a nonzero minimum peak.
+    """
+    x = np.asarray(x, dtype=np.float32)
+    if not x.ndim or x.shape[-1] == 0 or x.shape[-1] % 32 or not np.isfinite(x).all():
+        raise ValueError("MX encoding needs finite values in groups of 32 columns")
+    groups = x.reshape(*x.shape[:-1], x.shape[-1] // 32, 32)
+    peak = np.max(np.abs(groups), axis=-1)
+    if fp4:
+        target = peak * np.float32(1 / 7.25)
+    else:
+        target = np.maximum(peak, np.float32(1e-4)) / np.float32(448)
+    # Take log2 in double so a float one ULP above a power of two is
+    # distinguishable from that power at large exponents.
+    target = np.where(target < np.finfo(np.float32).tiny, 2.0**-127, target.astype(np.float64))
+    exponent = np.ceil(np.log2(target)).astype(np.int32)
+    normalized = np.ldexp(groups, -exponent[..., None]).reshape(x.shape)
+    scales = (exponent + 127).astype(np.uint8)
+    if not fp4:
+        return fp8_encode(normalized), scales
+    codes = _nearest_even(normalized, FP4[:8], 3)
+    return codes[..., 0::2] | (codes[..., 1::2] << 4), scales
+
+
+def rms_weight_data(hidden, seed):
+    """Seeded, nonuniform FP32 gamma shared across all ranks."""
+    return np.random.default_rng(seed).uniform(0.75, 1.25, size=hidden).astype(np.float32)
+
+
+def combine_rms_norm(combined, gamma, eps):
+    """Round the reduction before normalizing, as for a separate BF16 operator."""
+    x = bf16(combined)
+    gamma = np.asarray(gamma, dtype=np.float32)
+    if gamma.shape != (x.shape[-1],) or not np.isfinite(gamma).all():
+        raise ValueError("RMSNorm requires one finite weight per hidden channel")
+    if not np.isfinite(eps) or eps <= 0:
+        raise ValueError("RMSNorm epsilon must be positive and finite")
+    inv = np.reciprocal(np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + np.float32(eps)))
+    return bf16((x * inv) * gamma)
 
 
 def quantize_input(x):
@@ -92,23 +141,82 @@ def make_weights(experts, hidden, intermediate, seed, *, weight_bits=4):
     return tuple(result)
 
 
-def expert_forward(x, w1, w2):
-    first = bf16(x @ w1.T)
-    gate, up = np.split(first, 2, axis=-1)
-    activated = bf16(gate / (1 + np.exp(np.clip(-gate, -80, 80))) * up)
-    quantized = dequantize_input(*quantize_input(activated))
-    return bf16(quantized @ w2.T)
+def expert_forward(
+    x, w1, w2, *, route_weight=None, route_weight_before_quant=False, routed_mode="a8w4",
+    activation_clamp=None, soft_clamp=False, shared=False,
+):
+    """Evaluate a projection from dequantized input and planar weights.
+
+    A shared expert uses no route weight. In A4W4 plans its input and
+    intermediate activations are still FP8.
+    """
+    if routed_mode not in ("a4w4", "a8w4", "a8w8"):
+        raise ValueError("Unknown MX projection mode")
+    gate, up = np.split(bf16(x @ w1.T), 2, axis=-1)
+    if activation_clamp is not None:
+        limit = np.float32(activation_clamp)
+        if limit <= 0 or not np.isfinite(limit):
+            raise ValueError("SwiGLU needs a positive finite clamp")
+        if soft_clamp:
+            gate = limit * np.tanh(gate / limit)
+            up = limit * np.tanh(up / limit)
+        else:
+            gate = np.minimum(gate, limit)
+            up = np.clip(up, -limit, limit)
+    elif soft_clamp:
+        raise ValueError("Soft SwiGLU requires activation_clamp")
+    value = gate / (1 + np.exp(np.clip(-gate, -80, 80))) * up
+    weight = None if route_weight is None else np.asarray(route_weight, dtype=np.float32).reshape(-1, 1)
+    if shared and weight is not None:
+        raise ValueError("Shared experts do not take routing weights")
+    if weight is not None and route_weight_before_quant:
+        value *= weight
+    if route_weight_before_quant or routed_mode == "a4w4":
+        packed = routed_mode == "a4w4" and not shared
+        pair = quantize_deepgemm(value, fp4=packed)
+        activation = unpack_weight(pair) if packed else dequantize_input(*pair)
+    else:
+        activation = dequantize_input(*quantize_input(value))
+    result = bf16(activation @ w2.T)
+    if weight is not None and not route_weight_before_quant:
+        result *= weight
+    return result
 
 
-def local_reference(x, indices, weights, l1, l2, first_expert):
-    """One rank's contribution to one source rank. l1/l2 contain local experts only."""
+def local_reference(
+    x, indices, weights, l1, l2, first_expert, *,
+    route_weight_before_quant=False, routed_mode="a8w4", activation_clamp=None, soft_clamp=False,
+):
+    """One owner's contribution, before adding shared results or normalizing."""
     result = np.zeros_like(x, dtype=np.float32)
     for local in range(len(l1)):
         token, slot = np.where(indices == first_expert + local)
         if token.size:
-            contribution = expert_forward(x[token], l1[local], l2[local])
-            np.add.at(result, token, contribution * weights[token, slot, None])
+            contribution = expert_forward(
+                x[token], l1[local], l2[local],
+                route_weight=weights[token, slot],
+                route_weight_before_quant=route_weight_before_quant,
+                routed_mode=routed_mode,
+                activation_clamp=activation_clamp,
+                soft_clamp=soft_clamp,
+            )
+            np.add.at(result, token, contribution)
     return result
+
+
+def row_relative_rmse(actual, expected, *, limit=0.02, atol=2.0**-14):
+    """Worst token RMS error, with an absolute noise floor for silent rows."""
+    actual = np.asarray(actual, dtype=np.float64)
+    expected = np.asarray(expected, dtype=np.float64)
+    if actual.shape != expected.shape or expected.ndim != 2 or expected.shape[-1] == 0:
+        raise ValueError("Expected two matching token-by-hidden matrices")
+    if limit <= 0 or atol <= 0:
+        raise ValueError("Relative and absolute tolerances must be positive")
+    if not np.isfinite(actual).all() or not np.isfinite(expected).all():
+        return float("inf")
+    rms = np.sqrt(np.mean(expected * expected, axis=1))
+    error = np.sqrt(np.mean((actual - expected) ** 2, axis=1))
+    return float(np.max(error / np.maximum(rms, atol / limit), initial=0.0))
 
 
 def error_metrics(actual, expected):
