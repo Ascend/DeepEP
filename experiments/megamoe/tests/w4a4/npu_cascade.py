@@ -2,6 +2,8 @@
 
 Launch once per expert count and precision with torchrun.
 Example arguments: npu_cascade.py --experts 448 --mode a4w4 --output-dir results
+Add --check-route-switch --bs-values 32,64,128 to change IDs on the same
+plan. Add --variable-ll-capacity 1024 for unequal local sizes.
 
 The public Wave forward runs first. Only after freeing its SHMEM runtime
 does the reference use HCCL all-to-all, BF16 GEMMs on decoded planar operands,
@@ -44,7 +46,10 @@ def arguments(mixed=False):
         parser.add_argument("--bs-values", default=",".join(map(str, BATCHES)))
         parser.add_argument("--variable-ll-capacity", type=int,
                             help="Exercise unequal local BS on one LL window and fail on fallback")
-        parser.add_argument("--mask-routes", action="store_true", help="Mask whole tokens and individual slots")
+        masks = parser.add_mutually_exclusive_group()
+        masks.add_argument("--mask-routes", action="store_true", help="Mask whole tokens and individual slots")
+        masks.add_argument("--check-route-switch", action="store_true",
+                           help="Reuse one LL plan for valid, partially masked, all masked and valid IDs")
         parser.add_argument("--route-weight-before-quant", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
     if args.seed < 0 or not np.isfinite(args.activation_clamp) or args.activation_clamp <= 0:
@@ -76,10 +81,14 @@ def launch(args, run):
         kind = getattr(args, "mode", "mixed")
         if kind != "mixed":
             config["route_weight_before_quant"] = args.route_weight_before_quant
+            if args.check_route_switch:
+                config["check_route_switch"] = True
             if args.variable_ll_capacity is not None:
                 config["variable_ll_capacity"] = args.variable_ll_capacity
                 config["mask_routes"] = args.mask_routes
         capacity = config.get("variable_ll_capacity", max(config["bs_values"]))
+        if config.get("check_route_switch") and not max(config["bs_values"]) <= capacity <= 1024:
+            raise ValueError("Route switch checks require an LL capacity in [largest BS, 1024]")
         hccl = world > per_host and ll_eligible(
             world, per_host, args.experts, model["num_shared_experts"], model["hidden"],
             model["intermediate_hidden"], model["num_topk"], capacity,
@@ -91,6 +100,8 @@ def launch(args, run):
         suffix = "" if config.get("route_weight_before_quant", True) else "_post"
         if "variable_ll_capacity" in config:
             suffix += f"_variable{capacity}" + ("_masked" if args.mask_routes else "")
+        if config.get("check_route_switch"):
+            suffix += "_switch"
         root = args.output_dir / f"e{args.experts}_{kind}_{args.routing}{suffix}"
         path = root / f"rank_{group.rank()}"
         path.mkdir(parents=True, exist_ok=False)
@@ -162,13 +173,34 @@ def build_batches(group, config, routing):
             ids[1::4, 0] = -1
             ids[2::4, -1] = -1
             probs[ids < 0] = 0
-        histogram = np.bincount(ids[ids >= 0], minlength=experts)
-        counts = np.asarray(group.all_gather(histogram.tolist(), f"route histogram BS={bs}"))
-        local = counts.reshape(world, world, -1)[:, rank, :]
-        ctp = expected_ctp_rows(local, rank)
-        result[bs] = Batch(quantize_deepgemm(x), quantize_deepgemm(x, fp4=True), ids, probs,
-                           counts, local.sum(axis=0), ctp)
+        result[bs] = routed_batch(group, bs, experts, quantize_deepgemm(x), quantize_deepgemm(x, fp4=True), ids, probs)
     return result
+
+
+def routed_batch(group, bs, experts, x8, x4, ids, probs):
+    rank, world = group.rank(), group.size()
+    histogram = np.bincount(ids[ids >= 0], minlength=experts)
+    counts = np.asarray(group.all_gather(histogram.tolist(), f"route histogram BS={bs}"))
+    local = counts.reshape(world, world, -1)[:, rank, :]
+    return Batch(x8, x4, ids, probs, counts, local.sum(axis=0), expected_ctp_rows(local, rank))
+
+
+def route_cases(group, config, batches):
+    for bs, batch in batches.items():
+        yield str(bs), batch, True
+        if config.get("check_route_switch"):
+            # Only the last source has a missing slot. The last ID may be
+            # beyond the first 512 threads. The other sources stay unmasked.
+            for label in ("partial", "empty"):
+                ids, probs = batch.ids.copy(), batch.weights.copy()
+                if label == "empty":
+                    ids.fill(-1)
+                elif group.rank() == group.size() - 1:
+                    ids[-1, -1] = -1
+                probs[ids < 0] = 0
+                case = routed_batch(group, bs, config["model"]["num_experts"], batch.x8, batch.x4, ids, probs)
+                yield f"{bs}_{label}", case, False
+            yield f"{bs}_restored", batch, False
 
 
 def raw_weights(config, rank, mode, world):
@@ -203,8 +235,9 @@ def prepare_weights(raw, mode):
 def standalone(group, config, mode):
     pre = mode != "a8w8" and config.get("route_weight_before_quant", True)
     model = dict(config["model"], num_shared_experts=int(mode != "a8w8"))
+    variable = None if config.get("check_route_switch") else "variable_ll_capacity" in config
     return SymmBuffer(group, **model, num_max_tokens_per_rank=config.get("variable_ll_capacity", max(config["bs_values"])),
-                      variable_token_counts="variable_ll_capacity" in config,
+                      variable_token_counts=variable,
                       ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
                       mma_type=MODES[mode], route_weight_before_quant=pre)
 
@@ -393,8 +426,10 @@ def run_cascade(group, args, config, path):
     raw = raw_weights(config, group.rank(), args.mode, group.size())
     prepared = prepare_weights(raw, args.mode)
     view = standalone(group, config, args.mode)
-    observed = {bs: forward(view, args.mode, batch, prepared, args.activation_clamp)
-                for bs, batch in batches.items()}
+    observed = {}
+    for name, batch, preflight in route_cases(group, config, batches):
+        actual, item = forward(view, args.mode, batch, prepared, args.activation_clamp, preflight=preflight)
+        observed[name] = batch, actual, item
     torch.npu.synchronize()
     view.destroy()
     del view, prepared
@@ -404,16 +439,17 @@ def run_cascade(group, args, config, path):
         torch.distributed.init_process_group(backend="hccl")
         torch.distributed.barrier()
     reports = []
-    for bs, batch in batches.items():
-        actual, item = observed[bs]
-        if "variable_ll_capacity" in config:
+    for name, (batch, actual, item) in observed.items():
+        if config.get("check_route_switch"):
+            item["case"] = name
+        if "variable_ll_capacity" in config or config.get("check_route_switch"):
             item["passed"] &= item["last_launched_ll"]
         reference = cascade(batch, raw, args.mode, group.rank(), args.activation_clamp,
                             args.route_weight_before_quant, panel=item["last_launched_ll"])
         item["cascade"] = relative_errors(actual, reference)
         item["passed"] &= item["cascade"]["passed"]
         reports.append(item)
-        (path / f"bs_{bs}.json").write_text(json.dumps(item, indent=2), encoding="utf-8")
+        (path / f"bs_{name}.json").write_text(json.dumps(item, indent=2), encoding="utf-8")
     return dict(rank=group.rank(), passed=all(x["passed"] for x in reports), cases=reports)
 
 

@@ -511,11 +511,11 @@ __simd_callee__ inline void addRow(vector_float& left, vector_float& right, vect
 
 // A masked slot has no producer. Exclude its marker and payload from
 // both the speculative reduction and all later readiness probes.
-template<bool Variable>
+template<bool Masked>
 __simd_callee__ inline void loadRoute(vector_bfloat16_t& value, __ubuf__ bfloat16_t* src,
                                       uint32_t masked, uint32_t slot)
 {
-    if (Variable && (masked & (1U << slot))) {
+    if (Masked && (masked & (1U << slot))) {
         asc_duplicate_scalar(value, 0);
     } else {
         asc_loadalign(value, src);
@@ -526,7 +526,7 @@ __simd_callee__ inline void loadRoute(vector_bfloat16_t& value, __ubuf__ bfloat1
 // the optional shared row. C310 delivers 512-byte segments. The second vector in
 // every segment includes its protected 32-byte marker. Inputs are finite,
 // so the reserved 0xffff BF16 NaN cannot arise from a valid routed row.
-template<bool Preweight, bool Variable>
+template<bool Preweight, bool Masked>
 __simd_vf__ inline void combine(__ubuf__ bfloat16_t* rows, __ubuf__ uint16_t* status,
                                 __ubuf__ float* routeWeights, uint32_t width, uint32_t routed, uint32_t shared,
                                 uint32_t masked)
@@ -546,7 +546,7 @@ __simd_vf__ inline void combine(__ubuf__ bfloat16_t* rows, __ubuf__ uint16_t* st
             const uint32_t x = col + half * V;
             vector_float left, right;
             vector_bfloat16_t first;
-            loadRoute<Variable>(first, rows + x, masked, 0U);
+            loadRoute<Masked>(first, rows + x, masked, 0U);
             if (half) asc_max(even, even, reinterpret_cast<vector_uint16_t&>(first), all);
             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(left),
                       reinterpret_cast<vector_bfloat16_t&>(right), zero, first);
@@ -557,8 +557,8 @@ __simd_vf__ inline void combine(__ubuf__ bfloat16_t* rows, __ubuf__ uint16_t* st
             // Split only the marker dependency. The two adds still retire in route order.
             for (uint32_t r = 1; r + 1U < routed; r += 2U) {
                 vector_bfloat16_t a, b;
-                loadRoute<Variable>(a, rows + r * width + x, masked, r);
-                loadRoute<Variable>(b, rows + (r + 1U) * width + x, masked, r + 1U);
+                loadRoute<Masked>(a, rows + r * width + x, masked, r);
+                loadRoute<Masked>(b, rows + (r + 1U) * width + x, masked, r + 1U);
                 if (half) {
                     asc_max(odd, odd, reinterpret_cast<vector_uint16_t&>(a), all);
                     asc_max(even, even, reinterpret_cast<vector_uint16_t&>(b), all);
@@ -568,7 +568,7 @@ __simd_vf__ inline void combine(__ubuf__ bfloat16_t* rows, __ubuf__ uint16_t* st
             }
             if (!(routed & 1U)) {
                 vector_bfloat16_t last;
-                loadRoute<Variable>(last, rows + (routed - 1U) * width + x, masked, routed - 1U);
+                loadRoute<Masked>(last, rows + (routed - 1U) * width + x, masked, routed - 1U);
                 if (half) asc_max(odd, odd, reinterpret_cast<vector_uint16_t&>(last), all);
                 addRow<!Preweight>(left, right, last, zero, wide, Preweight ? 1.0F : routeWeights[routed - 1U]);
             }
@@ -619,17 +619,17 @@ __aicore__ inline void prepareMasks(const Flow& f, uint32_t first)
     }
 }
 
-template<bool Variable>
+template<bool Masked>
 __aicore__ inline uint32_t routeMask(uint32_t i)
 {
-    if constexpr (Variable) return *ub<volatile uint32_t>(Ids + i * RouteBytes);
+    if constexpr (Masked) return *ub<volatile uint32_t>(Ids + i * RouteBytes);
     return 0U;
 }
 
 // A failed speculative read is only retried once all routed row tails have
 // arrived. These small samples suppress traffic; the full VF check still
 // decides whether the result is allowed to reach GM.
-template<bool Variable>
+template<bool Masked>
 __aicore__ inline uint32_t resample(const Flow& f, uint32_t first, uint32_t blocked)
 {
     const uint32_t routes = f.routesN(), bytes = bytesPerRow(f);
@@ -646,7 +646,7 @@ __aicore__ inline uint32_t resample(const Flow& f, uint32_t first, uint32_t bloc
     for (uint32_t bits = blocked; bits; bits &= bits - 1U) {
         const uint32_t i = lowest(bits);
         auto* sample = ub<volatile uint64_t>(Samples + i * routes * Marker);
-        const uint32_t masked = routeMask<Variable>(i);
+        const uint32_t masked = routeMask<Masked>(i);
         uint32_t r = 0;
         while (r < routes && ((masked & (1U << r)) || sample[4U * r + 3U] != ~uint64_t{0})) ++r;
         if (r == routes) ready |= 1U << i;
@@ -667,7 +667,7 @@ struct Frames {
         depth = 3U * stride <= Samples - Start ? 3U : (2U * stride <= Samples - Start ? 2U : 1U);
     }
 
-    template<bool Preweight, bool Variable>
+    template<bool Preweight, bool Masked>
     __aicore__ inline void launch(const Flow& f, uint32_t first, uint32_t i)
     {
         const uint32_t token = first + i * Workers;
@@ -689,8 +689,8 @@ struct Frames {
                                  f.routesN() * sizeof(float), RouteBytes);
         }
         fence<PIPE_MTE2, PIPE_V>(id);
-        combine<Preweight, Variable>(tile, ub<uint16_t>(State + tail * Marker), routeWeights,
-                                     f.width(), f.routesN(), f.sharedN(), routeMask<Variable>(i));
+        combine<Preweight, Masked>(tile, ub<uint16_t>(State + tail * Marker), routeWeights,
+                                   f.width(), f.routesN(), f.sharedN(), routeMask<Masked>(i));
         signal<PIPE_V, PIPE_MTE3>(id);
         signal<PIPE_V, PIPE_S>(id);
         indices[tail] = i;
@@ -720,11 +720,11 @@ struct Frames {
 };
 }  // namespace striped
 
-template<bool Trace, bool Preweight, bool Variable, class Tail = void>
-__aicore__ inline void reduce(const Flow& f, Clock<Trace>& clock, uint32_t sub, Tail* tail = nullptr)
+template<bool Trace, bool Preweight, bool Variable, bool Masked, class Tail>
+__aicore__ inline void reduceRoutes(const Flow& f, Clock<Trace>& clock, uint32_t sub, Tail* tail)
 {
     const uint32_t first = 2U * f.core + sub;
-    if constexpr (Variable) striped::prepareMasks(f, first);
+    if constexpr (Masked) striped::prepareMasks(f, first);
     if (f.a.bs <= striped::Workers) {
         // At most one token per owner, even when the local expert loads
         // are skewed. The last Sender and FIX handoff still belong to
@@ -743,11 +743,11 @@ __aicore__ inline void reduce(const Flow& f, Clock<Trace>& clock, uint32_t sub, 
         signal<PIPE_MTE3, PIPE_MTE2>(4);
         for (;;) {
             striped::Frames token{};
-            token.launch<Preweight, Variable>(f, first, 0);
+            token.launch<Preweight, Masked>(f, first, 0);
             if (!token.retire(f, first)) break;
             // A sample only decides when to retry. Every contributing
             // 512-byte segment is rechecked by the vector reduction.
-            while (!striped::resample<Variable>(f, first, 1U)) {}
+            while (!striped::resample<Masked>(f, first, 1U)) {}
         }
         waitFlag<PIPE_MTE3, PIPE_MTE2>(4);
         fence<PIPE_MTE3, PIPE_S>(4);
@@ -779,7 +779,7 @@ __aicore__ inline void reduce(const Flow& f, Clock<Trace>& clock, uint32_t sub, 
         uint32_t ready = pending & shared & admitted;
         while (frames.count < frames.depth && ready) {
             const uint32_t i = striped::lowest(ready);
-            frames.launch<Preweight, Variable>(f, first, i);
+            frames.launch<Preweight, Masked>(f, first, i);
             pending &= ~(1U << i);
             ready &= ready - 1U;
         }
@@ -799,7 +799,7 @@ __aicore__ inline void reduce(const Flow& f, Clock<Trace>& clock, uint32_t sub, 
         }
         const uint32_t probe = blocked | (pending & shared);
         if (probe) {
-            const uint32_t arrived = striped::resample<Variable>(f, first, probe);
+            const uint32_t arrived = striped::resample<Masked>(f, first, probe);
             blocked &= ~arrived;
             pending |= arrived;
             admitted |= arrived;
@@ -815,5 +815,20 @@ __aicore__ inline void reduce(const Flow& f, Clock<Trace>& clock, uint32_t sub, 
     fence<PIPE_MTE3, PIPE_S>(4);
     asc_sync_data_barrier(DSB_DDR);
     if (n) clock.stop(Reduce);
+}
+
+// Choose once per AIV, before the retry loop. The mask flag is local and
+// refreshed on every launch, including graph replay with different IDs.
+// Bank rearming continues to follow the buffer mode across both variants.
+template<bool Trace, bool Preweight, bool Variable, class Tail = void>
+__aicore__ inline void reduce(const Flow& f, Clock<Trace>& clock, uint32_t sub, uint32_t encoded, Tail* tail = nullptr)
+{
+    if constexpr (Variable) {
+        if (hasMaskedRoutes(encoded)) {
+            reduceRoutes<Trace, Preweight, Variable, true>(f, clock, sub, tail);
+            return;
+        }
+    }
+    reduceRoutes<Trace, Preweight, Variable, false>(f, clock, sub, tail);
 }
 }  // namespace MegaMoePanel

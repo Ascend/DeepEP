@@ -11,6 +11,13 @@ constexpr uint32_t PanelUbBytes = 228U << 10;
 #define MEGAMOE_PANEL_FN static constexpr
 #endif
 
+// The local directory total is published once per launch. Zero still means
+// "not ready", including when there are no incoming panels. The high bit
+// describes this rank's outgoing routes, independent of the peer protocol.
+constexpr uint32_t MaskedRoutes = 1U << 31;
+MEGAMOE_PANEL_FN uint32_t panelCount(uint32_t encoded) { return (encoded & ~MaskedRoutes) - 1U; }
+MEGAMOE_PANEL_FN bool hasMaskedRoutes(uint32_t encoded) { return (encoded & MaskedRoutes) != 0U; }
+
 // Every interior cut is M16 aligned. Use one low bit of the first-row
 // field for the expert boundary so Cube and the weight feeder agree on B reuse.
 using Panel = uint32_t;

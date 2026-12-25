@@ -89,7 +89,7 @@ __aicore__ inline void initDelta(const Flow& f)
 }
 
 template<bool Trace, bool Preweight>
-__aicore__ inline void lower(const Flow& f, Clock<Trace>& clock)
+__aicore__ inline uint32_t lower(const Flow& f, Clock<Trace>& clock)
 {
     initDelta(f);
     arrive<PIPE_MTE3>(0, 0);
@@ -104,6 +104,7 @@ __aicore__ inline void lower(const Flow& f, Clock<Trace>& clock)
         activate<0, Trace, Preweight>(f, t, clock, upSerial++);
         publishActivation(f, t, false);
     }
+    return tasks.encoded;
 }
 
 struct Consumer {
@@ -182,7 +183,8 @@ __aicore__ inline void service(const Flow& f, Clock<Trace>& clock)
     }
     pull.finish(f);
     asc_sync_pipe(PIPE_ALL);
-    reduce<Trace, Preweight, Variable>(f, clock, 1, &consumer);
+    // Even the shared-down early exit has consumed the local directory total.
+    reduce<Trace, Preweight, Variable>(f, clock, 1, consumer.tasks.encoded, &consumer);
     // A tail owner can have no tokens or finish on an earlier shared M.
     while (!consumer.tasks.done) {
         if (consumer.issued(f)) consumer.acknowledgeDown(f);
@@ -236,12 +238,13 @@ __aicore__ inline void run(const Args& a)
         asc_set_ub2gm_loop_size(1, 1);
         AscendC::SetCtrlSpr<60, 60>(0);
         if (sub == 0) {
-            publish<SingleOwner>(f, clock);
+            publish<SingleOwner, Variable>(f, clock);
             asc_sync_pipe(PIPE_ALL);
-            if constexpr (Packed) lower<Trace, Preweight>(f, clock);
-            else expand(f, clock);
+            uint32_t encoded;
+            if constexpr (Packed) encoded = lower<Trace, Preweight>(f, clock);
+            else encoded = expand(f, clock);
             asc_sync_pipe(PIPE_ALL);
-            reduce<Trace, Preweight, Variable>(f, clock, 0);
+            reduce<Trace, Preweight, Variable>(f, clock, 0, encoded);
             take<PIPE_S>(0, 7);
         } else {
             service<Trace, Preweight, SingleOwner, Variable>(f, clock);

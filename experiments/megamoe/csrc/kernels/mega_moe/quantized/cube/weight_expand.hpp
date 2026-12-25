@@ -68,7 +68,7 @@ struct Feeder {
     }
 
     template<bool Trace>
-    __aicore__ inline void run(const Flow& f, Clock<Trace>& clock)
+    __aicore__ inline uint32_t run(const Flow& f, Clock<Trace>& clock)
     {
         asc_set_gm2ub_loop_size(1, 1);
 #pragma unroll
@@ -97,17 +97,19 @@ struct Feeder {
 #pragma unroll
         for (uint32_t i = 0; i < 2; ++i) waitFlag<PIPE_MTE3, PIPE_V>(i);
         asc_sync_pipe(PIPE_ALL);
+        return tasks.encoded;
     }
 };
 }  // namespace mx
 
 template<bool Trace>
-__aicore__ inline void expand(const Flow& f, Clock<Trace>& clock)
+__aicore__ inline uint32_t expand(const Flow& f, Clock<Trace>& clock)
 {
     if constexpr (!Packed) {
         // run() already drained the routing VF before entering expand().
         mx::Feeder feeder{};
-        feeder.run(f, clock);
+        return feeder.run(f, clock);
     }
+    return 0U;
 }
 }  // namespace MegaMoePanel

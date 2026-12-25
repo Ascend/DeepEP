@@ -116,7 +116,7 @@ __aicore__ inline __gm__ uint64_t* list(__gm__ uint8_t* base, uint32_t epoch)
 
 // Partition the global expert IDs across publishers. The segment for one
 // publisher may cross rank boundaries or cover part of a large local shard.
-template <bool Short>
+template <bool Short, bool CheckMasks>
 __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* ids, __gm__ uint32_t* gates,
                                                                 __gm__ uint64_t* peers, __gm__ uint8_t* window,
                                                                 __gm__ uint32_t* prefix, __gm__ Panel* panels,
@@ -138,7 +138,7 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
     const uint32_t buckets = left < span ? left : span;
     if (!buckets && core >= local) return;
 
-    alignas(32) __ubuf__ uint32_t length[MaxBuckets];
+    alignas(32) __ubuf__ uint32_t length[MaxBuckets + (CheckMasks ? 1U : 0U)];
     alignas(32) __ubuf__ uint32_t queue[MaxBuckets * Pitch];
     alignas(32) __ubuf__ uint64_t destinations[MaxBuckets];
     const uint32_t tid = threadIdx.x;
@@ -149,9 +149,17 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
         destinations[tid] = peers[(base + tid) / local];
         length[tid] = 0;
     }
+    // Owner zero always scans every local ID, even with half the publishers.
+    // Fold sign bits into its existing scan and reuse the two queue barriers.
+    if constexpr (CheckMasks) {
+        if (!core && !tid) length[MaxBuckets] = 0;
+    }
     asc_syncthreads();
+    uint32_t seen = 0;
     for (uint32_t flat = tid; flat < items; flat += Threads) {
-        const uint32_t bucket = static_cast<uint32_t>(ids[flat]) - base;
+        const uint32_t id = static_cast<uint32_t>(ids[flat]);
+        if constexpr (CheckMasks) seen |= id;
+        const uint32_t bucket = id - base;
         if (bucket < buckets) {
             // The routing contract permits at most one visit per token per expert.
             const uint32_t i = asc_atomic_add(length + bucket, 1U);
@@ -162,6 +170,9 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
             // contract on the host before the launch.
             if (i < Pitch) queue[Pitch * bucket + i] = flat;
         }
+    }
+    if constexpr (CheckMasks) {
+        if (!core && (seen >> 31U)) asc_atomic_add(length + MaxBuckets, 1U);
     }
     asc_syncthreads();
 
@@ -276,12 +287,18 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
         written += asc_shfl(end, 31);
     }
     asc_threadfence();
-    if (!lane) asc_stcg(total, written + 1U);
+    if (!lane) {
+        uint32_t encoded = written + 1U;
+        if constexpr (CheckMasks) {
+            if (length[MaxBuckets]) encoded |= MaskedRoutes;
+        }
+        asc_stcg(total, encoded);
+    }
 }
 
 }  // namespace routing
 
-template <bool Short, bool Trace>
+template <bool Short, bool CheckMasks, bool Trace>
 __aicore__ inline void publish(const Flow& f, Clock<Trace>& clock)
 {
     const auto& a = f.a;
@@ -289,7 +306,7 @@ __aicore__ inline void publish(const Flow& f, Clock<Trace>& clock)
     // Leave the first shared G1 consumers available while receivers poll counts.
     const uint32_t shift = Packed && f.sharedN() && a.bs <= 256U ? f.upCols() / 2U : 0U;
     const uint32_t owner = (f.core + routing::Owners - shift) & (routing::Owners - 1U);
-    asc_vf_call<routing::exchange<Short>>(
+    asc_vf_call<routing::exchange<Short, CheckMasks>>(
         dim3(routing::Threads, 1, 1), a.ids, reinterpret_cast<__gm__ uint32_t*>(a.gates), a.peers, a.window,
         f.prefix(0), f.panels(), a.counts, f.total(), a.bs * f.routesN(), a.rank, owner, f.epoch, f.locals(), a.world);
     fence<PIPE_V, PIPE_S>(0);

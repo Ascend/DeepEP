@@ -28,10 +28,10 @@ constexpr uint32_t AlternateLines = Alternate + (Lines - Protocol);
 static_assert(!(Alternate & 511U));
 static_assert(AlternateLines + ProgressBytes <= Window::Heads);
 
-__aicore__ inline uint32_t panelCount(uint32_t encoded)
-{
-    return encoded - 1U;
-}
+static_assert(Capacity + 1U < MaskedRoutes);
+static_assert(panelCount(MaskedRoutes | 1U) == 0U && panelCount(1U) == 0U);
+static_assert(panelCount(MaskedRoutes | (Capacity + 1U)) == Capacity);
+static_assert(hasMaskedRoutes(MaskedRoutes | 1U) && !hasMaskedRoutes(Capacity + 1U));
 
 struct Args {
     uint32_t bs, rank;

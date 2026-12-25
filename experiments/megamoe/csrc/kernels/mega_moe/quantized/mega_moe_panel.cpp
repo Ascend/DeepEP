@@ -66,7 +66,7 @@ void LaunchPanelKernel(uint32_t blocks, uint32_t, void* stream, const MegaMoeOpt
         t.numMaxTokensPerRank > Window::Rows)
         throw std::invalid_argument("Invalid panel protocol capacity");
     // The directory format is common to every rank, so the protocol follows the
-    // negotiated bound. Variable only selects the masked-route kernel variant.
+    // negotiated bound. Variable permits -1 slots. Dispatch checks this launch.
     const bool variable = t.variableTokenCounts != 0U;
     const bool single = Window::singleOwner(t.protocolBs);
     if (single && variable) LaunchOwners<Four, Trace, true, Preweight, true>(stream, t, ffts, io);
