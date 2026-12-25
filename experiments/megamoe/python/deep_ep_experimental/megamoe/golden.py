@@ -76,12 +76,8 @@ def contract(config, world, bs, input_kind, routing, check_tokens, *, capacity=N
         raise ValueError("Invalid SwiGLU clamp")
     # Only post-weighted A8W4 needs two different intermediate formats.
     # Keep input encoding and clamp independent of a runtime LL fallback.
-    if panel is None:
-        panel = requested == "a8w4" and not soft and config.get("rms_eps") is None
-    panel_quant = bool(panel and mode == "a8w4" and not pre)
     spec = dict(
         version=3,
-        panel_quant=panel_quant,
         reference_sha256=hashlib.sha256(source.encode()).hexdigest(),
         model=config["model"],
         seed=config["seed"],
@@ -91,9 +87,6 @@ def contract(config, world, bs, input_kind, routing, check_tokens, *, capacity=N
         input=input_kind,
         routing=routing,
         check_tokens=check_tokens,
-        numerical_contract=(f"deepll_{mode}_pre_quant_v1" if pre else
-                            "deepll_a8w4_post_gmm2_route_weight_v1" if panel_quant else
-                            "a4w4_post_gmm2_route_weight_v1" if mode == "a4w4" else "ascend_post_gmm2_route_weight_v1"),
         deepgemm_input=mx_input and input_kind == "fp8",
         route_weight_before_quant=pre,
         routed_mode=mode,
@@ -108,6 +101,14 @@ def contract(config, world, bs, input_kind, routing, check_tokens, *, capacity=N
         if not math.isfinite(config["rms_eps"]) or config["rms_eps"] <= 0:
             raise ValueError("RMSNorm epsilon must be positive and finite")
         spec["rms_eps"] = config["rms_eps"]
+    if panel is None:
+        panel = requested == "a8w4" and _post_may_use_panel(spec)
+    spec["panel_quant"] = bool(panel and mode == "a8w4" and not pre)
+    spec["numerical_contract"] = (
+        f"deepll_{mode}_pre_quant_v1" if pre else
+        "deepll_a8w4_post_gmm2_route_weight_v1" if spec["panel_quant"] else
+        "a4w4_post_gmm2_route_weight_v1" if mode == "a4w4" else "ascend_post_gmm2_route_weight_v1"
+    )
     return spec
 
 

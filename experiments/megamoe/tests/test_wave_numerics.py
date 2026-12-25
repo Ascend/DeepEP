@@ -101,6 +101,13 @@ def test_post_a8w4_panel_has_independent_activation_scale(shared, tmp_path):
         np.testing.assert_array_equal(out, expected if shared else expected / 2)
 
 
+@pytest.mark.parametrize("capacity,kind", [(1126, "fp8"), (1024, "bf16")])
+def test_post_golden_fallback_without_panel(capacity, kind):
+    config = benchmark.load_config("ep64_ll_a8w4_e384")
+    config["route_weight_before_quant"] = False
+    args = (config, 64, 32, kind, "balanced", 0)
+    assert golden.contract(*args, capacity=capacity) == golden.contract(*args, capacity=capacity, panel=False)
+
 
 @pytest.mark.parametrize("preweight", [False, True])
 def test_soft_clamp_retains_small_signals(preweight):

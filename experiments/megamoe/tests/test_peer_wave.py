@@ -197,7 +197,7 @@ def test_ll_forward_agreement_is_collective_and_cached(backend, other_rank, monk
 
     def gather(rows, value, **kwargs):
         probes.append(value)
-        rows[:] = [value, (other_rank, None)]
+        rows[:] = [value, (other_rank, None, False)]
 
     backend.dist.all_gather_object = gather
     expected = panels if other_rank else None
@@ -208,7 +208,16 @@ def test_ll_forward_agreement_is_collective_and_cached(backend, other_rank, monk
             buf._ll_streams(False, (), (), False, False)
     else:
         assert buf._ll_streams(False, (), (), False, False) is None
-    assert probes == [(True, None)]
+    assert probes == [(True, None, False)]
+
+
+def test_ll_rejects_inconsistent_legacy_fallback(backend):
+    buf = backend.buffer
+    buf._fallback_bytes = 2 << 20
+    backend.dist.all_gather_object = lambda rows, value, **kw: rows.__setitem__(slice(None), [value, (False, None, True)])
+    with pytest.raises(ValueError, match="legacy layout"):
+        buf._ll_streams(False, (), (), False, False)
+    assert buf._agreed_ll is None
 
 
 @pytest.mark.parametrize("automatic", [True, False])
@@ -220,7 +229,7 @@ def test_ll_conversion_failure_precedes_collective_selection(backend, automatic,
         raise ValueError("unrepresentable exponent")
 
     monkeypatch.setattr(ll_weights, "streams", unavailable)
-    backend.dist.all_gather_object = lambda rows, value, **kw: rows.__setitem__(slice(None), [value, (True, None)])
+    backend.dist.all_gather_object = lambda rows, value, **kw: rows.__setitem__(slice(None), [value, (True, None, False)])
     if automatic:
         assert buf._ll_streams(True, (), (), False, False) is None
         assert buf._agreed_ll is False

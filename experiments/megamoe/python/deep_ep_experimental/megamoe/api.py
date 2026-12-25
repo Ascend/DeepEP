@@ -468,7 +468,7 @@ class SymmBuffer:
         if bf16:
             self._runtime.barrier()
 
-    def _ll_streams(self, compatible, routed, shared, packed, capturing):
+    def _ll_streams(self, compatible, routed, shared, packed, capturing, *, legacy=False):
         """Select the wire protocol once under the buffer lock, before plan lookup."""
         from .ll_weights import streams
 
@@ -492,7 +492,7 @@ class SymmBuffer:
                     error = f"{type(exc).__name__}: {exc}"
         elif not self._fallback_bytes:
             error = "LL requires registered inputs, contiguous W4 weights, SwiGLU and no replay or RMSNorm"
-        local = (panels is not None, error)
+        local = (panels is not None, error, legacy)
         if isinstance(self.group, StoreGroup):
             choices = self.group.all_gather(local, "LL forward capabilities")
         else:
@@ -500,10 +500,12 @@ class SymmBuffer:
 
             choices = [None] * self.group.size()
             dist.all_gather_object(choices, local, group=self.group)
-        failures = [f"rank={rank}: {reason}" for rank, (_, reason) in enumerate(choices) if reason]
+        failures = [f"rank={rank}: {reason}" for rank, (_, reason, _) in enumerate(choices) if reason]
         if failures:
             raise ValueError("LL warmup failed: " + "; ".join(failures))
-        self._agreed_ll = all(ready for ready, _ in choices)
+        if any(needs_legacy != legacy for _, _, needs_legacy in choices):
+            raise ValueError("All ranks must agree on the A8W4 legacy layout before LL fallback")
+        self._agreed_ll = all(ready for ready, _, _ in choices)
         if not self._agreed_ll:
             self._ll_panels = None
             return None
@@ -1853,6 +1855,7 @@ def _run(
         runtime.stream.wait_stream(caller)
         # 同一 owner 的调用串行进入专属流，禁止不同流覆盖仍在使用的对称空间。
         with npu_api().stream(runtime.stream):
+            legacy = not urma and b.mma_type == "fp8xfp4" and (not tiled or shared_probe_dtype == torch.uint8)
             if ll:
                 view = (b.x_fp4, b.x_fp4_sf) if native_a4 else (data, scales)
                 # Continuous WeightHandles expose the same tensors as direct pairs.
@@ -1863,7 +1866,7 @@ def _run(
                     and shared_probe_dtype in (None, torch.float8_e4m3fn)
                     and view[1] is not None and (view[0].data_ptr(), view[1].data_ptr()) == b._wire_pair
                 )
-                panels = b._ll_streams(compatible, (w1, w2, s1, s2), shared, native_a4, capturing)
+                panels = b._ll_streams(compatible, (w1, w2, s1, s2), shared, native_a4, capturing, legacy=legacy)
                 if panels is None:
                     # A fallback must not inherit LL channel or graph state.
                     ll = False
@@ -1875,9 +1878,7 @@ def _run(
                 capturing=capturing,
                 call_backend=call_backend,
                 fallback=b.uses_ll and not ll,
-                legacy=(not ll and not urma and b.mma_type == "fp8xfp4"
-                        and (not tiled or shared_probe_dtype == torch.uint8)
-                        and (b.route_weight_before_quant or b.variable_token_counts)),
+                legacy=legacy and (b.route_weight_before_quant or b.variable_token_counts),
                 shared_mode=urma_shared_mode if urma else None,
                 force_s0_mte=force_s0_mte,
                 shared_intermediate=call_shared_i,

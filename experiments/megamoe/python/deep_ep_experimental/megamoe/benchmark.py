@@ -361,10 +361,12 @@ def run(args, config, group):
     )
     # Registered A8W4 consumes only the tiled projection. Avoid materializing
     # unused URMA and planar copies, especially for large local expert counts.
+    # FP4 shared experts need a routed layout that can fall back to legacy MTE.
+    ll_only = buffer.uses_ll and not (model["num_shared_experts"] and config["shared_weight_bits"] == 4)
     prepared = transform_weights_for_mega_moe(
         *(device_pair(p, fp8=eight) for p in raw),
-        layout="tiled" if buffer.uses_ll and not packed else layout,
-        keep_planar=not buffer.uses_ll,
+        layout="tiled" if ll_only and not packed else layout,
+        keep_planar=not ll_only,
     )
     shared_raw, shared_kwargs = None, {}
     if model["num_shared_experts"]:

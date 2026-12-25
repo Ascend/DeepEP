@@ -456,23 +456,15 @@ static_assert(Window::Ready + Cores * 64U <= Cache && MaxRoutes * Window::Rows *
 // No rank can send the next contents of this inactive bank until it sees
 // our next invocation's count. Every AIV0 (including idle ones) rearms a
 // stripe of the previous extent before this invocation retires locally.
-// Variable-BS invocations keep one extent per result bank. A single shared
-// extent records only the immediately preceding call, which is insufficient
-// when the BS changes between calls that reuse the same bank.
-template<bool Variable>
+// Equal BS across ranks can still change between calls. Keep the two
+// lengths at distinct addresses: a load and store of the same word can
+// expose the new length to only some cores, leaving gaps between stripes.
 __aicore__ inline void rearm(const Flow& f)
 {
     auto* ready = reinterpret_cast<__gm__ uint32_t*>(f.a.window + Window::Ready + f.core * 64U);
-    uint32_t length;
-    if constexpr (Variable) {
-        const uint32_t oldBank = (f.epoch ^ 1U) & 1U;
-        const uint32_t newBank = f.epoch & 1U;
-        length = asc_load_dev(ready + oldBank);
-        asc_store_dev(ready + newBank, f.a.bs);
-    } else {
-        length = asc_load_dev(ready);
-        asc_store_dev(ready, f.a.bs);
-    }
+    const uint32_t active = f.epoch & 1U;
+    const uint32_t length = asc_load_dev(ready + (active ^ 1U));
+    asc_store_dev(ready + active, f.a.bs);
     const uint32_t begin = length * f.core / Cores;
     const uint32_t end = length * (f.core + 1U) / Cores;
     if (begin == end) return;
@@ -720,7 +712,7 @@ struct Frames {
 };
 }  // namespace striped
 
-template<bool Trace, bool Preweight, bool Variable, bool Masked, class Tail>
+template<bool Trace, bool Preweight, bool Masked, class Tail>
 __aicore__ inline void reduceRoutes(const Flow& f, Clock<Trace>& clock, uint32_t sub, Tail* tail)
 {
     const uint32_t first = 2U * f.core + sub;
@@ -729,7 +721,7 @@ __aicore__ inline void reduceRoutes(const Flow& f, Clock<Trace>& clock, uint32_t
         // At most one token per owner, even when the local expert loads
         // are skewed. The last Sender and FIX handoff still belong to
         // service(), including for cores without an output token.
-        if (!sub) striped::rearm<Variable>(f);
+        if (!sub) striped::rearm(f);
         if (first >= f.a.bs) return;
         clock.start(Reduce, first, 1U);
         if (f.sharedN()) {
@@ -760,7 +752,7 @@ __aicore__ inline void reduceRoutes(const Flow& f, Clock<Trace>& clock, uint32_t
 #pragma unroll
     for (uint32_t s = 0; s < striped::MaxDepth; ++s)
         if (s < frames.depth) signal<PIPE_MTE3, PIPE_MTE2>(4U + s);
-    if (!sub) striped::rearm<Variable>(f);
+    if (!sub) striped::rearm(f);
 
     const uint32_t n = first < f.a.bs ? 1U + (f.a.bs - first - 1U) / striped::Workers : 0U;
     if (n) clock.start(Reduce, first, n);
@@ -819,16 +811,15 @@ __aicore__ inline void reduceRoutes(const Flow& f, Clock<Trace>& clock, uint32_t
 
 // Choose once per AIV, before the retry loop. The mask flag is local and
 // refreshed on every launch, including graph replay with different IDs.
-// Bank rearming continues to follow the buffer mode across both variants.
 template<bool Trace, bool Preweight, bool Variable, class Tail = void>
 __aicore__ inline void reduce(const Flow& f, Clock<Trace>& clock, uint32_t sub, uint32_t encoded, Tail* tail = nullptr)
 {
     if constexpr (Variable) {
         if (hasMaskedRoutes(encoded)) {
-            reduceRoutes<Trace, Preweight, Variable, true>(f, clock, sub, tail);
+            reduceRoutes<Trace, Preweight, true>(f, clock, sub, tail);
             return;
         }
     }
-    reduceRoutes<Trace, Preweight, Variable, false>(f, clock, sub, tail);
+    reduceRoutes<Trace, Preweight, false>(f, clock, sub, tail);
 }
 }  // namespace MegaMoePanel

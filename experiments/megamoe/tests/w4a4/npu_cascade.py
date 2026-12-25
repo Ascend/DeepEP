@@ -4,6 +4,8 @@ Launch once per expert count and precision with torchrun.
 Example arguments: npu_cascade.py --experts 448 --mode a4w4 --output-dir results
 Add --check-route-switch --bs-values 32,64,128 to change IDs on the same
 plan. Add --variable-ll-capacity 1024 for unequal local sizes.
+Use --bs-values 32,63,64,65 --repeat-batches 20 to exercise bank reuse
+when ranks have equal counts but the next launch changes the batch size.
 
 The public Wave forward runs first. Only after freeing its SHMEM runtime
 does the reference use HCCL all-to-all, BF16 GEMMs on decoded planar operands,
@@ -44,6 +46,8 @@ def arguments(mixed=False):
     if not mixed:
         parser.add_argument("--mode", choices=("a8w4", "a4w4"), required=True)
         parser.add_argument("--bs-values", default=",".join(map(str, BATCHES)))
+        parser.add_argument("--repeat-batches", type=int, default=1,
+                            help="Replay the same BS sequence and require identical LL results before comparison")
         parser.add_argument("--variable-ll-capacity", "--variable-capacity", type=int,
                             help="Exercise unequal local BS and require LL unless --require-mte is set")
         parser.add_argument("--require-mte", action="store_true",
@@ -61,6 +65,9 @@ def arguments(mixed=False):
         parser.error("Use a nonnegative seed and positive finite activation clamp")
     if not mixed and args.mask_routes and not args.variable_ll_capacity:
         parser.error("--mask-routes requires --variable-capacity")
+    if not mixed and (args.repeat_batches < 1 or (args.repeat_batches > 1 and
+                      (args.require_mte or args.check_route_switch or args.check_queue_overflow))):
+        parser.error("Use a positive repeat count. Repeats require plain LL batches")
     return args
 
 
@@ -86,6 +93,8 @@ def launch(args, run):
         kind = getattr(args, "mode", "mixed")
         if kind != "mixed":
             config["route_weight_before_quant"] = args.route_weight_before_quant
+            if args.repeat_batches > 1:
+                config["repeat_batches"] = args.repeat_batches
             if args.check_queue_overflow:
                 if args.require_mte or model["num_topk"] < 2 or args.mask_routes or args.check_route_switch:
                     raise ValueError("Queue overflow checks require LL, K >= 2 and unmasked test batches")
@@ -122,6 +131,8 @@ def launch(args, run):
             suffix += "_switch"
         if config.get("check_queue_overflow"):
             suffix += "_overflow"
+        if "repeat_batches" in config:
+            suffix += f"_repeat{config['repeat_batches']}"
         root = args.output_dir / f"e{args.experts}_{kind}_{args.routing}{suffix}"
         path = root / f"rank_{group.rank()}"
         path.mkdir(parents=True, exist_ok=False)
@@ -266,7 +277,7 @@ def standalone(group, config, mode):
                       mma_type=MODES[mode], route_weight_before_quant=pre)
 
 
-def forward(view, mode, batch, weights, clamp, *, preflight=True, counter=None, prior=7):
+def forward(view, mode, batch, weights, clamp, *, preflight=True, counter=None, prior=7, initial=float("nan")):
     import torch
 
     bs = len(batch.ids)
@@ -284,7 +295,7 @@ def forward(view, mode, batch, weights, clamp, *, preflight=True, counter=None, 
     if preflight:
         view.validate_inputs(bs)
         view.prepare(bs)
-    y = torch.full((bs, view.hidden), float("nan"), device="npu", dtype=torch.bfloat16)
+    y = torch.full((bs, view.hidden), initial, device="npu", dtype=torch.bfloat16)
     counts = counter if counter is not None else torch.full((len(batch.local_counts),), 7, device="npu", dtype=torch.int32)
     fn = fp4_fp4_mega_moe if mode == "a4w4" else fp8_fp4_mega_moe
     routed, shared = weights
@@ -461,19 +472,29 @@ def run_cascade(group, args, config, path):
             # Bypass host validation only for this intentionally malformed launch.
             # All slots target expert zero. Each source can publish at most its BS.
             bad = replace(batch, ids=np.zeros_like(batch.ids))
-            invalid, overflow = forward(view, args.mode, bad, prepared, args.activation_clamp, preflight=False)
+            invalid, overflow = forward(view, args.mode, bad, prepared, args.activation_clamp,
+                                        preflight=False, initial=0.0)
             expected = np.zeros_like(batch.local_counts)
             if group.rank() == 0:
                 expected[0] = batch.histogram.sum() // batch.ids.shape[1]
-            item["overflow_detected"] = bool(torch.isnan(invalid).any()) and np.array_equal(
-                overflow["observed"], expected
+            item["overflow_detected"] = (
+                overflow["last_launched_ll"] and bool(torch.isnan(invalid).any())
+                and np.array_equal(overflow["observed"], expected)
             )
             item["passed"] &= item["overflow_detected"]
             for bank in range(2):
                 restored, check = forward(view, args.mode, batch, prepared, args.activation_clamp, preflight=False)
-                item[f"restored_{bank}"] = check["passed"] and torch.equal(actual, restored)
+                item[f"restored_{bank}"] = check["last_launched_ll"] and check["passed"] and torch.equal(actual, restored)
                 item["passed"] &= item[f"restored_{bank}"]
         observed[name] = batch, actual, item
+    # Repeat in the original order on the same registered window. Consecutive
+    # repeats of one size cannot reveal stale rows left by a different size.
+    for iteration in range(1, config.get("repeat_batches", 1)):
+        for batch, actual, item in observed.values():
+            repeated, check = forward(view, args.mode, batch, prepared, args.activation_clamp)
+            if not (check["last_launched_ll"] and check["passed"] and torch.equal(actual, repeated)):
+                item.setdefault("failed_repeats", []).append(iteration + 1)
+                item["passed"] = False
     torch.npu.synchronize()
     view.destroy()
     del view, prepared
@@ -488,7 +509,7 @@ def run_cascade(group, args, config, path):
             item["case"] = name
         if config.get("require_mte"):
             item["passed"] &= item["backend"] == "mte_optimized" and not item["last_launched_ll"]
-        elif "variable_ll_capacity" in config or config.get("check_route_switch"):
+        elif "variable_ll_capacity" in config or config.get("check_route_switch") or "repeat_batches" in config:
             item["passed"] &= item["last_launched_ll"]
         reference = cascade(batch, raw, args.mode, group.rank(), args.activation_clamp,
                             args.route_weight_before_quant, panel=item["last_launched_ll"])

@@ -95,10 +95,14 @@ A8W4 和 A4W4 在构造 `SymmBuffer` 时用 `route_weight_before_quant` 选择�
 
 | 参数 | 路由专家计算顺序 | 执行路径 |
 |---|---|---|
-| `False` | SwiGLU → 量化 → GMM2 → 乘权 → 归并 | BS≤1024 时使用 LL post-GMM2 优化路径 |
+| `False` | SwiGLU → 量化 → GMM2 → 乘权 → 归并 | 符合下节条件时可使用 LL |
 | `True` | SwiGLU → 乘权 → 量化 → GMM2 → 归并 | 符合下节条件时可使用 LL |
 
-两种模式的量化舍入不同。benchmark、CPU Golden 和级联验证应指定相同的 `--route-weight-before-quant` 或 `--no-route-weight-before-quant`。省略参数时沿用配置，`deepll-a8w4` 和 `deepll-a4w4` 预设默认前乘。`SymmBuffer.mixed_ll` 的 W4 路径沿用前乘。
+benchmark、CPU Golden 和级联验证应指定相同的 `--route-weight-before-quant` 或 `--no-route-weight-before-quant`。省略参数时沿用配置，`deepll-a8w4` 和 `deepll-a4w4` 预设默认前乘。`SymmBuffer.mixed_ll` 的 W4 路径沿用前乘。
+
+A8W4 后乘权时，LL 和普通 MTE 对中间激活使用不同的 FP8 缩放规则。CPU Golden 命令在两条路径均可能执行时分别生成参考结果，benchmark 根据预热后实际启动的路径读取缓存。仅验证其中一条时，可在生成参考结果时使用 `--panel`（LL）或 `--no-panel`（普通路径）。升级后请重新生成缓存。
+
+普通 A8W4 使用旧版路由权重布局或 FP4 共享专家时，各卡须采用一致的兼容布局和相同的 BS。默认配置可在集体 `prepare(B)` 后回退到定长后乘权。显式要求前乘权或变长时，不支持该布局的调用会报错。
 
 #### W4 低时延推理
 
@@ -425,6 +429,15 @@ Ascend950 设备验证按配置分别记录：
 torchrun --standalone --nproc-per-node=8 experiments/megamoe/tests/w4a4/npu_cascade.py \
   --experts 384 --mode a8w4 --bs-values 32,64,65,128 --variable-capacity 1024 \
   --require-mte --check-route-switch --no-route-weight-before-quant --output-dir ./wave-check
+```
+
+各卡在同一轮使用相同的 BS，也可以逐轮切换 BS。下例按给定顺序循环 20 轮，检查两块回传区交替使用时的结果。首轮与独立参考计算比较，后续各轮与首轮逐元素比较。将 `--repeat-batches 20` 替换为 `--check-queue-overflow` 可单独检查同一专家的路由计数超出本卡 BS 后，异常结果能否返回且后两轮合法输入能否恢复。日常调用仍需用 `validate_inputs` 检查单个 token 内的重复专家编号。
+
+```bash
+torchrun --standalone --nproc-per-node=2 experiments/megamoe/tests/w4a4/npu_cascade.py \
+  --experts 16 --hidden 1024 --intermediate-hidden 256 --topk 6 --mode a4w4 \
+  --bs-values 32,63,64,65,255,256,257,1024 --repeat-batches 20 \
+  --no-route-weight-before-quant --output-dir ./ll-repeat
 ```
 
 ### W4A8 测试结果
