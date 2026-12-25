@@ -64,6 +64,7 @@ def route_weight_options(plan):
 
 
 def benchmark_command(plan, run_dir, rank, bs):
+    variable = plan.get("variable_token_counts")
     command = [
         sys.executable,
         "-I",
@@ -92,6 +93,7 @@ def benchmark_command(plan, run_dir, rank, bs):
         "--mode",
         plan["mode"],
         *(["--require-ll"] if plan.get("require_ll") else []),
+        *([] if variable is None else ["--variable-token-counts" if variable else "--no-variable-token-counts"]),
         "--input",
         plan["input"],
         *route_weight_options(plan),

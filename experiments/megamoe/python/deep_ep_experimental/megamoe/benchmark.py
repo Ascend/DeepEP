@@ -141,11 +141,11 @@ def _needs_hccl(policy, world, per_host, capacity):
     model = policy["model"]
     mode = policy["routed_mode"]
     return (
-        world > per_host and policy["route_weight_before_quant"] and mode in ("a8w4", "a4w4")
+        world > per_host and mode in ("a8w4", "a4w4")
         and policy["activation"] == "swiglu" and "rms_eps" not in policy
         and ll_eligible(world, per_host, model["num_experts"], model["num_shared_experts"],
                         model["hidden"], model["intermediate_hidden"], model["num_topk"], capacity,
-                        "fp4xfp4" if mode == "a4w4" else "fp8xfp4", True)
+                        "fp4xfp4" if mode == "a4w4" else "fp8xfp4", policy["route_weight_before_quant"])
     )
 
 
@@ -198,6 +198,8 @@ def main():
     parser.add_argument("--config", default="smoke", help="Packaged name or JSON path")
     parser.add_argument("--bs-values", help="Override batch sizes, e.g. 96,4096")
     parser.add_argument("--capacity", type=int, help="Shared SymmBuffer capacity used for route-weight selection")
+    parser.add_argument("--variable-token-counts", action=argparse.BooleanOptionalAction, default=None,
+                        help="Choose the buffer protocol while keeping the benchmark inputs equal across ranks")
     parser.add_argument("--mode", choices=("accuracy", "perf"), default="accuracy")
     parser.add_argument(
         "--require-ll",
@@ -285,6 +287,7 @@ def run(args, config, group):
             args.check_tokens,
             args.relative_rmse, args.clock_align, args.clock_align_lead_us, hccl, per_host,
             capacity, getattr(args, "require_ll", False),
+            getattr(args, "variable_token_counts", None),
         ),
     )
     timer_ranks = args.timer_ranks if args.timer_ranks is not None else list(range(min(world, 8)))
@@ -347,6 +350,7 @@ def run(args, config, group):
         group, **model, num_max_tokens_per_rank=capacity, ranks_per_node=per_host,
         mma_type="fp4xfp4" if packed else "fp8xfp8" if eight else "fp8xfp4",
         activation=policy["activation"], route_weight_before_quant=pre,
+        variable_token_counts=getattr(args, "variable_token_counts", None),
     )
     layout = "a4w4_nd" if packed else "auto"
     extra = dict(activation=policy["activation"], activation_clamp=policy["activation_clamp"])
@@ -451,6 +455,7 @@ def run(args, config, group):
             symmetric_buffer_bytes=buffer.symmetric_buffer_bytes,
             uses_ll=buffer.uses_ll,
             schedule=buffer.flash_schedule,
+            variable_token_counts=buffer.variable_token_counts,
             prepared_bs=bs,
             max_tokens=buffer.num_max_tokens_per_rank,
             require_ll=getattr(args, "require_ll", False),
@@ -515,6 +520,8 @@ def run(args, config, group):
             report["backend"] = buffer.last_launched_backend
             report["route_weight_before_quant"] = pre
             report["last_launched_ll"] = buffer.last_launched_ll
+            report["variable_token_counts"] = buffer.variable_token_counts
+            report["schedule"] = buffer.flash_schedule
             report["kernel_names"] = sorted({sample["name"] for sample in samples})
             (case / "profiling.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
             if rank == 0:

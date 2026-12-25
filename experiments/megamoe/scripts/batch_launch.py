@@ -45,6 +45,7 @@ def parse_args(argv=None):
     parser.add_argument("--shared-code", type=Path, default=Path(os.environ.get("SHARED_CODE", ROOT)))
     parser.add_argument("--config", default="deepseek_v4_pro")
     parser.add_argument("--bs-values", default=os.environ.get("BS_VALUES"))
+    parser.add_argument("--variable-token-counts", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument(
         "--capacity",
         type=int,
@@ -135,6 +136,7 @@ def make_plan(args):
         ranks_per_node=min(args.ep_size, 8),
         config=config,
         capacity=capacity,
+        variable_token_counts=args.variable_token_counts,
         input=args.input,
         route_weight_before_quant=getattr(args, "route_weight_before_quant", None),
         routing=args.routing,

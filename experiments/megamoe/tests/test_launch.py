@@ -108,6 +108,11 @@ def test_worker_ranks_follow_launch_plan(configuration, tmp_path, monkeypatch, w
         assert flag in worker.golden_command(override, tmp_path, rank, 32)
     required = launcher.make_plan(launcher.parse_args([*configuration[:3], str(world), "--require-ll"]))
     assert "--require-ll" in worker.benchmark_command(required, tmp_path, rank, 32)
+    for flag in ("--variable-token-counts", "--no-variable-token-counts"):
+        assert flag not in command
+        override = launcher.make_plan(launcher.parse_args([*configuration[:3], str(world), flag]))
+        assert flag in worker.benchmark_command(override, tmp_path, rank, 32)
+        assert flag not in worker.golden_command(override, tmp_path, rank, 32)
     sized = launcher.make_plan(launcher.parse_args([*configuration[:3], str(world), "--capacity", "8192"]))
     assert plan["capacity"] == max(plan["config"]["bs_values"])
     assert sized["capacity"] == 8192
@@ -163,7 +168,7 @@ def test_benchmark_only_provisions_hccl_for_capable_cross_host_w4(monkeypatch, w
         return benchmark._needs_hccl({**policy, **changes}, world, min(8, world), 1024)
 
     assert needs_hccl() == (world > 8)
-    assert not needs_hccl(route_weight_before_quant=False)
+    assert needs_hccl(route_weight_before_quant=False) == (world > 8)
     assert needs_hccl(activation_clamp=None) == (world > 8)
     assert not benchmark._needs_hccl(policy, world, min(8, world), 4096)
     assert not needs_hccl(activation="swiglu_soft_clamp")
