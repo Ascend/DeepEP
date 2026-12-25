@@ -866,6 +866,7 @@ def summarize(records):
                 whole_channel=data.get("whole_channel"),
                 metadata_pack_storage=data.get("metadata_pack_storage"),
                 metadata_group_size=data.get("metadata_group_size"),
+                packed_scale_workers=data.get("packed_scale_workers"),
                 sends_src_idx=data.get("sends_src_idx", op == "dispatch"),
                 **data["bytes"],
             )
@@ -902,11 +903,13 @@ def summarize(records):
         if len(groups) != 1:
             raise ValueError(f"ranks selected different metadata group sizes for {op}")
         storage = {row["metadata_pack_storage"] for row in local}
+        scale_workers = {row["packed_scale_workers"] for row in local}
         job = dict(
             rank="all",
             op=op,
             whole_channel=paths.pop(),
             metadata_group_size=groups.pop(),
+            packed_scale_workers=scale_workers.pop() if len(scale_workers) == 1 else "mixed",
             sends_src_idx=src_modes.pop(),
             metadata_pack_storage=storage.pop() if len(storage) == 1 else "mixed",
         )

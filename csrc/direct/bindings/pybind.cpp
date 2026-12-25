@@ -384,7 +384,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     // Since v5 last_dispatch_launch()[6] reports the selected payload path.
     // v6 schedules FP8 peer payloads by whole channel for both scale paths.
     // v7 schedules every peer payload by whole channel, including V1 Fresh FP16.
-    m.attr("clos_sender_pipeline_version") = 7;
+    // v8 groups packed scales per peer worker. Metadata options bit 4 reports active packing.
+    m.attr("clos_sender_pipeline_version") = 8;
     m.def("last_dispatch_metadata_options", [] { return ascend_deepep::ops::LastDispatchMetadataOptions(); });
     m.attr("dispatch_metadata_output_version") = 2;
     m.attr("dispatch_device_timing_version") = 2;
@@ -453,7 +454,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
                                                                        "final_quiet_cycles",
                                                                        "final_quiet_calls",
                                                                        "sq_wraps"};
-    m.attr("combine_device_timing_fields") = m.attr("dispatch_device_timing_fields");
+    // Use the last reserved slot in the 64-word Dispatch row. Combine keeps its existing schema.
+    m.attr("combine_device_timing_fields") = m.attr("dispatch_device_timing_fields").attr("copy")();
+    m.attr("dispatch_device_timing_fields").attr("append")("packed_scale_wqes");
     m.def("begin_dispatch_host_timing", &ascend_deepep::ops::BeginDispatchHostTiming);
     m.def("end_dispatch_host_timing",
           [] { ascend_deepep::ops::MarkDispatchHostTiming(ascend_deepep::ops::ApiReturn); });

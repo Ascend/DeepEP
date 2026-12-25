@@ -668,7 +668,7 @@ int main() {
     struct Strides { uint64_t token, scale; };
     for (uint32_t tokens : {0U, 1U, 37U, 257U})
     for (uint32_t channels : {2U, 8U, 32U})
-    for (uint32_t workers : {1U, 3U, 48U})
+    for (uint32_t workers : {1U, 2U, 3U, 48U})
     for (uint32_t scales : {22U, 48U, 56U})
     for (auto strides : {Strides{scales, 1}, Strides{1, tokens},
                          Strides{scales + 3, 1}, Strides{1, tokens + 5},
@@ -706,12 +706,14 @@ int main() {
                     PackDispatchPeerScalesVf(input.data(), output.data(), plan.data(), prefix.data(),
                         rank, channels, stride, tokens, scales, ts, ss, first, end, step);
             };
-            for (uint32_t worker = 0; worker < workers; ++worker) {
+            const uint32_t producers = sender_owned ? (workers == 1 ? 1 : 2) : workers;
+            for (uint32_t worker = 0; worker < producers; ++worker) {
                 if (sender_owned) {
+                    const uint32_t begin = channels * worker / producers, end = channels * (worker + 1) / producers;
                     for (uint32_t p = 0; p < world; ++p)
-                        if (p != rank) pack(p * channels + worker, (p + 1) * channels, workers);
+                        if (p != rank) pack(p * channels + begin, p * channels + end, 1);
                 } else {
-                    pack(worker, world * channels, workers);
+                    pack(worker, world * channels, producers);
                 }
             }
             for (uint32_t ch = 0; ch < channels; ++ch) {

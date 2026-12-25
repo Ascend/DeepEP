@@ -502,6 +502,7 @@ def measure_operators(
         channel_metadata = False
         metadata_pack_storage = None
         metadata_group_size = None
+        packed_scale_workers = None
         if op in dispatch_diagnostics.OPS:
             native = load_native_module()
             # Older wheels report an experiment setting, even for a tiled launch.
@@ -518,6 +519,9 @@ def measure_operators(
                 if whole_channel != expected:
                     raise RuntimeError(f"{op} whole_channel={whole_channel}, expected {expected}")
             channel_metadata = bool(native.last_dispatch_channel_metadata())
+            if pipeline_version >= 8 and args.dtype == "fp8":
+                # Zero denotes per-row fallback. Older wheels didn't report scale packing.
+                packed_scale_workers = launch[2] if native.last_dispatch_metadata_options() & (1 << 4) else 0
             if channel_metadata:
                 # The worker count is per peer, independent of the payload schedule and AIV count.
                 grouped = (
@@ -537,6 +541,7 @@ def measure_operators(
             channel_metadata=channel_metadata,
             metadata_pack_storage=metadata_pack_storage,
             metadata_group_size=metadata_group_size,
+            packed_scale_workers=packed_scale_workers,
             caller_us=caller,
             bytes=byte_ledger(
                 counts,
@@ -1219,6 +1224,11 @@ def report(root):
     if diagnostics:
         print(f"DISPATCH_DIAGNOSTICS {root / 'dispatch_diagnostics.csv'} (separate from bandwidth)")
         for row in diagnostics:
+            if row.get("metric") == "packed_scale_wqes" and row.get("packed_scale_workers") is not None:
+                print(
+                    f"{row['case']} / {row['op']} / packed_scale_wqes mean_per_rank={row['mean_per_rank_sum']:.1f} "
+                    f"packed_scale_workers={row['packed_scale_workers']}"
+                )
             if row.get("metric") in ("metadata_wqes", "metadata_flushes"):
                 print(
                     f"{row['case']} / {row['op']} / {row['metric']} mean_per_rank={row['mean_per_rank_sum']:.1f} "

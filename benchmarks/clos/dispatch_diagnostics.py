@@ -1,6 +1,7 @@
 """Per-AIV Dispatch diagnostics, isolated from the ordinary bandwidth measurements."""
 
 from array import array
+from collections import Counter
 from contextlib import contextmanager
 import json
 import math
@@ -36,12 +37,14 @@ _COUNTERS = (
     "put_rows_calls",
     "wqes",
     "metadata_wqes",
+    "packed_scale_wqes",
     "flushes",
     "short_flushes",
     "metadata_flushes",
     "credit_blocked",
     "final_quiet_calls",
 )
+# The v8 sender uses the last reserved word. Pre-v8 captures remain readable.
 _REQUIRED = {
     "version",
     "rank",
@@ -51,7 +54,7 @@ _REQUIRED = {
     *_CYCLES.values(),
     *_COUNTERS,
     *(key for pair in _INTERVALS.values() for key in pair),
-}
+} - {"packed_scale_wqes"}
 
 
 @contextmanager
@@ -149,15 +152,41 @@ def _decode(row, fields, version, rate, op, rank, core):
         raise ValueError(f"invalid Dispatch trace marks for {op} rank {rank} AIV {core}")
     metrics = {k: (values[end] - values[start]) / rate for k, (start, end) in _INTERVALS.items()}
     metrics.update({k: values[field] / rate for k, field in _CYCLES.items()})
-    metrics.update({k: values[k] for k in _COUNTERS})
+    metrics.update({k: values[k] for k in _COUNTERS if k in values})
     return bool(values["whole_channel"]), metrics
+
+
+def _expected_packed_scale_wqes(routes, rank, config, operators):
+    """Count unique remote token rows per peer in each worker's consecutive channels."""
+    workers = {op: operators[op].get("packed_scale_workers") for op in OPS}
+    if not any(n is not None for n in workers.values()):
+        return {}
+    channels = config["num_channels"]
+    length = (len(routes) + channels - 1) // channels
+    per_rank = config["experts_per_rank"]
+    row_bytes = 4 * ((config["hidden"] + 127) // 128)
+    max_rows = (256 << 20) // row_bytes
+    counts = {0: 0}
+    for n in set(workers.values()) - {None, 0}:
+        if n not in (1, 2):
+            raise ValueError(f"invalid packed_scale_workers={n}")
+        counts[n] = 0
+        for worker in range(n):
+            begin = (worker * channels // n) * length
+            end = ((worker + 1) * channels // n) * length
+            rows = Counter()
+            for token in routes[begin:end]:
+                rows.update({expert // per_rank for expert in token if expert >= 0})
+            rows.pop(rank, None)
+            counts[n] += sum((count + max_rows - 1) // max_rows for count in rows.values())
+    return {op: counts[n] for op, n in workers.items() if n is not None}
 
 
 def _expected_metadata_wqes(routes, rank, config, operators):
     """Count nonempty remote peer spans using the source routes, independently of the device trace."""
     groups = {op: operators[op].get("metadata_group_size") for op in ("dispatch", "cached-dispatch-weighted")}
-    # FP8 may also submit packed scales through the metadata queue. Legacy reports lack group sizes.
-    if not any(groups.values()) or config["dtype"] == "fp8":
+    # Older FP8 traces do not split packed scales out of the metadata count.
+    if not any(groups.values()):
         return {}
     channels = config["num_channels"]
     length = (len(routes) + channels - 1) // channels
@@ -173,7 +202,7 @@ def _expected_metadata_wqes(routes, rank, config, operators):
         peers.append(remote)
     expected = {}
     for op, group in groups.items():
-        if group is None:
+        if group is None or (config["dtype"] == "fp8" and operators[op].get("packed_scale_workers") is None):
             continue
         # Older Fresh launches and indexed routes also send one source list per nonempty channel.
         spans = sum(len(set().union(*peers[i : i + group])) for i in range(0, channels, group))
@@ -216,6 +245,13 @@ def summarize(case, records, rank_dir, *, routes=None):
             if routes is not None
             else {}
         )
+        expected_scales = (
+            _expected_packed_scale_wqes(routes[rank], rank, record["config"], record["operators"])
+            if routes is not None
+            else {}
+        )
+        if expected_scales and "packed_scale_wqes" not in fields:
+            raise ValueError(f"{path}: missing packed_scale_wqes counter")
         for op, samples in raw["samples"].items():
             if len(samples) != SAMPLES or any(len(rows) != aiv for rows in samples):
                 raise ValueError(f"{path}: expected {SAMPLES} {op} samples with {aiv} AIVs")
@@ -223,20 +259,33 @@ def summarize(case, records, rank_dir, *, routes=None):
             selected = record["operators"][op].get("whole_channel")
             for sample, rows in enumerate(samples, 1):
                 wqes = 0
+                scale_wqes = 0
                 for core, row in enumerate(rows):
                     whole, metrics = _decode(row, fields, version, rate, op, rank, core)
                     if paths.setdefault(op, whole) != whole or (selected is not None and selected != whole):
                         raise ValueError(f"{path}: inconsistent {op} whole_channel")
                     wqes += metrics["metadata_wqes"]
+                    scale_wqes += metrics.get("packed_scale_wqes", 0)
                     for key, value in metrics.items():
                         columns[op][key].append(value)
-                if op in expected_wqes and wqes != expected_wqes[op]:
-                    raise ValueError(f"{path}: {op} sample {sample} metadata_wqes={wqes}, expected {expected_wqes[op]}")
+                if op in expected_scales and scale_wqes != expected_scales[op]:
+                    raise ValueError(
+                        f"{path}: {op} sample {sample} packed_scale_wqes={scale_wqes}, expected {expected_scales[op]}"
+                    )
+                # The existing metadata counter includes packed scale submissions.
+                if op in expected_wqes and wqes != expected_wqes[op] + scale_wqes:
+                    raise ValueError(
+                        f"{path}: {op} sample {sample} metadata_wqes={wqes}, expected {expected_wqes[op] + scale_wqes}"
+                    )
 
     summary = []
     for op, metrics in columns.items():
+        workers = {record["operators"][op].get("packed_scale_workers") for record in records}
+        scale_workers = workers.pop() if len(workers) == 1 else "mixed"
         for key, data in metrics.items():
             n = len(data)
+            if not n:
+                continue
             peak = max(data)
             # Insertion order is rank, sample, core. Keep the first location on ties.
             launch, core = divmod(data.index(peak), aiv)
@@ -249,6 +298,7 @@ def summarize(case, records, rank_dir, *, routes=None):
                     op=op,
                     whole_channel=paths[op],
                     metadata_group_size=records[0]["operators"][op].get("metadata_group_size"),
+                    packed_scale_workers=scale_workers,
                     sends_src_idx=records[0]["operators"][op].get("sends_src_idx", op == "dispatch"),
                     metric=key,
                     samples_per_rank=SAMPLES,

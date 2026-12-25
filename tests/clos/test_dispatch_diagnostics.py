@@ -21,11 +21,13 @@ def fake_dist():
     return SimpleNamespace(get_world_size=lambda: 1, all_gather_object=lambda dest, data: dest.__setitem__(0, data))
 
 
-def capture_rank(bench, directory, rank, *, tiled=False, aiv=2, metadata=None):
+def capture_rank(bench, directory, rank, *, tiled=False, aiv=2, metadata=None, packed_scales=None):
     torch = pytest.importorskip("torch")
     diag = bench.dispatch_diagnostics
     # Shuffle named columns and include the reserved slot from the real device output.
     fields = sorted(diag._REQUIRED, reverse=True)
+    if packed_scales is not None:
+        fields.append("packed_scale_wqes")
     calls = []
     pending = None
 
@@ -37,6 +39,7 @@ def capture_rank(bench, directory, rank, *, tiled=False, aiv=2, metadata=None):
         rows = []
         for core in range(aiv):
             point = (rank * 5 + sample) * aiv + core + 1
+            scale_count = packed_scales[core] if packed_scales is not None else 0
             values = dict(
                 version=2,
                 rank=rank,
@@ -55,7 +58,8 @@ def capture_rank(bench, directory, rank, *, tiled=False, aiv=2, metadata=None):
                 wqe_build_cycles=80,
                 credit_blocked_cycles=90,
                 wqes=point,
-                metadata_wqes=metadata[op][core] if metadata else 0,
+                metadata_wqes=(metadata[op][core] if metadata else 0) + scale_count,
+                packed_scale_wqes=scale_count,
             )
             rows.append([values.get(key, 0) for key in fields] + [0] * (64 - len(fields)))
         pending = torch.tensor(rows, dtype=torch.int64)
@@ -84,6 +88,62 @@ def capture_rank(bench, directory, rank, *, tiled=False, aiv=2, metadata=None):
     )
     assert calls == [event for op in diag.OPS for _ in range(5) for event in ("barrier", op, "wait", "sync", "take")]
     return identity
+
+
+@pytest.mark.parametrize("workers,scales", [(1, [2, 0]), (2, [2, 1]), (0, [0, 0])])
+def test_packed_scale_wqes_per_sample(bench, tmp_path, workers, scales):
+    diag = bench.dispatch_diagnostics
+    # Peer 1 spans both halves, peer 2 only the first. Local, duplicate and masked routes do not add rows.
+    routes = [[2, 3, 4], [2, 0, -1], [-1] * 3, [4, 5, -1], [3, -1, -1]] + [[-1] * 3] * 3
+    config = dict(dtype="fp8", hidden=2816, num_channels=8, num_topk=3, experts_per_rank=2)
+    group = 8 if workers == 1 else 1
+    topk = 4 if group == 8 else 10
+    metadata = {"dispatch": (topk, 0), "cached-dispatch": (0, 0), "cached-dispatch-weighted": (0, topk)}
+    ops = {
+        op: dict(
+            metadata_group_size=None if op == "cached-dispatch" else group,
+            packed_scale_workers=workers,
+            sends_src_idx=False,
+        )
+        for op in diag.OPS
+    }
+    ref = capture_rank(bench, tmp_path, 0, metadata=metadata, packed_scales=scales)
+    record = dict(rank=0, config=config, operators=ops, dispatch_diagnostics=ref)
+
+    def summarize():
+        return diag.summarize(dict(name="fp8", aiv=2), [record], lambda _: tmp_path, routes=[routes])
+
+    rows = summarize()
+    assert {r["packed_scale_workers"] for r in rows} == {workers}
+    totals = {(r["op"], r["metric"]): r["mean_per_rank_sum"] for r in rows}
+    for op in diag.OPS:
+        assert totals[op, "packed_scale_wqes"] == sum(scales)
+        assert totals[op, "metadata_wqes"] == sum(metadata[op]) + sum(scales)
+    path = tmp_path / diag.RAW_FILE
+    raw = json.loads(path.read_text())
+    raw["samples"]["cached-dispatch"][3][0][raw["fields"].index("packed_scale_wqes")] += 1
+    bench.write_json(path, raw)
+    ref["artifact"] = bench.file_identity(path)
+    with pytest.raises(ValueError, match="cached-dispatch sample 4 packed_scale_wqes"):
+        summarize()
+
+
+def test_legacy_fp8_metadata_without_scale_counter(bench, tmp_path):
+    diag = bench.dispatch_diagnostics
+    config = dict(dtype="fp8", hidden=2816, num_channels=8, num_topk=2, experts_per_rank=2)
+    ops = {op: dict(metadata_group_size=None if op == "cached-dispatch" else 8) for op in diag.OPS}
+    ref = capture_rank(bench, tmp_path, 0, metadata={op: (8, 8) for op in diag.OPS})
+    record = dict(rank=0, config=config, operators=ops, dispatch_diagnostics=ref)
+
+    def summarize():
+        return diag.summarize(dict(name="fp8", aiv=2), [record], lambda _: tmp_path, routes=[[[2, 3]] * 8])
+
+    rows = summarize()
+    assert all(r["metric"] != "packed_scale_wqes" and r["packed_scale_workers"] is None for r in rows)
+    assert {r["mean_per_rank_sum"] for r in rows if r["metric"] == "metadata_wqes"} == {16}
+    ops["dispatch"]["packed_scale_workers"] = 1
+    with pytest.raises(ValueError, match="missing packed_scale_wqes"):
+        summarize()
 
 
 @pytest.mark.parametrize("ep", [256, 512])
@@ -159,6 +219,7 @@ def test_dispatch_diagnostics(bench, tmp_path, monkeypatch, tiled):
     summary = summarize()
     for op in diag.OPS:
         stats = {s["metric"]: s for s in summary if s["op"] == op}
+        assert "packed_scale_wqes" not in stats  # Legacy trace, no measured scale count.
         begin = stats["begin_us"]
         assert begin["whole_channel"] is (not tiled or op != "dispatch")
         assert (begin["observations"], begin["mean"], begin["p95"], begin["max"]) == (20, 10.5, 19, 20)

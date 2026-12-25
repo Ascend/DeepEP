@@ -823,7 +823,8 @@ DispatchResult Dispatch(
     }
     LastDispatchMetadataOptions() = uint32_t(cached_weight_pack) | (tiling.metadata_direct_output << 1U) |
                                     (uint32_t(omit_topk_output) << 2U) |
-                                    (uint32_t(fresh_channel_metadata && packed_in_shmem) << 3U);
+                                    (uint32_t(fresh_channel_metadata && packed_in_shmem) << 3U) |
+                                    (uint32_t(packed_scales) << 4U);
     LastDispatchChannelMetadata() = channel_metadata;
     tiling.metadata_src_threads = metadata_src_256 ? 256U : 128U;
     tiling.metadata_src_lanes = metadata_src_256 && world_size <= 8 ? 32U : 16U;

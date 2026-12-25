@@ -349,8 +349,10 @@ Fresh 读取本次 Notify 的路由计划，Cached 和带权 Cached 复用 handl
 轮转，同一轮批量加载多个 peer 的索引。每个 peer 的 UB 窗口容纳 256 个索引，超出时
 按有效行偏移继续加载。一个通道内若只有 20 个命中，即使源 token 横跨 512 行，
 该 peer 的索引也只加载一次。每次访问的 WQE 上限和目标行顺序保持不变。
-FP8 的一个索引对应一行数据。启用 scale 打包时，先发送 `x`，再按 peer 和通道
-连续发送 scale。未打包时，`x` 和 scale 各用一个 WQE，共用同一行索引。
+FP8 的一个索引对应一行数据。启用 scale 打包时，先提交 `x`，再按 peer 合并连续的 scale。
+单 worker 发送整个 peer，双 worker 各发前半或后半段逻辑 Channel。每个非空区间用一条 WQE，
+超过 256 MiB 时按完整行拆分。打包由辅助核完成时复用已有的就绪信号。没有辅助核时，各发送核只打包自己
+负责的连续区间。空区间跳过数据发送，保留原有的完成标记。未打包时，`x` 和 scale 各用一个 WQE。
 启用 scale 打包时，本卡也按通道使用 SIMT 收集 scale。行连续和列连续输入共用同一份路由计划，
 按输入 stride 读取，直接写入最终的 `recv_x_scales`。
 所有 peer 路径均已移除 `65536 / EP` 的源 token 分块限制。Notify 和 Token 调度沿用原有分块策略。
@@ -430,7 +432,7 @@ V1/V2 的 Fresh 和带权 Cached Dispatch 在 peer UDMA 通道打包路径上，
 每个非空组的每个字段各用一条 WQE，尾组按实际行数发送，空组跳过。超出单条 WQE
 长度上限时分段。多 worker 按原分工逐通道发送。紧凑 Combine 的回传计划由 Notify 生成，
 Fresh Dispatch 无需分配、发送或回拷 `recv_src_idx`。本卡打包和 SIMT 元数据路径也跳过该字段。
-Payload、FP8 scale、Notify 和无权 Cached Dispatch 的数据传输方式不变。
+Payload 和 Top-K 保持各自的通道分工。Scale 合并适用于 Fresh、无权 Cached 和带权 Cached。
 
 `measurement.json`、`summary.csv` 和 `dispatch_diagnostics.csv` 的 `metadata_group_size`
 表示 Top-K 合并的 Channel 数，单 worker 为 `8`，多 worker 或旧版逐通道路径为 `1`，
@@ -439,7 +441,11 @@ Payload、FP8 scale、Notify 和无权 Cached Dispatch 的数据传输方式不�
 通道数和非空组数，紧凑布局下带权 Fresh 和带权 Cached 均应为 `2 * groups`。
 `sends_src_idx` 标记实际是否传输源索引。旧版或索引布局的 Fresh 还要加上 `channels` 条 WQE。
 紧凑 Fresh 的 `remote_src_idx_bytes` 为 0，官方逻辑带宽分子保持不变。
-FP8 的计数还可能包含 scale，只展示实测值。`metadata_flushes` 受队列切换和批次容量影响。
+从发送流水版本 8 起，FP8 的 `measurement.json`、`summary.csv` 和 `dispatch_diagnostics.csv` 用 `packed_scale_workers`
+记录每个 peer 合并发送 scale 的 worker 数，逐行发送时为 0，旧版未提供时留空。
+`packed_scale_wqes` 单独统计跨卡的打包 scale 请求，已包含在 `metadata_wqes` 内。报告根据路由对
+每个 token 的目标 rank 去重，排除本卡，按各 worker 的通道区间逐 rank 校验五次采样。
+旧版 FP8 结果保留原始计数，不推算缺失的 scale 指标。`metadata_flushes` 受队列切换和批次容量影响。
 
 两版带宽测试在计时结束后读取最后一次 Dispatch 的打包位置。`measurement.json` 和
 `summary.csv` 的 `metadata_pack_storage` 字段用 `shmem` 表示复用工作区尾部，

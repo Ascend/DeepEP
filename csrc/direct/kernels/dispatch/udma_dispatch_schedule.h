@@ -285,6 +285,52 @@ __aicore__ inline void DispatchPeerPayload(Sender& sender, DispatchPrefixCache& 
     }
 }
 
+// Only packed scales use contiguous channel ranges. Payload and TopK keep
+// their interleaved ownership, and every worker still publishes its marker.
+template <class Sender>
+__aicore__ inline void DispatchPeerScales(
+    Sender& sender, DispatchPrefixCache& prefixes, const DispatchTilingData& td, uint32_t core,
+    const __gm__ uint32_t* scales, __gm__ uint32_t* packed, const __gm__ int32_t* plan,
+    const __gm__ int32_t* channel_prefix, uint32_t plan_stride)
+{
+    const uint32_t workers = td.udma_workers_per_peer;
+    const uint32_t worker = core % workers;
+    const uint32_t begin = td.num_channels * worker / workers;
+    const uint32_t end = td.num_channels * (worker + 1U) / workers;
+    // The host bounds a nonempty scale row by the staging capacity. SHMEM
+    // limits each UDMA PUT to 256 MiB, even though the SGE length is 32 bits.
+    constexpr uint32_t max_put_bytes = 256U * 1024U * 1024U;
+    const uint32_t row_bytes = td.num_scales * td.scale_element_bytes;
+    for (uint32_t p = 0; p < sender.Count(); ++p) {
+        uint32_t first = prefixes.First(p, begin);
+        const uint32_t last = prefixes.End(p, end - 1U);
+        if (last == first) continue;
+        const uint32_t peer = sender.Rank(p);
+        if (first > last || last > td.num_tokens) {
+            DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=scale_range rank=%u peer=%u first=%u last=%u tokens=%u\n",
+                            td.rank, peer, first, last, td.num_tokens);
+            trap();
+            return;
+        }
+        if (!td.packed_scale_ready) {
+            // No helper: gather exactly the rows this worker will submit.
+            const uint32_t task = peer * td.num_channels;
+            asc_vf_call<PackDispatchPeerScalesVf>(dim3(kDispatchScalePackThreads), scales, packed, plan, channel_prefix,
+                td.rank, td.num_channels, plan_stride, td.num_tokens, td.num_scales,
+                td.scale_token_stride, td.scale_hidden_stride, task + begin, task + end, 1U);
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
+        }
+        const uint32_t base = prefixes.RankBase(peer);
+        while (first < last) {
+            const uint32_t remaining = last - first;
+            const uint32_t rows = uint64_t(remaining) * row_bytes <= max_put_bytes ? remaining : max_put_bytes / row_bytes;
+            sender.PutPackedScales(p, first, rows, base);
+            first += rows;
+        }
+    }
+}
+
 template <uint32_t Capacity, uint32_t Qps, class Resource, class Trace, class PostSubmit = NoDispatchOverlapWork>
 __aicore__ inline void DispatchRemoteImpl(
     Resource& resource, GM_ADDR x, GM_ADDR scales, GM_ADDR plan, GM_ADDR rank_prefix, GM_ADDR channel_prefix,
@@ -308,30 +354,9 @@ __aicore__ inline void DispatchRemoteImpl(
         sender.Flush();
         if (td.packed_scale_ready && sender.Count())
             WaitPackedScaleReady(td, core, cores);
-        for (uint32_t p = 0; p < sender.Count(); ++p) {
-            const uint32_t peer = sender.Rank(p);
-            const uint32_t base = prefixes.RankBase(peer);
-            if (!td.packed_scale_ready && prefixes.End(p, td.num_channels - 1)) {
-                // The sender owns these channels. Pack after submitting payload and
-                // drain this VF before ringing the doorbell for its scale intervals.
-                asc_vf_call<PackDispatchPeerScalesVf>(dim3(kDispatchScalePackThreads),
-                    reinterpret_cast<const __gm__ uint32_t*>(scales),
-                    reinterpret_cast<__gm__ uint32_t*>(td.packed_peer_scales),
-                    reinterpret_cast<const __gm__ int32_t*>(plan), reinterpret_cast<const __gm__ int32_t*>(channel_prefix),
-                    td.rank, td.num_channels, plan_stride, td.num_tokens, td.num_scales,
-                    td.scale_token_stride, td.scale_hidden_stride,
-                    peer * td.num_channels + core % td.udma_workers_per_peer, (peer + 1U) * td.num_channels,
-                    td.udma_workers_per_peer);
-                AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
-                AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
-            }
-            for (uint32_t ch = core % td.udma_workers_per_peer; ch < td.num_channels;
-                 ch += td.udma_workers_per_peer) {
-                const uint32_t first = prefixes.First(p, ch);
-                const uint32_t last = prefixes.End(p, ch);
-                sender.PutPackedScales(p, first, last - first, base);
-            }
-        }
+        DispatchPeerScales(sender, prefixes, td, core, reinterpret_cast<const __gm__ uint32_t*>(scales),
+            reinterpret_cast<__gm__ uint32_t*>(td.packed_peer_scales), reinterpret_cast<const __gm__ int32_t*>(plan),
+            reinterpret_cast<const __gm__ int32_t*>(channel_prefix), plan_stride);
     }
     if (td.channel_metadata) {
         // Start payload transfer before preparing metadata. Every peer/channel

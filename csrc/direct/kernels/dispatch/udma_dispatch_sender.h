@@ -281,6 +281,7 @@ public:
         last_ = p;
         Base::pending_ = 1;
         Base::Flush();
+        Base::TraceCount(Trace::PackedScaleWqes);
     }
 
     __aicore__ void Publish(GM_ADDR base, uint64_t offset, uint32_t rank, uint32_t worker = 0)

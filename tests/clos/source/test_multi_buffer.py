@@ -55,6 +55,10 @@ def submit_dispatch(buffer, args, rank, delta, handle=None, reuse_bytes=0, *, we
         native = load_native_module()
         assert native.clos_sender_pipeline_version >= 7, "rebuild the Clos extension for whole-channel dispatch"
         assert native.last_dispatch_launch()[6] == 1, "peer dispatch used source-token tiles"
+        # Eager, independently allocated inputs on both ranks' scale layouts are eligible.
+        if args.dtype == "fp8" and 0 < x[1].numel() * x[1].element_size() < 1 << 32:
+            assert native.clos_sender_pipeline_version >= 8, "rebuild the Clos extension for grouped scales"
+            assert native.last_dispatch_metadata_options() & (1 << 4), "FP8 did not pack peer scales"
         return result
 
     if handle is not None:

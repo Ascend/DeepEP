@@ -17,7 +17,7 @@ struct DispatchTraceFields {
         Wqes, Flushes, ShortFlushes, Spans, StateFlushes, QpFlushes, IndexFlushes,
         MetadataWqes, MetadataFlushes, SubmitNoCredit, SelfBegin, SelfEnd, Operation, IncomingBegin, TopkInitCycles, SourceCycles, SlotsCycles, SrcOutputBytes, TopkOutputBytes, WeightOutputBytes,
         CqeRequested, CreditCheckpoints, CreditQuietCalls, FinalQuietCycles, FinalQuietCalls, SqWraps,
-        Fields
+        PackedScaleWqes, Fields
     };
 };
 struct DispatchDeviceTrace : DispatchTraceFields {

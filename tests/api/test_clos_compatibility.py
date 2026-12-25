@@ -1263,7 +1263,7 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
         from deep_ep.backends.direct import _native
         buffer.udma_schedule = 'peer'
         native = SimpleNamespace(last_dispatch_channel_metadata=lambda: native.options is not None,
-                                 last_dispatch_metadata_options=lambda: native.options,
+                                 last_dispatch_metadata_options=lambda: (native.options or 0) | native.scale_options,
                                  last_dispatch_launch=lambda: (0, 8, native.workers, 1, 8, 8, native.whole_channel))
         _native.load_native_module = lambda: native
         bench.byte_ledger = lambda *args, **kw: {}
@@ -1287,6 +1287,8 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
             ('dispatch','cached-dispatch','cached-dispatch-weighted','combine_unweighted','combine_weighted')}
         prep = ['flush','compute','sync',('barrier',1),'sync','comm']
         for api, fresh_options, storage, dtype, version, expected in [
+            ('v1', 8, 'shmem', 'fp8', 8, True), ('v2', 10, 'shmem', 'fp8', 8, True),
+            ('v2', 2, 'tensor', 'fp8', 8, True),
             ('v1', 8, 'shmem', 'fp16', 7, True), ('v1', 8, 'shmem', 'fp16', 6, False),
             ('v2', 10, 'shmem', 'bf16', 7, True), ('v2', 2, 'tensor', 'fp8', 7, True),
             ('v1', 8, 'shmem', 'bf16', 6, True), ('v2', 10, 'shmem', 'bf16', 6, True),
@@ -1296,8 +1298,9 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
             ('v2', 8, 'shmem', 'bf16', 4, None),
         ]:
             native.clos_sender_pipeline_version = version
-            native.dispatch_channel_metadata_version = 5 if version == 7 else 4
-            native.workers = 2 if dtype == 'fp8' else 1
+            native.dispatch_channel_metadata_version = 5 if version >= 7 else 4
+            native.workers = 2 if dtype == 'fp8' and api == 'v2' else 1
+            native.scale_options = 16 if version >= 8 and storage == 'shmem' else 0
             paths = {'dispatch': expected, 'cached-dispatch': expected, 'cached-dispatch-weighted': expected}
             if dtype == 'fp16':  # Cached already used whole channels before v7.
                 paths['cached-dispatch'] = paths['cached-dispatch-weighted'] = True
@@ -1313,7 +1316,11 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
             for op in ops:
                 assert samples[op]['whole_channel'] is paths.get(op)
                 assert samples[op]['sends_src_idx'] == (sends_src and op == 'dispatch')
-                group = 8 if version == 7 and native.workers == 1 else 1
+                scale_workers = None
+                if version >= 8 and op in paths:
+                    scale_workers = native.workers if native.scale_options else 0
+                assert samples[op]['packed_scale_workers'] == scale_workers
+                group = 8 if version >= 7 and native.workers == 1 else 1
                 assert samples[op]['metadata_group_size'] == (group if metadata_options.get(op) is not None else None)
             assert samples['dispatch']['metadata_pack_storage'] == storage
             assert samples['cached-dispatch-weighted']['metadata_pack_storage'] == 'shmem'
