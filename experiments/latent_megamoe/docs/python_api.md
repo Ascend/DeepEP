@@ -86,7 +86,7 @@ fp8_fp4_latent_mega_moe(
 | `recipe` | `tuple[int, int, int]` | `(1, 1, 32)` | 量化分组配置。当前仅接受默认值，每 32 个输入通道共享一个 scale。 |
 | `activation` | `str` | `None` | 省略时使用 Buffer 的激活配置。量化推理仅支持 `"swiglu"`。 |
 | `activation_clamp` | `float` | `None` | SwiGLU 截断阈值。默认不截断。传入可用 FP32 表示的有限正数 a 时，先计算 `g = min(g, a)` 和 `u = clip(u, -a, a)`，再计算 `silu(g) * u`。MTE 路由需要支持该参数的优化内核。 |
-| `fast_math` | `bool` | `True` | 当前仅支持 `True`。 |
+| `fast_math` | `bool` | `True` | 沿用 MegaMoE 的快速数学运算选项。省略或传 `True` 时使用内核默认算法。当前 Python 层只校验该值，不向内核传递开关。传 `False` 会抛出 `ValueError`，无法切换到高精度模式。路由量化精度由 `sym_buffer.mma_type` 决定。 |
 | `routed_expert_norm` | `torch.Tensor` | `None` | **仅限关键字**。RMSNorm 逐通道权重 γ，连续 BF16 `[D]`。传入后在 TopK 归并与升维之间执行归一化。不能用标量代替。 |
 | `rms_norm_eps` | `float` | `None` | **仅限关键字**。RMSNorm 稳定项 ε，标量。传 `None` 时实际取 `1e-5`。显式值必须有限且大于 0。仅传 ε 不会启用归一化。 |
 | `timer` | `torch.Tensor` | `None` | **仅限关键字**。仅用于开启计时构建后的 A8W4 路由诊断，使用 Buffer 分配的专用计时张量。A8W8 必须为 `None`。 |
