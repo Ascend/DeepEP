@@ -372,7 +372,7 @@ python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --
 # 全量精度测试，关闭设备打点。
 python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --mode accuracy --bs-values 96,4096 --no-timer
 
-# W4A8 使用 BF16 激活输入，测性能并解析流水。
+# W4A8 使用 BF16 激活输入，默认在 GMM2 后乘权，测性能并解析流水。
 python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --input bf16 --bs-values 96
 
 # EP128：将 HOSTS_FILE 改为包含16个节点的配置。

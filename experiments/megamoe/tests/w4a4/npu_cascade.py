@@ -68,7 +68,7 @@ def arguments(mixed=False):
         parser.add_argument(
             "--check-queue-overflow",
             action="store_true",
-            help="On LL, inject duplicate IDs after validation, then verify both banks recover",
+            help="On LL, inject duplicate and out-of-range IDs after validation, then verify both banks recover",
         )
         parser.add_argument("--no-shared", action="store_true", help="Run W4 without a shared expert")
         masks = parser.add_mutually_exclusive_group()
@@ -619,6 +619,29 @@ def run_cascade(group, args, config, path):
                 and np.array_equal(overflow["observed"], expected)
             )
             item["passed"] &= item["overflow_detected"]
+            # Change just the last slot after warmup, including slots beyond
+            # the first SIMT pass. A missing producer must not stall Combine.
+            for label, expert in (
+                ("positive_oob", view.num_experts),
+                ("negative_oob", -2 if view.variable_token_counts else -1),
+            ):
+                ids = batch.ids.copy()
+                ids[-1, -1] = expert
+                invalid, check = forward(
+                    view,
+                    args.mode,
+                    replace(batch, ids=ids),
+                    prepared,
+                    args.activation_clamp,
+                    preflight=False,
+                    initial=0.0,
+                )
+                item[label] = (
+                    check["last_launched_ll"]
+                    and bool(torch.isnan(invalid[-1]).all())
+                    and torch.equal(actual[:-1], invalid[:-1])
+                )
+                item["passed"] &= item[label]
             for bank in range(2):
                 restored, check = forward(view, args.mode, batch, prepared, args.activation_clamp, preflight=False)
                 item[f"restored_{bank}"] = (

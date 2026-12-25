@@ -164,16 +164,17 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(
             const uint32_t i = asc_atomic_add(length + bucket, 1U);
             if (__builtin_expect(i < bs, 1)) {
                 queue[Pitch * bucket + i] = flat;
-            } else {
-                // Invalid duplicate routes can exceed even the negotiated receive
-                // bound. No peer will return this slot. Complete it locally with
-                // BF16 quiet NaNs (distinct from the pending 0xffff marker) so
-                // both speculative combine and resampling terminate visibly.
-                const uint32_t words = width / 4U;
-                auto* row = resultBank + flat * words;
-                for (uint32_t j = 0; j < words; ++j) asc_stcg(row + j, uint64_t{0x7fc07fc07fc07fc0ULL});
+                continue;
             }
+        } else if (core || id < experts || (checkMasks && id == ~0U)) {
+            continue;
         }
+        // The bucket owner retires overflow. Only owner zero retires IDs
+        // outside the directory, including -1 in fixed mode. No peer can
+        // write these rows. A quiet NaN is distinct from pending 0xffff.
+        const uint32_t words = width / 4U;
+        auto* row = resultBank + flat * words;
+        for (uint32_t j = 0; j < words; ++j) asc_stcg(row + j, uint64_t{0x7fc07fc07fc07fc0ULL});
     }
     if (checkMasks && !core && (seen >> 31U)) asc_atomic_add(length + MaxBuckets, 1U);
     asc_syncthreads();

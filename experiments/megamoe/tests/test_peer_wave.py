@@ -475,9 +475,68 @@ def test_ll_and_wave_use_independent_protocol_state(backend):
     assert plans[0][2] == {"ll_channels": 1}
     assert plans[1] == (4096 + (2 << 20), 3 << 20, {})
     buf.retain_prepared_plan()
-    assert buf._graph_plans[2] is ll_plan
+    assert ll_plan in buf._graph_plans.values()
     with pytest.raises(RuntimeError, match="live dispatch"):
         buf.enable_compute_replay()
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_ll_fallback_sizes_wave_once_and_isolates_retained_workspace(backend, monkeypatch, packed):
+    b = backend.buffer
+    b._use_ll, b._ll_channels, b._fallback_bytes = True, 1, 2 << 20
+    b.mma_type = "fp4xfp4" if packed else "fp8xfp4"
+    monkeypatch.setattr(type(b.x), "numel", lambda t: t.data.size, raising=False)
+    b._shared_workspace = b.x[:1]
+    calls = []
+
+    def size(*args, **kwargs):
+        calls.append((args[5], args[11], kwargs.get("is_a4w4", False), kwargs.get("native_ll", False)))
+        return 4096
+
+    backend.ext.max_workspace_bytes = size
+    b.prepare(2)
+    assert not calls
+    for bs in (2, 3, 4, 2):
+        b.prepare(bs)
+        b._prepare(bs, call_backend="mte", fallback=True)
+        assert b._plan.workspace_tensor.numel() == 4096
+    assert calls == [(17, False, packed, False)]
+    wave = b._plan.workspace_tensor
+    assert all(p.workspace_tensor is wave for k, p in b._plans_by_key.items() if k[3])
+    b.retain_prepared_plan()
+    b._prepare(3, call_backend="mte", fallback=True)
+    assert b._plan.workspace_tensor is not wave
+    b._prepare(2, call_backend="mte", fallback=True)
+    assert b._plan.workspace_tensor is wave
+
+
+@pytest.mark.parametrize("backend_name,force_s0", [("urma", False), ("mte", True)])
+def test_retained_special_plan_does_not_override_ordinary_wave(backend, backend_name, force_s0):
+    b = backend.buffer
+    b._prepare(2, call_backend=backend_name, force_s0_mte=force_s0)
+    special = b._plan
+    b.retain_prepared_plan()
+    b._prepare(2, call_backend="mte")
+    assert b._plan is not special
+    assert b._plan.plan_kwargs.get("backend", "mte") == "mte"
+    b._prepare(2, call_backend=backend_name, force_s0_mte=force_s0)
+    assert b._plan is special
+
+
+def test_recapture_keeps_evicted_graph_alive_without_reusing_pinned_workspace(backend):
+    b = backend.buffer
+    b._prepare(2, call_backend="mte", capturing=True)
+    original = b._plan
+    b._prepare(3, call_backend="mte", capturing=False)
+    assert b._plan.workspace_tensor is original.workspace_tensor
+    b.retain_prepared_plan()
+
+    # A new graph for BS 2 needs its own scratch. The first graph still
+    # references the old plan's device resources until buffer destruction.
+    b._prepare(2, call_backend="mte", capturing=True)
+    assert b._plan.workspace_tensor is not original.workspace_tensor
+    assert original in b._graph_plans.values()
+    assert b._plan in b._graph_plans.values()
 
 
 def test_ll_registration_failure_falls_back_before_post(backend):

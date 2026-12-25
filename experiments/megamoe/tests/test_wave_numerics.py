@@ -162,6 +162,16 @@ def test_golden_uses_fp8_for_shared_with_no_local_routes(monkeypatch, pre):
         golden.contract(cfg, 2, 3, "bf16", "skewed", 0)
 
 
+def test_small_batch_bf16_benchmark_defaults_to_postweight_only_for_ordinary_a8w4():
+    config = benchmark.load_config("deepseek_v4_pro", "96")
+    spec = golden.contract(config, 64, 96, "bf16", "balanced", 0)
+    assert not spec["route_weight_before_quant"] and not spec["panel_quant"]
+    assert golden.contract(config, 64, 96, "fp8", "balanced", 0)["route_weight_before_quant"]
+    for override in (dict(route_weight_before_quant=True), dict(numerics="deepll-a8w4"), dict(routed_mode="a4w4")):
+        with pytest.raises(ValueError, match="--input fp8"):
+            golden.contract({**config, **override}, 64, 96, "bf16", "balanced", 0)
+
+
 def test_typo_must_not_generate_postweighted_golden():
     model = dict(num_experts=2, num_shared_experts=0)
     with pytest.raises(ValueError, match="numerics"):

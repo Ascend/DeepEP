@@ -52,6 +52,9 @@ def contract(config, world, bs, input_kind, routing, check_tokens, *, capacity=N
             (model.get("hidden", 0) >= 1024 and model["hidden"] % 256 != 0)
             or (model["num_shared_experts"] and config.get("shared_weight_bits", 8) == 4)
         )
+        # Explicit BF16 input selects ordinary post-weighted A8W4 by default.
+        # Keep explicit placement and the DeepLL presets strict.
+        legacy = legacy or (mode == "a8w4" and input_kind == "bf16")
         pre = requested is not None or (mode in ("a8w4", "a4w4") and capacity <= 1024 and not legacy)
     if type(pre) is not bool or (requested is not None and requested != mode):
         raise ValueError("Inconsistent numerical mode and route_weight_before_quant")
