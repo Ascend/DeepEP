@@ -22,7 +22,8 @@ torchrun --standalone --nproc-per-node=4 tests/clos/source/ep4_fast_recovery.py 
 ```
 
 在首次读取映射计数时取消轮询，再抑制 rank 0 的一次 dispatch 完成记录。检查后续 barrier
-无法覆盖缺口、原对象内重建、旧通信 handle 拒绝、另一 Buffer 可用及恢复后的通信精度。
+无法覆盖缺口。原对象内重建成功后，检查重复执行 `commit` 被拒绝、旧通信 handle 失效、
+另一 Buffer 可用及恢复后的通信精度。
 最后再次触发重建，在 rank 0 的 SHMEM 初始化成功后注入建流失败。要求全组报告 rank 0
 失败，单边清理新实例后另一 Buffer 仍能通信。设备通信正常结束，本用例不强停 kernel。
 

@@ -93,30 +93,31 @@ def _rebuild(buffer, group):
         with _rebuild_stage(group, size, "local release"):
             buffer.abort_local()
 
-        tracked = submitted = False
+        tracked = barrier_pending = False
         try:
             with _rebuild_stage(group, size, "local preparation"):
                 recovery = Recovery(buffer)
                 # The deferred constructor reserves local resources only.
                 native = buffer._native = buffer._runtime_factory(rebuild=True)
-                commit = native._commit_rebuild
-            with _rebuild_stage(group, size, "SHMEM initialization"):
-                native._connect_for_rebuild()
+                rebuild_step = native._rebuild_step
 
-            # Both APIs need this instance barrier, before any symmetric malloc.
-            # The V2 communication-stream barrier below is a separate operation.
-            submitted = True
-            with _rebuild_stage(group, size, "instance barrier submission"):
-                native._submit_instance_barrier()
-            with _rebuild_stage(group, size, "instance barrier completion"):
-                native._finish_instance_barrier()
-            submitted = False
-            with _rebuild_stage(group, size, "metadata allocation"):
-                native._allocate_rebuild_meta()
-            with _rebuild_stage(group, size, "output control allocation"):
-                native._allocate_rebuild_control()
+            for stage, name in (
+                ("connect", "SHMEM initialization"),
+                ("instance_submit", "instance barrier submission"),
+                ("instance_wait", "instance barrier completion"),
+                ("metadata", "metadata allocation"),
+                ("control", "output control allocation"),
+            ):
+                # Even a failed submission may leave device work in flight.
+                if stage == "instance_submit":
+                    barrier_pending = True
+                with _rebuild_stage(group, size, name):
+                    rebuild_step(stage)
+                if stage == "instance_wait":
+                    barrier_pending = False
+
             with _rebuild_stage(group, size, "runtime setup"):
-                native._finish_rebuild_setup()
+                rebuild_step("workspace")
                 native._enable_fast_recovery(recovery.generation)
                 tracked = True
                 buffer._bind_runtime()
@@ -140,11 +141,12 @@ def _rebuild(buffer, group):
             if tracked:
                 buffer._native._freeze()
                 buffer._release_local_references()
-            elif buffer._native is not None and not submitted and isinstance(error, _StageRejected):
+            elif buffer._native is not None and not barrier_pending and isinstance(error, _StageRejected):
                 buffer.abort_local()
             raise
 
-        commit()
+        # All readiness votes have succeeded. Publish locally without another vote.
+        rebuild_step("commit")
         buffer._handle_token = token
         buffer._recovery = recovery
         buffer._locally_aborted = buffer._host_wait_aborted = False

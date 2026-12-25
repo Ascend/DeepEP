@@ -188,6 +188,13 @@ def main():
         if args.api == "v1":
             assert alias.is_available()
         assert alias._recovery.generation != generation and alias._native.get_workspace_ptr()
+        try:
+            alias._native._rebuild_step("commit")
+        except RuntimeError as exc:
+            if "no SHMEM rebuild in progress" not in str(exc):
+                raise
+        else:
+            raise AssertionError("a second rebuild commit was accepted")
         check_old_handle(alias, cfg, rank, previous)
         check_pair(alias, 10.0)
         rebuilt = alias._native

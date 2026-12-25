@@ -266,54 +266,33 @@ void BufferRuntime::EnableFastRecovery(int64_t generation)
     RequireShmem().EnableFastRecovery(generation);
 }
 
-ShmemInstance& BufferRuntime::RequireRebuildingShmem() const
+// Execute one operation per call. Python coordinates rank readiness between
+// operations, including the symmetric allocations with their own SHMEM barriers.
+void BufferRuntime::RebuildStep(std::string stage)
 {
     TORCH_CHECK(shmem_ && shmem_->Rebuilding(), "no SHMEM rebuild in progress");
-    return *shmem_;
-}
-
-void BufferRuntime::ConnectForRebuild()
-{
-    RequireRebuildingShmem().ConnectForRebuild();
-}
-
-void BufferRuntime::SubmitInstanceBarrier()
-{
-    RequireRebuildingShmem().SubmitInstanceBarrier();
-}
-
-void BufferRuntime::FinishInstanceBarrier()
-{
-    RequireRebuildingShmem().FinishInstanceBarrier();
-}
-
-// Each aclshmem_malloc includes its own control barrier. Report allocation
-// and local memset failures before a peer can enter the next allocation.
-void BufferRuntime::AllocateRebuildMeta()
-{
-    TORCH_CHECK(RequireRebuildingShmem().Initialized() && !comm_meta_ptr_, "invalid rebuild metadata stage");
-    AllocateCommMeta();
-}
-
-void BufferRuntime::AllocateRebuildControl()
-{
-    RequireRebuildingShmem();
-    TORCH_CHECK(comm_meta_ptr_ && !dispatch_output_control_, "invalid rebuild control stage");
-    AllocateOutputControl();
-}
-
-void BufferRuntime::FinishRebuildSetup()
-{
-    RequireRebuildingShmem();
-    TORCH_CHECK(dispatch_output_control_ && !initialized_, "invalid rebuild workspace stage");
-    AllocateWorkspace();
-    kernel_trace_ = trace::KernelTrace::Open();
-    initialized_ = true;
-}
-
-void BufferRuntime::CommitRebuild()
-{
-    RequireShmem().CommitRebuild();
+    if (stage == "connect") {
+        shmem_->ConnectForRebuild();
+    } else if (stage == "instance_submit") {
+        shmem_->SubmitInstanceBarrier();
+    } else if (stage == "instance_wait") {
+        shmem_->FinishInstanceBarrier();
+    } else if (stage == "metadata") {
+        TORCH_CHECK(shmem_->Initialized() && !comm_meta_ptr_, "invalid rebuild metadata stage");
+        AllocateCommMeta();
+    } else if (stage == "control") {
+        TORCH_CHECK(comm_meta_ptr_ && !dispatch_output_control_, "invalid rebuild control stage");
+        AllocateOutputControl();
+    } else if (stage == "workspace") {
+        TORCH_CHECK(dispatch_output_control_ && !initialized_, "invalid rebuild workspace stage");
+        AllocateWorkspace();
+        kernel_trace_ = trace::KernelTrace::Open();
+        initialized_ = true;
+    } else if (stage == "commit") {
+        RequireShmem().CommitRebuild();
+    } else {
+        TORCH_CHECK(false, "unknown SHMEM rebuild stage: ", stage);
+    }
 }
 
 void BufferRuntime::SynchronizeRebuildStream()

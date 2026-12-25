@@ -44,13 +44,7 @@ public:
     void AbortInitialization();
     void AbortHostWait();
     void EnableFastRecovery(int64_t generation);
-    void ConnectForRebuild();
-    void SubmitInstanceBarrier();
-    void FinishInstanceBarrier();
-    void AllocateRebuildMeta();
-    void AllocateRebuildControl();
-    void FinishRebuildSetup();
-    void CommitRebuild();
+    void RebuildStep(std::string stage);
     void SynchronizeRebuildStream();
     void SubmitRebuildBarrier();
 #ifdef DEEPEP_TEST_STOP_DEVICE
@@ -199,7 +193,6 @@ private:
     void ReleaseResources(bool synchronize);
     void DestroyNoThrow() noexcept;
     ShmemInstance& RequireShmem() const;
-    ShmemInstance& RequireRebuildingShmem() const;
     void* KernelWorkspace() const;
 
     int64_t rank_;

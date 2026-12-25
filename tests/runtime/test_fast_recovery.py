@@ -390,6 +390,7 @@ def test_freeze_during_submission(monkeypatch, api, operation):
             "release",
             "peer_release",
             "construct",
+            "missing_step",
             "peer_prepare",
             "connect",
             "peer_connect",
@@ -399,10 +400,13 @@ def test_freeze_during_submission(monkeypatch, api, operation):
             "lost_instance_submit",
             "instance_wait",
             "peer_instance_wait",
+            "lost_instance_wait",
             "metadata",
             "peer_metadata",
+            "lost_metadata",
             "control",
             "peer_control",
+            "lost_control",
             "workspace",
             "enable",
             "peer_setup",
@@ -427,7 +431,9 @@ def test_resume_rebuild_in_place(monkeypatch, api, failure):
     group = object()
     stream = SimpleNamespace(synchronize=lambda: None)
     calls, releases, barriers, preparations, commits = [], [], [], [], []
-    stages = ["release", "prepare", "connect", "instance_submit", "instance_wait", "metadata", "control", "setup"]
+    shared_steps = ["connect", "instance_submit", "instance_wait", "metadata", "control"]
+    stages = ["release", "prepare", *shared_steps, "setup"]
+    expected_steps = [*shared_steps, "workspace", "commit"]
     if not v1:
         stages += ["submit", "timeout"]
     ready = stages[-1]
@@ -493,9 +499,14 @@ def test_resume_rebuild_in_place(monkeypatch, api, failure):
             instance.generation = generation
 
         def step(name):
-            assert current_stage() == ("setup" if name == "workspace" else name)
             assert buf._destroyed and buf._recovery.frozen
+            assert name == expected_steps[len(steps) % len(expected_steps)]
             steps.append(name)
+            if name == "commit":
+                assert votes[-1] == stages[-1] and not len(votes) % len(stages)
+                rebuilt.append(instance)
+                return
+            assert current_stage() == ("setup" if name == "workspace" else name)
             if failure == name:
                 raise RuntimeError(f"local {name} failure")
 
@@ -512,18 +523,8 @@ def test_resume_rebuild_in_place(monkeypatch, api, failure):
             if (stage == "setup" and failure == "pre_sync") or (stage == "timeout" and failure == "timeout"):
                 raise TimeoutError("stream timeout")
 
-        def commit():
-            assert votes[-1] == stages[-1] and not len(votes) % len(stages)
-            rebuilt.append(instance)
-
         instance = SimpleNamespace(
-            _connect_for_rebuild=lambda: step("connect"),
-            _submit_instance_barrier=lambda: step("instance_submit"),
-            _finish_instance_barrier=lambda: step("instance_wait"),
-            _allocate_rebuild_meta=lambda: step("metadata"),
-            _allocate_rebuild_control=lambda: step("control"),
-            _finish_rebuild_setup=lambda: step("workspace"),
-            _commit_rebuild=commit,
+            _rebuild_step=step,
             is_initialized=lambda: True,
             _enable_fast_recovery=enable,
             _submit_rebuild_barrier=submit,
@@ -537,6 +538,8 @@ def test_resume_rebuild_in_place(monkeypatch, api, failure):
             abort_local=release,
             destroy=lambda: pytest.fail("collective destroy on the old runtime"),
         )
+        if failure == "missing_step" and len(calls) > 1:
+            del instance._rebuild_step
         return instance
 
     def barrier(owner, use_comm_stream, with_cpu_sync):
@@ -590,6 +593,7 @@ def test_resume_rebuild_in_place(monkeypatch, api, failure):
             failed = failure.removeprefix("peer_").removeprefix("lost_")
             failed = {
                 "construct": "prepare",
+                "missing_step": "prepare",
                 "enable": "setup",
                 "workspace": "setup",
                 "pre_sync": "setup",
@@ -597,10 +601,13 @@ def test_resume_rebuild_in_place(monkeypatch, api, failure):
                 "ready": ready,
             }.get(failed, failed)
             assert votes == stages[: stages.index(failed) + 1]
-            assert steps == [("workspace" if name == "setup" else name) for name in votes[2:8]]
+            assert steps == [name for name in shared_steps if name in votes] + (
+                ["workspace"] if "setup" in votes else []
+            )
             if failure in ("release", "peer_release", "construct"):
                 assert len(calls) == 1 and releases == [old]
             elif failure in (
+                "missing_step",
                 "peer_prepare",
                 "connect",
                 "peer_connect",
@@ -656,6 +663,7 @@ def test_resume_rebuild_in_place(monkeypatch, api, failure):
         buf.abort_host_wait()
         assert buf.resume() is True and commits[-1] is buf._native
         assert votes == stages * attempt and len(releases) == len(commits) == attempt
+        assert steps == expected_steps * attempt
         if v1:
             assert buf.is_available()
     buf.abort_local()
