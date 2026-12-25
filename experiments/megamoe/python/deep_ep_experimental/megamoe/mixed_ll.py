@@ -9,7 +9,7 @@ class _View(api.SymmBuffer):
     _ll_view = True
 
     def prepare(self, bs, *, reuse_ll=False):
-        if self._prepared_protocol is not None:
+        if self._prepared_protocol is not None and not self._prepared_protocol.all_equal:
             raise ValueError("Use owner.prepare on all ranks to change a variable-size mixed session")
         return super().prepare(bs, reuse_ll=reuse_ll)
 
@@ -129,9 +129,7 @@ class MixedLL:
             keep_ll = False
             if first.variable_token_counts:
                 ready = reuse_ll is True and all(v._agreed_ll is True for v in self._layers if v.uses_ll)
-                protocol, keep_ll = first._negotiate_protocol(error, bs, ready)
-                if not protocol.all_equal:
-                    prepared = protocol
+                prepared, keep_ll = first._negotiate_protocol(error, bs, ready)
             else:
                 collective_check(group, "mixed prepare", error, bs)
 
@@ -143,14 +141,18 @@ class MixedLL:
                 runtime.stream.wait_stream(npu.current_stream(runtime.device))
                 with npu.stream(runtime.stream):
                     for view in self._layers:
-                        if prepared is not None and view is self.a8w8:
+                        if view is self.a8w8 and prepared is not None and not prepared.all_equal:
                             continue
-                        candidates[view] = view._prepare(bs, collective=True, prepared=prepared)
+                        candidates[view] = view._prepare(
+                            bs, collective=True, prepared=None if view is self.a8w8 else prepared
+                        )
             except Exception as failure:
                 error = str(failure)
             collective_check(group, "mixed prepare complete", error)
             for view in self._layers:
-                view._commit_prepared(candidates.get(view), prepared, keep_ll)
+                # Only an unequal W4 batch blocks the fixed-count A8W8 view.
+                state = None if view is self.a8w8 and view in candidates else prepared
+                view._commit_prepared(candidates.get(view), state, keep_ll)
         return self
 
     def destroy(self):

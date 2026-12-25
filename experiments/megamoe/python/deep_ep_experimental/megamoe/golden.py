@@ -26,9 +26,10 @@ def token_indices(bs, check_tokens):
     return np.arange(bs) if check_tokens == 0 else np.unique(np.linspace(0, bs - 1, min(bs, check_tokens)).astype(int))
 
 
-def contract(config, world, bs, input_kind, routing, check_tokens, *, capacity=None, panel=None):
+def contract(config, world, bs, input_kind, routing, check_tokens, *, capacity=None, panel=None, urma=False):
     from . import reference
     from .benchmark import inputs
+    from .backend import default_preweight
 
     if world <= 0 or config["model"]["num_experts"] % world:
         raise ValueError("Global experts must divide positive EP size")
@@ -52,10 +53,8 @@ def contract(config, world, bs, input_kind, routing, check_tokens, *, capacity=N
             (model.get("hidden", 0) >= 1024 and model["hidden"] % 256 != 0)
             or (model["num_shared_experts"] and config.get("shared_weight_bits", 8) == 4)
         )
-        # Explicit BF16 input selects ordinary post-weighted A8W4 by default.
-        # Keep explicit placement and the DeepLL presets strict.
-        legacy = legacy or (mode == "a8w4" and input_kind == "bf16")
-        pre = requested is not None or (mode in ("a8w4", "a4w4") and capacity <= 1024 and not legacy)
+        mma = {"a8w4": "fp8xfp4", "a4w4": "fp4xfp4"}.get(mode)
+        pre = requested is not None or (default_preweight(mma, capacity) and not legacy)
     if type(pre) is not bool or (requested is not None and requested != mode):
         raise ValueError("Inconsistent numerical mode and route_weight_before_quant")
     if mode not in ("a8w4", "a4w4", "a8w8") or (mode == "a8w8" and pre):
@@ -67,8 +66,10 @@ def contract(config, world, bs, input_kind, routing, check_tokens, *, capacity=N
         input_kind = "fp8" if mx_input else "bf16"
     if input_kind not in ("bf16", "fp8") or routing not in ("balanced", "random", "skewed"):
         raise ValueError("Invalid Golden input/routing")
-    if buffered and input_kind != "fp8":
-        raise ValueError("A4W4 and pre-quant routing require buffered MX input (--input fp8)")
+    # Ordinary A8W4 can quantize external BF16 on device regardless of
+    # routing placement. DeepLL pre-quant presets require buffered FP8.
+    if (mode == "a4w4" or (requested and pre)) and input_kind != "fp8":
+        raise ValueError("A4W4 and DeepLL pre-quant routing require buffered MX input (--input fp8)")
     if buffered and config["model"]["num_shared_experts"] and config.get("shared_weight_bits", 8) != 8:
         raise ValueError("A4W4 and pre-quant routing require FP8 shared experts")
     clamp = config.get("activation_clamp", 10.0 if mx_input else None)
@@ -77,7 +78,7 @@ def contract(config, world, bs, input_kind, routing, check_tokens, *, capacity=N
         raise ValueError("Soft SwiGLU is only available with A8W4")
     if (soft and clamp is None) or (clamp is not None and (not math.isfinite(clamp) or clamp <= 0)):
         raise ValueError("Invalid SwiGLU clamp")
-    # Only post-weighted A8W4 needs two different intermediate formats.
+    # URMA pre-weighting and LL post-weighting need distinct cache entries.
     # Keep input encoding and clamp independent of a runtime LL fallback.
     spec = dict(
         version=3,
@@ -107,8 +108,13 @@ def contract(config, world, bs, input_kind, routing, check_tokens, *, capacity=N
     if panel is None:
         panel = requested == "a8w4" and _post_may_use_panel(spec)
     spec["panel_quant"] = bool(panel and mode == "a8w4" and not pre)
+    if urma and (panel or mode != "a8w4"):
+        raise ValueError("URMA requires non-panel A8W4")
+    spec["urma_quant"] = bool(urma and pre)
     spec["numerical_contract"] = (
-        f"deepll_{mode}_pre_quant_v1"
+        "urma_a8w4_pre_quant_v1"
+        if spec["urma_quant"]
+        else f"deepll_{mode}_pre_quant_v1"
         if pre
         else "deepll_a8w4_post_gmm2_route_weight_v1"
         if spec["panel_quant"]
@@ -117,6 +123,24 @@ def contract(config, world, bs, input_kind, routing, check_tokens, *, capacity=N
         else "ascend_post_gmm2_route_weight_v1"
     )
     return spec
+
+
+def _pre_may_use_urma(spec):
+    # Match the native URMA shape limits without importing the extension
+    # on the CPU Golden host. A forced MTE epilogue never uses URMA.
+    m, world = spec["model"], spec["world"]
+    return (
+        spec["routed_mode"] == "a8w4"
+        and spec["route_weight_before_quant"]
+        and world in (4, 8, 16)
+        and spec["capacity"] <= 16384
+        and m["num_topk"] <= 8
+        and m["num_shared_experts"] <= 1
+        and m["hidden"] % 256 == 0
+        and m["intermediate_hidden"] % 256 == 0
+        and spec["activation"] == "swiglu"
+        and "rms_eps" not in spec
+    )
 
 
 def _post_may_use_panel(spec):
@@ -307,6 +331,7 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
                 routed_mode=mode,
                 shared=shared,
                 panel=spec["panel_quant"],
+                urma=spec["urma_quant"],
                 activation_clamp=spec["activation_clamp"],
                 soft_clamp=spec["activation"] == "swiglu_soft_clamp",
             )
@@ -356,8 +381,9 @@ def prepare(
     chunk_tokens=256,
     capacity=None,
     panel=None,
+    urma=False,
 ):
-    spec = contract(config, world, bs, input_kind, routing, check_tokens, capacity=capacity, panel=panel)
+    spec = contract(config, world, bs, input_kind, routing, check_tokens, capacity=capacity, panel=panel, urma=urma)
     missing = []
     for rank in ranks:
         if cache_path(directory, spec, rank).exists():
@@ -460,6 +486,8 @@ def main():
             capacity=capacity,
         )
         spec = prepare(config, args.ep_size, bs, ranks, args.golden_dir, panel=args.panel, **options)
+        if not args.panel and _pre_may_use_urma(spec):
+            prepare(config, args.ep_size, bs, ranks, args.golden_dir, panel=False, urma=True, **options)
         if args.panel is None and _post_may_use_panel(spec):
             prepare(config, args.ep_size, bs, ranks, args.golden_dir, panel=not spec["panel_quant"], **options)
 

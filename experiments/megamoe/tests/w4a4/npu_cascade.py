@@ -25,7 +25,7 @@ import numpy as np
 
 from deep_ep_experimental.megamoe import StoreGroup, SymmBuffer, fp4_fp4_mega_moe, fp8_fp4_mega_moe
 from deep_ep_experimental.megamoe import transform_weights_for_mega_moe
-from deep_ep_experimental.megamoe.backend import ll_eligible
+from deep_ep_experimental.megamoe.backend import default_preweight, ll_eligible
 from deep_ep_experimental.megamoe.benchmark import expected_ctp_rows, inputs, load_config
 from deep_ep_experimental.megamoe.reference import dequantize_input, make_weights, quantize_deepgemm, unpack_weight
 from deep_ep_experimental.megamoe.validation import collective_check
@@ -78,7 +78,7 @@ def arguments(mixed=False):
             action="store_true",
             help="Reuse one plan for valid, partially masked, all masked and valid IDs",
         )
-        parser.add_argument("--route-weight-before-quant", action=argparse.BooleanOptionalAction, default=True)
+        parser.add_argument("--route-weight-before-quant", action=argparse.BooleanOptionalAction)
     args = parser.parse_args()
     if args.seed < 0 or not np.isfinite(args.activation_clamp) or args.activation_clamp <= 0:
         parser.error("Use a nonnegative seed and positive finite activation clamp")
@@ -115,6 +115,10 @@ def launch(args, run):
         config["seed"] = args.seed
         kind = getattr(args, "mode", "mixed")
         if kind != "mixed":
+            if args.route_weight_before_quant is None:
+                args.route_weight_before_quant = default_preweight(
+                    MODES[kind], args.variable_ll_capacity or max(config["bs_values"])
+                )
             config["route_weight_before_quant"] = args.route_weight_before_quant
             if args.repeat_batches > 1:
                 config["repeat_batches"] = args.repeat_batches
@@ -450,7 +454,7 @@ def _mx_roundtrip(values, fp4, *, native_fp8=False):
         groups = groups.bfloat16().float()
     peak = groups.abs().amax(dim=1, keepdim=True)
     if native_fp8:
-        # Post-weighted A8W4 follows the original Wave BF16/MaxExp path.
+        # Ordinary post-weighted A8W4 and URMA use BF16/MaxExp.
         scale = torch.exp2(torch.floor(torch.log2(torch.where(peak > 0, peak, 1.0))) - 8)
     else:
         target = peak * (1 / 7.25) if fp4 else peak.clamp_min(1e-4) / 448
@@ -467,7 +471,7 @@ def _mx_roundtrip(values, fp4, *, native_fp8=False):
     return (groups.sign() * rounded * scale).reshape_as(values).to(torch.bfloat16)
 
 
-def _expert(x, weights, index, mode, clamp, pre, prob=None, *, panel=False):
+def _expert(x, weights, index, mode, clamp, pre, prob=None, *, panel=False, urma=False):
     import torch
 
     bits = 8 if prob is None else 4
@@ -481,7 +485,10 @@ def _expert(x, weights, index, mode, clamp, pre, prob=None, *, panel=False):
     if pre and prob is not None:
         hidden = hidden * prob
     packed = mode == "a4w4" and prob is not None
-    return _mx_roundtrip(hidden, packed, native_fp8=mode == "a8w4" and not pre and not panel) @ matrix(weights[1]).T
+    return (
+        _mx_roundtrip(hidden, packed, native_fp8=mode == "a8w4" and (urma or (not pre and not panel)))
+        @ matrix(weights[1]).T
+    )
 
 
 def _exchange(tensor):
@@ -493,7 +500,7 @@ def _exchange(tensor):
     return target
 
 
-def cascade(batch, raw, mode, rank, clamp, pre, *, panel=False):
+def cascade(batch, raw, mode, rank, clamp, pre, *, panel=False, urma=False):
     """Use fixed-size pairwise blocks for HCCL, even on empty peer edges."""
     import torch
 
@@ -532,7 +539,15 @@ def cascade(batch, raw, mode, rank, clamp, pre, *, panel=False):
             stop = start + length
             block = grouped[start:stop]
             reply[start:stop] = _expert(
-                block[:, :h].to(torch.bfloat16), routed, idx, mode, clamp, pre, block[:, h : h + 1], panel=panel
+                block[:, :h].to(torch.bfloat16),
+                routed,
+                idx,
+                mode,
+                clamp,
+                pre,
+                block[:, h : h + 1],
+                panel=panel,
+                urma=urma,
             )
             start = stop
     reply = reply.index_select(0, torch.from_numpy(np.argsort(permutation)).npu())
@@ -551,7 +566,7 @@ def cascade(batch, raw, mode, rank, clamp, pre, *, panel=False):
             value = value * weights[:, slot : slot + 1]
         result.add_(value)
     if shared is not None:
-        result.add_(_expert(_operand(x8), shared, 0, mode, clamp, pre, panel=panel).float())
+        result.add_(_expert(_operand(x8), shared, 0, mode, clamp, pre, panel=panel, urma=urma).float())
     return result.to(torch.bfloat16).cpu()
 
 
@@ -678,6 +693,7 @@ def run_cascade(group, args, config, path):
             args.activation_clamp,
             args.route_weight_before_quant,
             panel=item["last_launched_ll"],
+            urma=item["backend"] == "urma",
         )
         item["cascade"] = relative_errors(actual, reference)
         item["passed"] &= item["cascade"]["passed"]

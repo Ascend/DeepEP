@@ -117,6 +117,7 @@ def accuracy(
         check_tokens,
         capacity=capacity,
         panel=buffer.last_launched_ll if buffer is not None else None,
+        urma=buffer is not None and buffer.last_launched_backend == "urma",
     )
     expected, expected_local, selected = load(golden_dir, spec, rank)
     actual = output.float().cpu().numpy()[selected]
@@ -480,17 +481,28 @@ def run(args, config, group):
                     flush=True,
                 )
         # Keep collective layout selection and panel preparation outside profiling.
-        for _ in range(max(config["warmup"], int(buffer.uses_ll))):
+        for _ in range(max(config["warmup"], 1)):
             call()
         torch.npu.synchronize()
-        ll_ranks = group.all_gather(bool(buffer.last_launched_ll), f"LL path BS={bs}")
+        paths = group.all_gather(
+            (bool(buffer.last_launched_ll), buffer.last_launched_backend), f"execution path BS={bs}"
+        )
+        ll_ranks = [path[0] for path in paths]
         if getattr(args, "require_ll", False) and not all(ll_ranks):
             raise RuntimeError(f"BS={bs}: --require-ll requested, but ranks reported LL flags {ll_ranks}")
-        # Only the warmup knows whether post-weighted A8W4 used LL.
-        if len(set(ll_ranks)) != 1:
+        # Resolve the intermediate scale only after the actual backend is known.
+        if any(path != paths[0] for path in paths):
             raise RuntimeError("Ranks disagree on the executed communication path")
         actual = contract(
-            config, world, bs, args.input, args.routing, args.check_tokens, capacity=capacity, panel=ll_ranks[0]
+            config,
+            world,
+            bs,
+            args.input,
+            args.routing,
+            args.check_tokens,
+            capacity=capacity,
+            panel=ll_ranks[0],
+            urma=paths[0][1] == "urma",
         )
         if args.mode == "accuracy":
             from .golden import load

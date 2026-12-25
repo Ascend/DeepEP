@@ -12,6 +12,11 @@ import os
 URMA_MAX_BS: int = 16384
 
 
+def default_preweight(mma_type: str, capacity: int) -> bool:
+    """Ordinary W4 placement. MixedLL and model presets specify their own defaults."""
+    return mma_type in ("fp8xfp4", "fp4xfp4") and capacity <= 1024
+
+
 def get_backend_override() -> str | None:
     raw = os.environ.get("DEEPEP_MEGAMOE_BACKEND", "").strip().lower()
     if raw in ("", "auto"):

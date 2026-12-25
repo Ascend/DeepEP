@@ -135,7 +135,7 @@ def test_large_a4_prepares_mte_with_requested_protocol(backend, pre, variable):
     try:
         assert buf._session_backend == "mte" and not buf.uses_ll
         assert buf.route_weight_before_quant is bool(pre)
-        assert buf.variable_token_counts is bool(variable)
+        assert buf.variable_token_counts is (variable is not False)
         assert sizes == [(2048, dict(is_a4w4=True, route_weight_before_quant=bool(pre)))]
         buf.prepare(1025)
         assert buf._plan.bs == 1025 and buf._plan.plan_kwargs["is_a4w4"]
@@ -459,7 +459,7 @@ def mixed(backend):
     return create
 
 
-@pytest.mark.parametrize("capacity,remote,bound", [(1024, 64, 64), (1024, 65, 128), (2249, 2049, 2049)])
+@pytest.mark.parametrize("capacity,remote,bound", [(1024, 64, 64), (1024, 65, 128), (2249, 2049, 2249)])
 @pytest.mark.parametrize("pre", [True, False])
 def test_mixed_w4_prepare_once(backend, mixed, capacity, remote, bound, pre):
     owner = mixed(capacity, modes=("a4w4", "a8w4"), variable_token_counts=True, route_weight_before_quant=pre)
@@ -513,7 +513,7 @@ def test_mixed_equal_ragged_equal_and_failed_prepare(backend, mixed):
         with pytest.raises(ValueError, match="rank=1: plan creation failed"):
             owner.prepare(32)
         assert [v._plan for v in owner._layers] == original
-        assert all(v._prepared_protocol is None for v in owner._layers)
+        assert owner.a8w4._prepared_protocol.all_equal and owner.a4w4._prepared_protocol.all_equal
         failure = None
         owner.prepare(32)
         for v in (owner.a8w4, owner.a4w4):
@@ -560,6 +560,66 @@ def test_mixed_reuse_requires_every_ll_view_and_rank(backend, mixed):
             assert all(v._agreed_ll is expected for v in owner._layers)
     finally:
         owner.destroy()
+
+
+def test_mixed_legacy_only_after_equal_prepare(backend, mixed):
+    owner = mixed(route_weight_before_quant=False, modes=("a8w4", "a4w4"))
+    view = owner.a8w4
+    peer = 32
+
+    def gather(out, value, **kwargs):
+        out[:] = [value, (None, peer, False) if len(value) == 3 else value]
+
+    backend.dist.all_gather_object = gather
+    try:
+        with pytest.raises(ValueError, match="equal BS"):
+            view._prepare(32, legacy=True)
+        owner.prepare(32)
+        view._prepare(32, legacy=True)
+        legacy = view._plan
+        peer = 65
+        owner.prepare(32)
+        with pytest.raises(ValueError, match="equal BS"):
+            view._prepare(32, legacy=True)
+        peer = 32
+        owner.prepare(32)
+        view._prepare(32, legacy=True)
+        assert view._plan is legacy
+    finally:
+        owner.destroy()
+
+
+@pytest.mark.parametrize("mma", ["fp8xfp4", "fp4xfp4"])
+def test_large_dynamic_plans_are_bounded(backend, mma):
+    backend.ext.buffer_size = lambda *args, **kwargs: 2 << 20
+    b = api.SymmBuffer(backend.buffer.group, 4, 4097, 2, 1024, 256, mma_type=mma)
+
+    def gather(out, value, **kwargs):
+        out[:] = [value, (None, peer, False) if len(value) == 3 else value]
+
+    backend.dist.all_gather_object = gather
+    try:
+        assert b.variable_token_counts and not b.route_weight_before_quant
+        for peer in range(33, 513):
+            b.prepare(32)
+            assert peer <= b._prepared_protocol.bound <= 512
+        assert len(b._plans_by_key) == 4
+        peer = 4097
+        b.prepare(32)
+        pinned = b._plan
+        b.retain_prepared_plan()
+        b.prepare(33)
+        b._prepare(33, capturing=True)
+        captured = b._plan
+        for bs in range(34, 400):
+            b.prepare(bs)
+        assert len(b._plans_by_key) <= api._PLAN_CACHE_LIMIT + 2
+        b.prepare(32)
+        assert b._plan is pinned
+        b.prepare(33)
+        assert b._plan is captured
+    finally:
+        b.destroy()
 
 
 def test_mixed_fixed_rejects_different_counts(backend, mixed):

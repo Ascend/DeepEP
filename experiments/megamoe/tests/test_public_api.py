@@ -65,6 +65,20 @@ def test_timer_disabled_and_destroyed_buffer_fail_explicitly(backend):
         api.fp8_fp4_mega_moe(Tensor(np.zeros((17, 1024)), "bfloat16"), *weights(), backend.buffer)
 
 
+def test_timer_follows_warmed_plan_for_same_batch(backend, monkeypatch):
+    from deep_ep_experimental.megamoe import backend as policy
+
+    b = backend.buffer
+    monkeypatch.setattr(policy, "select_call_backend", lambda *a, **kw: "urma")
+    backend.ext.allocate_timer = lambda x, backend: backend
+    b._prepare(4, call_backend="mte")
+    assert b.allocate_timer() == "mte"
+    assert b.allocate_timer(bs=4) == "mte"
+    assert b.allocate_timer(bs=5) == "urma"
+    b._prepare(4, call_backend="urma")
+    assert b.allocate_timer() == "urma"
+
+
 def test_ll_weight_invalidation_drops_cached_panels(backend):
     b = backend.buffer
     b._ll_panels = ("sources", "versions", "panels")
