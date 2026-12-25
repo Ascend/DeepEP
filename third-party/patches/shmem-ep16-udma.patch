@@ -2,7 +2,7 @@ diff --git a/include/device/gm2gm/engine/shmem_device_udma.h b/include/device/gm
 index 994cdca..a44b3d6 100644
 --- a/include/device/gm2gm/engine/shmem_device_udma.h
 +++ b/include/device/gm2gm/engine/shmem_device_udma.h
-@@ -34,6 +34,95 @@ inline constexpr aclshmemx_udma_op_config_t ACLSHMEMX_UDMA_OP_CONFIG_RO{1U, 0U,
+@@ -34,6 +34,96 @@ inline constexpr aclshmemx_udma_op_config_t ACLSHMEMX_UDMA_OP_CONFIG_RO{1U, 0U,
  inline constexpr aclshmemx_udma_op_config_t ACLSHMEMX_UDMA_OP_CONFIG_SO{1U, 0U, 0U, ACLSHMEMX_UDMA_ODR_SO};
  inline constexpr aclshmemx_udma_op_config_t ACLSHMEMX_UDMA_OP_CONFIG_SUBMIT_DEFAULT{1U, 0U, 0U, ACLSHMEMX_UDMA_ODR_NO};
 
@@ -46,12 +46,13 @@ index 994cdca..a44b3d6 100644
 + * prepare reserves SQ credit and asynchronously copies WQEs; publish waits for
 + * that copy and rings the SQ doorbell. Sources must be visible before publish.
 + * Keep UB and the MTE3 event live until publish. Exclusive physical-QP ownership
-+ * is required, including aliased contexts. All submissions must fit SQ credit.
++ * is required, including aliased contexts. Credit pressure retires earlier
++ * requested CQEs before admitting a batch; an unsignaled suffix must still fit.
 + * request_cqe sets only the CQE bit on the existing WQE starting at
 + * final_bb_offset. It adds no WQE, does not change ordering and increments the
-+ * shared cqe_cnt once. It does not poll CQ or advance SQ/CQ tails.
-+ * The following operator must retire the CQEs using the shared queue state
-+ * before SQ/CQ capacity is exhausted. Counters are never reset per invocation.
++ * shared cqe_cnt once. With sufficient credit it does not poll CQ or advance tails.
++ * Retirement uses the shared queue state across Dispatch-only calls and following
++ * operators. Counters are never reset per invocation.
 + * RO CQEs are not an SO fence for preceding data; source lifetime and receive
 + * readiness must still be respected by the caller.
 + */
@@ -138,7 +139,7 @@ index 942d9be..7c9ee9c 100644
  ACLSHMEM_DEVICE void aclshmemi_udma_poll_cq_update_info(
      uint32_t cur_tail, uint32_t entry_idx, __gm__ aclshmemi_udma_cq_ctx_t* cq_ctx_entry,
      __gm__ aclshmemi_udma_queue_state_t* state)
-@@ -1040,6 +1043,228 @@ static_assert(
+@@ -1040,6 +1043,237 @@ static_assert(
      "UDMA WQE copy requires u64 alignment");
  static_assert(ACLSHMEM_UDMA_DATA_MOVER_WQE_SIZE == 64, "UDMA aggregate data mover WQE must be one 64B WQEBB");
 
@@ -312,9 +313,18 @@ index 942d9be..7c9ee9c 100644
 +        const uint32_t head = state->sq_head;
 +        const uint32_t cqe_count = state->cqe_cnt + uint32_t(request_cqe);
 +        if (!bb_count || bb_count >= depth - ACLSHMEM_UDMA_AGGREGATE_CREDIT_GUARD ||
-+            (request_cqe && final_bb_offset >= bb_count) ||
-+            uint32_t(head + bb_count - state->sq_tail) + ACLSHMEM_UDMA_AGGREGATE_CREDIT_GUARD >= depth) {
++            (request_cqe && final_bb_offset >= bb_count)) {
 +            trap(); return {};
++        }
++        if (uint32_t(head + bb_count - state->sq_tail) + ACLSHMEM_UDMA_AGGREGATE_CREDIT_GUARD >= depth) {
++            // Retire only previously submitted CQEs. The current batch's CQE
++            // does not exist yet and must not be included in the poll target.
++            auto* cq = reinterpret_cast<__gm__ aclshmemi_udma_cq_ctx_t*>(context.opaque[1]);
++            if (aclshmemi_udma_poll_prepared_cq(cq, state->cqe_cnt) != 0U) { trap(); return {}; }
++            // An unsignaled suffix may still occupy SQ credit.
++            if (uint32_t(head + bb_count - state->sq_tail) + ACLSHMEM_UDMA_AGGREGATE_CREDIT_GUARD >= depth) {
++                trap(); return {};
++            }
 +        }
 +        if (request_cqe) {
 +            // Preserve RO, opcode and payload. No additional WQE or BB.
