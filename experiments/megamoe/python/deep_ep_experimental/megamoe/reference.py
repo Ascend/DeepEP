@@ -143,7 +143,7 @@ def make_weights(experts, hidden, intermediate, seed, *, weight_bits=4):
 
 def expert_forward(
     x, w1, w2, *, route_weight=None, route_weight_before_quant=False, routed_mode="a8w4",
-    activation_clamp=None, soft_clamp=False, shared=False,
+    activation_clamp=None, soft_clamp=False, shared=False, panel=False,
 ):
     """Evaluate a projection from dequantized input and planar weights.
 
@@ -171,7 +171,9 @@ def expert_forward(
         raise ValueError("Shared experts do not take routing weights")
     if weight is not None and route_weight_before_quant:
         value *= weight
-    if route_weight_before_quant or routed_mode == "a4w4":
+    # LL uses upward-rounded FP8 scales even for post-GMM2 weighting
+    # and the unweighted shared projection. Ordinary A8W4 uses MaxExp.
+    if panel or route_weight_before_quant or routed_mode == "a4w4":
         packed = routed_mode == "a4w4" and not shared
         pair = quantize_deepgemm(value, fp4=packed)
         activation = unpack_weight(pair) if packed else dequantize_input(*pair)

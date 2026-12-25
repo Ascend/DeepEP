@@ -62,7 +62,7 @@ def test_post_weighting_preserves_routed_mx_precision(mode):
 
 
 @pytest.mark.parametrize("mode", ["a4w4", "a8w4"])
-def test_ep64_preset_override_does_not_change_inputs(mode, tmp_path):
+def test_ep64_preset_override_does_not_change_inputs(mode, tmp_path, monkeypatch):
     config = benchmark.load_config(f"ep64_ll_{mode}_e384")
     pre = golden.contract(config, 64, 32, None, "balanced", 0)
     config["route_weight_before_quant"] = False
@@ -71,7 +71,35 @@ def test_ep64_preset_override_does_not_change_inputs(mode, tmp_path):
     assert pre["input"] == post["input"] == "fp8" and pre["deepgemm_input"] and post["deepgemm_input"]
     assert pre["activation_clamp"] == post["activation_clamp"] == 10
     assert golden.cache_path(tmp_path, pre, 0) != golden.cache_path(tmp_path, post, 0)
+    from deep_ep_experimental.megamoe import backend
+
+    monkeypatch.setattr(backend, "_ll_resources", lambda world: True)
+    monkeypatch.setattr(api, "_extension", lambda: SimpleNamespace(ll_device_supported=lambda: True))
+    for policy in (pre, post):
+        assert benchmark._needs_hccl(policy, 64, 8, 32)
+        assert not benchmark._needs_hccl(policy, 8, 8, 32)
+    monkeypatch.setattr(backend, "_ll_resources", lambda world: False)
     assert not benchmark._needs_hccl(post, 64, 8, 32)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_post_a8w4_panel_has_independent_activation_scale(shared, tmp_path):
+    cfg = benchmark.load_config("ep64_ll_a8w4_e384")
+    cfg["route_weight_before_quant"] = False
+    panel = golden.contract(cfg, 64, 32, "fp8", "balanced", 0)
+    ordinary = golden.contract(cfg, 64, 32, "fp8", "balanced", 0, panel=False)
+    assert panel["deepgemm_input"] == ordinary["deepgemm_input"]
+    assert panel["panel_quant"] and not ordinary["panel_quant"]
+    assert golden.cache_path(tmp_path, panel, 0) != golden.cache_path(tmp_path, ordinary, 0)
+    # SiLU(2) * 2.125 exceeds the native MaxExp scale's finite range.
+    x = np.ones((1, 64), np.float32)
+    eye = np.eye(64, dtype=np.float32)
+    w1 = np.vstack([2 * eye, eye + np.roll(eye, 1, axis=1) + 0.125 * np.roll(eye, 2, axis=1)])
+    weight = None if shared else [0.5]
+    for spec, expected in ((ordinary, 3.5), (panel, 3.75)):
+        out = ref.expert_forward(x, w1, eye, shared=shared, route_weight=weight, panel=spec["panel_quant"])
+        np.testing.assert_array_equal(out, expected if shared else expected / 2)
+
 
 
 @pytest.mark.parametrize("preweight", [False, True])

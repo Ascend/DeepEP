@@ -182,6 +182,9 @@ class SymmBuffer:
         session_backend = "mte"
         use_ll = False
         fallback_bytes = 0
+        # Keep user requirements separate from defaults that may adapt to
+        # an old weight layout. All ranks must agree on fallback permission.
+        self._allow_legacy = route_weight_before_quant is not True and variable_token_counts is not True
         error = None
         # Only the most recent successful collective defines a live protocol.
         # Cached plans for older local sizes must never select the wire format.
@@ -209,7 +212,6 @@ class SymmBuffer:
                 )
             elif type(route_weight_before_quant) is not bool:
                 raise TypeError("route_weight_before_quant must be bool or None")
-            variable_auto = variable_token_counts is None
             if variable_token_counts is None:
                 variable_token_counts = (
                     mma_type in ("fp8xfp4", "fp4xfp4") and num_max_tokens_per_rank <= 1024
@@ -251,11 +253,8 @@ class SymmBuffer:
                 urma_capable = session_backend == "urma"
                 if (mma_type == "fp8xfp4" and hidden % 256 and not urma_capable
                         and (route_weight_before_quant or variable_token_counts)):
-                    if variable_auto and not route_weight_before_quant:
-                        # The automatic default must not break shapes that worked
-                        # before it existed. An explicit variable_token_counts=True
-                        # still fails here, and pre-quant weighting is unchanged.
-                        variable_token_counts = False
+                    if self._allow_legacy:
+                        route_weight_before_quant = variable_token_counts = False
                     else:
                         raise ValueError("Preweighted or variable-length A8W4 on MTE requires H aligned to 256")
                 if urma_capable:
@@ -312,6 +311,7 @@ class SymmBuffer:
             save_dispatched_x,
             route_weight_before_quant,
             variable_token_counts,
+            self._allow_legacy,
             session_backend,
             use_ll,
             urma_clos,
@@ -346,8 +346,7 @@ class SymmBuffer:
             if mma_type == "fp4xfp4":
                 a4_size = dict(is_a4w4=True, route_weight_before_quant=route_weight_before_quant)
             if mte_capable:
-                req_opt = (mma_type == "fp4xfp4" or route_weight_before_quant or variable_token_counts
-                          or (mma_type == "fp8xfp4" and num_max_tokens_per_rank <= 1024 and hidden % 256 == 0))
+                req_opt = mma_type == "fp4xfp4" or route_weight_before_quant or variable_token_counts
                 try:
                     mte_symm_bytes = int(
                         ext.buffer_size(size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden, req_opt,
@@ -682,6 +681,9 @@ class SymmBuffer:
         shared_mode=None,
         force_s0_mte=False,
         shared_intermediate=0,
+        legacy=False,
+        collective=False,
+        prepared=None,
     ):
         integer("BS", bs, 1, self.num_max_tokens_per_rank)
         if self.mma_type == "bf16xbf16":
@@ -702,7 +704,8 @@ class SymmBuffer:
             if raw_urma_clos not in ("", "0", "1") or (raw_urma_clos == "1") != getattr(self, "_urma_clos", False):
                 raise ValueError("DEEPEP_MEGAMOE_URMA_CLOS changed after SymmBuffer initialization")
         protocol = None
-        prepared = self._prepared_protocol
+        if not collective:
+            prepared = self._prepared_protocol
         if self._ll_view and self.variable_token_counts:
             # MixedLL requires equal sizes and allows cycling prewarmed views.
             protocol = (bs, True)
@@ -710,8 +713,13 @@ class SymmBuffer:
             if bs != prepared.local_bs:
                 raise ValueError("Local BS changed after collective prepare. Call prepare on all ranks before forward")
             protocol = (prepared.bound, prepared.all_equal)
-        plan_key = (bs, call_backend, force_s0_mte, fallback, protocol)
-        default_key = call_backend == "mte" and not force_s0_mte and not fallback
+        if legacy:
+            if not self._allow_legacy:
+                raise ValueError("Legacy A8W4 weights require fixed counts and post-GMM2 weighting")
+            if self.variable_token_counts and (prepared is None or not prepared.all_equal):
+                raise ValueError("Legacy A8W4 weights need equal BS. Call prepare on all ranks or use fixed counts")
+        plan_key = (bs, call_backend, force_s0_mte, fallback, protocol, legacy)
+        default_key = call_backend == "mte" and not force_s0_mte and not fallback and not legacy
         if self._plan_key == plan_key and self._plan is not None:
             if capturing:
                 if getattr(self._plan, "compute_replay_enabled", False):
@@ -814,8 +822,8 @@ class SymmBuffer:
                 symm_addr,
                 symm_bytes,
                 -1,
-                self.route_weight_before_quant,
-                self.variable_token_counts,
+                self.route_weight_before_quant and not legacy,
+                self.variable_token_counts and not legacy,
                 workspace_hint,
                 **extra_kwargs,
             )
@@ -835,6 +843,10 @@ class SymmBuffer:
             modes = (shared_mode,) if shared_mode is not None else ((0, 1, 2) if self.num_shared_experts > 0 else (0,))
             for m in modes:
                 plan.warmup_jit(m)
+        if collective:
+            # The plan cache can retain this candidate, but neither replay nor
+            # the active plan may change until every rank has succeeded.
+            return plan, bs, plan_key
         if previous is not None:
             previous.disable_compute_replay()
         self._plan, self._plan_bs, self._plan_key = plan, bs, plan_key
@@ -897,8 +909,7 @@ class SymmBuffer:
                 prepared = _PreparedProtocol(bs, bound, equal, maximum)
             else:
                 collective_check(self.group, "prepare", error, signature)
-            previous_protocol = getattr(self, "_prepared_protocol", None)
-            self._prepared_protocol = prepared
+            candidate = None
             try:
                 runtime = self._runtime
                 if self.mma_type == "bf16xbf16":
@@ -907,15 +918,16 @@ class SymmBuffer:
                 else:
                     runtime.stream.wait_stream(npu_api().current_stream(runtime.device))
                     with npu_api().stream(runtime.stream):
-                        self._prepare(bs)
+                        candidate = self._prepare(bs, collective=True, prepared=prepared)
             except Exception as failure:
                 error = str(failure)
             stage = "prepare complete" if self.variable_token_counts else f"prepare BS={bs}"
-            try:
-                collective_check(self.group, stage, error)
-            except Exception:
-                self._prepared_protocol = previous_protocol
-                raise
+            collective_check(self.group, stage, error)
+            if candidate is not None:
+                if self._plan is not None:
+                    self._plan.disable_compute_replay()
+                self._plan, self._plan_bs, self._plan_key = candidate
+            self._prepared_protocol = prepared
             if not keep_ll:
                 self._agreed_ll = None
         return self
@@ -941,7 +953,7 @@ class SymmBuffer:
                     if p is not self._plan and getattr(p, "workspace_tensor", None) is retained_ws
                 ]:
                     del self._plans_by_key[k]
-            if not fallback:
+            if not fallback and not self._plan_key[5]:
                 self._graph_plans[self._plan_bs] = self._plan
                 self._graph_protocol[self._plan_bs] = self._plan_key[4]
             self._retained_replay_bs.add(self._plan_bs)
@@ -1863,6 +1875,9 @@ def _run(
                 capturing=capturing,
                 call_backend=call_backend,
                 fallback=b.uses_ll and not ll,
+                legacy=(not ll and not urma and b.mma_type == "fp8xfp4"
+                        and (not tiled or shared_probe_dtype == torch.uint8)
+                        and (b.route_weight_before_quant or b.variable_token_counts)),
                 shared_mode=urma_shared_mode if urma else None,
                 force_s0_mte=force_s0_mte,
                 shared_intermediate=call_shared_i,

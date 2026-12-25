@@ -292,9 +292,9 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     TORCH_CHECK(!route_weight_before_quant || is_a8w4, "Pre-quant routing requires W4");
     TORCH_CHECK(!variable_token_counts || is_a8w4 || is_a4w4,
                 "variable_token_counts requires A8W4 or A4W4");
-    requires_optimized_ = local_rank >= 0 || is_a4w4 || route_weight_before_quant || variable_token_counts ||
-                         (is_a8w4 && max_tokens <= MegaMoeOptimizedImpl::W4A8_WAVE_MAX_TOKENS &&
-                         example.size(1) % 256 == 0);
+    // A small aligned shape prefers Wave but still accepts legacy layouts
+    // (including FP4 shared experts) on fixed, post-weighted MTE plans.
+    requires_optimized_ = local_rank >= 0 || ll || is_a4w4 || route_weight_before_quant || variable_token_counts;
     const bool optimized_shape = !is_a8w4 || example.size(1) % 256 == 0;
     TORCH_CHECK(!requires_optimized_ || optimized_shape, "This MegaMoE mode requires a supported optimized shape");
     if (local_rank >= 0) {

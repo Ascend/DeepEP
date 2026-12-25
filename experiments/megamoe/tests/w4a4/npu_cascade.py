@@ -12,7 +12,7 @@ weights or measured output participates in computing the reference.
 """
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -48,6 +48,8 @@ def arguments(mixed=False):
                             help="Exercise unequal local BS and require LL unless --require-mte is set")
         parser.add_argument("--require-mte", action="store_true",
                             help="Force ordinary optimized MTE Wave and reject LL or legacy launches")
+        parser.add_argument("--check-queue-overflow", action="store_true",
+                            help="On LL, inject duplicate IDs after validation, then verify both banks recover")
         parser.add_argument("--no-shared", action="store_true", help="Run W4 without a shared expert")
         masks = parser.add_mutually_exclusive_group()
         masks.add_argument("--mask-routes", action="store_true", help="Mask whole tokens and individual slots")
@@ -84,6 +86,10 @@ def launch(args, run):
         kind = getattr(args, "mode", "mixed")
         if kind != "mixed":
             config["route_weight_before_quant"] = args.route_weight_before_quant
+            if args.check_queue_overflow:
+                if args.require_mte or model["num_topk"] < 2 or args.mask_routes or args.check_route_switch:
+                    raise ValueError("Queue overflow checks require LL, K >= 2 and unmasked test batches")
+                config["check_queue_overflow"] = True
             if args.require_mte:
                 os.environ["DEEPEP_MEGAMOE_BACKEND"] = "mte"
                 config["require_mte"] = True
@@ -114,6 +120,8 @@ def launch(args, run):
             suffix += f"_variable{capacity}" + ("_masked" if args.mask_routes else "")
         if config.get("check_route_switch"):
             suffix += "_switch"
+        if config.get("check_queue_overflow"):
+            suffix += "_overflow"
         root = args.output_dir / f"e{args.experts}_{kind}_{args.routing}{suffix}"
         path = root / f"rank_{group.rank()}"
         path.mkdir(parents=True, exist_ok=False)
@@ -447,6 +455,24 @@ def run_cascade(group, args, config, path):
     observed = {}
     for name, batch, preflight in route_cases(group, config, batches):
         actual, item = forward(view, args.mode, batch, prepared, args.activation_clamp, preflight=preflight)
+        if config.get("check_queue_overflow"):
+            if not item["last_launched_ll"]:
+                raise RuntimeError("Duplicate route injection requires LL")
+            # Bypass host validation only for this intentionally malformed launch.
+            # All slots target expert zero. Each source can publish at most its BS.
+            bad = replace(batch, ids=np.zeros_like(batch.ids))
+            invalid, overflow = forward(view, args.mode, bad, prepared, args.activation_clamp, preflight=False)
+            expected = np.zeros_like(batch.local_counts)
+            if group.rank() == 0:
+                expected[0] = batch.histogram.sum() // batch.ids.shape[1]
+            item["overflow_detected"] = bool(torch.isnan(invalid).any()) and np.array_equal(
+                overflow["observed"], expected
+            )
+            item["passed"] &= item["overflow_detected"]
+            for bank in range(2):
+                restored, check = forward(view, args.mode, batch, prepared, args.activation_clamp, preflight=False)
+                item[f"restored_{bank}"] = check["passed"] and torch.equal(actual, restored)
+                item["passed"] &= item[f"restored_{bank}"]
         observed[name] = batch, actual, item
     torch.npu.synchronize()
     view.destroy()

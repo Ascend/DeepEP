@@ -339,6 +339,11 @@ def test_mte_keeps_legacy_hidden_alignment_for_post_weighting(backend):
     group = backend.buffer.group
     # The automatic variable default must fall back instead of breaking this
     # legacy post-weighted shape, whose H is 64-aligned but not 256-aligned.
+    buf = api.SymmBuffer(group, 128, 32, 16, 1152, 3072)
+    try:
+        assert not buf.route_weight_before_quant and not buf.variable_token_counts
+    finally:
+        buf.destroy()
     buf = api.SymmBuffer(group, 128, 32, 16, 1152, 3072, route_weight_before_quant=False)
     try:
         assert buf.variable_token_counts is False

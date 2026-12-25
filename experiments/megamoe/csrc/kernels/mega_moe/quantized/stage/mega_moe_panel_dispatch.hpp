@@ -125,7 +125,8 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
                                                                 __gm__ int32_t* counts, __gm__ uint32_t* total,
                                                                 uint32_t items, uint32_t rank, uint32_t core,
                                                                 uint32_t epoch, uint32_t local, uint32_t world,
-                                                                uint32_t checkMasks)
+                                                                uint32_t checkMasks, uint32_t bs, uint32_t width,
+                                                                __gm__ uint64_t* resultBank)
 {
     constexpr uint32_t Pitch = (Short ? Window::VectorCores : Window::Rows) + 1U;
     constexpr uint32_t MaxBuckets = Buckets;
@@ -164,12 +165,17 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
         if (bucket < buckets) {
             // The routing contract permits at most one visit per token per expert.
             const uint32_t i = asc_atomic_add(length + bucket, 1U);
-            // A duplicate expert inside one token would write past this queue and
-            // overflow the published count field. Keep the slot write in bounds;
-            // a __simt_vf__ function may only call __simt_callee__ functions, so
-            // it cannot report the violation itself. validate_inputs enforces the
-            // contract on the host before the launch.
-            if (i < Pitch) queue[Pitch * bucket + i] = flat;
+            if (__builtin_expect(i < bs, 1)) {
+                queue[Pitch * bucket + i] = flat;
+            } else {
+                // Invalid duplicate routes can exceed even the negotiated receive
+                // bound. No peer will return this slot. Complete it locally with
+                // BF16 quiet NaNs (distinct from the pending 0xffff marker) so
+                // both speculative combine and resampling terminate visibly.
+                const uint32_t words = width / 4U;
+                auto* row = resultBank + flat * words;
+                for (uint32_t j = 0; j < words; ++j) asc_stcg(row + j, uint64_t{0x7fc07fc07fc07fc0ULL});
+            }
         }
     }
     if (checkMasks && !core && (seen >> 31U)) asc_atomic_add(length + MaxBuckets, 1U);
@@ -180,8 +186,8 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
     if (tid < buckets) {
         auto* target = reinterpret_cast<__gm__ uint8_t*>(destinations[tid]);
         const uint32_t index = rank * local + (base + tid) % local;
+        const uint32_t n = length[tid] < bs ? length[tid] : bs;
         if constexpr (Short) {
-            const uint32_t n = length[tid];
             uint64_t head = headTag(epoch) | (n << IndexBits);
             if (n) {
                 const uint32_t flat = queue[Pitch * tid];
@@ -191,7 +197,7 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
             asc_stcg(dst + index, head);
         } else {
             auto* dst = reinterpret_cast<__gm__ uint32_t*>(target + page);
-            asc_stcg(dst + index, generation | length[tid]);
+            asc_stcg(dst + index, generation | n);
         }
     }
     if (core < local) asc_syncthreads();
@@ -199,7 +205,8 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
         auto* target = reinterpret_cast<__gm__ uint8_t*>(destinations[id]);
         auto* records = reinterpret_cast<__gm__ uint64_t*>(target + Window::Records + (epoch & 1U) * Window::RecordPage);
         const uint32_t expert = (base + id) % local;
-        for (uint32_t i = lane + uint32_t(Short); i < length[id]; i += 32U) {
+        const uint32_t n = length[id] < bs ? length[id] : bs;
+        for (uint32_t i = lane + uint32_t(Short); i < n; i += 32U) {
             const uint32_t flat = queue[Pitch * id + i];
             const uint64_t value = (static_cast<uint64_t>(gates[flat]) << 32) | generation | flat;
             asc_stcg(records + address(rank, expert, i, local), value);
@@ -306,7 +313,9 @@ __aicore__ inline void publish(const Flow& f, Clock<Trace>& clock)
     asc_vf_call<routing::exchange<Short>>(
         dim3(routing::Threads, 1, 1), a.ids, reinterpret_cast<__gm__ uint32_t*>(a.gates), a.peers, a.window,
         f.prefix(0), f.panels(), a.counts, f.total(), a.bs * f.routesN(), a.rank, owner, f.epoch, f.locals(), a.world,
-        static_cast<uint32_t>(CheckMasks));
+        static_cast<uint32_t>(CheckMasks), a.bs, f.width(),
+        reinterpret_cast<__gm__ uint64_t*>(a.window + Window::Results +
+            (f.epoch & 1U) * Window::bankBytes(f.width(), f.routesN())));
     fence<PIPE_V, PIPE_S>(0);
     clock.stop(Metadata);
 }

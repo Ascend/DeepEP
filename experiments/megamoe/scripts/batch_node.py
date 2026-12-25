@@ -122,6 +122,7 @@ def golden_command(plan, run_dir, rank, bs):
         str(bs),
         "--capacity",
         str(plan["capacity"]),
+        *(["--panel"] if plan.get("require_ll") else []),
         "--ep-size",
         str(len(plan["hosts"]) * local),
         "--ranks",

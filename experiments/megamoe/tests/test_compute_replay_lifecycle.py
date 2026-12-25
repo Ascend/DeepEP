@@ -41,6 +41,29 @@ def run_forward(buffer, bs):
     return output.data
 
 
+def test_failed_collective_preserves_active_plan_and_replay(replay_buffer, monkeypatch):
+    b = replay_buffer
+    b.variable_token_counts = True
+    b.prepare(4)
+    run_forward(b, 4)
+    b.enable_compute_replay()
+    b._agreed_ll = True
+    previous = (b._plan, b._plan_bs, b._plan_key, b._prepared_protocol)
+
+    def fail_peer(group, stage, error, signature=None):
+        if stage == "prepare complete":
+            raise ValueError("peer failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(api, "collective_check", fail_peer)
+        with pytest.raises(ValueError, match="peer failed"):
+            b.prepare(9)
+    assert (b._plan, b._plan_bs, b._plan_key, b._prepared_protocol) == previous
+    assert b._plan.compute_replay_enabled and b._agreed_ll
+    b.prepare(9)
+    assert b._plan_bs == 9 and not previous[0].compute_replay_enabled
+
+
 def test_switch_restarts_full_forward_of_retained_plan(replay_buffer):
     b = replay_buffer
     b.prepare(17)

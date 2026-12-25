@@ -102,12 +102,13 @@ def accuracy(
 
     # The Golden cache key carries the shared capacity. Omitting it here would
     # load the max(bs_values) contract instead of the one this run prepared.
-    spec = contract(config, world, bs, input_kind, routing, check_tokens, capacity=capacity)
+    spec = contract(config, world, bs, input_kind, routing, check_tokens, capacity=capacity,
+                    panel=buffer.last_launched_ll if buffer is not None else None)
     expected, expected_local, selected = load(golden_dir, spec, rank)
     actual = output.float().cpu().numpy()[selected]
     report = compare(actual, expected)
     report.update(error_metrics(actual, expected))
-    if spec["route_weight_before_quant"] or spec["routed_mode"] != "a8w4":
+    if spec["route_weight_before_quant"] or spec["panel_quant"] or spec["routed_mode"] != "a8w4":
         from .reference import row_relative_rmse
         report["worst_token_relative_rmse"] = row_relative_rmse(actual, expected)
         report["passed"] &= report["finite"] and report["relative_rmse"] <= 0.02 and report["worst_token_relative_rmse"] <= 0.02
@@ -119,6 +120,7 @@ def accuracy(
         total_tokens=bs,
         check_tokens=check_tokens,
         golden_path=str(cache_path(golden_dir, spec, rank)),
+        numerical_contract=spec["numerical_contract"],
         route_weight_before_quant=spec["route_weight_before_quant"],
         counts_equal=bool(np.array_equal(counts.cpu().numpy(), expected_local)),
         policy="cpu_mixed_error",
@@ -295,20 +297,6 @@ def run(args, config, group):
         raise ValueError("timer rank exceeds EP world size")
     if config["model"]["num_experts"] % world:
         raise ValueError("Global experts must divide EP")
-    if args.mode == "accuracy":
-        from .golden import contract, load
-
-        error = None
-        try:
-            for bs in config["bs_values"]:
-                load(
-                    args.golden_dir,
-                    contract(config, world, bs, args.input, args.routing, args.check_tokens, capacity=capacity),
-                    rank,
-                )
-        except Exception as failure:
-            error = f"rank={rank} Golden validation: {failure}"
-        collective_check(group, "accuracy Golden cache", error)
     # 每台机器可使用独立输出盘；rank 子目录防止共享盘写冲突，不收集机器凭据。
     output_error = None
     try:
@@ -331,7 +319,7 @@ def run(args, config, group):
         host_coordination="tcpstore",
         device_communication="auto",
         api=forward.__name__,
-        numerical_contract=policy["numerical_contract"],
+        numerical_contract=policy["numerical_contract"],  # Requested mode; each BS records the actual path.
         route_weight_before_quant=pre,
         capacity=capacity,
         deepgemm_input=policy["deepgemm_input"],
@@ -449,8 +437,23 @@ def run(args, config, group):
             raise RuntimeError(
                 f"BS={bs}: --require-ll requested, but ranks reported LL flags {ll_ranks}"
             )
+        # Only the warmup knows whether post-weighted A8W4 used LL.
+        if len(set(ll_ranks)) != 1:
+            raise RuntimeError("Ranks disagree on the executed communication path")
+        actual = contract(config, world, bs, args.input, args.routing, args.check_tokens,
+                          capacity=capacity, panel=ll_ranks[0])
+        if args.mode == "accuracy":
+            from .golden import load
+
+            error = None
+            try:
+                load(args.golden_dir, actual, rank)
+            except Exception as failure:
+                error = f"rank={rank} Golden validation ({actual['numerical_contract']}): {failure}"
+            collective_check(group, "accuracy Golden cache", error)
         # The collective warmup may have selected a fallback plan.
         resources = dict(
+            numerical_contract=actual["numerical_contract"],
             workspace_bytes=buffer.workspace_bytes,
             symmetric_buffer_bytes=buffer.symmetric_buffer_bytes,
             uses_ll=buffer.uses_ll,

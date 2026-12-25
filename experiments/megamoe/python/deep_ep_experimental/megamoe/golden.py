@@ -26,14 +26,14 @@ def token_indices(bs, check_tokens):
     return np.arange(bs) if check_tokens == 0 else np.unique(np.linspace(0, bs - 1, min(bs, check_tokens)).astype(int))
 
 
-def contract(config, world, bs, input_kind, routing, check_tokens, *, capacity=None):
+def contract(config, world, bs, input_kind, routing, check_tokens, *, capacity=None, panel=None):
     from . import reference
     from .benchmark import inputs
 
     if world <= 0 or config["model"]["num_experts"] % world:
         raise ValueError("Global experts must divide positive EP size")
     if capacity is None:
-        capacity = max(config["bs_values"])
+        capacity = max(config.get("bs_values") or [bs])
     if type(capacity) is not int or not 0 < capacity <= 65536 or bs > capacity:
         raise ValueError("capacity must be an integer in [BS,65536]")
     token_indices(bs, check_tokens)
@@ -47,7 +47,12 @@ def contract(config, world, bs, input_kind, routing, check_tokens, *, capacity=N
     if "route_weight_before_quant" in config:
         pre = config["route_weight_before_quant"]
     else:
-        pre = requested is not None or (mode in ("a8w4", "a4w4") and capacity <= 1024)
+        model = config["model"]
+        legacy = mode == "a8w4" and (
+            (model.get("hidden", 0) >= 1024 and model["hidden"] % 256 != 0)
+            or (model["num_shared_experts"] and config.get("shared_weight_bits", 8) == 4)
+        )
+        pre = requested is not None or (mode in ("a8w4", "a4w4") and capacity <= 1024 and not legacy)
     if type(pre) is not bool or (requested is not None and requested != mode):
         raise ValueError("Inconsistent numerical mode and route_weight_before_quant")
     if mode not in ("a8w4", "a4w4", "a8w8") or (mode == "a8w8" and pre):
@@ -69,8 +74,14 @@ def contract(config, world, bs, input_kind, routing, check_tokens, *, capacity=N
         raise ValueError("Soft SwiGLU is only available with A8W4")
     if (soft and clamp is None) or (clamp is not None and (not math.isfinite(clamp) or clamp <= 0)):
         raise ValueError("Invalid SwiGLU clamp")
+    # Only post-weighted A8W4 needs two different intermediate formats.
+    # Keep input encoding and clamp independent of a runtime LL fallback.
+    if panel is None:
+        panel = requested == "a8w4" and not soft and config.get("rms_eps") is None
+    panel_quant = bool(panel and mode == "a8w4" and not pre)
     spec = dict(
-        version=2,
+        version=3,
+        panel_quant=panel_quant,
         reference_sha256=hashlib.sha256(source.encode()).hexdigest(),
         model=config["model"],
         seed=config["seed"],
@@ -81,6 +92,7 @@ def contract(config, world, bs, input_kind, routing, check_tokens, *, capacity=N
         routing=routing,
         check_tokens=check_tokens,
         numerical_contract=(f"deepll_{mode}_pre_quant_v1" if pre else
+                            "deepll_a8w4_post_gmm2_route_weight_v1" if panel_quant else
                             "a4w4_post_gmm2_route_weight_v1" if mode == "a4w4" else "ascend_post_gmm2_route_weight_v1"),
         deepgemm_input=mx_input and input_kind == "fp8",
         route_weight_before_quant=pre,
@@ -97,6 +109,21 @@ def contract(config, world, bs, input_kind, routing, check_tokens, *, capacity=N
             raise ValueError("RMSNorm epsilon must be positive and finite")
         spec["rms_eps"] = config["rms_eps"]
     return spec
+
+
+def _post_may_use_panel(spec):
+    # CPU Golden can inspect geometry without loading torch or probing hardware.
+    from .backend import _ll_geometry
+
+    model, world = spec["model"], spec["world"]
+    return (
+        spec["routed_mode"] == "a8w4" and not spec["route_weight_before_quant"]
+        and spec["input"] == "fp8" and spec["activation"] == "swiglu" and "rms_eps" not in spec
+        and (not model["num_shared_experts"] or spec["weight_storage"]["shared"] == "FP8_E4M3")
+        and _ll_geometry(world, min(world, 8), model["num_experts"], model["num_shared_experts"],
+                         model["hidden"], model["intermediate_hidden"], model["num_topk"],
+                         spec["capacity"], "fp8xfp4", False, False, False)
+    )
 
 
 def cache_path(directory, spec, rank):
@@ -248,6 +275,7 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
                 route_weight_before_quant=pre,
                 routed_mode=mode,
                 shared=shared,
+                panel=spec["panel_quant"],
                 activation_clamp=spec["activation_clamp"],
                 soft_clamp=spec["activation"] == "swiglu_soft_clamp",
             )
@@ -296,8 +324,9 @@ def prepare(
     workers=DEFAULT_WORKERS,
     chunk_tokens=256,
     capacity=None,
+    panel=None,
 ):
-    spec = contract(config, world, bs, input_kind, routing, check_tokens, capacity=capacity)
+    spec = contract(config, world, bs, input_kind, routing, check_tokens, capacity=capacity, panel=panel)
     missing = []
     for rank in ranks:
         if cache_path(directory, spec, rank).exists():
@@ -352,6 +381,8 @@ def main():
     parser.add_argument("--bs-values")
     parser.add_argument("--capacity", type=int, help="Shared SymmBuffer capacity used for route-weight selection")
     parser.add_argument("--numerics", choices=NUMERICS)
+    parser.add_argument("--panel", action=argparse.BooleanOptionalAction,
+                        help="Choose LL or ordinary A8W4 post-GMM2 scales. Auto prepares both when LL is possible.")
     parser.add_argument("--activation", choices=("swiglu", "swiglu_soft_clamp"))
     parser.add_argument("--activation-clamp", type=float)
     parser.add_argument("--rms-eps", type=float)
@@ -386,19 +417,11 @@ def main():
         parser.error("ranks must be within EP size")
     print(f"[GOLDEN] workers={args.workers} BLAS_threads={threads} chunk_tokens={args.chunk_tokens}", flush=True)
     for bs in config["bs_values"]:
-        prepare(
-            config,
-            args.ep_size,
-            bs,
-            ranks,
-            args.golden_dir,
-            input_kind=args.input,
-            routing=args.routing,
-            check_tokens=args.check_tokens,
-            workers=args.workers,
-            chunk_tokens=args.chunk_tokens,
-            capacity=capacity,
-        )
+        options = dict(input_kind=args.input, routing=args.routing, check_tokens=args.check_tokens,
+                       workers=args.workers, chunk_tokens=args.chunk_tokens, capacity=capacity)
+        spec = prepare(config, args.ep_size, bs, ranks, args.golden_dir, panel=args.panel, **options)
+        if args.panel is None and _post_may_use_panel(spec):
+            prepare(config, args.ep_size, bs, ranks, args.golden_dir, panel=not spec["panel_quant"], **options)
 
 
 if __name__ == "__main__":

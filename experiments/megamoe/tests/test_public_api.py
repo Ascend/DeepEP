@@ -307,6 +307,11 @@ def test_variable_protocol_is_bound_to_last_collective(backend, monkeypatch):
         peer_bs = 257
         b.prepare(32)
         assert b._plan.plan_kwargs["protocol_bs"] == 512
+        for peer_bs, bound in ((1024, 1024), (32, 32), (64, 64), (922, 1024)):
+            b.prepare(32)
+            assert b._plan.plan_kwargs["protocol_bs"] == bound
+        with pytest.raises(ValueError, match="equal BS"):
+            b._prepare(32, legacy=True)
         b._agreed_ll = True
         b.prepare(32, reuse_ll=True)
         assert b._agreed_ll is None
@@ -315,6 +320,43 @@ def test_variable_protocol_is_bound_to_last_collective(backend, monkeypatch):
         assert b._agreed_ll is True
         b.prepare(32)
         assert b._agreed_ll is None
+    finally:
+        b.destroy()
+
+
+@pytest.mark.parametrize("options", [{}, {"route_weight_before_quant": False, "variable_token_counts": False}])
+def test_legacy_fp4_shared_uses_fixed_post_plan(backend, monkeypatch, options):
+    b = api.SymmBuffer(backend.buffer.group, 4, 17, 2, 1024, 256, 1, **options)
+    original = backend.ext.Plan
+
+    def plan(*args, **kwargs):
+        result = original(*args, **kwargs)
+        result.flags = args[13:15]
+        result.optimized_available = True
+        return result
+
+    monkeypatch.setattr(backend.ext, "Plan", plan)
+    try:
+        b.prepare(17)
+        first = b._plan
+        shared = [(w[:1], s[:1]) for w, s in weights()]
+        for w, _ in shared:
+            w.npu_format = 50
+        api.fp8_fp4_mega_moe(Tensor(np.zeros((17, 1024)), "bfloat16"), *weights(), b, *shared)
+        assert b._plan.flags == (False, False)
+        b.prepare(17)
+        assert b._plan is first
+    finally:
+        b.destroy()
+
+
+@pytest.mark.parametrize("options", [{"route_weight_before_quant": True}, {"variable_token_counts": True}])
+def test_explicit_wave_features_never_silently_use_legacy(backend, options):
+    b = api.SymmBuffer(backend.buffer.group, 4, 17, 2, 1024, 256, **options)
+    try:
+        b.prepare(17)
+        with pytest.raises(ValueError, match="Legacy A8W4"):
+            api.fp8_fp4_mega_moe(Tensor(np.zeros((17, 1024)), "bfloat16"), *weights(), b)
     finally:
         b.destroy()
 
