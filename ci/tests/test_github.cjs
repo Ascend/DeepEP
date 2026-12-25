@@ -7,7 +7,8 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const {
   request, validateReport, expectedStages, markPending, dispatchFromComment, prepare, finalize,
-  prepareDaily, nextNightlyBuild, finalizeDaily, prepareRelease, nextReleaseBuild, finalizeRelease,
+  prepareDaily, nextNightlyBuild, nightlyRetry, nightlyRunnerLocation, finalizeDaily,
+  prepareRelease, nextReleaseBuild, finalizeRelease,
 } = require('../github.cjs');
 
 const env = {
@@ -212,6 +213,27 @@ test('scheduled smoke runs check the trusted revision without requiring a manual
   m.env.GITHUB_RUN_ATTEMPT = '2';
   m.github.rest.repos.getCollaboratorPermissionLevel = async () => ({ data: { permission: 'read' } });
   await assert.rejects(prepareDaily(m), /write access/);
+});
+
+test('Nightly reads only the upload runner cloud and region from the public provisioner group', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-runner-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const node = path.join(root, 'externals', 'node24', 'bin', 'node');
+  const file = path.join(root, '.setup_info');
+  const group = 'Runner Image Provisioner';
+  const hidden = { group: '_internal_', detail: 'Cloud: Other\nRegion: private' };
+  fs.writeFileSync(file, JSON.stringify([hidden, { group, detail: 'Worker ID: 123\nRegion: us-west-2\nCloud: AWS' }]));
+  assert.equal(nightlyRunnerLocation(node), 'AWS/us-west-2');
+  fs.writeFileSync(file, JSON.stringify([{ Group: group, Detail: 'Region: eastus\r\nCloud: Azure\r\n' }]));
+  assert.equal(nightlyRunnerLocation(node), 'Azure/eastus');
+  for (const detail of ['Cloud: AWS', 'Region: eastus', 'Cloud: AWS\nRegion: invalid::value']) {
+    fs.writeFileSync(file, JSON.stringify([hidden, { group, detail }]));
+    assert.equal(nightlyRunnerLocation(node), 'unknown');
+  }
+  fs.writeFileSync(file, 'invalid json');
+  assert.equal(nightlyRunnerLocation(node), 'unknown');
+  fs.unlinkSync(file);
+  assert.equal(nightlyRunnerLocation(node), 'unknown');
 });
 
 test('Daily runs the default suite on the exact default branch revision', async () => {
@@ -440,6 +462,117 @@ test('default branch runs verify archived evidence without writing PR gate statu
     assert.deepEqual(m.statuses, []);
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+function nightlyRetryMocks() {
+  const m = mocks();
+  const run = {
+    head_repository: { id: 42 }, head_branch: 'main', head_sha: env.CI_HEAD_SHA,
+    path: 'nightly.yml', event: 'workflow_dispatch', status: 'completed',
+  };
+  const prepare = { name: 'Prepare optional OBS uploads', conclusion: 'success' };
+  const upload = { name: 'Upload the verified wheel to staging and nightly', conclusion: 'cancelled' };
+  const jobs = [{ name: 'a5', conclusion: 'success' }, { name: 'summarize', steps: [prepare, upload] }];
+  m.context.payload = { repository: { id: 42, default_branch: 'main' }, inputs: { retry_run_id: '100' } };
+  m.env = { ...env, GITHUB_REPOSITORY: 'Ascend/DeepEP', GITHUB_WORKFLOW_REF: 'Ascend/DeepEP/nightly.yml@refs/heads/main' };
+  m.core.info = () => {};
+  m.github.rest.actions.getWorkflowRunAttempt = async () => ({ data: run });
+  m.github.rest.actions.listJobsForWorkflowRunAttempt = async () => ({ data: { jobs } });
+  m.github.rest.repos.getBranch = async () => assert.fail('Unexpected branch lookup');
+  return { m, run, jobs, prepare, upload };
+}
+
+test('OBS retry trims the input without accepting blank or malformed IDs', async () => {
+  const { m } = nightlyRetryMocks();
+  for (const [input, attempt] of [[' 100 ', '1'], ['\t100/2\r\n', '2']]) {
+    m.context.payload.inputs.retry_run_id = input;
+    const retry = await nightlyRetry(m);
+    assert.equal(retry.GITHUB_RUN_ID, '100');
+    assert.equal(retry.GITHUB_RUN_ATTEMPT, attempt);
+    assert.equal(m.outputs.pattern, `deepep-100-${attempt}-default-*`);
+  }
+  for (const input of ['   ', '10 0', '100/ 2', '100/*']) {
+    m.context.payload.inputs.retry_run_id = input;
+    await assert.rejects(nightlyRetry(m), /run ID/);
+  }
+});
+
+test('OBS retry accepts failed preparation only when A5 passed and the upload was skipped', async () => {
+  const { m, jobs, prepare, upload } = nightlyRetryMocks();
+  upload.conclusion = 'skipped';
+  for (const status of ['failure', 'cancelled', 'timed_out']) {
+    prepare.conclusion = status;
+    assert.equal((await nightlyRetry(m)).GITHUB_RUN_ATTEMPT, '1');
+  }
+  for (const status of ['skipped', 'success']) {
+    prepare.conclusion = status;
+    await assert.rejects(nightlyRetry(m), /successful A5/);
+  }
+  prepare.conclusion = 'failure';
+  jobs[0].conclusion = 'failure';
+  await assert.rejects(nightlyRetry(m), /successful A5/);
+  jobs[0].conclusion = 'success';
+  jobs[1].steps = [prepare];
+  await assert.rejects(nightlyRetry(m), /successful A5/);
+});
+
+test('OBS preparation failure on a rerun requires the original SHA at the default branch head', async () => {
+  const { m, run, prepare, upload } = nightlyRetryMocks();
+  m.context.payload.inputs.retry_run_id = '100/2';
+  prepare.conclusion = 'failure';
+  upload.conclusion = 'skipped';
+  const branch = { name: 'main', commit: { sha: env.CI_BASE_SHA } };
+  m.github.rest.repos.getBranch = async input => {
+    assert.equal(input.branch, 'main');
+    return { data: branch };
+  };
+  await assert.rejects(nightlyRetry(m), /default branch head/);
+  branch.commit.sha = run.head_sha;
+  branch.name = 'renamed';
+  await assert.rejects(nightlyRetry(m), /default branch head/);
+  assert.deepEqual(m.outputs, {});
+  branch.name = 'main';
+  assert.equal((await nightlyRetry(m)).GITHUB_RUN_ATTEMPT, '2');
+});
+
+test('OBS retry binds the verified wheel to the requested Nightly attempt, even after main advances', async t => {
+  const { m, run, jobs, upload } = nightlyRetryMocks();
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-retry-'));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  await nightlyRetry(m);
+  assert.deepEqual(m.outputs, { run_id: '100', pattern: 'deepep-100-1-default-*' });
+  m.context.payload.inputs.retry_run_id = '100/2';
+  const retry = await nightlyRetry(m);
+  assert.equal(m.outputs.pattern, 'deepep-100-2-default-*');
+  m.env = { ...m.env, CI_PR: '', GITHUB_RUN_ID: '101', GITHUB_RUN_ATTEMPT: '1', CI_A5_RESULT: 'skipped',
+    GITHUB_WORKSPACE: workspace, CI_RETRY: JSON.stringify(retry) };
+  await finalizeDaily(m);
+  assert.match(m.failures.pop(), /Missing original Nightly reports/);
+  const result = { ...report(), pr: '', base_sha: run.head_sha, trusted_sha: run.head_sha };
+  writeArtifacts(workspace, result);
+  let heading;
+  m.core.summary.addHeading = function (text) { heading = text; return this; };
+  await finalizeDaily(m);
+  assert.deepEqual(m.failures, []);
+  assert.equal(m.outputs.runner_location, nightlyRunnerLocation());
+  assert.ok(heading.includes(m.outputs.runner_location));
+  writeArtifacts(workspace, { ...result, run_attempt: '1' });
+  await finalizeDaily(m);
+  assert.match(m.failures.pop(), /run_attempt/);
+
+  for (const change of [
+    { head_repository: { id: 1 } }, { head_branch: 'topic' }, { path: 'pr.yml' },
+    { event: 'pull_request' }, { status: 'in_progress' },
+  ]) {
+    m.github.rest.actions.getWorkflowRunAttempt = async () => ({ data: { ...run, ...change } });
+    await assert.rejects(nightlyRetry(m), /completed Nightly/);
+  }
+  m.github.rest.actions.getWorkflowRunAttempt = async () => ({ data: run });
+  for (const [a5, obs] of [['failure', 'failure'], ['success', 'skipped'], ['success', 'success']]) {
+    jobs[0].conclusion = a5;
+    upload.conclusion = obs;
+    await assert.rejects(nightlyRetry(m), /successful A5/);
   }
 });
 

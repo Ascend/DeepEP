@@ -992,7 +992,8 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
             daily["concurrency"], {"group": "deepep-daily-default", "queue": "max", "cancel-in-progress": "false"}
         )
         inputs = daily["on"]["workflow_dispatch"]["inputs"]
-        self.assertEqual(set(inputs), {"daily_cann"})
+        self.assertEqual(set(inputs), {"daily_cann", "retry_run_id"})
+        self.assertEqual(inputs["retry_run_id"]["type"], "string")
         self.assertEqual(inputs["daily_cann"]["type"], "boolean")
         self.assertEqual(inputs["daily_cann"]["default"], "false")
         self.assertIn("9.3.0", inputs["daily_cann"]["description"])
@@ -1008,6 +1009,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(set(jobs), {"prepare", "a5", "summarize"})
         a5 = jobs["a5"]
         self.assertEqual(a5["needs"], "prepare")
+        self.assertEqual(a5["if"], "${{ !inputs.retry_run_id }}")
         self.assertEqual(a5["runs-on"], MESH_PCIE_RUNNER)
         self.assertEqual(a5["container"], {"image": MESH_PCIE_IMAGE})
         self.assertEqual(a5["permissions"], {"contents": "read", "actions": "read"})
@@ -1040,13 +1042,23 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(summary["needs"], ["prepare", "a5"])
         self.assertEqual(summary["if"], "always() && needs.prepare.result == 'success'")
         self.assertEqual(summary["runs-on"], "ubuntu-24.04")
-        download, validate, archive, obs, publish = summary["steps"][1:]
-        self.assertEqual(download["with"], {"name": report + "${{ needs.a5.outputs.build }}", "path": "reports"})
+        self.assertEqual(summary["timeout-minutes"], "15")
+        retry, download, validate, archive, obs, publish = summary["steps"][1:]
+        self.assertEqual(retry["if"], "inputs.retry_run_id")
+        self.assertIn("nightlyRetry(", retry["with"]["script"])
+        self.assertEqual(download["with"]["run-id"], "${{ steps.retry.outputs.run_id || github.run_id }}")
+        self.assertIn("github.token", download["with"]["github-token"])
+        self.assertIn("steps.retry.outputs.pattern", download["with"]["pattern"])
+        self.assertIn("github.run_id, github.run_attempt, needs.a5.outputs.build", download["with"]["pattern"])
+        self.assertEqual(download["with"]["path"], "reports")
+        self.assertEqual(validate["env"]["CI_RETRY"], "${{ steps.retry.outputs.result }}")
         self.assertEqual(validate["env"]["CI_A5_RESULT"], "${{ needs.a5.result }}")
         self.assertEqual(validate["env"]["CI_DOWNLOAD_RESULT"], "${{ steps.reports.outcome }}")
         self.assertIn("require('./ci/github.cjs').finalizeDaily(", validate["with"]["script"])
+        self.assertEqual(validate["id"], "validate")
+        self.assertEqual(publish["env"]["CI_OBS_RUNNER"], "${{ steps.validate.outputs.runner_location }}")
         self.assertEqual(archive["uses"], "actions/upload-artifact@v6")
-        self.assertEqual(archive.get("if", "success()"), "success()")
+        self.assertEqual(archive["if"], a5["if"])
         self.assertEqual(archive["with"]["path"], "reports/package/dist/*.whl")
         self.assertEqual(archive["with"]["if-no-files-found"], "error")
         self.assertEqual(archive["with"]["name"], "ascend-deepep-wheel-${{ github.run_id }}-${{ github.run_attempt }}")
@@ -1054,7 +1066,9 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertIn("github.repository == 'Ascend/DeepEP'", obs["if"])
         self.assertIn("github.event_name == 'schedule' || inputs.daily_cann", obs["if"])
         self.assertEqual(publish["if"], "steps.obs.outputs.enabled == 'true'")
-        self.assertEqual(publish["run"], '"$RUNNER_TEMP/obs/bin/python" -I ci/publish_wheel.py')
+        self.assertIn("inputs.retry_run_id", obs["if"])
+        self.assertEqual(obs["env"]["RETRY_RUN_ID"], "${{ inputs.retry_run_id }}")
+        self.assertEqual(publish["run"], '"$RUNNER_TEMP/obs/bin/python" -I -u ci/publish_wheel.py')
         for flag, prefix in (("STAGING", "CI_ARTIFACTS_STAGING"), ("NIGHTLY", "CI_ARTIFACTS_PACKAGES")):
             for key in ("AK", "SK"):
                 secret = f"secrets.{prefix}_{key}"
@@ -1070,7 +1084,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
             "${{ vars.NIGHTLY_OBS_DEST || "
             "'obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/ascend-deepep/' }}",
         )
-        self.assertNotIn("secrets.", str([jobs["prepare"], a5, summary["steps"][:4]]))
+        self.assertNotIn("secrets.", str([jobs["prepare"], a5, summary["steps"][:-2]]))
         for job in jobs.values():
             for step in job["steps"]:
                 if step.get("uses", "").startswith("actions/checkout"):
@@ -1098,10 +1112,14 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         workflow = ROOT / ".github/workflows/Nightly-CI-v1.0.0_dev-pipeline_deepep.yml"
         steps = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)["jobs"]["summarize"]["steps"]
         prepare = next(step for step in steps if step.get("id") == "obs")
-        scenarios = [(flags, "1", "current") for flags in product(("false", "true"), repeat=4)]
-        scenarios.extend([(("true",) * 4, "2", sha) for sha in ("current", "older")])
-        for flags, attempt, sha in scenarios:
-            with self.subTest(flags=flags, attempt=attempt, sha=sha), tempfile.TemporaryDirectory() as location:
+        scenarios = [(flags, "1", "current", "") for flags in product(("false", "true"), repeat=4)]
+        scenarios.extend((("true",) * 4, "2", sha, retry) for sha, retry in product(("current", "older"), ("", "42")))
+        scenarios.extend([((flag,) * 4, "1", "current", "42") for flag in ("true", "false")])
+        for flags, attempt, sha, retry in scenarios:
+            with (
+                self.subTest(flags=flags, attempt=attempt, sha=sha, retry=retry),
+                tempfile.TemporaryDirectory() as location,
+            ):
                 output = Path(location) / "outputs"
                 # Replace the remote branch lookup and SDK installation with local fixtures.
                 script = 'python3() { mkdir -p "$3/bin"; ln -s /bin/true "$3/bin/python"; }\n'
@@ -1109,7 +1127,8 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
                 result = subprocess.run(
                     ["bash", "-e", "-c", script + prepare["run"]],
                     env=dict(
-                        zip(prepare["env"], flags),
+                        zip(("STAGING_AK", "STAGING_SK", "NIGHTLY_AK", "NIGHTLY_SK"), flags),
+                        RETRY_RUN_ID=retry,
                         GITHUB_OUTPUT=str(output),
                         RUNNER_TEMP=location,
                         GITHUB_RUN_ATTEMPT=attempt,
@@ -1120,7 +1139,10 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
                     text=True,
                 )
                 ready = all(flag == "true" for flag in flags) and sha == "current"
-                self.assertEqual(result.returncode == 0, len(set(flags)) == 1, result.stderr)
+                self.assertEqual(result.returncode == 0, len(set(flags)) == 1 and (not retry or ready), result.stderr)
+                if retry and sha == "older":
+                    self.assertIn("::error::", result.stderr)
+                    self.assertIn("retry_run_id", result.stderr)
                 self.assertEqual((Path(location) / "obs").exists(), ready)
                 self.assertEqual(output.exists(), ready)
                 if ready:

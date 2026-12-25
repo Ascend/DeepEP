@@ -1,6 +1,7 @@
 # Copyright (c) 2026, Lu Lu
 import base64
 import hashlib
+import io
 import json
 from pathlib import Path
 import runpy
@@ -222,8 +223,44 @@ class PublishWheelTests(unittest.TestCase):
             self.publish()
         self.client.close.assert_called_once()
         self.client.putFile.side_effect = TimeoutError()
-        with self.assertRaises(TimeoutError):
+        with (
+            mock.patch("faulthandler.dump_traceback_later"),
+            mock.patch("faulthandler.cancel_dump_traceback_later") as cancel,
+            self.assertRaises(TimeoutError),
+        ):
             self.publish()
+        self.assertEqual(cancel.call_count, 2)
+
+    def test_uploads_both_buckets_when_stderr_has_no_file_descriptor(self):
+        with (
+            mock.patch.object(sys, "stderr", io.StringIO()),
+            mock.patch("faulthandler.cancel_dump_traceback_later") as cancel,
+        ):
+            self.publish()
+        self.staging.putFile.assert_called_once()
+        self.client.putFile.assert_called_once()
+        cancel.assert_not_called()
+
+    def test_unavailable_traceback_does_not_hide_upload_failure(self):
+        self.staging.putFile.side_effect = TimeoutError("staging timed out")
+        with mock.patch.object(sys, "stderr", io.StringIO()), self.assertRaisesRegex(TimeoutError, "staging timed out"):
+            self.publish()
+        self.client.putFile.assert_not_called()
+
+    def test_slow_upload_diagnostics_identify_each_bucket_without_logging_credentials(self):
+        self.env["CI_OBS_RUNNER"] = "AWS/us-west-2"
+        with mock.patch("faulthandler.dump_traceback_later") as trace, mock.patch("builtins.print") as output:
+            self.publish()
+        self.assertEqual(trace.call_args_list, [mock.call(60), mock.call(60)])
+        lines = [call.args[0] for call in output.call_args_list]
+        self.assertIn("SHA256=", lines[0])
+        self.assertEqual(lines[1], "OBS runner=AWS/us-west-2 staging_region=cn-southwest-2 nightly_region=cn-north-4")
+        for start, bucket in ((2, "build-bucket"), (4, "test-bucket")):
+            self.assertIn(f"Uploading obs://{bucket}/", lines[start])
+            self.assertIn("15 bytes", lines[start])
+            self.assertIn(f"Uploaded obs://{bucket}/", lines[start + 1])
+        for key in ("STAGING_AK", "STAGING_SK", "NIGHTLY_AK", "NIGHTLY_SK"):
+            self.assertNotIn(self.env[key], "\n".join(lines))
 
 
 if __name__ == "__main__":
