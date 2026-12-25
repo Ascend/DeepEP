@@ -258,29 +258,23 @@ public:
     __aicore__ void PutPackedScales(uint32_t p, uint32_t first, uint32_t count, uint32_t rank_base)
     {
         if (!count) return;
-        Flush();
-        p = Base::QueuePeer(p);
+        const uint32_t queue = Base::QueuePeer(p);
         const uint64_t bytes = uint64_t(td_.num_scales) * td_.scale_element_bytes;
         const uint64_t row = uint64_t(rank_base) + first;
-        auto* output = reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + kDispatchBasesOffset) + p * kOutputRecordWords;
+        auto* output = reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + kDispatchBasesOffset) + queue * kOutputRecordWords;
         if (uint64_t(first) + count > td_.num_tokens || row + count > output[2] ||
             uint64_t(count) * bytes > UINT32_MAX) {
             DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=put_scales rank=%u peer=%u first=%u count=%u tokens=%u "
                             "row=%llu capacity=%llu row_bytes=%llu\n",
-                            td_.rank, peers_[p].peer, first, count, td_.num_tokens, static_cast<unsigned long long>(row),
+                            td_.rank, peers_[queue].peer, first, count, td_.num_tokens, static_cast<unsigned long long>(row),
                             static_cast<unsigned long long>(output[2]), static_cast<unsigned long long>(bytes));
             trap(); return;
         }
-        active_state_ = peers_[p].state;
-        Base::Admit(p);
-        auto* request = reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + kRequestsOffset);
-        request[0] = output[1] + row * bytes;
-        request[1] = td_.packed_peer_scales + (uint64_t(peers_[p].peer) * td_.num_tokens + first) * bytes;
-        request[2] = uint64_t(count) * bytes;
-        request[3] = p;
-        last_ = p;
-        Base::pending_ = 1;
-        Base::Flush();
+        // Pass the logical peer. PutAbsolute selects its lane and drains on
+        // physical SQ changes or a full batch, just like TopK descriptors.
+        const uint64_t src = td_.packed_peer_scales + (uint64_t(peers_[queue].peer) * td_.num_tokens + first) * bytes;
+        Base::PutAbsolute(p, output[1] + row * bytes, reinterpret_cast<__gm__ uint8_t*>(src),
+                          static_cast<uint32_t>(uint64_t(count) * bytes));
         Base::TraceCount(Trace::PackedScaleWqes);
     }
 

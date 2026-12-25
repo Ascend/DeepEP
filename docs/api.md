@@ -166,15 +166,15 @@ Global Clos 的 V1 和 V2 在以下阶段共享路由存储。每次 fresh 调�
 | 阶段 | 同一块存储内的字段 |
 | --- | --- |
 | Layout | `num_tokens_per_rank` 和 `num_tokens_per_expert` |
-| UDMA Dispatch | 三张前缀矩阵、`send_head`、Dispatch 计划、可用时的紧凑 Combine 计划、Notify 总数和各本地专家的未对齐计数。V2 还在同一块存储内保留公开的 Rank 和专家前缀表 |
+| UDMA Dispatch | Rank 前缀、发送通道前缀、非紧凑路径的接收通道前缀、`send_head`、Dispatch 计划、可用时的紧凑 Combine 计划、Notify 总数和各本地专家的未对齐计数。V2 还在同一块存储内保留公开的 Rank 和专家前缀表 |
 | Permute | `expert_offsets`、`actual_expert_counts`、`recv_to_expanded_idx` |
 
 各字段的起点按 32 字节对齐，数据区互不重叠，行内没有额外填充。`is_token_in_rank` 和返回的数据张量仍各自独立。请勿原地修改路由字段。保留任一共享字段会保留该阶段的整块存储，若只需长期保存一个小字段，可在通信完成后对它调用 `clone()`。独立调用 `deep_ep.permute` 时也适用上述 Permute 存储规则。
 
-Global Clos 的 V1/V2 使用 peer UDMA 紧凑 Combine 时，Fresh Dispatch 省去 `recv_src_idx`。
-V1 保留六个位置，`handle[3]` 为 `None`。接收行数可读 `handle.num_recv_tokens`，固定容量模式下包含预留行。
+Global Clos 的 V1/V2 使用 peer UDMA 紧凑 Combine 时，Fresh Dispatch 省去 `recv_channel_prefix` 和 `recv_src_idx`。
+V1 保留六个位置，`handle[2]` 和 `handle[3]` 均为 `None`。接收行数可读 `handle.num_recv_tokens`，固定容量模式下包含预留行。
 Cached Dispatch 和 Combine 需要原始 handle 上的回传计划，请直接传入原对象，避免用 `tuple(handle)` 重建。
-展开后 Unpermute 由 `recv_to_expanded_idx` 恢复接收行顺序。MTE、Token 调度和没有紧凑回传计划的 Fresh 仍返回源索引。
+展开后 Unpermute 由 `recv_to_expanded_idx` 恢复接收行顺序。MTE、Token 调度和没有紧凑回传计划的 Fresh 仍返回接收通道前缀和源索引。
 
 `allocate_on_comm_stream` 控制输出和路由的分配流。Layout 和 Permute 的临时工作区、融合 Notify 的临时计数在通信流上分配和使用。按通道打包的 TopK 发送数据仅供本次 Dispatch 使用，路由 handle 不持有打包区。
 

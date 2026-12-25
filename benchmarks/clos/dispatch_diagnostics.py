@@ -282,6 +282,8 @@ def summarize(case, records, rank_dir, *, routes=None):
 
     summary = []
     for op, metrics in columns.items():
+        tiles = {record["operators"][op].get("metadata_tile_tokens") for record in records}
+        tile_tokens = tiles.pop() if len(tiles) == 1 else "mixed"
         workers = {record["operators"][op].get("packed_scale_workers") for record in records}
         scale_workers = workers.pop() if len(workers) == 1 else "mixed"
         for key, data in metrics.items():
@@ -300,6 +302,7 @@ def summarize(case, records, rank_dir, *, routes=None):
                     op=op,
                     whole_channel=paths[op],
                     metadata_group_size=records[0]["operators"][op].get("metadata_group_size"),
+                    metadata_tile_tokens=tile_tokens,
                     packed_scale_workers=scale_workers,
                     sends_src_idx=records[0]["operators"][op].get("sends_src_idx", op == "dispatch"),
                     sends_topk_idx=records[0]["operators"][op].get("sends_topk_idx", op != "cached-dispatch"),

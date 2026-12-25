@@ -19,11 +19,11 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>, torch::Tensor, torch::Te
     c10::optional<int64_t> allocation_stream_id = c10::nullopt, bool allocate_only = false, int64_t simt_num_aiv = 0,
     c10::optional<torch::Tensor> topk_snapshot = c10::nullopt);
 
-// Slot 8 is absent when the Combine return plan replaces receive source indices.
+// Compact handles omit both receive channel starts (7) and source indices (8).
 using DispatchResult =
     std::tuple<torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>,
-               std::vector<int64_t>, torch::Tensor, torch::Tensor, torch::Tensor, c10::optional<torch::Tensor>,
-               torch::Tensor, c10::optional<torch::Tensor>>;
+               std::vector<int64_t>, torch::Tensor, torch::Tensor, c10::optional<torch::Tensor>,
+               c10::optional<torch::Tensor>, torch::Tensor, c10::optional<torch::Tensor>>;
 
 DispatchResult Dispatch(
     torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<torch::Tensor> topk_idx,

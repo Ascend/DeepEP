@@ -378,7 +378,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           [] { return ascend_deepep::ops::LastDispatchChannelMetadataTileTokens(); });
     // v5 groups remote TopK fields across eight channels when each peer has one worker.
     // v6 omits receive source indices when Notify creates a compact Combine plan.
-    m.attr("dispatch_channel_metadata_version") = 6;
+    // v7 also omits receive channel prefixes for compact returns.
+    m.attr("dispatch_channel_metadata_version") = 7;
     m.def("last_dispatch_overlap_options", [] { return ascend_deepep::ops::LastDispatchOverlapOptions(); });
     m.attr("dispatch_overlap_version") = 1;
     // Since v5 last_dispatch_launch()[6] reports the selected payload path.

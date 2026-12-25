@@ -3,6 +3,7 @@
 
 #include "kernels/common/ub_workspace.h"
 #include "kernel_operator.h"
+#include "simt_api/device_functions.h"
 #include "shmem.h"
 
 #include "common/launch.h"
@@ -76,14 +77,51 @@ __aicore__ inline uint64_t DenseReturnSlot(const ascend_deepep::CombineTilingDat
     return uint64_t(send_prefix.GetValue(contributor * td.num_channels + channel)) + ordinal;
 }
 
+template <bool Compact>
 __aicore__ inline uint64_t CombineLocalInputRow(const ascend_deepep::CombineTilingData& td,
-    AscendC::GlobalTensor<int32_t>& channel_starts, uint64_t self_input_base, uint32_t token, uint32_t ordinal)
+    AscendC::GlobalTensor<int32_t>& channel_starts, AscendC::LocalTensor<int32_t>& return_starts,
+    uint64_t self_input_base, uint32_t self_return_base, uint32_t token, uint32_t ordinal)
 {
-    // These are the original dispatch channels, independent of reduce cores.
-    // The recv-channel table contains starts relative to the source-rank block.
+    if constexpr (Compact) {
+        // The self send and receive splits coincide. Subtract the return
+        // base before adding the (generally different) input rank base.
+        return self_input_base + (DenseReturnSlot(td, return_starts, td.rank, token, ordinal) - self_return_base);
+    }
     const uint32_t channel_tokens = (td.num_tokens + td.num_channels - 1U) / td.num_channels;
     const uint32_t channel = token / channel_tokens;
     return self_input_base + channel_starts.GetValue(td.rank * td.num_channels + channel) + ordinal;
+}
+
+// One warp per token. Compact nonnegative heads into (rank, ordinal) pairs
+// in rank order, independently of payload reduction order and weight width.
+// Eight rows of pairs occupy exactly the original sixteen dense rows of UB.
+constexpr uint32_t kWeightPairRows = kCombineWeightHeadTokens / 2U;
+static_assert(kWeightPairRows * 32U == 256U);
+__simt_vf__ __launch_bounds__(256) inline void GatherWeightContributorsVf(
+    const __gm__ int32_t* heads, __ubuf__ int32_t* pairs, uint32_t world, uint32_t rows)
+{
+    const uint32_t row = threadIdx.x / 32U, lane = threadIdx.x % 32U;
+    if (row >= rows) return;
+    auto* out = pairs + row * world * 2U;
+    uint32_t count = 0;
+    for (uint32_t base = 0; base < world; base += 32U) {
+        const uint32_t rank = base + lane;
+        const int32_t ordinal = rank < world ? heads[row * world + rank] : -1;
+        if (!asc_ballot(ordinal >= 0)) continue;
+        uint32_t pos = ordinal >= 0 ? 1U : 0U;
+        for (uint32_t step = 1; step < 32U; step *= 2U) {
+            const uint32_t prev = asc_shfl_up(pos, step, 32);
+            if (lane >= step) pos += prev;
+        }
+        const uint32_t added = asc_shfl(pos, 31, 32);
+        if (ordinal >= 0) {
+            const uint32_t index = 2U * (count + pos - 1U);
+            out[index] = static_cast<int32_t>(rank);
+            out[index + 1U] = ordinal;
+        }
+        count += added;
+    }
+    if (!lane && count < world) out[count * 2U] = -1;
 }
 
 template <typename T, bool DoCommunication, bool DoReduction, uint32_t Phase = 0,
@@ -165,7 +203,8 @@ __aicore__ inline void CombineUdmaImpl(
     }
     if constexpr (DoReduction) {
         AscendC::GlobalTensor<int32_t> channel_starts;
-        channel_starts.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(channel_prefix_matrix));
+        if constexpr (!Compact)
+            channel_starts.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(channel_prefix_matrix));
         // Communication is complete, so the reduction phase reuses UB from zero.
         const bool direct_input = Compact || tiling.combine_direct_self;
         // Reserve an aligned prefix table before the five payload buffers.
@@ -189,6 +228,7 @@ __aicore__ inline void CombineUdmaImpl(
         const int32_t tokens_per_channel = (num_tokens + core_num - 1) / core_num;
         const int32_t token_begin = CombineMin(core_idx * tokens_per_channel, num_tokens);
         const int32_t token_end = CombineMin(token_begin + tokens_per_channel, num_tokens);
+        uint32_t self_return_base = 0;
         if (Compact && token_begin < token_end) {
             AscendC::GlobalTensor<int32_t> prefixes;
             prefixes.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(tiling.combine_send_channel_prefix));
@@ -197,6 +237,7 @@ __aicore__ inline void CombineUdmaImpl(
                                 AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
             AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
+            self_return_base = payload_prefix_ub.GetValue(tiling.rank * tiling.num_channels);
         }
         uint64_t self_input_base = 0;
         if (direct_input && token_begin < token_end && tiling.rank != 0) {
@@ -216,7 +257,8 @@ __aicore__ inline void CombineUdmaImpl(
             const int32_t self_ordinal = direct_input
                 ? send_head_gm.GetValue(token * world_size + rank) : -1;
             if (self_ordinal >= 0)
-                self_input_row = CombineLocalInputRow(tiling, channel_starts, self_input_base, token, self_ordinal);
+                self_input_row = CombineLocalInputRow<Compact>(tiling, channel_starts, payload_prefix_ub,
+                    self_input_base, self_return_base, token, self_ordinal);
             for (int32_t hidden_begin = 0; hidden_begin < hidden; hidden_begin += payload_chunk_elements) {
                 const int32_t hidden_count = CombineMin(static_cast<int32_t>(payload_chunk_elements), hidden - hidden_begin);
                 const int32_t aligned_hidden_count = CombineAlignUpElements(hidden_count, 16);
@@ -324,38 +366,59 @@ __aicore__ inline void CombineUdmaImpl(
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
             }
-            int32_t head_tile_begin = token_begin;
+            // Only pay for compaction on sparse, large EP routes. The slot
+            // bound is derived from the original route, even for V1 weights.
+            const bool sparse = Compact && world_size >= 128 &&
+                tiling.combine_return_slots <= tiling.token_capacity * (tiling.world_size / 4U);
+            int32_t head_tile_begin = token_begin, head_tile_end = token_begin;
             // EVENT_ID3 protects the single input buffer; EVENT_ID5 protects output.
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID5);
 
             for (int32_t token = token_begin; token < token_end; ++token) {
-                if (Compact && (token - token_begin) % kCombineWeightHeadTokens == 0) {
+                if (Compact && token == head_tile_end) {
                     head_tile_begin = token;
-                    const uint32_t count = CombineMin(kCombineWeightHeadTokens, token_end - token);
+                    const uint32_t count = CombineMin(sparse ? kWeightPairRows : kCombineWeightHeadTokens,
+                                                      token_end - token);
+                    head_tile_end = token + count;
                     // Scalar readers of the previous tile finish before reuse.
-                    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
-                    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
-                    AscendC::DataCopyExtParams copy{1, count * tiling.world_size * uint32_t(sizeof(int32_t)), 0, 0, 0};
-                    AscendC::DataCopyPad(heads_ub, send_head_gm[uint64_t(token) * world_size], copy,
-                                        AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
+                    if (sparse) {
+                        AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID6);
+                        AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID6);
+                        asc_vf_call<GatherWeightContributorsVf>(dim3(kWeightPairRows * 32U),
+                            reinterpret_cast<const __gm__ int32_t*>(send_head) + uint64_t(token) * world_size,
+                            reinterpret_cast<__ubuf__ int32_t*>(heads_ub.GetPhyAddr()), tiling.world_size, count);
+                        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
+                        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
+                    } else {
+                        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
+                        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
+                        AscendC::DataCopyExtParams copy{1, count * tiling.world_size * uint32_t(sizeof(int32_t)), 0, 0, 0};
+                        AscendC::DataCopyPad(heads_ub, send_head_gm[uint64_t(token) * world_size], copy,
+                                            AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
+                    }
                 }
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID5);
                 AscendC::Duplicate(weight_accumulator_ub, 0.0F, aligned_num_topk);
                 AscendC::PipeBarrier<PIPE_V>();
 
-                for (int32_t contributor = 0; contributor < world_size; ++contributor) {
+                const uint32_t head_row = (token - head_tile_begin) * tiling.world_size;
+                for (int32_t step = 0; step < world_size; ++step) {
+                    const uint32_t pair = (head_row + step) * 2U;
+                    const int32_t contributor = sparse ? heads_ub.GetValue(pair) : step;
+                    if (contributor < 0) break;
                     const int32_t ordinal = Compact
-                        ? heads_ub.GetValue((token - head_tile_begin) * world_size + contributor)
+                        ? heads_ub.GetValue(sparse ? pair + 1U : head_row + step)
                         : send_head_gm.GetValue(token * world_size + contributor);
                     if (ordinal < 0) {
                         continue;
                     }
                     const bool direct_self = direct_input && contributor == rank;
                     const uint64_t local_slot = direct_self
-                        ? CombineLocalInputRow(tiling, channel_starts, self_input_base, token, ordinal)
+                        ? CombineLocalInputRow<Compact>(tiling, channel_starts, prefix_ub,
+                            self_input_base, self_return_base, token, ordinal)
                         : (Compact
                             ? DenseReturnSlot(tiling, prefix_ub, contributor, token, ordinal)
                             : ContributorSlot(tiling, channel_starts, contributor, token, ordinal));

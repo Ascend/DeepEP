@@ -473,11 +473,22 @@ def _assert_combine_plan(plan, ref, rank):
     ends = ref["local_channel_prefix"]
     starts = torch.cat((torch.zeros_like(ends[:, :1]), ends[:, :-1]), dim=1)
     _assert_equal("combine TX bases", plan[:world], bases[:, rank])
-    _assert_equal("combine RX starts", plan[stride:].view_as(starts), starts + bases[rank, :, None])
+    absolute = plan[stride:].view_as(starts)
+    _assert_equal("combine RX starts", absolute, starts + bases[rank, :, None])
+    # The direct self reader uses this relative offset for both X and weights.
+    local = absolute[rank].cpu()
+    _assert_equal("self channel starts", local - local[0], ref["recv_channel_prefix"][rank])
 
 
-def _assert_dispatch_sources(handle, ref, rank, rows, *, compact, legacy=False):
+def _assert_dispatch_sources(handle, ref, rank, rows, *, compact, metadata_version=7):
     layout = getattr(handle, "_dispatch_layout", handle)
+    if len(layout) != 6:
+        raise AssertionError("expected six routing slots")
+    if compact and metadata_version >= 7:
+        if layout[2] is not None:
+            raise AssertionError("compact handle must omit the receive prefix")
+    else:
+        _assert_equal("recv_channel_prefix", layout[2], ref["recv_channel_prefix"])
     source = layout[3]
     count = ref["recv_src_idx"].numel()
     if rows < count or getattr(handle, "num_recv_tokens", rows) != rows:
@@ -486,7 +497,7 @@ def _assert_dispatch_sources(handle, ref, rank, rows, *, compact, legacy=False):
         if handle._combine_plan is None:
             raise AssertionError("missing compact Combine plan")
         _assert_combine_plan(handle._combine_plan, ref, rank)
-        if not legacy:
+        if metadata_version >= 6:
             if source is not None or handle.num_recv_tokens != rows:
                 raise AssertionError("compact handle must retain the row count without recv_src_idx")
             return
@@ -512,6 +523,8 @@ def _assert_dispatch_route_storage(handle, args) -> int:
     storage = layout[0].untyped_storage()
     end = 0
     for name, field, shape in fields:
+        if name == "receive prefix" and field is None:  # Older wheels retain this view.
+            continue
         end = _assert_route_view(storage, _aligned_i32(end), name, field, shape)
     # Both APIs reserve a 32-byte total and a padded expert vector for Notify.
     raw_offset = _aligned_i32(end) + 8

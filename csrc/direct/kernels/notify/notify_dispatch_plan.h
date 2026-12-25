@@ -81,10 +81,12 @@ __simt_vf__ __launch_bounds__(128) inline void PrefixAndPublishChannelsVf(const 
         for (uint32_t channel = 0; channel < channels; ++channel) {
             sum += values[channel * rank_stride + rank];
             channels_out[uint64_t(rank) * channels + channel] = sum;
-            published[uint64_t(rank) * channel_stride + channel] = sum;
+            if (published) published[uint64_t(rank) * channel_stride + channel] = sum;
         }
-        for (uint32_t channel = channels; channel < channel_stride; ++channel)
-            published[uint64_t(rank) * channel_stride + channel] = 0;
+        if (published) {
+            for (uint32_t channel = channels; channel < channel_stride; ++channel)
+                published[uint64_t(rank) * channel_stride + channel] = 0;
+        }
     }
     asc_threadfence();
 }

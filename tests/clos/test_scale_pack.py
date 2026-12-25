@@ -48,10 +48,11 @@ constexpr int64_t kDispatchLayoutAlignElems = 8, kDispatchWorkspaceAlignment = 3
 // Odd EP and T, ten logical channels. Padding separates matrices, never rows.
 constexpr auto routes = MakeDispatchRouteLayout(3, 10, 13, 3*10*8, 8+3*10, 8+8+8+5);
 static_assert(routes.channel_prefix_offset == 16 && routes.recv_channel_prefix_offset == 48);
-static_assert(routes.head_offset == 80 && routes.plan_offset == 120 && routes.combine_plan_offset == 360);
-static_assert(routes.notify_offset == 400 && routes.elements == 429);
+static_assert(routes.head_offset == 48 && routes.plan_offset == 88 && routes.combine_plan_offset == 328);
+static_assert(routes.notify_offset == 368 && routes.elements == 397);
+static_assert(MakeDispatchRouteLayout(3, 10, 13, 3*10*8, 0, 16).head_offset == 80);
 constexpr auto large = MakeDispatchRouteLayout(512, 32, 16384, 512*32*512, 512*33, 8+8+512+1);
-static_assert(large.combine_plan_offset == 512*(512+2*32+2*16384));
+static_assert(large.combine_plan_offset == 512*(512+32+2*16384));
 static_assert(large.notify_offset == large.combine_plan_offset + 512*33);
 static_assert(large.elements == large.notify_offset + 8+8+512+1);
 constexpr auto empty = MakeDispatchRouteLayout(2, 8, 0, 0, 0, 8+8);
@@ -340,7 +341,7 @@ void asc_threadfence() {}
         + publish
         + r"""
 int main() {
-    for (uint32_t world : {2U,4U,8U,64U,128U,256U})
+    for (uint32_t world : {2U,4U,8U,64U,128U,256U,512U})
     for (uint32_t channels : {2U,6U,8U,20U,48U,64U}) {
         uint32_t rs=(world+7)/8*8, cs=(channels+7)/8*8;
         std::vector<int32_t> input(rs*channels, -999), out(world*channels+8,-123);
@@ -349,6 +350,10 @@ int main() {
             input[c*rs+r]=(r==0 ? 0 : (c*13+r*7)%9);
         for(threadIdx.x=0;threadIdx.x<128;++threadIdx.x)
             PrefixAndPublishChannelsVf(input.data(),out.data(),padded.data(),world,rs,channels,cs);
+        std::vector<int32_t> compact(out.size(), -123);
+        for(threadIdx.x=0;threadIdx.x<128;++threadIdx.x)
+            PrefixAndPublishChannelsVf(input.data(),compact.data(),nullptr,world,rs,channels,cs);
+        assert(compact == out);
         for(uint32_t r=0;r<world;++r) {
             int32_t expected=0;
             for(uint32_t c=0;c<cs;++c) {
@@ -422,6 +427,12 @@ constexpr uint32_t tile_budget(uint32_t world, uint32_t peers, uint32_t channels
     return ChannelMetadataTileBudget(platform::kKernelUbBytes, DispatchMetadataScratchOffset(peers,1,world,channels),
                                      peers, pingpong);
 }
+constexpr auto full = MakeChannelMetadataTile(512, 16, 8, 8, true);
+static_assert(WholeChannelFits(512, 16, 8, 8, true, full.bytes));
+static_assert(!WholeChannelFits(512, 16, 8, 8, true, full.bytes - 1));
+static_assert(!WholeChannelFits(511, 16, 8, 8, true, full.bytes));
+static_assert(SelectChannelMetadataTile(512, 16, 8, 8, true, full.bytes).tokens == 512);
+static_assert(!SelectChannelMetadataTile(512, 16, 8, 8, true, full.bytes - 1).tokens);
 static_assert(tile_budget(512,64,64,true) == 58768);
 static_assert(!ChannelMetadataTileBudget(1024,1025,64,true));
 static_assert(!ChannelMetadataTileBudget(1024,0,64,true));

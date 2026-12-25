@@ -324,6 +324,11 @@ def run_rank(rank, args):
     def check_payload_path():
         native = load_native_module()
         assert native.clos_sender_pipeline_version >= 5, "rebuild the Clos extension for whole-channel reporting"
+        if native.last_dispatch_channel_metadata():
+            assert native.dispatch_channel_metadata_version >= 7, "rebuild for compact receive prefixes"
+            tile = native.last_dispatch_channel_metadata_tile_tokens()
+            stride = (args.num_tokens + 8 * args.num_channels - 1) // (8 * args.num_channels) * 8
+            assert tile in (32, 64, 128, 256) or (tile == stride and tile > 0)
         assert bool(native.last_dispatch_launch()[6]) == (buffer.transport == "udma" and buffer.udma_schedule == "peer")
 
     success = False
@@ -348,7 +353,6 @@ def run_rank(rank, args):
         compact = buffer.transport == "udma" and buffer.udma_schedule == "peer"
         golden._assert_dispatch_sources(handle, ref, rank, recv.size(0), compact=compact)
         golden._assert_equal("send_head", layout[5], ref["send_head"])
-        golden._assert_equal("recv_channel_prefix", layout[2], ref["recv_channel_prefix"])
         if args.api == "v2":
             golden._assert_equal("layout snapshot", handle.topk_idx, idx_cpu)
             assert not idx.numel() or handle.topk_idx.data_ptr() != idx.data_ptr()

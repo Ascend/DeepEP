@@ -440,6 +440,7 @@ Payload 和 Top-K 保持各自的通道分工。Scale 合并适用于 Fresh、�
 本卡也跳过接收索引的写入。V2 展开时复用已保存的 Permute 映射。V2 直接向内部接口传递专家总数，
 无需为每次 Cached 调用分配专家计数占位张量。Buffer 容量仍需覆盖 Fresh。
 
+三份报告中的 `metadata_tile_tokens` 记录单次 Top-K 打包窗口的 Token 容量，按 8 行对齐。各 rank 不同时为 `mixed`，未打包或旧版未提供时留空。
 `measurement.json`、`summary.csv` 和 `dispatch_diagnostics.csv` 的 `metadata_group_size`
 表示 Top-K 合并的 Channel 数，单 worker 为 `8`，多 worker 或旧版逐通道路径为 `1`，
 未打包或旧报告未记录时留空。对 BF16/FP16 常规长度，报告按输入路由逐 rank 校验每次
@@ -454,6 +455,14 @@ Payload 和 Top-K 保持各自的通道分工。Scale 合并适用于 Fresh、�
 `packed_scale_wqes` 单独统计跨卡的打包 scale 请求，已包含在 `metadata_wqes` 内。报告根据路由对
 每个 token 的目标 rank 去重，排除本卡，按各 worker 的通道区间逐 rank 校验五次采样。
 旧版 FP8 结果保留原始计数，不推算缺失的 scale 指标。`metadata_flushes` 受队列切换和批次容量影响。
+
+Top-K 打包优先在 UB 中容纳整个 Channel，超出容量时沿用分块处理。跨 Channel 的发送分组保持不变。
+FP8 Scale 在同一物理 SQ 内批量提交，切换 SQ、达到 32 条或完成 Scale 阶段时提交剩余请求。
+观察 `metadata_flushes` 可比较提交次数，`packed_scale_wqes` 仍按实际请求计数。
+
+紧凑 Notify 只保留本地发送通道前缀，省去接收通道前缀的发布和收集。Reduce 从回传计划恢复本卡行偏移。
+EP 至少为 128 且路由 TopK 不超过 EP 的四分之一时，带权 Reduce 用 SIMT 并行筛选有效的 `send_head`，
+按 Rank 升序累加权重。Payload 累加顺序保持不变。
 
 两版带宽测试在计时结束后读取最后一次 Dispatch 的打包位置。`measurement.json` 和
 `summary.csv` 的 `metadata_pack_storage` 字段用 `shmem` 表示复用工作区尾部，

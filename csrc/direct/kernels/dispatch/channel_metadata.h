@@ -124,8 +124,17 @@ __aicore__ inline void LoadRemoteMetadataWindow(Resource& resource, Sender& send
     wg.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(td.notify_topk_weights));
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(event);
     AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(event);
+    // The entire plan belongs to this input window. No scalar plan read,
+    // MTE2-to-S wait or per-peer binary search is needed in this case.
+    const bool whole = tile.tokens >= stride;
     bool loaded = false;
     for (uint32_t p = 0; p < sender.Count(); ++p) {
+        if (whole) {
+            descriptors.SetValue(p * 4U, sender.Rank(p));
+            descriptors.SetValue(p * 4U + 1U, totals[p]);
+            descriptors.SetValue(p * 4U + 2U, packed_first[p]);
+            descriptors.SetValue(p * 4U + 3U, 0);
+        }
         const uint32_t left = totals[p] - consumed[p];
         const uint32_t n = left < plan_tokens ? left : plan_tokens;
         if (!n) continue;
@@ -143,11 +152,11 @@ __aicore__ inline void LoadRemoteMetadataWindow(Resource& resource, Sender& send
         cache_rows[p] = n;
         loaded = true;
     }
-    if (loaded) {
+    if (loaded && !whole) {
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(event);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(event);
     }
-    for (uint32_t p = 0; p < sender.Count(); ++p) {
+    for (uint32_t p = 0; !whole && p < sender.Count(); ++p) {
         descriptors.SetValue(p * 4U, sender.Rank(p));
         descriptors.SetValue(p * 4U + 2U, packed_first[p] + consumed[p]);
         if (consumed[p] == totals[p]) {
@@ -317,7 +326,9 @@ __aicore__ inline PlanMetadataWindow LoadPlanMetadataWindow(Resource& resource, 
     AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(event);
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(event);
     const uint32_t begin = uint32_t(tokens.GetValue(0));
-    uint32_t low = 1, high = candidates;
+    // A self plan contains a subset of one channel, already sorted by token.
+    const bool whole = tile.tokens * td.num_channels >= td.num_tokens;
+    uint32_t low = whole ? candidates : 1U, high = candidates;
     while (low < high) {
         const uint32_t middle = low + (high - low) / 2U;
         if (uint32_t(tokens.GetValue(middle)) - begin < tile.tokens)

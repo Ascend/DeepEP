@@ -111,7 +111,8 @@ DispatchRouteLayout MakeDispatchRouteLayout(int64_t ranks, int64_t channels, int
     DispatchRouteLayout layout{};
     layout.channel_prefix_offset = next(0, CheckedMulInt64(ranks, ranks, "rank prefix"));
     layout.recv_channel_prefix_offset = next(layout.channel_prefix_offset, prefix_elements);
-    layout.head_offset = next(layout.recv_channel_prefix_offset, prefix_elements);
+    // A dense return plan already contains the self channel starts.
+    layout.head_offset = next(layout.recv_channel_prefix_offset, combine_elements ? 0 : prefix_elements);
     layout.plan_offset = next(layout.head_offset, CheckedMulInt64(tokens, ranks, "send head"));
     layout.combine_plan_offset = next(layout.plan_offset, plan_elements);
     layout.notify_offset = next(layout.combine_plan_offset, combine_elements);
@@ -643,7 +644,8 @@ DispatchResult Dispatch(
     notify_workspace_bytes = static_cast<std::size_t>(reserved_notify_workspace_bytes);
 
     auto int_options = is_token_in_rank.options().dtype(torch::kInt32);
-    torch::Tensor rank_prefix_matrix, channel_prefix_matrix, recv_channel_prefix_matrix, send_head;
+    torch::Tensor rank_prefix_matrix, channel_prefix_matrix, send_head;
+    c10::optional<torch::Tensor> recv_channel_prefix_matrix;
     if (cached_mode) {
         rank_prefix_matrix = *cached_rank_prefix_matrix;
         channel_prefix_matrix = *cached_channel_prefix_matrix;
@@ -740,12 +742,20 @@ DispatchResult Dispatch(
         const uint32_t peer_capacity = ascend_deepep::udma::RankPeerCapacity(udma_launch.peers);
         const auto scratch_offset = ascend_deepep::udma::DispatchMetadataScratchOffset(peer_capacity, udma_launch.qps,
                                                                                        world_size, num_channels);
-        const auto budget = ascend_deepep::ChannelMetadataTileBudget(
-            ascend_deepep::platform::kKernelUbBytes, scratch_offset, peer_capacity, metadata_double_buffer);
+        const auto single_budget = ascend_deepep::ChannelMetadataTileBudget(ascend_deepep::platform::kKernelUbBytes,
+                                                                            scratch_offset, peer_capacity, false);
+        const bool whole_channel =
+            !requested_tile &&
+            ascend_deepep::WholeChannelFits(static_cast<uint32_t>(plan_stride), peer_capacity, num_topk,
+                                            sizeof(ascend_deepep::topk_idx_t), topk_weights.has_value(), single_budget);
+        const bool double_buffer = metadata_double_buffer && !whole_channel;
+        const auto budget = ascend_deepep::ChannelMetadataTileBudget(ascend_deepep::platform::kKernelUbBytes,
+                                                                     scratch_offset, peer_capacity, double_buffer);
+        if (whole_channel) requested_tile = static_cast<uint32_t>(plan_stride);
         const auto metadata_tile = ascend_deepep::SelectChannelMetadataTile(requested_tile, peer_capacity, num_topk,
                                                                             sizeof(ascend_deepep::topk_idx_t),
                                                                             topk_weights.has_value(), budget);
-        tiling.channel_metadata_double_buffer = metadata_double_buffer;
+        tiling.channel_metadata_double_buffer = double_buffer;
         TORCH_CHECK(metadata_tile.tokens, "requested channel metadata tile exceeds private sender UB");
         tiling.channel_metadata_tile_tokens = metadata_tile.tokens;
         LastDispatchChannelMetadataTileTokens() = metadata_tile.tokens;
@@ -779,7 +789,7 @@ DispatchResult Dispatch(
         {cached_mode ? nullptr : &route_storage, {fresh_udma ? routes.elements : notify_elements}, int_options},
         {fresh_mte ? &rank_prefix_matrix : nullptr, {world_size, world_size}, int_options},
         {fresh_mte ? &channel_prefix_matrix : nullptr, {world_size, num_channels}, int_options},
-        {fresh_udma ? nullptr : &recv_channel_prefix_matrix,
+        {fresh_udma ? nullptr : &recv_channel_prefix_matrix.emplace(),
          cached_mode ? at::IntArrayRef{0} : at::IntArrayRef{world_size, num_channels}, int_options},
         {fresh_udma || cached_weight_pack ? nullptr : &send_head,
          empty_head ? at::IntArrayRef{0} : at::IntArrayRef{num_tokens, world_size}, int_options},
@@ -801,7 +811,8 @@ DispatchResult Dispatch(
         };
         rank_prefix_matrix = matrix(0, world_size, world_size);
         channel_prefix_matrix = matrix(routes.channel_prefix_offset, world_size, num_channels);
-        recv_channel_prefix_matrix = matrix(routes.recv_channel_prefix_offset, world_size, num_channels);
+        if (!build_combine_plan)
+            recv_channel_prefix_matrix = matrix(routes.recv_channel_prefix_offset, world_size, num_channels);
         send_head = matrix(routes.head_offset, num_tokens, world_size);
         // Match empty([ranks, channels, 0]) strides on ranks with no local tokens.
         const auto pitch = std::max<int64_t>(plan_stride, 1);
@@ -871,8 +882,8 @@ DispatchResult Dispatch(
             tiling.v2_expert_prefix = reinterpret_cast<uint64_t>((*public_handle)[1].data_ptr());
         }
     }
-    // Both APIs retain this table with the fresh handle, outside SHMEM. Cached
-    // dispatch still needs the original, unmodified rank and channel prefixes.
+    // Both APIs retain this table with the fresh handle, outside SHMEM.
+    // Cached replay still needs rank prefixes and local send-channel ends.
     if (build_combine_plan) {
         auto plan = route_storage.narrow(0, routes.combine_plan_offset, combine_elements);
         tiling.combine_plan = reinterpret_cast<uint64_t>(plan.data_ptr());

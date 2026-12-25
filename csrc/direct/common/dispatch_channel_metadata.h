@@ -98,15 +98,24 @@ ASCEND_DEEPEP_METADATA_TILE_FN ChannelMetadataTile MakeChannelMetadataTile(uint3
     return {tokens, plans, plans + indices, plans + indices + weights};
 }
 
-// Zero means automatic: prefer 128 tokens, reducing the tile only for UB capacity.
-// Explicit choices fail on the host instead of silently changing an experiment.
+// A full channel drains before the next channel starts. It needs only one UB
+// slot. Its padded stride (a multiple of eight) aligns every plan and input.
+ASCEND_DEEPEP_METADATA_TILE_FN bool WholeChannelFits(uint32_t stride, uint32_t peers, uint32_t topk,
+                                                    uint32_t index_bytes, bool weighted, uint32_t budget)
+{
+    const uint32_t row_bytes = peers * 4U + topk * (index_bytes + (weighted ? 4U : 0U));
+    return stride && !(stride % 8U) && uint64_t(stride) * row_bytes <= budget;
+}
+
+// The host validates explicit overrides. The device also receives the exact
+// padded stride when a full channel fits. Otherwise retain the window policy.
 ASCEND_DEEPEP_METADATA_TILE_FN ChannelMetadataTile SelectChannelMetadataTile(uint32_t requested, uint32_t peer_capacity,
                                                                              uint32_t topk, uint32_t index_bytes,
                                                                              bool weighted, uint32_t ub_bytes)
 {
     if (!peer_capacity || peer_capacity > udma::kMaxRankPeers || !topk || topk > kChannelMetadataMaxTopk ||
         (index_bytes != 4 && index_bytes != 8) ||
-        (requested && requested != 32 && requested != 64 && requested != 128 && requested != 256))
+        (requested && !WholeChannelFits(requested, peer_capacity, topk, index_bytes, weighted, ub_bytes)))
         return {};
     uint32_t tokens = requested ? requested : 128;
     for (;;) {

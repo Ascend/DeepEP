@@ -854,8 +854,8 @@ def test_udma_combine_core_overrides_reach_native_and_preserve_handle():
         m._try_record_event = lambda *a: None
         m._use_stream_after_event = lambda *a: nullcontext()
         m._record_recv_outputs_on_current_stream = lambda *a: None
-        layout = tuple(object() for _ in range(6))
-        h = SimpleNamespace(num_sms=48, do_expand=False, _dispatch_layout=layout,
+        layout = (object(), object(), None, None, object(), object())
+        h = SimpleNamespace(num_sms=48, do_expand=False, num_recv_tokens=128, _dispatch_layout=layout,
                             num_max_tokens_per_rank=128, _combine_plan=object(), _route_topk=3)
         for opts, expected in [({}, (48,48)),
                 ({'combine_num_sms':8}, (8,48)),
@@ -866,7 +866,7 @@ def test_udma_combine_core_overrides_reach_native_and_preserve_handle():
             assert (calls[-1][8], calls[-1][-5]) == expected
             assert calls[-1][-3:] == (layout[1], h._combine_plan, 3)
             assert policies[-1] == expected[0]
-            assert calls[-1][6] is layout[2]
+            assert calls[-1][6] is layout[1]
             assert h.num_sms == 48 and h._dispatch_layout is layout
         for field in ('combine_num_sms', 'reduce_num_sms'):
             for value in (-2, 3, 66, True, 8.0):
@@ -2007,7 +2007,8 @@ def test_v1_split_combine_uses_original_private_plan_after_cached_dispatch():
             plan = combine_plan if args[2] is idx else None
             prefix = SimpleNamespace(size=lambda d: (8,32)[d])
             src = None if plan is not None or args[8] is not None else x
-            return x, None, None, received if args[3] is changed else None, [], object(), prefix, prefix, src, x, dispatch_plan, plan
+            recv_prefix = None if plan is not None else prefix
+            return x, None, None, received if args[3] is changed else None, [], object(), prefix, recv_prefix, src, x, dispatch_plan, plan
         def finish(_, refs, *, dispatch_consumers=()):
             events.extend(refs)
             recorded.extend(dispatch_consumers)
@@ -2023,7 +2024,7 @@ def test_v1_split_combine_uses_original_private_plan_after_cached_dispatch():
         layout = dict(num_tokens_per_rank=object(), num_tokens_per_expert=object(), is_token_in_rank=mask)
         h = v1.Buffer.dispatch(buf, x, topk_idx=idx, async_finish=True, **layout)[4]
         assert len(h) == 6 and h[4] is mask and h._combine_plan is combine_plan and h._route_topk == 3
-        assert h[3] is None and h.num_recv_tokens == 16
+        assert h[2:4] == (None, None) and h.num_recv_tokens == 16
         assert all(plan in recorded and plan in events for plan in (dispatch_plan, combine_plan))
         cached = v1.Buffer.dispatch(buf, x, handle=h)
         assert cached[4] is None
@@ -2033,7 +2034,7 @@ def test_v1_split_combine_uses_original_private_plan_after_cached_dispatch():
         for weights in (None, object()):
             v1.Buffer.combine(buf, cached[0], h, topk_weights=weights)
             assert calls[-1][1] is weights and calls[-1][-3:-1] == (combine_plan, 3)
-            assert calls[-1][4] is None
+            assert calls[-1][4] is None and calls[-1][6] is h[1]
             assert calls[-1][8] == calls[-1][-1] == 32
         # A mask alone has no proven fan-out bound. Legacy six-tuples have no private plan.
         for op in (v1.Buffer.dispatch, v1.Buffer.combine):

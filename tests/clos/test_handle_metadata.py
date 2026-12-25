@@ -89,7 +89,7 @@ def test_dispatch_releases_receive_indices_while_handle_lives(monkeypatch, expan
             assert receive_ref() is not None  # Protected until the consumer waits.
         event.current_stream_wait(release_handle=True)
     assert receive_ref() is None
-    assert handle._dispatch_layout[3] is None and handle.num_recv_tokens == x.size(0)
+    assert handle._dispatch_layout[2:4] == (None, None) and handle.num_recv_tokens == x.size(0)
     assert torch.equal(handle.topk_idx, topk)
     assert not hasattr(handle, "recv_src_metadata")
     assert not hasattr(handle, "dst_buffer_slot_idx")
@@ -108,18 +108,18 @@ def test_peer_dispatch_route_views(tokens, api):
         pass
 
     args = SimpleNamespace(ep_size=3, num_channels=10, num_tokens=tokens, experts_per_rank=5)
-    # Rank and channel prefixes end at int32 offsets 9, 46 and 78.
-    plan_start, combine_start = (120, 360) if tokens else (80, 80)
+    # Rank and send prefixes end at int32 offsets 9 and 46. No receive prefix.
+    plan_start, combine_start = (88, 328) if tokens else (48, 48)
     # The 38-element plan is rounded to 40. Notify counts occupy 8+8 elements.
     raw = combine_start + 40 + 8
     storage = torch.empty(raw + 8 + (8 + 5 if api == "v2" else 0), dtype=torch.int32)
     layout = (
         storage[:9].view(3, 3),
         storage[16:46].view(3, 10),
-        storage[48:78].view(3, 10),
+        None,
         None,
         torch.empty((tokens, 3), dtype=torch.bool),
-        storage[80 : 80 + 3 * tokens].view(tokens, 3),
+        storage[48 : 48 + 3 * tokens].view(tokens, 3),
     )
     handle = V1Handle(layout) if api == "v1" else SimpleNamespace(_dispatch_layout=layout)
     handle._dispatch_plan = storage[plan_start:combine_start].view(3, 10, 8 if tokens else 0)
@@ -180,6 +180,7 @@ def test_compact_source_contract_and_indexed_fallback(rows):
         "recv_src_idx": torch.tensor([1, 3], dtype=torch.int32),
         "rank_prefix": torch.tensor([[1, 1], [2, 3]], dtype=torch.int32),
         "local_channel_prefix": torch.tensor([[1, 1], [0, 1]], dtype=torch.int32),
+        "recv_channel_prefix": torch.tensor([[0, 1], [0, 0]], dtype=torch.int32),
     }
     # On rank 0 all transmit bases are zero. Receive starts include the preceding peer.
     plan = torch.tensor([0] * 8 + [0, 1, 1, 1], dtype=torch.int32)
@@ -189,12 +190,18 @@ def test_compact_source_contract_and_indexed_fallback(rows):
     with pytest.raises(AssertionError, match="combine RX starts"):
         _assert_dispatch_sources(h, ref, 0, rows, compact=True)
     plan[10] -= 1
-    with pytest.raises(AssertionError, match="missing indexed"):
-        _assert_dispatch_sources(h, ref, 0, rows, compact=False)
     h._dispatch_layout[3] = torch.tensor([1, 3] + [-1] * (rows - 2), dtype=torch.int32)
     with pytest.raises(AssertionError, match="without recv_src_idx"):
         _assert_dispatch_sources(h, ref, 0, rows, compact=True)
-    _assert_dispatch_sources(h, ref, 0, rows, compact=True, legacy=True)
+    h._dispatch_layout[2] = ref["recv_channel_prefix"].clone()
+    with pytest.raises(AssertionError, match="omit the receive prefix"):
+        _assert_dispatch_sources(h, ref, 0, rows, compact=True)
+    _assert_dispatch_sources(h, ref, 0, rows, compact=True, metadata_version=5)
+    source, h._dispatch_layout[3] = h._dispatch_layout[3], None
+    _assert_dispatch_sources(h, ref, 0, rows, compact=True, metadata_version=6)
+    with pytest.raises(AssertionError, match="missing indexed"):
+        _assert_dispatch_sources(h, ref, 0, rows, compact=False)
+    h._dispatch_layout[3] = source
     _assert_dispatch_sources(h, ref, 0, rows, compact=False)
     h._dispatch_layout[3][0] = 2
     with pytest.raises(AssertionError, match="src_idx"):

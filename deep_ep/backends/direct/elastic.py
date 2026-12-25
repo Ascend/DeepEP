@@ -1404,7 +1404,8 @@ class ElasticBuffer(BufferLifecycle):
                 bias_1,
                 recv_src_idx,
                 rank_prefix_matrix,
-                recv_channel_prefix_matrix,
+                # Compact Combine derives self offsets from the return plan.
+                send_channel_prefix_matrix if recv_channel_prefix_matrix is None else recv_channel_prefix_matrix,
                 send_head,
                 config.num_aiv,
                 config.num_max_nvl_chunked_send_tokens,

@@ -93,8 +93,8 @@ public:
                       int64_t udma_wqes_per_visit = 8, const std::vector<int64_t>& launch_plan = {});
 
     std::tuple<torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>,
-               std::vector<int64_t>, torch::Tensor, torch::Tensor, torch::Tensor, c10::optional<torch::Tensor>,
-               torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>>
+               std::vector<int64_t>, torch::Tensor, torch::Tensor, c10::optional<torch::Tensor>,
+               c10::optional<torch::Tensor>, torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>>
     IntranodeDispatchWithPlan(
         torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<torch::Tensor> topk_idx,
         c10::optional<torch::Tensor> topk_weights, c10::optional<torch::Tensor> num_tokens_per_rank,

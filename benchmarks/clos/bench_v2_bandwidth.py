@@ -409,9 +409,9 @@ def parse_profile_collective(dist, error_path, *args, **kwargs):
 def check_fresh_sources(golden, handle, ref, rank, rows):
     from deep_ep.backends.direct._native import load_native_module
 
-    # A single checkout can validate older wheels that still return the source tensor.
-    legacy = getattr(load_native_module(), "dispatch_channel_metadata_version", 0) < 6
-    golden._assert_dispatch_sources(handle, ref, rank, rows, compact=True, legacy=legacy)
+    # v6 omitted source indices. v7 also omits the receive channel starts.
+    version = getattr(load_native_module(), "dispatch_channel_metadata_version", 0)
+    golden._assert_dispatch_sources(handle, ref, rank, rows, compact=True, metadata_version=version)
 
 
 @dispatch_diagnostics.device_timing(False)
@@ -502,6 +502,7 @@ def measure_operators(
         channel_metadata = False
         metadata_pack_storage = None
         metadata_group_size = None
+        metadata_tile_tokens = None
         packed_scale_workers = None
         sends_topk_idx = op in ("dispatch", "cached-dispatch-weighted")
         if op in dispatch_diagnostics.OPS:
@@ -528,6 +529,9 @@ def measure_operators(
                 # Zero denotes per-row fallback. Older wheels didn't report scale packing.
                 packed_scale_workers = launch[2] if options & (1 << 4) else 0
             if channel_metadata:
+                read_tile = getattr(native, "last_dispatch_channel_metadata_tile_tokens", None)
+                if read_tile is not None:
+                    metadata_tile_tokens = int(read_tile())
                 # The worker count is per peer, independent of the payload schedule and AIV count.
                 grouped = (
                     launch is not None
@@ -547,6 +551,7 @@ def measure_operators(
             channel_metadata=channel_metadata,
             metadata_pack_storage=metadata_pack_storage,
             metadata_group_size=metadata_group_size,
+            metadata_tile_tokens=metadata_tile_tokens,
             packed_scale_workers=packed_scale_workers,
             caller_us=caller,
             bytes=byte_ledger(
@@ -748,7 +753,6 @@ def worker(args):
                 ),
                 ("local prefix", handle._dispatch_layout[1], ref["local_channel_prefix"]),
                 ("send_head", handle._dispatch_layout[5], ref["send_head"]),
-                ("recv prefix", handle._dispatch_layout[2], ref["recv_channel_prefix"]),
             ]:
                 golden._assert_equal(name, value, wanted)
             expected_rows = sum(counts["rows"][p][rank] for p in range(args.ep_size))
@@ -1240,7 +1244,8 @@ def report(root):
             if row.get("metric") in ("metadata_wqes", "metadata_flushes"):
                 print(
                     f"{row['case']} / {row['op']} / {row['metric']} mean_per_rank={row['mean_per_rank_sum']:.1f} "
-                    f"metadata_group_size={row['metadata_group_size']} sends_topk_idx={row['sends_topk_idx']}"
+                    f"metadata_group_size={row['metadata_group_size']} metadata_tile_tokens={row['metadata_tile_tokens']} "
+                    f"sends_topk_idx={row['sends_topk_idx']}"
                 )
             if row.get("metric") in (
                 "begin_us",

@@ -439,13 +439,13 @@ BufferRuntime::IntranodeDispatch(torch::Tensor x, c10::optional<torch::Tensor> x
         kernel_trace_.get());
     symmetric_workspace_active_ = true;
     return {std::get<0>(result),         std::get<1>(result), std::get<2>(result), std::get<3>(result),
-            std::get<4>(result),         std::get<5>(result), std::get<6>(result), std::get<7>(result),
+            std::get<4>(result),         std::get<5>(result), std::get<6>(result), std::get<7>(result).value(),
             std::get<8>(result).value(), std::get<9>(result)};
 }
 
 std::tuple<torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>,
-           std::vector<int64_t>, torch::Tensor, torch::Tensor, torch::Tensor, c10::optional<torch::Tensor>,
-           torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>>
+           std::vector<int64_t>, torch::Tensor, torch::Tensor, c10::optional<torch::Tensor>,
+           c10::optional<torch::Tensor>, torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>>
 BufferRuntime::IntranodeDispatchWithPlan(
     torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<torch::Tensor> topk_idx,
     c10::optional<torch::Tensor> topk_weights, c10::optional<torch::Tensor> num_tokens_per_rank,

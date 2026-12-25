@@ -102,6 +102,7 @@ def test_packed_scale_wqes_per_sample(bench, tmp_path, workers, scales):
     ops = {
         op: dict(
             metadata_group_size=None if op == "cached-dispatch" else group,
+            metadata_tile_tokens=None if op == "cached-dispatch" else 512,
             packed_scale_workers=workers,
             sends_src_idx=False,
             sends_topk_idx=op == "dispatch",
@@ -116,6 +117,7 @@ def test_packed_scale_wqes_per_sample(bench, tmp_path, workers, scales):
 
     rows = summarize()
     assert {r["packed_scale_workers"] for r in rows} == {workers}
+    assert all(r["metadata_tile_tokens"] == ops[r["op"]]["metadata_tile_tokens"] for r in rows)
     assert all(r["sends_topk_idx"] == (r["op"] == "dispatch") for r in rows)
     totals = {(r["op"], r["metric"]): r["mean_per_rank_sum"] for r in rows}
     for op in diag.OPS:

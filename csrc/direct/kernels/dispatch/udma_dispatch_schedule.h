@@ -391,6 +391,8 @@ __aicore__ inline void DispatchRemoteImpl(
         DispatchPeerScales(sender, prefixes, td, core, reinterpret_cast<const __gm__ uint32_t*>(scales),
             reinterpret_cast<__gm__ uint32_t*>(td.packed_peer_scales), reinterpret_cast<const __gm__ int32_t*>(plan),
             reinterpret_cast<const __gm__ int32_t*>(channel_prefix), plan_stride);
+        // Drain even for unweighted cached dispatch, which has no TopK stage.
+        sender.FlushMetadata();
     }
     if (td.channel_metadata) {
         // Start payload transfer before preparing metadata. Every peer/channel

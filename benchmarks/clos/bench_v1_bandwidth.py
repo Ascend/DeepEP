@@ -240,7 +240,6 @@ def worker(args):
                 for name, value, wanted in [
                     ("rank prefix", dispatched[4][0], ref["rank_prefix"]),
                     ("local prefix", dispatched[4][1], ref["local_channel_prefix"]),
-                    ("recv prefix", dispatched[4][2], ref["recv_channel_prefix"]),
                     ("send_head", dispatched[4][5], ref["send_head"]),
                 ]:
                     golden._assert_equal(name, value, wanted)

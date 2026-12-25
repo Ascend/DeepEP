@@ -142,6 +142,7 @@ template<class T> struct LocalTensor {
     const T* values;
     constexpr T GetValue(uint32_t i) const { return values[i]; }
 };
+template<class T> using GlobalTensor = LocalTensor<T>;
 }
 
 // Replay each warp twice. The first pass records broadcasts and ballot
@@ -151,7 +152,7 @@ struct Warp {
     struct { uint32_t x; } threadIdx{};
     uint32_t step = 0, vote = 0;
     // EP512 / 8 AIV / 4 warps, with 10 up-shuffles and a broadcast per peer.
-    uint32_t values[16 * 11][32]{}, masks[3]{};
+    uint32_t values[16 * 11][32]{}, masks[16]{};
     constexpr void start(uint32_t thread) { threadIdx.x = thread; step = vote = 0; }
     constexpr uint32_t asc_shfl(uint32_t v, uint32_t src, uint32_t width) {
         auto& lanes = values[step++];
@@ -164,15 +165,17 @@ struct Warp {
     }
     constexpr uint32_t asc_ballot(bool yes) {
         auto& mask = masks[vote++];
-        if (yes) mask |= 1U << threadIdx.x;
+        if (yes) mask |= 1U << (threadIdx.x % 32);
         return mask;
     }
 """
         + extract("kernels/common/v2_handle.h", "BuildCombinePlan")
         + extract("kernels/common/v2_handle.h", "DispatchHandleCountsVf")
         + extract("kernels/combine/udma_combine_sender.h", "BuildCombineWqesCoalesced")
+        + extract("kernels/combine/combine_udma.cpp", "GatherWeightContributorsVf")
         + "};\n"
         + extract("kernels/combine/combine_udma.cpp", "DenseReturnSlot")
+        + extract("kernels/combine/combine_udma.cpp", "CombineLocalInputRow")
         + r"""
 constexpr void plan_core(const int32_t* rp, const int32_t* counts, const int32_t* ends, int32_t* plan,
                          unsigned rank, unsigned p, unsigned stride, unsigned n, unsigned core, unsigned cores,
@@ -237,7 +240,11 @@ constexpr bool verify(unsigned rank) {
     ascend_deepep::CombineTilingData td{};
     td.num_tokens = T;
     td.num_channels = N;
+    td.rank = rank;
     td.token_capacity = T + 2;
+    AscendC::GlobalTensor<int32_t> absent{nullptr};
+    unsigned self_rows = 0;
+    const unsigned self_base = rank ? rp[(rank-1)*P+rank] : 0;
     // Reduce only needs the absolute starts, irrespective of the WQE limit.
     AscendC::LocalTensor<int32_t> starts{plan + stride};
     unsigned slot = 0;
@@ -248,6 +255,8 @@ constexpr bool verify(unsigned rank) {
             unsigned ordinal = 0;
             for (unsigned t = c*width; t < T && t < (c+1)*width; ++t) {
                 if (!hit(rank, t, d, P)) continue;
+                if (d == rank && CombineLocalInputRow<true>(td, absent, starts, self_base,
+                    starts.GetValue(rank*N), t, ordinal) != self_base + self_rows++) return false;
                 if (DenseReturnSlot(td, starts, d, t, ordinal++) != slot++) return false;
             }
         }
@@ -300,6 +309,35 @@ static_assert(last_owner<512, 64>());
 static_assert(last_owner<256, 16, 16, true>());
 static_assert(last_owner<512, 8, 8, true>());
 static_assert(last_owner<512, 32, 32, true>());
+
+// Replay a partial tile. Pre-fill ballots so all lanes take the same
+// empty-warp shortcut even on the first pass, before lane 31 broadcasts.
+template<unsigned P>
+constexpr bool check_weights(unsigned rows, unsigned row, bool empty) {
+    int32_t heads[8*P]{}, pairs[16*P]{};
+    Warp warp{};
+    for (unsigned i=0; i<P; ++i) {
+        const bool valid = !empty && (i==0 || i==31 || i==32 || i==73 || i==P-1);
+        heads[row*P+i] = valid ? int32_t(i*3) : -1;
+        if (valid) warp.masks[i/32] |= 1U << (i%32);
+    }
+    for (unsigned pass=0; pass<2; ++pass)
+        for (unsigned lane=0; lane<32; ++lane) {
+            warp.start(row*32+lane);
+            warp.GatherWeightContributorsVf(heads, pairs, P, rows);
+        }
+    unsigned cursor = row*P*2;
+    if (row >= rows) return pairs[cursor] == 0;
+    for (unsigned i=0; i<P; ++i) {
+        if (heads[row*P+i] < 0) continue;
+        if (pairs[cursor++] != int32_t(i) || pairs[cursor++] != heads[row*P+i]) return false;
+    }
+    return pairs[cursor] == -1;
+}
+static_assert(check_weights<128>(1, 0, true));
+static_assert(check_weights<256>(5, 4, false));
+static_assert(check_weights<512>(8, 7, false));
+static_assert(check_weights<512>(7, 7, false));
 
 // One batch mixes two peers and starts partway through the first peer's
 // interval. The second segment starts beyond the original token capacity.

@@ -50,7 +50,7 @@ def _route_version(indices):
 
 
 class _V1Handle(tuple):
-    """Six-slot handle. Compact routes keep the receive row count and leave slot 3 empty."""
+    """Six-slot handle. Compact routes retain the row count and leave slots 2 and 3 empty."""
 
     def __new__(
         cls,
@@ -947,8 +947,8 @@ class Buffer(BufferLifecycle):
             raise ValueError("V1 handle belongs to a different Buffer")
         (
             rank_prefix_matrix,
-            _send_channel_prefix_matrix,
-            channel_prefix_matrix,
+            send_channel_prefix_matrix,
+            recv_channel_prefix_matrix,
             src_idx,
             _is_recv_token_in_rank,
             send_head,
@@ -987,7 +987,8 @@ class Buffer(BufferLifecycle):
                 bias_1,
                 src_idx,
                 rank_prefix_matrix,
-                channel_prefix_matrix,
+                # Compact Combine only needs the original channel count here.
+                send_channel_prefix_matrix if recv_channel_prefix_matrix is None else recv_channel_prefix_matrix,
                 send_head,
                 comm_aiv,
                 nvl_send,
@@ -1412,7 +1413,7 @@ def _validate_permute_counts(counts: List[int], expert_alignment: int) -> List[i
 def _unpack_v1_handle(handle: Tuple[Any, ...]) -> Tuple[Any, Any, Any, Any, Any, Any]:
     if not isinstance(handle, (tuple, list)) or len(handle) != 6:
         raise TypeError("handle must be the 6-item tuple returned by dispatch")
-    if handle[3] is None and (not isinstance(handle, _V1Handle) or handle._combine_plan is None):
+    if (handle[2] is None or handle[3] is None) and (not isinstance(handle, _V1Handle) or handle._combine_plan is None):
         raise ValueError("compact dispatch requires the original V1 handle with its Combine plan")
     return tuple(handle)  # type: ignore[return-value]
 

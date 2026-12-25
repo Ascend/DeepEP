@@ -70,8 +70,9 @@ void LaunchDispatchLayoutKernel(torch::Tensor topk_idx, torch::Tensor num_tokens
 
 void LaunchNotifyDispatchKernel(torch::Tensor num_tokens_per_rank, torch::Tensor num_tokens_per_expert,
                                 torch::Tensor is_token_in_rank, torch::Tensor rank_prefix_matrix,
-                                torch::Tensor channel_prefix_matrix, torch::Tensor recv_channel_prefix_matrix,
-                                torch::Tensor num_recv_tokens, torch::Tensor num_recv_tokens_per_expert,
+                                torch::Tensor channel_prefix_matrix,
+                                c10::optional<torch::Tensor> recv_channel_prefix_matrix, torch::Tensor num_recv_tokens,
+                                torch::Tensor num_recv_tokens_per_expert,
                                 const c10::optional<torch::Tensor>& dispatch_plan, torch::Tensor send_head,
                                 const ascend_deepep::DispatchTilingData& tiling, void* symmetric_buffer,
                                 uint64_t ffts_addr, ascend_deepep::trace::KernelTrace* trace_sink)
@@ -83,7 +84,7 @@ void LaunchNotifyDispatchKernel(torch::Tensor num_tokens_per_rank, torch::Tensor
         notify_dispatch_plan_kernel_do(
             td.block_dim, stream, BytePtr(num_tokens_per_rank.data_ptr()), BytePtr(num_tokens_per_expert.data_ptr()),
             BytePtr(is_token_in_rank.data_ptr()), BytePtr(symmetric_buffer), BytePtr(rank_prefix_matrix.data_ptr()),
-            BytePtr(channel_prefix_matrix.data_ptr()), BytePtr(recv_channel_prefix_matrix.data_ptr()),
+            BytePtr(channel_prefix_matrix.data_ptr()), OptionalTensorPtr(recv_channel_prefix_matrix),
             BytePtr(num_recv_tokens.data_ptr()), BytePtr(num_recv_tokens_per_expert.data_ptr()),
             OptionalTensorPtr(dispatch_plan), BytePtr(send_head.data_ptr()), reinterpret_cast<uint8_t*>(&td),
             ffts_addr);
@@ -114,7 +115,7 @@ void LaunchDispatchKernel(
     torch::Tensor is_token_in_rank, const c10::optional<torch::Tensor>& num_tokens_per_expert, torch::Tensor recv_x,
     const c10::optional<torch::Tensor>& recv_x_scales, const c10::optional<torch::Tensor>& recv_topk_idx,
     const c10::optional<torch::Tensor>& recv_topk_weights, torch::Tensor rank_prefix_matrix,
-    torch::Tensor channel_prefix_matrix, torch::Tensor recv_channel_prefix_matrix,
+    torch::Tensor channel_prefix_matrix, c10::optional<torch::Tensor> recv_channel_prefix_matrix,
     const c10::optional<torch::Tensor>& recv_src_idx, torch::Tensor send_head,
     const c10::optional<torch::Tensor>& dispatch_plan, const ascend_deepep::DispatchTilingData& tiling,
     void* symmetric_buffer, uint64_t ffts_addr, bool use_udma, ascend_deepep::trace::KernelTrace* trace_sink)
@@ -133,7 +134,7 @@ void LaunchDispatchKernel(
                     OptionalTensorPtr(num_tokens_per_expert), BytePtr(symmetric_buffer), BytePtr(recv_x.data_ptr()),
                     OptionalTensorPtr(recv_x_scales), OptionalTensorPtr(recv_topk_idx),
                     OptionalTensorPtr(recv_topk_weights), BytePtr(rank_prefix_matrix.data_ptr()),
-                    BytePtr(channel_prefix_matrix.data_ptr()), BytePtr(recv_channel_prefix_matrix.data_ptr()),
+                    BytePtr(channel_prefix_matrix.data_ptr()), OptionalTensorPtr(recv_channel_prefix_matrix),
                     OptionalTensorPtr(recv_src_idx), BytePtr(send_head.data_ptr()), OptionalTensorPtr(dispatch_plan),
                     reinterpret_cast<uint8_t*>(&td), ffts_addr);
             },
@@ -145,7 +146,7 @@ void LaunchDispatchKernel(
             BytePtr(is_token_in_rank.data_ptr()), OptionalTensorPtr(num_tokens_per_expert), BytePtr(symmetric_buffer),
             BytePtr(recv_x.data_ptr()), OptionalTensorPtr(recv_x_scales), OptionalTensorPtr(recv_topk_idx),
             OptionalTensorPtr(recv_topk_weights), BytePtr(rank_prefix_matrix.data_ptr()),
-            BytePtr(channel_prefix_matrix.data_ptr()), BytePtr(recv_channel_prefix_matrix.data_ptr()),
+            BytePtr(channel_prefix_matrix.data_ptr()), OptionalTensorPtr(recv_channel_prefix_matrix),
             OptionalTensorPtr(recv_src_idx), BytePtr(send_head.data_ptr()),
             reinterpret_cast<uint8_t*>(const_cast<ascend_deepep::DispatchTilingData*>(&tiling)), ffts_addr);
     }

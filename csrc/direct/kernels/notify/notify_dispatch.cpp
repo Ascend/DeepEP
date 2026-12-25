@@ -253,7 +253,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             asc_vf_call<ascend_deepep::PrefixAndPublishChannelsVf>(
                 dim3(128), reinterpret_cast<__ubuf__ int32_t*>(temporary_ub.GetPhyAddr()),
-                reinterpret_cast<__gm__ int32_t*>(channel_prefix_matrix), shmem_base + published_channel_prefix_offset,
+                reinterpret_cast<__gm__ int32_t*>(channel_prefix_matrix),
+                recv_channel_prefix_matrix ? shmem_base + published_channel_prefix_offset : nullptr,
                 static_cast<uint32_t>(world_size), static_cast<uint32_t>(rank_stride),
                 static_cast<uint32_t>(num_channels), static_cast<uint32_t>(channel_stride));
             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
@@ -299,10 +300,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         AscendC::DataCopyExtParams channel_output_store_params(
             1, static_cast<uint32_t>(num_channels * kNotifyInt32Bytes), 0, 0, 0);
         AscendC::DataCopyPad(channel_prefix_gm[dst_rank * num_channels], accumulator_ub, channel_output_store_params);
-        AscendC::DataCopyExtParams published_channel_store_params(
-            1, static_cast<uint32_t>(channel_stride * kNotifyInt32Bytes), 0, 0, 0);
-        AscendC::DataCopyPad(
-            published_channel_prefix_gm[dst_rank * channel_stride], accumulator_ub, published_channel_store_params);
+        if (recv_channel_prefix_matrix) {
+            AscendC::DataCopyExtParams published_channel_store_params(
+                1, static_cast<uint32_t>(channel_stride * kNotifyInt32Bytes), 0, 0, 0);
+            AscendC::DataCopyPad(
+                published_channel_prefix_gm[dst_rank * channel_stride], accumulator_ub, published_channel_store_params);
+        }
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
     }
@@ -645,13 +648,15 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
     }
-    // Published channel rows were made visible by the earlier cross-rank
-    // collective. The local SyncAll above also releases both scratch buffers.
-    ascend_deepep::GatherRecvChannelPrefixes(
-        symmetric_buffer + tiling.notify_workspace_offset,
-        recv_channel_prefix_matrix, published_channel_prefix_offset,
-        rank, world_size, num_channels, channel_stride, core_idx, core_num,
-        temporary_ub, accumulator_ub);
+    // Only indexed routes consume other ranks' channel splits. The shared
+    // rank/expert publication and all collectives above still run on every AIV.
+    if (recv_channel_prefix_matrix) {
+        ascend_deepep::GatherRecvChannelPrefixes(
+            symmetric_buffer + tiling.notify_workspace_offset,
+            recv_channel_prefix_matrix, published_channel_prefix_offset,
+            rank, world_size, num_channels, channel_stride, core_idx, core_num,
+            temporary_ub, accumulator_ub);
+    }
 
     if (core_idx == 0) {
         accumulator_ub.SetValue(0, rank_prefix_gm.GetValue((world_size - 1) * world_size + rank));
