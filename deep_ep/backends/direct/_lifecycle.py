@@ -72,6 +72,15 @@ class BufferLifecycle:
             raise RuntimeError("construct the Buffer with enable_fast_recovery=True")
         return self._recovery
 
+    def _retain_failed_event(self, owners, *, wait_event=None):
+        # Pin resources until a fenced resume commits or the old instance is released.
+        # Only a failed wait on an already recorded event can use the progress vote.
+        if self.enable_fast_recovery:
+            self._recovery.wait_failed = wait_event is not None
+            if wait_event is not None:
+                owners = (wait_event, *owners)
+        self._failed_event_tensors = owners
+
     @exclusive
     def _abort_for_recovery(self) -> None:
         self._require_recovery().stop(self)

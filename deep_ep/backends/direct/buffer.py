@@ -392,7 +392,9 @@ class Buffer(BufferLifecycle):
 
     def is_available(self) -> bool:
         """Report local availability. A frozen Buffer stays unavailable until resume succeeds."""
-        if self._destroyed or (self.enable_fast_recovery and self._recovery.frozen):
+        if self._destroyed or (
+            self.enable_fast_recovery and (self._recovery.frozen or self._failed_event_tensors is not None)
+        ):
             return False
         return bool(self._native.is_initialized())
 
@@ -511,18 +513,14 @@ class Buffer(BufferLifecycle):
         return self._communication_stream
 
     def _finish_comm_event(self, async_finish: bool, extra_tensors: Tuple[Any, ...]) -> EventOverlap:
+        event = None
         try:
             event = _try_record_event(self._communication_stream)
             if async_finish:
                 return EventOverlap._from_resources(event, _compact_extra_tensors(extra_tensors))
             event.current_stream_wait()
         except Exception:
-            # Native work has already been submitted. Do not reuse this Buffer
-            # or let its outputs/SHMEM be reclaimed without a successful drain.
-            # Explicit destroy() waits on the communication stream before
-            # releasing these references. No synchronization is added here,
-            # including when event recording fails during graph capture.
-            self._failed_event_tensors = _compact_extra_tensors(extra_tensors)
+            self._retain_failed_event(_compact_extra_tensors(extra_tensors), wait_event=None if async_finish else event)
             raise
         return EventOverlap()
 
@@ -1145,6 +1143,8 @@ class Buffer(BufferLifecycle):
         if self._destroyed:
             raise RuntimeError("Buffer has been destroyed")
         if self._failed_event_tensors is not None:
+            if self.enable_fast_recovery:
+                raise RuntimeError("Buffer has a failed completion event; coordinate recovery before reuse")
             raise RuntimeError("Buffer has a failed completion event; call destroy() before replacing it")
         if getattr(self, "_recovery", None) and self._recovery.frozen:
             raise NotifyWaitAborted("Buffer is frozen for recovery")

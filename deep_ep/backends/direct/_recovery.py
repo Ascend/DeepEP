@@ -176,6 +176,7 @@ class Recovery:
         self.round = 0
         self.frozen = False
         self.refused = False
+        self.wait_failed = False
         # Shared random incarnation, including for explicit bootstrap endpoints.
         nonce = secrets.randbits(62) + 1 if buffer.rank == 0 else None
         self.generation = _bootstrap_all_gather(buffer.group, None, buffer.num_ranks, nonce)[0]
@@ -248,7 +249,7 @@ class Recovery:
         vote = torch.full((len(_VOTE_FIELDS),), -1, dtype=torch.int64, device="cpu")
         slot = getattr(buffer, "_slot", None)
         idle = slot is None or slot.state.value == "free"
-        if eligible and idle and getattr(buffer, "_failed_event_tensors", None) is None:
+        if eligible and idle and (buffer._failed_event_tensors is None or self.wait_failed):
             try:
                 vote = torch.tensor(self._prepare_vote(buffer), dtype=torch.int64, device="cpu")
             except Exception:
@@ -261,6 +262,8 @@ class Recovery:
         else:
             buffer._native._commit_resume()
             buffer._handle_token = object()
+            buffer._failed_event_tensors = None
+            self.wait_failed = False
             buffer._host_wait_aborted = False
             self.frozen = self.refused = False
         # Only V2 uses zero for an unresolved capacity. V1's property is read-only.

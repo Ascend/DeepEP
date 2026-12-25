@@ -591,7 +591,7 @@ class ElasticBuffer(BufferLifecycle):
                     barrier_complete = EventHandle(stream)
                 except Exception:
                     if self.enable_fast_recovery:
-                        self._failed_event_tensors = ()
+                        self._retain_failed_event(())
                     raise
         if with_cpu_sync:
             _synchronize_npu_device()
@@ -1470,7 +1470,7 @@ class ElasticBuffer(BufferLifecycle):
             event.current_stream_wait()
         except Exception:
             if self.enable_fast_recovery:
-                self._failed_event_tensors = (event, *owners)
+                self._retain_failed_event(owners, wait_event=event)
             raise
 
     def _finish_comm_event(
@@ -1482,6 +1482,7 @@ class ElasticBuffer(BufferLifecycle):
         producer_tensors: Optional[Tuple[Any, ...]] = None,
         consumer_streams: Optional[Tuple[Any, ...]] = None,
     ) -> EventOverlap:
+        event = None
         try:
             event = _try_record_event(self._communication_stream)
             if async_with_compute_stream:
@@ -1494,9 +1495,8 @@ class ElasticBuffer(BufferLifecycle):
                 )
             event.current_stream_wait()
         except Exception:
-            # Completion counters cannot establish stream ordering after an event failure.
             if self.enable_fast_recovery:
-                self._failed_event_tensors = extra_tensors
+                self._retain_failed_event(extra_tensors, wait_event=None if async_with_compute_stream else event)
             raise
         return EventOverlap()
 
@@ -1512,7 +1512,7 @@ class ElasticBuffer(BufferLifecycle):
         if self._destroyed or self._native is None:
             raise RuntimeError("ElasticBuffer has been destroyed")
         if self._failed_event_tensors is not None:
-            raise RuntimeError("ElasticBuffer has a failed completion event; isolate it before abort_local()")
+            raise RuntimeError("ElasticBuffer has a failed completion event; coordinate recovery before reuse")
         if getattr(self, "_recovery", None) and self._recovery.frozen:
             raise NotifyWaitAborted("Buffer is frozen for recovery")
         if not allow_aborted and getattr(self, "_host_wait_aborted", False):

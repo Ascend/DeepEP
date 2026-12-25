@@ -239,22 +239,22 @@ def test_control_group(monkeypatch):
         _resolve_control_group(buf, control)
 
 
-@pytest.mark.parametrize("error", ["missing_stop", "freeze", "record", "wait", "stale", "prepare", "lost_vote"])
+@pytest.mark.parametrize("error", ["missing_stop", "freeze", "record", "async_setup", "stale", "prepare", "lost_vote"])
 def test_refusal_stays_frozen(make_buffer, monkeypatch, error):
     import torch.distributed as dist
 
     buf = make_buffer(enable_fast_recovery=True)
     native = buf._native
-    if error in ("record", "wait"):
+    if error in ("record", "async_setup"):
         from deep_ep.backends.direct import buffer, elastic
 
         backend = buffer if isinstance(buf, buffer.Buffer) else elastic
-        record, owner = Mock(), object()
-        target = record if error == "record" else record.return_value.current_stream_wait
-        target.side_effect = RuntimeError("event failure")
-        monkeypatch.setattr(backend, "_try_record_event", record)
+        owner = object()
+        fail = Mock(side_effect=RuntimeError("event failure"))
+        monkeypatch.setattr(backend, "_try_record_event", fail if error == "record" else Mock())
+        monkeypatch.setattr(backend.EventOverlap, "_from_resources", fail)
         with pytest.raises(RuntimeError, match="event failure"):
-            buf._finish_comm_event(False, (owner,))
+            buf._finish_comm_event(error == "async_setup", (owner,))
         assert buf._failed_event_tensors == (owner,)
         with pytest.raises(RuntimeError, match="failed completion event"):
             buf.get_comm_stream()
@@ -316,6 +316,47 @@ def _collect_votes(monkeypatch, buf, *, change=None, on_stage=None, peer_capacit
     return votes
 
 
+@pytest.mark.parametrize("gap", [False, True])
+@pytest.mark.parametrize("fail_cleanup", [False, True])
+def test_wait_failure_uses_progress_vote(make_buffer, monkeypatch, gap, fail_cleanup):
+    from deep_ep.backends.direct import buffer, elastic
+
+    buf = make_buffer(enable_fast_recovery=True)
+    backend = buffer if isinstance(buf, buffer.Buffer) else elastic
+    old, event, owner = buf._native, Mock(), object()
+    monkeypatch.setattr(backend, "_try_record_event", lambda _: event)
+    event.current_stream_wait.side_effect = RuntimeError("wait failed")
+    with pytest.raises(RuntimeError, match="wait failed"):
+        buf._finish_comm_event(False, (owner,))
+    with pytest.raises(RuntimeError, match="failed completion event"):
+        buf.get_comm_stream()
+    if hasattr(buf, "is_available"):
+        assert not buf.is_available()
+
+    def finish():
+        assert buf._failed_event_tensors == (event, owner)
+        if fail_cleanup:
+            raise RuntimeError("commit failed")
+
+    finish_old = old.abort_local if gap else old._commit_resume
+    finish_old.side_effect = finish
+    buf.abort_host_wait()
+    votes = _collect_votes(monkeypatch, buf, change=(3, 2, 77) if gap else None)
+    if fail_cleanup:
+        with pytest.raises(RuntimeError, match="local release|commit failed"):
+            buf.resume()
+        assert buf._recovery.frozen and buf._failed_event_tensors == (event, owner)
+    else:
+        assert buf.resume() and (buf._native is not old) == gap
+        assert buf._failed_event_tensors is None and not buf._recovery.wait_failed
+        assert buf.get_comm_stream() is not None
+    assert votes[0] == 8
+    finish_old.assert_called_once()
+    finish_old.side_effect = None
+    buf.abort_local()
+    assert buf._failed_event_tensors is None
+
+
 @pytest.mark.parametrize("make_buffer", ["ElasticBuffer"], indirect=True)
 @pytest.mark.parametrize("error", ["record", "wait"])
 def test_barrier_event_failure(make_buffer, monkeypatch, error):
@@ -329,10 +370,15 @@ def test_barrier_event_failure(make_buffer, monkeypatch, error):
         buf.barrier()
     buf.abort_host_wait()
     votes = _collect_votes(monkeypatch, buf)
-    with pytest.raises(RuntimeError, match="unsafe recovery vote"):
-        buf.resume()
+    if error == "record":
+        with pytest.raises(RuntimeError, match="unsafe recovery vote"):
+            buf.resume()
+        buf._native._prepare_resume.assert_not_called()
+    else:
+        assert buf._failed_event_tensors == (event,)
+        assert buf.resume() and buf._failed_event_tensors is None
+        buf._native._commit_resume.assert_called_once()
     assert votes == [8]
-    buf._native._prepare_resume.assert_not_called()
     buf.abort_local()
 
 
