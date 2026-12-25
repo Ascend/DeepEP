@@ -260,6 +260,31 @@ __aicore__ inline MegaMoeUnpermuteBufferConfig CreateTokenUnpermuteBuffers(const
 }
 
 #if defined(__DAV_C310__)
+// Only inspect this AIV's output rows. Remote expert counts cannot tell us
+// whether a local route has no producer. Reuse the idle tile prefix before
+// either the fused or the sparse path starts using it.
+__aicore__ inline bool HasOnlyValidRoutes(const Params& params, const WorkRange& range, uint32_t topK,
+                                         uint32_t prefixBytes)
+{
+    const uint32_t items = range.count * topK;
+    // Large prefill ranges can exceed the prefix. Keep the sparse path there.
+    if (items > prefixBytes / sizeof(int32_t)) return false;
+    GlobalTensor<int32_t> ids;
+    ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
+    LocalTensor<int32_t> localIds(TPosition::VECCALC, 0U, items);
+    DataCopyPad(localIds, ids[static_cast<uint64_t>(range.start) * topK],
+                {1U, static_cast<uint32_t>(items * sizeof(int32_t)), 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+    SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+    uint32_t seen = 0U;
+    for (uint32_t i = 0; i < items; ++i) {
+        seen |= static_cast<uint32_t>(localIds.GetValue(i));
+    }
+    SetFlag<HardEvent::S_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
+    return (seen >> 31U) == 0U;
+}
+
 // 仅复用host已经批准的dataRes/dataResFp32前缀，不侵占其后的top-k权重区。
 // 同一token的top-k结果在GM连续，以一次2D搬运收集；两个槽分别由MTE3归还。
 template <bool HasSharedOutput, bool Preweight, uint32_t Gmm1TileM>
@@ -276,8 +301,11 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
     uint32_t chunk = (capacity / 128U) * 128U;
     chunk = chunk < common.tokenHiddenDim ? chunk : common.tokenHiddenDim;
     // 非整向量尾部保留原实现；不能越界读GM或使用未初始化的BF16 lane。
-    if (params.tilingData->variableTokenCounts != 0U || common.sharedExpertNum != sharedRows ||
+    if (common.sharedExpertNum != sharedRows ||
         common.tokenHiddenDim % 128U != 0U || chunk == 0U || common.topK > 65535U) {
+        return false;
+    }
+    if (params.tilingData->variableTokenCounts && !HasOnlyValidRoutes(params, range, common.topK, prefixBytes)) {
         return false;
     }
     const uint32_t slotElements = rowsPerToken * chunk;

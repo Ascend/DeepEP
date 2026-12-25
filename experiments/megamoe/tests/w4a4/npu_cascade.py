@@ -44,18 +44,21 @@ def arguments(mixed=False):
     if not mixed:
         parser.add_argument("--mode", choices=("a8w4", "a4w4"), required=True)
         parser.add_argument("--bs-values", default=",".join(map(str, BATCHES)))
-        parser.add_argument("--variable-ll-capacity", type=int,
-                            help="Exercise unequal local BS on one LL window and fail on fallback")
+        parser.add_argument("--variable-ll-capacity", "--variable-capacity", type=int,
+                            help="Exercise unequal local BS and require LL unless --require-mte is set")
+        parser.add_argument("--require-mte", action="store_true",
+                            help="Force ordinary optimized MTE Wave and reject LL or legacy launches")
+        parser.add_argument("--no-shared", action="store_true", help="Run W4 without a shared expert")
         masks = parser.add_mutually_exclusive_group()
         masks.add_argument("--mask-routes", action="store_true", help="Mask whole tokens and individual slots")
         masks.add_argument("--check-route-switch", action="store_true",
-                           help="Reuse one LL plan for valid, partially masked, all masked and valid IDs")
+                           help="Reuse one plan for valid, partially masked, all masked and valid IDs")
         parser.add_argument("--route-weight-before-quant", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
     if args.seed < 0 or not np.isfinite(args.activation_clamp) or args.activation_clamp <= 0:
         parser.error("Use a nonnegative seed and positive finite activation clamp")
     if not mixed and args.mask_routes and not args.variable_ll_capacity:
-        parser.error("--mask-routes requires --variable-ll-capacity")
+        parser.error("--mask-routes requires --variable-capacity")
     return args
 
 
@@ -81,6 +84,11 @@ def launch(args, run):
         kind = getattr(args, "mode", "mixed")
         if kind != "mixed":
             config["route_weight_before_quant"] = args.route_weight_before_quant
+            if args.require_mte:
+                os.environ["DEEPEP_MEGAMOE_BACKEND"] = "mte"
+                config["require_mte"] = True
+            if args.no_shared:
+                model["num_shared_experts"] = 0
             if args.check_route_switch:
                 config["check_route_switch"] = True
             if args.variable_ll_capacity is not None:
@@ -88,7 +96,7 @@ def launch(args, run):
                 config["mask_routes"] = args.mask_routes
         capacity = config.get("variable_ll_capacity", max(config["bs_values"]))
         if config.get("check_route_switch") and not max(config["bs_values"]) <= capacity <= 1024:
-            raise ValueError("Route switch checks require an LL capacity in [largest BS, 1024]")
+            raise ValueError("Route switch checks require capacity in [largest BS, 1024]")
         hccl = world > per_host and ll_eligible(
             world, per_host, args.experts, model["num_shared_experts"], model["hidden"],
             model["intermediate_hidden"], model["num_topk"], capacity,
@@ -98,6 +106,10 @@ def launch(args, run):
         if args.experts <= 0 or args.experts % world:
             raise ValueError("Positive expert count must divide evenly across ranks")
         suffix = "" if config.get("route_weight_before_quant", True) else "_post"
+        if config.get("require_mte"):
+            suffix += "_mte"
+        if not model["num_shared_experts"]:
+            suffix += "_s0"
         if "variable_ll_capacity" in config:
             suffix += f"_variable{capacity}" + ("_masked" if args.mask_routes else "")
         if config.get("check_route_switch"):
@@ -162,7 +174,7 @@ def build_batches(group, config, routing):
             if sizes is None:
                 sizes = [max(1, bs - (r % 2)) for r in range(world)]
             if not max(sizes) <= config["variable_ll_capacity"] <= 1024:
-                raise ValueError("Each local BS must fit the LL capacity in [1, 1024]")
+                raise ValueError("Each local BS must fit the test capacity in [1, 1024]")
         x, ids, probs = inputs(config, rank, sizes[rank], routing, world=world)
         if variable and routing == "balanced":
             k = ids.shape[1]
@@ -208,7 +220,9 @@ def raw_weights(config, rank, mode, world):
     h, inner = model["hidden"], model["intermediate_hidden"]
     seed = config["seed"]
     routed = make_weights(model["num_experts"] // world, h, inner, seed + rank, weight_bits=8 if mode == "a8w8" else 4)
-    shared = None if mode == "a8w8" else make_weights(1, h, inner, seed + 100000, weight_bits=8)
+    shared = None
+    if mode != "a8w8" and model["num_shared_experts"]:
+        shared = make_weights(1, h, inner, seed + 100000, weight_bits=8)
     return routed, shared
 
 
@@ -234,7 +248,9 @@ def prepare_weights(raw, mode):
 
 def standalone(group, config, mode):
     pre = mode != "a8w8" and config.get("route_weight_before_quant", True)
-    model = dict(config["model"], num_shared_experts=int(mode != "a8w8"))
+    model = dict(config["model"])
+    if mode == "a8w8":
+        model["num_shared_experts"] = 0
     variable = None if config.get("check_route_switch") else "variable_ll_capacity" in config
     return SymmBuffer(group, **model, num_max_tokens_per_rank=config.get("variable_ll_capacity", max(config["bs_values"])),
                       variable_token_counts=variable,
@@ -276,6 +292,7 @@ def forward(view, mode, batch, weights, clamp, *, preflight=True, counter=None, 
         correct_path = mode != "a8w8" and backend == "mte_optimized"
     report = dict(
         mode=mode, bs=bs, backend=backend, uses_ll=view.uses_ll, last_launched_ll=ll,
+        variable_token_counts=view.variable_token_counts, schedule=view.flash_schedule,
         route_weight_before_quant=view.route_weight_before_quant,
         observed=observed.tolist(), expected=batch.local_counts.tolist(),
         finite=bool(torch.isfinite(actual).all()), ctp_rows=rows, expected_ctp_rows=expected,
@@ -402,7 +419,8 @@ def cascade(batch, raw, mode, rank, clamp, pre, *, panel=False):
         if weights is not None:
             value = value * weights[:, slot:slot + 1]
         result.add_(value)
-    result.add_(_expert(_operand(x8), shared, 0, mode, clamp, pre, panel=panel).float())
+    if shared is not None:
+        result.add_(_expert(_operand(x8), shared, 0, mode, clamp, pre, panel=panel).float())
     return result.to(torch.bfloat16).cpu()
 
 
@@ -442,7 +460,9 @@ def run_cascade(group, args, config, path):
     for name, (batch, actual, item) in observed.items():
         if config.get("check_route_switch"):
             item["case"] = name
-        if "variable_ll_capacity" in config or config.get("check_route_switch"):
+        if config.get("require_mte"):
+            item["passed"] &= item["backend"] == "mte_optimized" and not item["last_launched_ll"]
+        elif "variable_ll_capacity" in config or config.get("check_route_switch"):
             item["passed"] &= item["last_launched_ll"]
         reference = cascade(batch, raw, args.mode, group.rank(), args.activation_clamp,
                             args.route_weight_before_quant, panel=item["last_launched_ll"])

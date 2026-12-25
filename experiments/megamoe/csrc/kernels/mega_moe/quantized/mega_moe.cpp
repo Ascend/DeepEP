@@ -28,7 +28,7 @@ using namespace AscendC;
 // Batch scheduling preserves the old ACL schemMode=1 cross-core contract.
 enum class WaveMode { A8W8, A8W4, A4W4 };
 
-template <WaveMode Mode, bool Preweight, bool RoutedOnly>
+template <WaveMode Mode, bool Preweight, bool RoutedOnly, bool VariableRouted>
 __schedmode__(1) __global__
     __mix__(1, 2) void mega_moe_optimized_kernel(GM_ADDR context, GM_ADDR x, GM_ADDR x_scales, GM_ADDR topk_ids,
                                                  GM_ADDR topk_weights, GM_ADDR weight1, GM_ADDR weight2,
@@ -45,6 +45,7 @@ __schedmode__(1) __global__
     constexpr bool IsA8W4 = Mode == WaveMode::A8W4;
     constexpr int32_t kDispatchE4M3 = MegaMoeOptimizedImpl::MXFP8_E4M3_COMM_QUANT;
     static_assert(!Preweight || (Mode != WaveMode::A8W8 && !RoutedOnly));
+    static_assert(!VariableRouted || (RoutedOnly && IsA8W4));
     // Never write through a pointer into the kernel argument packet.
     using Tiling = std::conditional_t<RoutedOnly, MegaMoeOptimizedTilingData, MegaMoeOptimizedTilingData&>;
     Tiling tiling = launch;
@@ -53,9 +54,14 @@ __schedmode__(1) __global__
         // the inlined Wave stages. All dimensions and slot counts stay dynamic.
         static_assert(!IsA4W4);
         tiling.sharedExpertNum = 0;
-        tiling.topkWeightsPrefetch = tiling.variableTokenCounts = 0;
-        tiling.protocolBs = tiling.bs;
-        tiling.allEqual = 1U;
+        tiling.topkWeightsPrefetch = 0;
+        tiling.variableTokenCounts = VariableRouted ? 1U : 0U;
+        // Variable launches keep the negotiated handshake and check local
+        // route IDs again on each launch, including graph replay.
+        if constexpr (!VariableRouted) {
+            tiling.protocolBs = tiling.bs;
+            tiling.allEqual = 1U;
+        }
         tiling.softClamp = tiling.rmsWeight = 0;
         tiling.isPerExpertWeightTensor = tiling.sharedWeightList = false;
     }
@@ -153,13 +159,14 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
     // where the route weight is consumed are compile-time choices on device.
     const bool pre = tiling.topkWeightsPrefetch != 0;
     const bool plain = !timer && !compute_replay && !tiling.sharedExpertNum && !pre &&
-                       !tiling.variableTokenCounts && !tiling.softClamp && !tiling.rmsWeight &&
+                       !tiling.softClamp && !tiling.rmsWeight &&
                        !tiling.isPerExpertWeightTensor && !tiling.sharedWeightList;
-    auto launch = [&](auto mode, auto beforeQuant, auto routedOnly) {
+    auto launch = [&](auto mode, auto beforeQuant, auto routedOnly, auto variableRouted) {
         constexpr auto precision = decltype(mode)::value;
         constexpr bool fp4 = precision == WaveMode::A4W4;
         constexpr bool simple = decltype(routedOnly)::value;
-        mega_moe_optimized_kernel<precision, decltype(beforeQuant)::value, simple><<<block_dim, ub_bytes, stream>>>(
+        mega_moe_optimized_kernel<precision, decltype(beforeQuant)::value, simple, decltype(variableRouted)::value>
+            <<<block_dim, ub_bytes, stream>>>(
             context, fp4 ? x_fp4 : x, fp4 ? x_fp4_sf : x_scales, topk_ids, topk_weights, weight1, weight2,
             weight_scales1, weight_scales2, shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2,
             y, expert_token_nums, workspace, simple ? nullptr : timer, tiling, ffts_addr, compute_replay,
@@ -167,12 +174,16 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel
     };
     auto select = [&](auto mode) {
         if constexpr (decltype(mode)::value != WaveMode::A8W8) {
-            if (pre) return launch(mode, std::true_type{}, std::false_type{});
+            if (pre) return launch(mode, std::true_type{}, std::false_type{}, std::false_type{});
+        }
+        if constexpr (decltype(mode)::value == WaveMode::A8W4) {
+            if (plain && tiling.variableTokenCounts)
+                return launch(mode, std::false_type{}, std::true_type{}, std::true_type{});
         }
         if constexpr (decltype(mode)::value != WaveMode::A4W4) {
-            if (plain) return launch(mode, std::false_type{}, std::true_type{});
+            if (plain) return launch(mode, std::false_type{}, std::true_type{}, std::false_type{});
         }
-        launch(mode, std::false_type{}, std::false_type{});
+        launch(mode, std::false_type{}, std::false_type{}, std::false_type{});
     };
     if (packed) select(std::integral_constant<WaveMode, WaveMode::A4W4>{});
     else if (is_a8w4) select(std::integral_constant<WaveMode, WaveMode::A8W4>{});
