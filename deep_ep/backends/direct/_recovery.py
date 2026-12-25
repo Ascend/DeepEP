@@ -7,7 +7,16 @@ import secrets
 
 # A fixed-size CPU vote avoids the extra size exchange in all_gather_object.
 # An all-negative vote cannot match a valid EP rank and group size.
-_VOTE_FIELDS = ("rank", "size", "generation", "recovery_id", "submitted_seq", "completed_seq", "order_digest")
+_VOTE_FIELDS = (
+    "rank",
+    "size",
+    "generation",
+    "recovery_id",
+    "submitted_seq",
+    "completed_seq",
+    "order_digest",
+    "capacity",
+)
 
 
 def _resolve_control_group(buffer, control_group):
@@ -30,12 +39,13 @@ def _resolve_control_group(buffer, control_group):
     return group
 
 
-def _needs_rebuild(states, size):
+def _recovery_decision(states, size):
     """Distinguish interrupted communication from an unsafe or unrelated vote."""
     if len(states) != size or not size:
         raise RuntimeError("incomplete recovery vote")
     identities = set()
     boundaries = set()
+    capacity = 0
     incomplete = False
     for rank, state in enumerate(states):
         if not state or state["rank"] != rank or state["size"] != size:
@@ -44,13 +54,18 @@ def _needs_rebuild(states, size):
         submitted, completed, digest = state["submitted_seq"], state["completed_seq"], state["order_digest"]
         if generation <= 0 or round_id <= 0 or digest < 0 or not 0 <= completed <= submitted:
             raise RuntimeError(f"invalid recovery vote at rank {rank}")
+        # A stop can split V2 ranks between first-dispatch consensus and caching.
+        value = state["capacity"]
+        if value < 0 or (capacity and value and value != capacity):
+            raise RuntimeError(f"inconsistent capacity in recovery vote at rank {rank}")
+        capacity = value or capacity
         identities.add((generation, round_id))
         boundaries.add((submitted, digest))
         incomplete |= submitted != completed
     # Never release anything until every vote identifies the same frozen Buffer.
     if len(identities) != 1:
         raise RuntimeError("recovery votes disagree on Buffer generation or recovery round")
-    return incomplete or len(boundaries) != 1
+    return incomplete or len(boundaries) != 1, capacity
 
 
 def _gather(group, size, vote):
@@ -207,7 +222,8 @@ class Recovery:
         generation, submitted, completed, digest, _ = buffer._native._prepare_resume(self.generation)
         if generation != self.generation:
             raise RuntimeError("stale Buffer generation")
-        return (buffer.rank, buffer.num_ranks, generation, self.round, submitted, completed, digest)
+        capacity = buffer.num_max_tokens_per_rank or 0
+        return (buffer.rank, buffer.num_ranks, generation, self.round, submitted, completed, digest, capacity)
 
     def resume(self, buffer, control_group=None):
         import torch
@@ -239,14 +255,18 @@ class Recovery:
                 logging.getLogger(__name__).exception("Failed to prepare recovery on EP rank %s", buffer.rank)
 
         votes = _gather(group, size, vote)
-        if _needs_rebuild([dict(zip(_VOTE_FIELDS, row)) for row in votes], size):
+        rebuild, capacity = _recovery_decision([dict(zip(_VOTE_FIELDS, row)) for row in votes], size)
+        if rebuild:
             _rebuild(buffer, group)
-            logging.getLogger(__name__).info("EP rank %s resumed with rebuilt SHMEM instance", buffer.rank)
-            return True
-
-        buffer._native._commit_resume()
-        buffer._handle_token = object()
-        buffer._host_wait_aborted = False
-        self.frozen = self.refused = False
-        logging.getLogger(__name__).info("EP rank %s resumed with existing SHMEM instance", buffer.rank)
+        else:
+            buffer._native._commit_resume()
+            buffer._handle_token = object()
+            buffer._host_wait_aborted = False
+            self.frozen = self.refused = False
+        # Only V2 uses zero for an unresolved capacity. V1's property is read-only.
+        if capacity and buffer.num_max_tokens_per_rank == 0:
+            buffer.num_max_tokens_per_rank = capacity
+        logging.getLogger(__name__).info(
+            "EP rank %s resumed with %s SHMEM instance", buffer.rank, "rebuilt" if rebuild else "existing"
+        )
         return True

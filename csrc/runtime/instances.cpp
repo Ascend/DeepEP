@@ -67,6 +67,20 @@ void select_instance(uint32_t id)
 {
     if (aclshmemx_instance_ctx_set(id) != 0) throw std::runtime_error("Cannot select Buffer SHMEM instance");
 }
+
+void finish_failed_init(uint32_t id)
+{
+    // The SDK restores the previous context on failure and removes a new
+    // nonzero context on successful rollback. Never inspect the fallback.
+    const auto rc = aclshmemx_instance_ctx_set(id);
+    if (id != 0 && rc == ACLSHMEM_INNER_ERROR) return;
+    if (rc != 0) throw std::runtime_error("Cannot select failed SHMEM instance");
+    const auto status = aclshmemx_init_status();
+    if (status == ACLSHMEM_STATUS_NOT_INITIALIZED) return;
+    // Only SHM_CREATED permits local finalize after a failed SDK init.
+    if (status != ACLSHMEM_STATUS_SHM_CREATED || aclshmemx_finalize(id) != 0)
+        throw std::runtime_error("Incomplete SHMEM initialization rollback for instance " + std::to_string(id));
+}
 }  // namespace deepep
 
 extern "C" void deepep_instance_barrier(uint32_t id, uint64_t ffts)

@@ -163,7 +163,9 @@ private:
     std::unique_ptr<ascend_deepep::runtime::RecoveryProgress> recovery_;
     bool resume_prepared_ = false;
     bool local_abort_started_ = false;
-    bool sdk_released_ = false;
+    enum class SdkState { Empty, Reserved, Initializing, Active, Released };
+    SdkState sdk_state_ = SdkState::Empty;
+    void ReleaseRuntime(bool local);
     void DestroyImpl(bool synchronize);
     void DestroyNoThrow() noexcept;
 
@@ -191,7 +193,6 @@ private:
     uint32_t workers_per_peer_ = 1;
     uint32_t qps_per_worker_ = 1;
     bool initialized_;
-    bool acquired_global_runtime_;
     bool workspace_source_mapped_;
 
     aclrtDrvMemHandle workspace_handle_;

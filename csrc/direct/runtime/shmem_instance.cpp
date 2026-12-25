@@ -134,7 +134,6 @@ ShmemInstance::ShmemInstance(int64_t rank, int64_t world_size, std::string ip_po
       shared_jetty_(shared_jetty && (data_op_engine_type & ACLSHMEM_DATA_OP_UDMA) != 0),
       token_schedule_(token_schedule),
       initialized_(false),
-      acquired_global_runtime_(false),
       workspace_source_mapped_(false),
       workspace_handle_(nullptr),
       workspace_source_ptr_(nullptr),
@@ -432,7 +431,7 @@ std::vector<uint64_t> ShmemInstance::PeerQpMasks() const
 
 void ShmemInstance::InitRuntime()
 {
-    if (acquired_global_runtime_) {
+    if (sdk_state_ != SdkState::Empty) {
         throw std::runtime_error("previous SHMEM runtime cleanup is incomplete; destroy it before reinitializing");
     }
 
@@ -449,7 +448,7 @@ void ShmemInstance::InitRuntime()
     const bool first = !deepep_has_instances();
     TORCH_CHECK(!LocalAbortStarted(), "locally aborted instance cannot be reinitialized");
     instance_id_ = deepep_reserve_instance(config.str().c_str());
-    sdk_released_ = false;
+    sdk_state_ = SdkState::Reserved;
     try {
         const bool udma = (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0;
         if (first && shared_jetty_ && world_size_ > static_cast<int>(ascend_deepep::udma::kQpCount * 8 + 1))
@@ -487,19 +486,12 @@ void ShmemInstance::InitRuntime()
         if (Rebuilding()) return;  // Local preparation only. All ranks vote before SDK initialization.
         ConnectRuntime(args);
     } catch (...) {
-        const auto original_error = std::current_exception();
-        // The selected SDK rolls back a failed init itself. Never finalize a
-        // different live instance. A failed finalize retains both its reservation
-        // and backing memory, including through Init's outer DestroyNoThrow().
-        if (!acquired_global_runtime_ || aclshmemx_finalize(instance_id_) == 0) {
-            acquired_global_runtime_ = false;
-            deepep_release_instance(instance_id_);
-            try {
-                ReleaseHugePageWorkspace();
-            } catch (...) {
-            }
+        try {
+            ReleaseRuntime(false);
+        } catch (...) {
+            // Keep the reservation and backing storage for a cleanup retry.
         }
-        std::rethrow_exception(original_error);
+        throw;
     }
 }
 
@@ -508,6 +500,7 @@ void ShmemInstance::ConnectRuntime(InitArgs& args)
     const auto init_flags = unique_id_.empty() ? ACLSHMEMX_INIT_WITH_DEFAULT : ACLSHMEMX_INIT_WITH_UNIQUEID;
     auto& attributes = args.attributes;
     deepep::InstanceEndpoint endpoint(attributes);
+    sdk_state_ = SdkState::Initializing;
     if (use_1g_huge_pages_) {
         aclshmemx_buffer_optional_attr_t optional_attributes{};
         optional_attributes.mem_handle = workspace_handle_;
@@ -516,12 +509,13 @@ void ShmemInstance::ConnectRuntime(InitArgs& args)
         descriptor.size = workspace_allocation_size_;
         descriptor.optional_attr = &optional_attributes;
         ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_init_attr_with_buffers(init_flags, &attributes, &descriptor, 1));
-        acquired_global_runtime_ = true;
-        workspace_ptr_ = aclshmemx_get_buffer_ptr(workspace_source_ptr_);
-        TORCH_CHECK(workspace_ptr_, "CANN SHMEM failed to translate the 1 GiB huge-page workspace");
     } else {
         ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_init_attr(init_flags, &attributes));
-        acquired_global_runtime_ = true;
+    }
+    sdk_state_ = SdkState::Active;
+    if (use_1g_huge_pages_) {
+        workspace_ptr_ = aclshmemx_get_buffer_ptr(workspace_source_ptr_);
+        TORCH_CHECK(workspace_ptr_, "CANN SHMEM failed to translate the 1 GiB huge-page workspace");
     }
     bootstrap_keys.emplace(instance_id_, bootstrap_key_);
 }
@@ -537,14 +531,14 @@ void ShmemInstance::CheckIdentity()
 
 void ShmemInstance::DeferForRebuild()
 {
-    TORCH_CHECK(!initialized_ && !acquired_global_runtime_ && !rebuild_, "invalid SHMEM rebuild");
+    TORCH_CHECK(sdk_state_ == SdkState::Empty && !rebuild_, "invalid SHMEM rebuild");
     rebuild_ = std::make_unique<InitArgs>();
 }
 
 void ShmemInstance::ConnectForRebuild()
 {
     deepep::InstanceLock lock(deepep::instance_mutex());
-    TORCH_CHECK(rebuild_ && !acquired_global_runtime_, "missing SHMEM rebuild preparation");
+    TORCH_CHECK(rebuild_ && sdk_state_ == SdkState::Reserved, "missing SHMEM rebuild preparation");
     ConnectRuntime(*rebuild_);
     CheckIdentity();
     aclrtStream stream = nullptr;
@@ -691,7 +685,7 @@ void ShmemInstance::ReleaseNotifyHostCounts()
 void ShmemInstance::AbortLocal()
 {
     deepep::InstanceLock lock(deepep::instance_mutex());
-    if (!acquired_global_runtime_ && !rebuild_) return;
+    if (sdk_state_ == SdkState::Empty) return;
     aclrtContext current = nullptr;
     ASCEND_DEEPEP_CHECK_ACL(aclrtGetCurrentContext(&current));
     TORCH_CHECK(current && current == device_context_, "abort_local requires the original Buffer device context");
@@ -701,40 +695,43 @@ void ShmemInstance::AbortLocal()
         ASCEND_DEEPEP_CHECK_ACL(aclrtDestroyStream(rebuild_->stream));
         rebuild_->stream = nullptr;
     }
-    if (!acquired_global_runtime_) {
-        // SDK init was skipped or rolled back. Never abort the active sibling.
-        ReleaseHugePageWorkspace();
-        deepep_release_instance(instance_id_);
-        rebuild_.reset();
-        return;
-    }
-    // An earlier attempt may have removed the context before returning an error.
-    // Resolve the reserved ID again so a retry cannot abort the fallback instance.
-    if (!sdk_released_) deepep::select_instance(instance_id_);
-    local_abort_started_ = true;
-    initialized_ = false;
-    if (!sdk_released_) {
+    ReleaseRuntime(true);
+    rebuild_.reset();
+}
+
+// Called under InstanceLock. Release the ID and backing storage only after
+// the SDK has relinquished this instance, including on cleanup retries.
+void ShmemInstance::ReleaseRuntime(bool local)
+{
+    if (sdk_state_ == SdkState::Initializing) {
+        deepep::finish_failed_init(instance_id_);
+    } else if (sdk_state_ == SdkState::Active && local) {
+        // Reselect on every retry so abort never targets a fallback instance.
+        deepep::select_instance(instance_id_);
+        local_abort_started_ = true;
+        initialized_ = false;
         ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_abort());
-        sdk_released_ = true;
+    } else if (sdk_state_ == SdkState::Active) {
+        ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_finalize(instance_id_));
     }
-    ReleaseNotifyHostCounts();
-    ReleaseRecovery();
+    sdk_state_ = SdkState::Released;
+    initialized_ = false;
+    ffts_addr_ = 0;
+    if (local) {
+        ReleaseNotifyHostCounts();
+        ReleaseRecovery();
+    }
     ReleaseHugePageWorkspace();
     bootstrap_keys.erase(instance_id_);
     deepep_release_instance(instance_id_);
-    acquired_global_runtime_ = false;
-    rebuild_.reset();
-    ffts_addr_ = 0;
+    sdk_state_ = SdkState::Empty;
 }
 
 void ShmemInstance::DestroyImpl(bool synchronize)
 {
     TORCH_CHECK(!Rebuilding(), "cannot collectively destroy an uncommitted SHMEM instance");
     TORCH_CHECK(!LocalAbortStarted(), "cannot collectively destroy a locally aborted SHMEM instance");
-    if (!initialized_ && !acquired_global_runtime_ && workspace_source_ptr_ == nullptr &&
-        workspace_handle_ == nullptr) {
-        return;
-    }
+    if (sdk_state_ == SdkState::Empty) return;
 
     if (initialized_ && synchronize) {
         deepep_instance_barrier(instance_id_, ffts_addr_);
@@ -748,18 +745,7 @@ void ShmemInstance::DestroyImpl(bool synchronize)
     }
 
     deepep::InstanceLock lock(deepep::instance_mutex());
-    if (acquired_global_runtime_ && !sdk_released_) {
-        ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_finalize(instance_id_));
-        sdk_released_ = true;
-    }
-    initialized_ = false;
-    ffts_addr_ = 0;
-    ReleaseHugePageWorkspace();
-    if (acquired_global_runtime_) {
-        bootstrap_keys.erase(instance_id_);
-        deepep_release_instance(instance_id_);
-        acquired_global_runtime_ = false;
-    }
+    ReleaseRuntime(false);
 }
 
 void ShmemInstance::DestroyNoThrow() noexcept

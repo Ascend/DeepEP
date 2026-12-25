@@ -14,6 +14,7 @@ from ._native import get_native_class, load_native_module
 from ._lifecycle import BufferLifecycle, exclusive, raise_if_notify_aborted, remember_init
 from .buffer import (
     _BOOTSTRAP_LOCK,
+    _ORPHANED_NATIVE_RESOURCES,
     _bootstrap_all_gather,
     _compact_extra_tensors,
     get_global_comm_stream,
@@ -111,6 +112,8 @@ class ElasticBuffer(BufferLifecycle):
     Set ``enable_fast_recovery=True`` at construction to record kernel
     communication progress for resume. Tracking is off by default.
     """
+
+    _failed_event_tensors = None
 
     @property
     def shmem_init_timeout_secs(self) -> int:
@@ -503,6 +506,7 @@ class ElasticBuffer(BufferLifecycle):
         )
 
     def _release_local_references(self) -> None:
+        self._failed_event_tensors = None
         self.runtime = None
 
     def _destroy_for_reinitialize(self) -> None:
@@ -583,13 +587,18 @@ class ElasticBuffer(BufferLifecycle):
                 raise_if_notify_aborted(self, exc)
                 raise
             if use_comm_stream:
-                barrier_complete = EventHandle(stream)
+                try:
+                    barrier_complete = EventHandle(stream)
+                except Exception:
+                    if self.enable_fast_recovery:
+                        self._failed_event_tensors = ()
+                    raise
         if with_cpu_sync:
             _synchronize_npu_device()
         if barrier_complete is not None:
             # DeepEP: stream_wait(compute_stream, comm_stream).
             with _use_comm_stream(compute_stream):
-                barrier_complete.current_stream_wait()
+                self._wait_after_submit(barrier_complete)
 
     @staticmethod
     def capture() -> EventHandle:
@@ -1149,7 +1158,7 @@ class ElasticBuffer(BufferLifecycle):
                     )
                 num_recv_tokens = int(recv_x.size(0))
                 if previous_event_before_epilogue is not None:
-                    previous_event_before_epilogue.current_stream_wait()
+                    self._wait_after_submit(previous_event_before_epilogue, result, handle, x, topk_weights)
                 if do_expand:
                     if cached_mode:
                         offsets, actual_counts, mapping, aligned_counts = handle._permute_layout
@@ -1434,7 +1443,9 @@ class ElasticBuffer(BufferLifecycle):
                 raise_if_notify_aborted(self, exc)
                 raise
             if previous_event_before_epilogue is not None:
-                previous_event_before_epilogue.current_stream_wait()
+                self._wait_after_submit(
+                    previous_event_before_epilogue, epilogue, combine_x, combine_topk_weights, handle
+                )
             combined_x, combined_topk_weights = epilogue.run()
 
         _record_recv_outputs_on_current_stream(combined_x, combined_topk_weights)
@@ -1454,6 +1465,14 @@ class ElasticBuffer(BufferLifecycle):
         )
         return combined_x, combined_topk_weights, event
 
+    def _wait_after_submit(self, event, *owners):
+        try:
+            event.current_stream_wait()
+        except Exception:
+            if self.enable_fast_recovery:
+                self._failed_event_tensors = (event, *owners)
+            raise
+
     def _finish_comm_event(
         self,
         async_with_compute_stream: bool,
@@ -1463,16 +1482,22 @@ class ElasticBuffer(BufferLifecycle):
         producer_tensors: Optional[Tuple[Any, ...]] = None,
         consumer_streams: Optional[Tuple[Any, ...]] = None,
     ) -> EventOverlap:
-        event = _try_record_event(self._communication_stream)
-        if async_with_compute_stream:
-            return EventOverlap._from_resources(
-                event,
-                _compact_extra_tensors(extra_tensors),
-                consumer_tensors=consumer_tensors,
-                producer_tensors=producer_tensors,
-                consumer_streams=consumer_streams,
-            )
-        event.current_stream_wait()
+        try:
+            event = _try_record_event(self._communication_stream)
+            if async_with_compute_stream:
+                return EventOverlap._from_resources(
+                    event,
+                    _compact_extra_tensors(extra_tensors),
+                    consumer_tensors=consumer_tensors,
+                    producer_tensors=producer_tensors,
+                    consumer_streams=consumer_streams,
+                )
+            event.current_stream_wait()
+        except Exception:
+            # Completion counters cannot establish stream ordering after an event failure.
+            if self.enable_fast_recovery:
+                self._failed_event_tensors = extra_tensors
+            raise
         return EventOverlap()
 
     def _validate_handle(self, handle: EPHandle) -> None:
@@ -1486,6 +1511,8 @@ class ElasticBuffer(BufferLifecycle):
     def _ensure_alive(self, *, allow_aborted: bool = False) -> None:
         if self._destroyed or self._native is None:
             raise RuntimeError("ElasticBuffer has been destroyed")
+        if self._failed_event_tensors is not None:
+            raise RuntimeError("ElasticBuffer has a failed completion event; isolate it before abort_local()")
         if getattr(self, "_recovery", None) and self._recovery.frozen:
             raise NotifyWaitAborted("Buffer is frozen for recovery")
         if not allow_aborted and getattr(self, "_host_wait_aborted", False):
@@ -1493,6 +1520,11 @@ class ElasticBuffer(BufferLifecycle):
 
     def __del__(self) -> None:
         try:
+            if self._failed_event_tensors is not None:
+                _ORPHANED_NATIVE_RESOURCES.append(
+                    (self._native, self._communication_stream, self._failed_event_tensors)
+                )
+                return
             if getattr(self, "_destroyed", True):
                 return
             if not getattr(self, "explicitly_destroy", True):

@@ -208,16 +208,16 @@ def test_freeze_during_submission(make_buffer, monkeypatch):
     [{"rank": 2}, {"size": 8}, {"generation": 8}, {"recovery_id": 2}, {"completed_seq": 4}, {"order_digest": -1}],
 )
 def test_unsafe_vote_overrides_a_gap(change):
-    from deep_ep.backends.direct._recovery import _needs_rebuild
+    from deep_ep.backends.direct._recovery import _recovery_decision
 
     votes = [
-        dict(rank=i, size=4, generation=7, recovery_id=1, submitted_seq=3, completed_seq=3, order_digest=11)
+        dict(rank=i, size=4, generation=7, recovery_id=1, submitted_seq=3, completed_seq=3, order_digest=11, capacity=0)
         for i in range(4)
     ]
     votes[0]["completed_seq"] = 2
     votes[3].update(change)
     with pytest.raises(RuntimeError, match="recovery vote"):
-        _needs_rebuild(votes, 4)
+        _recovery_decision(votes, 4)
 
 
 def test_control_group(monkeypatch):
@@ -239,12 +239,25 @@ def test_control_group(monkeypatch):
         _resolve_control_group(buf, control)
 
 
-@pytest.mark.parametrize("error", ["missing_stop", "freeze", "busy", "stale", "prepare", "lost_vote"])
+@pytest.mark.parametrize("error", ["missing_stop", "freeze", "record", "wait", "stale", "prepare", "lost_vote"])
 def test_refusal_stays_frozen(make_buffer, monkeypatch, error):
     import torch.distributed as dist
 
     buf = make_buffer(enable_fast_recovery=True)
     native = buf._native
+    if error in ("record", "wait"):
+        from deep_ep.backends.direct import buffer, elastic
+
+        backend = buffer if isinstance(buf, buffer.Buffer) else elastic
+        record, owner = Mock(), object()
+        target = record if error == "record" else record.return_value.current_stream_wait
+        target.side_effect = RuntimeError("event failure")
+        monkeypatch.setattr(backend, "_try_record_event", record)
+        with pytest.raises(RuntimeError, match="event failure"):
+            buf._finish_comm_event(False, (owner,))
+        assert buf._failed_event_tensors == (owner,)
+        with pytest.raises(RuntimeError, match="failed completion event"):
+            buf.get_comm_stream()
     if error == "freeze":
         native._freeze.side_effect = RuntimeError("freeze failed")
         with pytest.raises(RuntimeError, match="freeze failed"):
@@ -252,8 +265,6 @@ def test_refusal_stays_frozen(make_buffer, monkeypatch, error):
         native.abort_host_wait.assert_called_once()
     elif error != "missing_stop":
         buf.abort_host_wait()
-    if error == "busy":
-        buf._failed_event_tensors = (object(),)
     if error == "stale":
         native._prepare_resume.side_effect = lambda generation: (generation + 1, 3, 3, 77, False)
     if error == "prepare":
@@ -262,7 +273,7 @@ def test_refusal_stays_frozen(make_buffer, monkeypatch, error):
     def gather(out, value, group):
         if error == "lost_vote" and value[0] == 0:
             raise TimeoutError("missing vote")
-        assert value.tolist() == [-1] * 7
+        assert value.tolist() == [-1] * 8
         for part in out:
             part.copy_(value)
 
@@ -276,9 +287,10 @@ def test_refusal_stays_frozen(make_buffer, monkeypatch, error):
     native._commit_resume.assert_not_called()
     native.abort_local.assert_not_called()
     buf.abort_local()
+    assert buf._failed_event_tensors is None
 
 
-def _collect_votes(monkeypatch, buf, *, change=None, on_stage=None):
+def _collect_votes(monkeypatch, buf, *, change=None, on_stage=None, peer_capacity=None):
     import torch
     import torch.distributed as dist
 
@@ -289,17 +301,61 @@ def _collect_votes(monkeypatch, buf, *, change=None, on_stage=None):
         assert buf._recovery.frozen and buf._host_wait_aborted
         for rank, part in enumerate(out):
             part.copy_(value)
-            if value.numel() == 7:
+            if value.numel() == 8:
                 part[0] = rank
-        if value.numel() == 7 and change:
-            # Last three fields are submitted, completed and operation digest.
-            out[3][-3:] = torch.tensor(change)
+        if value.numel() == 8:
+            if change:
+                out[3][4:7] = torch.tensor(change)
+            if peer_capacity is not None:
+                out[2][7] = peer_capacity
         votes.append(value.numel())
         if value.numel() == 1 and on_stage:
             on_stage(votes.count(1) - 1, out)
 
     monkeypatch.setattr(dist, "all_gather", gather)
     return votes
+
+
+@pytest.mark.parametrize("make_buffer", ["ElasticBuffer"], indirect=True)
+@pytest.mark.parametrize("error", ["record", "wait"])
+def test_barrier_event_failure(make_buffer, monkeypatch, error):
+    from deep_ep.backends.direct import elastic
+
+    buf = make_buffer(enable_fast_recovery=True)
+    failed, event = RuntimeError("barrier event failed"), Mock()
+    event.current_stream_wait.side_effect = failed
+    monkeypatch.setattr(elastic, "EventHandle", Mock(side_effect=[Mock(), failed if error == "record" else event]))
+    with pytest.raises(RuntimeError, match="barrier event failed"):
+        buf.barrier()
+    buf.abort_host_wait()
+    votes = _collect_votes(monkeypatch, buf)
+    with pytest.raises(RuntimeError, match="unsafe recovery vote"):
+        buf.resume()
+    assert votes == [8]
+    buf._native._prepare_resume.assert_not_called()
+    buf.abort_local()
+
+
+@pytest.mark.parametrize("make_buffer", ["ElasticBuffer"], indirect=True)
+@pytest.mark.parametrize("gap", [False, True])
+@pytest.mark.parametrize("local,peer", [(0, 0), (0, 16), (16, 0), (16, 16), (16, 32), (0, -1)])
+def test_first_dispatch_capacity(make_buffer, monkeypatch, gap, local, peer):
+    buf = make_buffer(enable_fast_recovery=True)
+    buf.num_max_tokens_per_rank = local
+    old = buf._native
+    votes = _collect_votes(monkeypatch, buf, change=(3, 2, 77) if gap else None, peer_capacity=peer)
+    buf.abort_host_wait()
+    if peer in (-1, 32):
+        with pytest.raises(RuntimeError, match="capacity"):
+            buf.resume()
+        assert buf._recovery.frozen and votes == [8]
+        old.abort_local.assert_not_called()
+        old._commit_resume.assert_not_called()
+    else:
+        assert buf.resume() and (buf._native is not old) == gap
+        assert buf.num_max_tokens_per_rank == max(local, peer)
+        assert votes == [8] + [1] * (10 if gap else 0)
+    buf.abort_local()
 
 
 @pytest.mark.parametrize("completed, change", [(3, None), (2, None), (3, (3, 2, 77)), (3, (3, 3, 78)), (3, (4, 4, 77))])
@@ -333,11 +389,11 @@ def test_resume_in_place(make_buffer, monkeypatch, completed, change):
         with pytest.raises(ValueError, match="different ElasticBuffer"):
             buf._validate_handle(handle)
     if completed == 3 and change is None:
-        assert votes == [7] and buf._native is old
+        assert votes == [8] and buf._native is old
         old.abort_local.assert_not_called()
         old._commit_resume.assert_called_once()
     else:
-        assert votes == [7] + [1] * (9 if v1 else 11)  # Includes trace attachment.
+        assert votes == [8] + [1] * (9 if v1 else 11)  # Includes trace attachment.
         assert buf._native is not old and buf._trace_session is not trace
         assert buf._recovery.generation != old._enable_fast_recovery.call_args.args[0]
         old.abort_local.assert_called_once()
@@ -352,13 +408,13 @@ def test_resume_in_place(make_buffer, monkeypatch, completed, change):
         # A completed round on the rebuilt runtime must be reusable.
         votes = _collect_votes(monkeypatch, buf)
         buf.abort_host_wait()
-        assert buf.resume() and votes == [7]
+        assert buf.resume() and votes == [8]
         buf._native._commit_resume.assert_called_once()
     buf.abort_local()
 
 
 _STAGES = ("release", "prepare", "connect", "instance_submit", "instance_wait", "metadata", "control", "setup")
-_FAILURES = (*_STAGES, "lost_connect", "lost_instance_submit", "lost_control", "local_workspace", "trace")
+_FAILURES = (*_STAGES, "rollback", "lost_connect", "lost_instance_submit", "lost_control", "local_workspace", "trace")
 
 
 @pytest.mark.parametrize(
@@ -378,7 +434,7 @@ def test_failed_rebuild(make_buffer, monkeypatch, failure):
     old = buf._native
     stages = _STAGES if isinstance(buf, buffer.Buffer) else (*_STAGES, "submit", "wait")
     stages = (*stages, "trace")
-    failed = "setup" if failure == "local_workspace" else failure.removeprefix("lost_")
+    failed = {"local_workspace": "setup", "rollback": "connect"}.get(failure, failure.removeprefix("lost_"))
     created = []
     factory = buf._runtime_factory
 
@@ -391,6 +447,10 @@ def test_failed_rebuild(make_buffer, monkeypatch, failure):
         created.append(runtime)
         if failure == "local_workspace":
             runtime._rebuild_step.side_effect = allocate
+        if failure == "rollback":
+            runtime._rebuild_step.side_effect = RuntimeError("init failed")
+            runtime.abort_local.side_effect = [RuntimeError("rollback failed"), None]
+            runtime.local_abort_started.return_value = False
         return runtime
 
     def report(index, out):
@@ -398,7 +458,7 @@ def test_failed_rebuild(make_buffer, monkeypatch, failure):
             return
         if failure.startswith("lost_"):
             raise TimeoutError("lost vote")
-        if failure == "local_workspace":
+        if failure in ("local_workspace", "rollback"):
             assert out[0].item() == 0
         else:
             out[2].zero_()
@@ -406,10 +466,10 @@ def test_failed_rebuild(make_buffer, monkeypatch, failure):
     monkeypatch.setattr(buf, "_runtime_factory", rebuild)
     votes = _collect_votes(monkeypatch, buf, change=(3, 2, 77), on_stage=report)
     buf.abort_host_wait()
-    with pytest.raises((RuntimeError, TimeoutError), match="Buffer rebuild failed|lost vote"):
+    with pytest.raises((RuntimeError, TimeoutError), match="Buffer rebuild failed|lost vote|rollback failed"):
         buf.resume()
     assert buf._recovery.refused and buf._host_wait_aborted
-    assert votes == [7] + [1] * (stages.index(failed) + 1)
+    assert votes == [8] + [1] * (stages.index(failed) + 1)
     if isinstance(buf, buffer.Buffer):
         assert not buf.is_available()
     old.abort_local.assert_called_once()
@@ -427,7 +487,11 @@ def test_failed_rebuild(make_buffer, monkeypatch, failure):
     if failed == "submit":
         # The pre-launch dependency was drained. Never wait on a rejected or unconfirmed launch.
         assert new._rebuild_step.call_args_list[-2:] == [call("stream_wait"), call("stream_submit")]
-    if failure in ("prepare", "connect", "metadata", "control", "local_workspace"):
+    if failure == "rollback":
+        assert buf._native is new and buf._local_abort_incomplete()
+        buf.abort_local()
+        assert new.abort_local.call_count == 2
+    elif failure in ("prepare", "connect", "metadata", "control", "local_workspace"):
         new.abort_local.assert_called_once()
     else:
         assert buf._native is new
