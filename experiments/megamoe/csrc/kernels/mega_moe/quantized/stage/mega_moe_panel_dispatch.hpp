@@ -116,13 +116,16 @@ __aicore__ inline __gm__ uint64_t* list(__gm__ uint8_t* base, uint32_t epoch)
 
 // Partition the global expert IDs across publishers. The segment for one
 // publisher may cross rank boundaries or cover part of a large local shard.
-template <bool Short, bool CheckMasks>
+// Keep one SIMT entry per directory format. A second full queue for a
+// CheckMasks specialization would alone take the static UB past 256 KiB.
+template <bool Short>
 __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* ids, __gm__ uint32_t* gates,
                                                                 __gm__ uint64_t* peers, __gm__ uint8_t* window,
                                                                 __gm__ uint32_t* prefix, __gm__ Panel* panels,
                                                                 __gm__ int32_t* counts, __gm__ uint32_t* total,
                                                                 uint32_t items, uint32_t rank, uint32_t core,
-                                                                uint32_t epoch, uint32_t local, uint32_t world)
+                                                                uint32_t epoch, uint32_t local, uint32_t world,
+                                                                uint32_t checkMasks)
 {
     constexpr uint32_t Pitch = (Short ? Window::VectorCores : Window::Rows) + 1U;
     constexpr uint32_t MaxBuckets = Buckets;
@@ -138,7 +141,7 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
     const uint32_t buckets = left < span ? left : span;
     if (!buckets && core >= local) return;
 
-    alignas(32) __ubuf__ uint32_t length[MaxBuckets + (CheckMasks ? 1U : 0U)];
+    alignas(32) __ubuf__ uint32_t length[MaxBuckets + 1U];
     alignas(32) __ubuf__ uint32_t queue[MaxBuckets * Pitch];
     alignas(32) __ubuf__ uint64_t destinations[MaxBuckets];
     const uint32_t tid = threadIdx.x;
@@ -151,14 +154,12 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
     }
     // Owner zero always scans every local ID, even with half the publishers.
     // Fold sign bits into its existing scan and reuse the two queue barriers.
-    if constexpr (CheckMasks) {
-        if (!core && !tid) length[MaxBuckets] = 0;
-    }
+    if (!core && !tid) length[MaxBuckets] = 0;
     asc_syncthreads();
     uint32_t seen = 0;
     for (uint32_t flat = tid; flat < items; flat += Threads) {
         const uint32_t id = static_cast<uint32_t>(ids[flat]);
-        if constexpr (CheckMasks) seen |= id;
+        seen |= id;
         const uint32_t bucket = id - base;
         if (bucket < buckets) {
             // The routing contract permits at most one visit per token per expert.
@@ -171,9 +172,7 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
             if (i < Pitch) queue[Pitch * bucket + i] = flat;
         }
     }
-    if constexpr (CheckMasks) {
-        if (!core && (seen >> 31U)) asc_atomic_add(length + MaxBuckets, 1U);
-    }
+    if (checkMasks && !core && (seen >> 31U)) asc_atomic_add(length + MaxBuckets, 1U);
     asc_syncthreads();
 
     // Post every count (including zero) before the receiving warp can poll.
@@ -289,9 +288,7 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(__gm__ int32_t* 
     asc_threadfence();
     if (!lane) {
         uint32_t encoded = written + 1U;
-        if constexpr (CheckMasks) {
-            if (length[MaxBuckets]) encoded |= MaskedRoutes;
-        }
+        if (length[MaxBuckets]) encoded |= MaskedRoutes;
         asc_stcg(total, encoded);
     }
 }
@@ -306,9 +303,10 @@ __aicore__ inline void publish(const Flow& f, Clock<Trace>& clock)
     // Leave the first shared G1 consumers available while receivers poll counts.
     const uint32_t shift = Packed && f.sharedN() && a.bs <= 256U ? f.upCols() / 2U : 0U;
     const uint32_t owner = (f.core + routing::Owners - shift) & (routing::Owners - 1U);
-    asc_vf_call<routing::exchange<Short, CheckMasks>>(
+    asc_vf_call<routing::exchange<Short>>(
         dim3(routing::Threads, 1, 1), a.ids, reinterpret_cast<__gm__ uint32_t*>(a.gates), a.peers, a.window,
-        f.prefix(0), f.panels(), a.counts, f.total(), a.bs * f.routesN(), a.rank, owner, f.epoch, f.locals(), a.world);
+        f.prefix(0), f.panels(), a.counts, f.total(), a.bs * f.routesN(), a.rank, owner, f.epoch, f.locals(), a.world,
+        static_cast<uint32_t>(CheckMasks));
     fence<PIPE_V, PIPE_S>(0);
     clock.stop(Metadata);
 }
