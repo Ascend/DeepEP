@@ -419,4 +419,4 @@ V2 显式传入 `num_bytes` 时也可将容量留到首次 fresh dispatch 指定
 由框架重启进程。动态 metadata 旧 SDK 不支持该接口。
 
 框架确认清理完成后，由恢复组集体构造新 Buffer。存在其他旧实例时仍须通过组身份及实例编号校验。
-新通信域从 fresh dispatch 开始。验证命令及停卡实验限制见 [EP4 恢复测试](../tests/clos/source/RECOVERY.md)。
+新通信域从 fresh dispatch 开始。

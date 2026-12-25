@@ -77,11 +77,6 @@ class BufferLifecycle:
         self._require_recovery().stop(self)
 
     @exclusive
-    def _get_recovery_state(self) -> dict:
-        """Diagnostic snapshot for tests after quiescence. Does not authorize reuse."""
-        return self._require_recovery().snapshot(self)
-
-    @exclusive
     def resume(self, control_group=None) -> bool:
         """Resume this Buffer in place, rebuilding interrupted communication if needed.
 

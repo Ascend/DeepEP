@@ -62,9 +62,6 @@ static auto buffer_runtime_registry =
         .def("_rebuild_step", &BufferRuntime::RebuildStep)
         .def("_synchronize_rebuild_stream", &BufferRuntime::SynchronizeRebuildStream)
         .def("_submit_rebuild_barrier", &BufferRuntime::SubmitRebuildBarrier)
-#ifdef DEEPEP_TEST_STOP_DEVICE
-        .def("_test_stop_probe", &BufferRuntime::TestStopProbe)
-#endif
         .def("_freeze", &BufferRuntime::Freeze)
         .def("_recovery_state", &BufferRuntime::RecoveryState)
         .def("_prepare_resume", &BufferRuntime::PrepareResume)

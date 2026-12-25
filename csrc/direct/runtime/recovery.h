@@ -56,10 +56,6 @@ public:
         digest_ = (digest_ ^ static_cast<uint64_t>(phase)) * kPrime;
         digest_ = (digest_ ^ mode) * kPrime;
         RecoveryTicket ticket{reinterpret_cast<uint64_t>(address_), previous + 1, generation_};
-#ifdef DEEPEP_TEST_STOP_DEVICE
-        ticket.probe_address = probe_address_;
-        ticket.stop_point = stop_point_;
-#endif
         return ticket;
     }
 
@@ -80,30 +76,14 @@ public:
                 int64_t(digest_ & ~kClosed)};
     }
 
-#ifdef DEEPEP_TEST_STOP_DEVICE
-    // Armed by the sole submitter before launching the target operation.
-    void ArmStopProbe(void* mapped, uint64_t point)
-    {
-        probe_address_ = reinterpret_cast<uint64_t>(mapped);
-        stop_point_ = point;
-    }
-#endif
-
     void Open()
     {
-#ifdef DEEPEP_TEST_STOP_DEVICE
-        ArmStopProbe(nullptr, 0);
-#endif
         state_.fetch_and(~kClosed, std::memory_order_release);
     }
 
 private:
     static constexpr uint64_t kClosed = uint64_t{1} << 63;
     static constexpr uint64_t kPrime = 1099511628211ULL;
-#ifdef DEEPEP_TEST_STOP_DEVICE
-    uint64_t probe_address_ = 0;
-    uint64_t stop_point_ = 0;
-#endif
     const uint64_t generation_;
     void* const address_;
     std::atomic<uint64_t> state_{0};

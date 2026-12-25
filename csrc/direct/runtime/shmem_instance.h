@@ -63,9 +63,6 @@ public:
         return notify_host_wait_;
     }
     void EnableFastRecovery(int64_t generation);
-#ifdef DEEPEP_TEST_STOP_DEVICE
-    std::vector<int64_t> TestStopProbe(int64_t point);
-#endif
     ascend_deepep::runtime::RecoveryProgress* Recovery() const
     {
         return recovery_.get();
@@ -165,10 +162,6 @@ private:
     void ReleaseNotifyHostCounts();
     void ReleaseRecovery();
     std::unique_ptr<ascend_deepep::runtime::RecoveryProgress> recovery_;
-#ifdef DEEPEP_TEST_STOP_DEVICE
-    void* stop_probe_host_ = nullptr;
-    void* stop_probe_device_ = nullptr;
-#endif
     bool resume_prepared_ = false;
     bool local_abort_started_ = false;
     bool sdk_released_ = false;

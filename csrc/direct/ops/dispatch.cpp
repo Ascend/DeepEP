@@ -996,10 +996,6 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         const auto mode = (uint64_t(tiling.block_dim) << 32) | (uint64_t(tiling.udma_workers_per_peer) << 16) |
                           (uint64_t(tiling.udma_qps_per_worker) << 8) | uint64_t(cached_mode);
         tiling.recovery = recovery->Issue(ascend_deepep::runtime::RecoveryPhase::Dispatch, mode, recovery_stream);
-#ifdef DEEPEP_TEST_RECOVERY_INJECTION
-        // Skip only the device acknowledgement, never the real collective.
-        if (std::getenv("DEEPEP_TEST_DROP_DISPATCH_ACK")) tiling.recovery = {};
-#endif
     }
     LaunchDispatchKernel(x, x_scales, topk_idx, topk_weights, num_tokens_per_rank, is_token_in_rank,
                          num_tokens_per_expert, recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights,

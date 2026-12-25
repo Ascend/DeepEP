@@ -379,11 +379,6 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         expert_current += len;
         expert_remaining -= len;
     }
-#ifdef DEEPEP_TEST_STOP_DEVICE
-    if (core_idx == 0)
-        ascend_deepep::TestStopWindow(tiling.recovery, ascend_deepep::StopPoint::NotifySync,
-                                      temporary_ub.ReinterpretCast<uint64_t>());
-#endif
     if (notify_probe) probe_sync_begin = AscendC::GetSystemCycle();
     aclshmemx_sync_vec_all();
     if (notify_probe) {
@@ -595,11 +590,6 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     // prefix reads/plan writes are discarded when rolling back this step.
     if (tiling.recovery.address && core_idx == 0)
         ascend_deepep::PublishRecovery(tiling.recovery, accumulator_ub.ReinterpretCast<uint64_t>());
-#ifdef DEEPEP_TEST_STOP_DEVICE
-    if (core_idx == 0)
-        ascend_deepep::TestStopWindow(tiling.recovery, ascend_deepep::StopPoint::NotifyTail,
-                                      accumulator_ub.ReinterpretCast<uint64_t>());
-#endif
 
     if (tiling.notify_host_counts != 0 && core_idx == 0) {
         const uint64_t counts_ready = notify_probe ? AscendC::GetSystemCycle() : 0;
@@ -709,13 +699,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     aclshmemx_instance_ctx_set(instance_id);
     util_set_ffts_config(ffts_addr);
     ascend_deepep::trace::Begin(slot, sequence, cores, start);
-#ifdef DEEPEP_TEST_STOP_DEVICE
-    ascend_deepep::TestBarrierWindow(recovery, true);
-#endif
     aclshmemx_sync_vec_all();
-#ifdef DEEPEP_TEST_STOP_DEVICE
-    ascend_deepep::TestBarrierWindow(recovery, false);
-#endif
     ascend_deepep::PublishBarrierRecovery(recovery);
     ascend_deepep::trace::Finish(slot, sequence, cores);
 }

@@ -547,11 +547,6 @@ void ShmemInstance::ConnectForRebuild()
     TORCH_CHECK(rebuild_ && !acquired_global_runtime_, "missing SHMEM rebuild preparation");
     ConnectRuntime(*rebuild_);
     CheckIdentity();
-#ifdef DEEPEP_TEST_RECOVERY_INJECTION
-    if (std::getenv("DEEPEP_TEST_FAIL_REBUILD_STREAM")) {
-        throw std::runtime_error("injected instance barrier stream creation failure");
-    }
-#endif
     aclrtStream stream = nullptr;
     ASCEND_DEEPEP_CHECK_ACL(aclrtCreateStream(&stream));
     rebuild_->stream = stream;
@@ -639,46 +634,9 @@ void ShmemInstance::EnableFastRecovery(int64_t generation)
     }
 }
 
-#ifdef DEEPEP_TEST_STOP_DEVICE
-// One shot, per Buffer. Reading point 0 never synchronizes or calls the device.
-// Do not alias host counts: a cancelled notify may still be publishing them.
-std::vector<int64_t> ShmemInstance::TestStopProbe(int64_t point)
-{
-    constexpr size_t bytes = 8 * sizeof(int64_t);
-    TORCH_CHECK(recovery_, "test stop probe requires fast recovery");
-    if (point != 0) {
-        TORCH_CHECK(!stop_probe_host_ && !recovery_->Frozen() && point > 0 &&
-                        point <= static_cast<int64_t>(ascend_deepep::StopPoint::BarrierPeer),
-                    "invalid stop probe");
-        ASCEND_DEEPEP_CHECK_ACL(aclrtMallocHost(&stop_probe_host_, bytes));
-        std::memset(stop_probe_host_, 0, bytes);
-        ASCEND_DEEPEP_CHECK_ACL(
-            aclrtHostRegister(stop_probe_host_, bytes, ACL_HOST_REGISTER_MAPPED, &stop_probe_device_));
-        TORCH_CHECK(stop_probe_device_ && !(reinterpret_cast<uintptr_t>(stop_probe_device_) % 32),
-                    "stop probe requires an aligned Host mapping");
-        recovery_->ArmStopProbe(stop_probe_device_, point);
-    }
-    TORCH_CHECK(stop_probe_device_, "arm stop probe before reading");
-    const auto* words = static_cast<const int64_t*>(stop_probe_host_);
-    std::vector<int64_t> snapshot(8);
-    for (size_t i = 0; i < snapshot.size(); ++i) snapshot[i] = __atomic_load_n(words + i, __ATOMIC_ACQUIRE);
-    return snapshot;
-}
-#endif
-
 void ShmemInstance::ReleaseRecovery()
 {
     if (!recovery_) return;
-#ifdef DEEPEP_TEST_STOP_DEVICE
-    if (stop_probe_device_) {
-        ASCEND_DEEPEP_CHECK_ACL(aclrtHostUnregister(stop_probe_host_));
-        stop_probe_device_ = nullptr;
-    }
-    if (stop_probe_host_) {
-        ASCEND_DEEPEP_CHECK_ACL(aclrtFreeHost(stop_probe_host_));
-        stop_probe_host_ = nullptr;
-    }
-#endif
     ASCEND_DEEPEP_CHECK_ACL(aclrtFree(recovery_->Address()));
     recovery_.reset();
 }
@@ -900,14 +858,6 @@ std::vector<int32_t> ShmemInstance::WaitNotifyHostCounts(std::size_t count, int6
     using Stage = ascend_deepep::runtime::NotifyHostWait::Stage;
     TORCH_CHECK(notify_host_pending_ && count <= notify_count_capacity_, "Notify host counts were not prepared");
     const auto* slots = static_cast<const uint32_t*>(notify_host_counts_);
-#ifdef DEEPEP_TEST_RECOVERY_INJECTION
-    // Cancel on the first real observation, even if slot 0 was already ready.
-    // Keep the pending flag set just as for an external stop callback.
-    if (recovery_ && std::getenv("DEEPEP_TEST_CANCEL_NOTIFY")) {
-        return notify_host_wait_->Wait(slots, count, notify_host_timeout_seconds_, rank_, instance_id_,
-                                       total_observed_ns, [this](Stage) { notify_host_wait_->Abort(); });
-    }
-#endif
     const auto observe = [probe](Stage stage) {
         switch (stage) {
             case Stage::Pending:

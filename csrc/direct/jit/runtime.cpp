@@ -36,9 +36,6 @@ struct ContextState {
 #if DEEPEP_CLOS_DEBUG
         runtime->default_compiler_options.extra_bisheng_flags.push_back("-DDEEPEP_CLOS_DEBUG=1");
 #endif
-#ifdef DEEPEP_TEST_STOP_DEVICE
-        runtime->default_compiler_options.extra_bisheng_flags.push_back("-DDEEPEP_TEST_STOP_DEVICE=1");
-#endif
     }
 };
 

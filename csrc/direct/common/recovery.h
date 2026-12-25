@@ -9,18 +9,7 @@ struct RecoveryTicket {
     uint64_t address = 0;
     uint64_t sequence = 0;
     uint64_t generation = 0;
-#ifdef DEEPEP_TEST_STOP_DEVICE
-    uint64_t probe_address = 0;
-    uint64_t stop_point = 0;
-#endif
 };
-
-#ifdef DEEPEP_TEST_STOP_DEVICE
-enum class StopPoint : uint64_t {
-    NotifySync = 1, NotifyTail, DispatchQuiet, DispatchBeforeAck, DispatchTail, CombineQuiet, CombineTail,
-    BarrierHold, BarrierPeer
-};
-#endif
 
 // One aligned DMA transfer. A cleared or partially updated record is not proof
 // of completion. The record lives outside the reusable symmetric workspace.

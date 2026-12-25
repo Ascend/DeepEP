@@ -47,12 +47,6 @@ public:
     void RebuildStep(std::string stage);
     void SynchronizeRebuildStream();
     void SubmitRebuildBarrier();
-#ifdef DEEPEP_TEST_STOP_DEVICE
-    std::vector<int64_t> TestStopProbe(int64_t point)
-    {
-        return RequireShmem().TestStopProbe(point);
-    }
-#endif
     void Freeze();
     std::vector<int64_t> RecoveryState() const;
     void PrepareResume(int64_t generation, int64_t sequence);

@@ -12,13 +12,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     aclshmemx_instance_ctx_set(instance_id);
     util_set_ffts_config(ffts_addr);
     ascend_deepep::trace::Begin(slot, sequence, cores, start);
-#ifdef DEEPEP_TEST_STOP_DEVICE
-    ascend_deepep::TestBarrierWindow(recovery, true);
-#endif
     aclshmemx_sync_vec_all();
-#ifdef DEEPEP_TEST_STOP_DEVICE
-    ascend_deepep::TestBarrierWindow(recovery, false);
-#endif
     ascend_deepep::PublishBarrierRecovery(recovery);
     ascend_deepep::trace::Finish(slot, sequence, cores);
 }

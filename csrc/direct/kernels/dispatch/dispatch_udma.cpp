@@ -187,18 +187,8 @@ __aicore__ inline void DispatchUdmaKernelImpl(
 
     // DispatchRemote has joined all senders after Quiet. Subsequent handle
     // construction consumes this round's data, not the communication epoch.
-#ifdef DEEPEP_TEST_STOP_DEVICE
-    if (core_idx == 0)
-        ascend_deepep::TestStopWindow(tiling.recovery, ascend_deepep::StopPoint::DispatchBeforeAck,
-                                      resource.template GetBufferByByte<uint64_t>(0));
-#endif
     if (tiling.recovery.address && core_idx == 0)
         ascend_deepep::PublishRecovery(tiling.recovery, resource.template GetBufferByByte<uint64_t>(0));
-#ifdef DEEPEP_TEST_STOP_DEVICE
-    if (core_idx == 0)
-        ascend_deepep::TestStopWindow(tiling.recovery, ascend_deepep::StopPoint::DispatchTail,
-                                      resource.template GetBufferByByte<uint64_t>(0));
-#endif
 
     const int32_t actual_recv_tokens = rank_prefix_gm.GetValue((world_size - 1) * world_size + rank);
     const int32_t recv_tokens_to_copy = DispatchMin(actual_recv_tokens, num_output_tokens);
