@@ -710,6 +710,10 @@ class Kernel : private Mailbox {
         const uint32_t localMinKey = n ? (order[0] & 511U) : 0U;
         const uint32_t localMaxKey = n ? (order[n - 1U] & 511U) : 0U;
         auto meta = ub_[kNicMapUb + kNicMapBytes].ReinterpretCast<uint64_t>();
+        const uint32_t packedN = __popc(uint32_t(packed)) + __popc(uint32_t(packed >> 32U));
+        auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(ub_[Later ? kSecondNicUb : kNicUb].GetPhyAddr());
+        aclshmemx_submit_state_t state{};
+        const bool speculativeLow = Split && !high && packedN != 0U;
         if (Split) {
             meta.SetValue(0U, epoch_);
             meta.SetValue(1U, packed);
@@ -718,6 +722,17 @@ class Kernel : private Mailbox {
             Fence<HardEvent::S_MTE3>(EVENT_ID6);
             DataCopy(Gm<uint64_t>(base_ + RoceMetaOffset(bank_, wave, pair, high), true), meta, 4U);
             Fence<HardEvent::MTE3_S>(EVENT_ID6);
+            if (speculativeLow) {
+                const uint64_t packedSrc = base_ + DenseOffset(bank_, sender, wave, false, 0U);
+                const uint64_t packedDst = base_ + JoinedOffset(bank_, wave, (rank_ & 3U) * kWaveTokens);
+                for (uint32_t j = 0; j < packedN; j += kRoceRowsPerPut) {
+                    const uint32_t len = packedN - j < kRoceRowsPerPut ? packedN - j : kRoceRowsPerPut;
+                    aclshmemx_roce_qp_put_nbi(
+                        reinterpret_cast<__gm__ uint8_t*>(packedDst + uint64_t(j) * WaveCodec::wireBytes),
+                        reinterpret_cast<__gm__ uint8_t*>(packedSrc + uint64_t(j) * WaveCodec::wireBytes),
+                        scratch, len * WaveCodec::wireBytes, peer, qp, 6U, aclshmemx_defer_t(state));
+                }
+            }
             const bool otherHigh = !high;
             do {
                 ReadGm(meta, base_ + RoceMetaOffset(bank_, wave, pair, otherHigh), kLine);
@@ -729,7 +744,6 @@ class Kernel : private Mailbox {
         const uint32_t otherMaxKey = Split ? uint32_t(meta.GetValue(3U) >> 16U) : 0U;
         const bool rangesOrdered =
             !Split || !n || ((high && otherMaxKey < localMinKey) || (!high && localMaxKey < otherMinKey));
-        const uint32_t packedN = __popc(uint32_t(packed)) + __popc(uint32_t(packed >> 32U));
         const uint64_t otherPacked = Split ? meta.GetValue(1U) : 0ULL;
         const uint32_t otherPackedN = __popc(uint32_t(otherPacked)) + __popc(uint32_t(otherPacked >> 32U));
         const bool joined = Split && lowN + highN <= kWaveTokens && rangesOrdered &&
@@ -760,18 +774,18 @@ class Kernel : private Mailbox {
         Fence<HardEvent::S_MTE3>(EVENT_ID6);
         DataCopy(Gm<uint64_t>(ctrl, true), fragment, (bytes + kLine) / sizeof(uint64_t));
 
-        auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(ub_[Later ? kSecondNicUb : kNicUb].GetPhyAddr());
-        aclshmemx_submit_state_t state{};
         if (joined) {
             const uint64_t packedSrc = base_ + DenseOffset(bank_, sender, wave, high, 0U);
             const uint64_t packedDst = base_ + JoinedOffset(bank_, wave, (rank_ & 3U) * kWaveTokens);
             const uint64_t remoteOff = high ? uint64_t(otherPackedN) * WaveCodec::wireBytes : 0ULL;
-            for (uint32_t j = 0; j < packedN; j += kRoceRowsPerPut) {
-                const uint32_t len = packedN - j < kRoceRowsPerPut ? packedN - j : kRoceRowsPerPut;
-                aclshmemx_roce_qp_put_nbi(
-                    reinterpret_cast<__gm__ uint8_t*>(packedDst + remoteOff + uint64_t(j) * WaveCodec::wireBytes),
-                    reinterpret_cast<__gm__ uint8_t*>(packedSrc + uint64_t(j) * WaveCodec::wireBytes), scratch,
-                    len * WaveCodec::wireBytes, peer, qp, 6U, aclshmemx_defer_t(state));
+            if (high || !speculativeLow) {
+                for (uint32_t j = 0; j < packedN; j += kRoceRowsPerPut) {
+                    const uint32_t len = packedN - j < kRoceRowsPerPut ? packedN - j : kRoceRowsPerPut;
+                    aclshmemx_roce_qp_put_nbi(
+                        reinterpret_cast<__gm__ uint8_t*>(packedDst + remoteOff + uint64_t(j) * WaveCodec::wireBytes),
+                        reinterpret_cast<__gm__ uint8_t*>(packedSrc + uint64_t(j) * WaveCodec::wireBytes), scratch,
+                        len * WaveCodec::wireBytes, peer, qp, 6U, aclshmemx_defer_t(state));
+                }
             }
             const uint64_t rawSrc = base_ + ExpertStageOffset(bank_, sender, start);
             const uint64_t rawDst = base_ + DirectOffset(bank_, 0U, 0U);
