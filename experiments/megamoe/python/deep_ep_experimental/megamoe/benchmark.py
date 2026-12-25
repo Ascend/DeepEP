@@ -137,7 +137,14 @@ def main():
         "--golden-dir", type=Path, default=Path("benchmark-golden"), help="Precomputed CPU Golden cache"
     )
     parser.add_argument("--relative-rmse", type=float, default=0.02, help="Timer on/off output tolerance only")
+    parser.add_argument("--clock-align", type=int, choices=(0, 1), default=0, help="Gate each round by device clock")
+    parser.add_argument("--clock-align-lead-us", type=int, default=200000)
+    parser.add_argument("--flush-l2", action="store_true", help="Flush device L2 before every measured call")
     args = parser.parse_args()
+    if not 0 < args.clock_align_lead_us <= 1_000_000:
+        parser.error("--clock-align-lead-us must be in [1, 1000000]")
+    if args.mode == "accuracy" and not args.timer and (args.clock_align or args.flush_l2):
+        parser.error("Per-round controls require --mode perf or --timer")
     config = load_config(args.config, args.bs_values)
     if args.check_tokens < 0 or not 0 < args.relative_rmse < 1:
         parser.error("Invalid accuracy sample count or tolerance")
@@ -159,6 +166,7 @@ def main():
 
 def run(args, config, group):
     import torch
+    from .clock import ClockGate, summarize_aligned
     from .api import SymmBuffer, fp8_fp4_mega_moe, transform_weights_for_mega_moe
     from .reference import make_weights, quantize_input
     from .validation import collective_check
@@ -177,6 +185,9 @@ def run(args, config, group):
             args.timer_ranks,
             args.check_tokens,
             args.relative_rmse,
+            args.clock_align,
+            args.clock_align_lead_us,
+            args.flush_l2,
         ),
     )
     timer_ranks = args.timer_ranks if args.timer_ranks is not None else list(range(min(world, 8)))
@@ -218,6 +229,9 @@ def run(args, config, group):
         api="fp8_fp4_mega_moe",
         numerical_contract="ascend_post_gmm2_route_weight_v1",
         measurement="full_moe",
+        clock_align=bool(args.clock_align),
+        clock_align_lead_us=args.clock_align_lead_us if args.clock_align else None,
+        flush_l2=args.flush_l2,
         weight_storage=dict(routed="FP4_E2M1", shared="FP8_E4M3" if config["shared_weight_bits"] == 8 else "FP4_E2M1"),
         created_utc=datetime.now(timezone.utc).isoformat(),
         build=json.loads(files("deep_ep").joinpath("_build_info.json").read_text()),
@@ -297,8 +311,18 @@ def run(args, config, group):
                 **shared_kwargs,
             )
 
-        prefix = None
-        if args.mode == "perf" or args.timer:
+        prefix = gate = None
+        if args.clock_align or args.flush_l2:
+            gate = ClockGate(
+                group,
+                torch,
+                case,
+                bs,
+                align=bool(args.clock_align),
+                lead_us=args.clock_align_lead_us,
+                flush_l2=args.flush_l2,
+            )
+        elif args.mode == "perf" or args.timer:
             error = None
             try:
                 alignment = config["alignment"]
@@ -348,12 +372,14 @@ def run(args, config, group):
                     flush=True,
                 )
         else:
-            samples = collect_profile(call, group, torch, config, prefix, case / "profiler", bs)
+            samples = collect_profile(call, group, torch, config, prefix, case / "profiler", bs, gate=gate)
             (case / "kernel_samples.json").write_text(json.dumps(samples, indent=2), encoding="utf-8")
             timings = [sample["duration_us"] for sample in samples]
             per_rank = group.all_gather(timings, f"profiling BS={bs}")
             report = summarize_rounds(per_rank, int(os.environ["LOCAL_WORLD_SIZE"]))
-            report["alignment"] = config["alignment"]
+            report["alignment"] = gate.finish("profile") if gate else config["alignment"]
+            critical = summarize_aligned(per_rank)
+            report["rank_max_all_rounds"] = critical
             report["measurement"] = "full_moe"
             report["backend"] = buffer.last_launched_backend
             report["kernel_names"] = sorted({sample["name"] for sample in samples})
@@ -362,8 +388,10 @@ def run(args, config, group):
                 print(
                     f"[PERF] BS={bs} backend={buffer.last_launched_backend} MegaMoe E2E={report['mean_us']:.3f}us "
                     f"rank-max-mean={report['rank_max_mean_us']:.3f}us "
+                    f"rank-max-all-rounds P50={critical['p50_us']:.3f}us P95={critical['p95_us']:.3f}us "
+                    f"clock_align={args.clock_align} flush_l2={args.flush_l2} "
                     f"rounds={report['rounds']}/{report['recorded_rounds']} "
-                    f"(last ceil(iters/2); kernel Duration; rank-min mean; timer off)",
+                    f"(means use tail half, percentiles use all rounds; kernel Duration; timer off)",
                     flush=True,
                 )
         if args.timer:
@@ -380,8 +408,10 @@ def run(args, config, group):
                 call()
             torch.npu.synchronize()
             group.barrier(f"timer batch BS={bs}")
-            enqueue_batch(call, torch, prefix, config["alignment"], config["iters"], timer)
+            enqueue_batch(call, torch, prefix, config["alignment"], config["iters"], timer, gate=gate)
             torch.npu.synchronize()
+            if gate:
+                gate.finish("timer")
             if uninstrumented is not None:
                 from .reference import error_metrics
 

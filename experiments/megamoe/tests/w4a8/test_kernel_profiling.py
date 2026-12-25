@@ -31,7 +31,10 @@ def kernel(start, duration, name="mega_moe_kernel<true>"):
 
 def test_samples_merge_shards_sort_and_keep_slow_round(tmp_path):
     write_samples(tmp_path / "one/kernel_details.csv", [kernel(300, 10000), kernel(100, 200)])
-    write_samples(tmp_path / "two/kernel_details_1.csv", [kernel(200, 210), kernel(50, 100000, "Exp")])
+    write_samples(
+        tmp_path / "two/kernel_details_1.csv",
+        [kernel(200, 210), kernel(50, 100000, "Exp"), kernel(60, 200000, "ep_clock_gate")],
+    )
     samples = read_kernel_samples(tmp_path, 3)
     assert [s["duration_us"] for s in samples] == [200, 210, 10000]
     assert samples[-1]["row"] == 2 and "one" in samples[-1]["file"]

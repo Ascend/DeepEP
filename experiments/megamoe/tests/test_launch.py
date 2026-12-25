@@ -64,6 +64,25 @@ def test_missing_environment_is_explicit(configuration, monkeypatch):
         launcher.make_plan(launcher.parse_args(configuration))
 
 
+def test_per_round_controls_reach_workers(configuration, monkeypatch, tmp_path):
+    monkeypatch.setenv("CONDA_BASE", str(tmp_path))
+    monkeypatch.setenv("ASCEND_ENV", str(tmp_path / "env.sh"))
+    spec = importlib.util.spec_from_file_location("megamoe_batch_node", SCRIPTS / "batch_node.py")
+    node = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(node)
+    opts = ["--clock-align", "1", "--clock-align-lead-us", "50000", "--flush-l2"]
+    for flags in ([], opts):
+        plan = launcher.make_plan(launcher.parse_args(configuration + flags))
+        cmd = node.benchmark_command(plan, tmp_path, 1, 96)
+        if flags:
+            start = cmd.index("--clock-align")
+            assert cmd[start : start + len(opts)] == flags
+        else:
+            assert "--clock-align" not in cmd and "--flush-l2" not in cmd
+    with pytest.raises(ValueError, match="lead-us"):
+        launcher.make_plan(launcher.parse_args(configuration + ["--clock-align-lead-us", "0"]))
+
+
 def test_master_override_and_default(configuration):
     hosts = [f"192.0.2.{i}" for i in range(1, 5)]
     assert launcher.select_hosts({"hosts": hosts}, 32) == hosts
