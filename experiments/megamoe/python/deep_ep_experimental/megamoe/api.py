@@ -124,6 +124,9 @@ class SymmBuffer:
     protocol by default. The selected MTE or LL protocol handles actual rows
     without padding. Set variable_token_counts=True explicitly when a larger
     capacity must accept different local batch sizes.
+    Ordinary MTE supports capacities up to 65536 for both W4 modes, subject
+    to symmetric window and workspace limits. Above 1024, both modes default
+    to fixed counts and routing weights applied after GMM2.
     Shared experts never use route weights.
     Differentiable BF16 forwards retain independent states for their backwards.
     """
@@ -276,7 +279,7 @@ class SymmBuffer:
                 if hidden % 64 or intermediate_hidden % 128:
                     raise ValueError("hidden must be divisible by 64; intermediate_hidden by 128")
                 if mma_type == "fp4xfp4" and not mte_capable:
-                    raise ValueError("A4W4 Wave requires H aligned to 256, I <= 4096, S0/S1 and capacity <= 1024")
+                    raise ValueError("A4W4 MTE requires H aligned to 256, I <= 4096, S0/S1 and capacity <= 65536")
                 if not mte_capable and not urma_ok:
                     if hidden < 1024 or intermediate_hidden > 4096:
                         raise ValueError("Shape outside MTE bounds [H>=1024, I<=4096] and unsupported by URMA")

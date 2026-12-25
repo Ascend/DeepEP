@@ -31,6 +31,13 @@ uint32_t DispatchCopyBytes(const MegaMoeOptimizedTilingData& t)
     return optimized::MakeMxDispatchRecord(t.h, packing, optimized::RouteWeightCount(t)).quantTokenScaleAlignBytes;
 }
 
+uint32_t DispatchFixedBytes(const MegaMoeOptimizedTilingData& t)
+{
+    const auto& c = t.dispatchBufferConfig;
+    return AlignUp(t.epWorldSize * t.moeExpertPerRank * 4U, 32U) + AlignUp(t.moeExpertPerRank * 4U, 32U) +
+           c.bufferCount * (c.copyBufferBytes + 32U);
+}
+
 void SetSendMaskConfigs(MegaMoeOptimizedTilingData& t, uint64_t flag_elements, uint32_t ub)
 {
     const uint32_t reset_per_core = static_cast<uint32_t>(CeilDiv(flag_elements, t.blockAivNum));
@@ -144,6 +151,19 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
         constexpr auto meta_end = (200U << 10) + Layout::CombineMetaRows * Layout::MetaWords * sizeof(int32_t);
         TORCH_CHECK(platform.ub >= meta_end && uint64_t(world) * local_experts * sizeof(int32_t) <= (64U << 10),
                     "A4W4 Wave requires 208 KiB UB and a count prefix within 64 KiB");
+        // DispatchNextWave drains the previous Combine ring, but the AIC can
+        // already be writing GMM1 rows at A4DispatchLimit. Split only the
+        // index batch, keeping the global receive capacity and copy slots.
+        constexpr uint32_t step = 256U;
+        const uint32_t fixed = DispatchFixedBytes(t);
+        TORCH_CHECK(fixed + step * sizeof(int32_t) <= Layout::A4DispatchLimit,
+                    "A4W4 dispatch cannot fit an aligned route batch below the GMM1 tile");
+        auto& c = t.dispatchBufferConfig;
+        const uint32_t limit = (Layout::A4DispatchLimit - fixed) / (step * sizeof(int32_t)) * step;
+        if (static_cast<uint32_t>(c.routeItemsPerBatch) > limit) {
+            c.routeItemsPerBatch = static_cast<int32_t>(limit);
+            c.routeBatchCount = static_cast<int32_t>(CeilDiv(max_tokens, limit));
+        }
     } else if (is_a8w4) {
         optimized::FitAiv1Dispatch(t, platform.ub, MegaMoeOptimized::MIN_DISPATCH_BUFFER_COUNT,
                                    optimized::Aiv1AsyncEvents::CombineSlots);
@@ -168,11 +188,9 @@ std::map<std::string, int64_t> Plan::flash_schedule() const
     if (!optimized_tiling_) return {};
     const auto& t = *optimized_tiling_;
     const auto& c = t.dispatchBufferConfig;
-    const auto metadata = AlignUp(t.epWorldSize * t.moeExpertPerRank * 4U, 32U) + AlignUp(t.moeExpertPerRank * 4U, 32U);
     using MegaMoePanel::PullLayout;
-    const auto dispatch = t.panelPipeline
-                              ? PullLayout::endOffset(is_a4w4_) - PullLayout::Bases + 32U
-                              : metadata + c.routeItemsPerBatch * 4U + c.bufferCount * (c.copyBufferBytes + 32U);
+    const auto dispatch = t.panelPipeline ? PullLayout::endOffset(is_a4w4_) - PullLayout::Bases + 32U
+                                          : DispatchFixedBytes(t) + c.routeItemsPerBatch * 4U;
     const auto remote = t.panelPipeline && t.epWorldSize > 8U ? t.epWorldSize - 8U : 0U;
     return {{"uses_ll", t.panelPipeline},
             {"ctp_planes", remote ? 2 : 0},

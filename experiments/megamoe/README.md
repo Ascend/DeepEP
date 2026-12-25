@@ -114,7 +114,8 @@ A8W4 后乘权时，LL 和普通 MTE 对中间激活使用不同的 FP8 缩放�
 - LL 支持量化前乘权和 GMM2 后乘权的 A8W4、A4W4、标准 SwiGLU（可选正限幅）、缓冲区内的量化输入和同宽 A8W8 共享专家。权重可用连续的预处理张量或 A8W4 连续 `PreparedWeights`。TensorList、训练、软限幅和融合 RMSNorm 继续按各自能力选路。
 - LL 窗口占用 `38 MiB + 4 * 1024 * H * K` 字节，包含两个回传区。普通 Wave 支持同一配置时，单精度缓冲区为其保留独立地址。各 rank 在预热时共同确定执行路径。更换权重、输入来源或融合操作后，同序执行 `prepare(B)` 并重新预热。图捕获与计时期间复用同一组权重和缓冲区。LL 需要实时路由，计算回放使用普通 MTE。
 - 在 `torch.inference_mode()` 下原地更新权重或 scale 后，所有 rank 必须同序调用 `buffer.invalidate_ll_weights()`，再调用 `prepare(B)` 并完成一次预热，避免复用旧的 LL 权重 panel。
-- 普通 MTE 的 A4W4 支持 EP2～128、每卡 1～128 个专家、S0/S1、固定容量 1～1024、H 按 256 对齐、I 为 256～4096 的 128 倍数。使用 `mma_type="fp4xfp4"`，按 `layout="a4w4_nd"` 准备权重，调用 `fp4_fp4_mega_moe`。
+- 普通 MTE 的 A4W4 支持 EP2～128、每卡 1～128 个专家、S0/S1、每卡容量 1～65536、H 为 1024～8192 的 256 倍数、I 为 256～4096 的 128 倍数。使用 `mma_type="fp4xfp4"`，按 `layout="a4w4_nd"` 准备权重，调用 `fp4_fp4_mega_moe`。
+- 65536 是输入行数上限。实际可用容量还受 1 GiB 对称通信窗口和工作区显存限制，取决于 H、TopK、专家数和乘权位置。容量超过 1024 时，普通 A4W4 与 A8W4 一样默认等长、GMM2 后乘权。各卡 BS 不同时显式设置 `variable_token_counts=True`，量化前乘权时显式设置 `route_weight_before_quant=True`。两项可独立选择。LL 的容量上限仍为 1024。
 
 **变长 W4 的协议和执行计划**
 
@@ -441,6 +442,15 @@ Ascend950 设备验证按配置分别记录：
 - 各 EP 规模分别核验。性能对照固定输入、软件版本和计时范围，分别记录各测试入口的性能指标。
 
 ### W4 变长和路由切换验证
+
+单机双卡可用下列命令检查普通 MTE A4W4 跨过 1024 的批量切换。测试复用同一个缓冲区，按顺序重复两轮，并核对后端、专家计数和全部输出。去掉 `--variable-capacity 4097` 可测等长输入，去掉 `--no-route-weight-before-quant` 可测前乘权。切换参数时请使用新的输出目录。
+
+```bash
+torchrun --standalone --nproc-per-node=2 experiments/megamoe/tests/w4a4/npu_cascade.py \
+  --experts 16 --hidden 1024 --intermediate-hidden 256 --topk 6 --mode a4w4 \
+  --require-mte --bs-values 1024,1025,2048,4097 --variable-capacity 4097 \
+  --no-route-weight-before-quant --repeat-batches 2 --output-dir ./a4-mte-variable-post
+```
 
 单机 EP8 可在配置好 SHMEM 端口后运行以下命令，在同一个计划中依次检查全有效、最后一张卡屏蔽一个槽、全部屏蔽和恢复有效。加 `--require-mte` 时只接受普通优化 MTE Wave，去掉该参数时要求 LL。可切换为 `--mode a4w4`，也可加 `--no-shared` 测试无共享专家的情况。
 

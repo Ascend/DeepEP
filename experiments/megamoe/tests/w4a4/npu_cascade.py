@@ -4,6 +4,8 @@ Launch once per expert count and precision with torchrun.
 Example arguments: npu_cascade.py --experts 448 --mode a4w4 --output-dir results
 Add --check-route-switch --bs-values 32,64,128 to change IDs on the same
 plan. Add --variable-ll-capacity 1024 for unequal local sizes.
+Use --require-mte --variable-capacity 4097 --bs-values 1025,4097
+to check ordinary MTE with unequal sizes beyond the LL window.
 Use --bs-values 32,63,64,65 --repeat-batches 20 to exercise bank reuse
 when ranks have equal counts but the next launch changes the batch size.
 
@@ -50,7 +52,7 @@ def arguments(mixed=False):
             "--repeat-batches",
             type=int,
             default=1,
-            help="Replay the same BS sequence and require identical LL results before comparison",
+            help="Replay the same BS sequence and require identical results on the requested path",
         )
         parser.add_argument(
             "--variable-ll-capacity",
@@ -83,10 +85,9 @@ def arguments(mixed=False):
     if not mixed and args.mask_routes and not args.variable_ll_capacity:
         parser.error("--mask-routes requires --variable-capacity")
     if not mixed and (
-        args.repeat_batches < 1
-        or (args.repeat_batches > 1 and (args.require_mte or args.check_route_switch or args.check_queue_overflow))
+        args.repeat_batches < 1 or (args.repeat_batches > 1 and (args.check_route_switch or args.check_queue_overflow))
     ):
-        parser.error("Use a positive repeat count. Repeats require plain LL batches")
+        parser.error("Use a positive repeat count. Repeats cannot combine with route switches or overflow checks")
     return args
 
 
@@ -132,8 +133,9 @@ def launch(args, run):
                 config["variable_ll_capacity"] = args.variable_ll_capacity
                 config["mask_routes"] = args.mask_routes
         capacity = config.get("variable_ll_capacity", max(config["bs_values"]))
-        if config.get("check_route_switch") and not max(config["bs_values"]) <= capacity <= 1024:
-            raise ValueError("Route switch checks require capacity in [largest BS, 1024]")
+        limit = 65536 if config.get("require_mte") else 1024
+        if config.get("check_route_switch") and not max(config["bs_values"]) <= capacity <= limit:
+            raise ValueError(f"Route switch checks require capacity in [largest BS, {limit}]")
         hccl = world > per_host and ll_eligible(
             world,
             per_host,
@@ -285,8 +287,9 @@ def build_batches(group, config, routing):
             sizes = EP32_SIZES.get(bs) if world == 32 else None
             if sizes is None:
                 sizes = [max(1, bs - (r % 2)) for r in range(world)]
-            if not max(sizes) <= config["variable_ll_capacity"] <= 1024:
-                raise ValueError("Each local BS must fit the test capacity in [1, 1024]")
+            limit = 65536 if config.get("require_mte") else 1024
+            if not max(sizes) <= config["variable_ll_capacity"] <= limit:
+                raise ValueError(f"Each local BS must fit the test capacity in [1, {limit}]")
         x, ids, probs = inputs(config, rank, sizes[rank], routing, world=world)
         if variable and routing == "balanced":
             k = ids.shape[1]
@@ -363,7 +366,7 @@ def standalone(group, config, mode):
     model = dict(config["model"])
     if mode == "a8w8":
         model["num_shared_experts"] = 0
-    variable = None if config.get("check_route_switch") else "variable_ll_capacity" in config
+    variable = bool(config.get("check_route_switch")) or "variable_ll_capacity" in config
     return SymmBuffer(
         group,
         **model,
@@ -570,6 +573,24 @@ def relative_errors(actual, expected):
     )
 
 
+def matches_path(config, item):
+    if config.get("require_mte"):
+        if item["mode"] == "a4w4":
+            schedule = item["schedule"]
+            if schedule["routed_bits"] != 4 or schedule["dispatch_ub_bytes"] > 112 * 1024:
+                return False
+            variable = bool(config.get("check_route_switch")) or "variable_ll_capacity" in config
+            if (
+                item["variable_token_counts"] != variable
+                or item["route_weight_before_quant"] != config["route_weight_before_quant"]
+            ):
+                return False
+        return item["backend"] == "mte_optimized" and not item["last_launched_ll"]
+    if "variable_ll_capacity" in config or config.get("check_route_switch") or "repeat_batches" in config:
+        return item["last_launched_ll"]
+    return True
+
+
 def run_cascade(group, args, config, path):
     import torch
 
@@ -610,7 +631,7 @@ def run_cascade(group, args, config, path):
     for iteration in range(1, config.get("repeat_batches", 1)):
         for batch, actual, item in observed.values():
             repeated, check = forward(view, args.mode, batch, prepared, args.activation_clamp)
-            if not (check["last_launched_ll"] and check["passed"] and torch.equal(actual, repeated)):
+            if not (matches_path(config, check) and check["passed"] and torch.equal(actual, repeated)):
                 item.setdefault("failed_repeats", []).append(iteration + 1)
                 item["passed"] = False
     torch.npu.synchronize()
@@ -625,10 +646,7 @@ def run_cascade(group, args, config, path):
     for name, (batch, actual, item) in observed.items():
         if config.get("check_route_switch"):
             item["case"] = name
-        if config.get("require_mte"):
-            item["passed"] &= item["backend"] == "mte_optimized" and not item["last_launched_ll"]
-        elif "variable_ll_capacity" in config or config.get("check_route_switch") or "repeat_batches" in config:
-            item["passed"] &= item["last_launched_ll"]
+        item["passed"] &= matches_path(config, item)
         reference = cascade(
             batch,
             raw,

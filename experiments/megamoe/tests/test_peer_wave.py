@@ -98,6 +98,52 @@ def test_a4_mte_layout_is_independent_of_ll(ep, experts, h, inner, k, shared):
     assert not backend.mte_config_supported(ep, experts, 1024, k, h + 64, inner, "fp4xfp4", shared)
 
 
+@pytest.mark.parametrize("capacity", [1025, 4096, 65536])
+def test_large_a4_capacity_is_mte_only(peer, capacity):
+    # Admission checks geometry. The native window query checks the byte limit separately.
+    peer.update(mma_type="fp4xfp4", capacity=capacity)
+    assert not backend.ll_eligible(**peer)
+    assert backend.mte_config_supported(2, 16, capacity, 2, 1024, 256, "fp4xfp4", 1)
+    for invalid in (0, 65537):
+        assert not backend.mte_config_supported(2, 16, invalid, 2, 1024, 256, "fp4xfp4", 1)
+
+
+@pytest.mark.parametrize("pre", [None, False, True])
+@pytest.mark.parametrize("variable", [None, False, True])
+def test_large_a4_prepares_mte_with_requested_protocol(backend, pre, variable):
+    backend.ext.ll_device_supported = lambda: True
+    sizes = []
+
+    def size(*args, **kwargs):
+        sizes.append((args[2], kwargs))
+        return 2 << 20
+
+    backend.ext.buffer_size = size
+    buf = api.SymmBuffer(
+        backend.buffer.group,
+        16,
+        2048,
+        6,
+        1024,
+        256,
+        1,
+        "fp4xfp4",
+        ranks_per_node=2,
+        route_weight_before_quant=pre,
+        variable_token_counts=variable,
+    )
+    try:
+        assert buf._session_backend == "mte" and not buf.uses_ll
+        assert buf.route_weight_before_quant is bool(pre)
+        assert buf.variable_token_counts is bool(variable)
+        assert sizes == [(2048, dict(is_a4w4=True, route_weight_before_quant=bool(pre)))]
+        buf.prepare(1025)
+        assert buf._plan.bs == 1025 and buf._plan.plan_kwargs["is_a4w4"]
+        assert "ll_channels" not in buf._plan.plan_kwargs
+    finally:
+        buf.destroy()
+
+
 def test_dedicated_queue_required(peer, monkeypatch):
     monkeypatch.setenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "elastic")
     assert not backend.ll_eligible(**peer)
