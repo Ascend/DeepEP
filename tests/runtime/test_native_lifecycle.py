@@ -64,6 +64,7 @@ def _build_lifecycle(tmp_path_factory, *options):
         "normal",
         "multi-buffer",
         "multi-config",
+        "multi-independent",
         "multi-init-fault",
         "multi-init-rollback",
         "instance-limit",

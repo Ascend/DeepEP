@@ -10,6 +10,7 @@ namespace {
 std::recursive_mutex mutex;
 // 128 IDs work with both HBM-only and HBM+DRAM SDK builds.
 std::array<bool, 128> occupied{};
+std::array<bool, 128> independent{};
 std::string configuration;
 }  // namespace
 
@@ -17,11 +18,18 @@ extern "C" std::recursive_mutex* deepep_instance_mutex()
 {
     return &mutex;
 }
-extern "C" bool deepep_has_instances()
+extern "C" bool deepep_has_any_instances()
 {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     for (bool used : occupied)
         if (used) return true;
+    return false;
+}
+extern "C" bool deepep_has_instances()
+{
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    for (size_t id = 0; id < occupied.size(); ++id)
+        if (occupied[id] && !independent[id]) return true;
     return false;
 }
 
@@ -47,12 +55,23 @@ extern "C" uint32_t deepep_reserve_instance(const char* requested)
             throw std::runtime_error(
                 "Live Buffers require the same device, EP membership and SHMEM transport configuration");
     } else {
-        if (aclshmemx_init_status() != ACLSHMEM_STATUS_NOT_INITIALIZED)
+        if (!deepep_has_any_instances() && aclshmemx_init_status() != ACLSHMEM_STATUS_NOT_INITIALIZED)
             throw std::runtime_error("SHMEM is owned outside DeepEP");
         configuration = requested;
     }
     const auto id = deepep_next_instance();
     occupied[id] = true;
+    independent[id] = false;
+    return id;
+}
+extern "C" uint32_t deepep_reserve_independent_instance()
+{
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    if (!deepep_has_any_instances() && aclshmemx_init_status() != ACLSHMEM_STATUS_NOT_INITIALIZED)
+        throw std::runtime_error("SHMEM is owned outside DeepEP");
+    const auto id = deepep_next_instance();
+    occupied[id] = true;
+    independent[id] = true;
     return id;
 }
 extern "C" void deepep_release_instance(uint32_t id)
@@ -60,6 +79,7 @@ extern "C" void deepep_release_instance(uint32_t id)
     std::lock_guard<std::recursive_mutex> lock(mutex);
     if (id >= occupied.size() || !occupied[id]) throw std::runtime_error("Invalid SHMEM instance release");
     occupied[id] = false;
+    independent[id] = false;
     if (!deepep_has_instances()) configuration.clear();
 }
 namespace deepep {

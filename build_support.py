@@ -628,6 +628,8 @@ def publish_source_native(destination, *, dispatch_jit=True, megamoe=False):
     for name in required:
         if not (destination / name).is_file():
             raise RuntimeError(f"Incomplete native build: {destination / name}")
+    if (destination / "libdeepep_ubmem.so").is_file():
+        names.append("libdeepep_ubmem.so")
     names.extend(sorted(directories))
     anchor = package / ".native-build"
     storage = ROOT / "build" / "source-native"

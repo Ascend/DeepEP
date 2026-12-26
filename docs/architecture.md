@@ -28,6 +28,7 @@ Python Runtime → C++ Session → SHMEM / CANN
 | `deep_ep/__init__.py` | 公开对象导出 |
 | `deep_ep/buffers/elastic.py`、`_elastic_layout.py` | V2 参数校验、HT/LL 选择、容量计算、返回组织 |
 | `deep_ep/buffers/legacy.py`、`deep_ep/_config.py` | V1 资源入口及兼容签名 |
+| `deep_ep/buffers/engram.py`、`_ubmem.py`、`csrc/engram/` | Ascend 950 UBMEM 分布式 Engram 查表缓冲、独立 SHMEM 实例控制面运行时与按需 JIT 核函数 |
 | `deep_ep/_native.py` | 原生扩展延迟加载与 SDK 身份校验 |
 | `deep_ep/_runtime.py` | 进程级资源 owner、框架通信流和进程组协调 |
 | `deep_ep/utils/event.py` | NPU 事件、流等待与 Tensor 引用管理 |

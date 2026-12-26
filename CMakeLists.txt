@@ -45,6 +45,18 @@ target_link_options(_C PRIVATE -Wl,-z,relro,-z,now,-z,noexecstack)
 # SDKs are external dependencies. Never embed checkout/toolkit absolute RPATHs.
 set_target_properties(_C PROPERTIES INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LINK_PATH FALSE)
 install(TARGETS _C LIBRARY DESTINATION .)
+add_library(deepep_ubmem SHARED csrc/engram/ubmem_runtime.cpp)
+target_include_directories(deepep_ubmem PRIVATE csrc "${ASCEND_HOME_PATH}/include" "${SHMEM_ROOT}/include")
+target_link_libraries(deepep_ubmem PRIVATE ascendcl shmem deepep_instances ${CMAKE_DL_LIBS})
+target_compile_definitions(deepep_ubmem PRIVATE DEEPEP_ENGRAM_HAS_INSTANCES=1)
+target_compile_options(deepep_ubmem PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-O2>" -Wall -Wextra -Werror -fstack-protector-strong)
+target_compile_options(deepep_ubmem PRIVATE "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=."
+    "-ffile-prefix-map=${SHMEM_ROOT}=SHMEM_SDK" "-ffile-prefix-map=${ASCEND_HOME_PATH}=CANN_SDK")
+target_compile_definitions(deepep_ubmem PRIVATE "$<$<NOT:$<CONFIG:Debug>>:_FORTIFY_SOURCE=2>")
+target_link_options(deepep_ubmem PRIVATE -Wl,-z,relro,-z,now,-z,noexecstack)
+set_target_properties(deepep_ubmem PROPERTIES INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LINK_PATH FALSE)
+install(TARGETS deepep_ubmem LIBRARY DESTINATION .)
+install(FILES csrc/engram/engram_fetch.hpp csrc/engram/ubmem_runtime.cpp csrc/engram/engram_pybind.cpp DESTINATION _engram_src)
 include(cmake/Direct.cmake)
 separate_arguments(_torch_flags NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
 # Torch's CXX_STANDARD is not inherited by targets that link against it.

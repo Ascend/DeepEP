@@ -462,6 +462,28 @@ int main(int argc, char** argv)
         if (mode == "multi-config") {
             fails([&]() { deepep::Session b(0, 4, expected_bytes, "tcp://127.0.0.1:19100", 30); });
             assert(deepep_next_instance() == 1 && a.workspace() == original && finalized == 0);
+        } else if (mode == "multi-independent") {
+            // An independent SHMEM instance (e.g. EngramBuffer on a different group) shares the
+            // 128-slot ID table without colliding with managed Session configuration checks.
+            const uint32_t indep_id = deepep_reserve_independent_instance();
+            assert(indep_id == 1 && deepep_has_instances() && deepep_has_any_instances());
+            assert(!deepep_is_only_instance(0) && !deepep_is_only_instance(1));
+            assert(!deepep::Session::busy());
+            // Another managed Session with matching configuration still succeeds on slot 2.
+            auto b = create();
+            assert(b.instance_id() == 2);
+            b.close();
+            a.close();
+            // Managed configuration clears while the independent instance stays reserved.
+            assert(!deepep_has_instances() && deepep_has_any_instances() && !deepep::Session::busy());
+            // A managed Session with a different EP size can now initialize alongside the independent instance.
+            expected_world = 4;
+            deepep::Session c(0, 4, expected_bytes, "tcp://127.0.0.1:19100", 30);
+            assert(c.instance_id() == 0);
+            c.close();
+            deepep_release_instance(indep_id);
+            assert(!deepep_has_instances() && !deepep_has_any_instances() && !deepep::Session::busy());
+            return 0;
         } else if (mode == "multi-init-fault") {
             init_status = -1;
             fails(create);

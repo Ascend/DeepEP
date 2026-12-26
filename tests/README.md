@@ -18,6 +18,7 @@ Modified by Joyce_An 2026
 | `elastic/test_combine.py` | HT dispatch → 专家输出 → BF16 combine、独立权重回传、重复调用及输出生命周期 |
 | `elastic/test_ep_low_latency.py` | LL 返回、精度、重复 combine，以及 profiler kernel 耗时 |
 | `elastic/test_low_latency_host.py`、`elastic/test_ll_st_contract.py` | LL Host 分支、计数通信、启动参数、测试参考及统计 |
+| `engram/` | `EngramBuffer` Host 契约、多核数/拓扑解析、生命周期与并发单测，以及 `benchmarks/engram` 离线计划与统计回归 |
 | `integration/` | CPU/NPU 测试适配器、安装检查和结果校验 |
 | `../experiments/megamoe/tests/` | MegaMoE 接口、Golden、主机协调、打包与计时解析；设备入口见 [MegaMoE 文档](../experiments/megamoe/README.md) |
 | `../experiments/megamoe/tests/bf16/` | BF16 推理前向、训练保存状态与 autograd 梯度验证。见[测试命令](../experiments/megamoe/README.md#bf16测试)和[BF16 接口说明](../experiments/megamoe/README.md#bf16前向与训练)。 |
