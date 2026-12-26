@@ -110,15 +110,24 @@ A8W4 后乘权时，LL 和普通 MTE 对中间激活使用不同的 FP8 缩放�
 
 Combine 在 GMM2 输出区能容纳本卡全部接收行时直接按专家区间回传。接收行数超出容量时，Combine 改用环形缓冲区重排，Dispatch 仍然直读。Ascend 950DT 根据每个专家和每个来源的实际行数、环形缓冲区容量决定是否合并中间计算波次。
 
-当两种后端均可用时，自动选路先按每卡缓冲区容量决定是否初始化 URMA，再按本次每卡 BS 选择执行路径。变长模式统一按各 rank 约定的容量判断，避免各卡选择不同后端。
+当两种后端均可用时，自动选路先按每卡缓冲区容量决定是否初始化 URMA。定长调用按实际每卡 BS 选路。变长调用在各 rank 完成 `prepare(local_bs)` 后，使用本次协商的每卡平均 BS 选路，向下取整。MTE 工作区仍按协商的上界检查。每当任意 rank 的 BS 变化，所有 rank 都要重新调用 `prepare`。未调用 `prepare` 时，按约定容量选路，前向不新增集合通信。
+
+以下为推理时的保守起点。记 I 为中间维度，K 为 TopK，S 为共享专家数，`A(x) = 256 × ceil(x / 256)`。只有达到起点时才优先选择 URMA。起点是性能策略，不能替代硬件、拓扑和容量检查。
 
 | 并行规模 | 自动选择 URMA 的条件 |
 |---|---|
-| EP4 | 沿用每卡 BS ≥ `ceil(4 × I × (1 + 0.15 × S) / K)`，其中 I 为中间维度，S 为共享专家数，K 为 TopK。DeepSeek V4.1 Flash 的阈值为 1767 |
-| EP8 | 所有支持 URMA 的模型统一使用每卡 BS ≥ 2048。较小批量保留 MTE，满足 LL 条件时可自动进入 LL |
+| EP4 | S=1 时为 `max(1280, A(5 × I / K))`，S=0 时为 `max(1280, A(8 × I / K))` |
+| EP8 | S=1 时为 `max(2048, A((I / K)² / 64))`，S=0 时优先使用 MTE |
 | EP16 | 默认 MTE。若 MTE 不支持该形状或超出对称内存容量，且 URMA 可用，则使用 URMA |
 
-硬件、形状、工作区和数值约束优先。计算回放、FP4 共享权重等不支持 URMA 的请求仍走 MTE。要单独测量小批量 URMA，在所有 rank 上设置 `DEEPEP_MEGAMOE_BACKEND=urma`，用 `buffer.last_launched_backend` 确认实际执行路径。单机 FullMesh 使用 `DEEPEP_MEGAMOE_URMA_CLOS=0`，测试 CLOS 时设为 `1`。在具备相应互连的 POD 上，可用下面的命令测量预热后的 EP8 时延。
+| 模型 | EP4 起点 | EP8 起点 |
+|---|---:|---:|
+| model_1 | 1280 | 2048 |
+| DeepSeek V4.1 Flash | 2048 | 2304 |
+| DeepSeek V4 Pro，S=0 | 4096 | 优先 MTE |
+| DeepSeek V4 Pro，S=1 | 2560 | 4096 |
+
+若 MTE 不支持该形状或容纳不下本次调用，在 URMA 可用时仍会选 URMA。计算回放、FP4 共享权重等不支持 URMA 的请求仍走 MTE。使用专属 URMA 输入格式时，在所有 rank 上显式设置 `DEEPEP_MEGAMOE_BACKEND=urma`。可通过 `buffer.last_launched_backend` 和 `buffer.last_launched_ll` 确认实际路径。单机 FullMesh 使用 `DEEPEP_MEGAMOE_URMA_CLOS=0`，测试 CLOS 时设为 `1`。在具备相应互连的 POD 上，可用下面的命令测量预热后的 EP8 时延。
 
 ```bash
 DEEPEP_MEGAMOE_BACKEND=urma DEEPEP_MEGAMOE_URMA_CLOS=0 \

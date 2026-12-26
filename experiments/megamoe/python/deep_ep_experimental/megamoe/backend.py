@@ -5,12 +5,10 @@
 
 from __future__ import annotations
 
-import math
 import os
 
 # Maximum per-rank BS supported by URMA symmetric layouts.
 URMA_MAX_BS: int = 16384
-URMA_EP8_MIN_BS: int = 2048
 
 
 def default_preweight(mma_type: str, capacity: int) -> bool:
@@ -41,16 +39,23 @@ def _board_supports_udma() -> bool:
 def urma_min_bs(world: int, intermediate: int, topk: int, num_shared_experts: int = 0) -> int | None:
     """Minimum per-rank batch for automatic URMA selection when both paths are available.
 
-    EP8 keeps the LL and intermediate MTE range available for all supported
-    shapes. EP4 uses the effective intermediate width. Other EP sizes keep
-    MTE unless the shape or symmetric buffer requires URMA.
+    Empirical guard bands for POD inference. Never preempt an LL-sized
+    session. None disables only the performance preference, not URMA itself.
     """
-    if world not in (4, 8) or intermediate <= 0 or topk <= 0 or num_shared_experts < 0:
+    if world not in (4, 8) or intermediate <= 0 or topk <= 0 or num_shared_experts not in (0, 1):
         return None
-    if world == 8:
-        return URMA_EP8_MIN_BS
-    i_eff = float(intermediate) * (1.0 + 0.15 * float(num_shared_experts))
-    return math.ceil(4.0 * i_eff / float(topk))
+    if world == 4:
+        # Without a shared projection, defer the switch for wide experts.
+        factor = 5 if num_shared_experts else 8
+        minimum = max(1280, (factor * intermediate + topk - 1) // topk)
+    else:
+        if not num_shared_experts:
+            return None
+        # The EP8 advantage narrows for wider experts. Scale the floor
+        # quadratically in I/K, reaching 4096 at I/K = 512.
+        divisor = 64 * topk * topk
+        minimum = max(2048, (intermediate * intermediate + divisor - 1) // divisor)
+    return ((minimum + 255) // 256) * 256
 
 
 def urma_config_supported(
@@ -121,6 +126,8 @@ def select_session_backend(
     intermediate: int,
     mma_type: str,
     num_shared_experts: int,
+    *,
+    require_optimized: bool = False,
 ) -> str:
     """Decide whether SymmBuffer initializes a URMA-capable session ('urma') or pure MTE ('mte')."""
     override = get_backend_override()
@@ -144,7 +151,7 @@ def select_session_backend(
         return "urma"
     if hasattr(ext, "buffer_size"):
         try:
-            ext.buffer_size(world, num_experts // world, max_tokens, topk, hidden, False)
+            ext.buffer_size(world, num_experts // world, max_tokens, topk, hidden, require_optimized)
         except RuntimeError:
             return "urma"
     return "mte"
@@ -156,28 +163,37 @@ def select_call_backend(
     *,
     shared_dtype=None,
     compute_replay: bool = False,
+    prepared=None,
 ) -> str:
     """Select 'urma' or 'mte' for a specific BS/call, falling back to 'mte' when unsupported."""
     if not getattr(sym_buffer, "_urma_capable", False):
         return "mte"
     if compute_replay:
         return "mte"
-    import torch
-
     # Shared A8W4 (uint8 packed FP4) is unsupported on URMA -> automatic fallback to MTE.
-    if shared_dtype is not None and shared_dtype == torch.uint8:
-        return "mte"
+    if shared_dtype is not None:
+        import torch
+
+        if shared_dtype == torch.uint8:
+            return "mte"
     override = get_backend_override()
     if override == "mte":
         return "mte"
     if override == "urma" or not getattr(sym_buffer, "_mte_capable", True):
         return "urma"
-    # EP8 uses the common capacity for both the threshold and workspace
-    # checks in variable-count mode. Preserve other EPs' workspace policy.
     world = sym_buffer.group.size()
-    effective_bs = sym_buffer.num_max_tokens_per_rank if sym_buffer.variable_token_counts else bs
+    effective_bs = required = bs
+    if sym_buffer.variable_token_counts:
+        # Use the same mean load on every rank, but size MTE for the
+        # negotiated upper bound. Unprepared calls only share the capacity.
+        if prepared is None:
+            effective_bs = required = sym_buffer.num_max_tokens_per_rank
+        else:
+            if bs != prepared.local_bs:
+                raise ValueError("Local BS changed after collective prepare. Call prepare on all ranks before forward")
+            effective_bs, required = prepared.mean_bs, prepared.bound
     mte_max = getattr(sym_buffer, "_mte_max_tokens", None)
-    if mte_max is not None and (effective_bs if world == 8 else bs) > mte_max:
+    if mte_max is not None and required > mte_max:
         return "urma"
     min_bs = urma_min_bs(
         world,
@@ -261,6 +277,18 @@ def ll_eligible(
     # Keep the main URMA crossover and its int64 routing.
     if mma_type == "fp8xfp4" and topk <= 8 and world in (4, 8):
         return (
-            select_session_backend(ext, world, experts, capacity, topk, hidden, intermediate, mma_type, shared) == "mte"
+            select_session_backend(
+                ext,
+                world,
+                experts,
+                capacity,
+                topk,
+                hidden,
+                intermediate,
+                mma_type,
+                shared,
+                require_optimized=preweighted or variable,
+            )
+            == "mte"
         )
     return True
