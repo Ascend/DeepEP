@@ -252,6 +252,7 @@ function requireDefaultSuite(env) {
 }
 
 async function prepareDaily({ github, context, env }) {
+  if (context.eventName !== 'workflow_dispatch') throw new Error('Nightly requires workflow_dispatch');
   requireDefaultSuite(env);
   await requireDefaultWorkflow({ github, context, env });
 }
@@ -262,6 +263,7 @@ async function nightlyRetry({ github, context, core, env }) {
   const [, id, attempt = '1'] = match;
   const source = { ...context.repo, run_id: id, attempt_number: attempt };
   const { data: run } = await github.rest.actions.getWorkflowRunAttempt(source);
+  // Allow OBS retries for older scheduled runs while their artifacts are available.
   if (env.GITHUB_REPOSITORY !== 'Ascend/DeepEP' || run.head_repository?.id !== context.payload.repository.id ||
       run.head_branch !== context.payload.repository.default_branch || run.status !== 'completed' ||
       !['schedule', 'workflow_dispatch'].includes(run.event) ||
@@ -297,11 +299,8 @@ async function nightlyRetry({ github, context, core, env }) {
 }
 
 async function requireDefaultWorkflow({ github, context, env }) {
-  // Scheduled runs have no manual requester. Keep the access check for manual runs and reruns.
-  if (context.eventName !== 'schedule' || env.GITHUB_RUN_ATTEMPT !== '1') {
-    const actor = env.CI_TRIGGERING_ACTOR || context.actor;
-    await requireTriggerAccess(github, context.repo, actor, 'write');
-  }
+  const actor = env.CI_TRIGGERING_ACTOR || context.actor;
+  await requireTriggerAccess(github, context.repo, actor, 'write');
   const { data: repo } = await github.rest.repos.get(context.repo);
   if (context.ref !== `refs/heads/${repo.default_branch}`) throw new Error('Run the workflow on the default branch');
   if (!/^[0-9a-f]{40}$/.test(context.sha) || context.sha !== env.CI_TRUSTED_SHA) {

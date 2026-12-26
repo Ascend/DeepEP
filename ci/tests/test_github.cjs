@@ -206,17 +206,20 @@ test('prepare checks the current authorizer and default branch definition', asyn
   assert.deepEqual(revoked.statuses, []);
 });
 
-test('scheduled smoke runs check the trusted revision without requiring a manual requester', async () => {
+test('Nightly requires dispatch and checks the triggering actor on both runs and reruns', async () => {
   const m = mocks();
   m.context.eventName = 'schedule';
-  m.env = { ...env, CI_PR: '', GITHUB_RUN_ATTEMPT: '1' };
-  m.github.rest.repos.getCollaboratorPermissionLevel = assert.fail;
-  await prepareDaily(m);
-  await assert.rejects(prepareDaily({ ...m, context: { ...m.context, ref: 'refs/heads/topic' } }), /default branch/);
-  await assert.rejects(prepareDaily({ ...m, context: { ...m.context, sha: env.CI_HEAD_SHA } }), /workflow revision/);
-  m.env.GITHUB_RUN_ATTEMPT = '2';
-  m.github.rest.repos.getCollaboratorPermissionLevel = async () => ({ data: { permission: 'read' } });
-  await assert.rejects(prepareDaily(m), /write access/);
+  m.env = { ...env, CI_PR: '', GITHUB_RUN_ATTEMPT: '1', CI_TRIGGERING_ACTOR: 'requester' };
+  await assert.rejects(prepareDaily(m), /workflow_dispatch/);
+  m.context.eventName = 'workflow_dispatch';
+  m.github.rest.repos.getCollaboratorPermissionLevel = async ({ username }) => {
+    assert.equal(username, 'requester');
+    return { data: { permission: 'read' } };
+  };
+  for (const attempt of ['1', '2']) {
+    m.env.GITHUB_RUN_ATTEMPT = attempt;
+    await assert.rejects(prepareDaily(m), /write access/);
+  }
 });
 
 test('Nightly reads only the upload runner cloud and region from the public provisioner group', t => {
@@ -242,6 +245,7 @@ test('Nightly reads only the upload runner cloud and region from the public prov
 
 test('Daily runs the default suite on the exact default branch revision', async () => {
   const m = mocks();
+  m.context.eventName = 'workflow_dispatch';
   m.github.rest.pulls.get = async () => assert.fail('Looked up a PR');
   m.github.rest.repos.getBranch = async () => assert.fail('Looked up a moving branch tip');
   m.env = { ...env, CI_PR: '' };
@@ -327,7 +331,7 @@ function diagnostic(id, attempt, stamp, overrides) {
   };
 }
 
-test('Nightly counts manual, scheduled and retried builds together and resets at Beijing midnight', async () => {
+test('Nightly counts builds and reruns together and resets at Beijing midnight', async () => {
   const first = diagnostic(123, 1, '20261224-1');
   const retry = diagnostic(123, 2, '20261224-2');
   const time = '2026-12-24T15:59:59Z';
@@ -487,6 +491,14 @@ function nightlyRetryMocks() {
   m.github.rest.repos.getBranch = async () => assert.fail('Unexpected branch lookup');
   return { m, run, jobs, prepare, upload };
 }
+
+test('OBS retry still accepts failed uploads from earlier scheduled Nightly runs', async () => {
+  const { m, run } = nightlyRetryMocks();
+  run.event = 'schedule';
+  assert.equal((await nightlyRetry(m)).GITHUB_RUN_ID, '100');
+  run.event = 'pull_request';
+  await assert.rejects(nightlyRetry(m), /completed Nightly run/);
+});
 
 test('OBS retry trims the input without accepting blank or malformed IDs', async () => {
   const { m } = nightlyRetryMocks();
