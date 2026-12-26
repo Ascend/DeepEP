@@ -398,6 +398,14 @@ Dispatch 测试沿用默认的 1 GiB 大页配置，请为专用 runner 预留�
 需要重跑时，有写权限的成员可重新评论相应命令。只有管理员可以在 Actions 选择 **Re-run all jobs** 重跑 PR 检查。
 单独重跑汇总步骤无法复用上一个 attempt 的归档。
 
+在 PR 的 **Conversation** 页查看每次 NPU CI 的结果。发布汇总状态后，`finalize` 会新增一条评论，
+列出测试提交、模式和本次运行的日志链接。报告通过身份校验后，可查看 EP 规模、各分项通过数和首个失败阶段。
+例如，MegaMoE 失败时可在评论中看到 `megamoe`。如果前面的用例超时导致 MegaMoE 没有运行，它会显示为“未验证”。
+重跑会保留原评论。提交更新后，请核对评论中的提交号，以最新提交的检查状态为准。
+
+仅 PR 的 `finalize` 使用 `pull-requests: write` 发送评论。未通过触发或准备检查的请求没有结果评论。
+评论发送失败时，Actions 会记录警告，已发布的检查状态不受影响。
+
 prepare 复核请求者的权限并固定 head/base/CI SHA，设备 job 检出精确 head 并验证它包含该 base。
 finalize 在 GitHub-hosted runner 上使用可信脚本，以下条件都满足时才将所选模式的汇总检查标为成功。
 

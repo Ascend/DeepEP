@@ -74,6 +74,8 @@ test('reject stale, partial and diagnostic-only reports', () => {
 function mocks() {
   const dispatches = [];
   const statuses = [];
+  const comments = [];
+  const warnings = [];
   const failures = [];
   const outputs = {};
   const pr = {
@@ -82,6 +84,7 @@ function mocks() {
   };
   const github = { rest: {
     actions: { createWorkflowDispatch: async input => dispatches.push(input) },
+    issues: { createComment: async input => comments.push(input) },
     pulls: { get: async () => ({ data: pr }) },
     repos: {
       getCollaboratorPermissionLevel: async () => ({ data: { permission: 'admin' } }),
@@ -92,6 +95,7 @@ function mocks() {
     },
   } };
   const core = {
+    warning: message => warnings.push(message),
     setFailed: message => failures.push(message), setOutput: (k, v) => { outputs[k] = v; },
     summary: { addHeading() { return this; }, addRaw() { return this; }, addTable() { return this; }, async write() {} },
   };
@@ -100,7 +104,7 @@ function mocks() {
     serverUrl: 'https://github.com', runId: 100, issue: { number: 8 },
     payload: { pull_request: pr, comment: { body: '' } },
   };
-  return { github, core, context, pr, dispatches, statuses, failures, outputs, env };
+  return { github, core, context, pr, dispatches, statuses, comments, warnings, failures, outputs, env };
 }
 
 test('initialize only missing default contexts on the PR head', async () => {
@@ -460,6 +464,7 @@ test('default branch runs verify archived evidence without writing PR gate statu
     await finalizeDaily({ core: m.core, env: m.env });
     assert.match(m.failures.at(-1), /rank report count/);
     assert.deepEqual(m.statuses, []);
+    assert.deepEqual(m.comments, []);
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
   }
@@ -624,6 +629,51 @@ test('Nightly requires the original wheel filename even when the checksum matche
   }
 });
 
+test('each PR attempt posts one summary after publishing the gate for the tested SHA', async t => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-comment-'));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const m = mocks();
+  m.env = { ...env, GITHUB_WORKSPACE: workspace };
+  m.context.issue.number = 999; // workflow_dispatch targets the validated input, not an event issue.
+  for (const attempt of ['1', '2']) {
+    m.env.GITHUB_RUN_ATTEMPT = attempt;
+    writeArtifacts(workspace, { ...report(), run_attempt: attempt });
+    await finalize(m);
+    assert.equal(m.comments.length, Number(attempt));
+    const { body, ...target } = m.comments.at(-1);
+    assert.deepEqual(target, { ...m.context.repo, issue_number: 8 });
+    assert.match(body, /✅.*default.*EP2/);
+    assert.ok(body.includes(env.CI_HEAD_SHA));
+    assert.ok(body.includes(`https://github.com/owner/DeepEP/actions/runs/100/attempts/${attempt}`));
+    for (const name of defaultContexts.slice(0, -1)) assert.ok(body.includes(name));
+    assert.doesNotMatch(body, /Auto HT|\/run-npu-ci/);
+  }
+  assert.notEqual(m.comments[0].body, m.comments[1].body);
+  assert.deepEqual(m.warnings, []);
+});
+
+test('a comment error only warns after the gate is published', async t => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-comment-'));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const m = mocks();
+  m.env = { ...env, GITHUB_WORKSPACE: workspace };
+  writeArtifacts(workspace, report());
+  m.github.rest.issues.createComment = async () => {
+    m.comments.push(m.statuses.at(-1).context);
+    throw Object.assign(new Error('private API error'), { status: 403 });
+  };
+  await finalize(m);
+  assert.deepEqual(m.comments, ['DeepEP / A5 HT']);
+  assert.equal(m.statuses.at(-1).state, 'success');
+  assert.deepEqual(m.failures, []);
+  assert.match(m.warnings[0], /comment.*403/i);
+  assert.doesNotMatch(m.warnings[0], /private API error/);
+
+  m.github.rest.repos.createCommitStatus = async () => { throw new Error('status write failed'); };
+  await assert.rejects(finalize(m), /status write failed/);
+  assert.equal(m.comments.length, 1);
+});
+
 test('publish failures for missing artifacts, canceled jobs and changed PRs', async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-gate-'));
   try {
@@ -633,6 +683,7 @@ test('publish failures for missing artifacts, canceled jobs and changed PRs', as
     assert.deepEqual(m.statuses.map(s => s.context), defaultContexts);
     assert.equal(m.statuses.at(-1).state, 'failure');
     assert.match(m.failures.at(-1), /Missing report/);
+    assert.match(m.comments.at(-1).body, /报告/);
     m.statuses.length = 0;
     writeArtifacts(workspace, report());
     await finalize(m);
@@ -641,11 +692,15 @@ test('publish failures for missing artifacts, canceled jobs and changed PRs', as
     m.env.CI_A5_RESULT = 'cancelled';
     await finalize(m);
     assert.equal(m.statuses.at(-1).state, 'failure');
+    assert.match(m.comments.at(-1).body, /取消/);
     m.env.CI_A5_RESULT = 'success';
     m.pr.head.sha = 'f'.repeat(40);
     await finalize(m);
     assert.equal(m.statuses.at(-1).state, 'failure');
     assert.equal(m.statuses.at(-1).sha, env.CI_HEAD_SHA);
+    assert.match(m.comments.at(-1).body, /已过期/);
+    assert.ok(m.comments.at(-1).body.includes(env.CI_HEAD_SHA));
+    assert.ok(!m.comments.at(-1).body.includes(m.pr.head.sha));
     m.pr.head.sha = env.CI_HEAD_SHA;
     m.pr.base.ref = 'release';
     await finalize(m);
@@ -655,12 +710,14 @@ test('publish failures for missing artifacts, canceled jobs and changed PRs', as
     m.github.rest.repos.getBranch = async () => ({ data: { commit: { sha: 'c'.repeat(40) } } });
     await finalize(m);
     assert.match(m.statuses.at(-1).description, /Base changed/);
+    assert.match(m.comments.at(-1).body, /已过期/);
     m.github.rest.repos.getBranch = getBranch;
     const rankReport = path.join(workspace, 'reports/default/mesh_pcie-combine-t257/rank-1.json');
     const rank = JSON.parse(fs.readFileSync(rankReport, 'utf8'));
     fs.writeFileSync(rankReport, JSON.stringify({ ...rank, transport: 'udma' }));
     await finalize(m);
     assert.match(m.statuses.at(-1).description, /Invalid rank evidence/);
+    assert.match(m.comments.at(-1).body, /报告校验失败.*mesh_pcie-combine-t257/);
     fs.rmSync(rankReport);
     await finalize(m);
     assert.match(m.statuses.at(-1).description, /rank report count/);
@@ -688,6 +745,7 @@ test('report the failed stage while preserving completed diagnostics', async () 
     const result = report();
     result.status = 'failure';
     result.stages[2].status = 'failure';
+    result.error = '@reviewer [untrusted](https://example.org)';
     writeArtifacts(workspace, result);
     const m = mocks();
     m.env = { ...env, CI_A5_RESULT: 'failure', GITHUB_WORKSPACE: workspace };
@@ -696,6 +754,9 @@ test('report the failed stage while preserving completed diagnostics', async () 
       ['DeepEP / Mesh PCIe / Dispatch', 'DeepEP / A5 HT']);
     assert.match(m.statuses[1].description, /Failed at mesh_pcie-dispatch-t32/);
     assert.match(m.statuses[2].description, /2\/2 stages passed/);
+    assert.match(m.comments[0].body, /❌.*default/);
+    assert.match(m.comments[0].body, /mesh_pcie-dispatch-t32/);
+    assert.doesNotMatch(m.comments[0].body, /@reviewer|untrusted/);
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
   }
@@ -716,6 +777,7 @@ test('a timeout preserves completed checks and never passes unstarted cases', as
     assert.deepEqual(m.statuses.filter(s => s.state === 'success').map(s => s.context), defaultContexts.slice(0, 3));
     assert.match(m.statuses.at(-1).description, /global_clos-dispatch-t8192-h2816/);
     assert.equal(m.statuses.at(-1).state, 'failure');
+    assert.match(m.comments[0].body, /MegaMoE.*未验证/);
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
   }
@@ -735,6 +797,7 @@ test('reports NPU selection failure and keeps the verified package successful', 
     assert.equal(m.statuses[0].state, 'success');
     assert.equal(m.statuses.at(-1).state, 'failure');
     assert.match(m.statuses.at(-1).description, /need two OK or WARNING devices in one CPU locality/);
+    assert.match(m.comments[0].body, /选卡失败/);
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
   }
@@ -751,6 +814,9 @@ test('auto results stay separate from the required NPU gate', async () => {
     assert.deepEqual(m.statuses.map(s => s.context), autoContexts);
     assert.ok(m.statuses.every(s => s.state === 'success'));
     assert.deepEqual(m.failures, []);
+    assert.match(m.comments[0].body, /✅.*auto/);
+    assert.match(m.comments[0].body, /Auto \/ Dispatch/);
+    assert.doesNotMatch(m.comments[0].body, /MegaMoE|Global Clos|A5 HT/);
 
     result.status = 'failure';
     result.stages = result.stages.slice(0, 3);
@@ -763,6 +829,7 @@ test('auto results stay separate from the required NPU gate', async () => {
     assert.deepEqual(m.statuses.map(s => s.context), autoContexts);
     assert.match(m.statuses.at(-1).description, /dispatch-server/);
     assert.match(m.failures.at(-1), /dispatch-server/);
+    assert.match(m.comments[1].body, /dispatch-server/);
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
   }
@@ -779,6 +846,8 @@ test('a wrong-mode report or failed download fails only the requested gate', asy
       assert.deepEqual(m.statuses.map(s => s.context), contexts);
       assert.ok(m.statuses.every(s => s.state === 'failure'));
       assert.match(m.failures.at(-1), /identity mismatch: mode/);
+      assert.match(m.comments[0].body, /未取得可验证的 NPU 报告/);
+      assert.doesNotMatch(m.comments[0].body, /EP2|通过数/);
       m.statuses.length = 0;
       m.env.CI_DOWNLOAD_RESULT = 'failure';
       writeArtifacts(workspace, report(mode));
@@ -786,6 +855,7 @@ test('a wrong-mode report or failed download fails only the requested gate', asy
       assert.deepEqual(m.statuses.map(s => s.context), contexts);
       assert.ok(m.statuses.every(s => s.state === 'failure'));
       assert.match(m.failures.at(-1), /download did not succeed/);
+      assert.match(m.comments[1].body, /报告下载失败/);
     }
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });

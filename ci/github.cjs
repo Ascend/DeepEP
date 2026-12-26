@@ -359,12 +359,16 @@ function stageResults(mode, report, verified, invalid) {
     if (success) description = `${count}/${required.length} stages passed`;
     else if (failed) description = invalid.get(failed) || `Failed at ${failed}`;
     else if (report) description = `${count}/${required.length} stages verified`;
-    return { context: name, state: success ? 'success' : 'failure', description: description.slice(0, 140) };
+    return {
+      context: name, state: success ? 'success' : 'failure', description: description.slice(0, 140),
+      count, total: required.length, failed, invalid: invalid.has(failed),
+    };
   });
 }
 
 async function summarizeRun({ core, env, title, checkRevision }) {
   let state = 'failure';
+  let selectionFailed = false;
   let description;
   let report;
   const verified = new Set();
@@ -405,6 +409,7 @@ async function summarizeRun({ core, env, title, checkRevision }) {
       if (failed.length) throw new Error(`NPU failed at ${failed.join(', ')}`);
       if (report.device_selection_failed === true && verified.has('package') && report.world === 2 &&
           report.mode !== 'auto') {
+        selectionFailed = true;
         throw new Error('NPU selection failed: need two OK or WARNING devices in one CPU locality');
       }
       throw new Error('NPU job did not succeed');
@@ -423,28 +428,71 @@ async function summarizeRun({ core, env, title, checkRevision }) {
     ['Check', 'Result', 'Details'],
     ...stages.map(result => [result.context, result.state, result.description]),
   ]).write();
-  return { state, description, stages };
+  return { state, description, stages, world: report?.world, selectionFailed };
+}
+
+function resultComment(context, env, { state, stages, world, selectionFailed }, stale) {
+  const sha = env.CI_HEAD_SHA;
+  const attempt = env.GITHUB_RUN_ATTEMPT;
+  const commit = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/commit/${sha}`;
+  let title = state === 'success' ? '✅ 通过' : '❌ 未通过';
+  if (stale) title = '⚠️ 已过期';
+  else if (env.CI_A5_RESULT === 'cancelled') title = '⚠️ 已取消';
+  const lines = [
+    `### NPU CI ${title} · \`${env.CI_MODE}\`${world ? ` · EP${world}` : ''}`,
+    `测试提交 [\`${sha.slice(0, 12)}\`](${commit}) · [运行日志 · 第 ${attempt} 次尝试](${runUrl(context)}/attempts/${attempt})`,
+    '',
+  ];
+  if (stale) return lines.concat('PR 或目标分支已变化，本次结果不适用于最新版本。').join('\n');
+  if (env.CI_DOWNLOAD_RESULT !== 'success') return lines.concat('NPU 报告下载失败，请查看运行日志。').join('\n');
+  if (!world) return lines.concat('未取得可验证的 NPU 报告，请查看运行日志。').join('\n');
+  if (selectionFailed) lines.push('选卡失败，未找到符合要求的两张 NPU。', '');
+  else if (state === 'failure' && env.CI_A5_RESULT !== 'cancelled' && !stages.some(stage => stage.failed)) {
+    lines.push('设备任务或报告校验未通过，请查看运行日志。', '');
+  }
+
+  // Use trusted stage names only. Report errors may contain arbitrary PR-controlled text.
+  lines.push('| 检查项 | 已通过 | 结果 |', '| --- | ---: | --- |');
+  for (const stage of stages) {
+    let outcome = stage.state === 'success' ? '✅ 通过' : '⚪ 未验证';
+    if (stage.failed) outcome = `❌ ${stage.invalid ? '报告校验失败' : '失败'} \`${stage.failed}\``;
+    lines.push(`| ${stage.context} | ${stage.count}/${stage.total} | ${outcome} |`);
+  }
+  return lines.join('\n');
 }
 
 async function finalize({ github, context, core, env }) {
   const { pull_number, mode } = request(env);
-  const { state, description, stages } = await summarizeRun({
+  let stale = false;
+  const result = await summarizeRun({
     core, env, title: 'DeepEP single-host NPU CI',
     checkRevision: async () => {
       const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number });
       if (pr.state !== 'open' || pr.draft || pr.head.sha !== env.CI_HEAD_SHA || pr.base.ref !== env.CI_BASE_REF) {
+        stale = true;
         throw new Error('PR changed during CI; run again after updating the PR');
       }
       const { data: base } = await github.rest.repos.getBranch({ ...context.repo, branch: env.CI_BASE_REF });
-      if (base.commit.sha !== env.CI_BASE_SHA) throw new Error('Base changed during CI; update the PR and run again');
+      if (base.commit.sha !== env.CI_BASE_SHA) {
+        stale = true;
+        throw new Error('Base changed during CI; update the PR and run again');
+      }
     },
   });
+  const { state, description, stages } = result;
   const { gate } = checksFor(mode);
   // Publish the aggregate after all diagnostics are recorded.
   for (const status of [...stages, { context: gate, state, description: description.slice(0, 140) }]) {
     await github.rest.repos.createCommitStatus({
-      ...context.repo, sha: env.CI_HEAD_SHA, ...status, target_url: runUrl(context),
+      ...context.repo, sha: env.CI_HEAD_SHA, target_url: runUrl(context),
+      context: status.context, state: status.state, description: status.description,
     });
+  }
+  try {
+    const body = resultComment(context, env, result, stale);
+    await github.rest.issues.createComment({ ...context.repo, issue_number: pull_number, body });
+  } catch (error) {
+    core.warning(`Could not post NPU CI comment on PR #${pull_number}${error.status ? ` (HTTP ${error.status})` : ''}`);
   }
 }
 

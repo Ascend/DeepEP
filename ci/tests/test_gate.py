@@ -861,6 +861,11 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(finalize["needs"], ["prepare", "a5"])
         self.assertEqual(finalize["if"], "always() && needs.prepare.result == 'success'")
         self.assertEqual(finalize["runs-on"], "ubuntu-24.04")
+        self.assertEqual(
+            finalize["permissions"],
+            {"actions": "read", "contents": "read", "pull-requests": "write", "statuses": "write"},
+        )
+        self.assertEqual(jobs["prepare"]["permissions"]["pull-requests"], "read")
         download, publish = finalize["steps"][1:]
         self.assertEqual(download["with"], {"name": upload["with"]["name"], "path": "reports"})
         self.assertEqual(download["id"], "reports")
