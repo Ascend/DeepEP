@@ -106,7 +106,7 @@ A8W4 后乘权时，LL 和普通 MTE 对中间激活使用不同的 FP8 缩放�
 
 #### W4 低时延推理
 
-`SymmBuffer` 沿用主干的 MTE 和 URMA Runtime。LL 是 MTE 内部的低时延执行路径，按实际输入、拓扑和资源自动选择。单机用 MTE 回传，多机可同时使用独占 UDMA 队列。EP4/8 沿用主干的大批量 URMA 选择条件。
+`SymmBuffer` 沿用主干的 MTE 和 URMA Runtime。LL 是 MTE 内部的低时延执行路径，按实际输入、拓扑和资源自动选择。同机行用 MTE 回传。跨机行通过独占 UDMA 队列回传，32 个发送核按两条链路的带宽比例分配为 24 个和 8 个。远端 rank 较少时，在注册阶段为宽链路补足独立队列，避免多个发送核共用一个提交位置。EP4/8 沿用主干的大批量 URMA 选择条件。
 
 - 单机支持 2～8 个 rank，多机支持 2～8 个完整的 8 卡节点。按节点连续排列 rank，通过 `ranks_per_node` 或 torchrun 的 `LOCAL_WORLD_SIZE` 提供每机卡数。多机 LL 需要同序 HCCL 进程组和两条带宽比为 3∶1 的 CLOS 平面。计算侧需要 32 个 AIC 和 64 个 AIV。
 - 路由专家均匀切分，总数不超过 1024，每卡 1～128 个，K 为 1～16，S 为 0 或 1。缓冲区容量为 1～1024，支持各 rank 使用不同本地 BS。每个 token 的有效路由专家不重复。
@@ -116,7 +116,7 @@ A8W4 后乘权时，LL 和普通 MTE 对中间激活使用不同的 FP8 缩放�
 - 多个同精度层可以串行共用一个 Buffer。每层保留一套预处理后的权重和 scale，首次使用时在所有 rank 同序执行 `prepare(B)` 并预热该层。完成预热后，在输入来源、权重布局、执行路径和融合操作不变的情况下，可以轮换这些层，也可以分别捕获计算图。重复调用请复用同一批张量对象，重新创建视图会导致缓存未命中。
 - LL 为每套活跃的路由和共享权重组合保留转换后的布局，会增加常驻显存。释放源张量后，对应的普通缓存自动释放。调用 `buffer.invalidate_ll_weights()` 会清空该 Buffer 所有层的普通缓存。在 `torch.inference_mode()` 下原地更新权重或 scale 后，所有 rank 必须同序执行此操作，再调用 `prepare(B)` 并重新预热。已捕获的图仍引用原有布局，更新权重后需要重新捕获。图使用的布局保留到 Buffer 销毁。
 - 双卡回归可运行 `torchrun --standalone --nproc-per-node=2 experiments/megamoe/tests/w4a4/ll_multilayer_smoke.py`，分别检查 A8W4 和 A4W4 两层交替回放与各层预热输出是否逐元素一致。
-- 用 `torchrun --standalone --nproc-per-node=2 experiments/megamoe/tests/w4a4/ll_dynamic_bs_smoke.py` 检查预热后的变长前向。测试覆盖只有一张卡改变行数、跨 64 行、热点专家、屏蔽路由和空路由。
+- 用 `torchrun --standalone --nproc-per-node=2 experiments/megamoe/tests/w4a4/ll_dynamic_bs_smoke.py` 检查预热后的变长前向。测试覆盖只有一张卡改变行数、跨 64 行、热点专家、屏蔽路由和空路由。多机测试时每台启动 8 个进程，按正常多机 torchrun 参数组网，设置各卡均可访问的 `DEEPEP_SHMEM_ENDPOINT`。脚本会另行校验跨机回传行数。
 - 普通 MTE 的 A4W4 支持 EP2～128、每卡 1～128 个专家、S0/S1、每卡容量 1～65536、H 为 1024～8192 的 256 倍数、I 为 256～4096 的 128 倍数。使用 `mma_type="fp4xfp4"`，按 `layout="a4w4_nd"` 准备权重，调用 `fp4_fp4_mega_moe`。
 - 65536 是输入行数上限。实际可用容量还受 1 GiB 对称通信窗口和工作区显存限制，取决于 H、TopK、专家数和乘权位置。普通 W4 在容量不超过 1024 时默认量化前乘权，超过 1024 时默认 GMM2 后乘权。各容量均默认支持变长。两项可独立选择。LL 的容量上限仍为 1024。
 

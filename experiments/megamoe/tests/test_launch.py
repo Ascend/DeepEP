@@ -124,30 +124,28 @@ def test_worker_ranks_follow_launch_plan(configuration, tmp_path, monkeypatch, w
         launcher.make_plan(launcher.parse_args([*configuration[:3], str(world), "--capacity", "32"]))
 
 
-@pytest.mark.parametrize("world,expected", [(4, 0), (8, 0), (16, 16), (24, 24), (32, 32), (64, 32)])
-def test_ctp_rows_follow_available_sender_queues(world, expected):
+@pytest.mark.parametrize("world", [2, 4, 8, 16, 24, 32, 40, 48, 56, 64])
+def test_ctp_rows_include_every_remote_source(world):
     import numpy as np
     from deep_ep_experimental.megamoe.benchmark import expected_ctp_rows
 
-    # A full 32-row stripe activates every sender once. At EP16 and EP24,
-    # only the available remote queues transmit via CTP, the rest use MTE.
-    counts = np.zeros((world, 1), dtype=np.int64)
-    counts[-8:] = 4
-    assert expected_ctp_rows(counts, rank=0) == expected
+    counts = np.arange(world * 3, dtype=np.int64).reshape(world, 3)
+    for rank in range(world):
+        first = rank // 8 * 8
+        expected = counts.sum() - counts[first : first + 8].sum()
+        assert expected_ctp_rows(counts, rank) == expected
 
 
-@pytest.mark.parametrize("world,experts,topk,expected", [(16, 352, 8, 2045), (24, 384, 6, 3074)])
-def test_partial_ctp_planes_follow_multi_panel_order(world, experts, topk, expected):
+@pytest.mark.parametrize("world,experts,topk", [(16, 352, 8), (24, 384, 6)])
+def test_ctp_covers_remote_rows_across_multiple_panels(world, experts, topk):
     import numpy as np
     from deep_ep_experimental.megamoe.benchmark import expected_ctp_rows
 
-    # Balanced BS1024 at rank zero. The second panel starts at row 192.
-    # Inverting the coprime permutation gives multipliers 171 (373 rows)
-    # and 253 (372) on EP16, and 113 (384) on EP24.
+    # Route length and panel cuts must not change the transport of a row.
     routes = np.arange(world * 1024 * topk).reshape(world, -1)
     local = experts // world
     counts = np.array([np.bincount(r[r % world == 0] // world % local, minlength=local) for r in routes])
-    assert expected_ctp_rows(counts, 0) == expected
+    assert expected_ctp_rows(counts, 0) == 4096
 
 
 @pytest.mark.parametrize("world", [4, 8, 16, 32, 64])

@@ -46,7 +46,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 17:
+    if getattr(extension, "api_protocol", None) != 18:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     if getattr(extension, "jit_enabled", False):
         import os
@@ -381,7 +381,7 @@ class SymmBuffer:
         if use_ll:
             # Reject older peers before registration. They would wait for a
             # separate count or interpret a head using the old 7-bit count.
-            config += ("ll_head_11",)
+            config += ("ll_head_11", "ll_sender_queues")
         if self._ll_view:
             config += ("mixed_ll",)
         collective_check(group, "configuration", error, config)

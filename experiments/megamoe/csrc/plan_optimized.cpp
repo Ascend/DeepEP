@@ -198,7 +198,7 @@ std::map<std::string, int64_t> Plan::flash_schedule() const
             {"all_equal", t.allEqual},
             {"protocol_bs", t.protocolBs},
             {"ll_short", t.panelPipeline && MegaMoePanel::Window::singleOwner(t.bs)},
-            {"ctp_owners", std::min(remote, 24U) + std::min(remote, 8U)},
+            {"ctp_owners", remote ? MegaMoePanel::Window::MatrixCores : 0U},
             {"a4_mte_schedule", t.a4Schedule},
             {"wave_groups", t.mGroupsPerWave},
             {"dispatch_slots", c.bufferCount},

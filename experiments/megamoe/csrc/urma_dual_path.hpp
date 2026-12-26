@@ -491,7 +491,7 @@ struct DirectUrmaContext {
 
     void PostChannels(ChannelBatch& batch, const std::vector<PeerTarget>& remoteForMe,
                       const std::vector<uint32_t>& peerEndpointIdx, const std::vector<uint32_t>& peerMeshEndpointIdx,
-                      bool hybridClosMesh, int llView)
+                      bool hybridClosMesh, int llView, uint32_t wideOwners = 0)
     {
         const bool ll = llView != 0;
         auto& peerRanks = batch.peers;
@@ -500,7 +500,10 @@ struct DirectUrmaContext {
             if (ll ? p / 8 != rank / 8 : p != rank) peerRanks.push_back(p);
         }
         const uint32_t numPeers = static_cast<uint32_t>(peerRanks.size());
-        const uint32_t qpsPerPeer = (hybridClosMesh || ll) ? 2U : 1U;
+        // On LL, row 0 contains wide-plane channels, row 1 the narrow
+        // plane. Repeat the wide set as needed so each sender owns an SQ.
+        if (ll && (!numPeers || !wideOwners)) throw std::logic_error("Invalid LL queue geometry");
+        const uint32_t qpsPerPeer = ll ? 1U + (wideOwners + numPeers - 1U) / numPeers : (hybridClosMesh ? 2U : 1U);
         const uint32_t totalChannels = numPeers * qpsPerPeer;
         channels.assign(totalChannels, 0U);
         names.resize(totalChannels);

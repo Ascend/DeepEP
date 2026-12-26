@@ -1,5 +1,8 @@
 """Public LL contracts that can be checked without starting a device runtime."""
 
+from pathlib import Path
+import shutil
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -9,12 +12,54 @@ from api_test_support import quantized_backend as quantized_backend
 from deep_ep_experimental.megamoe import api, backend, ll_weights
 
 
-@pytest.mark.parametrize("protocol", [15, 16])
+@pytest.mark.parametrize("protocol", [15, 16, 17])
 def test_reject_incompatible_w4_native_protocol(monkeypatch, protocol):
     monkeypatch.setattr(api, "require_native", lambda _: SimpleNamespace(create_megamoe_runtime=True))
     monkeypatch.setitem(sys.modules, api.__package__ + "._C", SimpleNamespace(api_protocol=protocol))
     with pytest.raises(RuntimeError, match="versions differ"):
         api._extension.__wrapped__()
+
+
+def test_ll_sender_queues_are_exclusive(tmp_path):
+    compiler = shutil.which("g++") or shutil.which("clang++")
+    if not compiler:
+        pytest.skip("C++17 compiler is required")
+    header_root = Path(__file__).resolve().parents[1] / "csrc/kernels/mega_moe/quantized/common"
+    output = tmp_path / "sender_queues"
+    subprocess.run(
+        [compiler, "-std=c++17", "-UNDEBUG", f"-I{header_root}", "-x", "c++", "-", "-o", str(output)],
+        input=r"""
+#include "mega_moe_window_layout.hpp"
+#include <cassert>
+#include <set>
+#include <utility>
+
+int main() {
+    using MegaMoePanel::Window;
+    constexpr auto host = Window::HostRanks;
+    for (uint32_t world = 2 * host; world <= Window::Peers; world += host) {
+        const auto peers = world - host;
+        const auto sets = 1 + (Window::WideSenders + peers - 1) / peers;
+        for (uint32_t rank = 0; rank < world; ++rank) {
+            std::set<std::pair<uint32_t, uint32_t>> used;
+            uint32_t wide = 0;
+            for (uint32_t core = 0; core < Window::MatrixCores; ++core) {
+                const auto sq = Window::senderQueue(core, rank, world);
+                assert(sq.peer < world && sq.peer / host != rank / host);
+                assert(sq.tableRow < sets && sq.plane == (sq.tableRow == 1));
+                assert(used.emplace(sq.tableRow, sq.peer).second);
+                wide += sq.plane == 0;
+            }
+            assert(wide == Window::WideSenders);
+        }
+    }
+}
+""",
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    subprocess.run([str(output)], check=True, timeout=10)
 
 
 @pytest.fixture
@@ -151,8 +196,8 @@ def test_ll_rejects_peer_using_separate_count_before_registration(backend, monke
 
     def gather(rows, value, **kwargs):
         error, config = value
-        assert not error and config[-1] == "ll_head_11"
-        rows[:] = [value, (None, config[:-1])]
+        assert not error and config[-2:] == ("ll_head_11", "ll_sender_queues")
+        rows[:] = [value, (None, config[:-2])]
 
     backend.dist.all_gather_object = gather
     with pytest.raises(ValueError, match="configuration: ranks disagree"):

@@ -1,10 +1,11 @@
-"""Single-host A5 LL regression. Run torchrun --standalone --nproc-per-node=2 ll_dynamic_bs_smoke.py (or use 4)."""
+"""A5 LL regression. Run with torchrun on one host or on full 8-device hosts."""
 
 import os
 import socket
 from unittest.mock import patch
 
 import torch
+import torch.distributed as dist
 import torch_npu  # noqa: F401
 
 from deep_ep_experimental.megamoe import StoreGroup
@@ -71,11 +72,13 @@ def check(group, config, batches, mode, pre):
     # fresh buffer for replay so only the first local plan has been warmed.
     view = standalone(group, config, mode)
     try:
+        assert view.uses_ll, "LL registration failed before reference generation"
         expected = [run(view, batch, True) for batch in batches]
     finally:
         view.destroy()
     view = standalone(group, config, mode)
     try:
+        assert view.uses_ll, "LL registration failed before variable forwards"
         warmup = run(view, batches[0], True)
         assert torch.equal(warmup, expected[0])
         with patch.multiple(
@@ -94,16 +97,21 @@ if __name__ == "__main__":
     torch.set_num_threads(1)
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     group = StoreGroup.from_env()
+    local = int(os.environ["LOCAL_WORLD_SIZE"])
+    remote = group.size() > local
     try:
-        if group.size() not in (2, 4) or group.size() != int(os.environ["LOCAL_WORLD_SIZE"]):
-            raise ValueError("Run on one host with 2 or 4 NPUs")
-        if not os.environ.get("DEEPEP_SHMEM_ENDPOINT"):
+        if remote:
+            if local != 8 or group.size() % local or not os.environ.get("DEEPEP_SHMEM_ENDPOINT"):
+                raise ValueError("Use full 8-device hosts and set DEEPEP_SHMEM_ENDPOINT to a shared TCP address")
+            dist.init_process_group("hccl")
+        elif not os.environ.get("DEEPEP_SHMEM_ENDPOINT"):
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
                 port = group.all_gather(sock.getsockname()[1], "SHMEM port")[0]
             os.environ["DEEPEP_SHMEM_ENDPOINT"] = f"tcp://127.0.0.1:{port}"
-        # Keep A8W4 on LL under automatic backend selection on both EP2 and EP4.
-        model = dict(num_experts=16, hidden=1024, intermediate_hidden=512, num_topk=2, num_shared_experts=1)
+        # Two or more local experts keep both hot routes on rank zero.
+        experts = max(2, 16 // group.size()) * group.size()
+        model = dict(num_experts=experts, hidden=1024, intermediate_hidden=512, num_topk=2, num_shared_experts=1)
         config = dict(model=model, seed=131, bs_values=[1024], variable_ll_capacity=1024)
         batches = list(make_batches(group, config))
         with torch.no_grad():
@@ -113,4 +121,7 @@ if __name__ == "__main__":
     except BaseException as error:
         group.abort(error)
         raise
+    finally:
+        if remote and dist.is_initialized():
+            dist.destroy_process_group()
     group.close()

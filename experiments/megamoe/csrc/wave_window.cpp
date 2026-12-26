@@ -145,7 +145,8 @@ public:
         TORCH_CHECK(records.size() == targets.size() * sizeof(Target), "Invalid LL endpoint exchange");
         std::memcpy(targets.data(), records.data(), records.size());
         context_.PostChannels(batch_, targets, std::vector<uint32_t>(context_.world, 0U),
-                              std::vector<uint32_t>(context_.world, 1U), false, fp4_ ? 4 : 8);
+                              std::vector<uint32_t>(context_.world, 1U), false, fp4_ ? 4 : 8,
+                              Layout::WideSenders);
         const auto& queues = context_.channels;
         for (auto it = queues.begin(); it != queues.end(); ++it) {
             TORCH_CHECK(*it && std::find(queues.begin(), it, *it) == it, "Missing or aliased LL channel");
