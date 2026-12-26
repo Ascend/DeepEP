@@ -1,4 +1,9 @@
-"""Opt-in EP16 integer MegaMoE. Import this module to use the W4A8 buffer and forward API."""
+"""Opt-in EP16 integer MegaMoE API.
+
+Importing this module selects the INT8xINT4 buffer and forward entry points.
+The existing ``deep_ep_experimental.megamoe`` API remains available for its
+original FP8 paths.
+"""
 
 import threading
 
@@ -63,6 +68,8 @@ class SymmBuffer:
         self._plan = self._plan_bs = None
         self._plans_by_bs = {}
         self._last_integer_backend = ""
+        # Keep the original MegaMoE runtime/profile untouched. Only integer
+        # URMA schedules request the dedicated ``urma_int4`` session.
         self._session_backend = "urma" if schedule in ("urma", "static") else "hccl"
         try:
             self._device = torch.device(f"npu:{npu_api().current_device()}")

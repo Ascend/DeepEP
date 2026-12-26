@@ -1,4 +1,8 @@
-"""Lossless INT4 checkpoint conversion for integer MegaMoE."""
+"""Lossless INT4 checkpoint conversion for integer MegaMoE.
+
+The public preparation API validates logical checkpoint metadata and creates
+the physical tile layouts consumed by the AscendC LiquidQuant kernels.
+"""
 
 from __future__ import annotations
 

@@ -3,6 +3,10 @@
 // Short EP16 G64: distribute INT8 inputs, IDs and weights, perform both
 // projections, reduce in local expert order, send one weighted INT8 packet
 // per source token and destination rank, then fold peers in rank order.
+//
+// This path is selected only when the routed-slot count fits the standalone
+// short-packet capacity. It avoids setting up the large-batch map/GET
+// protocol for a small number of token rows.
 #include <type_traits>
 #include "liquid.hpp"
 #include "liquid_gmm.hpp"

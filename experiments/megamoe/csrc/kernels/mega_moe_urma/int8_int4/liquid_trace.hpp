@@ -1,5 +1,8 @@
 #pragma once
 
+// Optional instrumentation shared by the LiquidQuant and exchange kernels.
+// In the normal build every trace macro expands to nothing, preserving the
+// production launch ABI and avoiding device clock reads.
 namespace liquid256 {
 // Twelve activation lanes can each retain 15 rows and both channel
 // vectors in UB. Larger or empty experts use the multi-tile schedule.

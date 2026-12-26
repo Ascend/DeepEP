@@ -27,6 +27,9 @@ struct SessionOptions {
     bool combine_only = false;
     bool use_1g_huge_pages = false;
     unsigned roce_qps = 0;
+    // Dedicated MegaMoE sessions keep the historical one-QP default.
+    // A backend may request more per-peer UDMA queues when its kernels use
+    // independent queues for overlapped reads.
     unsigned dedicated_udma_qps = 1;
 };
 

@@ -5,6 +5,9 @@
 #include <simt_api/device_functions.h>
 #include "liquid_trace.hpp"
 
+// Shared row quantization, LiquidQuant weight decoding, activation epilogues,
+// and deterministic reduction primitives. ``liquid_gmm.hpp`` reuses these
+// layouts and rounding rules inside the fused static pipeline.
 namespace liquid256 {
 using namespace AscendC;
 
@@ -432,6 +435,9 @@ __aicore__ inline void LoadDots(TQue<QuePosition::VECIN, 4>& inputs, const Globa
 #ifdef __DAV_C310_VEC__
 // Each bank keeps its own channel vector. Input DMA can reuse the dot
 // storage once the vector pipe finishes, even if the output DMA is busy.
+// ``ahead`` means a later MTE2 producer already owns the next slice. The
+// four-bank ring separates input lifetime from output-write lifetime, so a
+// slow return store does not force all dot-row loads to wait behind it.
 // 轮换 UB 缓冲区，让 FC2 点积搬入、逐行量化和按回传地址写出相互重叠。
 template <bool ahead = false, bool oneExpert = false>
 __aicore__ inline void ReturnRowsPipelined(__gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,

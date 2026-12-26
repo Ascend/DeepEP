@@ -4,6 +4,13 @@
 #include <c_api/asc_simd.h>
 #include "liquid_trace.hpp"
 
+// Fused integer GMM pipeline primitives.
+//
+// The Cube lane consumes INT8 activations and packed INT4 weights. AIV0
+// produces weight tiles, while AIV1 handles activation readiness, GET,
+// SwiGLU, return quantization, and progress publication. Ring flags connect
+// producers and consumers so buffers can be reused without a whole-kernel
+// barrier between every tile.
 namespace liquid256::gmm {
 constexpr uint32_t tile = 256;
 constexpr uint32_t tileBytes = tile * tile;
@@ -163,6 +170,10 @@ __simd_callee__ inline void LoadParams(__ubuf__ uint16_t* params, AddrReg& metad
 
 // One byte pairs the same column of two K32 planes. Eight channels now
 // fill a single 256-byte load and share a broadcast of their G64 parameters.
+// A G64 parameter pair applies to each 64-wide K group. Expand the two
+// groups represented by this K128 half into the signed-byte tile consumed by
+// Cube. This conversion stays in the AIV producer and overlaps Cube work on
+// the preceding weight tile.
 // 对 K128 的两个 64 元素分组分别应用参数，生成 Cube 使用的 INT8 权重。
 __simd_vf__ inline void ExpandG64(__ubuf__ uint8_t* input, __ubuf__ uint8_t* output)
 {
@@ -239,6 +250,9 @@ __simd_vf__ inline void ExpandG256(__ubuf__ uint8_t* input, __ubuf__ uint8_t* ou
     }
 }
 
+// The checkpoint stores packed codes and group metadata in separate arrays.
+// Fetch both into adjacent UB ranges using the same ring-bank index so the
+// producer sees a matched tile before it decodes or publishes it to L1.
 // 预取下一段压缩权重及匹配的分组参数，为向量核解码做准备。
 template <uint32_t banks, bool single>
 __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params, uint32_t weightTile,
@@ -257,6 +271,8 @@ __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params
 }
 
 // 在 AIV 上将已预取的权重展开并送到 L1，通知配对的 Cube 消费对应槽位。
+// Cube returns the ring credit after both K128 halves have been read. The
+// producer must retain the L1 slot until that credit arrives.
 template <uint32_t banks, bool single>
 __aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM LIQUID_PROBE_PARAM)
 {
@@ -329,6 +345,9 @@ __aicore__ inline void LoadActivation(__gm__ int8_t* x, uint32_t k, uint32_t m, 
 }
 
 // 让 Cube 等待激活及解码权重就绪，将分块送入矩阵乘流水并累加点积。
+// Each logical 256-wide K tile is issued as two K128 products. The first
+// keeps the INT32 accumulator, and the last product releases the tile result
+// to the epilogue.
 template <bool single>
 __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32_t group LIQUID_SAMPLE_PARAM)
 {
@@ -639,6 +658,9 @@ __aicore__ inline void ReleaseExpert(int flag, bool consumer)
 #endif
 
 // 以专家为步长交错安排 FC1 和 FC2，在后续专家开始前按组等待对应 GET 输入。
+// Rotate columns across the 28 Cube blocks. FC2 for an earlier ready expert
+// can issue while FC1 advances, with each event retired before its ring slot
+// is reused.
 template <uint32_t banks>
 __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_t* ends, __gm__ int32_t* dot,
                                  uint32_t& sequence LIQUID_TRACE_PARAM)
@@ -762,6 +784,9 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
 enum class Pass { Standalone, Up, Down };
 
 // 按指定波次的行边界推进分组矩阵乘，衔接跨专家和跨波次的预取状态。
+// ``first`` and ``last`` come from actual receive counts and are aligned to
+// complete M tiles. Each finished wave can release activation and return
+// work while later experts continue.
 template <uint32_t banks, Pass pass>
 __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot, int experts,
                               Boundary first, Boundary last, int wave, uint32_t& sequence LIQUID_TRACE_PARAM,

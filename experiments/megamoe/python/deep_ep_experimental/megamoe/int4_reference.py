@@ -1,4 +1,9 @@
-"""Independent CPU Golden for the LiquidQuant logical checkpoint."""
+"""Independent CPU Golden for the LiquidQuant logical checkpoint.
+
+The reference uses logical checkpoint tensors and wide integer arithmetic.
+It deliberately avoids the device tile decoder and production kernel helpers,
+so layout and numerical comparisons can catch bugs in those implementations.
+"""
 
 from __future__ import annotations
 
@@ -43,6 +48,7 @@ def restore(raw, expert, *, high_first=False):
 
 # 按行峰值对参考激活做 INT8 量化，返回编码及反量化比例。
 def quantize(values):
+    """Quantize reference rows and return integer codes plus FP32 scales."""
     import torch
 
     scale = values.abs().amax(-1, keepdim=True).clamp_min(1e-12) / 127
@@ -51,7 +57,11 @@ def quantize(values):
 
 # 按 TopK 分配逐专家计算两层投影，生成校验融合前向所需的参考结果。
 def forward(x, ids, probs, w1, w2, smooth1, smooth2, *, high_first=(False, False)):
-    """Evaluate logical weights in global expert order. Inputs and weights are CPU tensors."""
+    """Evaluate logical weights in global expert order using CPU tensors.
+
+    Each expert result is restored to its original TopK slot before the final
+    weighted sum. Route execution remains independent from the device path.
+    """
     import torch
 
     check_integer_routing(ids.tolist(), probs.tolist(), w1[0].size(0), ids.size(1))

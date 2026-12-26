@@ -1,4 +1,9 @@
-"""Static-capacity EP16 plan. Actual peer counts and expert ends stay on device."""
+"""Static-capacity EP16 plan. Actual peer counts and expert ends stay on device.
+
+The host creates one shape-specific plan and submits device work on the
+caller's stream. Route counts, ready epochs, GET ranges, and expert wave
+boundaries remain device-resident during a forward call.
+"""
 
 from __future__ import annotations
 
@@ -193,6 +198,9 @@ class UrmaPlan:
         def context():
             return torch.npu.current_stream(self.device).npu_stream, self.base
 
+        # ``slots`` is the flattened per-rank TopK size. The static route-pack
+        # path can publish its first dispatch prefix while the receiver's MIX
+        # kernel builds the local expert map and schedules later GET ranges.
         ids = buf.topk_idx[: self.bs].flatten()
         experts = local * 16
         fuse_smooth = kernels.fused and x is not None
@@ -312,6 +320,8 @@ class UrmaPlan:
         # Retain the packed tensors through the last peer Quiet in the fused kernel.
         if not kernels.fused:
             lib.liquid_barrier(*context(), rank)
+        # In hybrid INT8 mode, route_pack_int8 owns publication of the first
+        # packet. Other paths send their packed tensor through LiquidSend.
         if not send_in_pack:
             send(packed, False)
         # The fused large-batch map appends the common dispatch boundary.
@@ -332,6 +342,8 @@ class UrmaPlan:
         if gather_in_map:
             outputs = rx_q.data_ptr(), rx_s.data_ptr()
         stats_ptr = None if stats is None else stats.data_ptr()
+        # ``send_in_pack`` means the fused MIX kernel consumes the published
+        # metadata directly. Separate Map/Gather launches serve other plans.
         if not send_in_pack:
             lib.liquid_map(
                 *context(),
@@ -390,6 +402,9 @@ class UrmaPlan:
             if gather_in_map:
                 send(tx, True)
             elif send_in_pack:
+                # The large hybrid path quantizes and returns rows by wave.
+                # Its return sender and deterministic TopK combine share one
+                # kernel so completed prefixes can be reduced immediately.
                 lib.liquid_combine_return(
                     *context(),
                     dot.data_ptr(),

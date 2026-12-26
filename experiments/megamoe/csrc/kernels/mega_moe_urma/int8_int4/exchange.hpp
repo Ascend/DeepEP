@@ -10,6 +10,13 @@
 #include "host/init/shmem_host_init.h"
 #endif
 
+// EP16 integer communication and fused-forward support.
+//
+// Sections below are ordered as protocol helpers, source-side route/pack/send,
+// receiver-side map and GET, then return/combine. The static large-batch
+// protocol publishes a bounded dispatch prefix and lets receivers GET later
+// expert ranges. Ready epochs identify which ranges are safe to consume.
+// The short-packet implementation is kept in ``short_packets.hpp``.
 namespace liquid256 {
 constexpr int shortSlots = 16 * 8;
 
@@ -32,6 +39,8 @@ extern "C" int liquid_standalone_slots(int local)
 // Static senders transmit only the part needed by each destination.
 // Push a short prefix and GET the remainder directly into FC1 order.
 // The local prologue can still compute E2 even when peers pull it.
+// Three experts provide a bounded early prefix. FC1 can start from that
+// prefix while later expert ranges are still being published or fetched.
 constexpr int launchExperts = 3;
 // Avoid fragmenting small packets when a source exceeds twice its
 // proportional share of the first three experts.
@@ -184,7 +193,8 @@ __aicore__ inline void PutWithEpoch(__gm__ uint8_t* base, Wire w, int peer, int 
                                                               MegaMoeUrma::kCommunicationQp, nullptr, 0U);
 }
 
-// 根据专家布局、路由槽位数和源卡身份判断是否由本卡直接拉取后续行。
+// 仅 case3 的 24 本地专家、大批量跨卡边使用接收侧 GET。
+// 短批和本卡边保留各自的搬运路径，避免小消息承担 GET 队列调度成本。
 __aicore__ inline bool DirectPull(int rank, int peer, int slots, int local)
 {
     return local == 24 && slots >= 15 * 32 && rank != peer;
@@ -1035,6 +1045,8 @@ __schedmode__(1) __global__ __aicore__
             if (base) {
                 // Route needs the scale and IDs only. Start its histogram
                 // while MTE2 is still loading the INT8 rows for Pack.
+                // Route counting uses the vector pipe while MTE2 loads the
+                // activation stripe, overlapping metadata work with input IO.
                 LocalTensor<uint32_t> inputKeys(TPosition::VECCALC, stripeIdsOffset, routeStripe);
                 DataCopy(inputKeys, source[first], tokens * 8);
                 DataCopy(data, source, slots);
@@ -1134,6 +1146,9 @@ __schedmode__(1) __global__ __aicore__
         if (base) {
             asc_sync_inter_arrive(PIPE_MTE3, 1);
             asc_sync_inter_wait(PIPE_S, 0);
+            // Each active AIV owns one peer edge. PostDispatch publishes the
+            // bounded prefix and its ready epoch. The receiver can GET later
+            // ranges only after the matching epoch says those bytes are live.
             const int owner = (block + 1) % blocks;
             if (owner < 15) {
                 const Wire wire{rank, slots, width, experts / 16, slots, 1};
@@ -1178,7 +1193,8 @@ __schedmode__(1) __global__ __aicore__
 #endif
 }
 
-// 提交 BF16 输入的融合建表和量化打包任务。
+// BF16 input is smoothed, quantized, routed, and packed in one device task.
+// The INT8 entry below skips input quantization and accepts caller scales.
 extern "C" void liquid_route_pack(void* stream, int32_t* ids, int32_t* inverse, int32_t* ends, bfloat16_t* x,
                                   float* smooth, int8_t* packed, float* packedScale, int experts, int slots,
                                   int width LIQUID_TRACE_HOST_PARAM)
@@ -1187,7 +1203,9 @@ extern "C" void liquid_route_pack(void* stream, int32_t* ids, int32_t* inverse, 
                                                              experts, slots, width, nullptr, 0 LIQUID_TRACE_ARG);
 }
 
-// 将已有 INT8 激活及比例接入融合路由流程，允许在打包时向对端发布元数据。
+// 将调用方已量化的 INT8 激活及逐 token 比例接入融合路由流程。
+// With a symmetric base address, this task also publishes the route metadata
+// and first dispatch data consumed by the receiver's staged GET pipeline.
 extern "C" void liquid_route_pack_int8(void* stream, int32_t* ids, int32_t* inverse, int32_t* ends, int8_t* x,
                                        float* scales, int8_t* packed, float* packedScale, int experts, int slots,
                                        int width, uint8_t* base, int rank LIQUID_TRACE_HOST_PARAM)
@@ -1421,6 +1439,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
     }
 }
 
+// Standalone Map entry. The fused large-batch path performs equivalent map
+// work inside the MIX kernel, so this launch is used only by other branches.
 // 分配建表工作并生成专家分组边界，供投影内核按本卡接收量调度。
 extern "C" __global__ __aicore__ void LiquidMap(__gm__ uint8_t* base, __gm__ int32_t* ends, __gm__ int64_t* groups,
                                                 __gm__ int32_t* index, __gm__ int32_t* expert, __gm__ int32_t* stats,
@@ -1499,6 +1519,9 @@ __aicore__ inline void GatherRuns(__gm__ uint32_t* wireQ, __gm__ float* wireS, _
     if (cachedPlan) WaitFlag<HardEvent::MTE2_S>(1);
     int bank = 0;
     // Keep ownership stable, moving an unready source to the next turn.
+    // Probe every source without blocking first so ready peers can fill the
+    // four MTE banks. A hard wait is used only on the final pass, when no
+    // other source can make progress.
     uint32_t active = 0xffffU;
     while (active) {
         uint32_t pending = 0;
@@ -1529,6 +1552,9 @@ __aicore__ inline void GatherRuns(__gm__ uint32_t* wireQ, __gm__ float* wireS, _
                         const int rowsE0 = ReadGmBypassDCache(table) - before;
                         required = rowsE0 > firstRowsPerSource ? expertZeroReady : headSignal;
                     }
+                    // Defer this peer while other peers have ready rows.
+                    // SourceReady is only a probe; WaitSource is the blocking
+                    // acquire that also fences remote writes before MTE2.
                     if (!finalPass && !SourceReady(base, peer, required)) {
                         pending |= bit;
                         row += count;
@@ -1793,6 +1819,9 @@ __aicore__ inline int PrepareLastReturn(ReturnPeer& sender, Wire w, int owner, _
 }
 #endif
 
+// Standalone Return entry. The fused path performs the same row quantization
+// and progress publication from MIX wave epilogues, then continues in
+// LiquidCombineReturn.
 // 收尾独立回传路径，发送剩余行和比例并等待双方完成本轮数据交换。
 extern "C" __schedmode__(1) __global__ __aicore__
     void LiquidReturn(__gm__ uint8_t* base, __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
@@ -2026,6 +2055,9 @@ extern "C" __schedmode__(1) __global__ __aicore__
     int cuts[maxTokens];
     uint32_t pending[maxTokens];
     // The progress path keeps its own ready mask and never reads cuts or pending.
+    // Large merged batches can publish monotonically increasing return-row
+    // frontiers. That lets each token consume arrived TopK slots before the
+    // final peer signal. Other schedules use the expert-prefix notification.
     const bool rowFrontier = w.merged && !gmm::ExpertStream(groups, w.local, w.merged);
     {
         GlobalTensor<int32_t> experts, packed;
@@ -2066,6 +2098,10 @@ extern "C" __schedmode__(1) __global__ __aicore__
 #endif
     LIQUID_TRACE_MARK(2);
     if (rowFrontier) {
+        // Dynamic frontier path. Poll only peers referenced by still-active
+        // tokens, combine complete tokens as soon as their rows are visible,
+        // and optionally retain the first TopK prefix in FP32 until the tail
+        // contributions arrive.
         uint32_t pendingPeers[maxTokens] = {};
         int startAt[16], readyUntil[16];
         for (int p = 0; p < 16; ++p) {
@@ -2239,6 +2275,8 @@ extern "C" __schedmode__(1) __global__ __aicore__
     LIQUID_TRACE_MARK(3);
     // Keep the original TopK arithmetic order. Complete rows covered by
     // the prefix before waiting for the other rows' actual remote writers.
+    // Processing tokens in different orders is safe because each token's
+    // eight slot contributions are still accumulated in their original order.
     uint32_t checked = 0;
     uint32_t remaining = 0;
 #ifdef DEEPEP_LIQUID_TRACE
@@ -2901,6 +2939,10 @@ __schedmode__(1) __global__ __aicore__
     const int k = w.width;
     const int worker = get_block_idx();
     const int workers = get_block_num();
+    // In merged mode RoutePack already placed the local prefix and published
+    // peer headers. AIV0 primes the first W4A8 weight tiles while AIV1
+    // builds/consumes dispatch ranges and advances GET. Cube starts after its
+    // first activation and weight tiles cross their producer events.
     // In the merged path the preceding RoutePack kernel has published the
     // complete INT8 stripe and the source headers. Overlap dispatch and the
     // first five L1 weight tiles in parallel on the two vector subblocks.
@@ -3163,6 +3205,9 @@ __schedmode__(1) __global__ __aicore__
             PublishInput(headFlag);
         }
         const int owner = worker < 15 ? MegaMoeUrma::PeerForOwner(w.rank, worker) : w.rank;
+        // Large case3 cross-rank edges consume the bounded pushed prefix
+        // first, then submit GETs only for ranges required by upcoming FC1
+        // waves.
         const bool queueReads = w.merged && DirectPull(w.rank, owner, w.slots, w.local);
         const bool demandReads = queueReads && !stream;
         const int pushedRows = queueReads ? ends[hotPush - 1] : 0;
@@ -3378,6 +3423,9 @@ __schedmode__(1) __global__ __aicore__
             }
             if (wave < 2) continue;
             const int previous = wave - 2;
+            // Consume FC2 wave ``previous`` after a two-wave lead. That lead
+            // lets FC2 finish while earlier output waves are already being
+            // quantized and published by their owning AIVs.
             LIQUID_TRACE_SCOPE(TraceStage::ReturnQuant, blocks + worker);
             LIQUID_TRACE_MARK(3 + 3 * previous);
             WaitProjection<true>(downFlag + previous);
@@ -3585,6 +3633,8 @@ __schedmode__(1) __global__ __aicore__
 }  // namespace liquid256::gmm
 
 // 按输入规模选择短批或分组计算内核，并查询当前运行时的 QP 数量以决定能否交替预取。
+// Querying runtime QP capacity lets an older SHMEM runtime safely use the
+// single-queue path even when the JIT kernel was built with split-GET support.
 extern "C" void liquid_gmm_activation(void* stream, int8_t* x, uint8_t* packed, uint8_t* params, int64_t* ends,
                                       int32_t* dot, float* channels, float* rowScales, int32_t* expertIds,
                                       float* smooth, int8_t* codes, float* scales, int32_t* completion, uint8_t* base,

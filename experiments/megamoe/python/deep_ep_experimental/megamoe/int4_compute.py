@@ -1,4 +1,9 @@
-"""Eager INT4 integer execution for bring-up on CPU and Ascend."""
+"""Eager INT4 integer execution for bring-up on CPU and Ascend.
+
+This module is the readable tensor-level implementation used by the eager
+diagnostic path and UTs. The production static URMA path launches the
+AscendC kernels in ``liquid.hpp`` and ``liquid_gmm.hpp`` instead.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +12,12 @@ from .int4_weights import Int4Projection
 
 # 按 token 平滑并量化激活，返回整数行与恢复浮点值所需的比例。
 def quantize_rows(x, smooth=None, *, liquid=False):
+    """Quantize each activation row to signed INT8 and return its FP32 scale.
+
+    ``smooth`` is applied before finding the row maximum. The optional
+    ``liquid`` mode keeps the minimum-scale convention used by LiquidQuant
+    when the input row is all zero.
+    """
     import torch
 
     values = x.float()
@@ -57,6 +68,7 @@ def _decode_groups(weight: Int4Projection, expert):
 
 # 对整数激活和权重执行矩阵乘，保留 INT32 累加结果。
 def _integer_mm(lhs, rhs):
+    """Run an INT32-accumulating integer matmul on NPU or the CPU fallback."""
     import torch
 
     if lhs.device.type == "npu":
@@ -69,6 +81,11 @@ def _integer_mm(lhs, rhs):
 
 # 分组计算投影并应用量化比例，得到当前专家的浮点输出。
 def _group_project(q, sx, weight, expert, codes):
+    """Compute one expert projection in K-group order with FP32 rescaling.
+
+    The explicit group loop preserves the reference accumulation order and
+    makes the grouped weight format independently testable.
+    """
     groups, columns, _ = codes.shape
     lhs = q.reshape(q.size(0), groups, 256).transpose(0, 1).contiguous()
     partials = _integer_mm(lhs, codes.transpose(1, 2))
@@ -101,6 +118,11 @@ def project(q, sx, weight: Int4Projection, expert):
 
 # 对一个专家串联 gate/up 投影、SwiGLU、中间量化和 down 投影。
 def expert_forward(q, sx, weights, expert):
+    """Run FC1, SwiGLU, intermediate quantization, FC2, and return quantization.
+
+    This helper computes one expert in isolation. Routing and cross-rank
+    communication are performed by the caller.
+    """
     import torch
 
     gate, up = project(q, sx, weights.w1, expert).float().chunk(2, dim=1)
@@ -116,7 +138,11 @@ def expert_forward(q, sx, weights, expert):
 
 # 按槽位顺序恢复各专家输出并乘路由权重求和，可在加权前复现 BF16 舍入。
 def reduce_slots(q, scales, route_weights, *, round_bf16=False):
-    """Accumulate contributions in original TopK slot order."""
+    """Accumulate dequantized expert contributions in original TopK order.
+
+    The ordered FP32 sum makes this eager path deterministic. ``round_bf16``
+    models the legacy intermediate BF16 rounding point for comparisons.
+    """
     import torch
 
     result = torch.zeros((q.shape[0], q.shape[2]), device=q.device, dtype=torch.float32)

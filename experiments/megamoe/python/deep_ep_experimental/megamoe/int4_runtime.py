@@ -3,6 +3,10 @@
 Host split lists and dynamic exchanges make this a diagnostic path outside ACLGraph.
 """
 
+# This module also owns the public integer forward dispatcher. ``eager`` and
+# ``grouped`` keep a simple host-visible implementation for diagnosis, while
+# ``urma`` and ``static`` use the symmetric-memory plan in int4_urma.py.
+
 from __future__ import annotations
 
 from dataclasses import dataclass

@@ -1,4 +1,8 @@
-"""Ascend 950PR LiquidQuant kernels and grouped INT32 projections for phase one."""
+"""Ascend 950PR LiquidQuant kernels and grouped INT32 projections.
+
+This module owns JIT compilation, ABI declarations, and small Python launch
+wrappers. High-level route and URMA sequencing stays in int4_urma.py.
+"""
 
 from __future__ import annotations
 
