@@ -11,6 +11,8 @@
 
 namespace MegaMoeImpl::GmmKernel {
 
+#if (defined(CATLASS_ARCH) && CATLASS_ARCH == 3510)
+
 __aicore__ inline constexpr uint64_t ReusedActivationReadAddress(uint64_t address)
 {
     constexpr uint64_t shift = 60U;
@@ -37,23 +39,36 @@ struct MxStageTileCopy : Base {
                     Catlass::BytesToBits(Catlass::BYTE_PER_C0) / Catlass::SizeOfBits<typename TensorSrc::Element>::value;
                 const uint32_t blockCount = ::CeilDiv(tla::get<0>(src.originShape()), ELE_NUM_PER_C0);
                 const uint32_t blockLen = tla::get<1>(src.originShape());
-                const uint32_t srcStride = tla::get<0, 1>(src.stride()) / ELE_NUM_PER_C0 - blockLen;
-                const uint32_t dstStride = tla::get<0, 1>(dst.stride()) / ELE_NUM_PER_C0 - blockLen;
-                AscendC::DataCopyParams params;
-                if (srcStride == 0U && dstStride == 0U) {
-                    params.blockCount = 1U;
-                    params.blockLen = static_cast<uint16_t>(blockCount * blockLen);
-                    params.srcStride = 0U;
-                    params.dstStride = 0U;
-                } else {
-                    params.blockCount = static_cast<uint16_t>(blockCount);
-                    params.blockLen = static_cast<uint16_t>(blockLen);
-                    params.srcStride = static_cast<uint16_t>(srcStride);
-                    params.dstStride = static_cast<uint16_t>(dstStride);
+                const uint32_t srcStrideBlocks = tla::get<0, 1>(src.stride()) / ELE_NUM_PER_C0;
+                const uint32_t dstStrideBlocks = tla::get<0, 1>(dst.stride()) / ELE_NUM_PER_C0;
+                if (srcStrideBlocks >= blockLen && dstStrideBlocks >= blockLen) {
+                    const uint32_t srcStride = srcStrideBlocks - blockLen;
+                    const uint32_t dstStride = dstStrideBlocks - blockLen;
+                    const uint64_t burstLen = static_cast<uint64_t>(blockCount) * static_cast<uint64_t>(blockLen);
+                    AscendC::DataCopyParams params;
+                    if (srcStride == 0U && dstStride == 0U && burstLen <= 0xFFFFU) {
+                        params.blockCount = 1U;
+                        params.blockLen = static_cast<uint16_t>(burstLen);
+                        params.srcStride = 0U;
+                        params.dstStride = 0U;
+                        auto dstOffset = dst.layout()(dst.coord());
+                        auto srcOffset = src.layout()(src.coord());
+                        AscendC::DataCopy(dst.data()[dstOffset], src.data()[srcOffset], params);
+                        return;
+                    }
+                    if (blockCount <= 0xFFFFU && blockLen <= 0xFFFFU && srcStride <= 0xFFFFU && dstStride <= 0xFFFFU) {
+                        params.blockCount = static_cast<uint16_t>(blockCount);
+                        params.blockLen = static_cast<uint16_t>(blockLen);
+                        params.srcStride = static_cast<uint16_t>(srcStride);
+                        params.dstStride = static_cast<uint16_t>(dstStride);
+                        auto dstOffset = dst.layout()(dst.coord());
+                        auto srcOffset = src.layout()(src.coord());
+                        AscendC::DataCopy(dst.data()[dstOffset], src.data()[srcOffset], params);
+                        return;
+                    }
                 }
-                auto dstOffset = dst.layout()(dst.coord());
-                auto srcOffset = src.layout()(src.coord());
-                AscendC::DataCopy(dst.data()[dstOffset], src.data()[srcOffset], params);
+                typename Base::template CopyGmToL1B<TensorB> copy;
+                copy(dst, src);
             } else {
                 typename Base::template CopyGmToL1B<TensorB> copy;
                 copy(dst, src);
@@ -244,5 +259,6 @@ public:
         }
     }
 };
+#endif  // (defined(CATLASS_ARCH) && CATLASS_ARCH == 3510)
 }  // namespace MegaMoeImpl::GmmKernel
 #endif

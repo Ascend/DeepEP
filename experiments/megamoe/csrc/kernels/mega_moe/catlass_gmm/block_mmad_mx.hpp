@@ -159,8 +159,7 @@ public:
             lastAddrB[i] = nullptr;
             lastCoordB[i] = MatrixCoord{0U, 0U};
         }
-        l1MxScaleAListId = 0;
-        l1MxScaleBListId = 0;
+        l1MxScaleListId = 0;
     }
 
     /// Construct
@@ -214,6 +213,7 @@ public:
             }
         } else {
             l0CTensorList[0] = resource.l0CBuf.template GetBufferByByte<ElementAccumulator>(0);
+            l0CEventList[0] = 0;
         }
         if constexpr (HAS_BIAS) {
             l1BiasTensor = resource.l1Buf.template GetBufferByByte<uint8_t>(l1Offset);
@@ -337,9 +337,9 @@ public:
         InitZeroInL1B(tensorL1B, tla::MakeShape(kL1Actual, nL1Actual));
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[l1BListId]);
 
-        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1ScaleEventList[l1MxScaleBListId]);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1ScaleEventList[l1MxScaleListId]);
         auto tensorL1MxScaleB =
-            tla::MakeTensor(l1MxScaleBTensorList[l1MxScaleBListId], L1SCALEB_LAYOUT, Arch::PositionL1{});
+            tla::MakeTensor(l1MxScaleBTensorList[l1MxScaleListId], L1SCALEB_LAYOUT, Arch::PositionL1{});
         auto tensorTileMxScaleB = GetTile(tensorMxScaleB, tla::MakeCoord(0, 0),
                                           tla::MakeShape(CeilDiv<MX_SCALE_GROUP_NUM>(kL1ScaleActual), nBlockActual));
         copyGmToL1MxScaleB(tensorL1MxScaleB, tensorTileMxScaleB);
@@ -349,11 +349,11 @@ public:
         }
 
         auto tensorL1MxScaleA =
-            tla::MakeTensor(l1MxScaleATensorList[l1MxScaleAListId], L1SCALEA_LAYOUT, Arch::PositionL1{});
+            tla::MakeTensor(l1MxScaleATensorList[l1MxScaleListId], L1SCALEA_LAYOUT, Arch::PositionL1{});
         auto tensorTileMxScaleA = GetTile(tensorMxScaleA, tla::MakeCoord(0, 0),
                                           tla::MakeShape(mBlockActual, CeilDiv<MX_SCALE_GROUP_NUM>(kL1ScaleActual)));
         copyGmToL1MxScaleA(tensorL1MxScaleA, tensorTileMxScaleA);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1ScaleEventList[l1MxScaleBListId]);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1ScaleEventList[l1MxScaleListId]);
 
         // load first matrix A tile from GM to L1
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId]);
@@ -391,8 +391,8 @@ public:
 
         constexpr bool kCanSplitN = ENABLE_UNIT_FLAG && !HAS_BIAS && SizeOfBits<ElementA>::value == 8U &&
                                     SizeOfBits<ElementB>::value == 8U && L1_TILE_K == 256U && L0_TILE_K == 128U &&
-                                    L0A_TILE_SIZE >= 128U * 256U && L0B_TILE_SIZE >= 256U * 128U;
-        const bool useSplitN = kCanSplitN && mL1Actual <= 128U;
+                                    L1_TILE_N <= 256U && L0A_TILE_SIZE >= 128U * 256U && L0B_TILE_SIZE >= 256U * 128U;
+        const bool useSplitN = kCanSplitN && mL1Actual <= 128U && nL1Actual <= 256U;
 
         // main loop
         uint32_t kL1Loop = CeilDiv<L1_TILE_K>(kBlockActual);
@@ -401,8 +401,7 @@ public:
         for (uint32_t kL1Idx = 0; kL1Idx < kL1Loop; kL1Idx++) {
             uint32_t l1AListIdNext = (l1AListId + 1 < L1A_STAGES) ? (l1AListId + 1) : 0;
             uint32_t l1BListIdNext = (l1BListId + 1 < L1B_STAGES) ? (l1BListId + 1) : 0;
-            uint32_t l1MxScaleAListIdNext = (l1MxScaleAListId + 1 < L1_SCALE_STAGES) ? (l1MxScaleAListId + 1) : 0;
-            uint32_t l1MxScaleBListIdNext = (l1MxScaleBListId + 1 < L1_SCALE_STAGES) ? (l1MxScaleBListId + 1) : 0;
+            uint32_t l1MxScaleListIdNext = (l1MxScaleListId + 1 < L1_SCALE_STAGES) ? (l1MxScaleListId + 1) : 0;
             uint32_t kL1ActualNext{0};
             // preload next tile from GM to L1
             if (kL1Idx < kL1Loop - 1) {
@@ -465,20 +464,20 @@ public:
                     uint32_t kL1MxScaleActualNext = (kL1ScaleIdxNext < kL1ScaleLoop - 1)
                                                         ? l1ScaleTileK
                                                         : (kBlockActual - kL1ScaleIdxNext * l1ScaleTileK);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1ScaleEventList[l1MxScaleBListIdNext]);
-                    auto tensorL1MxScaleA_pre = tla::MakeTensor(l1MxScaleATensorList[l1MxScaleAListIdNext],
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1ScaleEventList[l1MxScaleListIdNext]);
+                    auto tensorL1MxScaleA_pre = tla::MakeTensor(l1MxScaleATensorList[l1MxScaleListIdNext],
                                                                 L1SCALEA_LAYOUT, Arch::PositionL1{});
                     auto tensorTileMxScaleA =
                         GetTile(tensorMxScaleA, tla::MakeCoord(0, kL1ScaleIdxNext * l1ScaleTileK / MX_SCALE_GROUP_NUM),
                                 tla::MakeShape(mBlockActual, CeilDiv<MX_SCALE_GROUP_NUM>(kL1MxScaleActualNext)));
                     copyGmToL1MxScaleA(tensorL1MxScaleA_pre, tensorTileMxScaleA);
-                    auto tensorL1MxScaleB_pre = tla::MakeTensor(l1MxScaleBTensorList[l1MxScaleBListIdNext],
+                    auto tensorL1MxScaleB_pre = tla::MakeTensor(l1MxScaleBTensorList[l1MxScaleListIdNext],
                                                                 L1SCALEB_LAYOUT, Arch::PositionL1{});
                     auto tensorTileMxScaleB =
                         GetTile(tensorMxScaleB, tla::MakeCoord(kL1ScaleIdxNext * l1ScaleTileK / MX_SCALE_GROUP_NUM, 0),
                                 tla::MakeShape(CeilDiv<MX_SCALE_GROUP_NUM>(kL1MxScaleActualNext), nBlockActual));
                     copyGmToL1MxScaleB(tensorL1MxScaleB_pre, tensorTileMxScaleB);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1ScaleEventList[l1MxScaleBListIdNext]);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1ScaleEventList[l1MxScaleListIdNext]);
                 }
             }
 
@@ -486,9 +485,9 @@ public:
             tensorL1A = tla::MakeTensor(l1ATensorList[l1AListId], L1A_LAYOUT, Arch::PositionL1{});
             tensorL1B = tla::MakeTensor(l1BTensorList[l1BListId], L1B_LAYOUT, Arch::PositionL1{});
             auto tensorL1MxScaleA =
-                tla::MakeTensor(l1MxScaleATensorList[l1MxScaleAListId], L1SCALEA_LAYOUT, Arch::PositionL1{});
+                tla::MakeTensor(l1MxScaleATensorList[l1MxScaleListId], L1SCALEA_LAYOUT, Arch::PositionL1{});
             auto tensorL1MxScaleB =
-                tla::MakeTensor(l1MxScaleBTensorList[l1MxScaleBListId], L1SCALEB_LAYOUT, Arch::PositionL1{});
+                tla::MakeTensor(l1MxScaleBTensorList[l1MxScaleListId], L1SCALEB_LAYOUT, Arch::PositionL1{});
 
             uint32_t const l0kOffset = L1_TILE_K * (kL1Idx % L1_SCALE_FACTOR_K);
             const bool scaleFirst = (kL1Idx % L1_SCALE_FACTOR_K) == 0U;
@@ -506,7 +505,7 @@ public:
                     AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1AListId]);
                     if (scaleFirst) {
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1ScaleEventList[l1MxScaleBListId]);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1ScaleEventList[l1MxScaleListId]);
                     }
                     copyL1ToL0A(l0a, ta, tsa);
                     AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId]);
@@ -530,7 +529,7 @@ public:
                         if (releaseB) {
                             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1BListId]);
                             if (scaleLast) {
-                                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1ScaleEventList[l1MxScaleBListId]);
+                                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1ScaleEventList[l1MxScaleListId]);
                             }
                         }
                         AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0CEventList[l0CListId]);
@@ -549,6 +548,12 @@ public:
                     const bool hasSecond = nL1Actual > 128U;
                     if (nL1Actual != 0U) {
                         issueHalf(0U, min(128U, nL1Actual), true, !hasSecond);
+                    } else {
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[l1BListId]);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1BListId]);
+                        if (scaleLast) {
+                            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1ScaleEventList[l1MxScaleListId]);
+                        }
                     }
                     if (hasSecond) {
                         issueHalf(128U, nL1Actual - 128U, false, true);
@@ -559,8 +564,7 @@ public:
                     l1BListId = l1BListIdNext;
                     kL1Actual = kL1ActualNext;
                     if (scaleLast) {
-                        l1MxScaleAListId = l1MxScaleAListIdNext;
-                        l1MxScaleBListId = l1MxScaleBListIdNext;
+                        l1MxScaleListId = l1MxScaleListIdNext;
                     }
                     continue;
                 }
@@ -588,7 +592,7 @@ public:
                 if (kL0Idx == 0) {
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1AListId]);
                     if (scaleFirst) {
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1ScaleEventList[l1MxScaleBListId]);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1ScaleEventList[l1MxScaleListId]);
                     }
                 }
 
@@ -624,7 +628,7 @@ public:
                 if (kL0Idx == kL0Loop - 1) {
                     AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1BListId]);
                     if (scaleLast) {
-                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1ScaleEventList[l1MxScaleBListId]);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1ScaleEventList[l1MxScaleListId]);
                     }
                 }
 
@@ -679,8 +683,7 @@ public:
             l1BListId = l1BListIdNext;
             kL1Actual = kL1ActualNext;
             if (scaleLast) {
-                l1MxScaleAListId = l1MxScaleAListIdNext;
-                l1MxScaleBListId = l1MxScaleBListIdNext;
+                l1MxScaleListId = l1MxScaleListIdNext;
             }
         }
 
@@ -802,8 +805,7 @@ protected:
     uint32_t l0BListId{0};
     uint32_t l0CListId{0};
 
-    uint32_t l1MxScaleAListId{0};
-    uint32_t l1MxScaleBListId{0};
+    uint32_t l1MxScaleListId{0};
 
     TileMmad tileMmad;
     CopyL1ToL0A copyL1ToL0A;
