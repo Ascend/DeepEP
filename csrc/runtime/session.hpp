@@ -27,6 +27,7 @@ struct SessionOptions {
     bool combine_only = false;
     bool use_1g_huge_pages = false;
     unsigned roce_qps = 0;
+    unsigned dedicated_udma_qps = 1;
 };
 
 // The framework owns ACL initialization, device and context. Only this workspace
