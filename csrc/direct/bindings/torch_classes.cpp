@@ -27,7 +27,7 @@ static auto buffer_runtime_registry =
     torch::jit::class_<BufferRuntime>("AscendDeepEP", "BufferRuntime")
         .def(torch::jit::init<int64_t, int64_t, int64_t, std::string, bool, std::string, bool, std::vector<int64_t>,
                               std::string, bool, bool, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, bool,
-                              std::string, bool, bool, int64_t>(),
+                              std::string, bool, bool, int64_t, bool>(),
              "",
              {torch::arg("rank"),
               torch::arg("num_ranks"),
@@ -50,13 +50,20 @@ static auto buffer_runtime_registry =
               torch::arg("auto_qp_plans") = "",
               torch::arg("combine_notify") = false,
               torch::arg("fused_layout_notify") = false,
-              torch::arg("shmem_init_timeout_secs") = 600})
+              torch::arg("shmem_init_timeout_secs") = 600,
+              torch::arg("defer_for_rebuild") = false})
         .def("is_initialized", &BufferRuntime::IsInitialized)
         .def("_configure_tuning", &BufferRuntime::ConfigureTuning)
         .def("barrier", &BufferRuntime::Barrier)
         .def("destroy", &BufferRuntime::Destroy)
         .def("abort_initialization", &BufferRuntime::AbortInitialization)
         .def("abort_host_wait", &BufferRuntime::AbortHostWait)
+        .def("_enable_fast_recovery", &BufferRuntime::EnableFastRecovery)
+        .def("_rebuild_step", &BufferRuntime::RebuildStep, "",
+             {torch::arg("stage"), torch::arg("unique_id") = std::vector<int64_t>{}})
+        .def("_freeze", &BufferRuntime::Freeze)
+        .def("_prepare_resume", &BufferRuntime::PrepareResume)
+        .def("_commit_resume", &BufferRuntime::CommitResume)
         .def("abort_local", &BufferRuntime::AbortLocal)
         .def("local_abort_started", &BufferRuntime::LocalAbortStarted)
         .def("mte_mapping_errors", &BufferRuntime::MteMappingErrors)

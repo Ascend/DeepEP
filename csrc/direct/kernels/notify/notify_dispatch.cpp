@@ -1,4 +1,5 @@
 #include "kernels/common/kernel_trace.h"
+#include "kernels/common/recovery.h"
 #include <cstdint>
 
 #include "kernels/common/ub_workspace.h"
@@ -585,6 +586,11 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         ++probe_sync_calls[7];
     }
 
+    // Barrier state is now final. Publish before waking the host. Later
+    // prefix reads/plan writes are discarded when rolling back this step.
+    if (tiling.recovery.address && core_idx == 0)
+        ascend_deepep::PublishRecovery(tiling.recovery, accumulator_ub.ReinterpretCast<uint64_t>());
+
     if (tiling.notify_host_counts != 0 && core_idx == 0) {
         const uint64_t counts_ready = notify_probe ? AscendC::GetSystemCycle() : 0;
         uint64_t publish_begin = 0, publish_end = 0;
@@ -686,13 +692,15 @@ extern "C" ASCEND_DEEPEP_EXPORT void notify_dispatch_plan_kernel_do(
 }
 
 extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ void cached_notify_dispatch_kernel(
-    uint64_t ffts_addr, uint32_t instance_id, uint64_t slot, uint64_t sequence, uint32_t cores)
+    uint64_t ffts_addr, uint32_t instance_id, uint64_t slot, uint64_t sequence, uint32_t cores,
+    ascend_deepep::RecoveryTicket recovery)
 {
     const uint64_t start = slot ? AscendC::GetSystemCycle() : 0;
     aclshmemx_instance_ctx_set(instance_id);
     util_set_ffts_config(ffts_addr);
     ascend_deepep::trace::Begin(slot, sequence, cores, start);
     aclshmemx_sync_vec_all();
+    ascend_deepep::PublishBarrierRecovery(recovery);
     ascend_deepep::trace::Finish(slot, sequence, cores);
 }
 
@@ -700,8 +708,9 @@ extern "C" ASCEND_DEEPEP_EXPORT void cached_notify_dispatch_kernel_do(
     uint32_t block_dim, void* stream, uint8_t* tiling_host, uint64_t ffts_addr)
 {
     auto* td = reinterpret_cast<ascend_deepep::DispatchTilingData*>(tiling_host);
-    cached_notify_dispatch_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(td->kernel_trace_slot ? 32 : 0), stream>>>(
-        ffts_addr, td->instance_id, td->kernel_trace_slot, td->kernel_trace_seq, block_dim);
+    const uint32_t scratch_bytes = (td->kernel_trace_slot || td->recovery.address) ? 32 : 0;
+    cached_notify_dispatch_kernel<<<block_dim, ASCEND_DEEPEP_KERNEL_LAUNCH_UB(scratch_bytes), stream>>>(
+        ffts_addr, td->instance_id, td->kernel_trace_slot, td->kernel_trace_seq, block_dim, td->recovery);
 }
 
 // Legacy six-tensor handles have no private plan. Rebuild locally on the same

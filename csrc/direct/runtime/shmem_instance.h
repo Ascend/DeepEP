@@ -11,6 +11,7 @@
 #include <torch/custom_class.h>
 #include "runtime/udma_qp_reservation.h"
 #include "runtime/notify_host_wait.h"
+#include "runtime/recovery.h"
 
 std::vector<int64_t> GetShmemUniqueId();
 std::tuple<int64_t, std::vector<int64_t>> GetShmemBootstrap(const std::string& key);
@@ -24,7 +25,8 @@ public:
                   int64_t udma_combine_peer_order = 0, int64_t udma_ranks_per_group = 0,
                   int64_t udma_peers_per_group_per_worker = 0, int64_t udma_workers_per_peer = 1,
                   int64_t udma_qps_per_worker = 1, bool auto_resources = false, std::string auto_qp_plans = {},
-                  bool combine_notify = false, bool fused_layout_notify = false, int64_t shmem_init_timeout_secs = 600);
+                  bool combine_notify = false, bool fused_layout_notify = false, int64_t shmem_init_timeout_secs = 600,
+                  bool defer_for_rebuild = false);
 
     ~ShmemInstance();
 
@@ -42,6 +44,16 @@ public:
     // Unlike the destructor, propagate cleanup errors to the caller.
     void DestroyAfterBarrier();
     void AbortLocal();
+    // Rebuilds have a CPU agreement between setup, launch and completion.
+    void ConnectForRebuild(std::vector<int64_t> unique_id);
+    void SubmitInstanceBarrier();
+    void FinishInstanceBarrier();
+    void CommitRebuild();
+    bool Rebuilding() const
+    {
+        return rebuild_ != nullptr;
+    }
+    void WaitRebuildStream(aclrtStream stream) const;
     bool LocalAbortStarted() const
     {
         return local_abort_started_;
@@ -50,6 +62,14 @@ public:
     {
         return notify_host_wait_;
     }
+    void EnableFastRecovery(int64_t generation);
+    ascend_deepep::runtime::RecoveryProgress* Recovery() const
+    {
+        return recovery_.get();
+    }
+    std::vector<int64_t> PrepareResume(int64_t generation);
+    void CommitResume();
+
     // Serialized fresh dispatches may publish counts before Notify finishes.
     void* PrepareNotifyHostCounts(std::size_t count);
     std::vector<int32_t> WaitNotifyHostCounts(std::size_t count, int64_t* total_observed_ns = nullptr);
@@ -130,13 +150,23 @@ private:
     uint32_t notify_host_timeout_seconds_ = 0;
 
     std::vector<uint64_t> PeerQpMasks() const;
+    struct InitArgs;
+    std::unique_ptr<InitArgs> rebuild_;
     void InitRuntime();
+    void ConnectRuntime(InitArgs& args);
+    void CheckIdentity();
     aclrtContext device_context_ = nullptr;
     void AllocateHugePageWorkspace();
     void ReleaseHugePageWorkspace();
     void ReleaseNotifyHostCounts();
+    void ReleaseRecovery();
+    void* recovery_page_ = nullptr;
+    std::unique_ptr<ascend_deepep::runtime::RecoveryProgress> recovery_;
+    bool resume_prepared_ = false;
     bool local_abort_started_ = false;
-    bool sdk_released_ = false;
+    enum class SdkState { Empty, Reserved, Initializing, Active, Released, WorkspaceOnly };
+    SdkState sdk_state_ = SdkState::Empty;
+    void ReleaseRuntime(bool local);
     void DestroyImpl(bool synchronize);
     void DestroyNoThrow() noexcept;
 
@@ -164,7 +194,6 @@ private:
     uint32_t workers_per_peer_ = 1;
     uint32_t qps_per_worker_ = 1;
     bool initialized_;
-    bool acquired_global_runtime_;
     bool workspace_source_mapped_;
 
     aclrtDrvMemHandle workspace_handle_;
