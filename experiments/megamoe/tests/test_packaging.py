@@ -53,16 +53,21 @@ def wheel(tmp_path, enabled, payload, ep_gmm_fused=False, *, omit=None, extra=No
         "test.dist-info/licenses/deepseek-deepep.LICENSE": b"fixture",
     }
     if payload:
+        for name in ("__init__.py", "activation.py", "validation.py", "weight_layout.py"):
+            entries["deep_ep_experimental/common/" + name] = b"fixture"
         for name in (
             "__init__.py",
-            "api.py",
+            "_engine.py",
             "_bf16.py",
             "_autograd.py",
+            "weights.py",
+            "backend.py",
             "benchmark.py",
             "configs/smoke.json",
-            "libmegamoe_kernel.so",
-            "_C.fake.so",
+            "timer/bf16/capture.py",
         ):
+            entries["deep_ep_experimental/common/moe/" + name] = b"fixture"
+        for name in ("__init__.py", "api.py", "validation.py", "libmegamoe_kernel.so", "_C.fake.so"):
             entries["deep_ep_experimental/megamoe/" + name] = b"fixture"
     if ep_gmm_fused:
         prefix = "deep_ep_experimental/ep_gmm_fused/"
@@ -87,7 +92,8 @@ def wheel(tmp_path, enabled, payload, ep_gmm_fused=False, *, omit=None, extra=No
     entries["deep_ep/_build_info.json"] = json.dumps(info).encode()
     entries["test.dist-info/licenses/cann.LICENSE"] = b"fixture"
     if omit is not None:
-        del entries["deep_ep_experimental/megamoe/" + omit]
+        prefix = "common/moe/" if omit in ("_engine.py", "_bf16.py", "_autograd.py", "benchmark.py") else "megamoe/"
+        del entries["deep_ep_experimental/" + prefix + omit]
     if extra is not None:
         entries[extra] = b"fixture"
     path = tmp_path / "synthetic.whl"
@@ -136,7 +142,13 @@ def test_component_switches_preserve_python_packages(tmp_path):
     # Exercise actual setuptools staging and wheel assembly without CANN compilation.
     for name in ("setup.py", "build_support.py", "VERSION", "pyproject.toml"):
         shutil.copy2(ROOT / name, tmp_path / name)
-    for name in ("deep_ep", "experiments/megamoe/python", "experiments/ep_gmm_fused/python"):
+    for name in (
+        "deep_ep",
+        "experiments/megamoe/python",
+        "experiments/ep_gmm_fused/python",
+        "experiments/common/python",
+        "experiments/latent_megamoe/python",
+    ):
         shutil.copytree(ROOT / name, tmp_path / name, ignore=shutil.ignore_patterns("__pycache__"))
     configurations = [
         (True, False, False),
@@ -146,10 +158,15 @@ def test_component_switches_preserve_python_packages(tmp_path):
         (True, False, True),
         (False, False, False),
     ]
-    for megamoe, ep_gmm_fused, timer in configurations:
+    for megamoe, ep_gmm_fused, timer, latent in [
+        *((mega, fused, timed, False) for mega, fused, timed in configurations),
+        (False, False, False, True),
+        (True, True, False, True),
+    ]:
         env = dict(os.environ)
         for name, flag in (
             ("DEEPEP_BUILD_MEGAMOE", megamoe),
+            ("DEEPEP_BUILD_LATENT_MEGAMOE", latent),
             ("DEEPEP_BUILD_EP_GMM_FUSED", ep_gmm_fused),
             ("DEEPEP_MEGAMOE_TIMER", timer),
             ("DEEPEP_LINEINFO", False),
@@ -168,12 +185,14 @@ def test_component_switches_preserve_python_packages(tmp_path):
         (archive_path,) = (tmp_path / "dist").glob("*.whl")
         with zipfile.ZipFile(archive_path) as archive:
             names = archive.namelist()
-            assert names.count("deep_ep_experimental/__init__.py") == int(megamoe or ep_gmm_fused)
+            assert names.count("deep_ep_experimental/__init__.py") == int(megamoe or latent or ep_gmm_fused)
             for family in ("w4a8", "bf16"):
-                timer_parser = f"deep_ep_experimental/megamoe/timer/{family}/trace_parser.py"
-                assert (timer_parser in names) is megamoe
+                timer_parser = f"deep_ep_experimental/common/moe/timer/{family}/trace_parser.py"
+                assert (timer_parser in names) is (megamoe or latent)
             for component, present, module in (
                 ("megamoe", megamoe, "api.py"),
+                ("common", megamoe or latent, "activation.py"),
+                ("latent_megamoe", latent, "__init__.py"),
                 ("ep_gmm_fused", ep_gmm_fused, "ops.py"),
             ):
                 prefix = f"deep_ep_experimental/{component}/"
@@ -181,6 +200,24 @@ def test_component_switches_preserve_python_packages(tmp_path):
                 if present:
                     original = ROOT / "experiments" / component / "python" / prefix / module
                     assert archive.read(prefix + module) == original.read_bytes()
+            if megamoe or latent:
+                assert "deep_ep_experimental/common/moe/configs/smoke.json" in names
+                stage = tmp_path / f"install-{megamoe}-{latent}-{ep_gmm_fused}-{timer}"
+                archive.extractall(stage)
+                for operator, present in (("megamoe", megamoe), ("latent_megamoe", latent)):
+                    if not present:
+                        continue
+                    probe = (
+                        "import sys, importlib; sys.path.insert(0, sys.argv[1]); "
+                        "p = importlib.import_module('deep_ep_experimental.' + sys.argv[2]); "
+                        "assert p._engine.__package__ == p.__name__; "
+                        "assert 'torch' not in sys.modules; "
+                        "assert not any(k.startswith('deep_ep_experimental.' + sys.argv[3] + '.') for k in sys.modules); "
+                        "importlib.import_module(p.__name__ + '.timer.bf16.capture'); "
+                        "importlib.import_module(p.__name__ + '.benchmark')"
+                    )
+                    other = "megamoe" if operator == "latent_megamoe" else "latent_megamoe"
+                    subprocess.run([sys.executable, "-I", "-c", probe, str(stage), operator, other], check=True)
 
 
 @pytest.mark.parametrize("enabled,payload", [(False, True), (True, False)])

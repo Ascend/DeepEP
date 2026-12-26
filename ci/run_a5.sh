@@ -86,9 +86,9 @@ else
     printf 'Checking preinstalled SHMEM SDK for %s\n' "$source_pin"
 fi
 if [[ "${CI_MODE:-}" == auto ]]; then
-    export DEEPEP_BUILD_MEGAMOE=OFF
+    export DEEPEP_BUILD_MEGAMOE=OFF DEEPEP_BUILD_LATENT_MEGAMOE=OFF
 else
-    export DEEPEP_BUILD_MEGAMOE=ON
+    export DEEPEP_BUILD_MEGAMOE=ON DEEPEP_BUILD_LATENT_MEGAMOE=ON
     printf '%s\n' 'Checking out the CATLASS headers pinned by trusted CI'
     env -u LD_LIBRARY_PATH -u LD_PRELOAD git -C "$trusted_root" submodule update --init -- third-party/catlass
     export CATLASS_ROOT="$trusted_root/third-party/catlass"

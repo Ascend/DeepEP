@@ -381,7 +381,9 @@ def check_shmem_pin(source, sdk):
 
 def prepare_jit_dependencies(source, output, env):
     """Populate source/sdist headers at PR gitlinks using trusted repository URLs."""
-    if env.get("DEEPEP_DISPATCH_JIT") != "ON" and env.get("DEEPEP_BUILD_MEGAMOE") != "ON":
+    if not any(
+        env.get(key) == "ON" for key in ("DEEPEP_DISPATCH_JIT", "DEEPEP_BUILD_MEGAMOE", "DEEPEP_BUILD_LATENT_MEGAMOE")
+    ):
         return
 
     trusted = Path(__file__).resolve().parents[1]
@@ -543,8 +545,9 @@ def main():
             if validation["build_info"]["shmem"]["revision"] != report["shmem_revision"]:
                 raise ValueError("Wheel SHMEM revision differs from the checked SDK")
             megamoe_enabled = mode != "auto"
-            if validation["build_info"].get("megamoe", {}).get("enabled") is not megamoe_enabled:
-                raise ValueError("Installed wheel MegaMoE setting does not match the device job")
+            for component in ("megamoe", "latent_megamoe"):
+                if validation["build_info"].get(component, {}).get("enabled") is not megamoe_enabled:
+                    raise ValueError(f"Installed wheel {component} setting does not match the device job")
             report["wheel_sha256"] = validation["wheel_sha256"]
             report["source_sha256"] = validation["build_info"]["source_sha256"]
 
@@ -684,6 +687,28 @@ def main():
             )
 
         device_stage("megamoe", megamoe_directory, check_megamoe)
+
+        # Import both extensions from the installed wheel. The test script lives outside the wheel.
+        for precision in ("w4a8", "w8a8", "bf16"):
+            name = f"latent-megamoe-{precision}"
+            directory = output / name
+
+            def check_latent(attempt, precision=precision, directory=directory):
+                directory.mkdir(parents=True)
+                for check in ("oracle", "compare"):
+                    command = [*torchrun, source / "experiments/latent_megamoe/tests/verify_ep.py", "--mode", precision]
+                    if check == "compare":
+                        command.append("--compare-megamoe")
+                    run(
+                        command,
+                        cwd=package,
+                        env=dict(env, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1"),
+                        log=directory / f"{check}-attempt-{attempt}.log",
+                        timeout=600,
+                    )
+
+            device_stage(name, directory, check_latent)
+
         failed = [entry["name"] for entry in report["stages"] if entry["status"] == "failure"]
         if failed:
             raise RuntimeError(f"Failed NPU cases: {', '.join(failed)}")

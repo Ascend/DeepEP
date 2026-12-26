@@ -146,6 +146,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     run_dir, rank = args.run_dir.resolve(strict=True), args.node_rank
     plan = read_json(run_dir / "launch.json")
+    if plan.get("operator", "megamoe") != "megamoe":
+        raise ValueError("This batch launcher only supports MegaMoE")
     root = Path(plan["root"])
     if not 0 <= rank < len(plan["hosts"]) or run_dir.name != plan["run_id"]:
         raise ValueError("Run identity/rank mismatch; verify the shared mount")
@@ -226,12 +228,16 @@ with open(sys.argv[1], "w") as f:
             # 集群仅使用这一份仓内 SDK，避免每台机器隐式选择不同的外部路径。
             for name in ("SHMEM_ROOT", "CATLASS_ROOT"):
                 os.environ.pop(name, None)
-            os.environ.update(DEEPEP_BUILD_MEGAMOE="ON", DEEPEP_MEGAMOE_TIMER="ON")
+            os.environ.update(
+                DEEPEP_BUILD_MEGAMOE="ON",
+                DEEPEP_BUILD_LATENT_MEGAMOE="OFF",
+                DEEPEP_MEGAMOE_TIMER="ON",
+            )
             from build import build
 
             wheel = build(root)
         info = wheel_info(wheel)
-        if not info["megamoe"]["enabled"] or (plan["timer"] and not info["megamoe"]["timer"]):
+        if not info.get("megamoe", {}).get("enabled") or (plan["timer"] and not info["megamoe"]["timer"]):
             raise ValueError("Selected wheel does not support the requested MegaMoE/timer mode")
         if info["cann"] != {"version": cann["Version"], "timestamp": cann.get("timestamp", "unknown")}:
             raise ValueError("Selected wheel was built with a different CANN build")
