@@ -8,7 +8,6 @@ direct/common/udma_schedule.h
 direct/kernels/common/kernel_trace.h
 direct/kernels/common/ub_workspace.h
 direct/kernels/common/udma_shared_sender.h
-direct/kernels/common/v2_handle.h
 direct/kernels/dispatch/channel_metadata.h
 direct/kernels/dispatch/dispatch.cpp
 direct/kernels/dispatch/dispatch_device_trace.h

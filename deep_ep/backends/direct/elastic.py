@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 from contextlib import contextmanager, nullcontext
+from functools import lru_cache
 from typing import Any, List, Optional, Tuple, Union
 
 from deep_ep.errors import NotifyWaitAborted
@@ -15,6 +16,7 @@ from ._lifecycle import BufferLifecycle, exclusive, raise_if_notify_aborted, rem
 from .buffer import (
     _BOOTSTRAP_LOCK,
     _bootstrap_all_gather,
+    _cached_metadata_args,
     _compact_extra_tensors,
     get_global_comm_stream,
     _get_allocation_stream_id,
@@ -23,12 +25,13 @@ from .buffer import (
     _prepare_shmem_bootstrap,
     _record_recv_outputs_on_current_stream,
     _resolve_group_or_comm,
+    _storage_representatives,
     _try_record_event,
     _use_comm_stream,
     _validate_udma_peer_order,
     _validate_shmem_init_timeout,
 )
-from .config import Config, _direct_buffer_size_hint, _MAX_NUM_AIV
+from .config import Config, _direct_buffer_size_hint, _MAX_NUM_AIV, _resolve_dispatch_channels, _validate_num_sms
 from .dtypes import topk_idx_t
 from .event import EventHandle, EventOverlap
 from .udma_policy import resolve_udma_policy
@@ -40,6 +43,47 @@ _BF16_BYTES = 2
 _INT64_MAX = (1 << 63) - 1
 _MAX_SHMEM_INTRANODE_RANKS = 1024
 _MAX_TOPK = 128
+
+
+def _resolve_udma_schedule(schedule: Optional[str], transport: Optional[str]) -> str:
+    if schedule is None:
+        return "peer"
+    if schedule not in ("peer", "token"):
+        raise ValueError("udma_schedule must be 'peer' or 'token'")
+    if schedule == "token" and transport != "udma":
+        raise ValueError("udma_schedule='token' requires transport='udma'")
+    return schedule
+
+
+def _v2_size_hint(
+    num_ranks: int,
+    capacity: int,
+    hidden: int,
+    topk: int,
+    fp8: bool,
+    transport: Optional[str],
+    schedule: str,
+    *,
+    reserve_cached_pack: bool = True,
+) -> int:
+    """Use the same schedule and route bound for allocation and both Dispatch checks."""
+    return _direct_buffer_size_hint(
+        num_ranks,
+        capacity,
+        hidden * (1 if fp8 else _BF16_BYTES),
+        hidden * _BF16_BYTES,
+        topk,
+        reserve_scales=fp8,
+        transport=transport,
+        reserve_cached_pack=reserve_cached_pack,
+        schedule=schedule,
+    )
+
+
+@lru_cache(maxsize=128, typed=True)
+def _dispatch_config(num_aiv: int, peers_per_worker: int, wqes_per_visit: int) -> Config:
+    """Reuse the frozen Config for resolved launch values across dispatches."""
+    return Config(num_aiv=num_aiv, udma_peers_per_worker=peers_per_worker, udma_wqes_per_visit=wqes_per_visit)
 
 
 class EPHandle:
@@ -59,8 +103,6 @@ class EPHandle:
         psum_num_recv_tokens_per_scaleup_rank: Any,
         psum_num_recv_tokens_per_expert: Any,
         num_unaligned_recv_tokens_per_expert: Any,
-        recv_src_metadata: Any,
-        dst_buffer_slot_idx: Any,
         token_metadata_at_forward: Optional[Any],
         channel_linked_list: Optional[Any],
     ) -> None:
@@ -79,14 +121,9 @@ class EPHandle:
         self.psum_num_recv_tokens_per_scaleup_rank = psum_num_recv_tokens_per_scaleup_rank
         self.psum_num_recv_tokens_per_expert = psum_num_recv_tokens_per_expert
         self.num_unaligned_recv_tokens_per_expert = num_unaligned_recv_tokens_per_expert
-        self.recv_src_metadata = recv_src_metadata
-        self.dst_buffer_slot_idx = dst_buffer_slot_idx
         self.token_metadata_at_forward = token_metadata_at_forward
         self.channel_linked_list = channel_linked_list
 
-        # Kept for source compatibility. The current Ascend path does not
-        # install DeepEP's optional deterministic-sort hook.
-        self.cached_recv_src_metadata_before_sort = None
         self._kind = "elastic"
         self._buffer_token: Optional[object] = None
 
@@ -94,6 +131,40 @@ class EPHandle:
     def num_compute_units(self):
         """Platform-neutral alias for the retained public AIV-count field."""
         return self.num_sms
+
+    def _routing_tensors(self):
+        return _storage_representatives(
+            self.topk_idx,
+            *self._dispatch_layout,
+            self._dispatch_plan,
+            self._combine_plan,
+            self.psum_num_recv_tokens_per_scaleup_rank,
+            self.psum_num_recv_tokens_per_expert,
+            self.num_unaligned_recv_tokens_per_expert,
+            *(self._permute_layout[:3] if self._permute_layout is not None else ()),
+        )
+
+
+def _register_dispatch_consumers(outputs, handle, *, cached, allocate_on_comm_stream, asynchronous):
+    streams = {}
+    _record_recv_outputs_on_current_stream(*outputs, streams=streams)
+    caller = streams.get(outputs[0].device)
+    # Fresh native tensors follow the requested allocation stream. Cached
+    # dispatch returns the original handle, possibly to a different caller.
+    register_routes = caller != handle._initial_consumer_stream if cached else allocate_on_comm_stream
+    routes = handle._routing_tensors() if register_routes or asynchronous else ()
+    if register_routes:
+        _record_recv_outputs_on_current_stream(*routes, streams=streams)
+    elif not cached:
+        # The routing indices are a Layout snapshot on the communication stream or borrowed.
+        _record_recv_outputs_on_current_stream(handle.topk_idx, streams=streams)
+    if not cached:
+        handle._initial_consumer_stream = caller
+
+    # An async wait can move consumption to a third stream. EventOverlap
+    # registers it before releasing owners and skips the caller registered above.
+    consumers = (*outputs, *routes) if asynchronous else outputs
+    return consumers, tuple(streams.values())
 
 
 class ElasticBuffer(BufferLifecycle):
@@ -203,15 +274,11 @@ class ElasticBuffer(BufferLifecycle):
             udma_qps_per_worker = 1 if udma_qps_per_worker is None else udma_qps_per_worker
             udma_peers_per_worker = 4 if udma_peers_per_worker is None else udma_peers_per_worker
             udma_wqes_per_visit = 8 if udma_wqes_per_visit is None else udma_wqes_per_visit
-        udma_schedule = "peer" if udma_schedule is None else udma_schedule
+        udma_schedule = _resolve_udma_schedule(udma_schedule, transport)
         udma_dispatch_peer_order = "rank" if udma_dispatch_peer_order is None else udma_dispatch_peer_order
         udma_combine_peer_order = "rank" if udma_combine_peer_order is None else udma_combine_peer_order
         if fused_layout_notify and transport != "udma":
             raise ValueError("fused_layout_notify requires UDMA transport")
-        if udma_schedule not in ("peer", "token"):
-            raise ValueError("udma_schedule must be 'peer' or 'token'")
-        if udma_schedule == "token" and transport != "udma":
-            raise ValueError("udma_schedule='token' requires transport='udma'")
         self._udma_config = Config(
             udma_peers_per_worker=udma_peers_per_worker,
             udma_wqes_per_visit=udma_wqes_per_visit,
@@ -259,15 +326,8 @@ class ElasticBuffer(BufferLifecycle):
         if num_bytes is None:
             if num_max_tokens_per_rank <= 0 or hidden <= 0:
                 raise ValueError("num_max_tokens_per_rank and hidden must be positive when num_bytes is not provided")
-            num_bytes = self.get_buffer_size_hint(
-                resolved_group,
-                num_max_tokens_per_rank,
-                hidden,
-                num_topk,
-                use_fp8_dispatch,
-                allow_hybrid_mode,
-                allow_multiple_reduction,
-                transport,
+            num_bytes = _v2_size_hint(
+                num_ranks, num_max_tokens_per_rank, hidden, num_topk, use_fp8_dispatch, transport, udma_schedule
             )
 
         # SHMEM capacity and routing capacity are symmetric properties. Check
@@ -438,14 +498,20 @@ class ElasticBuffer(BufferLifecycle):
         allow_hybrid_mode: bool = True,
         allow_multiple_reduction: bool = True,
         transport: Optional[str] = None,
+        *,
+        udma_schedule: Optional[str] = None,
     ) -> int:
         """Estimate 2-MiB-aligned intranode dispatch/combine SHMEM capacity.
 
-        An unspecified top-k reserves 128 entries. The estimate reserves up
+        An unspecified top-k reserves 32 entries on UDMA. Pass the actual
+        width for larger routes (up to 128). The estimate reserves up
         to 1024 local experts per rank and 128 FP8 scale columns per token.
         It reserves metadata for all supported AIVs, including explicit
         64-AIV launches on Ascend950. UDMA receives payload in owned GM.
-        Its SHMEM workspace covers cached packed indices/weights and BF16 combine partials.
+        Peer UDMA budgets min(top-k, group size) BF16 returns per source
+        token. Pass udma_schedule="token" for the manual token scheduler,
+        which needs one return per rank. Dispatch metadata still covers
+        worst-case receive skew.
         """
 
         _, num_ranks, _ = _resolve_group_or_comm(group, None)
@@ -460,14 +526,9 @@ class ElasticBuffer(BufferLifecycle):
         if not allow_multiple_reduction:
             raise NotImplementedError("combine without multiple reduction is not implemented")
 
-        return _direct_buffer_size_hint(
-            num_ranks,
-            num_max_tokens_per_rank,
-            hidden * (1 if use_fp8_dispatch else _BF16_BYTES),
-            hidden * _BF16_BYTES,
-            num_topk,
-            reserve_scales=use_fp8_dispatch,
-            transport=transport,
+        schedule = _resolve_udma_schedule(udma_schedule, transport)
+        return _v2_size_hint(
+            num_ranks, num_max_tokens_per_rank, hidden, num_topk, use_fp8_dispatch, transport, schedule
         )
 
     def _release_local_references(self) -> None:
@@ -522,34 +583,10 @@ class ElasticBuffer(BufferLifecycle):
     ) -> None:
         """Order compute around one all-rank device barrier."""
 
-        self._ensure_alive(allow_aborted=True)
-        _validate_bool("use_comm_stream", use_comm_stream)
-        _validate_bool("with_cpu_sync", with_cpu_sync)
         _validate_bool("sequential", sequential)
         del sequential  # There is only one intra-node scale-up domain.
 
-        compute_stream = _current_npu_stream()
-        stream = self._communication_stream if use_comm_stream else compute_stream
-        barrier_complete = None
-        context = _use_comm_stream(stream) if use_comm_stream else nullcontext()
-        with context:
-            if use_comm_stream:
-                # DeepEP: stream_wait(comm_stream, compute_stream).
-                compute_ready = EventHandle(compute_stream)
-                compute_ready.current_stream_wait()
-            if with_cpu_sync:
-                _synchronize_npu_device()
-            # One representative AIV per rank invokes a barrier whose scope is
-            # all SHMEM PEs/ranks; this is not a one-core-only synchronization.
-            self._native.elastic_barrier(1)
-            if use_comm_stream:
-                barrier_complete = EventHandle(stream)
-        if with_cpu_sync:
-            _synchronize_npu_device()
-        if barrier_complete is not None:
-            # DeepEP: stream_wait(compute_stream, comm_stream).
-            with _use_comm_stream(compute_stream):
-                barrier_complete.current_stream_wait()
+        stream_barrier(self, use_comm_stream=use_comm_stream, with_cpu_sync=with_cpu_sync)
 
     @staticmethod
     def capture() -> EventHandle:
@@ -662,6 +699,9 @@ class ElasticBuffer(BufferLifecycle):
         handle's default core count or logical channels. Zero reuses that default.
         Cached weight packing uses the SHMEM workspace tail in eager and graph
         mode. If it does not fit, dispatch raises before launching cached notify.
+        Layout copies topk_idx into the handle by default. With do_handle_copy=False,
+        keep the original indices unchanged. The handle does not retain the
+        non-expanded recv_topk_idx output.
         Keep the Buffer and handle alive until the last replay completes.
         """
 
@@ -767,31 +807,21 @@ class ElasticBuffer(BufferLifecycle):
         )
         if do_expand and not cached_mode and not resolved_do_cpu_sync:
             raise NotImplementedError("first expanded dispatch requires do_cpu_sync=True for expert counts")
-        required_num_bytes = self.get_buffer_size_hint(
-            self.group,
+        workspace_shape = (
+            self.num_ranks,
             resolved_capacity,
             int(x_tensor.size(1)),
             int(resolved_topk_idx.size(1)),
             self.use_fp8_dispatch,
-            self.allow_hybrid_mode,
-            True,
             self.transport,
+            self._udma_schedule,
         )
+        required_num_bytes = _v2_size_hint(*workspace_shape)
         if self.num_bytes < required_num_bytes and self.transport == "udma":
             # Explicitly sized Buffers can fit this call without fitting every
             # possible channel count. Native dispatch checks its exact packed
             # tail before launching cached notify. Keep the other reservations.
-            hidden = int(x_tensor.size(1))
-            required_num_bytes = _direct_buffer_size_hint(
-                self.num_ranks,
-                resolved_capacity,
-                hidden * (1 if self.use_fp8_dispatch else _BF16_BYTES),
-                hidden * _BF16_BYTES,
-                int(resolved_topk_idx.size(1)),
-                reserve_scales=self.use_fp8_dispatch,
-                transport=self.transport,
-                reserve_cached_pack=False,
-            )
+            required_num_bytes = _v2_size_hint(*workspace_shape, reserve_cached_pack=False)
         if self.num_bytes < required_num_bytes:
             raise RuntimeError(
                 "elastic dispatch requires at least "
@@ -804,22 +834,16 @@ class ElasticBuffer(BufferLifecycle):
         _validate_num_sms(permute_sms, self.num_device_aiv, communication=False)
         if permute_num_sms and not do_expand:
             raise ValueError("permute_num_sms requires do_expand=True")
-        if notify_num_sms is not None:
-            _validate_nonnegative_int("notify_num_sms", notify_num_sms)
-        handle_channels = getattr(handle, "num_channels", handle.num_sms) if cached_mode else resolved_num_sms
         peer_udma = self.transport == "udma" and self._udma_schedule == "peer"
-        if cached_mode:
-            resolved_notify_sms = notify_num_sms or handle_channels
-        else:
-            default_notify_sms = 32 if peer_udma else resolved_num_sms
-            resolved_notify_sms = default_notify_sms if notify_num_sms is None else (notify_num_sms or resolved_num_sms)
-        _validate_num_sms(resolved_notify_sms, self.num_device_aiv)
-        if cached_mode and resolved_notify_sms != handle_channels:
-            raise ValueError("cached dispatch notify_num_sms must match EPHandle.num_channels")
+        resolved_notify_sms = _resolve_dispatch_channels(
+            notify_num_sms,
+            resolved_num_sms,
+            self.num_device_aiv,
+            peer_udma=peer_udma,
+            cached_channels=getattr(handle, "num_channels", handle.num_sms) if cached_mode else None,
+        )
         split_notify = resolved_notify_sms != resolved_num_sms
         if split_notify:
-            if not peer_udma:
-                raise ValueError("independent notify cores require UDMA peer dispatch")
             if getattr(load_native_module(), "dispatch_notify_cores_version", 0) != 1:
                 raise RuntimeError("rebuild Host/kernel libraries for independent notify cores")
         if do_expand and (self._use_early_single_source_combine or self._unpermute_pipeline_chunk_tokens):
@@ -854,8 +878,6 @@ class ElasticBuffer(BufferLifecycle):
         host_entry_option = os.environ.get("DEEPEP_CLOS_DISPATCH_HOST_ENTRY", "1")
         if host_entry_option not in ("0", "1"):
             raise ValueError("DEEPEP_CLOS_DISPATCH_HOST_ENTRY must be 0 or 1")
-        # Older wheels keep the existing two-entry path. Rebuilt wheels default
-        # to one Host entry; the explicit zero is an identical-build A/B control.
         if simt_layout == "1" and fused_layout == "1":
             raise ValueError("V2 SIMT layout requires separate layout/notify")
         host_prep = os.environ.get("DEEPEP_CLOS_NOTIFY_HOST_PREP", "0") if not cached_mode else "0"
@@ -912,19 +934,12 @@ class ElasticBuffer(BufferLifecycle):
                     rank_prefix_matrix, channel_prefix_matrix, _, _, is_token_in_rank, _ = dispatch_layout
                     num_tokens_per_rank = None
                     num_tokens_per_expert = None
-                    kernel_topk_idx = None
-                    if topk_weights is not None:
-                        # V1 needs topk_idx to route weights and derives the expert
-                        # count from this tensor's length. Cached notify ignores its
-                        # contents, since the prefix matrices are already available.
-                        import torch
-
-                        kernel_topk_idx = resolved_topk_idx
-                        num_tokens_per_expert = torch.empty(
-                            (resolved_num_experts,), dtype=torch.int32, device=x_tensor.device
-                        )
+                    # Routing weights needs the input experts, but no new expert-count tensor.
+                    kernel_topk_idx = resolved_topk_idx if topk_weights is not None else None
                 else:
                     kernel_topk_idx = resolved_topk_idx
+                    # Layout stores its resident index tile together with the mask.
+                    snapshot = resolved_topk_idx.new_empty(resolved_topk_idx.shape) if do_handle_copy else None
                     if fused_layout == "1":
                         if self.transport != "udma":
                             raise ValueError("fused layout requires fresh V2 UDMA dispatch")
@@ -940,12 +955,14 @@ class ElasticBuffer(BufferLifecycle):
                             )
                         else:
                             with _use_comm_stream(allocation_stream):
-                                num_tokens_per_rank = torch.empty(
-                                    (self.num_ranks,), device=x_tensor.device, dtype=torch.int32
+                                # Match the native Layout count block when Python prepares fused Notify.
+                                rank_stride = (self.num_ranks + 7) // 8 * 8
+                                expert_stride = (resolved_num_experts + 7) // 8 * 8
+                                counts = torch.empty(
+                                    (rank_stride + expert_stride,), device=x_tensor.device, dtype=torch.int32
                                 )
-                                num_tokens_per_expert = torch.empty(
-                                    (resolved_num_experts,), device=x_tensor.device, dtype=torch.int32
-                                )
+                                num_tokens_per_rank = counts[: self.num_ranks]
+                                num_tokens_per_expert = counts[rank_stride : rank_stride + resolved_num_experts]
                                 is_token_in_rank = torch.empty(
                                     (x_tensor.shape[0], self.num_ranks), device=x_tensor.device, dtype=torch.bool
                                 )
@@ -968,6 +985,7 @@ class ElasticBuffer(BufferLifecycle):
                             resolved_num_experts,
                             resolved_num_sms,
                             allocation_stream_id,
+                            snapshot,
                         )
                     else:
                         (
@@ -981,17 +999,16 @@ class ElasticBuffer(BufferLifecycle):
                             resolved_topk_idx,
                             resolved_num_experts,
                             allocation_stream_id,
+                            snapshot,
                         )
                     rank_prefix_matrix = None
                     channel_prefix_matrix = None
                 if probe is not None:
                     probe.mark("layout_end")
-                config = Config(
-                    num_aiv=resolved_num_sms,
-                    udma_peers_per_worker=policy.peers_per_worker
-                    if policy
-                    else self._udma_config.udma_peers_per_worker,
-                    udma_wqes_per_visit=policy.wqes_per_visit if policy else self._udma_config.udma_wqes_per_visit,
+                config = _dispatch_config(
+                    resolved_num_sms,
+                    policy.peers_per_worker if policy else self._udma_config.udma_peers_per_worker,
+                    policy.wqes_per_visit if policy else self._udma_config.udma_wqes_per_visit,
                 )
                 if not host_entry:
                     dispatch_args = (
@@ -1020,17 +1037,16 @@ class ElasticBuffer(BufferLifecycle):
                 if probe is not None:
                     probe.mark("args_ready")
                 if cached_mode:
-                    metadata_options = topk_weights is not None and any(
-                        os.environ.get(name, "1") == "1"
-                        for name in ("DEEPEP_CLOS_CACHED_WEIGHT_PACK", "DEEPEP_CLOS_CACHED_OMIT_TOPK_OUTPUT")
+                    # Cached Permute consumes the handle's mapping even for expanded dispatch.
+                    weighted = topk_weights is not None
+                    extra = _cached_metadata_args(
+                        topk_weights, handle._dispatch_layout[5], True, split_notify or weighted
                     )
-                    extra = (None, False) if split_notify else ()
-                    if metadata_options:
-                        if getattr(load_native_module(), "dispatch_metadata_output_version", 0) != 2:
-                            raise RuntimeError("rebuild host and kernels for cached metadata output experiments")
-                        extra = (handle._dispatch_layout[5], not do_expand)
+                    if weighted:
+                        notify_args = (resolved_notify_sms if split_notify else 0, resolved_num_experts)
                     try:
-                        result = record_native(
+                        # Cached calls reuse the original handle's Combine plan.
+                        *result, _ = record_native(
                             "intranode_dispatch",
                             self._native.intranode_dispatch_with_plan,
                             *dispatch_args,
@@ -1064,7 +1080,8 @@ class ElasticBuffer(BufferLifecycle):
                             do_expand,
                             policy.native_plan() if policy else [],
                             simt_layout == "1",
-                            *notify_args,
+                            resolved_notify_sms,
+                            snapshot,
                         )
                     except Exception as exc:
                         raise_if_notify_aborted(self, exc)
@@ -1078,7 +1095,8 @@ class ElasticBuffer(BufferLifecycle):
                             *dispatch_args,
                             do_expand,
                             policy.native_plan() if policy else [],
-                            *notify_args,
+                            resolved_notify_sms,
+                            snapshot if fused_layout == "1" else None,
                         )
                     except Exception as exc:
                         raise_if_notify_aborted(self, exc)
@@ -1141,7 +1159,6 @@ class ElasticBuffer(BufferLifecycle):
                         permute_sms,
                         allocation_stream_id,
                         None if cached_mode else public_handle[1],
-                        None if cached_mode else public_handle[3],
                         None,
                     )
                     recv_topk_idx = None
@@ -1153,8 +1170,6 @@ class ElasticBuffer(BufferLifecycle):
                 if cached_mode:
                     # The routing indices came from the handle, not this call.
                     recv_topk_idx = None
-                if not cached_mode:
-                    handle_topk_idx = resolved_topk_idx.clone() if do_handle_copy else resolved_topk_idx
                 if probe is not None:
                     probe.mark("epilogue_end")
             if probe is not None:
@@ -1169,17 +1184,15 @@ class ElasticBuffer(BufferLifecycle):
                 resolved_alignment,
                 resolved_capacity,
                 resolved_num_sms,
-                handle_topk_idx,
+                snapshot if do_handle_copy else resolved_topk_idx,
                 num_recv_tokens,
                 num_expanded_tokens,
                 list(num_recv_tokens_per_expert_list),
                 public_handle[0],
                 public_handle[1],
                 public_handle[2],
-                public_handle[3],
-                public_handle[4],
-                None,
-                None,
+                token_metadata_at_forward=None,
+                channel_linked_list=None,
             )
             if trace_metadata is not None:
                 handle._trace_handle_id = trace_metadata["handle_id"]
@@ -1191,16 +1204,23 @@ class ElasticBuffer(BufferLifecycle):
             handle._dispatch_layout = dispatch_layout
             handle.num_channels = resolved_notify_sms
             handle._dispatch_plan = dispatch_plan
+            handle._route_topk = int(resolved_topk_idx.size(1))
+            handle._combine_plan = None
+            if peer_udma:
+                if len(public_handle) != 4:
+                    raise RuntimeError("rebuild the Global Clos native libraries for lazy handle metadata")
+                handle._combine_plan = public_handle[3]
             handle._permute_layout = permute_layout
 
         if probe is not None:
             probe.mark("handle_end")
-        # Only returned data is registered on the caller/consumer stream.
-        # Handle metadata remains owned and protected for communication-stream use.
-        # Expert counts are a Python list; FP8 scales are part of returned recv_x.
-        consumer_tensors = (recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights)
-        consumer_streams = {}
-        _record_recv_outputs_on_current_stream(*consumer_tensors, streams=consumer_streams)
+        consumer_tensors, consumer_streams = _register_dispatch_consumers(
+            (recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights),
+            handle,
+            cached=cached_mode,
+            allocate_on_comm_stream=allocate_on_comm_stream,
+            asynchronous=async_with_compute_stream,
+        )
         if probe is not None:
             probe.mark("outputs_recorded")
 
@@ -1215,18 +1235,26 @@ class ElasticBuffer(BufferLifecycle):
                 recv_x,
                 recv_topk_idx,
                 recv_topk_weights,
-                dispatch_plan,
                 x_tensor,
                 x_scales,
                 topk_weights,
-                handle,
+            ),
+            # Keep non-representative views alive without retaining the Buffer.
+            retain_only=(
+                handle._dispatch_layout,
+                handle._dispatch_plan,
+                handle._combine_plan,
+                handle._permute_layout,
+                handle.psum_num_recv_tokens_per_scaleup_rank,
+                handle.psum_num_recv_tokens_per_expert,
+                handle.num_unaligned_recv_tokens_per_expert,
             ),
             consumer_tensors=consumer_tensors,
             # Native input Record() and StreamAllocator.Empty() already protect
             # communication use, including cached and cross-stream allocations.
-            # Keep the same owners without registering them again in Python.
+            # Avoid registering them again in Python.
             producer_tensors=(),
-            consumer_streams=tuple(consumer_streams.values()),
+            consumer_streams=consumer_streams,
         )
         if probe is not None:
             probe.mark("finish_event_end")
@@ -1349,6 +1377,7 @@ class ElasticBuffer(BufferLifecycle):
         )
         with trace_call, _use_stream_after_event(self._communication_stream, dependency):
             combine_x, combine_topk_weights = x, topk_weights
+            recv_to_expanded_idx = None
             if handle.do_expand:
                 _, _, recv_to_expanded_idx, _ = handle._permute_layout
                 # Preserve combine's separate weight output. Passing these as
@@ -1363,6 +1392,9 @@ class ElasticBuffer(BufferLifecycle):
                     None,
                     None,
                 )
+            # Unpermute restores receive order via recv_to_expanded_idx. Compact Combine has no src tensor.
+            if recv_src_idx is None and combine_x.size(0) != handle.num_recv_tokens:
+                raise ValueError("combine input must match the handle num_recv_tokens")
             epilogue = record_native(
                 "intranode_combine",
                 self._native._intranode_combine_begin,
@@ -1372,7 +1404,8 @@ class ElasticBuffer(BufferLifecycle):
                 bias_1,
                 recv_src_idx,
                 rank_prefix_matrix,
-                recv_channel_prefix_matrix,
+                # Compact Combine derives self offsets from the return plan.
+                send_channel_prefix_matrix if recv_channel_prefix_matrix is None else recv_channel_prefix_matrix,
                 send_head,
                 config.num_aiv,
                 config.num_max_nvl_chunked_send_tokens,
@@ -1388,6 +1421,8 @@ class ElasticBuffer(BufferLifecycle):
                 reduce_sms,
                 policy.native_plan() if policy else [],
                 send_channel_prefix_matrix,
+                handle._combine_plan,
+                handle._route_topk,
             )
             if previous_event_before_epilogue is not None:
                 previous_event_before_epilogue.current_stream_wait()
@@ -1404,9 +1439,10 @@ class ElasticBuffer(BufferLifecycle):
                 x,
                 topk_weights,
                 bias,
-                handle,
-                epilogue,
             ),
+            # The consumed epilogue owns BufferRuntime. Native code already
+            # recorded the routing tensors used by unpermute and combine.
+            retain_only=(handle._dispatch_layout, recv_to_expanded_idx, handle._combine_plan),
         )
         return combined_x, combined_topk_weights, event
 
@@ -1415,6 +1451,7 @@ class ElasticBuffer(BufferLifecycle):
         async_with_compute_stream: bool,
         extra_tensors: Tuple[Any, ...],
         *,
+        retain_only: Tuple[Any, ...] = (),
         consumer_tensors: Optional[Tuple[Any, ...]] = None,
         producer_tensors: Optional[Tuple[Any, ...]] = None,
         consumer_streams: Optional[Tuple[Any, ...]] = None,
@@ -1424,6 +1461,7 @@ class ElasticBuffer(BufferLifecycle):
             return EventOverlap._from_resources(
                 event,
                 _compact_extra_tensors(extra_tensors),
+                retain_only=retain_only,
                 consumer_tensors=consumer_tensors,
                 producer_tensors=producer_tensors,
                 consumer_streams=consumer_streams,
@@ -1488,6 +1526,35 @@ def _validate_group_consensus(group: Any, name: str, value: Any) -> None:
     dist.all_gather_object(values, value, group=resolved_group)
     if any(type(peer_value) is not type(value) or peer_value != value for peer_value in values):
         raise ValueError(f"all ranks must use the same {name}; got {values}")
+
+
+def stream_barrier(buffer, *, use_comm_stream: bool, with_cpu_sync: bool) -> None:
+    """Order a Direct V1 or V2 Buffer's existing streams around the same SHMEM collective."""
+    buffer._ensure_alive(allow_aborted=True)
+    _validate_bool("use_comm_stream", use_comm_stream)
+    _validate_bool("with_cpu_sync", with_cpu_sync)
+    compute_stream = _current_npu_stream()
+    stream = buffer._communication_stream if use_comm_stream else compute_stream
+    barrier_complete = None
+    context = _use_comm_stream(stream) if use_comm_stream else nullcontext()
+    with context:
+        if use_comm_stream:
+            # DeepEP: stream_wait(comm_stream, compute_stream).
+            compute_ready = EventHandle(compute_stream)
+            compute_ready.current_stream_wait()
+        if with_cpu_sync:
+            _synchronize_npu_device()
+        # One representative AIV per rank invokes a barrier whose scope is
+        # all SHMEM PEs/ranks; this is not a one-core-only synchronization.
+        buffer._native.elastic_barrier(1)
+        if use_comm_stream:
+            barrier_complete = EventHandle(stream)
+    if with_cpu_sync:
+        _synchronize_npu_device()
+    if barrier_complete is not None:
+        # DeepEP: stream_wait(compute_stream, comm_stream).
+        with _use_comm_stream(compute_stream):
+            barrier_complete.current_stream_wait()
 
 
 def _current_npu_stream() -> Any:
@@ -1704,17 +1771,6 @@ def _validate_combine_tensors(
             raise TypeError(f"{name} must have dtype torch.bfloat16")
         if tuple(value.shape) != expected_bias_shape:
             raise ValueError(f"{name} has an invalid shape")
-
-
-def _validate_num_sms(num_sms: int, num_device_aiv: int = _MAX_NUM_AIV, *, communication: bool = True) -> None:
-    _validate_positive_int("num_sms", num_sms)
-    if communication and num_sms < 8:
-        raise ValueError("communication num_sms must be at least 8")
-    if num_sms % 2:
-        raise ValueError("num_sms must be even")
-    max_num_aiv = min(_MAX_NUM_AIV, num_device_aiv)
-    if num_sms > max_num_aiv:
-        raise ValueError(f"num_sms must not exceed {max_num_aiv}")
 
 
 def _validate_bool(name: str, value: Any) -> None:

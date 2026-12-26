@@ -6,7 +6,6 @@
 
 #include "kernels/dispatch/dispatch_scale_pack.h"
 #include "kernels/dispatch/dispatch_recv_copy.h"
-#include "kernels/common/v2_handle.h"
 #include "common/launch.h"
 #include "kernels/common/kernel_trace.h"
 #include "common/types.h"
@@ -76,7 +75,7 @@ __aicore__ inline void DispatchUdmaKernelImpl(
     const int32_t num_topk = static_cast<int32_t>(tiling.num_topk);
     const int32_t num_channels = static_cast<int32_t>(tiling.num_channels);
     const int32_t num_output_tokens = static_cast<int32_t>(tiling.num_output_tokens);
-    const bool rebuild_dispatch_handle = tiling.cached_mode == 0;
+    const bool need_src = ascend_deepep::udma::NeedsDispatchSourceIndices(tiling.cached_mode, tiling.combine_plan);
     const uint32_t hidden_bytes = static_cast<uint32_t>(hidden) * tiling.x_element_bytes;
     const uint32_t topk_idx_row_bytes = static_cast<uint32_t>(num_topk) * kDispatchTopkIdxBytes;
     const uint32_t topk_weights_row_bytes = static_cast<uint32_t>(num_topk) * kDispatchTopkWeightBytes;
@@ -100,7 +99,11 @@ __aicore__ inline void DispatchUdmaKernelImpl(
     rank_prefix_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rank_prefix_matrix));
     local_shmem_gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(symmetric_buffer));
 
-    const bool overlap_scales = tiling.packed_scale_ready != 0;
+    const uint32_t scale_first = tiling.packed_scale_ready
+        ? ascend_deepep::udma::MetadataFirst(world_size, tiling.udma_peers_per_worker, core_num,
+              tiling.udma_peer_order, tiling.udma_ranks_per_group, tiling.udma_workers_per_peer)
+        : uint32_t(core_num);
+    const bool scale_producer = uint32_t(core_idx) >= scale_first;
     if (tiling.has_x_scales && tiling.needs_x_scales_pack && !tiling.packed_peer_scales) {
         dispatch_scales = symmetric_buffer + tiling.x_scales_input_buffer_offset;
         asc_vf_call<ascend_deepep::PackDispatchScalesSimtVf>(
@@ -112,7 +115,7 @@ __aicore__ inline void DispatchUdmaKernelImpl(
     const uint32_t staging_capacity = kDispatchStageBytes;
     const int32_t staging_buffer_mask = staging_buffer_stride * 2U <= staging_capacity ? 1 : 0;
     ascend_deepep::UbWorkspace resource;
-    if (overlap_scales)
+    if (scale_producer)
         ascend_deepep::udma::StorePackedScaleReady(resource, tiling, uint32_t(core_idx), 0U);
     auto staging_pingpong_ub = resource.template GetBufferByByte<uint8_t>(0);
     AscendC::DataCopyPadExtParams<uint8_t> uint8_pad_params{false, 0, 0, 0};
@@ -131,7 +134,7 @@ __aicore__ inline void DispatchUdmaKernelImpl(
             hidden_bytes, tiling.has_x_scales ? scale_row_bytes : 0, tiling.instance_id,
             tiling.metadata_direct_output ? tiling.metadata_src_output : 0,
             tiling.metadata_direct_output ? tiling.metadata_weight_output : 0,
-            tiling.metadata_direct_output && !tiling.cached_mode ? sizeof(int32_t) : 0U,
+            tiling.metadata_direct_output && need_src ? sizeof(int32_t) : 0U,
             tiling.metadata_direct_output && tiling.has_topk_weights ? topk_weights_row_bytes : 0U,
             tiling.metadata_direct_output && !tiling.omit_topk_output ? tiling.metadata_topk_output : 0,
             tiling.metadata_direct_output && !tiling.omit_topk_output ? topk_idx_row_bytes : 0U);
@@ -144,24 +147,20 @@ __aicore__ inline void DispatchUdmaKernelImpl(
         tiling.udma_token_schedule ? ascend_deepep::udma::TokenWorkers(core_num) : tiling.udma_workers_per_peer * tiling.udma_qps_per_worker);
 
     trace.Mark(Trace::BeginDone);
-    if (overlap_scales) {
-        const uint32_t first = ascend_deepep::udma::MetadataFirst(world_size, tiling.udma_peers_per_worker,
-            core_num, tiling.udma_peer_order, tiling.udma_ranks_per_group, tiling.udma_workers_per_peer);
-        if (uint32_t(core_idx) >= first) {
-            const uint32_t worker = uint32_t(core_idx) - first, workers = uint32_t(core_num) - first;
-            const uint32_t channel_tokens = (tiling.num_tokens + tiling.num_channels - 1U) / tiling.num_channels;
-            asc_vf_call<ascend_deepep::PackDispatchPeerScalesVf>(dim3(128),
-                reinterpret_cast<const __gm__ uint32_t*>(x_scales),
-                reinterpret_cast<__gm__ uint32_t*>(tiling.packed_peer_scales),
-                reinterpret_cast<const __gm__ int32_t*>(dispatch_plan),
-                reinterpret_cast<const __gm__ int32_t*>(channel_prefix_matrix),
-                tiling.rank, tiling.num_channels, (channel_tokens + 7U) / 8U * 8U,
-                tiling.num_tokens, tiling.num_scales, tiling.scale_token_stride, tiling.scale_hidden_stride,
-                worker, tiling.world_size * tiling.num_channels, workers);
-            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
-            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
-            ascend_deepep::udma::StorePackedScaleReady(resource, tiling, uint32_t(core_idx), 1U);
-        }
+    if (scale_producer) {
+        const uint32_t worker = uint32_t(core_idx) - scale_first, workers = uint32_t(core_num) - scale_first;
+        const uint32_t channel_tokens = (tiling.num_tokens + tiling.num_channels - 1U) / tiling.num_channels;
+        asc_vf_call<ascend_deepep::PackDispatchPeerScalesVf>(dim3(128),
+            reinterpret_cast<const __gm__ uint32_t*>(x_scales),
+            reinterpret_cast<__gm__ uint32_t*>(tiling.packed_peer_scales),
+            reinterpret_cast<const __gm__ int32_t*>(dispatch_plan),
+            reinterpret_cast<const __gm__ int32_t*>(channel_prefix_matrix),
+            tiling.rank, tiling.num_channels, (channel_tokens + 7U) / 8U * 8U,
+            tiling.num_tokens, tiling.num_scales, tiling.scale_token_stride, tiling.scale_hidden_stride,
+            worker, tiling.world_size * tiling.num_channels, workers);
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
+        ascend_deepep::udma::StorePackedScaleReady(resource, tiling, uint32_t(core_idx), 1U);
     }
 
     // Dedicated helpers copy while payload owners start UDMA. In shared mode
@@ -191,19 +190,13 @@ __aicore__ inline void DispatchUdmaKernelImpl(
     const int32_t worker_tokens = tokens_per_worker + (core_idx < extra_tokens ? 1 : 0);
     const int32_t recv_token_begin = core_idx * tokens_per_worker + DispatchMin(core_idx, extra_tokens);
 
-    AscendC::GlobalTensor<uint8_t> recv_src_idx_bytes_gm;
-    if (rebuild_dispatch_handle) {
+    if (need_src && !tiling.metadata_direct_output) {
+        AscendC::GlobalTensor<uint8_t> recv_src_idx_bytes_gm;
         recv_src_idx_bytes_gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(recv_src_idx));
-    }
-
-    const int32_t src_idx_tile_capacity = static_cast<int32_t>(staging_buffer_stride / kDispatchInt32Bytes);
-
-    // Source indices already use the public compact receive order in SHMEM.
-    // Every AIV copies its disjoint output interval; GM endpoints may be
-    // unaligned, while both ping-pong UB starts remain 32-byte aligned.
-    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
-    if (rebuild_dispatch_handle && !tiling.metadata_direct_output) {
+        const int32_t src_idx_tile_capacity = static_cast<int32_t>(staging_buffer_stride / kDispatchInt32Bytes);
+        // Only indexed rows staged in SHMEM use these two ping-pong slots.
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
         int32_t copied_src_idx_tokens = 0;
         int32_t src_idx_buffer_idx = 0;
         while (copied_src_idx_tokens < worker_tokens) {
@@ -231,10 +224,9 @@ __aicore__ inline void DispatchUdmaKernelImpl(
             copied_src_idx_tokens += tile_tokens;
             src_idx_buffer_idx = (src_idx_buffer_idx + 1) & staging_buffer_mask;
         }
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
     }
-    // Drain src_idx slots before the output-copy helper reuses their UB.
-    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
 
     // Mailbox-enabled payload/scales are already in their final storage. Keep
     // the internal staging baseline and the SIMT metadata materialization here.
@@ -282,41 +274,6 @@ __aicore__ inline void DispatchUdmaKernelImpl(
     }
 
     trace.FinishOutput();
-    if (tiling.v2_rank_prefix != 0) {
-        // The existing completion boundary makes staged and direct metadata
-        // visible. Read the producer destination, not another AIV's output copy.
-        const uint64_t source_started = trace.Now();
-        asc_vf_call<ascend_deepep::V2HandleSourceVf>(dim3(128),
-            reinterpret_cast<__gm__ int32_t*>(rank_prefix_matrix),
-            reinterpret_cast<__gm__ int32_t*>(tiling.metadata_direct_output
-                ? recv_src_idx : symmetric_buffer + tiling.src_idx_buffer_offset),
-            reinterpret_cast<__gm__ ascend_deepep::topk_idx_t*>(
-                tiling.metadata_direct_output && !tiling.omit_topk_output
-                    ? tiling.metadata_topk_output : reinterpret_cast<uint64_t>(symmetric_buffer) + tiling.topk_idx_buffer_offset),
-            reinterpret_cast<__gm__ int32_t*>(tiling.v2_src_metadata),
-            tiling.rank, tiling.world_size, tiling.num_max_tokens_per_rank / tiling.world_size, tiling.num_topk,
-            tiling.num_output_tokens, uint32_t(core_idx), uint32_t(core_num));
-        AscendC::PipeBarrier<PIPE_V>();
-        if constexpr (Trace::enabled) {
-            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-        }
-        trace.Add(Trace::SourceCycles, source_started);
-        const uint64_t slots_started = trace.Now();
-        if (!tiling.dispatch_early_slots) {
-            asc_vf_call<ascend_deepep::V2HandleSlotsVf>(dim3(128),
-                reinterpret_cast<__gm__ ascend_deepep::topk_idx_t*>(topk_idx),
-                reinterpret_cast<__gm__ int32_t*>(send_head),
-                reinterpret_cast<__gm__ int32_t*>(channel_prefix_matrix),
-                reinterpret_cast<__gm__ int32_t*>(tiling.v2_dst_slots),
-                tiling.rank, tiling.world_size, tiling.num_max_tokens_per_rank / tiling.world_size, tiling.num_local_experts,
-                tiling.num_topk, tiling.num_tokens, tiling.num_channels, uint32_t(core_idx), uint32_t(core_num));
-        }
-        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-        if (!tiling.dispatch_early_slots) trace.Add(Trace::SlotsCycles, slots_started);
-    }
-
     trace.Mark(Trace::HandleDone);
     // Initialize padding in the returned GM tensors.
     const int32_t padding_tokens = num_output_tokens - recv_tokens_to_copy;

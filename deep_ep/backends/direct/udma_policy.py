@@ -4,7 +4,7 @@ import logging
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
-from .config import Config, _MAX_NUM_AIV
+from .config import Config, _MAX_NUM_AIV, _MAX_UDMA_PEER_RANKS
 
 _NARROW_HIDDEN = 2048
 
@@ -75,7 +75,7 @@ class UdmaPolicy:
     workers_per_peer: int
     qps_per_worker: int
     wqes_per_visit: int
-    version: str = "clos-v10"
+    version: str = "clos-v11"
     ranks_per_group: int = field(init=False)
     peer_order: int = 0
     self_copy: int = 2  # 1: spare AIVs; 2: after submit; legacy 0 aliases 2.
@@ -151,9 +151,13 @@ class UdmaPolicy:
             raise ValueError(f"num_aiv/num_sms must be zero or an even communication count from 8 to {_MAX_NUM_AIV}")
         budget = min(32 // self.qps_per_worker, 32 if num_aiv == 0 else num_aiv)
         policy = self
-        if self.world_size in (128, 256) and 8 <= num_aiv < 16 and self.workers_per_peer == self.qps_per_worker == 1:
+        # EP256/512 split each eight-sender group into four at 32 AIVs.
+        # Intermediate launches reuse the eight-sender reservation.
+        eight_senders = (self.world_size == 128 and budget < 16) or (self.world_size in (256, 512) and budget < 32)
+        if eight_senders and self.workers_per_peer == self.qps_per_worker == 1:
             policy = replace(self, peer_order=0, peers_per_worker=self.world_size // 8, wqes_per_visit=32)
-        while policy.send_workers > budget and policy.peers_per_worker < 32:
+        max_peers = 64 if self.world_size > 256 and self.workers_per_peer == self.qps_per_worker == 1 else 32
+        while policy.send_workers > budget and policy.peers_per_worker < max_peers:
             policy = replace(policy, peers_per_worker=policy.peers_per_worker * 2)
         policy.validate_num_aiv(num_aiv)
         return policy
@@ -194,10 +198,9 @@ class UdmaPolicy:
         else:
             profile = _COMBINE_PROFILES.get((ep, tier))
         if profile is None:
-            # Other EP sizes grow P only to fit the sender/QP budget. EP128
-            # and EP256 retain the 16-sender tier from 16 AIVs onwards.
+            # EP128 retains its fixed 16-sender profile from 16 AIVs onwards.
             p, w, q = base.peers_per_worker, base.workers_per_peer, base.qps_per_worker
-            visit = 16 if ep in (128, 256) and cores >= 16 else 32
+            visit = 16 if ep == 128 and cores >= 16 else 32
         else:
             p, w, q, visit = profile
         narrow = row_bytes <= _NARROW_HIDDEN * element_bytes
@@ -223,7 +226,7 @@ class UdmaPolicy:
             self_copy=2,
             weight_mode=int(udma_weights),
         )
-        if operation == "combine" and ep not in (128, 256):
+        if operation == "combine" and ep != 128:
             # Preserve EP4's eight-AIV budget even though rank order skips self.
             copy_budget = 8 if ep == 4 else plan.send_workers
             if cores >= 2 * copy_budget:
@@ -303,12 +306,12 @@ def resolve_udma_policy(
             operation_config=operation_config,
         )
         return None
-    if isinstance(world_size, bool) or not isinstance(world_size, int) or not 2 <= world_size <= 1024:
-        raise ValueError("automatic UDMA policy requires EP between 2 and 1024")
+    if isinstance(world_size, bool) or not isinstance(world_size, int) or not 2 <= world_size <= _MAX_UDMA_PEER_RANKS:
+        raise ValueError(f"automatic UDMA policy requires EP between 2 and {_MAX_UDMA_PEER_RANKS}")
     w, q = (2 if world_size <= 8 else 1), 1
     p, visit = (1, 8) if world_size <= 16 else (4, 32)
-    if world_size in (128, 256):
-        p, visit = world_size // 16, 16
+    if world_size == 128:
+        p, visit = 8, 16
     while ((world_size - 2) // p + 1) * w * q > 32 and p < 32:
         p *= 2
     if ((world_size - 2) // p + 1) * w * q > 32:

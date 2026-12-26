@@ -5,7 +5,7 @@
 
 namespace ascend_deepep::ops {
 // Per-launch observation only: never consulted when selecting the next launch.
-// order, P, W, Q, visit, communication cores, whole-channel cached payload.
+// order, P, W, Q, visit, communication cores, whole-channel peer payload (Fresh or Cached).
 inline std::array<uint32_t, 7>& LastDispatchLaunch()
 {
     static thread_local std::array<uint32_t, 7> launch{};
@@ -26,6 +26,8 @@ inline unsigned& LastDispatchOverlapOptions()
     static thread_local unsigned options = 0;
     return options;
 }
+// Bits 0..3: cached weight packing in SHMEM, direct output, omitted TopK, fresh packing in SHMEM.
+// Bits 4 and 5 report packed peer scales and a dedicated scale helper group.
 inline unsigned& LastDispatchMetadataOptions()
 {
     static thread_local unsigned options = 0;

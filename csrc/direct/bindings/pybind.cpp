@@ -376,10 +376,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("last_dispatch_launch", [] { return ascend_deepep::ops::LastDispatchLaunch(); });
     m.def("last_dispatch_channel_metadata_tile_tokens",
           [] { return ascend_deepep::ops::LastDispatchChannelMetadataTileTokens(); });
-    m.attr("dispatch_channel_metadata_version") = 4;
+    // v5 groups remote TopK fields across eight channels when each peer has one worker.
+    // v6 omits receive source indices when Notify creates a compact Combine plan.
+    // v7 also omits receive channel prefixes for compact returns.
+    m.attr("dispatch_channel_metadata_version") = 8;
     m.def("last_dispatch_overlap_options", [] { return ascend_deepep::ops::LastDispatchOverlapOptions(); });
     m.attr("dispatch_overlap_version") = 1;
-    m.attr("clos_sender_pipeline_version") = 4;
+    // Since v5 last_dispatch_launch()[6] reports the selected payload path.
+    // v6 schedules FP8 peer payloads by whole channel for both scale paths.
+    // v7 schedules every peer payload by whole channel, including V1 Fresh FP16.
+    // v8 groups packed scales per peer worker. Metadata options bit 4 reports active packing.
+    // v9 omits the index transfer when cached metadata options bit 2 is set.
+    m.attr("clos_sender_pipeline_version") = 9;
     m.def("last_dispatch_metadata_options", [] { return ascend_deepep::ops::LastDispatchMetadataOptions(); });
     m.attr("dispatch_metadata_output_version") = 2;
     m.attr("dispatch_device_timing_version") = 2;
@@ -448,7 +456,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
                                                                        "final_quiet_cycles",
                                                                        "final_quiet_calls",
                                                                        "sq_wraps"};
-    m.attr("combine_device_timing_fields") = m.attr("dispatch_device_timing_fields");
+    // Use the last reserved slot in the 64-word Dispatch row. Combine keeps its existing schema.
+    m.attr("combine_device_timing_fields") = m.attr("dispatch_device_timing_fields").attr("copy")();
+    m.attr("dispatch_device_timing_fields").attr("append")("packed_scale_wqes");
     m.def("begin_dispatch_host_timing", &ascend_deepep::ops::BeginDispatchHostTiming);
     m.def("end_dispatch_host_timing",
           [] { ascend_deepep::ops::MarkDispatchHostTiming(ascend_deepep::ops::ApiReturn); });

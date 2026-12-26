@@ -3,7 +3,6 @@
 #include "kernels/dispatch/dispatch_device_trace.h"
 #include "kernels/dispatch/dispatch_diagnostics.h"
 #include "kernels/dispatch/dispatch_scale_pack.h"
-#include "kernels/common/v2_handle.h"
 #include "common/platform.h"
 #include "device_simt/shmem_device_simt_instance.h"
 
@@ -25,17 +24,21 @@ __aicore__ inline void CopySelfChannelMetadata(Resource& resource, GM_ADDR plan,
         trap(); return;
     }
     const uint64_t base = reinterpret_cast<uint64_t>(workspace);
-    const uint64_t src = td.metadata_direct_output ? td.metadata_src_output : base + td.src_idx_buffer_offset;
+    uint64_t src = 0;
+    if (NeedsDispatchSourceIndices(td.cached_mode, td.combine_plan)) {
+        src = (td.metadata_direct_output ? td.metadata_src_output : base + td.src_idx_buffer_offset) +
+              uint64_t(row) * sizeof(int32_t);
+    }
     const uint64_t weights = td.metadata_weight_output;
-    // Omitted top-k stays in the internal consumer region; direct top-k uses
-    // the final tensor shared with the handle builder. Weight
-    // always uses its final tensor; src uses it when all-source direct mode is
-    // enabled. No local packed-GM write/read round trip in either mode.
+    // Cached weights still need the input expert mask. There is no local
+    // index destination when the handle supplies the routing layout.
+    const uint64_t indices = td.omit_topk_output ? 0 :
+        (td.metadata_direct_output ? td.metadata_topk_output : base + td.topk_idx_buffer_offset) +
+            uint64_t(row) * td.num_topk * sizeof(topk_idx_t);
     ascend_deepep::PackPeerChannelMetadata(resource, plan, td, td.rank, channel, count, stride,
-        (td.metadata_direct_output && !td.omit_topk_output ? td.metadata_topk_output : base + td.topk_idx_buffer_offset) +
-            uint64_t(row) * td.num_topk * sizeof(topk_idx_t),
+        indices,
         td.has_topk_weights ? weights + uint64_t(row) * td.num_topk * sizeof(float) : 0,
-        td.cached_mode ? 0 : src + uint64_t(row) * sizeof(int32_t), scratch_offset);
+        src, scratch_offset);
 }
 
 // Notify already chose the stable ordinal. Metadata workers only publish it.
@@ -122,18 +125,17 @@ __simt_vf__ __launch_bounds__(Threads) inline void DispatchTopkScatterSimtVf(
         }
 #endif
         const uint64_t recv_position = uint64_t(rank_base) + previous + uint32_t(ordinal);
-        const ascend_deepep::topk_idx_t local_expert =
-            expert - static_cast<ascend_deepep::topk_idx_t>(dst_rank * experts_per_rank);
-        __gm__ ascend_deepep::topk_idx_t* remote_topk_idx = reinterpret_cast<__gm__ ascend_deepep::topk_idx_t*>(
-            symmetric_buffer + topk_idx_buffer_offset + static_cast<uint64_t>(recv_position) * topk_idx_row_stride);
-        if constexpr (sizeof(ascend_deepep::topk_idx_t) == sizeof(int64_t)) {
-            simt::aclshmem_int64_p(
-                reinterpret_cast<__gm__ int64_t*>(remote_topk_idx) + topk, static_cast<int64_t>(local_expert),
-                dst_rank);
-        } else {
-            simt::aclshmem_int32_p(
-                reinterpret_cast<__gm__ int32_t*>(remote_topk_idx) + topk, static_cast<int32_t>(local_expert),
-                dst_rank);
+        if (topk_idx_row_stride) {
+            const auto local_expert = expert - static_cast<ascend_deepep::topk_idx_t>(dst_rank * experts_per_rank);
+            auto* remote_topk_idx = symmetric_buffer + topk_idx_buffer_offset +
+                                     static_cast<uint64_t>(recv_position) * topk_idx_row_stride;
+            if constexpr (sizeof(ascend_deepep::topk_idx_t) == sizeof(int64_t)) {
+                simt::aclshmem_int64_p(reinterpret_cast<__gm__ int64_t*>(remote_topk_idx) + topk,
+                                       static_cast<int64_t>(local_expert), dst_rank);
+            } else {
+                simt::aclshmem_int32_p(reinterpret_cast<__gm__ int32_t*>(remote_topk_idx) + topk,
+                                       static_cast<int32_t>(local_expert), dst_rank);
+            }
         }
         if (scatter_topk_weights != 0U) {
             simt::aclshmem_float_p(
@@ -163,13 +165,12 @@ __aicore__ inline void InitializeDispatchTopk(
     auto fill_int32 = resource.template GetBufferByByte<int32_t>(0);
     AscendC::GlobalTensor<uint8_t> local;
     local.SetGlobalBuffer(workspace);
-    for (uint32_t field = 0; field < (td.has_topk_weights ? 2U : 1U); ++field) {
+    for (uint32_t field = td.omit_topk_output ? 1U : 0U; field < (td.has_topk_weights ? 2U : 1U); ++field) {
         const uint32_t element_bytes = field == 0 ? sizeof(topk_idx_t) : sizeof(float);
         const uint64_t row_bytes = uint64_t(td.num_topk) * element_bytes;
         const uint64_t base = field == 1 && td.metadata_direct_output ? td.metadata_weight_output :
             reinterpret_cast<uint64_t>(workspace) + (field == 0 ? td.topk_idx_buffer_offset : td.topk_weights_buffer_offset);
-        const uint64_t target = field == 0 && td.metadata_direct_output && !td.omit_topk_output
-            ? td.metadata_topk_output : base;
+        const uint64_t target = field == 0 && td.metadata_direct_output ? td.metadata_topk_output : base;
         local.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(target));
         const uint64_t offset = uint64_t(begin) * row_bytes;
         AscendC::Duplicate(fill_int32, int32_t(field == 0 ? -1 : 0), fill_bytes / sizeof(int32_t));
@@ -190,6 +191,55 @@ __aicore__ inline void InitializeDispatchTopk(
     AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
 }
 
+// The slot and output cursor carry across index windows. Specialize the row
+// loop for UB or GM indices without a per-row path selection.
+struct DispatchSelfPayload {
+    AscendC::LocalTensor<uint8_t> staging;
+    AscendC::GlobalTensor<uint8_t>& x;
+    AscendC::GlobalTensor<uint8_t>& scales;
+    AscendC::GlobalTensor<uint8_t>& output_x;
+    AscendC::GlobalTensor<uint8_t>& output_scales;
+    uint32_t x_bytes, scale_bytes, stride, slot_mask;
+    uint32_t row, slot = 0;
+
+    __aicore__ void CopyField(AscendC::GlobalTensor<uint8_t>& src, AscendC::GlobalTensor<uint8_t>& dst,
+                              uint32_t token, uint32_t bytes)
+    {
+        const auto event = slot == 0 ? EVENT_ID0 : EVENT_ID1;
+        auto buffer = staging[slot * stride];
+        AscendC::DataCopyExtParams copy{1, bytes, 0, 0, 0};
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(event);
+        AscendC::DataCopyPad(buffer, src[uint64_t(token) * bytes], copy,
+                             AscendC::DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(event);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(event);
+        AscendC::DataCopyPad(dst[uint64_t(row) * bytes], buffer, copy);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(event);
+        slot = (slot + 1U) & slot_mask;
+    }
+
+    template <class Indices>
+    __aicore__ void CopyRows(Indices indices, uint32_t count, uint32_t first, uint32_t rank, uint32_t core,
+                             uint32_t ch, uint32_t begin, uint32_t end)
+    {
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t token = indices.GetValue(i);
+#if DEEPEP_CLOS_DEBUG
+            if (token < begin || token >= end) {
+                DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=self_payload rank=%u core=%u channel=%u index=%u "
+                                "token=%d begin=%u end=%u\n",
+                                rank, core, ch, first + i, int32_t(token), begin, end);
+                trap();
+                return;
+            }
+#endif
+            CopyField(x, output_x, token, x_bytes);
+            if (scale_bytes) CopyField(scales, output_scales, token, scale_bytes);
+            ++row;
+        }
+    }
+};
+
 // A whole channel belongs to one helper or, in post-submit mode, one of
 // all participating AIVs. No collective belongs inside this helper.
 template <class Resource, class Trace>
@@ -207,7 +257,7 @@ __aicore__ inline void DispatchMetadata(
         return;
     const uint32_t worker = core - first;
     const uint32_t workers = cores - first;
-    const bool build_handle = td.cached_mode == 0;
+    const bool send_src = NeedsDispatchSourceIndices(td.cached_mode, td.combine_plan);
     const uint32_t world = td.world_size;
     const uint32_t channel_tokens = (td.num_tokens + td.num_channels - 1) / td.num_channels;
     const uint32_t plan_stride = (channel_tokens + 7U) / 8U * 8U;
@@ -223,19 +273,25 @@ __aicore__ inline void DispatchMetadata(
     scales_gm.SetGlobalBuffer(scales);
     output_x.SetGlobalBuffer(td.udma_output_control ? recv_x : workspace + td.x_buffer_offset);
     output_scales.SetGlobalBuffer(td.udma_output_control ? recv_scales : workspace + td.x_scales_buffer_offset);
-    AscendC::DataCopyPadExtParams<uint8_t> pad{false, 0, 0, 0};
 
     const uint32_t x_bytes = td.hidden * td.x_element_bytes;
     const uint32_t scale_bytes = td.num_scales * td.scale_element_bytes;
+    // Packed peer dispatch keeps the original scale view. Gather self rows
+    // directly into the output for both contiguous and strided inputs.
+    const bool gather_self_scales = td.packed_peer_scales != 0;
     const uint32_t largest = x_bytes > scale_bytes ? x_bytes : scale_bytes;
     const uint32_t stride = (largest + 31U) / 32U * 32U;
     const uint32_t slot_mask = stride * 2U <= stage_bytes ? 1U : 0U;
+    // Reuse private UB after self TopK packing. Keep both aligned Payload
+    // slots intact, and preserve scalar reads for Token and very wide rows.
+    const uint32_t index_offset = (slot_mask + 1U) * stride;
+    const bool batch_indices = !td.udma_token_schedule && index_offset + kTileTokens * sizeof(int32_t) <= stage_bytes;
     const uint32_t experts_per_rank = td.num_experts / world;
     for (uint32_t ch = worker; ch < td.num_channels; ch += workers) {
         const uint64_t channel_begin = uint64_t(ch) * channel_tokens;
         const uint32_t begin = channel_begin < td.num_tokens ? uint32_t(channel_begin) : td.num_tokens;
         const uint32_t end = begin + channel_tokens < td.num_tokens ? begin + channel_tokens : td.num_tokens;
-        if (publish_metadata && build_handle && !td.channel_metadata) {
+        if (publish_metadata && send_src && !td.channel_metadata) {
             const uint64_t started = trace.Now();
             if (td.metadata_src_threads == 256 && td.metadata_src_lanes == 32) {
                 asc_vf_call<DispatchSourceIndicesVf<256, 32>>(
@@ -268,13 +324,14 @@ __aicore__ inline void DispatchMetadata(
         }
         if (publish_metadata && td.num_topk && experts_per_rank && !td.channel_metadata) {
             const uint64_t started = trace.Now();
+            const uint32_t index_stride = td.omit_topk_output ? 0U : td.num_topk * uint32_t(sizeof(topk_idx_t));
             if (td.metadata_topk_threads == 256) {
                 asc_vf_call<DispatchTopkScatterSimtVf<256>>(
                     dim3(256), reinterpret_cast<__gm__ topk_idx_t*>(topk_idx),
                     reinterpret_cast<__gm__ float*>(topk_weights), workspace, reinterpret_cast<__gm__ int32_t*>(send_head),
                     rank_ptr, channel_ptr, int32_t(td.rank), int32_t(td.num_channels), int32_t(ch), int32_t(begin),
                     int32_t(end - begin), int32_t(td.num_topk), int32_t(world), int32_t(experts_per_rank),
-                    td.topk_idx_buffer_offset, td.topk_weights_buffer_offset, td.num_topk * uint32_t(sizeof(topk_idx_t)),
+                    td.topk_idx_buffer_offset, td.topk_weights_buffer_offset, index_stride,
                     td.num_topk * uint32_t(sizeof(float)), td.has_topk_weights,
 #if DEEPEP_CLOS_DEBUG
                     td.num_max_tokens_per_rank,
@@ -286,7 +343,7 @@ __aicore__ inline void DispatchMetadata(
                     reinterpret_cast<__gm__ float*>(topk_weights), workspace, reinterpret_cast<__gm__ int32_t*>(send_head),
                     rank_ptr, channel_ptr, int32_t(td.rank), int32_t(td.num_channels), int32_t(ch), int32_t(begin),
                     int32_t(end - begin), int32_t(td.num_topk), int32_t(world), int32_t(experts_per_rank),
-                    td.topk_idx_buffer_offset, td.topk_weights_buffer_offset, td.num_topk * uint32_t(sizeof(topk_idx_t)),
+                    td.topk_idx_buffer_offset, td.topk_weights_buffer_offset, index_stride,
                     td.num_topk * uint32_t(sizeof(float)), td.has_topk_weights,
 #if DEEPEP_CLOS_DEBUG
                     td.num_max_tokens_per_rank,
@@ -305,7 +362,7 @@ __aicore__ inline void DispatchMetadata(
         const uint32_t rank_base = td.rank ? ranks.GetValue((td.rank - 1) * world + td.rank) : 0;
         const uint32_t previous = ch ? channels.GetValue(td.rank * td.num_channels + ch - 1) : 0;
         const uint32_t last = channels.GetValue(td.rank * td.num_channels + ch);
-        uint32_t row = rank_base + previous;
+        const uint32_t row = rank_base + previous;
         const uint32_t count = last - previous;
 #if DEEPEP_CLOS_DEBUG
         const uint32_t capacity = td.udma_output_control ? td.num_output_tokens : td.num_max_tokens_per_rank;
@@ -322,10 +379,8 @@ __aicore__ inline void DispatchMetadata(
             return;
         }
 #endif
-        uint32_t slot = 0;
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
-        const bool gather_self_scales = td.packed_peer_scales && td.needs_x_scales_pack;
         if (td.channel_metadata)
             CopySelfChannelMetadata(resource, plan, workspace, td, ch, row, count, plan_stride, scratch_offset);
         const uint64_t list_base = (uint64_t(td.rank) * td.num_channels + ch) * plan_stride;
@@ -338,41 +393,25 @@ __aicore__ inline void DispatchMetadata(
             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
             AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
         }
-        for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t token = plan_gm.GetValue(list_base + i);
-#if DEEPEP_CLOS_DEBUG
-            if (token < begin || token >= end) {
-                DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=self_payload rank=%u core=%u channel=%u index=%u "
-                                "token=%d begin=%u end=%u\n",
-                                td.rank, core, ch, i, int32_t(token), begin, end);
-                trap();
-                return;
+        DispatchSelfPayload payload{staging_ub, x_gm, scales_gm, output_x, output_scales, x_bytes,
+            td.has_x_scales && !gather_self_scales ? scale_bytes : 0U, stride, slot_mask, row};
+        if (batch_indices && count) {
+            auto indices = resource.template GetBufferByByte<int32_t>(scratch_offset + index_offset);
+            for (uint32_t first = 0; first < count; first += kTileTokens) {
+                const uint32_t n = count - first < kTileTokens ? count - first : kTileTokens;
+                // Retire scalar reads before overwriting this window, then wait
+                // once for all n indices. Payload uses independent events 0/1.
+                AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
+                AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
+                AscendC::DataCopyPad(indices, plan_gm[list_base + first],
+                    AscendC::DataCopyExtParams{1, n * uint32_t(sizeof(int32_t)), 0, 0, 0},
+                    AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
+                payload.CopyRows(indices, n, first, td.rank, core, ch, begin, end);
             }
-#endif
-            const auto x_event = slot == 0 ? EVENT_ID0 : EVENT_ID1;
-            auto staging = staging_ub[slot * stride];
-            AscendC::DataCopyExtParams copy{1, x_bytes, 0, 0, 0};
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(x_event);
-            AscendC::DataCopyPad(staging, x_gm[uint64_t(token) * x_bytes], copy, pad);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(x_event);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(x_event);
-            AscendC::DataCopyPad(output_x[uint64_t(row) * x_bytes], staging, copy);
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(x_event);
-            slot = (slot + 1) & slot_mask;
-            if (td.has_x_scales && scale_bytes && !gather_self_scales) {
-                const auto event = slot == 0 ? EVENT_ID0 : EVENT_ID1;
-                staging = staging_ub[slot * stride];
-                AscendC::DataCopyExtParams scale_copy{1, scale_bytes, 0, 0, 0};
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(event);
-                AscendC::DataCopyPad(staging, scales_gm[uint64_t(token) * scale_bytes], scale_copy, pad);
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(event);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(event);
-                AscendC::DataCopyPad(
-                    output_scales[uint64_t(row) * scale_bytes], staging, scale_copy);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(event);
-                slot = (slot + 1) & slot_mask;
-            }
-            ++row;
+        } else if (count) {
+            payload.CopyRows(plan_gm[list_base], count, 0U, td.rank, core, ch, begin, end);
         }
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
@@ -433,17 +472,6 @@ struct DispatchOverlapWork {
             DispatchMetadata(resource, x, scales, topk, weights, plan, ranks, channels,
                 workspace, head, td, core, cores, platform::kKernelUbBytes - scratch_offset,
                 recv_x, recv_scales, trace, true, false, scratch_offset);
-        }
-        if (td.dispatch_early_slots && td.v2_dst_slots) {
-            const uint64_t started = trace.Now();
-            asc_vf_call<V2HandleSlotsVf>(dim3(128), reinterpret_cast<__gm__ topk_idx_t*>(topk),
-                reinterpret_cast<__gm__ int32_t*>(head), reinterpret_cast<__gm__ int32_t*>(channels),
-                reinterpret_cast<__gm__ int32_t*>(td.v2_dst_slots), td.rank, td.world_size,
-                td.num_max_tokens_per_rank / td.world_size, td.num_local_experts,
-                td.num_topk, td.num_tokens, td.num_channels, core, cores);
-            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
-            trace.Add(Trace::SlotsCycles, started);
         }
     }
 };

@@ -36,6 +36,23 @@ CopyDispatchSelfScalesVf(const __gm__ uint32_t* src, __gm__ uint32_t* dst, const
     asc_threadfence();
 }
 
+__simt_callee__ inline void GatherDispatchScaleChannel(
+    const __gm__ uint32_t* src, __gm__ uint32_t* dst, const __gm__ int32_t* plan,
+    uint32_t rank, uint32_t peer, uint32_t channel, uint32_t channels, uint32_t plan_stride,
+    uint32_t tokens, uint32_t scales, uint64_t token_stride, uint64_t scale_stride,
+    uint32_t begin, uint32_t end)
+{
+    if (end < begin || end > tokens || (DEEPEP_CLOS_DEBUG && end - begin > plan_stride)) {
+        DEEPEP_DISPATCH_SIMT_TRAP("stage=scale_prefix rank=%u peer=%u channel=%u begin=%u end=%u tokens=%u stride=%u",
+                                  rank, peer, channel, begin, end, tokens, plan_stride);
+        return;
+    }
+    if (end == begin) return;
+    GatherDispatchScaleRows(src, dst + (uint64_t(peer) * tokens + begin) * scales,
+        plan + (uint64_t(peer) * channels + channel) * plan_stride, end - begin, tokens, scales,
+        token_stride, scale_stride);
+}
+
 // Build each peer's compact send order. Channels own disjoint prefix ranges;
 // source views may be strided and all copies preserve the original 32-bit bits.
 __simt_vf__ __launch_bounds__(kDispatchScalePackThreads) inline void
@@ -50,14 +67,30 @@ PackDispatchPeerScalesVf(const __gm__ uint32_t* src, __gm__ uint32_t* dst,
         if (peer == rank) continue; // Existing local-copy owner handles self.
         const uint32_t begin = channel ? prefixes[task - 1] : 0;
         const uint32_t end = prefixes[task];
-        if (end < begin || end > tokens || (DEEPEP_CLOS_DEBUG && end - begin > plan_stride)) {
-            DEEPEP_DISPATCH_SIMT_TRAP("stage=scale_prefix rank=%u peer=%u channel=%u begin=%u end=%u tokens=%u stride=%u",
-                                      rank, peer, channel, begin, end, tokens, plan_stride);
-            return;
+        GatherDispatchScaleChannel(src, dst, plan, rank, peer, channel, channels, plan_stride,
+            tokens, scales, token_stride, scale_stride, begin, end);
+    }
+    asc_threadfence();
+}
+
+// Without helper cores, one VF handles every nonempty peer range of this sender.
+// Remote ranks index the GM plan, while local sender slots index the cached UB prefixes.
+__simt_vf__ __launch_bounds__(kDispatchScalePackThreads) inline void
+PackDispatchScaleBatchVf(const __gm__ uint32_t* src, __gm__ uint32_t* dst, const __gm__ int32_t* plan,
+    const __ubuf__ int32_t* prefixes, const __ubuf__ uint32_t* batch, uint32_t count,
+    uint32_t rank, uint32_t channels, uint32_t plan_stride, uint32_t tokens, uint32_t scales,
+    uint64_t token_stride, uint64_t scale_stride, uint32_t first, uint32_t limit)
+{
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t peer = batch[2U * i];
+        const uint32_t offset = batch[2U * i + 1U];
+        uint32_t previous = first ? prefixes[offset + first - 1U] : 0;
+        for (uint32_t ch = first; ch < limit; ++ch) {
+            const uint32_t last = prefixes[offset + ch];
+            GatherDispatchScaleChannel(src, dst, plan, rank, peer, ch, channels, plan_stride,
+                tokens, scales, token_stride, scale_stride, previous, last);
+            previous = last;
         }
-        if (end == begin) continue;
-        GatherDispatchScaleRows(src, dst + (uint64_t(peer) * tokens + begin) * scales,
-            plan + uint64_t(task) * plan_stride, end - begin, tokens, scales, token_stride, scale_stride);
     }
     asc_threadfence();
 }

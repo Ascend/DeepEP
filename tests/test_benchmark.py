@@ -48,11 +48,66 @@ METADATA = dict(
 )
 
 
-@pytest.mark.parametrize("op", ["dispatch", "cached-dispatch", "combine_unweighted", "combine_weighted"])
+@pytest.mark.parametrize("packed,slots", [(False, 3), (True, 6)])
+@pytest.mark.parametrize("dtype", ["bf16", "fp16", "fp8"])
+def test_clos_weighted_cached_metadata_bytes(packed, slots, dtype):
+    from benchmarks.clos.stage_metrics import byte_ledger, route_counts
+
+    counts = route_counts([[[0, 2, 3], [2, 1, -1]], [[0, 1, 2], [3, -1, -1]]], 2)
+
+    def ledger(op, sends_idx=True):
+        return byte_ledger(
+            counts,
+            0,
+            tokens=2,
+            hidden=128,
+            topk=3,
+            dtype=dtype,
+            idx_bytes=8,
+            op=op,
+            channel_metadata=packed,
+            sends_topk_idx=sends_idx,
+        )
+
+    fresh, cached, weighted = map(ledger, ("dispatch", "cached-dispatch", "cached-dispatch-weighted"))
+    for op in ("dispatch", "cached-dispatch", "cached-dispatch-weighted", "combine_weighted", "combine_unweighted"):
+        row = ledger(op)
+        fp8 = dtype == "fp8" and not op.startswith("combine")
+        assert row["remote_x_bytes"] == row["remote_tx_rows"] * 128 * (1 if fp8 else 2)
+        assert row["remote_scale_bytes"] == (row["remote_tx_rows"] * 4 if fp8 else 0)
+    assert fresh["remote_src_idx_bytes"] == 8 and weighted["remote_src_idx_bytes"] == 0
+    compact = byte_ledger(
+        counts,
+        0,
+        tokens=2,
+        hidden=128,
+        topk=3,
+        dtype=dtype,
+        idx_bytes=8,
+        op="dispatch",
+        channel_metadata=packed,
+        sends_src_idx=False,
+    )
+    assert compact == weighted
+    assert fresh["remote_application_bytes"] - compact["remote_application_bytes"] == 8
+    assert weighted["remote_topk_idx_bytes"] == slots * 8
+    assert weighted["remote_weight_bytes"] == slots * 4
+    assert weighted["remote_application_bytes"] == cached["remote_application_bytes"] + slots * 12
+    assert fresh["official_logical_bytes"] == cached["official_logical_bytes"] == weighted["official_logical_bytes"]
+    weights_only = ledger("cached-dispatch-weighted", False)
+    assert weights_only["remote_topk_idx_bytes"] == 0
+    assert weights_only["remote_weight_bytes"] == slots * 4
+    assert weights_only["remote_application_bytes"] == cached["remote_application_bytes"] + slots * 4
+    assert weights_only["official_logical_bytes"] == weighted["official_logical_bytes"]
+
+
+@pytest.mark.parametrize(
+    "op", ["dispatch", "cached-dispatch", "cached-dispatch-weighted", "combine_unweighted", "combine_weighted"]
+)
 @pytest.mark.parametrize("flush", [False, True])
 @pytest.mark.parametrize("barrier", ["_Z24barrier_on_stream_kernelim", "cached_notify_combine_kernel"])
-@pytest.mark.parametrize("simt_layout", [False, True])
-def test_clos_pre_sample_flush_and_rank_barrier_are_excluded(tmp_path, op, flush, barrier, simt_layout):
+@pytest.mark.parametrize("api,simt_layout", [("v2", False), ("v2", True), ("v1", True)])
+def test_clos_pre_sample_flush_and_rank_barrier_are_excluded(tmp_path, op, flush, barrier, api, simt_layout):
     from benchmarks.clos.stage_metrics import L2_FLUSH_RANGE, PROFILE_SAMPLE_RANGE, parse_profile
 
     events, rows = [], []
@@ -92,7 +147,9 @@ def test_clos_pre_sample_flush_and_rank_barrier_are_excluded(tmp_path, op, flush
             continue
         linked(f"{PROFILE_SAMPLE_RANGE}{sample}/start", host + 20, device + 20, "EVENT RECORD")
         linked(f"{PROFILE_SAMPLE_RANGE}{sample}/end", host + 80, device + 80, "EVENT RECORD")
-        rows.extend(dict(zip(columns, (name, device + 30 + i * 10, 3, 0, 1, 32))) for i, name in enumerate(names))
+        for i, name in enumerate(names):
+            cores = 16 if name == "notify_dispatch_kernel" else 32
+            rows.append(dict(zip(columns, (name, device + 30 + i * 10, 3, 0, 1, cores))))
     (tmp_path / "profiler_info_0.json").write_text("{}")
 
     def parse():
@@ -102,7 +159,17 @@ def test_clos_pre_sample_flush_and_rank_barrier_are_excluded(tmp_path, op, flush
             writer.writeheader()
             writer.writerows(rows)
         return parse_profile(
-            tmp_path, op, False, 2, 0, 32, sample_markers=True, flush_l2_cache=flush, all_rank_sync_each_iteration=True
+            tmp_path,
+            op,
+            False,
+            2,
+            0,
+            32,
+            api=api,
+            notify_aiv=16,
+            sample_markers=True,
+            flush_l2_cache=flush,
+            all_rank_sync_each_iteration=True,
         )
 
     result = parse()
@@ -110,6 +177,14 @@ def test_clos_pre_sample_flush_and_rank_barrier_are_excluded(tmp_path, op, flush
     assert result["sampling"]["all_rank_sync_each_iteration"] is True
     assert len(result["l2_flush_kernels"]) == (2 if flush else 0)
     assert all(s["notify_us"] == s["comm_us"] == "3" and s["other_us"] == "0" for s in result["samples"])
+    if api == "v1" and op == "dispatch":
+        for name in ("dispatch_layout_simt_kernel", "notify_dispatch_kernel", "direct_dispatch_udma_kernel"):
+            row = next(r for r in rows if r["Name"] == name)
+            original = row["Block Num"]
+            row["Block Num"] = 8
+            with pytest.raises(ValueError, match="AIV count"):
+                parse()
+            row["Block Num"] = original
     # Still reject unrelated tasks between samples instead of hiding them as
     # alignment. Internal barriers inside a sample must remain measured.
     rows.append(dict(zip(columns, ("unexpected_kernel", 2090, 2, 0, 1, 1))))
@@ -133,6 +208,37 @@ def test_clos_pre_sample_flush_and_rank_barrier_are_excluded(tmp_path, op, flush
             ]
             with pytest.raises(ValueError, match="missing/ambiguous pre-sample L2 flush"):
                 parse()
+
+
+@pytest.mark.parametrize("whole_channel", [True, False, None])
+def test_dispatch_summary_reports_selected_payload_path(whole_channel):
+    from benchmarks.clos.stage_metrics import summarize
+
+    sample = dict.fromkeys(
+        "layout_us notify_us early_submit_us late_comm_us comm_us permute_us unpermute_us reduce_us fused_combine_us "
+        "combine_with_reduce_us other_us device_sum_us device_span_us combine_stage_us combine_stage_span_us".split(),
+        None,
+    )
+    sample.update(comm_us="3", device_sum_us="5", device_span_us="5")
+    ledger = dict(
+        official_logical_rows=1,
+        official_logical_bytes=128,
+        remote_payload_bytes=128,
+        remote_application_bytes=128,
+        algorithm_bytes=128,
+    )
+
+    def record(rank, path):
+        data = dict(profile=dict(samples=[sample]), bytes=ledger, caller_us=[7])
+        if path is not None:
+            data["whole_channel"] = path
+        return dict(rank=rank, operators={"dispatch": data})
+
+    rows = summarize([record(0, whole_channel), record(1, whole_channel)])
+    assert [row["rank"] for row in rows] == [0, 1, "all"]
+    assert all(row["whole_channel"] is whole_channel for row in rows)
+    with pytest.raises(ValueError, match="different whole-channel paths"):
+        summarize([record(0, whole_channel), record(1, not whole_channel)])
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -196,13 +302,26 @@ def test_profile_rejects_obsolete_kernel_names(tmp_path, current, obsolete):
         parse_profile(tmp_path, "combine_unweighted" if combine else "cached-dispatch", expanded, 1, 0, 8)
 
 
-def test_bandwidth_report_rejects_obsolete_format(tmp_path):
-    from benchmarks.clos.bench_v2_bandwidth import arguments, report
+@pytest.fixture
+def bandwidth_cli(monkeypatch):
+    # Run with the same sibling imports as python benchmarks/clos/bench_v2_bandwidth.py.
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "benchmarks" / "clos"))
+    import bench_v2_bandwidth
 
-    assert arguments([]).api == "v2"
+    return bench_v2_bandwidth
+
+
+def test_v2_bandwidth_rejects_fp16(bandwidth_cli):
+
+    with pytest.raises(SystemExit):
+        bandwidth_cli.arguments(["--dtypes", "fp16"])
+
+
+def test_bandwidth_report_rejects_obsolete_format(tmp_path, bandwidth_cli):
+    assert bandwidth_cli.arguments([]).api == "v2"
     (tmp_path / "plan.json").write_text(json.dumps({"format_version": 1, "api": "v2"}))
     with pytest.raises(ValueError, match="unsupported benchmark report format"):
-        report(tmp_path)
+        bandwidth_cli.report(tmp_path)
 
 
 @pytest.mark.parametrize("stage", ["permute", "unpermute"])
@@ -239,16 +358,17 @@ def test_local_profile_stage_uses_independent_device_cores(tmp_path, stage):
 
 
 @pytest.mark.parametrize("expanded", [False, True])
-@pytest.mark.parametrize("api", ["v1", "v2"])
-def test_clos_combine_notify_is_separate_and_complete(tmp_path, expanded, api):
+@pytest.mark.parametrize("api, indexed", [("v1", False), ("v1", True), ("v2", False), ("v2", True)])
+def test_clos_combine_notify_is_separate_and_complete(tmp_path, expanded, api, indexed):
     from benchmarks.clos.stage_metrics import parse_profile
 
     columns = ["Name", "Start Time(us)", "Duration(us)", "Device_id", "Step Id", "Block Num"]
     names = (["unpermute_kernel"] if expanded else []) + ["cached_notify_combine_kernel"]
+    suffix = "_indexed" if indexed else ""
     names += (
-        ["direct_combine_udma_kernel"]
+        [f"direct_combine_udma{suffix}_kernel"]
         if api == "v1"
-        else ["direct_combine_udma_comm_kernel", "direct_combine_udma_reduce_kernel"]
+        else [f"direct_combine_udma_comm{suffix}_kernel", f"direct_combine_udma_reduce{suffix}_kernel"]
     )
     rows = [
         dict(zip(columns, (name, 100 * sample + 10 * i, 3, 0, 1, 32)))
@@ -284,6 +404,65 @@ def test_clos_combine_notify_is_separate_and_complete(tmp_path, expanded, api):
     wrong_aiv = [dict(r, **{"Block Num": 1}) if r["Name"] == "cached_notify_combine_kernel" else r for r in rows]
     with pytest.raises(ValueError, match="AIV count"):
         parse(wrong_aiv)
+    if indexed:
+        mixed = [*rows[:-1], dict(rows[-1], Name=rows[-1]["Name"].replace("_indexed_kernel", "_kernel"))]
+        with pytest.raises(ValueError, match="kernel counts"):
+            parse(mixed)
+    if api == "v1":
+        parse(rows)
+        with pytest.raises(ValueError, match="separate V1"):
+            parse_profile(tmp_path, "combine_unweighted", expanded, 2, 0, 32, api=api, combine_aiv=0)
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("expanded", [False, True])
+@pytest.mark.parametrize("op", ["combine_unweighted", "combine_weighted"])
+def test_v1_split_bandwidth_stage_cores_and_denominator(tmp_path, indexed, expanded, op):
+    from benchmarks.clos.stage_metrics import parse_profile, summarize
+
+    suffix = "_indexed" if indexed else ""
+    stages = [("unpermute_kernel", 16, 2)] if expanded else []
+    stages += [
+        ("cached_notify_combine_kernel", 8, 3),
+        (f"direct_combine_udma_comm{suffix}_kernel", 8, 5),
+        (f"direct_combine_udma_reduce{suffix}_kernel", 32, 7),
+    ]
+    (tmp_path / "trace_view.json").write_text("{}")
+    (tmp_path / "profiler_info_0.json").write_text("{}")
+
+    def parse(launches):
+        with (tmp_path / "kernel_details.csv").open("w", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["Name", "Start Time(us)", "Duration(us)", "Device_id", "Step Id", "Block Num"])
+            for i, (name, cores, duration) in enumerate(launches):
+                writer.writerow([name, i * 10, duration, 0, 1, cores])
+        return parse_profile(tmp_path, op, expanded, 1, 0, 16, api="v1", combine_aiv=8, reduce_aiv=32)
+
+    profile = parse(stages)
+    sample = profile["samples"][0]
+    assert (sample["notify_us"], sample["comm_us"], sample["reduce_us"]) == ("3", "5", "7")
+    assert sample["fused_combine_us"] is None and profile["unseparated_stages"] == []
+    assert sample["combine_stage_us"] == ("7" if expanded else "5")
+    assert sample["combine_with_reduce_us"] == ("14" if expanded else "12")
+    assert sample["device_sum_us"] == ("17" if expanded else "15")
+    ledger = dict(
+        official_logical_rows=10,
+        official_logical_bytes=10000,
+        remote_payload_bytes=5000,
+        remote_application_bytes=6000,
+        algorithm_bytes=50000,
+    )
+    data = dict(profile=profile, bytes=ledger, caller_us=[20])
+    for row in summarize([dict(rank=0, operators={op: data})]):
+        assert row["official_logical_GBps"] == 2 and row["remote_payload_GBps"] == 1
+        assert row["logical_fused_combine_GBps"] is None
+    for i, (name, _, duration) in enumerate(stages):
+        with pytest.raises(ValueError, match="AIV count"):
+            parse([*stages[:i], (name, 4, duration), *stages[i + 1 :]])
+    with pytest.raises(ValueError, match="kernel counts"):
+        parse(stages[:-1])
+    with pytest.raises(ValueError, match="reduce precedes"):
+        parse([*stages[:-2], stages[-1], stages[-2]])
 
 
 @pytest.mark.parametrize(

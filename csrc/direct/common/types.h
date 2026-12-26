@@ -47,6 +47,7 @@ struct alignas(8) DispatchLayoutTilingData {
     uint32_t block_dim;
     uint32_t rank_stride;
     uint32_t expert_stride;
+    uint64_t topk_snapshot;
 };
 
 // Keep the struct declaration and the JIT offset checks in sync.
@@ -97,8 +98,8 @@ struct alignas(8) DispatchLayoutTilingData {
     /* Fresh V2 handle outputs; zero for V1 and cached dispatch. */                               \
     FIELD(uint64_t, v2_rank_prefix)                                                               \
     FIELD(uint64_t, v2_expert_prefix)                                                             \
-    FIELD(uint64_t, v2_src_metadata)                                                              \
-    FIELD(uint64_t, v2_dst_slots)                                                                 \
+    /* Only the fused layout/notify entry writes this snapshot. */                                \
+    FIELD(uint64_t, topk_snapshot)                                                                \
     /* Buffer-owned symmetric address mailbox; never part of a cached handle. */                  \
     FIELD(uint64_t, udma_output_control)                                                          \
     /* Reserved symmetric scale staging, owned until dispatch completion. */                      \
@@ -114,14 +115,13 @@ struct alignas(8) DispatchLayoutTilingData {
     INIT(uint32_t, metadata_src_threads, 128)                                                     \
     INIT(uint32_t, metadata_src_lanes, 16)                                                        \
     INIT(uint32_t, metadata_topk_threads, 128)                                                    \
-    INIT(uint32_t, cached_channel, 0)                                                             \
+    INIT(uint32_t, whole_channel, 0)                                                              \
     INIT(uint64_t, dispatch_device_trace, 0)                                                      \
     INIT(uint64_t, notify_topk_idx, 0)                                                            \
     INIT(uint64_t, notify_expert_partials, 0)                                                     \
     INIT(uint32_t, channel_metadata, 0)                                                           \
     INIT(uint32_t, channel_metadata_tile_tokens, 32)                                              \
     INIT(uint32_t, dispatch_self_after_submit, 0)                                                 \
-    INIT(uint32_t, dispatch_early_slots, 0)                                                       \
     INIT(uint32_t, dispatch_skip_topk_init, 0)                                                    \
     INIT(uint32_t, channel_metadata_double_buffer, 0)                                             \
     INIT(uint32_t, cached_weight_pack, 0)                                                         \
@@ -139,7 +139,11 @@ struct alignas(8) DispatchLayoutTilingData {
     INIT(uint64_t, kernel_trace_seq, 0)                                                           \
     /* Diagnostic-only core-0 publication; separate from production trace slots. */               \
     INIT(uint64_t, notify_probe_slot, 0)                                                          \
-    INIT(uint64_t, notify_probe_seq, 0)
+    INIT(uint64_t, notify_probe_seq, 0)                                                           \
+    /* Handle-owned TX bases followed by absolute RX channel starts. */                           \
+    INIT(uint64_t, combine_plan, 0)                                                               \
+    INIT(uint32_t, handle_workers, 0)                                                             \
+    INIT(uint32_t, combine_plan_peers, 0)
 
 struct alignas(8) DispatchTilingData {
 #define DEEPEP_DIRECT_FIELD(type, name) type name;
@@ -193,15 +197,16 @@ struct alignas(8) CombineTilingData {
     uint32_t instance_id = 0;
     uint64_t npu_timeout_cycles = kDefaultNpuTimeoutSeconds * kNpuSystemCyclesPerSecond;
     uint32_t combine_wqe_fast = 0;
-    uint32_t combine_payload_max_rows = 1; // >1: dense remote payload, max rows/WQE; 1: token-addressed legacy.
+    uint32_t combine_payload_max_rows = 1; // WQE row limit, independent of the compact return layout.
     uint32_t combine_self_double_buffer = 0;
-    // Ordinary peer-schedule weights use dense rows within each contributor's
-    // capacity-sized partition. Payload addressing remains unchanged.
+    // Ordinary peer-schedule weights use dispatch row order.
     uint32_t combine_compact_weights = 0;
     uint64_t combine_send_channel_prefix = 0;
-    // Ordinary V2 reduction reads this rank's contribution from the input.
+    // Ordinary peer reduction reads this rank's contribution from the input.
     // Internal eligibility, not a user-selectable scheduling policy.
     uint32_t combine_direct_self = 0;
+    uint32_t combine_return_slots = 0; // Absolute upper bound for compact WQE destinations.
+    uint64_t combine_tx_bases = 0;
     uint64_t kernel_trace_slot = 0;
     uint64_t kernel_trace_seq = 0;
 };
@@ -221,7 +226,6 @@ struct alignas(8) PermuteTilingData {
     uint32_t scale_element_bytes;
     uint32_t num_scales;
     uint64_t v2_expert_prefix;
-    uint64_t v2_src_metadata;
     uint64_t single_source_slots;
 };
 

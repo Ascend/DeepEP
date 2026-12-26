@@ -222,7 +222,7 @@ def main():
 
     def snapshot(result, local_x, local_idx, all_idx):
         recv, recv_idx, recv_w, h, _ = done(result)
-        layout = [t.cpu().clone() for t in h._dispatch_layout]
+        layout = [t.cpu().clone() if t is not None else None for t in h._dispatch_layout]
         memberships = []
         for idx in all_idx:
             valid = idx >= 0
@@ -256,7 +256,14 @@ def main():
             outputs.append(
                 recv_w.cpu().masked_fill(recv_idx.cpu() < 0, 0) if recv_idx is not None else recv_w.cpu().clone()
             )
-        outputs += layout + stable
+        if layout[3] is None:
+            assert h.num_recv_tokens == int(counts[:, rank].sum())
+            bases = counts.cumsum(1, dtype=torch.int32) - counts
+            starts = torch.cat((torch.zeros_like(layout[1][:, :1]), layout[1][:, :-1]), dim=1)
+            returns = h._combine_plan.cpu()
+            assert_equal(returns[:world], bases[:, rank])
+            assert_equal(returns[(world + 7) // 8 * 8 :].view_as(starts), starts + bases[rank, :, None])
+        outputs += [t for t in layout if t is not None] + stable
         # Exercise the handle in cached dispatch and both combine weight modes.
         cached = done(buffer.dispatch(local_x, handle=h, num_sms=args.aiv, do_expand=bool(args.expand)))
         assert_equal(cached[0], recv)
@@ -309,6 +316,7 @@ def main():
                         do_expand=bool(args.expand),
                     )
                     actual = snapshot(result, local_x, cpu_idx, all_idx)
+                    del result
                     if baseline is None:
                         baseline = actual
                     else:
@@ -345,8 +353,7 @@ def main():
                     torch.npu.synchronize()
                     group.agree(["performance", weighted, turn, mode])
                     set_mode(mode)
-                    check = invoke()
-                    policy = asdict(check[3]._udma_policy)
+                    policy = asdict(invoke()[3]._udma_policy)
                     group.agree(policy)
                     if reference_policy is not None and policy != reference_policy:
                         raise RuntimeError("dispatch policy changed during the A/B comparison")

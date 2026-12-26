@@ -7,6 +7,8 @@ MTE/UDMA、fresh/cached、FP8/BF16、permute/unpermute 以及资源接口。
 各实现继续使用自己的 kernel、工作区、QP 调度和 handle，功能范围不互相推导。
 Mesh+PCIe（`mesh_pcie`，当前适配 board `0x6c`）使用 Direct 的 MTE kernel，
 Global Clos（`global_clos`）使用 Direct 的 UDMA kernel，不复制公共实现或 SHMEM。
+Global Clos 自动 rank 调度按需建立 QP0。各 EP 规模的 XOR 映射、通道数和日志核对方法
+见[通道复用设计](global_clos_qp_reuse.md)。
 
 V1 的统一入口为 `deep_ep/buffer.py`，V2 的统一入口为
 `deep_ep/buffers/elastic.py`。拓扑入口和公共实现目录如下：
@@ -207,17 +209,61 @@ Clos 提供以下精度与带宽测试入口：
 
 ```bash
 python benchmarks/clos/bench_v1_bandwidth.py --ep-size 8 --output clos_v1_ep8
+python benchmarks/clos/bench_v1_bandwidth.py --ep-size 8 --aiv 16 --notify-aiv 32 --combine-aiv 8 --reduce-aiv 32 --output clos_v1_split
 python benchmarks/clos/bench_v2_bandwidth.py --ep-size 8 --output clos_v2_ep8
 ```
 
 每个入口默认使用 32 AIV，覆盖 BF16/FP8 × 展开/不展开共 4 组配置，每组先做精度
-检查，再测 fresh dispatch、cached dispatch、无 weight combine 和带 weight combine。
+检查，再测 fresh dispatch、无权重和带权重 cached dispatch、无权重和带权重 combine。
+`cached-dispatch` 仅发送 payload 和可选的 scale。`cached-dispatch-weighted` 复用原路由，将权重翻倍后检查接收结果。
+报告按实际打包路径统计远端索引和权重字节。通道打包按每行 K 个槽位计算，稀疏发送按有效槽位计算。旧版四项采样仍可用 `--report-only` 重算。
 可通过 `--aiv 20` 指定核数；`--dtypes bf16 --expand 0` 可缩小功能组合。
 保留 token/hidden/top-k、路由分布、bias、多机和报告重算选项。
-V2 通信带宽分母仅为通信 kernel 耗时，notify/reduce 单列；V1 的 fused combine
-保留融合耗时，不能将其当作独立通信耗时。
+V1 和 V2 均可用 `--combine-aiv` 指定 Combine 通信和独立 Notify 的核数，用 `--reduce-aiv` 指定归约核数。
+两者默认各自继承当前用例的 `--aiv`。两套脚本中，`--aiv` 控制 SIMT Layout 和 Dispatch 通信，`--notify-aiv` 控制首次 Notify。展开时 Permute 和 Unpermute 默认用 64 核，受设备与构建上限约束。
+每次预热、profiler 采样和调用方计时前，先按配置完成 L2 清理，再在已有通信流上执行全 rank 屏障并等待完成。清理和屏障均在计时区间之外。此顺序适用于四种算子。
+报表中 `num_channels` 记录首次 Notify 的逻辑通道数，`notify_aiv` 对应每个算子的实际 Notify 核数。重算旧 V1 报表时沿用采集时的核数和同步方式。
+通信带宽只用 `comm_us` 作分母，`notify_us` 和 `reduce_us` 单列。V1 的 `combine_with_reduce_us`
+为 Unpermute、通信和归约的耗时之和，不含 Notify。用 `--report-only` 重算旧版 V1 融合结果时，
+保留 `fused_combine_us`，独立通信和归约耗时显示为 N/A。
 
-带宽脚本接受 EP128 和 EP256。EP256 默认 16 台、每台 16 rank；每台 8 rank 时用
+全 Clos 的 EP256 和 EP512 使用两档 UDMA peer 调度。Dispatch 和 Combine 根据通信核数自动选择每核的
+远端 rank 数，跳过本 rank。每个发送核独占一个 QP，复用同一 Buffer 切换核数时无需重建连接。
+
+| EP | 通信 AIV（偶数） | 每核最多负责的远端 rank | 最后一个发送核负责的远端 rank | 发送 QP 数 |
+| --- | --- | --- | --- | --- |
+| 256 | 8～30 | 32 | 31 | 8 |
+| 256 | 32～64 | 8 | 7 | 32 |
+| 512 | 8～30 | 64 | 63 | 8 |
+| 512 | 32～64 | 16 | 15 | 32 |
+
+16 核调用仍启动 16 个 AIV，其余 8 个可承担元数据或本地拷贝工作。
+初始化只预留[两档发送计划的并集](global_clos_qp_reuse.md)。EP256 的 P32 与 P8 每 rank 共 446 条逻辑通道，
+其中 32 条使用 QP0。EP512 的 P64 与 P16 每 rank 共 894 条逻辑通道，其中 64 条使用 QP0。
+
+V2 的 `do_expand=False/True` 共享上述调度。Dispatch 的载荷仍直接写入接收张量。
+V1 和 V2 的 peer UDMA 紧凑 Combine 都按 `token_capacity × min(EP, 预留 topk)` 计算回传行数。
+V1 使用带 `topk_idx` 的首次 Dispatch 所返回的原始 handle，拆分后的两个 kernel 复用同一份回传偏移表。
+容量查询未指定 topk 时，V2 预留 32，V1 为仅提供 rank 掩码的调用按 EP 分区保守预留。
+
+EP512 默认在非图捕获的 fresh Dispatch 和持有完整路由计划的带权 cached Dispatch 中
+按通道打包元数据。每核只加载自己负责的 Peer 的 token 列表，同一个输入块的 TopK 索引和
+权重由这些 Peer 共用。Ascend950 上，8、16、32 核在带权 TopK8 下均可采用 128 个 token
+的双缓冲分块。TopK 较大时根据 UB 余量缩小分块。
+
+打包只传输有效行，发送暂存区仍按每个 Peer 和通道的最大行数预留。fresh 和带权 cached
+分时复用 SHMEM 尾部。EP512、每 rank 16384 个 token、H=7168、K=8、int64 索引时，
+`ElasticBuffer.get_buffer_size_hint()` 给出的 BF16 和 FP8 容量分别为每 rank 1800 MiB
+和 5700 MiB。FP8 估算按最多 128 列 scale 预留。
+
+上述容量已包含打包区。32 个通道的带权 Dispatch 需要 768 MiB 的打包空间，其中索引占
+512 MiB，权重占 256 MiB。Handle 不持有这块空间。若手动指定的容量只够容纳接收区，
+或打包区与输入重叠，fresh 会在通信流上临时分配张量，带权 cached 的打包路径会在
+启动 Notify 前报错。详见[接口说明](api.md)。
+
+带宽测试使用 `--ep-size 256 --aiv 8 16 32` 或 `--ep-size 512 --aiv 8 16 32` 可覆盖两档发送策略及 16 核复用。EP512 默认 32 台、
+每台 16 rank。每台 8 rank 时用 `--nnodes 64`，各节点的 `--node-rank` 为 0 到 63。
+EP256 默认 16 台、每台 16 rank；每台 8 rank 时用
 `--nnodes 32`，各节点的 `--node-rank` 为 0 到 31。EP32 默认两机、每机 16 rank；
 每机只有 8 卡时显式设置 `--nnodes 4`。所有节点
 使用相同的 `--ep-size`、`--nnodes`、`--master-addr` 和 `--run-id`，分别设置
@@ -235,12 +281,10 @@ python benchmarks/clos/bench_v2_bandwidth.py --ep-size 32 --nnodes 2 --node-rank
 V1/V2 带宽脚本在每轮预热和 profiling 调用后等待本卡 NPU 执行完成，再提交下一轮，
 避免未完成输出和分配持续积压。该 Host 等待位于采样结束标记之外，不计入 kernel
 带宽分母；报告通过 `sampling.host_sync_each_iteration=true` 记录此测量方式。
-V2 的 fresh/cached dispatch、无权重/带权重 combine 在每轮预热、profiling（含边界
-保护轮次）和独立 Event 计时前，先执行可选 L2 清理，再等待本卡 NPU 完成，最后通过
-`buffer.runtime.barrier()` 对齐当前通信组的所有 rank，之后才开始计时并调用算子。
-L2 清理与外层同步均不计入耗时；报告通过 `all_rank_sync_each_iteration=true` 标识
-这一采样方式，旧报告仍按其原有顺序解析。V1 保留原行为，仅 combine 通过
-`buffer.barrier()` 在可选缓存清理之前对齐 rank。上述调整不改变算子内部同步。
+V1 和 V2 的上述五项操作在每轮预热、profiling（含边界保护轮次）和独立 Event 计时前，
+先按配置清理 L2，再通过 `stream_barrier` 等待本卡 NPU 并对齐通信组的所有 rank，随后开始计时。
+L2 清理与外层同步均在计时区间外。报告通过 `all_rank_sync_each_iteration=true` 标识
+这一采样方式，旧报告仍按其原有顺序解析。
 SHMEM Host barrier 内部的设备 barrier kernel 仅在采样区间之外排除，原始 profiler 仍保留它。
 它减少 rank 间的启动偏差，但不保证 kernel 同时启动；不同对齐条件下的性能需区分比较。
 
@@ -276,11 +320,11 @@ SHMEM 初始化后、DeepEP 算子启动前，逐 peer 查询 metadata/workspace
 映射存在不等于物理链路健康或已验证性能。Mesh+PCIe 域内 EP4、跨域 EP8/EP16、多组 EP4 的
 NPU 精度与稳定性尚待实机验证；不能将 Mesh+Clos 环境结果视为 Mesh+PCIe 验证通过。
 
-## Global Clos V2 的 notify 与通信核数
+## Global Clos V1 和 V2 的 Notify 与通信核数
 
-UDMA peer 路径的 fresh dispatch 默认使用32个 notify AIV 和32个逻辑 channel，
-通信与独立 layout 的核数仍由 `num_sms` 决定，permute 可通过 `permute_num_sms` 独立指定。融合 layout/notify 时整个融合
-kernel 使用 notify 核数；发送 P/W/Q、visit 和 QP 分配仍按通信核数选择。
+UDMA peer 路径的 fresh Dispatch 默认使用 32 个 Notify AIV 和 32 个逻辑通道。
+V1 在 `get_dispatch_layout` 和 `dispatch` 分别传入 `config`，V2 在 `dispatch` 传入 `num_sms`。两版默认共用 SIMT Layout。
+V2 显式启用融合 Layout/Notify 时，整个融合 kernel 使用 Notify 核数。发送 P/W/Q、visit 和 QP 分配仍按通信核数选择。
 
 ```python
 recv_x, recv_topk, recv_weights, handle, event = buffer.dispatch(
@@ -295,15 +339,28 @@ handle 的 channel 数；显式0在 fresh 调用中跟随 `num_sms`，在 cached
 非零值使用设备支持的8～64之间偶数，所有 rank 必须一致。cached 调用不能改变 channel
 布局，纯同步 cached notify 跟随本次调用解析后的 `num_sms`，与逻辑 channel 数独立；
 plan 如需重建则按逻辑 channel 数启动。
-普通 UDMA peer cached dispatch 可以显式传入不同的 `num_sms`，复用原 handle 的
-channel 前缀、发送列表和接收布局；省略或传0仍继承 fresh 时保存的 `handle.num_sms`。
-例如 fresh 使用 `num_sms=32, notify_num_sms=64` 后，cached 可以使用 `num_sms=8`；
-原 handle 仍为32个默认通信核、64个逻辑 channel，不影响后续 combine 的默认设置。
+V1 的 cached Dispatch 通过 `config` 选择通信核数，V2 可显式传入不同的 `num_sms`，省略或传 0 时继承 `handle.num_sms`。
+例如首次使用 64 个 Notify 核后，缓存调用可以只用 8 个通信核，保留原来的 64 个逻辑通道。
 普通展开和非展开都支持；展开路径统一先完成 unpermute，再提交 combine。
-MTE、token 调度和 V1 保留原有默认核数规则，不支持独立 notify 核数。
+MTE 和 token 调度要求 Notify 与 Dispatch 通信核数一致。
 
-`combine_num_sms`、`reduce_num_sms` 继续独立控制 combine 和 reduce，默认继承
-`handle.num_sms`，不继承 notify 核数。独立 notify 更快不代表完整 dispatch 更快；通信
+V1 和 V2 的 UDMA peer Dispatch 统一按整个逻辑通道发送，覆盖两版的 BF16、FP8 和 V1 的 FP16。
+Fresh 读取本次 Notify 的路由计划，Cached 和带权 Cached 复用 handle 中的计划。发送核按每个 peer 的有效行数
+轮转，同一轮批量加载多个 peer 的索引。每个 peer 的 UB 窗口容纳 256 个索引，超出时
+按有效行偏移继续加载。一个通道内若只有 20 个命中，即使源 token 横跨 512 行，
+该 peer 的索引也只加载一次。每次访问的 WQE 上限和目标行顺序保持不变。
+FP8 的一个索引对应一行数据。启用 scale 打包时，先提交 `x`，再按 peer 合并连续的 scale。
+单 worker 发送整个 peer，双 worker 各发前半或后半段逻辑 Channel。每个非空区间用一条 WQE，
+超过 256 MiB 时按完整行拆分。只有辅助核清零并发布各自的就绪信号。发送核从 UB 前缀中找出
+自己负责的非空 Channel，按 `(peer * num_channels + channel) % num_helpers` 计算辅助核编号，
+合并多个 peer 对同一辅助核的依赖。没有辅助核时，每个发送核用一次 SIMT 调用收集所负责的全部非空 peer 区间。
+空区间跳过数据发送，保留原有的完成标记。未打包时，`x` 和 scale 各用一个 WQE。
+启用 scale 打包时，本卡也按通道使用 SIMT 收集 scale。行连续和列连续输入共用同一份路由计划，
+按输入 stride 读取，直接写入最终的 `recv_x_scales`。
+所有 peer 路径均已移除 `65536 / EP` 的源 token 分块限制。Notify 和 Token 调度沿用原有分块策略。
+
+`combine_num_sms`、`reduce_num_sms` 独立控制 Combine 和 Reduce，V1 默认继承本次调用的 `config` 核数，V2 默认继承
+`handle.num_sms`。独立 Notify 更快不代表完整 Dispatch 更快。通信
 仍包含 metadata、本卡处理和 handle 构建。需要重新编译安装 Host/kernel 后验证精度。
 
 普通展开路径的本地算子独立控核：`dispatch(..., do_expand=True, permute_num_sms=0)`
@@ -330,10 +387,93 @@ python tests/clos/source/check_token_layout.py --device 0
 检查 BF16/FP16、零/单/多贡献、乘权与独立权重输出、空分区、非对齐及跨 UB 分块的
 hidden、负零/NaN 位模式，以及 fresh/cached permute 跨核数复用映射。
 
-带宽入口 `benchmarks/clos/bench_v2_bandwidth.py` 新增 `--notify-aiv`（默认32），
+带宽入口 `bench_v1_bandwidth.py` 和 `bench_v2_bandwidth.py` 均支持 `--notify-aiv`（默认 32），
 可用 `--aiv 8 --notify-aiv 0` 对照跟随通信核数的配置；`--expand 0 1` 验证两种布局。
 每个 case 内的 fresh/cached/combine 复用同一 Buffer 和 handle，profiler 分别检查 notify
 与通信的实际核数。本参数不改变采样、精度检查或已有多 case 的会话划分。
+
+两个带宽入口默认测试 BF16 和 FP8。V1 还可用 `--dtypes fp16` 验证 FP16，按每元素 2 字节统计。
+V1 和 V2 的 FP8 带宽测试默认使用行连续的 FP32 scale，每个 token 的 128 列量化块按顺序存放。
+各 rank 的 `result.json` 在 `config.fp8_scale_strides` 记录 Fresh 和 Cached 输入在设备上的实际 stride。
+对比历史数据时请核对输入布局。多 Buffer 精度测试同时覆盖行连续和列连续输入。
+BF16 和 FP16 精度测试在输入末尾七列分别记录源 token 编号的四个字节、源 rank 的两个字节和
+本次输入的偏移量。FP8 测试在量化后分别标记 payload 和 scale，逐字节对照 E4M3
+数据并单独校验 scale，检查跨窗口错行、scale 错配和 Cached 复用旧数据。
+
+两版带宽测试在采样前检查带权和不带权的 Combine。测试临时在专家输出的前几列写入
+可区分来源的数值，未展开时按 Rank 编码，展开时按全局专家编号编码。CPU 参考值由原始
+Top-K 路由独立计算，跳过 `-1`。展开时先模拟每个 Rank 的 Unpermute 和对应计算类型的舍入，
+再按 Rank 升序累加。检查完成后恢复输入，`precision.json` 通过
+`combine_distinct_contributors` 记录该项检查。
+
+V1 和 V2 带宽脚本在每个配置的五个算子完成 profiler 和调用流计时后，单独对 Fresh Dispatch、
+Cached Dispatch、带权 Cached Dispatch 各采样 5 次。命令不变。正常采样关闭设备计时，
+诊断阶段沿用原有输入、每轮同步和 L2 刷新设置。诊断会引入额外同步，样本不计入 `summary.csv` 和带宽。
+
+- 在输出目录查看 `dispatch_diagnostics.csv` 或 `report.json` 的 `dispatch_diagnostics`。
+  每个算子按所有 Rank × 5 次 × Dispatch AIV 数汇总，包含未参与某项工作的核的零值。
+  `mean`、`p95`（升序取第 ⌈0.95 × 样本数⌉ 项）、`max` 分别给出均值、95 分位和最大值。
+  `max_rank` 和 `max_aiv` 从 0 开始，`max_sample` 从 1 开始。`wqes`、`metadata_wqes`
+  等计数另有 `mean_per_rank_sum`，先在每个 Rank 内跨核求和，再对 Rank 和采样轮次取平均。
+- `begin_us` 包含清理完成标记和同步。`list_us`、`topk_us`、`wqe_build_us` 和
+  `credit_blocked_us` 分别记录索引列表处理、Top-K 处理、WQE 构建和等待发送额度的累计时间。
+  `wait_incoming_us` 含本地核同步，`quiet_us` 和 `sync_us` 分别是随后执行的 Quiet 和全局同步。
+  `work_us` 从该核入口计到写出诊断数据前。各项可能重叠，不能直接相加或用来重新计算带宽。
+- 每个 Rank 的 `dispatch_diagnostics.json` 保存字段名、每微秒周期数和逐次分核原始数据，
+  多机运行时收集到节点 0。`whole_channel` 取设备记录，便于用同一套脚本比较整通道优化前后的 wheel。
+  缺少所需计时接口的 wheel 会标记为 `unavailable`。`--report-only` 可以重汇总已有诊断，
+  无法补采旧结果中缺少的数据。
+
+两版带宽测试在计时结束后读取三种 Dispatch 的下发配置。每个算子的 `measurement.json`
+和 `summary.csv` 用 `whole_channel` 记录是否按整个通道调度 payload。`clos_sender_pipeline_version`
+从版本 7 起，所有 peer Dispatch 的该字段均应为 `true`。对比旧版本时，版本 5 的 FP8 和版本 5、6
+的 V1 Fresh FP16 应为 `false`，其余 peer 路径应为 `true`。Combine 和无法提供该信息的早期版本留空。
+
+V1/V2 的 Fresh 和带权 Cached Dispatch 在 peer UDMA 通道打包路径上，
+每个 peer 只有一个 worker 时，每 8 个连续 Channel 合并发送一次所需的 Top-K 字段。
+每个非空组的每个字段各用一条 WQE，尾组按实际行数发送，空组跳过。超出单条 WQE
+256 MiB 上限时分段。双 worker 各自合并连续一半的 Notify 通道。紧凑 Combine 的回传计划由 Notify 生成，
+Fresh Dispatch 无需分配、发送或回拷 `recv_src_idx`。本卡打包和 SIMT 元数据路径也跳过该字段。
+Payload 和 Top-K 保持各自的通道分工。Scale 合并适用于 Fresh、无权 Cached 和带权 Cached。
+
+带权 Cached 从 handle 读取输入专家索引，继续将不属于目标 rank 的权重置零。默认只生成和发送权重，
+本卡也跳过接收索引的写入。V2 展开时复用已保存的 Permute 映射。V2 直接向内部接口传递专家总数，
+无需为每次 Cached 调用分配专家计数占位张量。Buffer 容量仍需覆盖 Fresh。
+
+三份报告中的 `metadata_tile_tokens` 记录单次 Top-K 打包窗口的 Token 容量，按 8 行对齐。各 rank 不同时为 `mixed`，未打包或旧版未提供时留空。
+`measurement.json`、`summary.csv` 和 `dispatch_diagnostics.csv` 的 `metadata_group_size`
+表示 Top-K 合并的 Channel 数，单 worker 为 `8`，元数据版本 8 起双 worker 为 `num_channels // 2`。旧版逐通道路径为 `1`，
+未打包或旧报告未记录时留空。对 BF16/FP16 常规长度，报告按输入路由逐 rank 校验每次
+诊断采样的 `metadata_wqes`。令 `channels` 和 `groups` 分别为对所有远端 peer 求和的非空
+通道数和非空组数，紧凑布局下带权 Fresh 应为 `2 * groups`。发送流水版本 9 起，带权 Cached
+默认只发送权重，应为 `groups`。`sends_topk_idx` 记录实际是否发送索引。旧版带权 Cached 即使
+不返回索引张量，仍向 SHMEM 发送索引，按 `2 * groups` 统计。逻辑带宽分子不随传输字段变化。
+`sends_src_idx` 标记实际是否传输源索引。旧版或索引布局的 Fresh 还要加上 `channels` 条 WQE。
+紧凑 Fresh 的 `remote_src_idx_bytes` 为 0，官方逻辑带宽分子保持不变。
+从发送流水版本 8 起，FP8 的 `measurement.json`、`summary.csv` 和 `dispatch_diagnostics.csv` 用 `packed_scale_workers`
+记录每个 peer 合并发送 scale 的 worker 数，逐行发送时为 0，旧版未提供时留空。
+`packed_scale_wqes` 单独统计跨卡的打包 scale 请求，已包含在 `metadata_wqes` 内。报告根据路由对
+每个 token 的目标 rank 去重，排除本卡，按各 worker 的通道区间逐 rank 校验五次采样。
+旧版 FP8 结果保留原始计数，不推算缺失的 scale 指标。`metadata_flushes` 受队列切换和批次容量影响。
+
+`measurement.json` 中的 `metadata_rows_per_put` 按实际发送的最宽字段计算。可能超过单条 PUT 上限时，
+脚本按组统计每个远端 peer 的去重行数，分别计算拆分后的 WQE 数量。
+Top-K 打包优先在 UB 中容纳整个 Channel，超出容量时分块收集，同一组仍合并发送。
+双 worker 的 Payload 继续交错发送。每个 worker 独立打包并提交自己半段的 Top-K，末通道为空时也会提交之前的有效行。
+`scale_gather_path` 记录 FP8 打包来源。`helper` 表示由辅助核收集，`sender_batch` 表示发送核将有数据的
+peer 合并到一次 SIMT 调用。未打包或旧版未提供时留空。`packed_scale_wqes` 只统计发送请求。
+FP8 Scale 在同一物理 SQ 内批量提交，切换 SQ、达到 32 条或完成 Scale 阶段时提交剩余请求。
+观察 `metadata_flushes` 可比较提交次数。
+本卡 Payload 每次加载至多 256 个有效索引，复用行缓冲之后的空闲 UB。空间不足和 Token 调度保留逐行读取。
+`self_us` 覆盖本卡数据处理全过程，包含本卡索引加载。
+
+紧凑 Notify 只保留本地发送通道前缀，省去接收通道前缀的发布和收集。Reduce 从回传计划恢复本卡行偏移。
+EP 至少为 128 且路由 TopK 不超过 EP 的四分之一时，带权 Reduce 用 SIMT 并行筛选有效的 `send_head`，
+按 Rank 升序累加权重。Payload 累加顺序保持不变。
+
+两版带宽测试在计时结束后读取最后一次 Dispatch 的打包位置。`measurement.json` 和
+`summary.csv` 的 `metadata_pack_storage` 字段用 `shmem` 表示复用工作区尾部，
+`tensor` 表示使用临时张量。未按通道打包时留空，各 rank 路径不同时汇总为 `mixed`。
 
 ## 生命周期
 

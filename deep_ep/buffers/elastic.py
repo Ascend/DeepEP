@@ -29,12 +29,18 @@ class ElasticBuffer(_mesh_clos.ElasticBuffer, metaclass=MachineSelector):
         world_size: Optional[int] = None,
         machine_type: str = "auto",
         rootinfo_path: Optional[str] = None,
+        udma_schedule: Optional[str] = None,
     ) -> int:
-        """Use the selected backend's layout without constructing a Buffer."""
+        """Use the selected backend's layout without constructing a Buffer.
+
+        For Global Clos, match the Buffer's udma_schedule (default "peer").
+        """
         require_native("ElasticBuffer.get_buffer_size_hint")
         from .._machine import _TRANSPORT_BY_MACHINE, select
 
         machine = select(machine_type, rootinfo_path=rootinfo_path)["machine_type"]
+        if udma_schedule is not None and machine != "global_clos":
+            raise ValueError("udma_schedule requires global_clos")
         if machine in _TRANSPORT_BY_MACHINE:
             from ..backends.direct.api import ElasticBuffer as DirectElasticBuffer
 
@@ -49,6 +55,7 @@ class ElasticBuffer(_mesh_clos.ElasticBuffer, metaclass=MachineSelector):
                 allow_hybrid_mode,
                 allow_multiple_reduction,
                 _TRANSPORT_BY_MACHINE[machine],
+                udma_schedule=udma_schedule,
             )
         return _mesh_clos.ElasticBuffer.get_buffer_size_hint(
             group,

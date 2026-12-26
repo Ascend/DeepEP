@@ -23,6 +23,9 @@ def _worker(rank, store):
         def __init__(self, *args):
             calls["constructor"] += 1
 
+        def num_device_aiv(self):
+            return 64
+
     def native_class(name):
         calls["class_lookup"] += 1
         assert name == "BufferRuntime"
@@ -108,6 +111,7 @@ def _worker(rank, store):
             instance = construct()
             assert calls == {"uid": int(rank == 0), "constructor": 1, "class_lookup": 1}
             assert instance.transport == "udma"
+            assert instance.num_device_aiv == 64
             assert isinstance(legacy("udma"), Runtime)
             assert calls == {"uid": int(rank == 0), "constructor": 2, "class_lookup": 2}
     finally:
