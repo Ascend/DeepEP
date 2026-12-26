@@ -26,7 +26,7 @@ def checkout(tmp_path, monkeypatch):
     monkeypatch.setenv("BS_VALUES", "17")
     for key in ("CONDA_BASE", "ASCEND_ENV", "CONDA_ENV", "MASTER_PORT", "SHMEM_PORT"):
         monkeypatch.delenv(key, raising=False)
-    configs = Path("experiments/megamoe/python/deep_ep_experimental/megamoe/configs")
+    configs = Path("experiments/common/python/deep_ep_experimental/common/moe/configs")
     shutil.copytree(suite.batch_launch.ROOT / configs, tmp_path / configs)
     return tmp_path
 

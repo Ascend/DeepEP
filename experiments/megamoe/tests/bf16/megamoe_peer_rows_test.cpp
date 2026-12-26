@@ -9,10 +9,10 @@
 #include <random>
 #include <utility>
 #include <vector>
-#include "experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_bf16_peer_row_layout.hpp"
-#include "experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
-#include "experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_workspace_backward.hpp"
-#include "experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_staged_wave_backward.hpp"
+#include "experiments/common/csrc/kernels/mega_moe/common/mega_moe_bf16_peer_row_layout.hpp"
+#include "experiments/common/csrc/kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
+#include "experiments/common/csrc/kernels/mega_moe/common/mega_moe_workspace_backward.hpp"
+#include "experiments/common/csrc/kernels/mega_moe/stage/mega_moe_staged_wave_backward.hpp"
 
 using namespace MegaMoeBF16Impl::Wave;
 using Row = std::pair<uint32_t, uint32_t>;

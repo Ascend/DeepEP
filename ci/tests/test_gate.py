@@ -81,10 +81,15 @@ class GateTests(unittest.TestCase):
             self.assertEqual(args[2], str(ROOT))
             return f"https://trusted.example/{Path(name).name}.git"
 
-        modes = (("ON", "OFF"), ("OFF", "ON"), ("ON", "ON"))
-        for (jit, megamoe), reused in product(modes, (False, True)):
+        modes = (("ON", "OFF", "OFF"), ("OFF", "ON", "OFF"), ("ON", "ON", "ON"), ("OFF", "OFF", "ON"))
+        for (jit, megamoe, latent), reused in product(modes, (False, True)):
             calls.clear()
-            env = {"PATH": "/usr/bin", "DEEPEP_DISPATCH_JIT": jit, "DEEPEP_BUILD_MEGAMOE": megamoe}
+            env = {
+                "PATH": "/usr/bin",
+                "DEEPEP_DISPATCH_JIT": jit,
+                "DEEPEP_BUILD_MEGAMOE": megamoe,
+                "DEEPEP_BUILD_LATENT_MEGAMOE": latent,
+            }
             with self.subTest(env=env, reused=reused), mock.patch.object(Path, "exists", return_value=reused):
                 with mock.patch.object(prepare.__globals__["subprocess"], "check_output", side_effect=git):
                     with mock.patch.dict(prepare.__globals__, run=mock.Mock()) as scope:
@@ -501,7 +506,12 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
                     package = output / "package"
                     (package / "dist").mkdir(parents=True)
                     (package / "dist/test.whl").write_bytes(b"wheel")
-                    info = {"shmem": {"revision": "pin"}, "megamoe": {"enabled": True}, "source_sha256": "src"}
+                    info = {
+                        "shmem": {"revision": "pin"},
+                        "megamoe": {"enabled": True},
+                        "latent_megamoe": {"enabled": True},
+                        "source_sha256": "src",
+                    }
                     data = {
                         "wheel_sha256": hashlib.sha256(b"wheel").hexdigest(),
                         "runtime_ranks": 0,
@@ -549,6 +559,8 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(stages[case], "failure")
         self.assertEqual(stages["global_clos-combine-t16384-h7168"], "success")
         self.assertEqual(stages["megamoe"], "success")
+        for precision in ("w4a8", "w8a8", "bf16"):
+            self.assertEqual(stages[f"latent-megamoe-{precision}"], "success")
 
     def test_device_timeout_stops_after_retries_and_saves_partial_results(self):
         case = "global_clos-dispatch-t8192-h2816"
