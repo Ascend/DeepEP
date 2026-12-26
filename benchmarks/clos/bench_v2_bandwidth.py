@@ -414,6 +414,13 @@ def check_fresh_sources(golden, handle, ref, rank, rows):
     golden._assert_dispatch_sources(handle, ref, rank, rows, compact=True, metadata_version=version)
 
 
+def metadata_channels_per_group(version, workers, channels):
+    # Use the Notify channel count even when Cached Dispatch runs on fewer AIVs.
+    if version >= 8 and workers == 2:
+        return channels // 2
+    return 8 if version >= 5 and workers == 1 else 1
+
+
 @dispatch_diagnostics.device_timing(False)
 def measure_operators(
     args, buffer, functions, wait, counts, rank, device, destination, idx_bytes, *, fresh_has_src_idx=True
@@ -502,8 +509,10 @@ def measure_operators(
         channel_metadata = False
         metadata_pack_storage = None
         metadata_group_size = None
+        metadata_rows_per_put = None
         metadata_tile_tokens = None
         packed_scale_workers = None
+        scale_gather_path = None
         sends_topk_idx = op in ("dispatch", "cached-dispatch-weighted")
         if op in dispatch_diagnostics.OPS:
             native = load_native_module()
@@ -520,6 +529,7 @@ def measure_operators(
                     expected = False
                 if whole_channel != expected:
                     raise RuntimeError(f"{op} whole_channel={whole_channel}, expected {expected}")
+            metadata_version = getattr(native, "dispatch_channel_metadata_version", 0)
             channel_metadata = bool(native.last_dispatch_channel_metadata())
             options = native.last_dispatch_metadata_options() if channel_metadata or pipeline_version >= 8 else 0
             if pipeline_version >= 9 and op == "cached-dispatch-weighted":
@@ -528,17 +538,18 @@ def measure_operators(
             if pipeline_version >= 8 and args.dtype == "fp8":
                 # Zero denotes per-row fallback. Older wheels didn't report scale packing.
                 packed_scale_workers = launch[2] if options & (1 << 4) else 0
+                if metadata_version >= 8 and packed_scale_workers:
+                    scale_gather_path = "helper" if options & (1 << 5) else "sender_batch"
             if channel_metadata:
                 read_tile = getattr(native, "last_dispatch_channel_metadata_tile_tokens", None)
                 if read_tile is not None:
                     metadata_tile_tokens = int(read_tile())
-                # The worker count is per peer, independent of the payload schedule and AIV count.
-                grouped = (
-                    launch is not None
-                    and launch[2] == 1
-                    and getattr(native, "dispatch_channel_metadata_version", 0) >= 5
+                metadata_group_size = metadata_channels_per_group(
+                    metadata_version, launch[2] if launch is not None else None, args.notify_aiv or args.num_aiv
                 )
-                metadata_group_size = 8 if grouped else 1
+                # The widest transmitted field determines a common whole-row split.
+                limit = (256 << 20) if metadata_version >= 8 else (1 << 32) - 1
+                metadata_rows_per_put = limit // (args.num_topk * (idx_bytes if sends_topk_idx else 4))
                 # Fresh reports SHMEM in bit 3. Cached weight packing (bit 0) always uses SHMEM.
                 shmem_bit = 1 << 3 if op == "dispatch" else 1
                 metadata_pack_storage = "shmem" if options & shmem_bit else "tensor"
@@ -551,8 +562,10 @@ def measure_operators(
             channel_metadata=channel_metadata,
             metadata_pack_storage=metadata_pack_storage,
             metadata_group_size=metadata_group_size,
+            metadata_rows_per_put=metadata_rows_per_put,
             metadata_tile_tokens=metadata_tile_tokens,
             packed_scale_workers=packed_scale_workers,
+            scale_gather_path=scale_gather_path,
             caller_us=caller,
             bytes=byte_ledger(
                 counts,
@@ -1239,7 +1252,7 @@ def report(root):
             if row.get("metric") == "packed_scale_wqes" and row.get("packed_scale_workers") is not None:
                 print(
                     f"{row['case']} / {row['op']} / packed_scale_wqes mean_per_rank={row['mean_per_rank_sum']:.1f} "
-                    f"packed_scale_workers={row['packed_scale_workers']}"
+                    f"packed_scale_workers={row['packed_scale_workers']} scale_gather_path={row.get('scale_gather_path')}"
                 )
             if row.get("metric") in ("metadata_wqes", "metadata_flushes"):
                 print(

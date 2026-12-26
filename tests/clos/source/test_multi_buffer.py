@@ -54,11 +54,21 @@ def submit_dispatch(buffer, args, rank, delta, handle=None, reuse_bytes=0, *, we
         result = buffer.dispatch(x, **options)
         native = load_native_module()
         assert native.clos_sender_pipeline_version >= 7, "rebuild the Clos extension for whole-channel dispatch"
-        assert native.last_dispatch_launch()[6] == 1, "peer dispatch used source-token tiles"
+        _, peers, workers, _, _, cores, whole = native.last_dispatch_launch()
+        assert whole == 1, "peer dispatch used source-token tiles"
+        assert native.dispatch_channel_metadata_version >= 8, "rebuild for grouped TopK and Scale gathering"
         # Eager, independently allocated inputs on both ranks' scale layouts are eligible.
         if args.dtype == "fp8" and 0 < x[1].numel() * x[1].element_size() < 1 << 32:
             assert native.clos_sender_pipeline_version >= 8, "rebuild the Clos extension for grouped scales"
-            assert native.last_dispatch_metadata_options() & (1 << 4), "FP8 did not pack peer scales"
+            flags = native.last_dispatch_metadata_options()
+            assert flags & (1 << 4), "FP8 did not pack peer scales"
+            # Helper flags need one aligned 512-byte record per AIV in the unused self slice.
+            size = x[1].numel() * x[1].element_size()
+            senders = workers * ((args.ep_size - 1 + peers - 1) // peers)
+            if senders == cores or size < cores * 512:
+                assert not flags & (1 << 5), "expected sender-side batched Scale gathering"
+            elif size >= cores * 512 + 511:
+                assert flags & (1 << 5), "expected dedicated Scale helpers"
         return result
 
     if handle is not None:

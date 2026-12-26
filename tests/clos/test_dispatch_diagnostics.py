@@ -96,14 +96,16 @@ def test_packed_scale_wqes_per_sample(bench, tmp_path, workers, scales):
     # Peer 1 spans both halves, peer 2 only the first. Local, duplicate and masked routes do not add rows.
     routes = [[2, 3, 4], [2, 0, -1], [-1] * 3, [4, 5, -1], [3, -1, -1]] + [[-1] * 3] * 3
     config = dict(dtype="fp8", hidden=2816, num_channels=8, num_topk=3, experts_per_rank=2)
-    group = 8 if workers == 1 else 1
-    topk = 4 if group == 8 else 10
+    group = bench.metadata_channels_per_group(8, workers, 8)
+    topk = {8: 4, 4: 6, 1: 10}[group]
+    gather = {1: "helper", 2: "sender_batch", 0: None}[workers]
     metadata = {"dispatch": (topk, 0), "cached-dispatch": (0, 0), "cached-dispatch-weighted": (0, topk // 2)}
     ops = {
         op: dict(
             metadata_group_size=None if op == "cached-dispatch" else group,
             metadata_tile_tokens=None if op == "cached-dispatch" else 512,
             packed_scale_workers=workers,
+            scale_gather_path=gather,
             sends_src_idx=False,
             sends_topk_idx=op == "dispatch",
         )
@@ -117,6 +119,7 @@ def test_packed_scale_wqes_per_sample(bench, tmp_path, workers, scales):
 
     rows = summarize()
     assert {r["packed_scale_workers"] for r in rows} == {workers}
+    assert {r["scale_gather_path"] for r in rows} == {gather}
     assert all(r["metadata_tile_tokens"] == ops[r["op"]]["metadata_tile_tokens"] for r in rows)
     assert all(r["sends_topk_idx"] == (r["op"] == "dispatch") for r in rows)
     totals = {(r["op"], r["metric"]): r["mean_per_rank_sum"] for r in rows}
@@ -150,12 +153,27 @@ def test_legacy_fp8_metadata_without_scale_counter(bench, tmp_path):
         summarize()
 
 
+def test_grouped_topk_splits_by_widest_sent_field(bench):
+    config = dict(dtype="bf16", num_channels=8, num_topk=3, experts_per_rank=2)
+    # Scale down the PUT cap. Four rows to peer 1, one to peer 2, then an empty half.
+    routes = [[2, 3, 4], [2, 0, -1], [2, 3, -1], [3, -1, -1]] + [[-1] * 3] * 4
+    ops = {
+        "dispatch": dict(metadata_group_size=4, metadata_rows_per_put=2, sends_src_idx=False),
+        "cached-dispatch-weighted": dict(metadata_group_size=4, metadata_rows_per_put=4, sends_topk_idx=False),
+    }
+    assert bench.dispatch_diagnostics._expected_metadata_wqes(routes, 0, config, ops) == {
+        "dispatch": 6, "cached-dispatch-weighted": 2
+    }
+
+
 @pytest.mark.parametrize("ep", [256, 512])
 def test_dense_metadata_wqes(bench, ep):
     config = dict(dtype="bf16", num_channels=32, num_topk=8, experts_per_rank=1024 // ep)
     # Each of 32 channels covers every peer, with both repeated hits and local routes.
     channel = [[(token * 8 + k) % 1024 for k in range(8)] for token in range(512)]
-    for group, fresh, cached in ((1, 96, 64), (8, 40, 8)):
+    assert bench.metadata_channels_per_group(7, 2, 32) == 1
+    assert bench.metadata_channels_per_group(8, 2, 32) == 16
+    for group, fresh, cached in ((1, 96, 64), (8, 40, 8), (16, 36, 4)):
         ops = {op: dict(metadata_group_size=group) for op in ("dispatch", "cached-dispatch-weighted")}
         assert bench.dispatch_diagnostics._expected_metadata_wqes(channel * 32, ep - 1, config, ops) == {
             "dispatch": fresh * (ep - 1),
@@ -170,7 +188,7 @@ def test_dense_metadata_wqes(bench, ep):
         }
 
 
-@pytest.mark.parametrize("group,counts", [(8, (9, 4)), (1, (15, 10))])
+@pytest.mark.parametrize("group,counts", [(8, (9, 4)), (4, (11, 6)), (1, (15, 10))])
 @pytest.mark.parametrize("indexed", [False, True])
 def test_metadata_wqes_per_sample(bench, tmp_path, group, counts, indexed):
     diag = bench.dispatch_diagnostics

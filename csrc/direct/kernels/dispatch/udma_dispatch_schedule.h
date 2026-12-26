@@ -83,11 +83,11 @@ struct SubmitDispatchChannelMetadata {
     {
         const uint32_t index_bytes = td.num_topk * uint32_t(sizeof(topk_idx_t));
         const uint32_t weight_bytes = td.num_topk * uint32_t(sizeof(float));
-        // Host validation bounds one channel. Split an exceptionally large group
-        // before narrowing either field to the WQE's 32-bit byte count.
+        // Split grouped spans at the SHMEM PUT limit before narrowing the byte count.
         const uint32_t width = !td.omit_topk_output && index_bytes > weight_bytes ? index_bytes : weight_bytes;
         while (count) {
-            const uint32_t rows = uint64_t(count) * width <= UINT32_MAX ? count : UINT32_MAX / width;
+            const uint32_t rows = uint64_t(count) * width <= kDispatchMaxPutBytes ?
+                count : kDispatchMaxPutBytes / width;
             if (!td.omit_topk_output) {
                 const uint64_t topk_source = td.packed_channel_indices + slot * index_bytes;
                 if (td.metadata_direct_output)
@@ -110,14 +110,15 @@ struct SubmitDispatchChannelMetadata {
         }
     }
 
-    __aicore__ void operator()(uint32_t ch, bool has_rows)
+    __aicore__ void operator()(uint32_t ch, bool has_rows, DispatchChannelRange range)
     {
-        const bool grouped = td.udma_workers_per_peer == 1U;
-        const bool submit_topk = grouped ? ((ch + 1U) % kChannelMetadataGroupSize == 0 || ch + 1U == td.num_channels)
-                                         : has_rows;
+        // A single worker flushes every eight channels. Dual workers each
+        // submit their own half, including a group ending in empty channels.
+        const bool single = td.udma_workers_per_peer == 1U;
+        const bool submit_topk = ch + 1U == range.end || (single && (ch + 1U) % kChannelMetadataGroupSize == 0);
         const bool send_src = NeedsDispatchSourceIndices(td.cached_mode, td.combine_plan);
         if (!submit_topk && (!has_rows || !send_src)) return;
-        const uint32_t begin = grouped ? ch - ch % kChannelMetadataGroupSize : ch;
+        const uint32_t begin = single ? ch - ch % kChannelMetadataGroupSize : range.begin;
         const uint64_t started = trace.Now();
         for (uint32_t p = 0; p < sender.Count(); ++p) {
             const uint32_t peer = sender.Rank(p);
@@ -125,7 +126,7 @@ struct SubmitDispatchChannelMetadata {
             const uint32_t end = prefixes.End(p, ch);
             const uint64_t peer_slot = uint64_t(peer) * td.num_channels * plan_stride;
             // Only indexed Fresh reads src_idx from this channel's original plan.
-            const uint32_t channel_first = (send_src || !grouped) ? prefixes.First(p, ch) : 0U;
+            const uint32_t channel_first = send_src ? prefixes.First(p, ch) : 0U;
             if (send_src && has_rows && end != channel_first) {
                 const uint64_t slot = peer_slot + uint64_t(ch) * plan_stride;
                 const uint64_t source = plan_base + slot * sizeof(int32_t);
@@ -137,13 +138,13 @@ struct SubmitDispatchChannelMetadata {
                                            source, (end - channel_first) * uint32_t(sizeof(int32_t)));
             }
             if (!submit_topk) continue;
-            const uint32_t first = grouped ? prefixes.First(p, begin) : channel_first;
+            const uint32_t first = prefixes.First(p, begin);
             if (end == first) continue;
-            const uint64_t slot = peer_slot + (grouped ? first : uint64_t(ch) * plan_stride);
+            const uint64_t slot = peer_slot + first;
             PutTopk(p, slot, uint64_t(rank_base) + first, end - first);
         }
         // Flush descriptors only. All staging remains immutable through the final Quiet.
-        if (grouped && submit_topk) sender.FlushMetadata();
+        if (submit_topk) sender.FlushMetadata();
         submit_cycles += trace.Now() - started;
     }
 };
@@ -314,28 +315,43 @@ __aicore__ inline void DispatchPeerPayload(Sender& sender, DispatchPrefixCache& 
     }
 }
 
-// Only packed scales use contiguous channel ranges. Payload and TopK keep
-// their interleaved ownership, and every worker still publishes its marker.
+// Scale and TopK use the same contiguous worker ranges. Each worker still
+// publishes its own marker after both fields and its interleaved Payload.
 template <class Sender>
 __aicore__ inline void DispatchPeerScales(
     Sender& sender, DispatchPrefixCache& prefixes, const DispatchTilingData& td, uint32_t core,
     const __gm__ uint32_t* scales, __gm__ uint32_t* packed, const __gm__ int32_t* plan,
-    const __gm__ int32_t* channel_prefix, uint32_t plan_stride)
+    const __ubuf__ int32_t* channel_rows, __ubuf__ uint32_t* batch, uint32_t plan_stride)
 {
+    if (!sender.Count()) return;
     const uint32_t workers = td.udma_workers_per_peer;
-    const uint32_t worker = core % workers;
-    const uint32_t begin = td.num_channels * worker / workers;
-    const uint32_t end = td.num_channels * (worker + 1U) / workers;
-    if (td.packed_scale_ready && sender.Count()) {
+    const auto range = DispatchWorkerChannels(td.num_channels, workers, core);
+    const uint32_t begin = range.begin, end = range.end;
+    if (td.packed_scale_ready) {
         const uint32_t first = MetadataFirst(td.world_size, td.udma_peers_per_worker, td.block_dim,
             td.udma_peer_order, td.udma_ranks_per_group, workers);
         const uint64_t mask = PackedScaleProducerMask(sender, prefixes, td.num_channels, begin, end,
                                                        td.block_dim - first);
         if (mask) WaitPackedScaleReady(td, core, first, mask);
+    } else {
+        // Flush has retired all Payload index readers. Reuse the list window
+        // for two words per active peer, without growing live sender UB.
+        uint32_t count = 0;
+        for (uint32_t p = 0; p < sender.Count(); ++p) {
+            if (prefixes.First(p, begin) == prefixes.End(p, end - 1U)) continue;
+            batch[2U * count] = sender.Rank(p);
+            batch[2U * count + 1U] = p * prefixes.channel_stride;
+            ++count;
+        }
+        if (!count) return;
+        AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID5);
+        AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID5);
+        asc_vf_call<PackDispatchScaleBatchVf>(dim3(kDispatchScalePackThreads), scales, packed, plan,
+            channel_rows, batch, count, td.rank, td.num_channels, plan_stride, td.num_tokens, td.num_scales,
+            td.scale_token_stride, td.scale_hidden_stride, begin, end);
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
     }
-    // The host bounds a nonempty scale row by the staging capacity. SHMEM
-    // limits each UDMA PUT to 256 MiB, even though the SGE length is 32 bits.
-    constexpr uint32_t max_put_bytes = 256U * 1024U * 1024U;
     const uint32_t row_bytes = td.num_scales * td.scale_element_bytes;
     for (uint32_t p = 0; p < sender.Count(); ++p) {
         uint32_t first = prefixes.First(p, begin);
@@ -348,19 +364,11 @@ __aicore__ inline void DispatchPeerScales(
             trap();
             return;
         }
-        if (!td.packed_scale_ready) {
-            // No helper: gather exactly the rows this worker will submit.
-            const uint32_t task = peer * td.num_channels;
-            asc_vf_call<PackDispatchPeerScalesVf>(dim3(kDispatchScalePackThreads), scales, packed, plan, channel_prefix,
-                td.rank, td.num_channels, plan_stride, td.num_tokens, td.num_scales,
-                td.scale_token_stride, td.scale_hidden_stride, task + begin, task + end, 1U);
-            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
-            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
-        }
         const uint32_t base = prefixes.RankBase(peer);
         while (first < last) {
             const uint32_t remaining = last - first;
-            const uint32_t rows = uint64_t(remaining) * row_bytes <= max_put_bytes ? remaining : max_put_bytes / row_bytes;
+            const uint32_t rows = uint64_t(remaining) * row_bytes <= kDispatchMaxPutBytes ?
+                remaining : kDispatchMaxPutBytes / row_bytes;
             sender.PutPackedScales(p, first, rows, base);
             first += rows;
         }
@@ -390,14 +398,14 @@ __aicore__ inline void DispatchRemoteImpl(
         sender.Flush();
         DispatchPeerScales(sender, prefixes, td, core, reinterpret_cast<const __gm__ uint32_t*>(scales),
             reinterpret_cast<__gm__ uint32_t*>(td.packed_peer_scales), reinterpret_cast<const __gm__ int32_t*>(plan),
-            reinterpret_cast<const __gm__ int32_t*>(channel_prefix), plan_stride);
+            reinterpret_cast<const __ubuf__ int32_t*>(prefixes.channel_rows.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ uint32_t*>(lists.GetPhyAddr()), plan_stride);
         // Drain even for unweighted cached dispatch, which has no TopK stage.
         sender.FlushMetadata();
     }
     if (td.channel_metadata) {
-        // Start payload transfer before preparing metadata. Every peer/channel
-        // keeps its original sender owner; packing only touches private UB and
-        // that owner's immutable GM staging. No extra collective is required.
+        // Each worker packs and submits only its own dense prefix range.
+        // Neither worker depends on the other worker's Payload progress.
         sender.Flush();
         const uint64_t pack_started = trace.Now();
         SubmitDispatchChannelMetadata<decltype(sender), Trace> submit{

@@ -843,10 +843,6 @@ DispatchResult Dispatch(
             (*public_handle)[2] = notify_num_recv_tokens_per_expert.narrow(0, 0, num_local_experts);
         }
     }
-    LastDispatchMetadataOptions() = uint32_t(cached_weight_pack) | (tiling.metadata_direct_output << 1U) |
-                                    (uint32_t(omit_topk_output) << 2U) |
-                                    (uint32_t(fresh_channel_metadata && packed_in_shmem) << 3U) |
-                                    (uint32_t(packed_scales) << 4U);
     LastDispatchChannelMetadata() = channel_metadata;
     tiling.metadata_src_threads = metadata_src_256 ? 256U : 128U;
     tiling.metadata_src_lanes = metadata_src_256 && world_size <= 8 ? 32U : 16U;
@@ -975,6 +971,11 @@ DispatchResult Dispatch(
             tiling.packed_scale_ready = self + padding;
     }
 
+    LastDispatchMetadataOptions() = uint32_t(cached_weight_pack) | (tiling.metadata_direct_output << 1U) |
+                                    (uint32_t(omit_topk_output) << 2U) |
+                                    (uint32_t(fresh_channel_metadata && packed_in_shmem) << 3U) |
+                                    (uint32_t(packed_scales) << 4U) |
+                                    (uint32_t(tiling.packed_scale_ready != 0) << 5U);
     const char* host_poll = std::getenv("DEEPEP_CLOS_NOTIFY_HOST_POLL");
     if (!cached_mode && num_worst_tokens == 0 && !capturing && use_udma &&
         (!host_poll || std::strcmp(host_poll, "1") == 0)) {

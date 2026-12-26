@@ -662,7 +662,10 @@ def test_peer_scale_pack_preserves_bits_strides_and_empty_channels(tmp_path, clo
         pytest.skip("a C++17 compiler is required")
     root = Path(__file__).resolve().parents[2]
     source = (root / "csrc/direct/kernels/dispatch/dispatch_scale_pack.h").read_text()
-    kernel = cpp_functions(source, "GatherDispatchScaleRows", "CopyDispatchSelfScalesVf", "PackDispatchPeerScalesVf")
+    kernel = cpp_functions(
+        source, "GatherDispatchScaleRows", "CopyDispatchSelfScalesVf", "GatherDispatchScaleChannel",
+        "PackDispatchPeerScalesVf", "PackDispatchScaleBatchVf",
+    )
     harness = (
         r"""
 #include <cassert>
@@ -673,6 +676,7 @@ def test_peer_scale_pack_preserves_bits_strides_and_empty_channels(tmp_path, clo
 #define __simt_vf__
 #define __launch_bounds__(...)
 #define __gm__
+#define __ubuf__
 struct { uint32_t x; } threadIdx;
 constexpr uint32_t kDispatchScalePackThreads = 128;
 void asc_threadfence() {}
@@ -717,6 +721,20 @@ int main() {
                 prefix[p * channels + ch] = total;
             }
         }
+        // Reverse the remote ranks and pad the cached prefix stride.
+        std::vector<uint32_t> batch;
+        std::vector<int32_t> cached(world * (channels + 8), -1);
+        for (uint32_t p = world; p-- > 0;) {
+            if (p == rank) continue;
+            const uint32_t offset = (batch.size() / 2) * (channels + 8);
+            batch.insert(batch.end(), {p, offset});
+            for (uint32_t c = 0; c < channels; ++c) cached[offset + c] = prefix[p * channels + c];
+        }
+        auto pack_batch = [&](uint32_t first, uint32_t limit) {
+            for (threadIdx.x = 0; threadIdx.x < kDispatchScalePackThreads; ++threadIdx.x)
+                PackDispatchScaleBatchVf(input.data(), output.data(), plan.data(), cached.data(), batch.data(),
+                    batch.size() / 2, rank, channels, stride, tokens, scales, ts, ss, first, limit);
+        };
         // Reuse the same plan and outputs with different input bits. Exercise
         // both the helper partition and the peer/channel sender partition.
         for (bool sender_owned : {false, true}) {
@@ -732,8 +750,7 @@ int main() {
             for (uint32_t worker = 0; worker < producers; ++worker) {
                 if (sender_owned) {
                     const uint32_t begin = channels * worker / producers, end = channels * (worker + 1) / producers;
-                    for (uint32_t p = 0; p < world; ++p)
-                        if (p != rank) pack(p * channels + begin, p * channels + end, 1);
+                    pack_batch(begin, end);
                 } else {
                     pack(worker, world * channels, producers);
                 }

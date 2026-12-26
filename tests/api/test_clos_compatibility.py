@@ -1293,6 +1293,7 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
         prep = ['flush','compute','sync',('barrier',1),'sync','comm']
         for api, fresh_options, storage, dtype, version, expected in [
             ('v1', 8, 'shmem', 'bf16', 9, True), ('v2', 10, 'shmem', 'fp8', 9, True),
+            ('v1', 8, 'shmem', 'fp8', 9, True),
             ('v2', 2, 'tensor', 'fp8', 9, True),
             ('v1', 8, 'shmem', 'fp8', 8, True), ('v2', 10, 'shmem', 'fp8', 8, True),
             ('v2', 2, 'tensor', 'fp8', 8, True),
@@ -1305,9 +1306,11 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
             ('v2', 8, 'shmem', 'bf16', 4, None),
         ]:
             native.clos_sender_pipeline_version = version
-            native.dispatch_channel_metadata_version = 5 if version >= 7 else 4
+            native.dispatch_channel_metadata_version = 8 if version >= 9 else (5 if version >= 7 else 4)
             native.workers = 2 if dtype == 'fp8' and api == 'v2' else 1
             native.scale_options = 16 if version >= 8 and storage == 'shmem' else 0
+            if native.scale_options and version >= 9 and api == 'v1':
+                native.scale_options |= 32
             paths = {'dispatch': expected, 'cached-dispatch': expected, 'cached-dispatch-weighted': expected}
             if dtype == 'fp16':  # Cached already used whole channels before v7.
                 paths['cached-dispatch'] = paths['cached-dispatch-weighted'] = True
@@ -1331,8 +1334,15 @@ def test_v1_v2_bandwidth_rendezvous_precedes_every_profile_and_caller_sample():
                 if version >= 8 and dtype == 'fp8' and op in paths:
                     scale_workers = native.workers if native.scale_options else 0
                 assert samples[op]['packed_scale_workers'] == scale_workers
+                gather = ('helper' if api == 'v1' else 'sender_batch') if version >= 9 and scale_workers else None
+                assert samples[op]['scale_gather_path'] == gather
                 group = 8 if version >= 7 and native.workers == 1 else 1
+                if version >= 9 and native.workers == 2:
+                    group = 16  # Notify uses 32 channels even with eight Dispatch cores.
                 assert samples[op]['metadata_group_size'] == (group if metadata_options.get(op) is not None else None)
+                if metadata_options.get(op) is not None:
+                    limit = (256 << 20) if version >= 9 else (1 << 32) - 1
+                    assert samples[op]['metadata_rows_per_put'] == limit // (args.num_topk * (8 if sends_idx else 4))
             assert samples['dispatch']['metadata_pack_storage'] == storage
             assert samples['cached-dispatch-weighted']['metadata_pack_storage'] == 'shmem'
             assert samples['cached-dispatch']['metadata_pack_storage'] is None

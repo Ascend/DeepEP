@@ -156,6 +156,14 @@ def _decode(row, fields, version, rate, op, rank, core):
     return bool(values["whole_channel"]), metrics
 
 
+def _count_peer_puts(routes, rank, per_rank, max_rows):
+    rows = Counter()
+    for token in routes:
+        rows.update({expert // per_rank for expert in token if expert >= 0})
+    rows.pop(rank, None)
+    return sum((count + max_rows - 1) // max_rows for count in rows.values())
+
+
 def _expected_packed_scale_wqes(routes, rank, config, operators):
     """Count unique remote token rows per peer in each worker's consecutive channels."""
     workers = {op: operators[op].get("packed_scale_workers") for op in OPS}
@@ -174,11 +182,7 @@ def _expected_packed_scale_wqes(routes, rank, config, operators):
         for worker in range(n):
             begin = (worker * channels // n) * length
             end = ((worker + 1) * channels // n) * length
-            rows = Counter()
-            for token in routes[begin:end]:
-                rows.update({expert // per_rank for expert in token if expert >= 0})
-            rows.pop(rank, None)
-            counts[n] += sum((count + max_rows - 1) // max_rows for count in rows.values())
+            counts[n] += _count_peer_puts(routes[begin:end], rank, per_rank, max_rows)
     return {op: counts[n] for op, n in workers.items() if n is not None}
 
 
@@ -190,9 +194,6 @@ def _expected_metadata_wqes(routes, rank, config, operators):
         return {}
     channels = config["num_channels"]
     length = (len(routes) + channels - 1) // channels
-    # Very large spans may need several WQEs per field to fit a 32-bit byte count.
-    if length * max(g or 0 for g in groups.values()) * config["num_topk"] * 8 >= 1 << 32:
-        return {}
     per_rank = config["experts_per_rank"]
     peers = []
     for ch in range(channels):
@@ -204,8 +205,17 @@ def _expected_metadata_wqes(routes, rank, config, operators):
     for op, group in groups.items():
         if group is None or (config["dtype"] == "fp8" and operators[op].get("packed_scale_workers") is None):
             continue
+        max_rows = operators[op].get("metadata_rows_per_put")
+        if max_rows is None and length * group * config["num_topk"] * 8 >= 1 << 32:
+            continue  # Legacy reports lack field widths for exceptionally large groups.
+        if max_rows is not None and length * group > max_rows:
+            spans = sum(
+                _count_peer_puts(routes[i * length : (i + group) * length], rank, per_rank, max_rows)
+                for i in range(0, channels, group)
+            )
+        else:
+            spans = sum(len(set().union(*peers[i : i + group])) for i in range(0, channels, group))
         # Older Fresh launches and indexed routes also send one source list per nonempty channel.
-        spans = sum(len(set().union(*peers[i : i + group])) for i in range(0, channels, group))
         send_src = op == "dispatch" and operators[op].get("sends_src_idx", True)
         # Weighted Cached uses one field per group when the index is omitted.
         fields = 2 if op == "dispatch" or operators[op].get("sends_topk_idx", True) else 1
@@ -286,6 +296,8 @@ def summarize(case, records, rank_dir, *, routes=None):
         tile_tokens = tiles.pop() if len(tiles) == 1 else "mixed"
         workers = {record["operators"][op].get("packed_scale_workers") for record in records}
         scale_workers = workers.pop() if len(workers) == 1 else "mixed"
+        gathers = {record["operators"][op].get("scale_gather_path") for record in records}
+        gather_path = gathers.pop() if len(gathers) == 1 else "mixed"
         for key, data in metrics.items():
             n = len(data)
             if not n:
@@ -304,6 +316,7 @@ def summarize(case, records, rank_dir, *, routes=None):
                     metadata_group_size=records[0]["operators"][op].get("metadata_group_size"),
                     metadata_tile_tokens=tile_tokens,
                     packed_scale_workers=scale_workers,
+                    scale_gather_path=gather_path,
                     sends_src_idx=records[0]["operators"][op].get("sends_src_idx", op == "dispatch"),
                     sends_topk_idx=records[0]["operators"][op].get("sends_topk_idx", op != "cached-dispatch"),
                     metric=key,

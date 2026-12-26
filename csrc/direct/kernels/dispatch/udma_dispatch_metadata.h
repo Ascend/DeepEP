@@ -191,6 +191,55 @@ __aicore__ inline void InitializeDispatchTopk(
     AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
 }
 
+// The slot and output cursor carry across index windows. Specialize the row
+// loop for UB or GM indices without a per-row path selection.
+struct DispatchSelfPayload {
+    AscendC::LocalTensor<uint8_t> staging;
+    AscendC::GlobalTensor<uint8_t>& x;
+    AscendC::GlobalTensor<uint8_t>& scales;
+    AscendC::GlobalTensor<uint8_t>& output_x;
+    AscendC::GlobalTensor<uint8_t>& output_scales;
+    uint32_t x_bytes, scale_bytes, stride, slot_mask;
+    uint32_t row, slot = 0;
+
+    __aicore__ void CopyField(AscendC::GlobalTensor<uint8_t>& src, AscendC::GlobalTensor<uint8_t>& dst,
+                              uint32_t token, uint32_t bytes)
+    {
+        const auto event = slot == 0 ? EVENT_ID0 : EVENT_ID1;
+        auto buffer = staging[slot * stride];
+        AscendC::DataCopyExtParams copy{1, bytes, 0, 0, 0};
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(event);
+        AscendC::DataCopyPad(buffer, src[uint64_t(token) * bytes], copy,
+                             AscendC::DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(event);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(event);
+        AscendC::DataCopyPad(dst[uint64_t(row) * bytes], buffer, copy);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(event);
+        slot = (slot + 1U) & slot_mask;
+    }
+
+    template <class Indices>
+    __aicore__ void CopyRows(Indices indices, uint32_t count, uint32_t first, uint32_t rank, uint32_t core,
+                             uint32_t ch, uint32_t begin, uint32_t end)
+    {
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t token = indices.GetValue(i);
+#if DEEPEP_CLOS_DEBUG
+            if (token < begin || token >= end) {
+                DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=self_payload rank=%u core=%u channel=%u index=%u "
+                                "token=%d begin=%u end=%u\n",
+                                rank, core, ch, first + i, int32_t(token), begin, end);
+                trap();
+                return;
+            }
+#endif
+            CopyField(x, output_x, token, x_bytes);
+            if (scale_bytes) CopyField(scales, output_scales, token, scale_bytes);
+            ++row;
+        }
+    }
+};
+
 // A whole channel belongs to one helper or, in post-submit mode, one of
 // all participating AIVs. No collective belongs inside this helper.
 template <class Resource, class Trace>
@@ -224,7 +273,6 @@ __aicore__ inline void DispatchMetadata(
     scales_gm.SetGlobalBuffer(scales);
     output_x.SetGlobalBuffer(td.udma_output_control ? recv_x : workspace + td.x_buffer_offset);
     output_scales.SetGlobalBuffer(td.udma_output_control ? recv_scales : workspace + td.x_scales_buffer_offset);
-    AscendC::DataCopyPadExtParams<uint8_t> pad{false, 0, 0, 0};
 
     const uint32_t x_bytes = td.hidden * td.x_element_bytes;
     const uint32_t scale_bytes = td.num_scales * td.scale_element_bytes;
@@ -234,6 +282,10 @@ __aicore__ inline void DispatchMetadata(
     const uint32_t largest = x_bytes > scale_bytes ? x_bytes : scale_bytes;
     const uint32_t stride = (largest + 31U) / 32U * 32U;
     const uint32_t slot_mask = stride * 2U <= stage_bytes ? 1U : 0U;
+    // Reuse private UB after self TopK packing. Keep both aligned Payload
+    // slots intact, and preserve scalar reads for Token and very wide rows.
+    const uint32_t index_offset = (slot_mask + 1U) * stride;
+    const bool batch_indices = !td.udma_token_schedule && index_offset + kTileTokens * sizeof(int32_t) <= stage_bytes;
     const uint32_t experts_per_rank = td.num_experts / world;
     for (uint32_t ch = worker; ch < td.num_channels; ch += workers) {
         const uint64_t channel_begin = uint64_t(ch) * channel_tokens;
@@ -310,7 +362,7 @@ __aicore__ inline void DispatchMetadata(
         const uint32_t rank_base = td.rank ? ranks.GetValue((td.rank - 1) * world + td.rank) : 0;
         const uint32_t previous = ch ? channels.GetValue(td.rank * td.num_channels + ch - 1) : 0;
         const uint32_t last = channels.GetValue(td.rank * td.num_channels + ch);
-        uint32_t row = rank_base + previous;
+        const uint32_t row = rank_base + previous;
         const uint32_t count = last - previous;
 #if DEEPEP_CLOS_DEBUG
         const uint32_t capacity = td.udma_output_control ? td.num_output_tokens : td.num_max_tokens_per_rank;
@@ -327,7 +379,6 @@ __aicore__ inline void DispatchMetadata(
             return;
         }
 #endif
-        uint32_t slot = 0;
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
         if (td.channel_metadata)
@@ -342,41 +393,25 @@ __aicore__ inline void DispatchMetadata(
             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
             AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
         }
-        for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t token = plan_gm.GetValue(list_base + i);
-#if DEEPEP_CLOS_DEBUG
-            if (token < begin || token >= end) {
-                DEEPEP_TRAP_LOG("[CLOS_DISPATCH] stage=self_payload rank=%u core=%u channel=%u index=%u "
-                                "token=%d begin=%u end=%u\n",
-                                td.rank, core, ch, i, int32_t(token), begin, end);
-                trap();
-                return;
+        DispatchSelfPayload payload{staging_ub, x_gm, scales_gm, output_x, output_scales, x_bytes,
+            td.has_x_scales && !gather_self_scales ? scale_bytes : 0U, stride, slot_mask, row};
+        if (batch_indices && count) {
+            auto indices = resource.template GetBufferByByte<int32_t>(scratch_offset + index_offset);
+            for (uint32_t first = 0; first < count; first += kTileTokens) {
+                const uint32_t n = count - first < kTileTokens ? count - first : kTileTokens;
+                // Retire scalar reads before overwriting this window, then wait
+                // once for all n indices. Payload uses independent events 0/1.
+                AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
+                AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
+                AscendC::DataCopyPad(indices, plan_gm[list_base + first],
+                    AscendC::DataCopyExtParams{1, n * uint32_t(sizeof(int32_t)), 0, 0, 0},
+                    AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
+                payload.CopyRows(indices, n, first, td.rank, core, ch, begin, end);
             }
-#endif
-            const auto x_event = slot == 0 ? EVENT_ID0 : EVENT_ID1;
-            auto staging = staging_ub[slot * stride];
-            AscendC::DataCopyExtParams copy{1, x_bytes, 0, 0, 0};
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(x_event);
-            AscendC::DataCopyPad(staging, x_gm[uint64_t(token) * x_bytes], copy, pad);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(x_event);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(x_event);
-            AscendC::DataCopyPad(output_x[uint64_t(row) * x_bytes], staging, copy);
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(x_event);
-            slot = (slot + 1) & slot_mask;
-            if (td.has_x_scales && scale_bytes && !gather_self_scales) {
-                const auto event = slot == 0 ? EVENT_ID0 : EVENT_ID1;
-                staging = staging_ub[slot * stride];
-                AscendC::DataCopyExtParams scale_copy{1, scale_bytes, 0, 0, 0};
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(event);
-                AscendC::DataCopyPad(staging, scales_gm[uint64_t(token) * scale_bytes], scale_copy, pad);
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(event);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(event);
-                AscendC::DataCopyPad(
-                    output_scales[uint64_t(row) * scale_bytes], staging, scale_copy);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(event);
-                slot = (slot + 1) & slot_mask;
-            }
-            ++row;
+        } else if (count) {
+            payload.CopyRows(plan_gm[list_base], count, 0U, td.rank, core, ch, begin, end);
         }
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);

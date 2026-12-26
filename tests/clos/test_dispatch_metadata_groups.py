@@ -29,28 +29,31 @@ using namespace ascend_deepep::udma;
 using GM_ADDR = uint64_t;
 #define __aicore__ constexpr
 #define __gm__
+#define __ubuf__
 #define DEEPEP_TRAP_LOG(...) ((void)0)
 #define trap() throw "invalid scale prefix"
 #define EVENT_ID5 5
 constexpr unsigned kDispatchScalePackThreads = 128;
 constexpr unsigned dim3(unsigned n) { return n; }
-struct PackDispatchPeerScalesVf {};
+struct PackDispatchScaleBatchVf {};
 constexpr void WaitPackedScaleReady(const DispatchTilingData& td, uint32_t, uint32_t first, uint64_t mask) {
     if (!mask || first != 16 * td.udma_workers_per_peer || mask != td.packed_scale_ready)
         throw "unexpected scale producer set";
 }
 template<class VF>
 constexpr void asc_vf_call(unsigned threads, const uint32_t*, uint32_t* packed, const int32_t*, const int32_t*,
-                           unsigned, unsigned channels, unsigned, unsigned, unsigned, uint64_t, uint64_t,
-                           unsigned first, unsigned end, unsigned step) {
-    if (threads != 128 || step != 1 || first >= end) throw "invalid scale tasks";
-    const unsigned peer = first / channels;
-    if (packed[2 * peer]) throw "duplicate pack";
-    packed[2 * peer] = first;
-    packed[2 * peer + 1] = end;
+                           const uint32_t* batch, unsigned count, unsigned, unsigned channels, unsigned, unsigned,
+                           unsigned, uint64_t, uint64_t, unsigned first, unsigned end) {
+    if (threads != 128 || !count || first >= end || packed[0]++) throw "invalid scale batch";
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned peer = batch[2 * i];
+        if (packed[2 * peer] || batch[2 * i + 1] != (peer == 511 ? 0 : 64)) throw "wrong peer slot";
+        packed[2 * peer] = peer * channels + first;
+        packed[2 * peer + 1] = peer * channels + end;
+    }
 }
 namespace AscendC {
-enum class HardEvent { V_S };
+enum class HardEvent { S_V, V_S };
 template<HardEvent> constexpr void SetFlag(int) {}
 template<HardEvent> constexpr void WaitFlag(int) {}
 template<class T> struct LocalTensor {
@@ -120,11 +123,13 @@ constexpr bool check(unsigned channels, unsigned workers, bool cached, bool weig
     for (unsigned w = 0; w < workers; ++w) {
         Sender sender;
         SubmitDispatchChannelMetadata<Sender, Trace> post{sender, trace, t, plan, prefixes, workspace, stride};
-        for (unsigned c = w; c < channels; c += workers) {
+        const auto range = DispatchWorkerChannels(channels, workers, 3 * workers + w);
+        if (range.begin != w * (channels / workers) || range.end != (w + 1) * (channels / workers)) return false;
+        for (unsigned c = range.begin; c < range.end; ++c) {
             sender.n = sender.flushes = 0;
-            post(c, rows(0, c) + rows(1, c) != 0);
-            const bool boundary = c % 8 == 7 || c + 1 == channels;
-            if (sender.flushes != unsigned(workers == 1 && boundary)) return false;
+            post(c, rows(0, c) + rows(1, c) != 0, range);
+            const bool boundary = c + 1 == range.end || (workers == 1 && c % 8 == 7);
+            if (sender.flushes != unsigned(boundary)) return false;
             unsigned expected = 0;
             for (unsigned p = 0; p < 2; ++p) {
                 const unsigned peer = sender.Rank(p), base = bases[peer], slab = peer * channels * stride;
@@ -135,12 +140,12 @@ constexpr bool check(unsigned channels, unsigned workers, bool cached, bool weig
                     if (!sender.match(p, kOutputSrcWord, direct, src, 4, base + before,
                                       plan + (slab + c * stride) * 4, rows(p, c))) return false;
                 }
-                if (workers == 1 && !boundary) continue;
+                if (!boundary) continue;
                 unsigned count = 0;
-                for (unsigned i = workers == 1 ? c / 8 * 8 : c; i <= c; ++i) count += rows(p, i);
+                for (unsigned i = workers == 1 ? c / 8 * 8 : range.begin; i <= c; ++i) count += rows(p, i);
                 if (!count) continue;
                 const unsigned first = before + rows(p, c) - count;
-                const uint64_t pos = slab + (workers == 1 ? first : c * stride);
+                const uint64_t pos = slab + first;
                 expected += unsigned(!omit) + weights;
                 if (!omit && !sender.match(p, kOutputTopkWord, direct, idx, index_bytes, base + first,
                                           t.packed_channel_indices + pos * index_bytes, count)) return false;
@@ -165,6 +170,8 @@ static_assert(check(32, 2, true, true, true, true));
 static_assert(check(32, 1, false, true, true, false));
 static_assert(check(32, 1, true, true, false, false));
 static_assert(check(64, 1, false, true, false, false));
+static_assert(check(64, 2, false, true, false, false));
+static_assert(check(8, 2, true, true, true, true));
 static_assert(check(18, 2, false, true, true, false));
 static_assert(check(32, 2, true, true, false, false));
 
@@ -175,7 +182,7 @@ constexpr bool split_span() {
     t.num_topk = 128; t.metadata_direct_output = 1; t.has_topk_weights = 1;
     DispatchPrefixCache prefixes{};
     SubmitDispatchChannelMetadata<Sender, Trace> post{sender, trace, t, plan, prefixes, workspace, 8};
-    const unsigned width = 128 * sizeof(topk_idx_t), limit = UINT32_MAX / width;
+    const unsigned width = 128 * sizeof(topk_idx_t), limit = (256U << 20) / width;
     post.PutTopk(1, 9, 17, limit + 3);
     return sender.n == 4 && sender.writes[0].count == limit && sender.writes[1].count == limit &&
         sender.match(1, kOutputTopkWord, true, 0, width, 17 + limit, (9ULL + limit) * width, 3) &&
@@ -207,7 +214,9 @@ constexpr bool scale_ranges(unsigned channels, unsigned workers, bool helpers) {
                 if (rows(p, c)) expected_mask |= 1ULL << ((sender.Rank(p) * channels + c) % 26);
         if (PackedScaleProducerMask(sender, prefixes, channels, begin, end, 26) != expected_mask) return false;
         t.packed_scale_ready = helpers ? expected_mask : 0;
-        DispatchPeerScales(sender, prefixes, t, 3 * workers + lane, nullptr, packed, nullptr, nullptr, 8);
+        uint32_t batch[4]{};
+        DispatchPeerScales(sender, prefixes, t, 3 * workers + lane, nullptr, packed, nullptr, ends, batch, 8);
+        if (packed[0] != unsigned(!helpers && expected_mask != 0)) return false;
         unsigned n = 0;
         for (unsigned p = 0; p < 2; ++p) {
             const unsigned peer = sender.Rank(p);
@@ -225,6 +234,7 @@ constexpr bool scale_ranges(unsigned channels, unsigned workers, bool helpers) {
     }
     return true;
 }
+static_assert(scale_ranges(16, 2, false)); // empty second half for both peers
 static_assert(scale_ranges(32, 1, true) && scale_ranges(8, 1, false));
 static_assert(scale_ranges(18, 2, false) && scale_ranges(18, 2, true)); // empty second half for peer 1
 static_assert(scale_ranges(64, 2, true) && scale_ranges(32, 2, false));
@@ -258,7 +268,7 @@ constexpr bool large_scales() {
     ends[7] = limit + 3; ends[15] = limit;
     DispatchPrefixCache prefixes{{nullptr}, {ends}, 8, true};
     Sender sender;
-    DispatchPeerScales(sender, prefixes, t, 0, nullptr, nullptr, nullptr, nullptr, 8);
+    DispatchPeerScales(sender, prefixes, t, 0, nullptr, nullptr, nullptr, ends, nullptr, 8);
     return sender.n == 3 && sender.writes[0].count == limit && sender.writes[1].source == limit &&
            sender.writes[1].dst == limit && sender.writes[1].count == 3 && sender.writes[2].count == limit;
 }

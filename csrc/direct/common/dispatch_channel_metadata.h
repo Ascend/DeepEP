@@ -10,9 +10,21 @@
 #endif
 
 namespace ascend_deepep {
-// A single worker owns consecutive channels. Only remote TopK staging is dense
-// per peer. The source plan and the interleaved multi-worker path keep fixed slots.
+// Remote TopK and packed scales own contiguous ranges of the same peer prefix.
+// Payload keeps its original interleaved channel assignment.
 inline constexpr uint32_t kChannelMetadataGroupSize = 8;
+inline constexpr uint32_t kDispatchMaxPutBytes = 256U * 1024U * 1024U;
+
+struct DispatchChannelRange {
+    uint32_t begin, end;
+};
+
+ASCEND_DEEPEP_METADATA_TILE_FN DispatchChannelRange DispatchWorkerChannels(uint32_t channels, uint32_t workers,
+                                                                          uint32_t core)
+{
+    const uint32_t lane = core % workers;
+    return {channels * lane / workers, channels * (lane + 1U) / workers};
+}
 
 inline constexpr uint32_t kChannelMetadataMaxTopk = 128;
 

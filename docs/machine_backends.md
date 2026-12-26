@@ -353,7 +353,7 @@ FP8 的一个索引对应一行数据。启用 scale 打包时，先提交 `x`�
 单 worker 发送整个 peer，双 worker 各发前半或后半段逻辑 Channel。每个非空区间用一条 WQE，
 超过 256 MiB 时按完整行拆分。只有辅助核清零并发布各自的就绪信号。发送核从 UB 前缀中找出
 自己负责的非空 Channel，按 `(peer * num_channels + channel) % num_helpers` 计算辅助核编号，
-合并多个 peer 对同一辅助核的依赖。没有辅助核时，各发送核只打包自己负责的连续区间。
+合并多个 peer 对同一辅助核的依赖。没有辅助核时，每个发送核用一次 SIMT 调用收集所负责的全部非空 peer 区间。
 空区间跳过数据发送，保留原有的完成标记。未打包时，`x` 和 scale 各用一个 WQE。
 启用 scale 打包时，本卡也按通道使用 SIMT 收集 scale。行连续和列连续输入共用同一份路由计划，
 按输入 stride 读取，直接写入最终的 `recv_x_scales`。
@@ -432,7 +432,7 @@ Cached Dispatch、带权 Cached Dispatch 各采样 5 次。命令不变。正常
 V1/V2 的 Fresh 和带权 Cached Dispatch 在 peer UDMA 通道打包路径上，
 每个 peer 只有一个 worker 时，每 8 个连续 Channel 合并发送一次所需的 Top-K 字段。
 每个非空组的每个字段各用一条 WQE，尾组按实际行数发送，空组跳过。超出单条 WQE
-长度上限时分段。多 worker 按原分工逐通道发送。紧凑 Combine 的回传计划由 Notify 生成，
+256 MiB 上限时分段。双 worker 各自合并连续一半的 Notify 通道。紧凑 Combine 的回传计划由 Notify 生成，
 Fresh Dispatch 无需分配、发送或回拷 `recv_src_idx`。本卡打包和 SIMT 元数据路径也跳过该字段。
 Payload 和 Top-K 保持各自的通道分工。Scale 合并适用于 Fresh、无权 Cached 和带权 Cached。
 
@@ -442,7 +442,7 @@ Payload 和 Top-K 保持各自的通道分工。Scale 合并适用于 Fresh、�
 
 三份报告中的 `metadata_tile_tokens` 记录单次 Top-K 打包窗口的 Token 容量，按 8 行对齐。各 rank 不同时为 `mixed`，未打包或旧版未提供时留空。
 `measurement.json`、`summary.csv` 和 `dispatch_diagnostics.csv` 的 `metadata_group_size`
-表示 Top-K 合并的 Channel 数，单 worker 为 `8`，多 worker 或旧版逐通道路径为 `1`，
+表示 Top-K 合并的 Channel 数，单 worker 为 `8`，元数据版本 8 起双 worker 为 `num_channels // 2`。旧版逐通道路径为 `1`，
 未打包或旧报告未记录时留空。对 BF16/FP16 常规长度，报告按输入路由逐 rank 校验每次
 诊断采样的 `metadata_wqes`。令 `channels` 和 `groups` 分别为对所有远端 peer 求和的非空
 通道数和非空组数，紧凑布局下带权 Fresh 应为 `2 * groups`。发送流水版本 9 起，带权 Cached
@@ -456,9 +456,16 @@ Payload 和 Top-K 保持各自的通道分工。Scale 合并适用于 Fresh、�
 每个 token 的目标 rank 去重，排除本卡，按各 worker 的通道区间逐 rank 校验五次采样。
 旧版 FP8 结果保留原始计数，不推算缺失的 scale 指标。`metadata_flushes` 受队列切换和批次容量影响。
 
-Top-K 打包优先在 UB 中容纳整个 Channel，超出容量时沿用分块处理。跨 Channel 的发送分组保持不变。
+`measurement.json` 中的 `metadata_rows_per_put` 按实际发送的最宽字段计算。可能超过单条 PUT 上限时，
+脚本按组统计每个远端 peer 的去重行数，分别计算拆分后的 WQE 数量。
+Top-K 打包优先在 UB 中容纳整个 Channel，超出容量时分块收集，同一组仍合并发送。
+双 worker 的 Payload 继续交错发送。每个 worker 独立打包并提交自己半段的 Top-K，末通道为空时也会提交之前的有效行。
+`scale_gather_path` 记录 FP8 打包来源。`helper` 表示由辅助核收集，`sender_batch` 表示发送核将有数据的
+peer 合并到一次 SIMT 调用。未打包或旧版未提供时留空。`packed_scale_wqes` 只统计发送请求。
 FP8 Scale 在同一物理 SQ 内批量提交，切换 SQ、达到 32 条或完成 Scale 阶段时提交剩余请求。
-观察 `metadata_flushes` 可比较提交次数，`packed_scale_wqes` 仍按实际请求计数。
+观察 `metadata_flushes` 可比较提交次数。
+本卡 Payload 每次加载至多 256 个有效索引，复用行缓冲之后的空闲 UB。空间不足和 Token 调度保留逐行读取。
+`self_us` 覆盖本卡数据处理全过程，包含本卡索引加载。
 
 紧凑 Notify 只保留本地发送通道前缀，省去接收通道前缀的发布和收集。Reduce 从回传计划恢复本卡行偏移。
 EP 至少为 128 且路由 TopK 不超过 EP 的四分之一时，带权 Reduce 用 SIMT 并行筛选有效的 `send_head`，

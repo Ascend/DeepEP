@@ -27,6 +27,7 @@ inline unsigned& LastDispatchOverlapOptions()
     return options;
 }
 // Bits 0..3: cached weight packing in SHMEM, direct output, omitted TopK, fresh packing in SHMEM.
+// Bits 4 and 5 report packed peer scales and a dedicated scale helper group.
 inline unsigned& LastDispatchMetadataOptions()
 {
     static thread_local unsigned options = 0;

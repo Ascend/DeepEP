@@ -215,18 +215,19 @@ __aicore__ inline void PackRemoteChannelMetadata(Resource& resource, Sender& sen
     const auto cached = ExtendMetadataPlanCache(selected, sender.Count(), stride, budget);
     const auto tile = cached.input;
     const uint32_t slot_bytes = descriptor_bytes + tile.bytes;
-    for (uint32_t ch = core % td.udma_workers_per_peer; ch < td.num_channels; ch += td.udma_workers_per_peer) {
+    const auto range = DispatchWorkerChannels(td.num_channels, td.udma_workers_per_peer, core);
+    for (uint32_t ch = range.begin; ch < range.end; ++ch) {
         uint32_t totals[Capacity]{}, consumed[Capacity]{}, packed_first[Capacity], total = 0;
         for (uint32_t p = 0; p < sender.Count(); ++p) {
             const uint32_t previous = ch ? prefixes.GetValue(p * prefix_stride + ch - 1U) : 0;
             // Reuse the UB prefix. Only the packed destination changes, never the plan read offset.
-            packed_first[p] = td.udma_workers_per_peer == 1U ? previous : ch * stride;
+            packed_first[p] = previous;
             totals[p] = prefixes.GetValue(p * prefix_stride + ch) - previous;
             total += totals[p];
         }
         if (!total) {
             // A completely empty channel may close a group containing earlier rows.
-            post_channel(ch, false);
+            post_channel(ch, false, range);
             continue;
         }
         const uint32_t begin = ch * length < td.num_tokens ? ch * length : td.num_tokens;
@@ -295,7 +296,7 @@ __aicore__ inline void PackRemoteChannelMetadata(Resource& resource, Sender& sen
         }
         // Retire each channel's stores before submitting any group that includes it.
         // All packed rows stay immutable through the final Quiet.
-        post_channel(ch, true);
+        post_channel(ch, true, range);
     }
 }
 
