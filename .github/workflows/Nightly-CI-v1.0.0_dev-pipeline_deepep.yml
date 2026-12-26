@@ -2,17 +2,19 @@ name: DeepEP Nightly CI
 run-name: 'DeepEP Nightly CI ${{ github.ref_name }}'
 
 on:
-  schedule:
-    # 06:05 Asia/Shanghai is 22:05 UTC on the previous day.
-    - cron: '5 22 * * *'
   workflow_dispatch:
     inputs:
       daily_cann:
-        description: Use the CANN 9.3.0 x86_64 daily toolkit and Ascend 950 ops instead of the image SDK
+        description: >-
+          Use the CANN 9.3.0 daily build and upload to OBS on success. Leave unchecked for the image SDK and GitHub only.
+          勾选使用 CANN 9.3.0 日包，测试通过后上传到 OBS（需配置密钥）。不勾选使用镜像内的 CANN，仅归档到 GitHub。
         type: boolean
         default: false
       retry_run_id:
-        description: Retry OBS only, skipping A5. Enter the original Nightly run ID or ID/attempt (default attempt 1)
+        description: >-
+          Leave blank to build and test. To retry an OBS upload only, enter the original run ID or ID/attempt.
+          正常构建请留空。仅补传 OBS 时，填原任务链接中 /runs/ 后的数字，如 12345（第 1 次）或 12345/2（第 2 次）。
+          补传会忽略上方选项，跳过构建和测试。
         type: string
 
 permissions:
@@ -32,7 +34,6 @@ env:
 
 jobs:
   prepare:
-    if: github.event_name != 'schedule' || github.repository == 'Ascend/DeepEP'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -82,7 +83,7 @@ jobs:
       - name: Build and install wheel, then run device checks
         env:
           DEEPEP_CI_NIGHTLY_BUILD: ${{ steps.nightly.outputs.result }}
-          DEEPEP_CI_DAILY_CANN: ${{ github.event_name == 'schedule' || inputs.daily_cann }}
+          DEEPEP_CI_DAILY_CANN: ${{ inputs.daily_cann }}
         run: bash trusted-ci/ci/run_a5_container.sh
       - name: Count only attempts that produced a wheel
         id: diagnostic
@@ -162,9 +163,7 @@ jobs:
           compression-level: 0
       - name: Prepare optional OBS uploads
         id: obs
-        if: >-
-          github.repository == 'Ascend/DeepEP' &&
-          (github.event_name == 'schedule' || inputs.daily_cann || inputs.retry_run_id)
+        if: github.repository == 'Ascend/DeepEP' && (inputs.daily_cann || inputs.retry_run_id)
         env:
           RETRY_RUN_ID: ${{ inputs.retry_run_id }}
           STAGING_AK: ${{ secrets.CI_ARTIFACTS_STAGING_AK != '' }}

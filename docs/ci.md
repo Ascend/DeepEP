@@ -70,13 +70,13 @@ EP2 直接使用逻辑号 `2,3`。
 
 作业使用 `~/deepep-ci/runner.env` 中的配置。如果文件不存在，工作流会在容器内生成以下默认配置。
 
-- 使用镜像内的 `python3`、Torch 和 torch_npu。PR 默认检查和未勾选 `daily_cann` 的手动 Nightly
+- 使用镜像内的 `python3`、Torch 和 torch_npu。PR 默认检查和未启用 `daily_cann` 的 Nightly
   加载镜像内的 `/usr/local/Ascend/ascend-toolkit/set_env.sh`（CANN 9.2.0）。
 - 从 PyPI 安装仓库指定版本的构建和测试依赖。如果镜像没有 Ninja，作业会在临时目录安装 Ninja 1.13.0，
   供 CMake 构建图测试检查设备库输出。
 - 使用端口 19090 和 19091，锁文件放在本次作业的临时构建目录下。
 
-定时 Nightly 和勾选 `daily_cann` 的手动 Nightly 会在读取默认或自定义配置后，
+启用 `daily_cann` 的 Nightly 会在读取默认或自定义配置后，
 加载本次临时安装的 CANN 日包，并检查 SDK、OPP 和 Bisheng 是否都位于本次安装目录内。
 
 作业在容器的 `/tmp` 下构建 SHMEM SDK、安装 wheel 并执行验证。
@@ -170,14 +170,18 @@ Nightly 和正式版构建另需 `actions: read` 查询当天的构建序号。�
 
 ### DeepEP Nightly CI
 
-`Ascend/DeepEP` 每天北京时间 **06:05**（前一天 22:05 UTC）定时触发默认分支的 `default` 冒烟。
-GitHub Actions 和 NPU runner 排队可能导致实际开始时间推迟。具有写权限的协作者也可在
-**Actions → DeepEP Nightly CI → Run workflow** 选择默认分支手动运行。
-定时和手动任务共用串行队列，最多可排队 100 次，队列未满时新任务不会替换正在等待的日冒烟。
-两种入口都在 `linux-amd64-a5-4` 上验证 Mesh+PCIe、Global Clos 和 MegaMoE。
+Nightly 仅通过 `workflow_dispatch` 触发，GitHub 不设置定时任务。触发账号需要仓库写权限。
+
+- 外部调度调用 `Nightly-CI-v1.0.0_dev-pipeline_deepep.yml` 时，使用
+  `{"ref":"main","inputs":{"daily_cann":true}}` 运行 CANN 日包冒烟。配置好密钥后，冒烟通过的 wheel 会上传到 OBS。
+- 手动运行时，在 **Actions → DeepEP Nightly CI → Run workflow** 选择默认分支。
+  勾选 `daily_cann` 使用日包。省略该参数或设为 `false` 时使用镜像内的 CANN，产物只归档到 GitHub。
+
+外部触发和手动运行共用串行队列，最多可排队 100 次。GitHub Actions 和 NPU runner 排队可能推迟实际开始时间。
+两种入口都在 `linux-amd64-a5-4` 上运行 `default` 冒烟，验证 Mesh+PCIe、Global Clos 和 MegaMoE。
 Nightly 不运行 `auto`，结果不写入 PR 状态。
 
-定时任务从 [CANN 9.3.0 日包目录](https://ascend-cann-open.obs.cn-north-4.myhuaweicloud.com/?prefix=version_combo_snapshot/9.3.0/latest/run/x86_64-linux/)
+启用 `daily_cann` 时，从 [CANN 9.3.0 日包目录](https://ascend-cann-open.obs.cn-north-4.myhuaweicloud.com/?prefix=version_combo_snapshot/9.3.0/latest/run/x86_64-linux/)
 选择同版本的 x86_64 Toolkit 和 950 Ops，依次安装到本次容器的独立目录。
 安装器会检查上级目录权限。root 在 `/opt` 下安装，非 root 在用户主目录下安装，`/tmp` 下的构建工作区保持 `0700`。
 只跟随 `9.3.0/latest` 更新。若该目录当天尚未更新，本次使用的仍是该目录上一次发布的包。
@@ -186,7 +190,6 @@ Nightly 不运行 `auto`，结果不写入 PR 状态。
 查询目录和下载每个包各最多尝试 3 次。遇到临时网络错误或文件下载不完整时，依次等待 5 秒、10 秒再试。
 重试下载时沿用原 ETag，从头下载当前包，已安装的包不会重复安装。
 缺包、版本不一致、下载中对象发生变化或加载了其他路径的 SDK 时，本次运行会失败。
-手动运行默认使用镜像内的 CANN，勾选 `daily_cann` 可复现定时运行的流程。
 
 在本次运行的 **Summary → Artifacts** 下载产物。
 
@@ -215,11 +218,11 @@ Nightly 从仓库的 `VERSION` 读取基础版本 `X.Y.Z`，将开发版本改�
 | 12 月 24 日第 3 次 | `ascend_deepep-0.1.0.dev20261224-2-cp312-cp312-linux_x86_64.whl` |
 | 12 月 25 日第 1 次 | `ascend_deepep-0.1.0.dev20261225-cp312-cp312-linux_x86_64.whl` |
 
-定时、手动和重新构建共用串行队列。诊断包名中的 `N` 记录当天第几次构建。
+所有 Nightly 构建和重跑共用串行队列。诊断包名中的 `N` 记录当天第几次构建。
 每天从 1 开始，后续构建从默认分支当天的 Nightly 诊断包中读取最大序号并加一。读取归档列表失败时构建会停止。
 构建跨过午夜时，文件名沿用本次开始构建时确定的日期和序号。重试上传同一份 wheel 时文件名不变。
 只有生成 wheel 并上传诊断包后才占用序号。若在生成 wheel 前失败，诊断包名末尾为 `no-wheel`。
-手动使用镜像 CANN 或生成 wheel 后设备检查失败时，包只留在 GitHub，OBS 上的序号可能不连续。
+使用镜像 CANN 或生成 wheel 后设备检查失败时，包只留在 GitHub，OBS 上的序号可能不连续。
 
 > **请保留当天的 Nightly 诊断包。** 构建序号只从诊断包名中读取，单独保留 wheel 归档无法恢复序号。
 > 例如，当天已连续构建并发布两次，若删除第二次的诊断包，第三次构建只能查到第一次的记录，仍会使用构建标签 `-1`。
@@ -235,10 +238,10 @@ python -m pip install --force-reinstall --no-deps ./ascend_deepep-*.whl
 
 #### 将通过冒烟的日包发布到 OBS
 
-定时运行和手动勾选 `daily_cann` 的运行会先完成 GitHub 归档，再把通过冒烟的同一份 wheel
+启用 `daily_cann` 且配置好 OBS 密钥后，Nightly 会先完成 GitHub 归档，再把通过冒烟的同一份 wheel
 按原文件名依次写入构建桶和发布桶的 `nightly/ascend-deepep/` 目录。
 发布脚本直接使用 wheel 文件名，不再创建日期子目录或更新 `latest/`，也不移动、删除历史文件。
-手动使用镜像内 CANN、在 fork 中运行，或重跑已落后于默认分支的提交时，只保留 GitHub 归档。
+使用镜像内 CANN、在 fork 中运行，或重跑已落后于默认分支的提交时，只保留 GitHub 归档。
 
 向平台申请两对专用访问密钥，安装命令为 `pip install ascend-deepep`。
 两个桶都只需对应目录的 `obs:object:PutObject` 权限。
@@ -269,7 +272,7 @@ python -m pip install --force-reinstall --no-deps ./ascend_deepep-*.whl
 第 2 次尝试填 `51587039539/2`。自动去除编号首尾的空白。只输入空白或在编号中间加空格会报错。
 补传时忽略 `daily_cann`，留空 `retry_run_id` 则正常构建。
 
-仅接受默认分支上 A5 成功的 Nightly 任务。OBS 上传失败、取消或超时可补传。
+仅接受默认分支上 A5 成功的 Nightly 任务，包括此前由 GitHub 定时触发的运行。OBS 上传失败、取消或超时可补传。
 如果 OBS 准备阶段失败、取消或超时，导致上传步骤被跳过，也可补传，例如安装 OBS SDK 失败。
 这种情况下，若原任务是第 2 次或之后的尝试，原提交仍须是默认分支的最新提交。
 正常跳过 OBS 发布的任务不能补传。请在原诊断包的 7 天保留期内操作。
@@ -379,8 +382,20 @@ Dispatch 测试沿用默认的 1 GiB 大页配置，请为专用 runner 预留�
 
 ## 状态和产物
 
-指向默认分支的非草稿 PR 就绪、新建、更新、重开或修改时，元数据 workflow 使用默认分支的状态脚本，
-仅为当前 head SHA 补写 `default` 的六个分项和 `DeepEP / A5 HT` 中缺少的 pending 状态。
+新建、重开、编辑 PR、推送新提交或结束草稿时，GitHub 会请求运行 `DeepEP CI Contract`。
+`DeepEP NPU pending` 收到这次 PR 的运行请求后，用默认分支的脚本核对来源仓库、分支和提交号。
+只有 PR 仍开放、已结束草稿且目标为默认分支时，才为该提交补齐 `default` 的六个分项和
+`DeepEP / A5 HT` 中缺少的状态。已有状态保持不变。此步骤不执行 PR 代码，也不占用 NPU。
+
+检查面板中的 `pending` 有两种含义。
+
+| 提示 | 当前进度 |
+| --- | --- |
+| `Awaiting a collaborator to run /run-npu-ci` | 等待有写权限的协作者评论 `/run-npu-ci`。 |
+| `Single-host NPU checks queued` | 已接受测试请求，点击检查链接可查看排队或执行进度。 |
+
+例如，提交 A 测试期间推送了提交 B，A 的结果只写回 A。请在 B 的检查面板确认等待提示，再次评论 `/run-npu-ci`。
+如果 PR 存在合并冲突，GitHub 可能不会触发 CI Contract，解决冲突并推送后再检查。
 手动触发 `auto` 时只写入三个 Auto 分项和 `DeepEP / Auto HT`，不会覆盖默认检查的结果。
 
 | 模式 | PR 检查名 | 内容 |
@@ -397,6 +412,14 @@ Dispatch 测试沿用默认的 1 GiB 大页配置，请为专用 runner 预留�
 同一 PR 的 `default` 和 `auto` 使用独立并发组。共享宿主机资源的任务通过机器锁串行执行。
 需要重跑时，有写权限的成员可重新评论相应命令。只有管理员可以在 Actions 选择 **Re-run all jobs** 重跑 PR 检查。
 单独重跑汇总步骤无法复用上一个 attempt 的归档。
+
+在 PR 的 **Conversation** 页查看每次 NPU CI 的结果。发布汇总状态后，`finalize` 会新增一条评论，
+列出测试提交、模式和本次运行的日志链接。报告通过身份校验后，可查看 EP 规模、各分项通过数和首个失败阶段。
+例如，MegaMoE 失败时可在评论中看到 `megamoe`。如果前面的用例超时导致 MegaMoE 没有运行，它会显示为“未验证”。
+重跑会保留原评论。提交更新后，请核对评论中的提交号，以最新提交的检查状态为准。
+
+仅 PR 的 `finalize` 使用 `pull-requests: write` 发送评论。未通过触发或准备检查的请求没有结果评论。
+评论发送失败时，Actions 会记录警告，已发布的检查状态不受影响。
 
 prepare 复核请求者的权限并固定 head/base/CI SHA，设备 job 检出精确 head 并验证它包含该 base。
 finalize 在 GitHub-hosted runner 上使用可信脚本，以下条件都满足时才将所选模式的汇总检查标为成功。

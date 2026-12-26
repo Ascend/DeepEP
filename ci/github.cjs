@@ -170,7 +170,17 @@ async function validateArtifacts(root, report) {
 }
 
 async function markPending({ github, context }) {
-  const pr = context.payload.pull_request;
+  const { workflow_run: run, repository } = context.payload;
+  const source = run.head_repository;
+  if (!source || !run.head_branch) return;
+
+  // Fork runs can have an empty pull_requests array. Resolve the live PR before writing to its head.
+  const { data: pulls } = await github.rest.pulls.list({
+    ...context.repo, state: 'open', base: repository.default_branch, head: `${source.owner.login}:${run.head_branch}`,
+  });
+  const pr = pulls.find(p => !p.draft && p.head.repo?.id === source.id && p.head.sha === run.head_sha);
+  if (!pr) return;
+
   const { data } = await github.rest.repos.getCombinedStatusForRef({
     ...context.repo, ref: pr.head.sha, per_page: 100,
   });
@@ -252,6 +262,7 @@ function requireDefaultSuite(env) {
 }
 
 async function prepareDaily({ github, context, env }) {
+  if (context.eventName !== 'workflow_dispatch') throw new Error('Nightly requires workflow_dispatch');
   requireDefaultSuite(env);
   await requireDefaultWorkflow({ github, context, env });
 }
@@ -262,6 +273,7 @@ async function nightlyRetry({ github, context, core, env }) {
   const [, id, attempt = '1'] = match;
   const source = { ...context.repo, run_id: id, attempt_number: attempt };
   const { data: run } = await github.rest.actions.getWorkflowRunAttempt(source);
+  // Allow OBS retries for older scheduled runs while their artifacts are available.
   if (env.GITHUB_REPOSITORY !== 'Ascend/DeepEP' || run.head_repository?.id !== context.payload.repository.id ||
       run.head_branch !== context.payload.repository.default_branch || run.status !== 'completed' ||
       !['schedule', 'workflow_dispatch'].includes(run.event) ||
@@ -297,11 +309,8 @@ async function nightlyRetry({ github, context, core, env }) {
 }
 
 async function requireDefaultWorkflow({ github, context, env }) {
-  // Scheduled runs have no manual requester. Keep the access check for manual runs and reruns.
-  if (context.eventName !== 'schedule' || env.GITHUB_RUN_ATTEMPT !== '1') {
-    const actor = env.CI_TRIGGERING_ACTOR || context.actor;
-    await requireTriggerAccess(github, context.repo, actor, 'write');
-  }
+  const actor = env.CI_TRIGGERING_ACTOR || context.actor;
+  await requireTriggerAccess(github, context.repo, actor, 'write');
   const { data: repo } = await github.rest.repos.get(context.repo);
   if (context.ref !== `refs/heads/${repo.default_branch}`) throw new Error('Run the workflow on the default branch');
   if (!/^[0-9a-f]{40}$/.test(context.sha) || context.sha !== env.CI_TRUSTED_SHA) {
@@ -359,12 +368,16 @@ function stageResults(mode, report, verified, invalid) {
     if (success) description = `${count}/${required.length} stages passed`;
     else if (failed) description = invalid.get(failed) || `Failed at ${failed}`;
     else if (report) description = `${count}/${required.length} stages verified`;
-    return { context: name, state: success ? 'success' : 'failure', description: description.slice(0, 140) };
+    return {
+      context: name, state: success ? 'success' : 'failure', description: description.slice(0, 140),
+      count, total: required.length, failed, invalid: invalid.has(failed),
+    };
   });
 }
 
 async function summarizeRun({ core, env, title, checkRevision }) {
   let state = 'failure';
+  let selectionFailed = false;
   let description;
   let report;
   const verified = new Set();
@@ -405,6 +418,7 @@ async function summarizeRun({ core, env, title, checkRevision }) {
       if (failed.length) throw new Error(`NPU failed at ${failed.join(', ')}`);
       if (report.device_selection_failed === true && verified.has('package') && report.world === 2 &&
           report.mode !== 'auto') {
+        selectionFailed = true;
         throw new Error('NPU selection failed: need two OK or WARNING devices in one CPU locality');
       }
       throw new Error('NPU job did not succeed');
@@ -423,28 +437,71 @@ async function summarizeRun({ core, env, title, checkRevision }) {
     ['Check', 'Result', 'Details'],
     ...stages.map(result => [result.context, result.state, result.description]),
   ]).write();
-  return { state, description, stages };
+  return { state, description, stages, world: report?.world, selectionFailed };
+}
+
+function resultComment(context, env, { state, stages, world, selectionFailed }, stale) {
+  const sha = env.CI_HEAD_SHA;
+  const attempt = env.GITHUB_RUN_ATTEMPT;
+  const commit = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/commit/${sha}`;
+  let title = state === 'success' ? '✅ 通过' : '❌ 未通过';
+  if (stale) title = '⚠️ 已过期';
+  else if (env.CI_A5_RESULT === 'cancelled') title = '⚠️ 已取消';
+  const lines = [
+    `### NPU CI ${title} · \`${env.CI_MODE}\`${world ? ` · EP${world}` : ''}`,
+    `测试提交 [\`${sha.slice(0, 12)}\`](${commit}) · [运行日志 · 第 ${attempt} 次尝试](${runUrl(context)}/attempts/${attempt})`,
+    '',
+  ];
+  if (stale) return lines.concat('PR 或目标分支已变化，本次结果不适用于最新版本。').join('\n');
+  if (env.CI_DOWNLOAD_RESULT !== 'success') return lines.concat('NPU 报告下载失败，请查看运行日志。').join('\n');
+  if (!world) return lines.concat('未取得可验证的 NPU 报告，请查看运行日志。').join('\n');
+  if (selectionFailed) lines.push('选卡失败，未找到符合要求的两张 NPU。', '');
+  else if (state === 'failure' && env.CI_A5_RESULT !== 'cancelled' && !stages.some(stage => stage.failed)) {
+    lines.push('设备任务或报告校验未通过，请查看运行日志。', '');
+  }
+
+  // Use trusted stage names only. Report errors may contain arbitrary PR-controlled text.
+  lines.push('| 检查项 | 已通过 | 结果 |', '| --- | ---: | --- |');
+  for (const stage of stages) {
+    let outcome = stage.state === 'success' ? '✅ 通过' : '⚪ 未验证';
+    if (stage.failed) outcome = `❌ ${stage.invalid ? '报告校验失败' : '失败'} \`${stage.failed}\``;
+    lines.push(`| ${stage.context} | ${stage.count}/${stage.total} | ${outcome} |`);
+  }
+  return lines.join('\n');
 }
 
 async function finalize({ github, context, core, env }) {
   const { pull_number, mode } = request(env);
-  const { state, description, stages } = await summarizeRun({
+  let stale = false;
+  const result = await summarizeRun({
     core, env, title: 'DeepEP single-host NPU CI',
     checkRevision: async () => {
       const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number });
       if (pr.state !== 'open' || pr.draft || pr.head.sha !== env.CI_HEAD_SHA || pr.base.ref !== env.CI_BASE_REF) {
+        stale = true;
         throw new Error('PR changed during CI; run again after updating the PR');
       }
       const { data: base } = await github.rest.repos.getBranch({ ...context.repo, branch: env.CI_BASE_REF });
-      if (base.commit.sha !== env.CI_BASE_SHA) throw new Error('Base changed during CI; update the PR and run again');
+      if (base.commit.sha !== env.CI_BASE_SHA) {
+        stale = true;
+        throw new Error('Base changed during CI; update the PR and run again');
+      }
     },
   });
+  const { state, description, stages } = result;
   const { gate } = checksFor(mode);
   // Publish the aggregate after all diagnostics are recorded.
   for (const status of [...stages, { context: gate, state, description: description.slice(0, 140) }]) {
     await github.rest.repos.createCommitStatus({
-      ...context.repo, sha: env.CI_HEAD_SHA, ...status, target_url: runUrl(context),
+      ...context.repo, sha: env.CI_HEAD_SHA, target_url: runUrl(context),
+      context: status.context, state: status.state, description: status.description,
     });
+  }
+  try {
+    const body = resultComment(context, env, result, stale);
+    await github.rest.issues.createComment({ ...context.repo, issue_number: pull_number, body });
+  } catch (error) {
+    core.warning(`Could not post NPU CI comment on PR #${pull_number}${error.status ? ` (HTTP ${error.status})` : ''}`);
   }
 }
 
