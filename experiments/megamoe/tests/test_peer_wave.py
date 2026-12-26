@@ -9,9 +9,10 @@ from api_test_support import quantized_backend as quantized_backend
 from deep_ep_experimental.megamoe import api, backend, ll_weights
 
 
-def test_reject_native_wheel_without_a4_postweight_sizing(monkeypatch):
+@pytest.mark.parametrize("protocol", [15, 16])
+def test_reject_incompatible_w4_native_protocol(monkeypatch, protocol):
     monkeypatch.setattr(api, "require_native", lambda _: SimpleNamespace(create_megamoe_runtime=True))
-    monkeypatch.setitem(sys.modules, api.__package__ + "._C", SimpleNamespace(api_protocol=15))
+    monkeypatch.setitem(sys.modules, api.__package__ + "._C", SimpleNamespace(api_protocol=protocol))
     with pytest.raises(RuntimeError, match="versions differ"):
         api._extension.__wrapped__()
 
@@ -142,6 +143,20 @@ def test_large_a4_prepares_mte_with_requested_protocol(backend, pre, variable):
         assert "ll_channels" not in buf._plan.plan_kwargs
     finally:
         buf.destroy()
+
+
+def test_ll_rejects_peer_using_separate_count_before_registration(backend, monkeypatch):
+    monkeypatch.setattr(backend.ext, "ll_device_supported", lambda: True, raising=False)
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "auto")
+
+    def gather(rows, value, **kwargs):
+        error, config = value
+        assert not error and config[-1] == "ll_head_11"
+        rows[:] = [value, (None, config[:-1])]
+
+    backend.dist.all_gather_object = gather
+    with pytest.raises(ValueError, match="configuration: ranks disagree"):
+        api.SymmBuffer(backend.dist.ProcessGroup(), 4, 128, 2, 1024, 256, ranks_per_node=2)
 
 
 def test_dedicated_queue_required(peer, monkeypatch):
@@ -496,6 +511,29 @@ def test_mixed_w4_prepare_once(backend, mixed, capacity, remote, bound, pre):
         owner.destroy()
 
 
+def test_mixed_ll_ragged_w4_can_change_local_bs_after_owner_prepare(backend, mixed):
+    owner = mixed(317)
+    for view in (owner.a4w4, owner.a8w4):
+        view._use_ll, view._ll_channels = True, 1
+
+    def gather(out, value, **kwargs):
+        out[:] = [value, (None, 65, False) if len(value) == 3 else value]
+
+    backend.dist.all_gather_object = gather
+    try:
+        owner.prepare(32)
+        for view in (owner.a4w4, owner.a8w4):
+            assert view._plan.plan_kwargs["protocol_bs"] == 317
+            view._prepare(257)
+            assert view._plan.bs == 257 and view._plan.plan_kwargs["all_equal"] is False
+            view._prepare(32, capturing=True)
+            assert view._graph_plans[id(view._plan)] is view._plan
+        with pytest.raises(ValueError, match="equal BS"):
+            owner.a8w8._prepare(32)
+    finally:
+        owner.destroy()
+
+
 def test_mixed_equal_ragged_equal_and_failed_prepare(backend, mixed):
     owner = mixed()
     peer = 32
@@ -645,6 +683,21 @@ def test_mixed_modes_must_agree_before_partition(backend, mixed):
     backend.dist.all_gather_object = disagree
     with pytest.raises(ValueError, match="mixed modes: ranks disagree"):
         mixed(modes=("a8w4",))
+
+
+def test_ll_local_size_change_does_not_relax_fallback_or_legacy(backend):
+    b = backend.buffer
+    b._use_ll, b._ll_channels, b._fallback_bytes = True, 1, 2 << 20
+    b.variable_token_counts = True
+    b.prepare(8)
+    b._prepare(13)
+    assert b._plan.plan_kwargs["protocol_bs"] == 17
+    with pytest.raises(ValueError, match="Local BS changed"):
+        b._prepare(13, fallback=True)
+    with pytest.raises(ValueError, match="Local BS changed|equal BS"):
+        b._prepare(13, fallback=True, legacy=True)
+    b._prepare(8, fallback=True)
+    assert b._plan.plan_kwargs["protocol_bs"] == 8 and b._plan.plan_kwargs["all_equal"]
 
 
 def test_ll_and_wave_use_independent_protocol_state(backend):

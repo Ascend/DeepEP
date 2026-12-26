@@ -26,7 +26,7 @@ struct Window {
     static constexpr uint32_t Records = Directory + 2 * CountPage;
     static constexpr uint32_t RecordPage = RoutePitch * MaxExperts;
     static constexpr uint32_t Input = 24 << 20;
-    // One 64-bit ticket per (source, expert) for a short launch. Keep both
+    // One 64-bit head per (source, expert) for every launch. Keep both
     // generations in the gap after the panel counters, outside the row lists.
     static constexpr uint32_t HeadPage = MaxExperts * sizeof(uint64_t);
     static constexpr uint32_t Heads = Input - 2 * HeadPage;

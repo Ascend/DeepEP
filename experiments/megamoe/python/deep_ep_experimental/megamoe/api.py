@@ -46,7 +46,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 16:
+    if getattr(extension, "api_protocol", None) != 17:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     if getattr(extension, "jit_enabled", False):
         import os
@@ -127,6 +127,8 @@ class SymmBuffer:
     Set variable_token_counts=False to force the fixed-count protocol. If omitted,
     optimized W4 plans accept different local batch sizes at every capacity.
     The selected MTE or LL protocol handles actual rows without padding.
+    After LL warmup, fill the first B input and routing rows and pass y[:B]
+    to forward. Variable W4 LL calls need no prepare when B changes locally.
     Ordinary MTE supports capacities up to 65536 for both W4 modes, subject
     to symmetric window and workspace limits. Above 1024, both modes default
     to routing weights applied after GMM2.
@@ -157,9 +159,11 @@ class SymmBuffer:
 
         Only selected views are allocated. The other attributes are None.
         Weighting and variable counts apply to W4 only. W4 counts may vary by default
-        at every capacity. Call owner.prepare(local_bs) on every rank when
-        any count changes. A8W8 requires an equal-size prepare. Submit modes
-        in the same order on all ranks and destroy the owner when finished.
+        at every capacity. Warmed variable W4 LL views accept new local sizes
+        directly. Use owner.prepare(local_bs) collectively for Wave size changes
+        or to re-enable A8W8 after an unequal prepare. A8W8 requires equal BS.
+        Submit modes in the same order on all ranks and destroy the owner
+        when finished.
         """
         from .mixed_ll import MixedLL
 
@@ -219,8 +223,8 @@ class SymmBuffer:
         # an old weight layout. All ranks must agree on fallback permission.
         self._allow_legacy = route_weight_before_quant is not True and variable_token_counts is not True
         error = None
-        # Only the most recent successful collective defines a live protocol.
-        # Cached plans for older local sizes must never select the wire format.
+        # Keep negotiated sizes for Wave, legacy layouts and mixed A8W8.
+        # Variable LL uses the shared capacity even after an explicit prepare.
         self._prepared_protocol = None
         try:
             integer("num_experts", num_experts, 1, 2048 if bf16 else 16384)
@@ -374,6 +378,10 @@ class SymmBuffer:
             use_ll,
             urma_clos,
         )
+        if use_ll:
+            # Reject older peers before registration. They would wait for a
+            # separate count or interpret a head using the old 7-bit count.
+            config += ("ll_head_11",)
         if self._ll_view:
             config += ("mixed_ll",)
         collective_check(group, "configuration", error, config)
@@ -798,7 +806,11 @@ class SymmBuffer:
             prepared = self._prepared_protocol
         if self._ll_view and prepared is not None and not prepared.all_equal and self.mma_type == "fp8xfp8":
             raise ValueError("Mixed A8W8 requires equal BS. Call owner.prepare on all ranks with the same BS")
-        if self._ll_view and self.variable_token_counts and (prepared is None or prepared.all_equal):
+        if self.uses_ll and self.variable_token_counts and not fallback and not legacy:
+            # A peer can change its local BS even if this rank reuses a cached
+            # plan. Size every LL receiver for the common registration bound.
+            protocol = (self.num_max_tokens_per_rank, False)
+        elif self._ll_view and self.variable_token_counts and (prepared is None or prepared.all_equal):
             # Equal-size mixed sessions can cycle prewarmed sizes.
             protocol = (bs, True)
         elif prepared is not None and call_backend == "mte":
@@ -946,12 +958,10 @@ class SymmBuffer:
             self._graph_plans[id(self._plan)] = self._plan
 
     def _prepare_gather(self, error, bs: int, reuse_ll: bool) -> tuple[int, bool, bool]:
-        """Report prepare failures and negotiate one protocol bound in one collective.
+        """Collect errors, Wave sizing and LL reuse consent in one explicit prepare.
 
-        prepare() is already collective and off the hot path, so ragged calls can
-        pick the protocol from the real token counts instead of the shared
-        capacity. Equal calls negotiate back the local BS and keep the fast
-        paths; forwards without a prepare() keep the capacity-based fallback.
+        Negotiated counts also guard equal-size-only layouts. The LL receiver
+        always uses registration capacity when variable counts are enabled.
         """
         # An invalid local BS must still participate in the collective.
         payload = (error, 0 if error else int(bs), reuse_ll is True and self._agreed_ll is True)
@@ -974,8 +984,7 @@ class SymmBuffer:
         maximum, equal, keep_ll = self._prepare_gather(error, bs, reuse_ll)
         bound = maximum
         if not equal:
-            # A power-of-two receive bound preserves the LL (64) and
-            # Wave (256) cutoffs. The actual token rows are untouched.
+            # Round the Wave receive bound without padding actual token rows.
             bound = min(self.num_max_tokens_per_rank, 1 << (maximum - 1).bit_length())
         return _PreparedProtocol(bs, bound, equal, maximum), keep_ll
 
@@ -989,11 +998,13 @@ class SymmBuffer:
             self._agreed_ll = None
 
     def prepare(self, bs: int, *, reuse_ll: bool = False) -> SymmBuffer:
-        """Prepare collectively before timing and whenever any rank changes BS.
+        """Collectively prewarm a plan or reset the agreed input/weight layout.
 
-        Variable W4 callers may opt into reuse_ll when only sizes or routing
-        values change. Keep the same input storage, weight layout and epilogue.
-        Without any prepare calls the shared capacity is used on every rank.
+        A warmed variable W4 LL forward takes the local BS from the output.
+        Skip this method for size changes alone. If called explicitly, all
+        ranks must participate. Set reuse_ll to keep an existing LL agreement
+        with unchanged input storage, weight layout and epilogue. Wave plans
+        with negotiated sizes still require a new prepare when sizes change.
         """
         error = None
         with self._lock:
@@ -1103,7 +1114,10 @@ class SymmBuffer:
     @property
     def flash_schedule(self):
         schedule = dict(getattr(self._plan, "flash_schedule", {}))
-        if self._prepared_protocol is not None and schedule and self._plan_key[1] == "mte":
+        if schedule.get("uses_ll"):
+            # No current cross-rank maximum is known on a local size change.
+            schedule["local_bs"] = self._plan_bs
+        elif self._prepared_protocol is not None and schedule and self._plan_key[1] == "mte":
             schedule["max_bs"] = self._plan_bs if self._prepared_protocol.all_equal else self._prepared_protocol.max_bs
         return schedule
 

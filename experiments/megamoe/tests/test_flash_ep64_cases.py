@@ -88,7 +88,9 @@ def test_reject_nonstandard_numerics(checkout, override):
 def write_perf(directory, precision, bs):
     # The slowest rank changes between rounds. Only the second half is in the compact report.
     rounds = [[i + 1 if rank == i else 0.5 for i in range(30)] for rank in range(64)]
-    schedule = dict(routed_bits=4 if precision == "a4w4" else 8, protocol_bs=bs, uses_ll=1)
+    schedule = dict(
+        routed_bits=4 if precision == "a4w4" else 8, protocol_bs=1024, local_bs=bs, variable_token_counts=1, uses_ll=1
+    )
     name = "mega_moe_panel_kernel"
     for rank, row in enumerate(rounds):
         dest = directory / f"rank_{rank}/bs_{bs}"
@@ -126,6 +128,8 @@ def write_perf(directory, precision, bs):
     [
         "bits",
         "protocol",
+        "local_bs",
+        "fixed_counts",
         "uses_ll",
         "names",
         "rank_count",
@@ -150,7 +154,11 @@ def test_perf_rejects_inconsistent_evidence(tmp_path, fault):
     if fault == "bits":
         data["schedule"]["routed_bits"] = 8
     elif fault == "protocol":
-        data["schedule"]["protocol_bs"] = 1024
+        data["schedule"]["protocol_bs"] = 32
+    elif fault == "local_bs":
+        data["schedule"]["local_bs"] = 1024
+    elif fault == "fixed_counts":
+        data["schedule"]["variable_token_counts"] = 0
     elif fault == "uses_ll":
         data["schedule"]["uses_ll"] = 0
     elif fault == "names":
@@ -173,6 +181,12 @@ def test_perf_rejects_inconsistent_evidence(tmp_path, fault):
         data[0]["name"] = "mega_moe_optimized_kernel"
     elif fault == "missing_sample":
         data.pop()
+    if fault in ("protocol", "local_bs", "fixed_counts"):
+        # The two files agree. Only checking the actual schedule can catch this.
+        resource_path = folder / "resources.json"
+        resources = json.loads(resource_path.read_text())
+        resources["schedule"] = data["schedule"]
+        resource_path.write_text(json.dumps(resources))
     path.write_text(json.dumps(data))
     with pytest.raises(ValueError):
         suite.read_case(tmp_path, "perf", dict(bs=32, precision="a4w4", backend="mte_optimized"))

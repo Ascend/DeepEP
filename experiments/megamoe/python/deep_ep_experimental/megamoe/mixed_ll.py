@@ -108,8 +108,10 @@ class MixedLL:
         return self._runtime.native.capacity
 
     def prepare(self, bs, *, reuse_ll=False):
-        """Agree one W4 protocol and publish the new plans together on success.
+        """Collectively prewarm the selected views and publish their plans together.
 
+        Warmed variable W4 LL views take the new local BS directly from y.
+        An unequal prepare disables A8W8 until an equal prepare succeeds.
         Set reuse_ll only when all LL views keep their input storage, weight
         layout and epilogue. Every rank must have warmed up these views.
         """

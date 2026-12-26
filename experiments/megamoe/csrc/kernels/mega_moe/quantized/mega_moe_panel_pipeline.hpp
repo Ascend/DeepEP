@@ -150,7 +150,7 @@ struct Consumer {
     }
 };
 
-template <bool Trace, bool Preweight, bool SingleOwner, bool Variable>
+template <bool Trace, bool Preweight, bool Variable>
 __aicore__ inline void service(const Flow& f, Clock<Trace>& clock)
 {
     if constexpr (!Packed) arrive<PIPE_MTE3>(1, 0);
@@ -159,7 +159,7 @@ __aicore__ inline void service(const Flow& f, Clock<Trace>& clock)
     arrive<PIPE_S>(1, 2);
     arrive<PIPE_S>(1, 3);
     initDelta(f);
-    Puller<SingleOwner> pull{};
+    Puller pull{};
     Sender send{};
     Consumer consumer{};
     pull.init(f);
@@ -247,7 +247,7 @@ __aicore__ inline void run(const Args& a)
             reduce<Trace, Preweight, Variable>(f, clock, 0, encoded);
             take<PIPE_S>(0, 7);
         } else {
-            service<Trace, Preweight, SingleOwner, Variable>(f, clock);
+            service<Trace, Preweight, Variable>(f, clock);
         }
         retire(f, sub);
         clock.stop(Lifetime);
