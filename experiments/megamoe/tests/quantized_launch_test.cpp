@@ -60,11 +60,11 @@ constexpr uint64_t ffts = 0x100000002ULL;
 
 }  // namespace
 
-extern "C" void mega_moe_kernel_do(
-    uint32_t blocks, uint32_t ub, void* stream, bool w4, uint8_t* context, uint8_t* x, uint8_t* xs, uint8_t* ids,
-    uint8_t* weights, uint8_t* w1, uint8_t* w2, uint8_t* s1, uint8_t* s2, uint8_t* sw1, uint8_t* sw2,
-    uint8_t* ss1, uint8_t* ss2, uint8_t* y, uint8_t* counts, uint8_t* workspace, uint8_t* timer,
-    const uint8_t* tiling, uint64_t addr, bool fp8)
+extern "C" void mega_moe_kernel_do(uint32_t blocks, uint32_t ub, void* stream, bool w4, uint8_t* context, uint8_t* x,
+                                   uint8_t* xs, uint8_t* ids, uint8_t* weights, uint8_t* w1, uint8_t* w2, uint8_t* s1,
+                                   uint8_t* s2, uint8_t* sw1, uint8_t* sw2, uint8_t* ss1, uint8_t* ss2, uint8_t* y,
+                                   uint8_t* counts, uint8_t* workspace, uint8_t* timer, const uint8_t* tiling,
+                                   uint64_t addr, bool fp8)
 {
     assert(blocks == 32 && ub == 256 * 1024 && stream == data && w4 && addr == ffts);
     call.pointers = {context, x, xs, ids, weights, w1, w2, s1, s2, sw1, sw2, ss1, ss2, y, counts, workspace, timer};
@@ -73,11 +73,12 @@ extern "C" void mega_moe_kernel_do(
     call.fp8 = fp8;
 }
 
-extern "C" void mega_moe_optimized_kernel_do(
-    uint32_t blocks, uint32_t ub, void* stream, bool w4, uint8_t* context, uint8_t* x, uint8_t* xs, uint8_t* ids,
-    uint8_t* weights, uint8_t* w1, uint8_t* w2, uint8_t* s1, uint8_t* s2, uint8_t* sw1, uint8_t* sw2,
-    uint8_t* ss1, uint8_t* ss2, uint8_t* y, uint8_t* counts, uint8_t* workspace, uint8_t* timer,
-    const uint8_t* tiling, uint64_t addr, bool replay, uint8_t* packed, uint8_t* packed_sf)
+extern "C" void mega_moe_optimized_kernel_do(uint32_t blocks, uint32_t ub, void* stream, bool w4, uint8_t* context,
+                                             uint8_t* x, uint8_t* xs, uint8_t* ids, uint8_t* weights, uint8_t* w1,
+                                             uint8_t* w2, uint8_t* s1, uint8_t* s2, uint8_t* sw1, uint8_t* sw2,
+                                             uint8_t* ss1, uint8_t* ss2, uint8_t* y, uint8_t* counts,
+                                             uint8_t* workspace, uint8_t* timer, const uint8_t* tiling, uint64_t addr,
+                                             bool replay, uint8_t* packed, uint8_t* packed_sf)
 {
     assert(blocks == 32 && ub == 256 * 1024 && stream == data && w4 && addr == ffts);
     call.pointers = {context, x, xs, ids, weights, w1, w2, s1, s2, sw1, sw2, ss1, ss2, y, counts, workspace, timer};
@@ -90,9 +91,22 @@ extern "C" void mega_moe_optimized_kernel_do(
 
 int main()
 {
-    QuantizedInputs in{32, 256 * 1024, data, true, data, data + 1, data + 2, data + 3, data + 4,
-                       {data + 5, data + 6, data + 7, data + 8}, {data + 9, data + 10, data + 11, data + 12},
-                       data + 13, data + 14, data + 15, data + 16, ffts};
+    QuantizedInputs in{32,
+                       256 * 1024,
+                       data,
+                       true,
+                       data,
+                       data + 1,
+                       data + 2,
+                       data + 3,
+                       data + 4,
+                       {data + 5, data + 6, data + 7, data + 8},
+                       {data + 9, data + 10, data + 11, data + 12},
+                       data + 13,
+                       data + 14,
+                       data + 15,
+                       data + 16,
+                       ffts};
 
     MegaMoeTilingData legacy{};
     legacy.sharedExpertNum = 1;

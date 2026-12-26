@@ -120,8 +120,8 @@ public:
     static constexpr uint32_t L0C_TILE_SIZE = L1_TILE_M * L1_TILE_N * sizeof(ElementAccumulator);
 
     static_assert(L1_TILE_M == 256 && L1_TILE_N == 256 && L1_TILE_K == 256 && L1A_STAGES == Buffers::AStages &&
-                      L1B_STAGES == Buffers::BStages && L1_SCALE_FACTOR_K == (Paired ? 8U : 16U) && SizeOfBits<ElementA>::value == 8 &&
-                      SizeOfBits<ElementB>::value == 8 && !HAS_BIAS,
+                      L1B_STAGES == Buffers::BStages && L1_SCALE_FACTOR_K == (Paired ? 8U : 16U) &&
+                      SizeOfBits<ElementA>::value == 8 && SizeOfBits<ElementB>::value == 8 && !HAS_BIAS,
                   "A8W4 dispatch policy must match the selected L1 buffer layout");
 
     // Check L0C_STAGES
@@ -193,8 +193,8 @@ public:
         uint32_t l1Offset = l1BufAddrStart;
         for (uint32_t i = 0; i < L1B_STAGES; i++) {
             // Assign L1/L0A/L0B space for each stages
-            l1BTensorList[i] = resource.l1Buf.template GetBufferByByte<ElementB>(l1BufAddrStart + Buffers::BBase +
-                                                                                 i * BStride);
+            l1BTensorList[i] =
+                resource.l1Buf.template GetBufferByByte<ElementB>(l1BufAddrStart + Buffers::BBase + i * BStride);
             l1Offset += L1B_TILE_SIZE;
             // Assign event ID for each stages
             l1BEventList[i] = i + L1A_STAGES;
@@ -447,14 +447,15 @@ public:
                 }
 
                 // A窗口随M切换K512/K256，均不超过独立64KiB槽。
-                auto tensorL1A =
-                    tla::MakeTensor(l1ATensorList[l1AListId],
-                                    tla::MakeLayout<ElementA, LayoutTagL1A>(mL1Actual, RoundUp<MX_BASEK_FACTOR>(aActual)),
-                                    Arch::PositionL1{});
+                auto tensorL1A = tla::MakeTensor(
+                    l1ATensorList[l1AListId],
+                    tla::MakeLayout<ElementA, LayoutTagL1A>(mL1Actual, RoundUp<MX_BASEK_FACTOR>(aActual)),
+                    Arch::PositionL1{});
                 // 首窗显式加载；后续A窗已在上一窗提交，不能重复消耗同一empty credit。
                 if (kL1Idx == 0U) {
                     AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId]);
-                    auto tensorTileA = GetTile(tensorA, tla::MakeCoord(0, aStart), tla::MakeShape(mBlockActual, aActual));
+                    auto tensorTileA =
+                        GetTile(tensorA, tla::MakeCoord(0, aStart), tla::MakeShape(mBlockActual, aActual));
                     copyGmToL1A(tensorL1A, tensorTileA);
                     InitZeroInL1A(tensorL1A, tla::MakeShape(mL1Actual, aActual));
                 }
@@ -516,7 +517,8 @@ public:
                         l1ATensorList[nextASlot],
                         tla::MakeLayout<ElementA, LayoutTagL1A>(mL1Actual, RoundUp<MX_BASEK_FACTOR>(nextAActual)),
                         Arch::PositionL1{});
-                    auto nextTile = GetTile(tensorA, tla::MakeCoord(0, nextK), tla::MakeShape(mBlockActual, nextAActual));
+                    auto nextTile =
+                        GetTile(tensorA, tla::MakeCoord(0, nextK), tla::MakeShape(mBlockActual, nextAActual));
                     AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[nextASlot]);
                     copyGmToL1A(nextA, nextTile);
                     InitZeroInL1A(nextA, tla::MakeShape(mL1Actual, nextAActual));
@@ -527,8 +529,8 @@ public:
                                 kL1Actual, kOffset - aStart, l0kOffset, kL1Idx == 0U, kL1Idx + 1U == kL1Loop, emitHalf);
                 } else {
                     auto tensorL1B =
-                        tla::MakeTensor(l1BTensorList[l1BListId], tla::MakeLayout<ElementB, LayoutTagL1B>(kb, nL1Actual),
-                                        Arch::PositionL1{});
+                        tla::MakeTensor(l1BTensorList[l1BListId],
+                                        tla::MakeLayout<ElementB, LayoutTagL1B>(kb, nL1Actual), Arch::PositionL1{});
                     for (uint32_t kL0Idx = 0; kL0Idx < kL0Loop; kL0Idx++) {
                         uint32_t kL0Actual = (kL0Idx < kL0Loop - 1) ? L0_TILE_K : (kL1Actual - kL0Idx * L0_TILE_K);
 
@@ -540,8 +542,9 @@ public:
                         auto tensorL0A = tla::MakeTensor(l0ATensorList[l0AListId], layoutAInL0, Arch::PositionL0A{});
 
                         // Locate the current tile of matrix A on L1
-                        auto tensorTileL1A = GetTile(tensorL1A, tla::MakeCoord(0, kOffset - aStart + kL0Idx * L0_TILE_K),
-                                                     tla::MakeShape(mL1Actual, kL0Actual));
+                        auto tensorTileL1A =
+                            GetTile(tensorL1A, tla::MakeCoord(0, kOffset - aStart + kL0Idx * L0_TILE_K),
+                                    tla::MakeShape(mL1Actual, kL0Actual));
 
                         // Locate the current tile of matrix mxScaleA on L1
                         auto tensorTileL1MxScaleA = GetTile(
@@ -558,8 +561,8 @@ public:
                         auto tensorL0B = tla::MakeTensor(l0BTensorList[l0BListId], layoutBInL0, Arch::PositionL0B{});
 
                         // Locate the current tile of matrix mxScaleB on L1
-                        auto tensorTileL1B =
-                            GetTile(tensorL1B, tla::MakeCoord(kL0Idx * L0_TILE_K, 0), tla::MakeShape(kL0Actual, nL1Actual));
+                        auto tensorTileL1B = GetTile(tensorL1B, tla::MakeCoord(kL0Idx * L0_TILE_K, 0),
+                                                     tla::MakeShape(kL0Actual, nL1Actual));
 
                         // Locate the current tile of matrix mxScaleB on L1
                         auto tensorTileL1MxScaleB = GetTile(
@@ -579,7 +582,8 @@ public:
                                 AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(L0A_STAGES + L0B_STAGES);
                                 auto l1Bias = l1BiasTensor.template ReinterpretCast<ElementBias>();
                                 auto tensorL1Bias = tla::MakeTensor(l1Bias, L1BIAS_LAYOUT, Arch::PositionL1{});
-                                auto tensorTileL1Bias = GetTile(tensorL1Bias, tla::MakeCoord(0), tla::MakeShape(nL1Actual));
+                                auto tensorTileL1Bias =
+                                    GetTile(tensorL1Bias, tla::MakeCoord(0), tla::MakeShape(nL1Actual));
                                 // Load bias to l0 biastable
                                 copyL1ToBT(tensorL0Bias, tensorTileL1Bias);
                                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(L1A_STAGES + L1B_STAGES);
@@ -605,7 +609,8 @@ public:
                                          initC, unitFlag);
                                 AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(L0A_STAGES + L0B_STAGES);
                             } else {
-                                tileMmad(tensorL0C, tensorL0A, tensorL0B, mL1Actual, nL1Actual, kL0Actual, initC, unitFlag);
+                                tileMmad(tensorL0C, tensorL0A, tensorL0B, mL1Actual, nL1Actual, kL0Actual, initC,
+                                         unitFlag);
                             }
                         } else {
                             tileMmad(tensorL0C, tensorL0A, tensorL0B, mL1Actual, nL1Actual, kL0Actual, initC, unitFlag);
@@ -676,19 +681,21 @@ public:
                 }
 
                 // Compact runtime shape uses the enlarged A slot without padding M to 256.
-                auto tensorL1A =
-                    tla::MakeTensor(l1ATensorList[l1AListId],
-                                    tla::MakeLayout<ElementA, LayoutTagL1A>(mL1Actual, RoundUp<MX_BASEK_FACTOR>(aActual)),
-                                    Arch::PositionL1{});
+                auto tensorL1A = tla::MakeTensor(
+                    l1ATensorList[l1AListId],
+                    tla::MakeLayout<ElementA, LayoutTagL1A>(mL1Actual, RoundUp<MX_BASEK_FACTOR>(aActual)),
+                    Arch::PositionL1{});
                 if (kOffset == aStart) {
                     AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId]);
-                    auto tensorTileA = GetTile(tensorA, tla::MakeCoord(0, aStart), tla::MakeShape(mBlockActual, aActual));
+                    auto tensorTileA =
+                        GetTile(tensorA, tla::MakeCoord(0, aStart), tla::MakeShape(mBlockActual, aActual));
                     copyGmToL1A(tensorL1A, tensorTileA);
                     InitZeroInL1A(tensorL1A, tla::MakeShape(mL1Actual, aActual));
                 }
 
-                auto tensorL1B = tla::MakeTensor(
-                    l1BTensorList[l1BListId], tla::MakeLayout<ElementB, LayoutTagL1B>(kb, nL1Actual), Arch::PositionL1{});
+                auto tensorL1B =
+                    tla::MakeTensor(l1BTensorList[l1BListId], tla::MakeLayout<ElementB, LayoutTagL1B>(kb, nL1Actual),
+                                    Arch::PositionL1{});
                 // Only an incomplete 64-K MX group needs MTE2 padding after AIV0's store.
                 // Aligned blocks wait on MTE1, leaving MTE2 free to prefetch A/scales.
                 if (kL1Actual % MX_BASEK_FACTOR != 0U) {
@@ -724,9 +731,9 @@ public:
                                                  tla::MakeShape(mL1Actual, kL0Actual));
 
                     // Locate the current tile of matrix mxScaleA on L1
-                    auto tensorTileL1MxScaleA =
-                        GetTile(tensorL1MxScaleA, tla::MakeCoord(0, (l0kOffset + kL0Idx * L0_TILE_K) / MX_SCALE_GROUP_NUM),
-                                tla::MakeShape(mL1Actual, CeilDiv<MX_SCALE_GROUP_NUM>(kL0Actual)));
+                    auto tensorTileL1MxScaleA = GetTile(
+                        tensorL1MxScaleA, tla::MakeCoord(0, (l0kOffset + kL0Idx * L0_TILE_K) / MX_SCALE_GROUP_NUM),
+                        tla::MakeShape(mL1Actual, CeilDiv<MX_SCALE_GROUP_NUM>(kL0Actual)));
 
                     AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
 
@@ -742,9 +749,9 @@ public:
                         GetTile(tensorL1B, tla::MakeCoord(kL0Idx * L0_TILE_K, 0), tla::MakeShape(kL0Actual, nL1Actual));
 
                     // Locate the current tile of matrix mxScaleB on L1
-                    auto tensorTileL1MxScaleB =
-                        GetTile(tensorL1MxScaleB, tla::MakeCoord((l0kOffset + kL0Idx * L0_TILE_K) / MX_SCALE_GROUP_NUM, 0),
-                                tla::MakeShape(CeilDiv<MX_SCALE_GROUP_NUM>(kL0Actual), nL1Actual));
+                    auto tensorTileL1MxScaleB = GetTile(
+                        tensorL1MxScaleB, tla::MakeCoord((l0kOffset + kL0Idx * L0_TILE_K) / MX_SCALE_GROUP_NUM, 0),
+                        tla::MakeShape(CeilDiv<MX_SCALE_GROUP_NUM>(kL0Actual), nL1Actual));
 
                     // Wait for mmad finished
                     // The shared A/B slot was acquired before loading A.
@@ -781,8 +788,8 @@ public:
                     }
                     if constexpr (HAS_BIAS && !std::is_same_v<TensorBias, EmptyClass>) {
                         if (initC) {
-                            tileMmad(tensorL0C, tensorL0A, tensorL0B, tensorL0Bias, mL1Actual, nL1Actual, kL0Actual, initC,
-                                     unitFlag);
+                            tileMmad(tensorL0C, tensorL0A, tensorL0B, tensorL0Bias, mL1Actual, nL1Actual, kL0Actual,
+                                     initC, unitFlag);
                             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(L0A_STAGES + L0B_STAGES);
                         } else {
                             tileMmad(tensorL0C, tensorL0A, tensorL0B, mL1Actual, nL1Actual, kL0Actual, initC, unitFlag);
@@ -1000,8 +1007,7 @@ protected:
 
 template <class Policy, class L1, class L0, class A, class B, class C, class Bias, class Copy, bool Packed = true,
           class TileMmad = Gemm::Tile::TileMmadTla<typename Policy::ArchTag, A, typename Copy::LayoutTagL1A>>
-using MegaMoeOptimizedBlockMmadA8W4 =
-    MegaMoeBlockMmadA8W4<Policy, L1, L0, A, B, C, Bias, Copy, Packed, TileMmad, true>;
+using MegaMoeOptimizedBlockMmadA8W4 = MegaMoeBlockMmadA8W4<Policy, L1, L0, A, B, C, Bias, Copy, Packed, TileMmad, true>;
 
 #endif  // (defined(CATLASS_ARCH) && CATLASS_ARCH == 3510)
 

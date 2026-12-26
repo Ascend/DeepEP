@@ -10,8 +10,8 @@
 #if defined(DEEPEP_MEGAMOE_OPTIMIZED_WAVE)
 namespace MegaMoeOptimizedImpl {
 using MegaMoeImpl::CompactExpertRoutes;
-using MegaMoeImpl::SplitRouteExperts;
 using MegaMoeImpl::RelayCompactRoutesVF;
+using MegaMoeImpl::SplitRouteExperts;
 #else
 namespace MegaMoeImpl {
 #endif

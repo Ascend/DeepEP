@@ -61,20 +61,20 @@ struct OptimizedLaunch {
 
 inline void LaunchQuantized(const QuantizedInputs& in, const LegacyLaunch& launch)
 {
-    mega_moe_kernel_do(in.block_dim, in.ub_bytes, in.stream, in.is_a8w4, in.context, in.x, in.x_scales,
-                       in.topk_ids, in.topk_weights, in.routed.w1, in.routed.w2, in.routed.s1, in.routed.s2,
-                       in.shared.w1, in.shared.w2, in.shared.s1, in.shared.s2, in.y, in.expert_tokens, in.workspace,
-                       in.timer, reinterpret_cast<const uint8_t*>(&launch.tiling), in.ffts,
+    mega_moe_kernel_do(in.block_dim, in.ub_bytes, in.stream, in.is_a8w4, in.context, in.x, in.x_scales, in.topk_ids,
+                       in.topk_weights, in.routed.w1, in.routed.w2, in.routed.s1, in.routed.s2, in.shared.w1,
+                       in.shared.w2, in.shared.s1, in.shared.s2, in.y, in.expert_tokens, in.workspace, in.timer,
+                       reinterpret_cast<const uint8_t*>(&launch.tiling), in.ffts,
                        launch.shared_weight == SharedWeightType::FP8);
 }
 
 inline void LaunchQuantized(const QuantizedInputs& in, const OptimizedLaunch& launch)
 {
-    mega_moe_optimized_kernel_do(
-        in.block_dim, in.ub_bytes, in.stream, in.is_a8w4, in.context, in.x, in.x_scales, in.topk_ids, in.topk_weights,
-        in.routed.w1, in.routed.w2, in.routed.s1, in.routed.s2, in.shared.w1, in.shared.w2, in.shared.s1, in.shared.s2,
-        in.y, in.expert_tokens, in.workspace, in.timer, reinterpret_cast<const uint8_t*>(&launch.tiling), in.ffts,
-        launch.compute_mode == ComputeMode::Replay, launch.x_fp4, launch.x_fp4_sf);
+    mega_moe_optimized_kernel_do(in.block_dim, in.ub_bytes, in.stream, in.is_a8w4, in.context, in.x, in.x_scales,
+                                 in.topk_ids, in.topk_weights, in.routed.w1, in.routed.w2, in.routed.s1, in.routed.s2,
+                                 in.shared.w1, in.shared.w2, in.shared.s1, in.shared.s2, in.y, in.expert_tokens,
+                                 in.workspace, in.timer, reinterpret_cast<const uint8_t*>(&launch.tiling), in.ffts,
+                                 launch.compute_mode == ComputeMode::Replay, launch.x_fp4, launch.x_fp4_sf);
 }
 
 }  // namespace deepep::megamoe
