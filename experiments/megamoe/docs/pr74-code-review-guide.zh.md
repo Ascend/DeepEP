@@ -16,11 +16,15 @@ PR #74 在 DeepEP MegaMoE 实验目录下增加 EP16 的 INT8 激活、INT4 权�
 
 设备端依次完成 [`liquid_route_pack_int8()`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp#L1209) 路由打包、[`LiquidGmmActivation()`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp#L2926) 中的 Map/GET 与 FC1、SwiGLU、FC2、逐波回传，最后由 [`LiquidCombineReturn()`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp#L1981) 按 TopK slot 顺序规约并写出 BF16。
 
+算子入口 [`int8_int4_mega_moe()`](../python/deep_ep_experimental/megamoe/int4_runtime.py#L276) 的激活输入有两种形式：省略 `x` 时，调用方提前把 INT8 激活写入 `SymmBuffer.x`，并把每 token 的 FP32 scale 写入 `SymmBuffer.x_sf`；传入 `x` 时，`x` 是 BF16，算子会在内部量化成 INT8。TopK expert ID 是 int32 或 int64，TopK 权重是 FP32，输出 `y` 是 BF16。权重是已量化的 INT4 checkpoint 数据，准备函数负责校验并转成 kernel 布局。
+
 ## 从 Python 入口走到设备端
 
-### 1. 权重在前向计时区外准备
+### 1. 已量化权重在前向计时区外打包
 
 **源码文件** [`int4_weights.py`](../python/deep_ep_experimental/megamoe/int4_weights.py)。入口是 [`prepare_int8_int4_weights()`](../python/deep_ep_experimental/megamoe/int4_weights.py#L252)，布局转换在 [`_pack()`](../python/deep_ep_experimental/megamoe/int4_weights.py#L179)。
+
+这里不是从浮点权重生成或量化 INT4 权重。调用方传入现成的压缩 INT4 权重字节和对应量化参数；LiquidQuant G64 的每个投影输入包含 UINT8 packed INT4、FP32 channel scale、UINT8 step、UINT8 offset，另传 FP32 Smooth 向量。准备函数验证这些数据并转换存储布局，结果供后续前向重复使用。
 
 调用方先用 [`IntWeightSpec.liquid64()`](../python/deep_ep_experimental/megamoe/int4_weights.py#L38) 或 [`IntWeightSpec.liquid256()`](../python/deep_ep_experimental/megamoe/int4_weights.py#L46) 描述两层权重，再调用 [`prepare_int8_int4_weights()`](../python/deep_ep_experimental/megamoe/int4_weights.py#L252)。FC1 输入逻辑布局为 `[E, 2I, H]`，通道顺序 gate 在前、up 在后。FC2 逻辑布局为 `[E, H, I]`。
 
