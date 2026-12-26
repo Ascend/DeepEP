@@ -356,6 +356,7 @@ class ElasticBuffer(BufferLifecycle):
                 fused_layout_notify=fused_layout_notify,
                 trace_enabled=trace_enabled,
                 enable_fast_recovery=enable_fast_recovery,
+                defer_uid=rebuild,
                 **({"udma_auto_options": auto_policy.signature()} if auto_policy is not None else {}),
             )
             native_type = get_native_class("BufferRuntime")
@@ -385,6 +386,7 @@ class ElasticBuffer(BufferLifecycle):
             self._native = create_native()
             if enable_fast_recovery:
                 self._runtime_factory = create_native
+                self._rebuild_with_uid = shmem_ip_port is None
                 self._trace_enabled = trace_enabled
                 self._enable_recovery()
             mapping_check = getattr(self, "_validate_native_mappings", None)

@@ -59,7 +59,8 @@ static auto buffer_runtime_registry =
         .def("abort_initialization", &BufferRuntime::AbortInitialization)
         .def("abort_host_wait", &BufferRuntime::AbortHostWait)
         .def("_enable_fast_recovery", &BufferRuntime::EnableFastRecovery)
-        .def("_rebuild_step", &BufferRuntime::RebuildStep)
+        .def("_rebuild_step", &BufferRuntime::RebuildStep, "",
+             {torch::arg("stage"), torch::arg("unique_id") = std::vector<int64_t>{}})
         .def("_freeze", &BufferRuntime::Freeze)
         .def("_prepare_resume", &BufferRuntime::PrepareResume)
         .def("_commit_resume", &BufferRuntime::CommitResume)

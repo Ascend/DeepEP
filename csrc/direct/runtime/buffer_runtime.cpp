@@ -149,7 +149,7 @@ BufferRuntime::BufferRuntime(int64_t rank, int64_t num_ranks, int64_t num_bytes,
           rank, num_ranks, ip_port, data_op_engine_type_, use_1g_huge_pages, unique_id, bootstrap_key, shared_jetty,
           token_schedule, udma_dispatch_peer_order, udma_combine_peer_order, udma_ranks_per_group,
           udma_peers_per_group_per_worker, udma_workers_per_peer, udma_qps_per_worker, auto_resources, auto_qp_plans,
-          combine_notify, fused_layout_notify, shmem_init_timeout_secs)),
+          combine_notify, fused_layout_notify, shmem_init_timeout_secs, defer_for_rebuild)),
       notify_host_wait_(shmem_->HostWaitControl())
 {
 #ifdef DEEPEP_DISPATCH_AOT
@@ -169,7 +169,6 @@ BufferRuntime::BufferRuntime(int64_t rank, int64_t num_ranks, int64_t num_bytes,
     num_device_aiv_ = GetDeviceNumAiv();
     if (defer_for_rebuild) {
         TORCH_CHECK(transport_ == "udma" && !token_schedule, "rebuild requires peer UDMA");
-        shmem_->DeferForRebuild();
     }
     try {
         if (use_1g_huge_pages_) {
@@ -268,13 +267,14 @@ void BufferRuntime::EnableFastRecovery(int64_t generation)
 
 // Execute one operation per call. Python coordinates rank readiness between
 // operations, including the symmetric allocations with their own SHMEM barriers.
-void BufferRuntime::RebuildStep(std::string stage)
+void BufferRuntime::RebuildStep(std::string stage, std::vector<int64_t> unique_id)
 {
     TORCH_CHECK(shmem_ && shmem_->Rebuilding(), "no SHMEM rebuild in progress");
+    TORCH_CHECK(unique_id.empty() || stage == "connect", "only connect accepts a SHMEM unique ID");
     if (stage == "prepare") {
         shmem_->Init();
     } else if (stage == "connect") {
-        shmem_->ConnectForRebuild();
+        shmem_->ConnectForRebuild(std::move(unique_id));
     } else if (stage == "instance_submit") {
         shmem_->SubmitInstanceBarrier();
     } else if (stage == "instance_wait") {

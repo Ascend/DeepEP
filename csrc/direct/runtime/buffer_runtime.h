@@ -44,7 +44,7 @@ public:
     void AbortInitialization();
     void AbortHostWait();
     void EnableFastRecovery(int64_t generation);
-    void RebuildStep(std::string stage);
+    void RebuildStep(std::string stage, std::vector<int64_t> unique_id);
     void Freeze();
     std::vector<int64_t> PrepareResume(int64_t generation);
     void CommitResume();

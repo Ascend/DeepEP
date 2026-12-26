@@ -261,6 +261,7 @@ class Buffer(BufferLifecycle):
                 shmem_init_timeout_secs=shmem_init_timeout_secs,
                 trace_enabled=trace_enabled,
                 enable_fast_recovery=enable_fast_recovery,
+                defer_uid=rebuild,
                 **({"udma_auto_options": auto_policy.signature()} if auto_policy is not None else {}),
             )
             native_type = get_native_class("BufferRuntime")
@@ -291,6 +292,7 @@ class Buffer(BufferLifecycle):
             self._native = create_native()
             if enable_fast_recovery:
                 self._runtime_factory = create_native
+                self._rebuild_with_uid = resolved_ip_port is None
                 self._trace_enabled = trace_enabled
                 self._enable_recovery()
             mapping_check = getattr(self, "_validate_native_mappings", None)
@@ -1508,6 +1510,7 @@ def _prepare_shmem_bootstrap(
     shmem_init_timeout_secs=600,
     trace_enabled=False,
     enable_fast_recovery=False,
+    defer_uid=False,
 ):
     def gather(value):
         return _bootstrap_all_gather(group, comm, size, value)
@@ -1545,6 +1548,9 @@ def _prepare_shmem_bootstrap(
     )
     if enable_fast_recovery:
         options += ("fast-recovery-v1",)
+    if defer_uid and ip_port is None:
+        # Reject ranks expecting the UID exchange before the preparation vote.
+        options += ("deferred-uid",)
     if udma_auto_options is not None:
         options += (udma_auto_options,)
     peers = gather((options, state, uid, error))
@@ -1571,21 +1577,24 @@ def _prepare_shmem_bootstrap(
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
         check_errors("JIT preparation", gather(error))
-    if ip_port is not None:
+    if ip_port is not None or defer_uid:
         return [], key
+    return _share_shmem_uid(group, comm, rank, size), key
 
+
+def _share_shmem_uid(group, comm, rank, size):
     # Only EP rank 0 reserves an endpoint. Other ranks receive its opaque UID,
     # never create their own endpoint or interpret a peer's socket descriptor.
     result = None
     if rank == 0:
         try:
-            result = (native.get_shmem_unique_id(), None)
+            result = (load_native_module().get_shmem_unique_id(), None)
         except Exception as exc:
             result = (None, str(exc))
-    result = gather(result)[0]
+    result = _bootstrap_all_gather(group, comm, size, result)[0]
     if result[1] is not None:
         raise RuntimeError(f"EP rank 0 failed to create a SHMEM unique ID: {result[1]}")
-    return result[0], key
+    return result[0]
 
 
 def _resolve_workspace_bytes(num_nvl_bytes: int, num_bytes: Optional[int]) -> Tuple[int, int]:

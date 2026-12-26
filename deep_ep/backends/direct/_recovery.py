@@ -99,7 +99,7 @@ def _rebuild_stage(group, size, name):
 
 def _rebuild(buffer, group):
     from deep_ep._backend_lock import LOCK
-    from .buffer import _use_comm_stream
+    from .buffer import _share_shmem_uid, _use_comm_stream
 
     size = buffer.num_ranks
     with LOCK:
@@ -117,8 +117,15 @@ def _rebuild(buffer, group):
                 rebuild_step = native._rebuild_step
                 rebuild_step("prepare")
 
+            # Creating a UID binds a socket on rank 0. Only reserve it after
+            # every rank can enter SHMEM initialization.
+            with _rebuild_stage(group, size, "SHMEM initialization"):
+                if buffer._rebuild_with_uid:
+                    rebuild_step("connect", _share_shmem_uid(buffer.group, None, buffer.rank, size))
+                else:
+                    rebuild_step("connect")
+
             for stage, name in (
-                ("connect", "SHMEM initialization"),
                 ("instance_submit", "instance barrier submission"),
                 ("instance_wait", "instance barrier completion"),
                 ("metadata", "metadata allocation"),

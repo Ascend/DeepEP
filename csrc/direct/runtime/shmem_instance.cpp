@@ -53,6 +53,18 @@ uint32_t ReadTimeoutSeconds(const char* name, uint32_t default_seconds,
     return seconds;
 }
 
+void ValidateBootstrap(const std::string& ip_port, const std::vector<int64_t>& unique_id)
+{
+    if (unique_id.empty() == ip_port.empty()) {
+        throw std::invalid_argument("provide exactly one SHMEM endpoint or unique ID");
+    }
+    if (!unique_id.empty() &&
+        (unique_id.size() != sizeof(aclshmemx_uniqueid_t) ||
+         std::any_of(unique_id.begin(), unique_id.end(), [](int64_t b) { return b < 0 || b > 255; }))) {
+        throw std::invalid_argument("invalid SHMEM unique ID bytes");
+    }
+}
+
 void FillInitAttributes(int rank, int world_size, uint64_t local_mem_size, const std::string& ip_port,
                         int64_t data_op_engine_type, aclshmemx_init_attr_t* attributes)
 {
@@ -73,8 +85,7 @@ void FillInitAttributes(int rank, int world_size, uint64_t local_mem_size, const
 
 }  // namespace
 
-// The SDK stores a pointer to uid in attributes. Keep both at a stable address
-// across the CPU vote, without holding the instance lock or changing the environment.
+// The SDK stores a pointer to uid in attributes. Bind the two only at connect.
 struct ShmemInstance::InitArgs {
     aclshmemx_init_attr_t attributes{};
     aclshmemx_uniqueid_t uid{};
@@ -117,7 +128,8 @@ ShmemInstance::ShmemInstance(int64_t rank, int64_t world_size, std::string ip_po
                              int64_t udma_combine_peer_order, int64_t udma_ranks_per_group,
                              int64_t udma_peers_per_group_per_worker, int64_t udma_workers_per_peer,
                              int64_t udma_qps_per_worker, bool auto_resources, std::string auto_qp_plans,
-                             bool combine_notify, bool fused_layout_notify, int64_t shmem_init_timeout_secs)
+                             bool combine_notify, bool fused_layout_notify, int64_t shmem_init_timeout_secs,
+                             bool defer_for_rebuild)
     : combine_notify_(combine_notify),
       fused_layout_notify_(fused_layout_notify),
       shmem_init_timeout_secs_(ValidateInitTimeoutSeconds(shmem_init_timeout_secs)),
@@ -174,13 +186,11 @@ ShmemInstance::ShmemInstance(int64_t rank, int64_t world_size, std::string ip_po
     if (token_schedule_ && !shared_jetty_) {
         throw std::invalid_argument("token schedule requires shared-Jetty UDMA");
     }
-    if (unique_id_.empty() == ip_port_.empty()) {
-        throw std::invalid_argument("provide exactly one SHMEM endpoint or unique ID");
-    }
-    if (!unique_id_.empty() &&
-        (unique_id_.size() != sizeof(aclshmemx_uniqueid_t) ||
-         std::any_of(unique_id_.begin(), unique_id_.end(), [](int64_t b) { return b < 0 || b > 255; }))) {
-        throw std::invalid_argument("invalid SHMEM unique ID bytes");
+    if (defer_for_rebuild) {
+        TORCH_CHECK(unique_id_.empty(), "rebuild requires a fresh SHMEM unique ID at connect");
+        rebuild_ = std::make_unique<InitArgs>();
+    } else {
+        ValidateBootstrap(ip_port_, unique_id_);
     }
     if (rank < 0 || rank > std::numeric_limits<int>::max() || world_size <= 0 ||
         world_size > std::numeric_limits<int>::max()) {
@@ -458,18 +468,12 @@ void ShmemInstance::InitRuntime()
         auto& args = rebuild_ ? *rebuild_ : local;
         auto& attributes = args.attributes;
         FillInitAttributes(rank_, world_size_, local_mem_size_, ip_port_, data_op_engine_type_, &attributes);
-        if (!unique_id_.empty()) {
-            auto* bytes = reinterpret_cast<unsigned char*>(&args.uid);
-            std::copy(unique_id_.begin(), unique_id_.end(), bytes);
-            ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_attr_uniqueid_args(
-                rank_, world_size_, static_cast<int64_t>(local_mem_size_), &args.uid, &attributes));
+        if (Rebuilding() && ip_port_.empty()) {
+            // Check the SDK's UID argument limits before the local preparation vote.
+            TORCH_CHECK(world_size_ <= ACLSHMEM_MAX_PES && local_mem_size_ <= ACLSHMEM_MAX_LOCAL_SIZE,
+                        "SHMEM unique ID initialization exceeds the PE or heap limit");
         }
 
-        // Set after UID attribute setup, which may restore SDK defaults.
-        attributes.option_attr.shm_init_timeout = shmem_init_timeout_secs_;
-        attributes.option_attr.shm_create_timeout = shmem_init_timeout_secs_;
-        attributes.option_attr.control_operation_timeout = shmem_init_timeout_secs_;
-        attributes.runtime_config.sync_timeout_us = shmem_sync_timeout_us_;
         // SHMEM copies the masks and freezes process-wide QP settings on first init.
         if (first && udma) {
             const auto qp_count = shared_jetty_ ? ascend_deepep::udma::kQpCount : kUdmaQpCount;
@@ -478,11 +482,6 @@ void ShmemInstance::InitRuntime()
             ASCEND_DEEPEP_CHECK_SHMEM(
                 aclshmemx_set_udma_peer_qp_masks(masks.empty() ? nullptr : masks.data(), masks.size()));
         }
-        if (udma) {
-            attributes.runtime_config.udma_shared_jetty =
-                shared_jetty_ ? ACLSHMEM_CONFIG_ENABLED : ACLSHMEM_CONFIG_DISABLED;
-        }
-        attributes.instance_id = instance_id_;
         if (use_1g_huge_pages_) AllocateHugePageWorkspace();
         if (Rebuilding()) return;  // Local preparation only. All ranks vote before SDK initialization.
         ConnectRuntime(args);
@@ -500,6 +499,22 @@ void ShmemInstance::ConnectRuntime(InitArgs& args)
 {
     const auto init_flags = unique_id_.empty() ? ACLSHMEMX_INIT_WITH_DEFAULT : ACLSHMEMX_INIT_WITH_UNIQUEID;
     auto& attributes = args.attributes;
+    if (!unique_id_.empty()) {
+        auto* bytes = reinterpret_cast<unsigned char*>(&args.uid);
+        std::copy(unique_id_.begin(), unique_id_.end(), bytes);
+        ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_set_attr_uniqueid_args(
+            rank_, world_size_, static_cast<int64_t>(local_mem_size_), &args.uid, &attributes));
+    }
+    // Set after UID attribute setup, which may restore SDK defaults.
+    attributes.option_attr.shm_init_timeout = shmem_init_timeout_secs_;
+    attributes.option_attr.shm_create_timeout = shmem_init_timeout_secs_;
+    attributes.option_attr.control_operation_timeout = shmem_init_timeout_secs_;
+    attributes.runtime_config.sync_timeout_us = shmem_sync_timeout_us_;
+    if (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) {
+        attributes.runtime_config.udma_shared_jetty =
+            shared_jetty_ ? ACLSHMEM_CONFIG_ENABLED : ACLSHMEM_CONFIG_DISABLED;
+    }
+    attributes.instance_id = instance_id_;
     deepep::InstanceEndpoint endpoint(attributes);
     sdk_state_ = SdkState::Initializing;
     if (use_1g_huge_pages_) {
@@ -530,16 +545,12 @@ void ShmemInstance::CheckIdentity()
     }
 }
 
-void ShmemInstance::DeferForRebuild()
-{
-    TORCH_CHECK(sdk_state_ == SdkState::Empty && !rebuild_, "invalid SHMEM rebuild");
-    rebuild_ = std::make_unique<InitArgs>();
-}
-
-void ShmemInstance::ConnectForRebuild()
+void ShmemInstance::ConnectForRebuild(std::vector<int64_t> unique_id)
 {
     deepep::InstanceLock lock(deepep::instance_mutex());
     TORCH_CHECK(rebuild_ && sdk_state_ == SdkState::Reserved, "missing SHMEM rebuild preparation");
+    ValidateBootstrap(ip_port_, unique_id);
+    unique_id_ = std::move(unique_id);
     ConnectRuntime(*rebuild_);
     CheckIdentity();
     aclrtStream stream = nullptr;

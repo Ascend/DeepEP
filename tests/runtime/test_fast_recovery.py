@@ -101,19 +101,25 @@ def make_buffer(monkeypatch, request):
 
     def new_runtime(*args):
         runtime = Mock()
+        runtime.bootstrap_uid = args[7]
         runtime.is_initialized.return_value = runtime.local_abort_started.return_value = True
         runtime.num_device_aiv.return_value = 64
         runtime._prepare_resume.side_effect = lambda generation: (generation, 3, 3, 77, False)
         return runtime
 
     factory = Mock()
+    module = SimpleNamespace(
+        dispatch_jit_enabled=False,
+        get_shmem_bootstrap=lambda key: (0, []),
+        get_shmem_unique_id=Mock(side_effect=[[1], [2]]),
+    )
     stream = Mock()
     backend = buffer if request.param == "Buffer" else elastic
     monkeypatch.setattr(backend, "get_native_class", lambda _: factory)
-    monkeypatch.setattr(backend, "load_native_module", lambda: None)
+    monkeypatch.setattr(buffer, "load_native_module", lambda: module)
+    monkeypatch.setattr(backend, "load_native_module", lambda: module)
     monkeypatch.setattr(backend, "_resolve_group_or_comm", lambda group, comm: (0, 4, group))
     monkeypatch.setattr(backend, "get_global_comm_stream", lambda: stream)
-    monkeypatch.setattr(backend, "_prepare_shmem_bootstrap", lambda *a, **kw: ([factory.call_count], "ep"))
     monkeypatch.setattr(buffer, "_bootstrap_all_gather", lambda *args: [args[-1]] * 4)
     monkeypatch.setattr(buffer, "_is_capturing", lambda: False)
     monkeypatch.setattr(buffer, "_use_comm_stream", lambda _: nullcontext())
@@ -149,14 +155,18 @@ def test_constructor_rollback(make_buffer, monkeypatch, failures):
     monkeypatch.setattr(buffer, "_ORPHANED_NATIVE_RESOURCES", retained)
     errors = [None] * 4
     errors[0 if failures else 2] = "record allocation failed"
-    gather = Mock(side_effect=[[42] * 4, errors])
+
+    def exchange(group, comm, size, value):
+        return errors if value is None or isinstance(value, str) else [value] * size
+
+    gather = Mock(side_effect=exchange)
     monkeypatch.setattr(buffer, "_bootstrap_all_gather", gather)
     if errors[0]:
         native._enable_fast_recovery.side_effect = RuntimeError(errors[0])
     native.abort_local.side_effect = [RuntimeError("rollback failed")] * failures + [None]
     with pytest.raises(RuntimeError, match="record allocation failed") as caught:
         make_buffer(enable_fast_recovery=True, native=native)
-    assert gather.call_count == 2  # Generation and initialization status only.
+    assert gather.call_count == 4  # Bootstrap, UID, generation and initialization status.
     assert gather.call_args.args[-1] == errors[0]
     native.abort_initialization.assert_not_called()
     native.barrier.assert_not_called()
@@ -436,6 +446,8 @@ def test_resume_in_place(make_buffer, monkeypatch, completed, change):
     from deep_ep.backends.direct import buffer, elastic
 
     buf = make_buffer(enable_fast_recovery=True, trace=True)
+    exchanges = Mock(wraps=buffer._bootstrap_all_gather)
+    monkeypatch.setattr(buffer, "_bootstrap_all_gather", exchanges)
     v1 = isinstance(buf, buffer.Buffer)
     old, token = buf._native, buf._handle_token
     generation = buf._recovery.generation
@@ -462,21 +474,28 @@ def test_resume_in_place(make_buffer, monkeypatch, completed, change):
             buf._validate_handle(handle)
     if completed == 3 and change is None:
         assert votes == [8] and buf._native is old
+        exchanges.assert_not_called()
         old.abort_local.assert_not_called()
         old._commit_resume.assert_called_once()
     else:
         assert votes == [8] + [1] * (9 if v1 else 11)  # Includes trace attachment.
+        assert exchanges.call_count == 3  # Generation, bootstrap agreement and UID.
         assert buf._native is not old and buf._trace_session is not trace
         assert buf._recovery.generation != old._enable_fast_recovery.call_args.args[0]
         old.abort_local.assert_called_once()
         old._commit_resume.assert_not_called()
-        steps = ["prepare", "connect", "instance_submit", "instance_wait", "metadata", "control", "workspace"]
+        assert old.bootstrap_uid == [1] and buf._native.bootstrap_uid == []
+        steps = ["instance_submit", "instance_wait", "metadata", "control", "workspace"]
         if v1:
             with pytest.raises(ValueError, match="different Buffer"):
                 buf._validate_slot(slot)
         else:
             steps += ["stream_wait", "stream_submit", "stream_wait"]
-        assert buf._native._rebuild_step.call_args_list == [call(name) for name in (*steps, "commit")]
+        assert buf._native._rebuild_step.call_args_list == [
+            call("prepare"),
+            call("connect", [2]),
+            *(call(name) for name in (*steps, "commit")),
+        ]
         # A completed round on the rebuilt runtime must be reusable.
         votes = _collect_votes(monkeypatch, buf)
         buf.abort_host_wait()
@@ -485,9 +504,31 @@ def test_resume_in_place(make_buffer, monkeypatch, completed, change):
     buf.abort_local()
 
 
+def test_rebuild_explicit_endpoint_skips_uid(make_buffer, monkeypatch):
+    from deep_ep.backends.direct import buffer
+
+    buf = make_buffer(enable_fast_recovery=True, shmem_ip_port="tcp://127.0.0.1:19091")
+    _collect_votes(monkeypatch, buf, change=(3, 2, 77))
+    buf.abort_host_wait()
+    assert buf.resume()
+    buffer.load_native_module().get_shmem_unique_id.assert_not_called()
+    buf._native._rebuild_step.assert_any_call("connect")
+    buf.abort_local()
+
+
 _STAGES = ("release", "prepare", "connect", "instance_submit", "instance_wait", "metadata", "control", "setup")
 _ROLLBACK = {"huge_pages": "prepare", "rollback": "connect", "record": "setup"}
-_FAILURES = (*_STAGES, *_ROLLBACK, "lost_connect", "lost_instance_submit", "lost_control", "local_workspace", "trace")
+_FAILURES = (
+    *_STAGES,
+    *_ROLLBACK,
+    "uid",
+    "lost_prepare",
+    "lost_connect",
+    "lost_instance_submit",
+    "lost_control",
+    "local_workspace",
+    "trace",
+)
 
 
 @pytest.mark.parametrize(
@@ -504,14 +545,18 @@ def test_failed_rebuild(make_buffer, monkeypatch, failure):
     from deep_ep.backends.direct import buffer
 
     buf = make_buffer(enable_fast_recovery=True, trace=True, use_1g_huge_pages=failure == "huge_pages")
+    uid = buffer.load_native_module().get_shmem_unique_id
+    uid.reset_mock()
+    if failure == "uid":
+        uid.side_effect = RuntimeError("UID allocation failed")
     old = buf._native
     stages = _STAGES if isinstance(buf, buffer.Buffer) else (*_STAGES, "submit", "wait")
     stages = (*stages, "trace")
-    failed = {**_ROLLBACK, "local_workspace": "setup"}.get(failure, failure.removeprefix("lost_"))
+    failed = {**_ROLLBACK, "local_workspace": "setup", "uid": "connect"}.get(failure, failure.removeprefix("lost_"))
     created = []
     factory = buf._runtime_factory
 
-    def fail_step(name):
+    def fail_step(name, *args):
         if name == _ROLLBACK.get(failure, "workspace"):
             raise RuntimeError(f"{name} failed")
 
@@ -532,7 +577,7 @@ def test_failed_rebuild(make_buffer, monkeypatch, failure):
             return
         if failure.startswith("lost_"):
             raise TimeoutError("lost vote")
-        if failure == "local_workspace" or failure in _ROLLBACK:
+        if failure in ("local_workspace", "uid") or failure in _ROLLBACK:
             assert out[0].item() == 0
         else:
             out[2].zero_()
@@ -543,6 +588,7 @@ def test_failed_rebuild(make_buffer, monkeypatch, failure):
     with pytest.raises((RuntimeError, TimeoutError), match="Buffer rebuild failed|lost vote|rollback failed"):
         buf.resume()
     assert buf._recovery.refused and buf._host_wait_aborted
+    assert uid.call_count == int(failed not in ("release", "prepare"))
     assert votes == [8] + [1] * (stages.index(failed) + 1)
     if isinstance(buf, buffer.Buffer):
         assert not buf.is_available()
@@ -554,7 +600,7 @@ def test_failed_rebuild(make_buffer, monkeypatch, failure):
         return
     (new,) = created
     assert call("commit") not in new._rebuild_step.call_args_list
-    if failed == "prepare":
+    if failed == "prepare" or failure == "uid":
         new._rebuild_step.assert_called_once_with("prepare")
     if failed == "instance_submit":
         assert call("instance_wait") not in new._rebuild_step.call_args_list
@@ -567,7 +613,7 @@ def test_failed_rebuild(make_buffer, monkeypatch, failure):
         assert buf._native is new and buf._local_abort_incomplete()
         buf.abort_local()
         assert new.abort_local.call_count == 2
-    elif failure in ("prepare", "connect", "metadata", "control", "local_workspace"):
+    elif failure in ("prepare", "uid", "connect", "metadata", "control", "local_workspace"):
         new.abort_local.assert_called_once()
     else:
         assert buf._native is new
