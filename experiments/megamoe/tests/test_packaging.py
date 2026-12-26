@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
 import zipfile
 
 import pytest
@@ -28,6 +29,7 @@ def load(path):
 
 def test_build_variants_have_disjoint_python_and_native_outputs(monkeypatch):
     build = load(ROOT / "build_support.py")
+    monkeypatch.delenv("DEEPEP_MEGAMOE_BUILD_MODE", raising=False)
     outputs = []
     for beta, timer in (("OFF", "OFF"), ("ON", "OFF"), ("ON", "ON")):
         monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", beta)
@@ -37,6 +39,62 @@ def test_build_variants_have_disjoint_python_and_native_outputs(monkeypatch):
         outputs.append((command.build_lib, command.build_temp))
     assert len({row[0] for row in outputs}) == 3
     assert len({row[1] for row in outputs}) == 3
+
+
+@pytest.mark.parametrize("mode,inference,w8a8,bf16", [
+    ("full", True, True, True), ("train", False, True, True),
+    ("flexbal_train", False, True, False),
+    ("flexbal_dev", False, True, False),
+    ("w8a8_train", False, True, False), ("bf16_train", False, False, True),
+])
+def test_installed_probe_checks_exact_training_modes(monkeypatch, mode, inference, w8a8, bf16):
+    validate = load(ROOT / "scripts/validate_package.py")
+    extension = SimpleNamespace(
+        __file__=Path(sys.prefix) / "_C.so", build_mode=mode, timer_enabled=False,
+        inference_enabled=inference, quantized_enabled=inference, w8a8_training_enabled=w8a8,
+        bf16_training_enabled=bf16, bf16_enabled=bf16,
+    )
+    if w8a8:
+        extension.Plan = SimpleNamespace(training_forward=object)
+        extension.W8A8BackwardPlan = SimpleNamespace(backward=object)
+    if inference:
+        extension.Plan.forward = object
+    if bf16:
+        extension.BF16Plan = SimpleNamespace(forward=object, backward=object)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(npu=SimpleNamespace(is_initialized=lambda: False)))
+    monkeypatch.setitem(sys.modules, "deep_ep_experimental.megamoe.api", SimpleNamespace(_extension=lambda: extension))
+    probe = validate.megamoe_probe(dict(build_mode=mode, timer=False))
+    exec(probe, {})
+    extension.BF16Plan = None if bf16 else SimpleNamespace(forward=object, backward=object)
+    with pytest.raises(AssertionError):
+        exec(probe, {})
+
+
+@pytest.mark.parametrize("side", ["build_dir", "install_dir"])
+@pytest.mark.parametrize("staged", [None, {}, {"build_mode": "bf16_train"}, {"build_mode": "w8a8_train"}])
+def test_checked_install_rejects_stale_mode_in_shared_build_dir(monkeypatch, tmp_path, side, staged):
+    build = load(ROOT / "build_support.py")
+    monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", "ON")
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BUILD_MODE", "w8a8_train")
+    command = build.CheckedInstallLib(Distribution())
+    command.build_dir = str(tmp_path / "build")
+    command.install_dir = str(tmp_path / "install")
+    root = Path(getattr(command, side))
+    library = root / "deep_ep_experimental/megamoe/_C.fake.so"
+    library.parent.mkdir(parents=True)
+    library.write_bytes(b"extension")
+    if staged is not None:
+        info = root / "deep_ep/_build_info.json"
+        info.parent.mkdir()
+        info.write_text(json.dumps({"megamoe": {"enabled": True, **staged}}))
+    monkeypatch.setattr(build.install_lib, "install", lambda _: "installed")
+    if staged and staged["build_mode"] == "w8a8_train":
+        assert command.install() == "installed"
+    else:
+        with pytest.raises(RuntimeError, match="MegaMoE wheel staging"):
+            command.install()
+    assert library.is_file()
 
 
 def wheel(tmp_path, enabled, payload, ep_gmm_fused=False, *, omit=None, extra=None):
@@ -148,6 +206,7 @@ def test_component_switches_preserve_python_packages(tmp_path):
     ]
     for megamoe, ep_gmm_fused, timer in configurations:
         env = dict(os.environ)
+        env.pop("DEEPEP_MEGAMOE_BUILD_MODE", None)
         for name, flag in (
             ("DEEPEP_BUILD_MEGAMOE", megamoe),
             ("DEEPEP_BUILD_EP_GMM_FUSED", ep_gmm_fused),

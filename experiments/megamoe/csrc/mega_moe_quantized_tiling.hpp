@@ -1,4 +1,12 @@
-// Copyright (c) 2026, Lu Lu
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See third-party/cann.LICENSE for the full text of the License.
+ */
 // Modified by SimpleBright_Man 2026
 
 /*!
@@ -10,6 +18,7 @@
 #define ASCENDC_MEGA_MOE_QUANTIZED_TILING_HPP
 
 #include <cstdint>
+#include "kernels/mega_moe/common/mega_moe_transport.hpp"
 #include "kernel_tiling/kernel_tiling.h"
 
 // MegaMoe adaptive UB buffer policy shared by host tiling and kernel address binding.
@@ -165,6 +174,9 @@ struct MegaMoeTilingData {
     int64_t combineQuantMode;
     float clampLimit;
     uint8_t groupedMatmulMode;
+    uint8_t saveClipMasks;
+    uint8_t saveGateUpBf16{0};
+    uint8_t w8a8RowMajorWeightScale{0};  // [E,K/64,N,2], in the padding before topoType.
     int64_t topoType;
     uint32_t sharedExpertNum;  // 独立 dense 路径的共享专家数，不进入 topK/SendMask expert id 空间
 
@@ -189,16 +201,23 @@ struct MegaMoeTilingData {
     uint8_t actMode;             // MegaMoeImpl::MegaMoeActMode 的底层协议值
     uint8_t actSubMode;          // MegaMoeImpl::MegaMoeActSubMode 的底层协议值
     uint8_t scratchWaveSlots{0};
+    uint8_t bf16RouteWeight{0};
     float activationAlpha;    // situ: linear_beta; swigluoai: alpha(默认1.702); swiglu/swiglustep: 占位
     float activationBeta;     // situ/swigluoai: beta(默认1.0); swiglu/swiglustep: 占位
     uint32_t mGroupsPerWave;  // 每个 routed expert Wave 消费的 256-row M 分组数
     // MoE 和共享专家使用相同布局：true 表示每个专家一个二维 tensor，false 表示单个三维堆叠 tensor。
     bool isPerExpertWeightTensor;
-    bool sharedWeightList{false};
+    uint8_t reservedStageByte{0};
+    uint8_t bf16Dispatch{0};  // Wire X in BF16 for expert-local training saves.
+    uint8_t w8a8RowMajorWeight{0};  // W8A8 routed FP8 weights stored as contiguous [E,K,N].
     // 全卡一致的单卡 token 数上界（attr num_max_tokens_per_rank；attr=0 时 host 置为 bs）。
     // 跨卡窗口布局、mask 槽几何与收发批网格一律用该上界，bs 仅描述本卡真实 token 数。
     uint32_t numMaxTokensPerRank;
     // 物理每机 EP rank 数，rank 按机器连续编号；0 表示未知，仅关闭刀片交错；peer均衡及wave轮换仍有效。
     uint32_t dispatchRanksPerNode;
+    uint64_t homeMX[4]{};  // W1, S1, W2, S2 for resident expert slots
+    uint64_t savedExpertOffsets{};
+    uint32_t udmaStages{0};  // Includes private training policy bits above bit 5.
+    uint32_t multiPeerDirect{0};  // Issue direct GETs together inside one bounded route batch.
 };
 #endif

@@ -1,4 +1,12 @@
-// Copyright (c) 2026, Lu Lu
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See third-party/cann.LICENSE for the full text of the License.
+ */
 // Modified by SimpleBright_Man 2026
 
 /*!
@@ -389,15 +397,12 @@ BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeig
         const float invBeta = activationBeta_ != 0.0f ? 1.0f / activationBeta_ : 1.0f;
         if (actSubMode == ActSubMode::LINEAR) {
             const float invAlpha = activationAlpha_ != 0.0f ? 1.0f / activationAlpha_ : 1.0f;
-            const MegaMoeImpl::Activation::SituGluParams situGluParams{clampLimit_, activationBeta_, invBeta,
-                                                                       activationAlpha_, invAlpha};
-            MegaMoeImpl::Activation::RunSiTUGLU<DataTypeIn, TopkWeightsPrefetch, true>(gatedActivationContext,
-                                                                                       situGluParams);
+            const MegaMoeImpl::Activation::SituGluParams situGluParams{clampLimit_, activationBeta_, invBeta, activationAlpha_,
+                                                          invAlpha};
+            MegaMoeImpl::Activation::RunSiTUGLU<DataTypeIn, TopkWeightsPrefetch, true>(gatedActivationContext, situGluParams);
         } else {
-            const MegaMoeImpl::Activation::SituGluParams situGluParams{clampLimit_, activationBeta_, invBeta, 1.0f,
-                                                                       1.0f};
-            MegaMoeImpl::Activation::RunSiTUGLU<DataTypeIn, TopkWeightsPrefetch, false>(gatedActivationContext,
-                                                                                        situGluParams);
+            const MegaMoeImpl::Activation::SituGluParams situGluParams{clampLimit_, activationBeta_, invBeta, 1.0f, 1.0f};
+            MegaMoeImpl::Activation::RunSiTUGLU<DataTypeIn, TopkWeightsPrefetch, false>(gatedActivationContext, situGluParams);
         }
     } else if (actMode == ActMode::SWIGLU_STEP) {
         const Activation::SwiGluParams swiGluParams{clampLimit_};

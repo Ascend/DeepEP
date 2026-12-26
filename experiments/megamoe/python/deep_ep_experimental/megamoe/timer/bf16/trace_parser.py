@@ -17,6 +17,49 @@ from deep_ep._timer import core_info, merge_intervals, validate_event_lane, writ
 from . import protocol as p
 
 
+# The device reuses existing Timer slots for local shared work and asynchronous transfers.
+_BACKWARD_TASK_NAMES = {
+    ("AIC_BW_DHP", 0x4120): "AIC_BW_SHARED_DHP",
+    ("AIC_BW_DX", 0x4110): "AIC_BW_SHARED_DX_GATE",
+    ("AIC_BW_DX", 0x4111): "AIC_BW_SHARED_DX_UP",
+    ("AIV_BW_SWIGLU_GRAD", 0x4100): "AIV_BW_SHARED_SWIGLU_GRAD",
+    ("AIV_BW_SWIGLU_GRAD", 0x4101): "AIV_BW_SHARED_DZ_QUANT",
+    ("AIV_BW_DISPATCH", 0x2050): "AIV_BW_REDISPATCH_X_SUBMIT",
+    ("AIV_BW_DISPATCH", 0x2051): "AIV_BW_REDISPATCH_X_WAIT",
+    ("AIV_BW_DISPATCH", 0x2052): "AIV_BW_REDISPATCH_X_READY",
+    ("AIV_BW_DISPATCH", 0x2065): "AIV_BW_EMPTY_EXPERT_RETIRE",
+    ("AIV_BW_COMBINE", 0x4230): "AIV_BW_COMBINE_PUT",
+    ("AIV_BW_COMBINE", 0x4232): "AIV_BW_COMBINE_LOCAL",
+    ("AIV_BW_COMBINE", 0x4233): "AIV_BW_COMBINE_MTE",
+    ("AIV_BW_DP_SEND", 0x4505): "AIV_BW_UNPERMUTE_FALLBACK",
+    ("AIC_BW_DX", 0x4234): "AIC_BW_DX_COLUMN_READY",
+    ("AIC_BW_DX", 0x4235): "AIC_BW_DX_EARLY_GUEST_FIRST",
+    ("AIC_BW_DX", 0x4236): "AIC_BW_DX_EARLY_GUEST_COUNT",
+}
+
+
+_SECTIONS = {
+    0x82: "GMM1_FIX", 0x83: "GMM2_FIX", 0x84: "COMBINE_READY", 0x85: "COMBINE_QUIET",
+    0x86: "SHARED_DOWN", 0x87: "EARLY_FOLD", 0x88: "REPLICA_W1", 0x89: "REPLICA_W2",
+    0x8a: "SWIGLU_GMM1", 0x8b: "DIAG_INPUTS", 0x8c: "DIAG_ACTIVATION", 0x8d: "DIAG_PUBLISH",
+}
+_TASKS = {
+    0x4260: "DB_SEQUENCE_WAIT", 0x4261: "DY_QUANT", 0x4262: "X_QUANT",
+    0x4263: "X_REPLAY_WAIT", 0x4264: "DZ_ROW_READY", 0x4265: "DY_ROW_WAIT",
+    0x4266: "DZ_DONE_WAIT", 0x4267: "DWGRAD_READY_WAIT", 0x4268: "BORROW_DW1",
+    0x4269: "BORROW_DW2", 0x426a: "BORROW_DX", 0x426b: "BORROW_SHARED",
+    0x426c: "DX_READY_WAIT", 0x426d: "DX_LOOKAHEAD", 0x426e: "NEXT_REPLAY_SUBMIT",
+    0x426f: "DP_INPUT_WAIT", 0x4270: "DX_QUIET_REPLAY", 0x4271: "DX_QUIET_CAPACITY",
+    0x4272: "DX_QUIET_EVICT", 0x4273: "DX_QUIET_PAGE", 0x4274: "DX_QUIET_TAIL",
+    0x4275: "DW2_STRIPE", 0x4276: "HP_STRIPE_READY", 0x4277: "DZ_TOKEN_READY",
+    0x4280: "X_WORKER_RELEASE", 0x4281: "DW1_PROBES", 0x4282: "X_STRIPE_RELEASE",
+    0x4283: "DW1_PUBLISH", 0x4284: "DW2_PUBLISH",
+    0x4403: "DP_EARLY_PAGE", 0x4404: "DP_PRODUCTS_REDUCE", 0x4405: "DP_SEND_BATCH",
+    0x4501: "OWNER_POLL", 0x4502: "OWNER_EARLY", 0x4503: "OWNER_HANDOFF_WAIT",
+    0x4504: "OWNER_ASSIST", 0x4506: "OWNER_DW1_READY", 0x4507: "OWNER_DW2_READY",
+}
+
+
 def decode(path, rank):
     path = Path(path)
     raw = array("q")
@@ -31,14 +74,21 @@ def decode(path, rank):
     with_waves = header[1] in wave_phase
     if header[0] != p.MAGIC or (header[1] != p.VERSION and wave_phase.get(header[1]) != header[4]):
         raise ValueError(f"{path}: unsupported training Timer protocol")
-    fixed_count = header[5]
+    fixed_count, dynamic_count = header[5:7]
+    revision, detail, flags_low = p.schema(header[15], dynamic_count)
     if (
         header[4] not in (0, 1)
-        or fixed_count not in (p.FIXED_NAMES.index("AIV_RESET") + 1, len(p.FIXED_NAMES))
-        or header[6:8] != [len(p.DYNAMIC_NAMES), p.METADATA_WORDS]
+        or fixed_count
+        not in (
+            p.FIXED_NAMES.index("AIV_RESET") + 1,
+            p.FIXED_NAMES.index("AIV_SAVE_DISPATCH_WEIGHTS") + 1,
+            p.FIXED_NAMES.index("AIV_BW_SHARED_ADD") + 1,
+            len(p.FIXED_NAMES),
+        )
+        or header[7] != p.METADATA_WORDS
     ):
         raise ValueError(f"{path}: inconsistent training Timer event schema")
-    layout = p.layout(header[2], header[3], with_waves=with_waves, fixed_count=fixed_count)
+    layout = p.layout(header[2], header[3], with_waves=with_waves, fixed_count=fixed_count, dynamic_count=dynamic_count)
     if len(raw) != layout["elements"]:
         raise ValueError(f"{path}: training Timer size differs from header")
     phase = "forward" if header[4] == 0 else "backward"
@@ -46,7 +96,7 @@ def decode(path, rank):
     for core in range(layout["cores"]):
         group, engine, sub = core_info(core)
         slots = [(name, i, None, None) for i, name in enumerate(p.FIXED_NAMES[:fixed_count])]
-        for family, name in enumerate(p.DYNAMIC_NAMES):
+        for family, name in enumerate(p.dynamic_names(dynamic_count)):
             count = raw[layout["counts"] + core * layout["count_stride"] + family]
             if not 0 <= count <= layout["capacity"]:
                 raise ValueError(f"rank={rank} core={core} {name}: Timer overflow ({count})")
@@ -55,6 +105,8 @@ def decode(path, rank):
             offset = p.HEADER_WORDS + core * layout["stride"] + slot * 2
             start, end = raw[offset : offset + 2]
             if start == end == 0:
+                if revision and family is not None:
+                    raise ValueError(f"rank={rank} core={core} {name}: unfilled dynamic slot")
                 continue
             if not 0 < start <= end:
                 raise ValueError(f"rank={rank} core={core} {name}: invalid timestamp pair")
@@ -63,7 +115,7 @@ def decode(path, rank):
             if family is not None:
                 offset = (
                     layout["metadata"]
-                    + ((core * len(p.DYNAMIC_NAMES) + family) * layout["capacity"] + index) * p.METADATA_WORDS
+                    + ((core * dynamic_count + family) * layout["capacity"] + index) * p.METADATA_WORDS
                 )
                 first, second, tile, depth, columns, context, parent = raw[offset : offset + p.METADATA_WORDS]
                 mask = (1 << 32) - 1
@@ -92,6 +144,46 @@ def decode(path, rank):
                     )
                 if name in ("AIC_SYNC_WAIT", "AIV_SYNC_WAIT"):
                     task = {}
+            if detail and name.endswith("WAIT"):
+                task["wait_tile_detail"] = True
+                if name in ("AIC_GMM1_WAIT", "AIC_GMM2_WAIT"):
+                    task["producer_plane"] = "dispatch_rows" if name == "AIC_GMM1_WAIT" else "activation_rows"
+            if "PIPELINE_" in name and task:
+                flags = task["task_flags"]
+                task.update(coordinate_system="pipeline_flag", pipeline_section=flags & 255,
+                            producer_worker=(flags >> 8) & 255, flag_value=(flags >> 16) & 65535)
+                if revision and (flags & 255) in _SECTIONS:
+                    name = name.replace("PIPELINE", _SECTIONS[flags & 255])
+            elif revision and phase == "backward" and task.get("task_flags") in _TASKS:
+                tag = task["task_flags"]
+                name = name[:3] + "_BW_" + _TASKS[tag]
+                if tag == 0x4281:
+                    task.update(coordinate_system="cube_counters", x_blocked_slots=task["row_start"],
+                                dz_blocked_tiles=task["k_count"], stripe_borrows=task["n_count"])
+                if tag == 0x4282:
+                    task.update(coordinate_system="x_panels", panels=task["row_count"], target=task["k_count"])
+                if tag == 0x4280:
+                    task.update(coordinate_system="vector_worker", worker=task["row_start"])
+                if 0x4270 <= tag <= 0x4274:
+                    task.update(retired_rows=task["row_count"], outstanding_rows=task["k_count"])
+            if name == "AIV_SWIGLU" and task.get("task_flags") == 0x1000:
+                name = "AIV_SHARED_SWIGLU"
+                task["coordinate_system"] = "local_tokens"
+                task.pop("expert_id")
+            if name == "AIV_BW_DISPATCH" and task.get("task_flags") == 0x2000:
+                name = "AIV_BW_REDISPATCH_X"
+            if name == "AIV_OWNER_W1_PUSH" and task.get("task_flags") == 0x4712:
+                name = "AIV_REPLICA_UDMA_RETIRE"
+            name = _BACKWARD_TASK_NAMES.get((name, task.get("task_flags")), name)
+            if name == "AIV_BW_UNPERMUTE_FALLBACK":
+                task.pop("expert_id")
+                task.update(coordinate_system="fold_worker", fold_worker=task["row_start"])
+            if name == "AIC_BW_DX_EARLY_GUEST_COUNT":
+                task["coordinate_system"] = "job_count"
+                task["job_count"] = task["row_count"]
+            if "_BW_SHARED_" in name and "expert_id" in task:
+                task.pop("expert_id")
+                task["coordinate_system"] = "local_tokens"
             wave = {}
             if with_waves:
                 wave_id = raw[layout["waves"] + core * layout["wave_stride"] + slot]
@@ -131,18 +223,27 @@ def decode(path, rank):
         experts_per_rank=header[12],
         topk=header[13],
         topk_weight_dtype="fp32" if header[14] else "bf16",
-        path_flags=header[15],
+        path_flags=flags_low,
+        capture_revision=revision,
+        detail=detail,
     )
 
 
 def chrome_events(events, origin, *, include_wait=True):
-    # A task envelope can contain more than one real dependency wait. Cut
-    # those intervals from its displayed work without moving other events.
+    # Remove time spent in dependency waits or in a Combine called by replay.
     waits = defaultdict(list)
+    replay_interruptions = defaultdict(list)
     for event in events:
+        core = event["core_id"]
+        span = (event["start_cycle"], event["end_cycle"])
         if event["name"].endswith("WAIT"):
-            waits[event["core_id"]].append((event["start_cycle"], event["end_cycle"]))
+            waits[core].append(span)
+        elif event["name"] in ("AIV_BW_COMBINE_PUT", "AIV_BW_COMBINE_LOCAL", "AIV_BW_COMBINE_MTE"):
+            replay_interruptions[core].append(span)
     waits = {core: merge_intervals(spans) for core, spans in waits.items()}
+    replay_interruptions = {
+        core: merge_intervals([*spans, *waits.get(core, ())]) for core, spans in replay_interruptions.items()
+    }
     result = []
     for event in events:
         name = event["name"]
@@ -151,7 +252,15 @@ def chrome_events(events, origin, *, include_wait=True):
             continue
         intervals = [(event["start_cycle"], event["end_cycle"])]
         if event["slot"] is not None and not is_wait:
-            for left, right in waits.get(event["core_id"], ()):
+            core = event["core_id"]
+            excluded = waits.get(core, ())
+            if name == "AIV_BW_REDISPATCH_X":
+                excluded = replay_interruptions.get(core, excluded)
+            for left, right in excluded:
+                if left >= event["end_cycle"]:
+                    break
+                if right <= event["start_cycle"]:
+                    continue
                 intervals = [(a, min(b, left)) for a, b in intervals if a < left] + [
                     (max(a, right), b) for a, b in intervals if b > right
                 ]
@@ -159,7 +268,12 @@ def chrome_events(events, origin, *, include_wait=True):
             if end <= start:
                 continue
             task = event["task"]
-            label = name + (f" e{task['expert_id']} m{task['row_start']} n{task['n_start']}" if task else "")
+            label = name
+            if task:
+                if "expert_id" in task:
+                    label += f" e{task['expert_id']}"
+                if "row_start" in task and "n_start" in task:
+                    label += f" m{task['row_start']} n{task['n_start']}"
             if name == "AIC_BW_DW2" and event.get("wave_id", -1) >= 0:
                 label = label.replace(name, name + "_EARLY", 1)
             if event.get("wave_id", -1) >= 0:
@@ -301,7 +415,7 @@ def wave_events(detail, *, include_wait=False):
             if task not in labels:
                 labels[task] = counters[key]
                 counters[key] += 1
-            if is_wait and labels[task] != 0:
+            if is_wait and labels[task] != 0 and not args.get("wait_tile_detail"):
                 continue
             label = f"wave_{wave}_{family}_{labels[task]}"
         elif family == "AIV_COMBINE" and args.get("task_flags") == 2:
@@ -324,12 +438,26 @@ def backward_events(detail, *, include_wait=False):
     # ReduceAndRouteTopkGrad records one outer interval per AIV. Its per-peer
     # sends are available with their original timestamps in the detail trace.
     dp_stages = {e["args"]["core_id"]: e["args"] for e in detail if e["args"]["event_family"] == "AIV_BW_DP_REDUCE"}
+    parents = {
+        "AIC_BW_SHARED_DHP": "AIC_BW_SHARED_INPUTS",
+        "AIC_BW_SHARED_DX_GATE": "AIC_BW_SHARED_GRADS",
+        "AIC_BW_SHARED_DX_UP": "AIC_BW_SHARED_GRADS",
+        "AIV_BW_SHARED_SWIGLU_GRAD": "AIV_BW_SHARED_SWIGLU",
+        "AIV_BW_SHARED_DZ_QUANT": "AIV_BW_SHARED_SWIGLU",
+    }
+    shared_stages = {(e["args"]["core_id"], e["args"]["event_family"]): e["args"] for e in detail
+                     if e["args"]["event_family"] in parents.values() and e["args"]["task_id"] is None}
     result = []
     for event in detail:
         args = event["args"]
         family = args["event_family"]
         wait = event["cat"] == "wait"
         if family in ("KERNEL_TIMING", "AIV_BW_DECODE_GATE_UP"):
+            continue
+        # Keep the enclosing stage on one lane in the overview. The detail view
+        # retains each actual shared compute tile and its local-token coordinates.
+        enclosing = shared_stages.get((args["core_id"], parents.get(family)))
+        if enclosing and enclosing["start_cycle"] <= args["start_cycle"] and args["end_cycle"] <= enclosing["end_cycle"]:
             continue
         if family == "AIV_BW_DP_SEND":
             stage = dp_stages.get(args["core_id"])

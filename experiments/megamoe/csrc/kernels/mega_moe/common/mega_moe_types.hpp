@@ -1,4 +1,12 @@
-// Copyright (c) 2026, Lu Lu
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See third-party/cann.LICENSE for the full text of the License.
+ */
 // Modified by SimpleBright_Man 2026
 
 #ifndef MEGA_MOE_TYPES_H
@@ -8,6 +16,8 @@
 #include "tensor_api/tensor.h"
 #include "mega_moe_quantized_tiling.hpp"
 #include "mega_moe_constants.hpp"
+#include "w8a8_replica.hpp"
+#include "mega_moe_w8a8_replica_window.hpp"
 #include "mega_moe_workspace.hpp"
 #include "mega_moe_bf16_workspace_view.hpp"
 #include "timer/ascend_timer_device.hpp"
@@ -16,10 +26,12 @@
 #endif
 #include "../mc2_common/mc2_moe_context.hpp"
 
-template <class Schema>
-class BasicAscendTimerDevice;
 struct MegaMoeTimerSchema;
 using AscendTimerDevice = BasicAscendTimerDevice<MegaMoeTimerSchema>;
+
+namespace MegaMoeSharedBF16 {
+struct ActivationCursor;
+}
 
 namespace MegaMoeImpl {
 
@@ -93,7 +105,12 @@ struct Bf16Params {
     uint32_t peerRowsGroups{0};
 };
 
+struct ForwardFixCarry;
+
 struct GMMAddrInfo {
+    MegaMoeBalance::MxReplica replica{};
+    uint32_t replicaSlot = 0;
+    __gm__ int32_t* combineRowsReady{nullptr};
     GM_ADDR aGlobal;
     GM_ADDR bGlobal;
     GM_ADDR aScaleGlobal;
@@ -106,11 +123,26 @@ struct GMMAddrInfo {
     __gm__ int32_t* gmm2CombineSyncCounter;
     __gm__ int32_t* gmmToEpilogueFlag;
     __gm__ int32_t* gmm1TileStatus;
+    __gm__ int32_t* gmm1UbTicket = nullptr;
+    int32_t* gmm1UbSequence = nullptr;
     __gm__ int32_t* sharedExpertGmm2TileCounter;
     uint32_t gmm1OutRowStride = 0;
+    MegaMoeSharedBF16::ActivationCursor* sharedActivation = nullptr;
+    GM_ADDR savedGateUp = nullptr;
+    uint64_t savedPlaneRows = 0;
+    float savedClampLimit = 0;
+    bool saveGateUpBf16 = false;
     void* routedA8W4Pipeline = nullptr;
+    bool eagerPublish = false;
+    ForwardFixCarry* fixCarry = nullptr;  // Only persistent W8A8 AIC contexts can defer a FIX_S batch.
+    MegaMoeBalance::ForwardReplicaPrefixes* guestPrefixes = nullptr;
+    uint32_t forwardPipeline = 0;  // W8A8 device-only policy, inert for other callers.
     // 仅 Wave 调试采集设置；其他调用保持空指针。
     AscendTimerDevice* timer = nullptr;
+#ifdef DEEPEP_MEGAMOE_TIMER
+    MegaMoeTrainTimerDevice* trainingTimer = nullptr;
+    uint32_t trainingRowInExpert = 0;
+#endif
 };
 
 #if defined(ENABLE_MEGA_MOE_LAYERED_KERNEL)
@@ -191,7 +223,8 @@ struct GmmExecutionConfig {
     BlockJobContext blockJob;
     int32_t groupedMatmulMode;
     bool isPerExpertWeightTensor;
-    bool isSharedPerExpertWeightTensor{false};
+    bool rowMajorWeight = false;
+    bool rowMajorWeightScale = false;
 };
 
 // 各流水阶段在同步 workspace 中为每个专家预留的 slot 数量。

@@ -1,0 +1,43 @@
+#include <cstdint>
+#include <cstring>
+#define ACLSHMEM_DEVICE
+#define __gm__
+#define ACLSHMEM_DEBUG_FUNC(...)
+constexpr uint32_t MAX_RETRY_TIMES = 1000000;
+namespace shm { constexpr uint32_t UDMA_CQ_DEPTH_DEFAULT = 4; }
+struct aclshmemi_jfc_cqe_ctx_t { uint32_t owner, status, substatus, entry_idx; } ring[4];
+struct aclshmemi_udma_queue_state_t { uint32_t cq_tail; } queue;
+struct aclshmemi_udma_cq_ctx_t { uintptr_t buf_addr, cqe_size, state_addr; };
+aclshmemi_udma_cq_ctx_t ctx{uintptr_t(ring), sizeof(ring[0]), uintptr_t(&queue)};
+struct aclshmemi_udma_qp_table_t { uintptr_t scq_ptr; } table{uintptr_t(&ctx)};
+struct aclshmemi_aiv_udma_info_t { uint32_t qp_num; } info{1};
+auto aclshmemi_udma_qp_info_fetch() { return &info; }
+auto aclshmemi_udma_active_table(aclshmemi_aiv_udma_info_t*) { return &table; }
+uint32_t refreshes, arrival, updates, last;
+void dcci_cachelines(uint8_t* p, uintptr_t) {
+    if (++refreshes == arrival) reinterpret_cast<aclshmemi_jfc_cqe_ctx_t*>(p)->owner ^= 1;
+}
+void trap() { throw 1; }
+void aclshmemi_udma_poll_cq_update_info(uint32_t, uint32_t entry, aclshmemi_udma_cq_ctx_t*,
+                                        aclshmemi_udma_queue_state_t*) { ++updates; last = entry; }
+@POLL@
+int main(int, char** argv) {
+    auto is = [&](const char* s) { return std::strcmp(argv[1], s) == 0; };
+    arrival = is("last") ? MAX_RETRY_TIMES : is("absent") ? MAX_RETRY_TIMES + 1 : 2;
+    uint32_t target = is("empty") ? 0 : 1;
+    ring[0] = {0, is("bad_status"), is("bad_substatus"), 123};
+    if (is("wrap") || is("wrap_absent")) {
+        queue.cq_tail = UINT32_MAX;
+        ring[3] = {1, 0, 0, 123};
+        target = 0;
+        if (is("wrap_absent")) arrival = MAX_RETRY_TIMES + 1;
+    }
+    bool failed = false;
+    try { aclshmemi_udma_poll_cq(0, 0, target); } catch (int) { failed = true; }
+    if (is("wrap_absent"))
+        return !failed || updates || queue.cq_tail != UINT32_MAX || refreshes != MAX_RETRY_TIMES;
+    if (is("empty")) return failed || updates || refreshes;
+    if (is("absent") || is("bad_status") || is("bad_substatus"))
+        return !failed || updates || queue.cq_tail || refreshes != (is("absent") ? MAX_RETRY_TIMES : arrival);
+    return failed || updates != 1 || last != 123 || queue.cq_tail != target || refreshes != arrival;
+}

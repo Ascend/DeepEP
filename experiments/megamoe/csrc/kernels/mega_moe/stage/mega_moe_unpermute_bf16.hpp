@@ -7,6 +7,7 @@
 #include "kernel_operator.h"
 #include <type_traits>
 #include "common/mega_moe_utils.hpp"
+#include "common/mega_moe_shared_bf16_args.hpp"
 
 namespace MegaMoeBF16Routing {
 
@@ -37,6 +38,47 @@ struct UnpermutePlan {
         return remaining < batchTokens ? remaining : batchTokens;
     }
 };
+
+struct SharedOutput {
+    uint64_t address = 0;
+    __gm__ int32_t* ready = nullptr;
+
+    __aicore__ inline bool Enabled() const { return address != 0; }
+
+    __aicore__ inline void WaitForRow(uint32_t row, uint32_t hidden, uint32_t& previousGroup) const
+    {
+        const uint32_t group = row / MegaMoeImpl::kBf16SharedDownRows;
+        if (previousGroup == group) return;
+        constexpr uint32_t columns = MegaMoeImpl::kBf16SharedDownColumns;
+        MegaMoeImpl::WaitUntilGmFlagAtLeast(
+            ready + group * MegaMoeImpl::INT_CACHELINE, (hidden + columns - 1) / columns);
+        previousGroup = group;
+    }
+
+    __aicore__ inline void Load(AscendC::LocalTensor<bfloat16_t> tile, uint64_t offset, uint32_t count) const
+    {
+        using namespace AscendC;
+        AscendC::GlobalTensor<bfloat16_t> data;
+        data.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(address));
+        data.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        AscendC::DataCopy(tile, data[offset], count);
+        MegaMoeImpl::SyncFuncStatic<AscendC::HardEvent::MTE2_V, EVENT_ID0>();
+    }
+};
+
+__aicore__ inline void MergeSharedOutput(AscendC::LocalTensor<bfloat16_t> routed,
+                                         AscendC::LocalTensor<bfloat16_t> shared,
+                                         AscendC::LocalTensor<float> sum, AscendC::LocalTensor<float> temp,
+                                         uint32_t length)
+{
+    using namespace AscendC;
+    Cast(sum, routed, RoundMode::CAST_NONE, length);
+    Cast(temp, shared, RoundMode::CAST_NONE, length);
+    PipeBarrier<PIPE_V>();
+    Add(sum, sum, temp, length);
+    PipeBarrier<PIPE_V>();
+    Cast(routed, sum, RoundMode::CAST_RINT, length);
+}
 
 template <bool HasDropped = false>
 __aicore__ inline void LoadUnpermuteInput(AscendC::LocalTensor<bfloat16_t> input,
@@ -92,7 +134,7 @@ __aicore__ inline float RouteWeight(GM_ADDR address, uint64_t route)
 template <typename TopkWeightT = bfloat16_t, bool HasDropped = false>
 __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, GM_ADDR outputAddr, uint32_t hidden,
                                     uint32_t topK, uint32_t tokenBegin, uint32_t tokenCount, uint32_t ubBytes,
-                                    GM_ADDR weightsAddr = nullptr, bool applyWeights = false)
+                                    GM_ADDR weightsAddr = nullptr, bool applyWeights = false, SharedOutput shared = {})
 {
     using namespace AscendC;
     const UnpermutePlan plan(hidden, topK, ubBytes);
@@ -125,6 +167,7 @@ __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, 
     SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
     SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
+    uint32_t sharedGroup = UINT32_MAX;
     for (uint32_t offset = 0; offset < tokenCount;) {
         const uint32_t count = plan.BatchCount(tokenCount - offset);
         // Scalar must finish reading the old index batch before MTE2 reuses UB.
@@ -171,6 +214,16 @@ __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, 
             WaitFlag<HardEvent::MTE3_V>(outputEvent);
             Cast(result, sum, RoundMode::CAST_RINT, hidden);
             PipeBarrier<PIPE_V>();
+            if (shared.Enabled()) {
+                const uint32_t localRow = tokenBegin + offset + token;
+                shared.WaitForRow(localRow, hidden, sharedGroup);
+                const auto input = rows[2 * hidden];
+                WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+                shared.Load(input, uint64_t{localRow} * hidden, hidden);
+                MergeSharedOutput(result, input, sum, converted, hidden);
+                PipeBarrier<PIPE_V>();
+                SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+            }
             SetFlag<HardEvent::V_MTE3>(outputEvent);
             WaitFlag<HardEvent::V_MTE3>(outputEvent);
             DataCopy(output[(uint64_t{tokenBegin} + offset + token) * hidden], result, hidden);
@@ -191,7 +244,8 @@ __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, 
 template <typename TopkWeightT = bfloat16_t, bool HasDropped = false>
 __aicore__ inline void UnpermuteByHiddenChunk(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, GM_ADDR outputAddr,
                                               uint32_t hidden, uint32_t topK, uint32_t tokenBegin, uint32_t tokenCount,
-                                              GM_ADDR weightsAddr = nullptr, bool applyWeights = false)
+                                              GM_ADDR weightsAddr = nullptr, bool applyWeights = false,
+                                              SharedOutput shared = {})
 {
     using namespace AscendC;
     if (tokenCount == 0) {
@@ -202,7 +256,7 @@ __aicore__ inline void UnpermuteByHiddenChunk(GM_ADDR indicesAddr, GM_ADDR expan
     TPipe pipe;
     TBuf<> bf16Buf;
     TBuf<> fp32Buf;
-    pipe.InitBuffer(bf16Buf, chunkCols * sizeof(bfloat16_t));
+    pipe.InitBuffer(bf16Buf, (shared.Enabled() ? 2 : 1) * chunkCols * sizeof(bfloat16_t));
     pipe.InitBuffer(fp32Buf, 2 * chunkCols * sizeof(float));
     auto row = bf16Buf.Get<bfloat16_t>();
     auto sum = fp32Buf.Get<float>();
@@ -214,6 +268,7 @@ __aicore__ inline void UnpermuteByHiddenChunk(GM_ADDR indicesAddr, GM_ADDR expan
     expandedX.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(expandedXAddr));
     output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(outputAddr));
 
+    uint32_t sharedGroup = UINT32_MAX;
     for (uint64_t token = tokenBegin; token < uint64_t{tokenBegin} + tokenCount; ++token) {
         for (uint32_t col = 0; col < hidden; col += chunkCols) {
             const uint32_t remaining = hidden - col;
@@ -234,6 +289,13 @@ __aicore__ inline void UnpermuteByHiddenChunk(GM_ADDR indicesAddr, GM_ADDR expan
                 SyncFunc<HardEvent::V_MTE2>();
             }
             Cast(row, sum, RoundMode::CAST_RINT, count);
+            if (shared.Enabled()) {
+                shared.WaitForRow(static_cast<uint32_t>(token), hidden, sharedGroup);
+                const auto input = row[chunkCols];
+                SyncFunc<HardEvent::V_MTE2>();
+                shared.Load(input, token * hidden + col, count);
+                MergeSharedOutput(row, input, sum, converted, count);
+            }
             SyncFunc<HardEvent::V_MTE3>();
             DataCopy(output[token * hidden + col], row, count);
             SyncFunc<HardEvent::MTE3_MTE2>();

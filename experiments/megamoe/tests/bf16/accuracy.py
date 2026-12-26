@@ -4,45 +4,87 @@
 """BF16 device accuracy against the small-operator and CPU FP64 references."""
 
 
-def combine_baseline(partial, args, rank, world, device):
+def combine_baseline(partial, args, rank, world, device, *, group=None):
     """Move route values through Gloo, then apply the selected NPU combine."""
     import torch
     import torch.distributed as dist
 
-    from npu_baseline import unpermute_routes
 
     m, h = args.seq, args.hidden
-    if args.inference:
-        weights = partial["weights"][rank * m : (rank + 1) * m].to(device=device, dtype=torch.float32)
-        for destination in range(world):
-            buffer = torch.zeros((m, args.topk, h), dtype=torch.float32)
+    # A dense [M, TopK, 2H+1] FP32 tensor is several GiB at 8K. Reduce one
+    # route slot and hidden-dimension chunk at a time. The route values remain
+    # bitwise payloads under BOR, and the destination accumulates slots in the
+    # same order as unpermute_routes.
+    max_reduce_bytes = 128 * 1024 * 1024
+    chunk_width = max(1, max_reduce_bytes // (m * 4))
+
+    def reduce_slot(destination, slot, key):
+        for begin in range(0, h, chunk_width):
+            end = min(begin + chunk_width, h)
+            buffer = torch.zeros((m, end - begin), dtype=torch.float32)
             for route in partial["routes"]:
-                mask = route["rows"] // m == destination
-                buffer[route["rows"][mask] % m, route["slots"][mask]] = route["y"][mask].float()
-            dist.reduce(buffer.view(torch.int32), dst=destination, op=dist.ReduceOp.BOR)
-            if destination == rank:
-                routes = buffer.to(device)
-                y = routes[:, 0] * weights[:, 0:1]
-                for slot in range(1, args.topk):
-                    y += routes[:, slot] * weights[:, slot : slot + 1]
-        return {"y": y.bfloat16().cpu()}
-    for destination in range(world):
-        # Every row/slot has one owning expert. FP32 carries BF16 y/dx and
-        # either BF16 or FP32 dp exactly; no route contributions are combined.
-        buffer = torch.zeros((m, args.topk, 2 * h + 1), dtype=torch.float32, device="cpu")
+                mask = (route["rows"] // m == destination) & (route["slots"] == slot)
+                if bool(mask.any()):
+                    rows = route["rows"][mask] % m
+                    buffer[rows] = route[key][mask, begin:end].float()
+            dist.reduce(buffer.view(torch.int32), dst=destination, op=dist.ReduceOp.BOR, group=group)
+            yield begin, end, buffer
+
+    def reduce_dp(destination, slot):
+        buffer = torch.zeros((m, 1), dtype=torch.float32)
         for route in partial["routes"]:
-            mask = route["rows"] // m == destination
-            rows, slots = route["rows"][mask] % m, route["slots"][mask]
-            buffer[rows, slots, :h] = route["y"][mask].float()
-            buffer[rows, slots, h : 2 * h] = route["dx"][mask].float()
-            buffer[rows, slots, -1] = route["dp"][mask].float()
-        # Each slot has a single writer. Transport its bits, including negative zero.
-        dist.reduce(buffer.view(torch.int32), dst=destination, op=dist.ReduceOp.BOR)
-        if rank == destination:
-            ids = partial["ids"][rank * m : (rank + 1) * m]
-            result = unpermute_routes(
-                buffer, ids, device, reference=partial["reference"], topk_weight_dtype=partial["topk_weight_dtype"]
-            )
+            mask = (route["rows"] // m == destination) & (route["slots"] == slot)
+            if bool(mask.any()):
+                rows = route["rows"][mask] % m
+                buffer[rows, 0] = route["dp"][mask].float()
+        dist.reduce(buffer.view(torch.int32), dst=destination, op=dist.ReduceOp.BOR, group=group)
+        return buffer
+
+    if args.inference:
+        for destination in range(world):
+            y = None
+            if destination == rank:
+                weights = partial["weights"][rank * m : (rank + 1) * m].to(device=device, dtype=torch.float32)
+                y = torch.empty((m, h), dtype=torch.float32, device=device)
+            for slot in range(args.topk):
+                for begin, end, buffer in reduce_slot(destination, slot, "y"):
+                    if destination == rank:
+                        term = buffer.to(device) * weights[:, slot : slot + 1]
+                        if slot == 0:
+                            y[:, begin:end] = term
+                        else:
+                            y[:, begin:end].add_(term)
+            if destination == rank:
+                result = {"y": y.bfloat16().cpu()}
+        return result
+
+    if partial["reference"] not in ("megamoe", "bigop", "w8a8"):
+        raise ValueError(f"Unknown NPU reference: {partial['reference']}")
+    if partial["topk_weight_dtype"] not in (torch.bfloat16, torch.float32):
+        raise ValueError("Route-weight gradients require BF16 or FP32")
+
+    for destination in range(world):
+        y = dx = dtopk_weights = None
+        if destination == rank:
+            y = torch.zeros((m, h), dtype=torch.float32, device=device)
+            dx = torch.zeros((m, h), dtype=torch.float32, device=device)
+            dtopk_weights = torch.empty((m, args.topk), dtype=partial["topk_weight_dtype"])
+        for slot in range(args.topk):
+            for begin, end, buffer in reduce_slot(destination, slot, "y"):
+                if destination == rank:
+                    y[:, begin:end].add_(buffer.to(device))
+            for begin, end, buffer in reduce_slot(destination, slot, "dx"):
+                if destination == rank:
+                    dx[:, begin:end].add_(buffer.to(device))
+            buffer = reduce_dp(destination, slot)
+            if destination == rank:
+                dtopk_weights[:, slot] = buffer[:, 0].to(dtopk_weights.dtype)
+        if destination == rank:
+            result = {
+                "dtopk_weights": dtopk_weights,
+                "y": y.bfloat16().cpu(),
+                "dx": dx.bfloat16().cpu(),
+            }
     result.update(dw1=partial["dw1"], dw2=partial["dw2"])
     return result
 
@@ -53,14 +95,7 @@ def local_truth(inputs, args, rank):
     from cpu_reference import run_reference
 
     result = run_reference(
-        inputs,
-        rank * args.expert_per_rank,
-        args.chunk_rows,
-        args.swiglu_limit,
-        forward_only=args.inference,
-        activation=args.activation,
-        beta_gate=args.act_beta_gate,
-        beta_up=args.act_beta_up,
+        inputs, rank * args.expert_per_rank, args.chunk_rows, args.swiglu_limit, forward_only=args.inference
     )
     sl = slice(rank * args.seq, (rank + 1) * args.seq)
     for name in ("y",) if args.inference else ("y", "dx", "dtopk_weights"):
@@ -85,9 +120,6 @@ def prepare_references(inputs, args, rank, world, device, mode, trace, phase):
                 reference="bigop",
                 inference=args.inference,
                 trace=trace if mode == "bf16" else None,
-                activation=args.activation,
-                beta_gate=args.act_beta_gate,
-                beta_up=args.act_beta_up,
             ),
             args,
             rank,
@@ -100,17 +132,7 @@ def prepare_references(inputs, args, rank, world, device, mode, trace, phase):
     else:
         with phase("megamoe_contract_reference"):
             mixed_baseline = combine_baseline(
-                run_baseline(
-                    inputs,
-                    device,
-                    rank * args.expert_per_rank,
-                    mode,
-                    args.swiglu_limit,
-                    trace=trace,
-                    activation=args.activation,
-                    beta_gate=args.act_beta_gate,
-                    beta_up=args.act_beta_up,
-                ),
+                run_baseline(inputs, device, rank * args.expert_per_rank, mode, args.swiglu_limit, trace=trace),
                 args,
                 rank,
                 world,

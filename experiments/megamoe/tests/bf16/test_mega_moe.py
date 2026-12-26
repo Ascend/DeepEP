@@ -26,6 +26,8 @@ import traceback
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+
 from accuracy import check_accuracy, combine_baseline, prepare_references
 from perf_compare import group_performance, fused_forward, measure, performance_summary, summarize_event_rounds
 
@@ -78,7 +80,7 @@ def parse_args(argv=None):
         default=None,
         help="Explicit ATK ratio limits; default 5 / 1.5 / 1.5, number_count_radio stays 2",
     )
-    parser.add_argument("--suite", choices=("priority", "model", "dtype", "gather", "situ", "all"), default=None)
+    parser.add_argument("--suite", choices=("priority", "model", "dtype", "gather", "all"), default=None)
     parser.add_argument(
         "--skip-mxfp8",
         action="store_true",
@@ -138,17 +140,6 @@ def parse_args(argv=None):
     )
     parser.add_argument("--save-gmm1-output", choices=("none", "bf16", "mxfp8"), default="bf16")
     parser.add_argument("--swiglu-limit", type=float, default=0.0)
-    parser.add_argument(
-        "--activation",
-        choices=("swiglu", "situglu"),
-        default="swiglu",
-        help="FFN activation family; situglu is Kimi K3 SiTU-GLU and requires swiglu-limit <= 0",
-    )
-    parser.add_argument(
-        "--act-betas",
-        default="4.0,25",
-        help="SiTU-GLU 'beta_gate,beta_up' softcap betas; an empty up (e.g. 4.0,) keeps the up branch linear",
-    )
     parser.add_argument("--seed", type=int, default=20260825)
     parser.add_argument("--chunk-rows", type=int, default=256, help="CPU FP64 expert-row chunk size")
     parser.add_argument(
@@ -171,6 +162,10 @@ def parse_args(argv=None):
         "--save-topk-grad",
         action="store_true",
         help="Save each rank's complete dTopK tensor on CPU for offline bitwise comparison",
+    )
+    parser.add_argument(
+        "--kernel-benchmark", choices=("host", "device"),
+        help="Measure individual training kernels after host rendezvous; device adds a barrier on the launch stream",
     )
     parser.add_argument(
         "--profile-forward-kernel",
@@ -242,6 +237,8 @@ def parse_args(argv=None):
         parser.error("--inference supports accuracy and performance; the training backward Timer requires training")
     if args.bitwise and args.skip == "precision":
         parser.error("--bitwise requires precision")
+    if args.kernel_benchmark and args.inference:
+        parser.error("--kernel-benchmark requires training")
     if args.profile_forward_kernel and (args.inference or args.skip == "performance"):
         parser.error("--profile-forward-kernel requires training performance")
     if args.save_topk_grad and args.inference:
@@ -334,23 +331,6 @@ def parse_args(argv=None):
         parser.error("local-mem-size must be positive and aligned to 2 MiB")
     if "LOCAL_WORLD_SIZE" in os.environ and int(os.environ["LOCAL_WORLD_SIZE"]) != len(args.devices):
         parser.error("The device list must match torchrun's local process count")
-    # SiTU-GLU activation contract (mirrors deep_ep_experimental._bf16._resolve_activation).
-    parts = [part.strip() for part in str(args.act_betas).split(",")]
-    if len(parts) != 2:
-        parser.error("--act-betas must be 'beta_gate,beta_up' (an empty up keeps the branch linear)")
-    args.act_beta_gate = float(parts[0])
-    args.act_beta_up = float(parts[1]) if parts[1] else 0.0
-    args.act_clamp = None
-    if args.activation == "situglu":
-        if args.swiglu_limit > 0:
-            parser.error("situglu bounds both branches with its own softcap; swiglu-limit must be <= 0")
-        if args.act_beta_gate <= 0:
-            parser.error("--act-betas beta_gate must be positive for situglu")
-        if args.act_beta_up < 0:
-            parser.error("--act-betas beta_up must be 0 (linear up) or positive for situglu")
-        args.act_clamp = (args.act_beta_gate, args.act_beta_up if args.act_beta_up > 0 else None)
-    elif args.swiglu_limit < 0:
-        parser.error("swiglu-limit must be nonnegative")
     return args
 
 
@@ -365,7 +345,7 @@ def suite_cases(args, *, include_skipped=False):
         seen.add(identity)
         if not item.get("covers", "").strip():
             raise ValueError(f"Missing coverage rationale in {identity}")
-        if not item["suites"] or set(item["suites"]) - {"priority", "model", "dtype", "gather", "situ"}:
+        if not item["suites"] or set(item["suites"]) - {"priority", "model", "dtype", "gather"}:
             raise ValueError(f"Invalid suite membership in {identity}")
         unknown = set(item) - set(defaults) - {"id", "suites", "covers"}
         if unknown:
@@ -402,6 +382,8 @@ def launch_options(args):
         argv.append("--tensor-hashes")
     if args.save_topk_grad:
         argv.append("--save-topk-grad")
+    if getattr(args, "kernel_benchmark", None):
+        argv.extend(("--kernel-benchmark", args.kernel_benchmark))
     if args.profile_forward_kernel:
         argv.append("--profile-forward-kernel")
     if args.atk:
@@ -621,6 +603,13 @@ def suite_performance_summary(cases, args):
             perf = result["ranks"][0]["performance"]
         except (OSError, KeyError, IndexError, ValueError):
             continue
+        if perf.get("kernel_alignment"):
+            stats = result["ep_performance"]
+            rows.append(
+                f"[KERNEL] {record['id']} forward={stats['forward_kernel_ms']['median']:.3f} ms "
+                f"backward={stats['backward_kernel_ms']['median']:.3f} ms"
+            )
+            continue
         config = record["config"]
         speeds = perf.get("baseline", {}).get("speedup") or {}
         mfu = perf.get("mfu", {})
@@ -644,8 +633,8 @@ def suite_performance_summary(cases, args):
             f"{mfu_cell:<12}"
             f"{floor_cell:<20}" + (f"{overhead:>+12.2f}" if overhead is not None else f"{'--':>12}")
         )
-    if not rows:
-        return []
+    if not rows or getattr(args, "kernel_benchmark", None):
+        return rows
     header = (
         f"[SUMMARY] {len(rows)} shapes @ EP{len(args.devices)} save={args.save_gmm1_output} "
         f"warmup={args.warmup} loops={args.loops} (rank 0 median)"
@@ -1194,8 +1183,6 @@ def execute_case(local_rank, args, rank, world, op, phase_seconds, execution_mod
             save_gmm1_output=args.save_gmm1_output,
             swiglu_limit=args.swiglu_limit,
             api=args.api,
-            activation=args.activation,
-            activation_clamp=args.act_clamp,
         )
         if not args.inference:
             y.backward(dy)
@@ -1350,6 +1337,8 @@ def collect_timer(op, tensors, capacity, args, rank, world, output):
     x, ids, p, w1, w2, dy = tensors
 
     def snapshot():
+        if args.kernel_benchmark:
+            finish_previous(dist.group.WORLD)
         for leaf in (x, p, w1, w2):
             leaf.grad = None
         y, counts = fused_forward(
@@ -1363,9 +1352,9 @@ def collect_timer(op, tensors, capacity, args, rank, world, output):
             save_gmm1_output=args.save_gmm1_output,
             swiglu_limit=args.swiglu_limit,
             api=args.api,
-            activation=args.activation,
-            activation_clamp=args.act_clamp,
         )
+        if args.kernel_benchmark:
+            finish_previous(dist.group.WORLD)
         y.backward(dy)
         torch.npu.synchronize()
         return {
@@ -1373,14 +1362,21 @@ def collect_timer(op, tensors, capacity, args, rank, world, output):
             for name, value in dict(y=y, counts=counts, dx=x.grad, dp=p.grad, dw1=w1.grad, dw2=w2.grad).items()
         }
 
-    dist.barrier()
-    plain = snapshot()
-    dist.barrier()
+    from training_kernel_benchmark import device_entry, finish_previous
     from deep_ep_experimental.megamoe.timer.bf16.capture import TimerCapture
 
-    with TimerCapture(op, enabled=rank in ranks) as capture:
-        timed = snapshot()
+    if args.kernel_benchmark == "device":
+        with device_entry("host"):
+            host_result = snapshot()
+    with device_entry(args.kernel_benchmark):
+        dist.barrier()
+        plain = snapshot()
+        dist.barrier()
+        with TimerCapture(op, enabled=rank in ranks) as capture:
+            timed = snapshot()
     checks = {name: plain[name] == timed[name] for name in plain}
+    if args.kernel_benchmark == "device":
+        checks.update({f"entry_{name}": plain[name] == host_result[name] for name in plain})
     capture.export(output / "timer", parse=False)
     dist.barrier()
     if rank == 0:
