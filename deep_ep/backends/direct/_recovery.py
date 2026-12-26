@@ -189,32 +189,48 @@ class Recovery:
         nonce = secrets.randbits(62) + 1 if buffer.rank == 0 else None
         self.generation = _bootstrap_all_gather(buffer.group, None, buffer.num_ranks, nonce)[0]
 
-    def enable_at_construction(self, buffer):
+    @classmethod
+    def enable_at_construction(cls, buffer):
         from .buffer import _ORPHANED_NATIVE_RESOURCES, _bootstrap_all_gather
 
-        error = None
+        native = buffer._native
+        ready_vote_pending = False
         try:
-            buffer._native._enable_fast_recovery(self.generation)
-        except Exception as exc:
-            error = str(exc) or type(exc).__name__
-        # No rank may enter the initial device barrier on its own.
-        failures = _bootstrap_all_gather(buffer.group, None, buffer.num_ranks, error)
-        if any(failures):
-            # No user work has launched. A failed constructor returns no Buffer
-            # to retry cleanup, so retry once locally without collective frees.
+            recovery = cls(buffer)
+            error = None
+            try:
+                native._enable_fast_recovery(recovery.generation)
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+            ready_vote_pending = error is None
+            failures = _bootstrap_all_gather(buffer.group, None, buffer.num_ranks, error)
+            if not any(failures):
+                return recovery
+            ready_vote_pending = False
+            raise RuntimeError(f"fast recovery initialization failed: {failures}")
+        except BaseException as failure:
             buffer._destroyed = True
-            message = f"fast recovery initialization failed: {failures}"
+            if ready_vote_pending:
+                # Peers may have received our success and entered the device barrier.
+                # Keep their target alive and prevent collective teardown from GC.
+                _ORPHANED_NATIVE_RESOURCES.append((native,))
+                try:
+                    native._freeze()
+                except Exception:
+                    logging.getLogger(__name__).exception("Failed to freeze retained Buffer during initialization")
+                raise
+
+            # No rank can pass the readiness check. Retry local rollback once.
             for attempt in range(2):
                 try:
-                    buffer._native.abort_local()
+                    native.abort_local()
                     break
                 except Exception as exc:
                     if attempt == 1:
-                        # Never let GC attempt collective teardown on this rank.
-                        _ORPHANED_NATIVE_RESOURCES.append((buffer._native,))
-                        raise RuntimeError(f"{message}. Local rollback failed: {exc}") from exc
+                        _ORPHANED_NATIVE_RESOURCES.append((native,))
+                        raise RuntimeError(f"{failure}. Local rollback failed: {exc}") from exc
             buffer._native = None
-            raise RuntimeError(message)
+            raise
 
     def stop(self, buffer):
         # Called under the lifecycle lock, never the dispatch or bootstrap lock.
@@ -237,7 +253,7 @@ class Recovery:
 
         if not self.frozen or self.pid != os.getpid() or _is_capturing():
             raise RuntimeError("read a frozen Buffer in the original process outside graph capture")
-        generation, submitted, completed, digest, _ = buffer._native._prepare_resume(self.generation)
+        generation, submitted, completed, digest = buffer._native._prepare_resume(self.generation)
         if generation != self.generation:
             raise RuntimeError("stale Buffer generation")
         capacity = buffer.num_max_tokens_per_rank or 0

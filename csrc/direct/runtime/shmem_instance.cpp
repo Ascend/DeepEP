@@ -658,7 +658,6 @@ std::vector<int64_t> ShmemInstance::PrepareResume(int64_t generation)
             aclrtMemcpy(&record, sizeof(record), recovery_->Address(), sizeof(record), ACL_MEMCPY_DEVICE_TO_HOST));
         return record;
     });
-    state.push_back(notify_host_pending_);
     resume_prepared_ = state[1] == state[2];
     return state;
 }

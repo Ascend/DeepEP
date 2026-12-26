@@ -60,9 +60,7 @@ class BufferLifecycle:
     def _enable_recovery(self):
         from ._recovery import Recovery
 
-        recovery = Recovery(self)
-        recovery.enable_at_construction(self)
-        self._recovery = recovery
+        self._recovery = Recovery.enable_at_construction(self)
         self._handle_token = object()
 
     def _require_recovery(self):

@@ -104,7 +104,7 @@ def make_buffer(monkeypatch, request):
         runtime.bootstrap_uid = args[7]
         runtime.is_initialized.return_value = runtime.local_abort_started.return_value = True
         runtime.num_device_aiv.return_value = 64
-        runtime._prepare_resume.side_effect = lambda generation: (generation, 3, 3, 77, False)
+        runtime._prepare_resume.side_effect = lambda generation: (generation, 3, 3, 77)
         return runtime
 
     factory = Mock()
@@ -174,6 +174,44 @@ def test_constructor_rollback(make_buffer, monkeypatch, failures):
     assert retained == ([(native,)] if failures == 2 else [])
     if failures == 2:
         assert "rollback failed" in str(caught.value)
+
+
+@pytest.mark.parametrize("stage", ["generation", "ready", "failed", "freeze_error"])
+def test_constructor_lost_exchange(make_buffer, monkeypatch, stage):
+    from deep_ep.backends.direct import buffer
+
+    native, retained = Mock(), []
+    monkeypatch.setattr(buffer, "_ORPHANED_NATIVE_RESOURCES", retained)
+    if stage == "failed":
+        native._enable_fast_recovery.side_effect = RuntimeError("record allocation failed")
+    if stage == "freeze_error":
+        native._freeze.side_effect = RuntimeError("freeze failed")
+    timeout = TimeoutError("lost initialization exchange")
+    lost_call = 3 if stage == "generation" else 4  # After bootstrap and UID.
+
+    def exchange(group, comm, size, value):
+        if gather.call_count == lost_call:
+            raise timeout
+        return [value] * size
+
+    gather = Mock(side_effect=exchange)
+    monkeypatch.setattr(buffer, "_bootstrap_all_gather", gather)
+    with pytest.raises(TimeoutError) as caught:
+        make_buffer(enable_fast_recovery=True, native=native)
+    assert caught.value is timeout
+    assert gather.call_count == lost_call
+    assert native._enable_fast_recovery.call_count == int(stage != "generation")
+    native.abort_initialization.assert_not_called()
+    native.barrier.assert_not_called()
+    native.elastic_barrier.assert_not_called()
+    native.destroy.assert_not_called()
+    if stage in ("ready", "freeze_error"):
+        native._freeze.assert_called_once_with()
+        native.abort_local.assert_not_called()
+        assert retained == [(native,)]
+    else:
+        native.abort_local.assert_called_once_with()
+        assert not retained
 
 
 def test_recovery_is_opt_in(make_buffer):
@@ -302,7 +340,7 @@ def test_refusal_stays_frozen(make_buffer, monkeypatch, error):
     elif error != "missing_stop":
         buf.abort_host_wait()
     if error == "stale":
-        native._prepare_resume.side_effect = lambda generation: (generation + 1, 3, 3, 77, False)
+        native._prepare_resume.side_effect = lambda generation: (generation + 1, 3, 3, 77)
     if error == "prepare":
         native._prepare_resume.side_effect = RuntimeError("record changed during recheck")
 
@@ -451,7 +489,7 @@ def test_resume_in_place(make_buffer, monkeypatch, completed, change):
     v1 = isinstance(buf, buffer.Buffer)
     old, token = buf._native, buf._handle_token
     generation = buf._recovery.generation
-    old._prepare_resume.side_effect = lambda expected: (generation, 3, completed, 77, True)
+    old._prepare_resume.side_effect = lambda expected: (generation, 3, completed, 77)
     stream, trace = buf.get_comm_stream(), buf._trace_session
     if v1:
         slot, handle = buf._slot, buffer._V1Handle((), buf)
