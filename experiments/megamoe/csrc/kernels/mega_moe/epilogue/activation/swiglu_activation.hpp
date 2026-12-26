@@ -59,6 +59,13 @@ __aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& co
             AscendC::Reg::UpdateMask<bfloat16_t>(additionalPaddingStoreMaskElementCount);
 
         for (uint16_t rowIndex = 0; rowIndex < rowLoopCount; rowIndex++) {
+#ifdef DEEPEP_EP32_TOKEN_INT8
+            AscendC::Reg::RegTensor<float> tokenScale;
+            AscendC::Reg::DataCopy<float, AscendC::Reg::LoadDist::DIST_BRC_B32>(
+                tokenScale, reinterpret_cast<__ubuf__ float*>(128U * 1024U) + rowIndex * 8U);
+            // FIX already includes the calibrated 1/128 weight multiplier.
+            AscendC::Reg::Muls(tokenScale, tokenScale, 128.0f, fullMask);
+#endif
             if constexpr (FuseTopkWeight) {
                 AscendC::Reg::DataCopy<float, AscendC::Reg::LoadDist::DIST_BRC_B32>(
                     weightReg, context.topkWeights + rowIndex * INT32_PER_256B + WEIGHT_INDEX);
@@ -73,6 +80,10 @@ __aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& co
                 AscendC::Reg::Cast<float, InputType, CAST_INPUT_TO_FP32>(gateFp32Reg, gateReg, fullMask);
                 AscendC::Reg::Cast<float, InputType, CAST_INPUT_TO_FP32>(upFp32Reg, upReg, fullMask);
 
+#ifdef DEEPEP_EP32_TOKEN_INT8
+                AscendC::Reg::Mul(gateFp32Reg, gateFp32Reg, tokenScale, fullMask);
+                AscendC::Reg::Mul(upFp32Reg, upFp32Reg, tokenScale, fullMask);
+#endif
                 if constexpr (!IsStep) {
                     AscendC::Reg::Mins(gateFp32Reg, gateFp32Reg, params.clampLimit, fullMask);
                 }

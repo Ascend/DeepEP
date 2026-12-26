@@ -160,6 +160,30 @@ __simd_callee__ inline void AddOutputRow(AscendC::Reg::RegTensor<float>& sum, __
     }
 }
 
+#ifdef DEEPEP_EP32_READY_RETURN
+// Preserve the original k positions. Issue all selected rows before a
+// single MTE2->V handoff and accumulate in registers in ascending slot order.
+__simd_vf__ inline void TokenSumVF(__ubuf__ bfloat16_t* rows, __ubuf__ float* weights,
+                                   __ubuf__ float* sumOut, uint32_t mask)
+{
+    using namespace AscendC::Reg;
+    constexpr uint32_t stride = 17U * 256U;
+    auto active = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> weight, sum;
+    for (uint32_t i = 0; i < RETURN_H; i += AscendC::GetVecLen() / sizeof(float)) {
+        Duplicate(sum, 0.0F, active);
+#pragma unroll
+        for (uint32_t k = 0; k < 8; ++k) {
+            if (mask & (1U << k)) {
+                LoadAlign<float, LoadDist::DIST_BRC_B32>(weight, weights + k);
+                AddOutputRow<false>(sum, rows + k * stride + i, weight, active);
+            }
+        }
+        StoreAlign(sumOut + i, sum, active);
+    }
+}
+#endif
+
 constexpr AscendC::Reg::CastTrait FINAL_BF16 = {
     AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT,
     AscendC::Reg::MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};

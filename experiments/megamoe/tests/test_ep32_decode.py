@@ -203,6 +203,12 @@ int main() {
         }
     }
 #endif
+    Ep32Geometry token{20,8,4096,1536,0,false,{},true,512,true,true};
+    assert(launch_ep32_jit(28,248*1024,nullptr,{data},false,true,false,false,token)=="mega_moe_ep32_i8_token");
+    assert(has("EP32_TOKEN_INT8") && has("EP32_PACKTAIL") && !has("EP32_NATIVE"));
+    token.tokenInt8=false;
+    assert(launch_ep32_jit(28,248*1024,nullptr,{data},false,true,false,false,token)=="mega_moe_ep32_packtail");
+    assert(!has("EP32_TOKEN_INT8"));
     Ep32Geometry shapes[] = {{13,6,5120,2304,1}, {12,3,5120,2304,1}, {1,1,1024,256,0},
                              {8,4,4096,1664,2}, {128,32,8192,4096,8}, {4,3,1088,384,1},
                              {13,6,2304,2304,1}};
@@ -304,4 +310,61 @@ int main(){
 """
     exe = tmp_path/'direct_geometry'
     subprocess.run([compiler,'-std=c++17','-Icsrc','-x','c++','-','-o',exe],cwd=ROOT,input=code,text=True,check=True)
+    subprocess.run([exe],check=True)
+
+
+def test_ready_return_grouping(tmp_path):
+    """Run the device batching code with a recording transport."""
+    compiler = shutil.which("g++")
+    if not compiler:
+        pytest.skip("requires a C++17 compiler")
+    header = (ROOT / "csrc/kernels/mega_moe_ep32/stage/mega_moe_hierarchical_reduce.hpp").read_text()
+    start = header.index("struct ReadyReturns {")
+    code = r"""
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#define __aicore__
+#define __ubuf__
+using GM_ADDR = uint8_t*;
+constexpr unsigned RETURN_BYTES=4128;
+uint8_t rx[512*8192],tx[512*8192];
+struct Mem {GM_ADDR combinePartialRecvPtr=rx,combinePartialSendPtr=tx;};
+struct Params {Mem peermemInfo;};
+int writes[512], calls;
+void RocePutBytes(GM_ADDR dst,GM_ADDR src,unsigned bytes,unsigned peer,GM_ADDR,unsigned qp) {
+    assert(dst-rx==src-tx && peer==16 && qp==8 && bytes%RETURN_BYTES==0);
+    const auto n=bytes/RETURN_BYTES;
+    assert(n==1 || n==2 || n==4);
+    ++calls;
+    for(unsigned i=0;i<n;++i) assert(++writes[(dst-rx)/RETURN_BYTES+i]==1);
+}
+"""
+    code += header[start:header.index("\n};",start)+3]
+    code += r"""
+int main() {
+    for(unsigned mask=1;mask<256;++mask) {
+        if (__builtin_popcount(mask)>4) continue;
+        std::array<unsigned,4> group{};
+        unsigned count=0;
+        for(unsigned i=0;i<8;++i) if(mask>>i&1) group[count++]=504+i;
+        do {
+            std::fill(writes,writes+512,0);
+            calls=0;
+            ReadyReturns batch;
+            for(unsigned j=0;j<count;++j) batch.Add(group[j]);
+            batch.Flush(Params{},7,16,nullptr);
+            assert(!batch.used);
+            for(unsigned i=0;i<8;++i)
+                assert(writes[504+i]==int(mask>>i&1));
+            if (mask==15) assert(calls==1);
+            if (mask==7) assert(calls==2);
+            if (mask==85) assert(calls==4);
+        } while(std::next_permutation(group.begin(),group.begin()+count));
+    }
+}
+"""
+    exe = tmp_path/"ready"
+    subprocess.run([compiler,"-std=c++17","-x","c++","-","-o",exe],input=code,text=True,check=True)
     subprocess.run([exe],check=True)

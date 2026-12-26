@@ -204,3 +204,30 @@ def test_packtail_record(up, n, k):
         idx = idx.reshape(2,-1,128).transpose(1,0,2).ravel()
     np.testing.assert_array_equal(out, decode_ep32_pairs(w,meta)[0,idx])
     np.testing.assert_array_equal(fix.ravel()[-8*n:].reshape(n,8), meta.ravel()[-8*n:].reshape(n,8)[idx])
+
+
+def test_buffered_token_scales_are_applied_before_swiglu():
+    from deep_ep_experimental.megamoe.liquid_quant import calibrated_forward
+    rng = np.random.default_rng(60)
+    w1 = quantize_weights(rng.normal(0, 0.08, (128, 64)))
+    w2 = quantize_weights(rng.normal(0, 0.08, (64, 64)))
+    q = np.repeat(rng.integers(-127, 128, (1, 64), dtype=np.int8), 4, axis=0)
+    s = np.array([1/128, 1/512, 1/1024, 1/64], np.float32)
+    token = calibrated_forward(q, w1, w2, token_scale=s)
+    expected = calibrated_forward(q.astype(np.float32) / 128, w1, w2)
+    np.testing.assert_array_equal(token[0], expected[0])
+    np.testing.assert_array_equal(token[::-1], calibrated_forward(q, w1, w2, token_scale=s[::-1]))
+    assert len(np.unique(token, axis=0)) == 4
+    for invalid in (s[:2], s * 0, -s, s + np.inf):
+        with pytest.raises(ValueError):
+            calibrated_forward(q, w1, w2, token_scale=invalid)
+
+
+def test_token_golden_contract():
+    from deep_ep_experimental.megamoe.benchmark import load_config
+    from deep_ep_experimental.megamoe.golden import contract
+    cfg = dict(load_config("e640"), liquid=True)
+    for bs in (448, 512):
+        spec = contract(cfg, 32, bs, "int8", "ref-balanced", 0)
+        assert spec["numerical_contract"] == "liquid_k64_token_int8_v1"
+        assert spec != contract(cfg, 32, bs, "bf16", "ref-balanced", 0)

@@ -9,6 +9,9 @@
 #ifdef DEEPEP_EP32_PACKTAIL
 #define DEEPEP_EP32_PACK_AIV0_TAIL 6U
 #define DEEPEP_EP32_PACK_GROUP 1
+#if defined(DEEPEP_EP32_TOKEN_INT8) && defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
+#define DEEPEP_EP32_READY_RETURN 1
+#endif
 #endif
 
 #include <cstddef>

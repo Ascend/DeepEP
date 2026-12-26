@@ -33,6 +33,7 @@ struct Ep32Geometry {
     bool liquid = false;
     uint32_t batch = 96;
     bool packTail = false;
+    bool tokenInt8 = false;
 };
 std::string launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, const MteLaunchArgs& args,
                      bool small_batch, bool int64_ids, bool tiled, bool cumulative,

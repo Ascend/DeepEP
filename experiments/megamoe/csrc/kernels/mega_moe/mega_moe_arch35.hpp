@@ -1291,7 +1291,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
     }
 #ifdef DEEPEP_MEGAMOE_ROCE
 #if defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
-#ifdef DEEPEP_EP32_NATIVE
+#if defined(DEEPEP_EP32_NATIVE) || defined(DEEPEP_EP32_TOKEN_INT8)
     constexpr bool earlyMetadata = true;
 #else
     const bool earlyMetadata = UseHierarchicalRoce(params_.tilingData) && params_.inputScaleGmAddr == nullptr;

@@ -188,7 +188,7 @@ buf.destroy()
 
 #### Pack42 双机复现
 
-`--packtail` 选择 EP32 INT8×INT4 的 Pack42 版本，使用 E640、H4096、I1536、TopK8、无共享专家和 BF16 输入输出。路由用 `ref-balanced`，与 moe-comm-bench 的严格均衡路由逐元素对齐（路由种子 0，hot_multiplier_x2=2）。只验证了 BS448、BS512 的合成负载。
+历史基线使用 `--packtail --input bf16` 选择 EP32 INT8×INT4 的 Pack42 版本，模型为 E640、H4096、I1536、TopK8，无共享专家，输入输出为 BF16。路由用 `ref-balanced`，与 moe-comm-bench 的严格均衡路由逐元素对齐（路由种子 0，hot_multiplier_x2=2）。只验证了 BS448、BS512 的合成负载。
 
 每个专家使用完整 M。AIV0 解码 K128 记录中的 INT4 权重和 K64 参数，完成最后一批权重写入后接手末 6 个专家的 Combine。AIV1 继续处理网关归并和跨机回传。网关把远端贡献按行量化为 INT8，连同 FP32 scale 发送，连续行最多合并 4 行。两机须使用相同的构建。
 
@@ -212,6 +212,36 @@ UBX 双机 Ascend 950PR 的历史实测如下。预热 15 次，采集 30 轮，
 |---:|---:|---:|---:|
 | 448 | 32/32 | 0.6780% | 902.30 µs |
 | 512 | 32/32 | 0.6774% | 972.67 µs |
+
+#### PackTail 上游已量化的 INT8 输入
+
+用 `mma_type="int8xint4"` 创建 EP32 E640 S0 缓冲区。上游直接写入 `buf.x[:bs]`（连续 INT8，形状 [BS,4096]，范围 [-127,127]）和 `buf.x_sf[:bs]`（连续 FP32，形状 [BS]，有限正数）。每行按 `real = code * scale` 解释。若上游使用平滑系数，权重必须已做对应变换。调用前确保缓冲区内容有效，同一轮所有 rank 选择相同输入模式。
+
+```python
+from deep_ep_experimental.megamoe import SymmBuffer
+from deep_ep_experimental.megamoe.liquid_quant import int8_int4_mega_moe
+from deep_ep_experimental.megamoe.packtail import prepare
+
+# 每个 rank 初始化一次。pairs 含两层的 K64 权重和 FIX 元数据。
+buf = SymmBuffer(group, num_experts=640, num_topk=8, hidden=4096,
+                 intermediate_hidden=1536, num_shared_experts=0,
+                 num_max_tokens_per_rank=512, ranks_per_node=16, mma_type="int8xint4")
+weights = prepare(pairs)
+
+# 每轮更新激活和路由。若上游直接写这两个缓冲区，可省略前两次复制。
+bs = y.shape[0]  # BF16 [448,4096] 或 [512,4096]
+buf.x[:bs].copy_(codes)
+buf.x_sf[:bs].copy_(scales)
+buf.topk_idx[:bs].copy_(ids)
+buf.topk_weights[:bs].copy_(coeff)
+int8_int4_mega_moe(y, weights, buf, x=None)
+```
+
+`x=None` 直接使用缓冲区输入。显式传入 BF16 仍走原校准路径。每个 token 的 scale 跟随输入重排，通信记录保留原始对齐。GMM1 复用现有 FIX 权重乘数和 BF16 写回，在 SwiGLU 限幅前分别将 gate 和 up 乘以 `128 * scale`，抵消已折入 FIX 的 1/128。GMM2 保留 1/256 校准。该舍入顺序与 INT32 点积直接乘两种比例后再转 BF16 略有差别。
+
+HNS 1825 跨机回传按每行依赖的最后一个本地专家排序。网关在同一次扫描中收集就绪行，用一个向量函数按原 TopK 槽位顺序累加有效贡献。连续行可合并为 2 或 4 行，剩余单行当次发出，沿用每条队列的完成通知。这样可以避免为了凑满 4 行而等待，也省去了逐行通知。
+
+复现实验时，沿用上面的命令，将公共参数改为 `--input int8 --routing ref-balanced`，Golden 使用 `--liquid`，测试使用 `--packtail`。测试夹具在计时前按行量化，生产者可以直接写入缓冲区。输入值检查请放在预热之前，以免在热路径插入设备同步。
 
 #### 原生 decode 与构建
 

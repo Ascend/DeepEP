@@ -30,14 +30,17 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
 
     if world <= 0 or config["model"]["num_experts"] % world:
         raise ValueError("Global experts must divide positive EP size")
-    if input_kind not in ("bf16", "fp8") or routing not in ("balanced", "random", "skewed", "random-balanced", "ref-balanced"):
+    if input_kind not in ("bf16", "fp8", "int8") or routing not in ("balanced", "random", "skewed", "random-balanced", "ref-balanced"):
         raise ValueError("Invalid Golden input/routing")
+    if input_kind == "int8" and (not config.get("liquid") or config["model"]["num_shared_experts"]
+                                or bs not in (448, 512) or routing != "ref-balanced"):
+        raise ValueError("INT8 input requires PackTail S0 and ref-balanced")
     token_indices(bs, check_tokens)
     # 权重/输入或参考算法变化自动失效；编译参数、性能轮数不影响 Golden。
     source = inspect.getsource(numerics) + inspect.getsource(reference) + inspect.getsource(inputs) + Path(__file__).read_text(encoding="utf-8")
     if config.get("liquid"):
         from . import liquid_quant
-        if input_kind != "bf16" or world != 32 or not 256 < bs <= 512:
+        if input_kind not in ("bf16", "int8") or world != 32 or not 256 < bs <= 512:
             raise ValueError("LiquidQuant reference requires BF16, EP32 and 257..512 tokens")
         source += inspect.getsource(liquid_quant)
     if routing in ("random-balanced", "ref-balanced"):
@@ -57,7 +60,8 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
         input=input_kind,
         routing=routing,
         check_tokens=check_tokens,
-        numerical_contract=("liquid_k64_calibrated_post_gmm2_v1" if config.get("liquid") else
+        numerical_contract=("liquid_k64_token_int8_v1" if input_kind == "int8" else
+                            "liquid_k64_calibrated_post_gmm2_v1" if config.get("liquid") else
                             "ascend_pre_quant_route_weight_v1" if config["model"].get("topk_weights_type", 0) else "ascend_post_gmm2_route_weight_v1"),
     )
 
@@ -142,7 +146,8 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
     if any(not 0 <= rank < spec["world"] for rank in ranks):
         raise ValueError("Golden source rank exceeds EP size")
     model, bs, world = spec["model"], spec["bs"], spec["world"]
-    liquid = spec["numerical_contract"] == "liquid_k64_calibrated_post_gmm2_v1"
+    token_input = spec["numerical_contract"] == "liquid_k64_token_int8_v1"
+    liquid = token_input or spec["numerical_contract"] == "liquid_k64_calibrated_post_gmm2_v1"
     if liquid:
         from .liquid_quant import calibrated_forward, quantize_weights
     local = model["num_experts"] // world
@@ -162,6 +167,9 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
     weights = np.concatenate([sources[rank][2] for rank in ranks])
     del sources
     output = np.zeros_like(x)
+    if token_input:
+        from .liquid_quant import quantize_activations
+        x, input_scales = quantize_activations(x)
 
     def jobs():
         for owner in range(world):
@@ -197,7 +205,9 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
             stop = start + chunk_tokens
             early = route_weight is not None and model.get("topk_weights_type", 0) == 1
             if liquid:
-                result[start:stop] = calibrated_forward(x[token[start:stop]], w1, w2, spec.get("activation_clamp"))
+                ix = token[start:stop]
+                result[start:stop] = calibrated_forward(x[ix], w1, w2, spec.get("activation_clamp"),
+                                                       token_scale=input_scales[ix] if token_input else None)
                 continue
             result[start:stop] = expert_forward(
                 x[token[start:stop]], w1, w2, spec.get("activation_clamp"), route_weight[start:stop] if early else None
@@ -303,7 +313,7 @@ def main():
     parser.add_argument("--ep-size", type=int, required=True)
     parser.add_argument("--ranks", required=True, help="Source ranks on this host, e.g. 0-7")
     parser.add_argument("--golden-dir", type=Path, default=Path("benchmark-golden"))
-    parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
+    parser.add_argument("--input", choices=("bf16", "fp8", "int8"), default="bf16")
     parser.add_argument("--routing", choices=("balanced", "random", "skewed", "random-balanced", "ref-balanced"), default="balanced")
     parser.add_argument("--check-tokens", type=int, default=0)
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)

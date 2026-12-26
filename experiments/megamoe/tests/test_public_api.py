@@ -1013,3 +1013,25 @@ def test_liquid_rejects_incompatible_buffer_before_allocating(backend, monkeypat
     with pytest.raises(ValueError, match="LiquidGEMM requires EP32"):
         api.SymmBuffer(backend.group_type(32), 352, cap, 8, h, i, shared, mma_type="int8xint4", ranks_per_node=16)
     assert not backend.events
+
+
+def test_packtail_buffered_input(backend, monkeypatch):
+    from deep_ep_experimental.megamoe.liquid_quant import LiquidProjections, int8_int4_mega_moe
+    b = api.SymmBuffer.__new__(api.SymmBuffer)
+    b.num_max_tokens_per_rank, b.hidden, b.num_topk = 512, 4096, 8
+    b.num_experts, b.num_shared_experts, b.mma_type = 640, 0, "int8xint4"
+    b._device = Device("npu:0")
+    b._allocate_inputs()
+    assert b.x.shape == (512,4096) and b.x.dtype == "int8"
+    assert b.x_sf.shape == (512,) and b.x_sf.dtype == "float32"
+    y = Tensor(np.zeros((448,4096)), "bfloat16")
+    w = LiquidProjections((SimpleNamespace(shape=(20,3072,2176)), None), (None,None), False)
+    captured = []
+    monkeypatch.setattr(api, "_run", lambda x,*a,**kw: captured.append(x))
+    int8_int4_mega_moe(y, w, b)
+    codes, scales = captured[0]
+    assert codes.shape == y.shape and scales.shape == (448,)
+    assert np.shares_memory(codes.data, b.x.data) and np.shares_memory(scales.data, b.x_sf.data)
+    b.x_sf = Tensor(np.zeros((512,1)), "float32")
+    with pytest.raises(ValueError, match="FP32"):
+        int8_int4_mega_moe(y, w, b)

@@ -159,7 +159,7 @@ __aicore__ inline void InitializeHierarchicalReducedCombine(const MoeStageCommon
         progress.pendingTopkMasks[j] = mask;
         progress.sourceSlots[j] = i;
 #else
-#ifdef DEEPEP_EP32_PACK_GROUP
+#if defined(DEEPEP_EP32_PACK_GROUP) && !defined(DEEPEP_EP32_READY_RETURN)
         // Retain token order. Compact slots belonging to this QP may have holes.
         insert(j, token & 65535U, mask, i);
 #else
@@ -190,7 +190,11 @@ __aicore__ inline void ReduceAndPostHierarchicalToken(const MoeStageCommonConfig
                                                       __ubuf__ uint8_t* roceScratch, uint32_t sourceSlot)
 {
     if (!mask) return;
+#ifdef DEEPEP_EP32_READY_RETURN
+    const uint32_t desired = 8U;
+#else
     const uint32_t desired = (mask & (mask >> 1U)) ? CombineMaskCount(mask) : 2U;
+#endif
 #ifdef DEEPEP_EP32_DIRECT96
     // MakeTiling reserves the full six physical rows before RoCE scratch.
     constexpr uint32_t hidden = NATIVE_H, top = DEEPEP_EP32_NATIVE_T, sumBytes = hidden * sizeof(float);
@@ -251,6 +255,19 @@ __aicore__ inline void ReduceAndPostHierarchicalToken(const MoeStageCommonConfig
             asc_vf_call<SumConsecutiveVF>(data, coeff, out, run, stride);
             SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID0>();
 #endif
+        } else
+#endif
+#ifdef DEEPEP_EP32_READY_RETURN
+        if (inputBuffers == 8U && inputStride == 17U * 256U && hidden == 4096U && top == 8U) {
+            for (uint32_t bits = mask; bits; bits &= bits - 1U) {
+                const uint32_t k = __builtin_ctz(bits);
+                LoadGatewayCombineRow(input[k * inputStride], rows, firstRow + k, hidden);
+            }
+            SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
+            asc_vf_call<TokenSumVF>(reinterpret_cast<__ubuf__ bfloat16_t*>(input.GetPhyAddr()),
+                                   reinterpret_cast<__ubuf__ float*>(weights.GetPhyAddr()),
+                                   reinterpret_cast<__ubuf__ float*>(sum.GetPhyAddr()), mask);
+            SyncFuncStatic<HardEvent::V_MTE2, EVENT_ID0>();
         } else
 #endif
         if ((mask & (mask >> 1U)) && !(hidden & 63U)) {
@@ -370,7 +387,37 @@ __aicore__ inline void ReduceAndPostHierarchicalToken(const MoeStageCommonConfig
 #endif
 }
 
-#ifdef DEEPEP_EP32_PACK_GROUP
+#ifdef DEEPEP_EP32_READY_RETURN
+// Collect only payloads completed in *this* bounded scan. Never retain an
+// incomplete group between calls. Sorting has no effect on TopK arithmetic.
+struct ReadyReturns {
+    uint32_t token[4], used = 0;
+    __aicore__ inline void Add(uint32_t t)
+    {
+        uint32_t i = used++;
+        while (i && token[i-1] > t) {
+            token[i] = token[i-1];
+            --i;
+        }
+        token[i] = t;
+    }
+    __aicore__ inline void Flush(const Params& p, uint32_t lane, uint32_t peer, __ubuf__ uint8_t* scratch)
+    {
+        auto& mem = p.peermemInfo;
+        for (uint32_t i = 0; i < used;) {
+            const uint32_t first = token[i];
+            uint32_t count = 1;
+            while (i + count < used && token[i + count] == first + count) ++count;
+            if (count == 3U) count = 2U;
+            const uint32_t offset = first * RETURN_BYTES;
+            RocePutBytes(mem.combinePartialRecvPtr + offset, mem.combinePartialSendPtr + offset,
+                         count * RETURN_BYTES, peer, scratch, lane + 1U);
+            i += count;
+        }
+        used = 0;
+    }
+};
+#elif defined(DEEPEP_EP32_PACK_GROUP)
 // Only the last completion for a group posts its rows. No empty-token data
 // or uninitialized gaps may leave the rank. All members have a single owner.
 __aicore__ inline void PostReturnGroup(const Params& p, const HierarchicalCombineProgress& progress,
@@ -409,6 +456,9 @@ __aicore__ inline ReturnProgress TryProgressHierarchicalReducedCombine(const Moe
     if (!progress.initialized || progress.sentRows == progress.expectedRows) {
         return ReturnIdle;
     }
+#ifdef DEEPEP_EP32_READY_RETURN
+    ReadyReturns batch;
+#endif
     uint32_t cursor = progress.nextRow;
     uint32_t posts = 0U;
     const bool bounded = maxPosts <= 2U;
@@ -465,7 +515,10 @@ __aicore__ inline ReturnProgress TryProgressHierarchicalReducedCombine(const Moe
             progress.missed = 0U;
 #endif
             pending = 0U;
-#ifdef DEEPEP_EP32_PACK_GROUP
+#ifdef DEEPEP_EP32_READY_RETURN
+            batch.Add(token);
+            if (batch.used == 4U) batch.Flush(params, lane, HierarchicalGateway(common.rankId), roceScratch);
+#elif defined(DEEPEP_EP32_PACK_GROUP)
             PostReturnGroup(params,progress,cursor ? cursor-1 : progress.owned-1,lane,
                             HierarchicalGateway(common.rankId),roceScratch);
 #endif
@@ -478,6 +531,9 @@ __aicore__ inline ReturnProgress TryProgressHierarchicalReducedCombine(const Moe
     }
 #ifdef DEEPEP_EP32_NATIVE
     if (!posts && progress.missed < progress.owned) ++progress.missed;
+#endif
+#ifdef DEEPEP_EP32_READY_RETURN
+    if (batch.used) batch.Flush(params, lane, HierarchicalGateway(common.rankId), roceScratch);
 #endif
     progress.nextRow = cursor;
     return posts ? ReturnPosted : ReturnIdle;

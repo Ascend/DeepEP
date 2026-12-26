@@ -738,29 +738,38 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                 "topk_weights must be FP32 [BS,TopK]");
     TORCH_CHECK(activation_clamp >= 0.0F, "activation_clamp must be nonnegative and not NaN");
     const bool prequantized = x_scales.has_value();
-    TORCH_CHECK(x.scalar_type() == (prequantized ? c10::ScalarType::Float8_e4m3fn : torch::kBFloat16),
-                "x must be BF16, or FP8 E4M3 with E8M0 scales");
-    if (prequantized) {
-        if (!ep32_ && x_scales->dim() == 2 && x_scales->scalar_type() == torch::kInt16) {
+    const bool tokenInt8 = liquid && x.scalar_type() == torch::kInt8;
+    if (tokenInt8) {
+        TORCH_CHECK(ep32_ && prequantized, "INT8 requires EP32 and one FP32 scale per token");
+        CheckTensor(*x_scales, 1, "x_scales");
+        TORCH_CHECK(x_scales->scalar_type() == torch::kFloat32 && x_scales->numel() == bs,
+                    "INT8 activation scales must be FP32 [BS]");
+    } else {
+        TORCH_CHECK(x.scalar_type() == (prequantized ? c10::ScalarType::Float8_e4m3fn : torch::kBFloat16),
+                    "x must be BF16, or FP8 E4M3 with E8M0 scales");
+        if (prequantized) {
+            if (!ep32_ && x_scales->dim() == 2 && x_scales->scalar_type() == torch::kInt16) {
+                CheckTensor(*x_scales, 2, "x_scales");
+                TORCH_CHECK(x_scales->sizes() == torch::IntArrayRef({bs, CeilDiv(h, int64_t{64})}),
+                            "x_scales int16 must be [BS,H/64]");
+                x_scales = x_scales->view(torch::kUInt8).view(c10::ScalarType::Float8_e8m0fnu).reshape({bs, CeilDiv(h, int64_t{32})});
+            } else if (urma && x_scales->dim() == 3) {
+                CheckTensor(*x_scales, 3, "x_scales");
+                TORCH_CHECK(x_scales->sizes() == torch::IntArrayRef({bs, h / 64, 2}), "Invalid URMA input scale shape");
+                x_scales = x_scales->reshape({bs, h / 32});
+            }
             CheckTensor(*x_scales, 2, "x_scales");
-            TORCH_CHECK(x_scales->sizes() == torch::IntArrayRef({bs, CeilDiv(h, int64_t{64})}),
-                        "x_scales int16 must be [BS,H/64]");
-            x_scales = x_scales->view(torch::kUInt8).view(c10::ScalarType::Float8_e8m0fnu).reshape({bs, CeilDiv(h, int64_t{32})});
-        } else if (urma && x_scales->dim() == 3) {
-            CheckTensor(*x_scales, 3, "x_scales");
-            TORCH_CHECK(x_scales->sizes() == torch::IntArrayRef({bs, h / 64, 2}), "Invalid URMA input scale shape");
-            x_scales = x_scales->reshape({bs, h / 32});
+            TORCH_CHECK(x_scales->scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
+                            x_scales->sizes() == torch::IntArrayRef({bs, CeilDiv(h, int64_t{32})}),
+                        "x_scales must be E8M0 [BS,H/32] or packed int16 [BS,H/64]");
         }
-        CheckTensor(*x_scales, 2, "x_scales");
-        TORCH_CHECK(x_scales->scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
-                        x_scales->sizes() == torch::IntArrayRef({bs, CeilDiv(h, int64_t{32})}),
-                    "x_scales must be E8M0 [BS,H/32] or packed int16 [BS,H/64]");
     }
     const auto weight_type = is_a8w4_ ? torch::kUInt8 : c10::ScalarType::Float8_e4m3fn;
     TORCH_CHECK(weight1.scalar_type() == weight_type && weight2.scalar_type() == weight_type,
                 "Weights differ from prepared matrix mode");
     const int64_t stored = routed_table ? 1 : experts_;
     const bool packTail = liquid && weight1.size(2) == h * 17 / 32;
+    TORCH_CHECK(!tokenInt8 || packTail, "Per-token INT8 requires PackTail weights");
     TORCH_CHECK(!packTail || (shared_experts_ == 0 && experts_ == 20 && topk_ == 8 &&
                  (bs == 448 || bs == 512)), "PackTail requires E640 S0 TopK8 and BS448/512");
     TORCH_CHECK(weight1.sizes() == torch::IntArrayRef({stored, hidden, packTail ? h * 17 / 32 : is_a8w4_ ? h / 2 : h}) &&
@@ -797,10 +806,10 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     const bool shared_fp8 =
         (urma && !shared_is_bf16) ||
         (ep32_ && has_shared && shared_weight1->scalar_type() == c10::ScalarType::Float8_e4m3fn);
-    TORCH_CHECK(!liquid || (ep32_ && !prequantized && !routed_table && !shared_table && !shared_fp8 &&
+    TORCH_CHECK(!liquid || (ep32_ && (!prequantized || tokenInt8) && !routed_table && !shared_table && !shared_fp8 &&
                            bs > 256 && bs <= 512 && h == 4096 && intermediate_ == 1536 &&
                            weight1.scalar_type() == torch::kUInt8 && weight2.scalar_type() == torch::kUInt8),
-                "Liquid W4A8 requires planar EP32 BF16 input, H4096/I1536 and 257..512 tokens");
+                "Liquid W4A8 requires EP32 BF16 or PackTail INT8 input, H4096/I1536 and 257..512 tokens");
     int64_t shared_i = intermediate_;
     if (has_shared) {
         CheckTensor(*shared_weight1, 3, "shared_weight1");

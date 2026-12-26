@@ -278,12 +278,15 @@ class SymmBuffer:
     def _allocate_inputs(self):
         import torch
 
+        integer_input = self.mma_type == "int8xint4"
         self.x = torch.empty(
-            (self.num_max_tokens_per_rank, self.hidden), dtype=torch.float8_e4m3fn, device=self._device
+            (self.num_max_tokens_per_rank, self.hidden),
+            dtype=torch.int8 if integer_input else torch.float8_e4m3fn, device=self._device,
         )
-        self.x_sf = torch.empty(
-            (self.num_max_tokens_per_rank, self.hidden // 64), dtype=torch.int16, device=self._device
+        scales_shape = (self.num_max_tokens_per_rank,) if integer_input else (
+            self.num_max_tokens_per_rank, self.hidden // 64
         )
+        self.x_sf = torch.empty(scales_shape, dtype=torch.float32 if integer_input else torch.int16, device=self._device)
         self.topk_idx = torch.empty(
             (self.num_max_tokens_per_rank, self.num_topk), dtype=torch.int64, device=self._device
         )

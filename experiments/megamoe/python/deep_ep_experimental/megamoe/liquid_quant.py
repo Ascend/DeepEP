@@ -178,13 +178,13 @@ def pack_ep32_fixture(raw):
     return tuple(result)
 
 
-def calibrated_forward(x, first, second, clamp=None):
+def calibrated_forward(x, first, second, clamp=None, *, token_scale=None):
     """CPU oracle for the calibrated EP32 INT8 x INT4 path."""
     from .reference import bf16
     from .numerics import normalize_clamp
 
-    def project(v, w, scale):
-        q = np.clip(np.rint(v / scale), -128, 127)
+    def project(v, w, scale, encoded=False):
+        q = v.astype(np.float32) if encoded else np.clip(np.rint(v / scale), -128, 127)
         # Exact FP32 dot for groups with abs(dot) and partial sums below 2**24.
         # Chunk K, then accumulate the exact integer partials in FP64.
         rhs = w.int8().astype(np.float32)
@@ -196,7 +196,15 @@ def calibrated_forward(x, first, second, clamp=None):
         multiplier = (multiplier.view(np.uint32) & np.uint32(0xffffe000)).view(np.float32)
         return bf16(acc.astype(np.float32) * multiplier)
 
-    gate, up = np.split(project(bf16(x), first, ACTIVATION_SCALES[0]), 2, axis=-1)
+    if token_scale is None:
+        projected = project(bf16(x), first, ACTIVATION_SCALES[0])
+    else:
+        if (x.dtype != np.int8 or token_scale.dtype != np.float32 or token_scale.shape != (len(x),)
+                or (x == -128).any() or not np.isfinite(token_scale).all() or (token_scale <= 0).any()):
+            raise ValueError("expected signed INT8 codes and finite positive FP32 scales")
+        projected = project(x, first, ACTIVATION_SCALES[0], encoded=True)
+        projected *= token_scale[:, None] / np.float32(ACTIVATION_SCALES[0])
+    gate, up = np.split(projected, 2, axis=-1)
     limit = normalize_clamp(clamp)
     gate = np.minimum(gate, limit)
     up = np.clip(up, -limit, limit)
@@ -262,9 +270,14 @@ def prepare_liquid_weights(first, second, *, shared=False):
     return _prepare_packed(pairs, shared)
 
 
-def int8_int4_mega_moe(y, weights, sym_buffer, *, x, shared_weights=None,
+def int8_int4_mega_moe(y, weights, sym_buffer, *, x=None, shared_weights=None,
                        cumulative_local_expert_recv_stats=None, activation_clamp=None, timer=None):
-    """Run an EP32 H4096/I1536 prefill using BF16 input, calibrated INT8, and K64 INT4."""
+    """Run EP32 INT8 x INT4. Omit x to consume prefilled x and x_sf in sym_buffer.
+
+    PackTail accepts INT8 [-127,127] and one positive FP32 dequantization
+    scale per row. The caller prepares both before launch. Passing BF16
+    explicitly retains the calibrated input path.
+    """
     import torch
     from .api import _run
 
@@ -275,10 +288,21 @@ def int8_int4_mega_moe(y, weights, sym_buffer, *, x, shared_weights=None,
             raise TypeError("expected prepared shared LiquidQuant projections")
     elif shared_weights is not None:
         raise ValueError("buffer does not have a shared expert")
-    if (x.ndim != 2 or x.dtype != torch.bfloat16 or not 256 < x.shape[0] <= 512
-            or y.dtype != torch.bfloat16 or y.shape != x.shape):
-        raise ValueError("expected BF16 x and y with the same shape and 257..512 rows")
-    bs = x.shape[0]
+    if y.ndim != 2 or y.dtype != torch.bfloat16 or not 256 < y.shape[0] <= 512:
+        raise ValueError("expected BF16 y with 257..512 rows")
+    bs = y.shape[0]
+    if x is None:
+        if (sym_buffer.num_shared_experts or bs not in (448, 512) or sym_buffer.num_experts != 640
+                or sym_buffer.num_topk != 8 or weights.up[0].shape[-1] != 4096 * 17 // 32):
+            raise ValueError("buffered INT8 requires PackTail E640 S0 TopK8 BS448/512")
+        q, scales = sym_buffer.x[:bs], sym_buffer.x_sf[:bs]
+        if (q.shape != y.shape or q.dtype != torch.int8 or scales.shape != (bs,)
+                or scales.dtype != torch.float32 or q.device != y.device or scales.device != q.device
+                or not q.is_contiguous() or not scales.is_contiguous()):
+            raise ValueError("expected contiguous INT8 [BS,H] and FP32 [BS] in sym_buffer")
+        x = (q, scales)
+    elif x.ndim != 2 or x.dtype != torch.bfloat16 or y.shape != x.shape:
+        raise ValueError("explicit x must be BF16 with the same shape as y")
     _run(x, sym_buffer.topk_idx[:bs], sym_buffer.topk_weights[:bs], weights.up, weights.down, sym_buffer,
          out=y, timer=timer, cumulative_stats=cumulative_local_expert_recv_stats, activation_clamp=activation_clamp,
          shared_l1_weights=shared_weights.up if shared_weights else None,

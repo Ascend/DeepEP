@@ -203,7 +203,7 @@ def main():
     parser.add_argument("--packtail", action="store_true", help="EP32 E640 S0 K128 bundled INT8 x INT4")
     parser.add_argument("--liquid", action="store_true", help="EP32 calibrated INT8 x INT4")
     parser.add_argument("--mode", choices=("accuracy", "perf"), default="accuracy")
-    parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
+    parser.add_argument("--input", choices=("bf16", "fp8", "int8"), default="bf16")
     parser.add_argument(
         "--routing",
         choices=("balanced", "random", "skewed", "random-balanced", "ref-balanced"),
@@ -270,6 +270,8 @@ def run(args, config, group):
             bool(getattr(args, "dual_reference", False)),
         ),
     )
+    if args.input == "int8" and not packtail:
+        raise ValueError("--input int8 requires --packtail")
     if packtail:
         model = config["model"]
         if (world != 32 or any(b not in (448,512) for b in config["bs_values"])
@@ -279,10 +281,10 @@ def run(args, config, group):
             raise ValueError("--packtail requires EP32 E640 S0 BS448/512 and --routing ref-balanced")
     if liquid:
         config["liquid"] = True
-    if liquid and (backend != "ep32" or getattr(args, "dual_reference", False) or args.input != "bf16"
+    if liquid and (backend != "ep32" or getattr(args, "dual_reference", False) or args.input not in ("bf16", "int8")
                    or min(config["bs_values"]) <= 256 or config.get("shared_dtype", "fp4") != "fp4"
                    or config.get("weight_mode", "tensor") != "tensor"):
-        raise ValueError("--liquid requires EP32, CPU reference, BF16 input, dense W4 fixtures and BS > 256")
+        raise ValueError("--liquid requires EP32, CPU reference, BF16 or PackTail INT8 input, dense W4 fixtures and BS > 256")
     if urma and args.input != "fp8":
         raise ValueError("URMA currently supports --input fp8; BF16 input remains a MTE capability")
     timer_ranks = args.timer_ranks if args.timer_ranks is not None else list(range(min(world, 8)))
@@ -331,6 +333,9 @@ def run(args, config, group):
         from .liquid_quant import ACTIVATION_SCALES, _prepare_packed, int8_int4_mega_moe, pack_ep32_fixture
         manifest.update(packtail=packtail, precision="int8xint4", group_k=64, activation_scales=ACTIVATION_SCALES,
                         numerical_contract="liquid_k64_calibrated_post_gmm2_v1")
+    if args.input == "int8":
+        manifest.update(activation_scales=("per-token-fp32", ACTIVATION_SCALES[1]),
+                        numerical_contract="liquid_k64_token_int8_v1")
     if urma:
         manifest.update(
             implementation="consumer",
@@ -427,7 +432,13 @@ def run(args, config, group):
         case = rank_dir / (f"bs_{bs}" if repeat_idx == 0 else f"bs_{bs}_repeat{repeat_idx}")
         case.mkdir()
         x, ids, weights = inputs(config, rank, bs, args.routing, world=world)
-        if args.input == "bf16":
+        if args.input == "int8":
+            from .liquid_quant import quantize_activations
+            codes, scales = quantize_activations(x)
+            buffer.x[:bs].copy_(torch.from_numpy(codes))
+            buffer.x_sf[:bs].copy_(torch.from_numpy(scales))
+            activation = None
+        elif args.input == "bf16":
             activation = torch.from_numpy(x).to(device="npu", dtype=torch.bfloat16)
         else:
             data, scale = quantize_input(x)

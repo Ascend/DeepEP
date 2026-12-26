@@ -481,7 +481,9 @@ void Plan::launch(megamoe::MteLaunchArgs& args, const torch::Tensor& x, const c1
     args.tiling = reinterpret_cast<const uint8_t*>(&tiling_);
     variant_ = megamoe::launch_ep32_jit(platform_.block_dim, platform_.ub, stream.stream(), args,
                              bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS, int64_ids, tiled, cumulative,
-                             {experts, topk, static_cast<uint32_t>(h), hidden / 2U, tiling_.sharedExpertNum, args.x_scales != nullptr, plan, liquid, static_cast<uint32_t>(bs), packTail});
+                             {experts, topk, static_cast<uint32_t>(h), hidden / 2U, tiling_.sharedExpertNum,
+                              !liquid && args.x_scales != nullptr, plan, liquid, static_cast<uint32_t>(bs),
+                              packTail, liquid && args.x_scales != nullptr});
     c10_npu::NPUCachingAllocator::recordStream(workspace_.storage().data_ptr(), stream);
     c10_npu::NPUCachingAllocator::recordStream(context.storage().data_ptr(), stream);
 }
