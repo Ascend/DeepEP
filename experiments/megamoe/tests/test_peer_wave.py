@@ -757,16 +757,19 @@ def test_ll_registration_failure_falls_back_before_post(backend):
     assert (buf._ll_heap_offset, buf._mte_symm_bytes) == (2 << 20, 3 << 20)
 
 
-def test_auto_selection_preserves_urma_crossover(peer, monkeypatch):
+@pytest.mark.parametrize("ep", [4, 8])
+def test_auto_selection_keeps_ll_capacity_range(peer, monkeypatch, ep):
     ext = SimpleNamespace(ll_device_supported=lambda: True, urma_shape_supported=lambda *args: True)
     monkeypatch.setattr(api, "_extension", lambda: ext)
 
     def automatic(capacity):
-        return backend.ll_eligible(4, 4, 16, 0, 1024, 256, 4, capacity, "fp8xfp4", True)
+        return backend.ll_eligible(ep, ep, 16, 0, 1024, 256, 4, capacity, "fp8xfp4", True)
 
     assert automatic(255)
-    assert not automatic(256)
-    assert not automatic(512)
+    assert automatic(256)
+    assert automatic(512)
+    assert automatic(1024)
+    assert not automatic(1025)
     ext.ll_device_supported = lambda: False
     assert not automatic(32)
 

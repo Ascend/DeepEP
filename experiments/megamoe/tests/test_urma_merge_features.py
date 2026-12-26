@@ -50,33 +50,139 @@ def _mock_ext():
     return SimpleNamespace(urma_shape_supported=urma_shape_supported)
 
 
+@pytest.mark.parametrize("ep", [4, 8])
+@pytest.mark.parametrize(
+    "experts,hidden,intermediate,topk,shared,ep4,ep8",
+    [
+        (8, 1024, 256, 2, 0, 1280, None),
+        (352, 4096, 1536, 8, 1, 1280, 2048),
+        (384, 5120, 2304, 6, 1, 2048, 2304),
+        (384, 7168, 3072, 6, 0, 4096, None),
+        (384, 7168, 3072, 6, 1, 2560, 4096),
+    ],
+)
+def test_urma_threshold(monkeypatch, ep, experts, hidden, intermediate, topk, shared, ep4, ep8):
+    monkeypatch.setattr(backend_mod, "_board_supports_udma", lambda: True)
+    monkeypatch.delenv("DEEPEP_MEGAMOE_BACKEND", raising=False)
+    threshold = ep4 if ep == 4 else ep8
+    assert backend_mod.urma_min_bs(ep, intermediate, topk, shared) == threshold
+    ext = _mock_ext()
+    buf = SimpleNamespace(
+        _urma_capable=True,
+        _mte_capable=True,
+        group=SimpleNamespace(size=lambda: ep),
+        num_max_tokens_per_rank=16384,
+        intermediate_hidden=intermediate,
+        num_topk=topk,
+        num_shared_experts=shared,
+        variable_token_counts=False,
+    )
+    sizes = (1, 1024, 2048, 4096, 16384)
+    if threshold is not None:
+        sizes += (threshold - 1, threshold, threshold + 1)
+    for bs in sizes:
+        expected = "urma" if threshold is not None and bs >= threshold else "mte"
+        assert (
+            backend_mod.select_session_backend(ext, ep, experts, bs, topk, hidden, intermediate, "fp8xfp4", shared)
+            == expected
+        )
+        assert backend_mod.select_call_backend(buf, bs) == expected
+    buf.variable_token_counts = True
+    assert backend_mod.select_call_backend(buf, 128) == ("urma" if threshold is not None else "mte")
+    buf._mte_max_tokens = 1500
+    assert backend_mod.select_call_backend(buf, 1) == backend_mod.select_call_backend(buf, 2047) == "urma"
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
+    assert backend_mod.select_call_backend(buf, 2047) == "mte"
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "urma")
+    assert (
+        backend_mod.select_session_backend(ext, ep, experts, 4096, topk, hidden, intermediate, "fp8xfp4", shared)
+        == "urma"
+    )
+    assert backend_mod.select_call_backend(buf, 512) == "urma"
+
+
+@pytest.mark.parametrize("ep,threshold", [(4, 2048), (8, 2304)])
+def test_urma_prepared_ragged_batch(monkeypatch, ep, threshold):
+    from deep_ep_experimental.megamoe.api import StoreGroup, SymmBuffer
+
+    monkeypatch.delenv("DEEPEP_MEGAMOE_BACKEND", raising=False)
+    group = StoreGroup(None, 0, ep, prefix="routing-policy")
+    buf = object.__new__(SymmBuffer)
+    buf.group = group
+    buf._mte_capable = buf._urma_capable = buf.variable_token_counts = True
+    buf.intermediate_hidden, buf.num_topk, buf.num_shared_experts = 2304, 6, 1
+    buf.num_max_tokens_per_rank = 4096
+    buf._agreed_ll = False
+    for offset, expect in [(-1, "mte"), (0, "urma"), (1, "urma")]:
+        sizes = [threshold - 128, threshold + 128] + [threshold] * (ep - 2)
+        sizes[-1] += offset
+        group.all_gather = lambda payload, label: [(None, size, False) for size in sizes]
+        for bs in sizes:
+            protocol, _ = buf._negotiate_protocol(None, bs)
+            assert protocol.mean_bs == sum(sizes) // ep
+            assert protocol.bound == 4096
+            assert backend_mod.select_call_backend(buf, bs, prepared=protocol) == expect
+    with pytest.raises(ValueError, match="Local BS changed"):
+        backend_mod.select_call_backend(buf, bs + 1, prepared=protocol)
+    group.all_gather = lambda payload, label: [(None, 128, False)] * ep
+    small, _ = buf._negotiate_protocol(None, 128)
+    assert backend_mod.select_call_backend(buf, 128, prepared=small) == "mte"
+    # A common rounded protocol bound, not the local size, determines workspace safety.
+    group.all_gather = lambda payload, label: [(None, 1408, False), (None, 1536, False)] * (ep // 2)
+    ragged, _ = buf._negotiate_protocol(None, 1408)
+    buf._mte_max_tokens = 1600
+    assert ragged.mean_bs < threshold and ragged.bound == 2048
+    assert backend_mod.select_call_backend(buf, 1408, prepared=ragged) == "urma"
+
+
+def test_ep16_ragged_workspace_fallback_is_collective(monkeypatch):
+    monkeypatch.delenv("DEEPEP_MEGAMOE_BACKEND", raising=False)
+    buf = SimpleNamespace(
+        _urma_capable=True,
+        _mte_capable=True,
+        _mte_max_tokens=11304,
+        group=SimpleNamespace(size=lambda: 16),
+        variable_token_counts=True,
+        num_max_tokens_per_rank=16384,
+    )
+    for local_bs in (11264, 11520):
+        protocol = SimpleNamespace(local_bs=local_bs, mean_bs=11392, bound=16384)
+        assert backend_mod.select_call_backend(buf, local_bs, prepared=protocol) == "urma"
+        assert backend_mod.select_call_backend(buf, local_bs) == "urma"
+    protocol = SimpleNamespace(local_bs=8192, mean_bs=8192, bound=8192)
+    assert backend_mod.select_call_backend(buf, 8192, prepared=protocol) == "mte"
+
+
+def test_ep8_no_shared_session_respects_mte_workspace(monkeypatch):
+    monkeypatch.setattr(backend_mod, "_board_supports_udma", lambda: True)
+    monkeypatch.delenv("DEEPEP_MEGAMOE_BACKEND", raising=False)
+    ext = _mock_ext()
+
+    def size(world, local, capacity, topk, hidden, req_opt):
+        if req_opt:
+            raise RuntimeError("optimized window too large")
+        return 1
+
+    ext.buffer_size = size
+    shape = (ext, 8, 384, 4096, 6, 7168, 3072, "fp8xfp4", 0)
+    assert backend_mod.select_session_backend(*shape) == "mte"
+    assert backend_mod.select_session_backend(*shape, require_optimized=True) == "urma"
+
+
 def test_backend_dispatch_ranges_and_fallbacks(monkeypatch):
     monkeypatch.setattr(backend_mod, "_board_supports_udma", lambda: True)
     monkeypatch.delenv("DEEPEP_MEGAMOE_BACKEND", raising=False)
     ext = _mock_ext()
 
-    # Verify Roofline-calibrated minimum BS across representative shapes (EP4, EP8, EP16):
-    # model_1 (I=1536, K=8, S=1): EP4 -> 884, EP8 -> 884
-    assert backend_mod.urma_min_bs(4, 1536, 8, 1) == 884
-    assert backend_mod.urma_min_bs(8, 1536, 8, 1) == 884
-    # deepseek_v4_1 (I=2304, K=6, S=1): EP4 -> 1767, EP8 -> 5710
-    assert backend_mod.urma_min_bs(4, 2304, 6, 1) == 1767
-    assert backend_mod.urma_min_bs(8, 2304, 6, 1) == 5710
-    # deepseek_v4_pro (I=3072, K=6, S=0): EP4 -> 2048, EP8 -> 10318
-    assert backend_mod.urma_min_bs(4, 3072, 6, 0) == 2048
-    assert backend_mod.urma_min_bs(8, 3072, 6, 0) == 10318
-    # deepseek_v4_pro_shared1 (I=3072, K=6, S=1): EP4 -> 2356, EP8 -> 18051 (>16384 -> MTE until 1GiB limit)
-    assert backend_mod.urma_min_bs(4, 3072, 6, 1) == 2356
-    assert backend_mod.urma_min_bs(8, 3072, 6, 1) > backend_mod.URMA_MAX_BS
     # EP16 returns None (conservative MTE unless exceeding MTE bounds/SHMEM)
     assert backend_mod.urma_min_bs(16, 1536, 8, 1) is None
 
-    # Session selection follows Roofline thresholds:
+    # Select the session using the configured capacity.
     assert backend_mod.select_session_backend(ext, 4, 352, 4096, 8, 4096, 1536, "fp8xfp4", 1) == "urma"
     assert backend_mod.select_session_backend(ext, 8, 352, 4096, 8, 4096, 1536, "fp8xfp4", 1) == "urma"
     assert backend_mod.select_session_backend(ext, 4, 352, 512, 8, 4096, 1536, "fp8xfp4", 1) == "mte"
     assert backend_mod.select_session_backend(ext, 8, 384, 4096, 6, 7168, 3072, "fp8xfp4", 0) == "mte"
-    assert backend_mod.select_session_backend(ext, 8, 384, 8192, 6, 7168, 3072, "fp8xfp4", 1) == "mte"
+    assert backend_mod.select_session_backend(ext, 8, 384, 8192, 6, 7168, 3072, "fp8xfp4", 1) == "urma"
     assert backend_mod.select_session_backend(ext, 4, 384, 1024, 6, 7168, 3072, "fp8xfp4", 0) == "mte"
     assert backend_mod.select_session_backend(ext, 4, 384, 4096, 6, 7168, 3072, "fp8xfp4", 0) == "urma"
 
@@ -96,7 +202,7 @@ def test_backend_dispatch_ranges_and_fallbacks(monkeypatch):
     assert backend_mod.select_session_backend(ext, 2, 32, 4096, 8, 4096, 1536, "fp8xfp4", 0) == "mte"
     assert backend_mod.select_session_backend(ext, 32, 64, 4096, 8, 4096, 1536, "fp8xfp4", 0) == "mte"
 
-    # Per-call BS dispatch on an EP4 URMA-capable buffer (model_1: min_bs=884):
+    # Per-call BS dispatch on an EP4 URMA-capable buffer (model_1: min_bs=1280):
     torch = pytest.importorskip("torch")
     buf = SimpleNamespace(
         _urma_capable=True,
@@ -108,16 +214,16 @@ def test_backend_dispatch_ranges_and_fallbacks(monkeypatch):
         num_shared_experts=1,
         variable_token_counts=False,
     )
-    for bs in (1, 16, 64, 256, 512, 883):
+    for bs in (1, 16, 64, 256, 512, 1024, 1279):
         assert backend_mod.select_call_backend(buf, bs) == "mte"
-    for bs in (884, 1024, 4096, 16384):
+    for bs in (1280, 2048, 4096, 16384):
         assert backend_mod.select_call_backend(buf, bs) == "urma"
     # Shared A8W4 (uint8) and compute_replay fall back to MTE even at BS >= min_bs:
-    assert backend_mod.select_call_backend(buf, 1024, shared_dtype=torch.uint8) == "mte"
-    assert backend_mod.select_call_backend(buf, 1024, shared_dtype=torch.float8_e4m3fn) == "urma"
-    assert backend_mod.select_call_backend(buf, 1024, compute_replay=True) == "mte"
+    assert backend_mod.select_call_backend(buf, 2048, shared_dtype=torch.uint8) == "mte"
+    assert backend_mod.select_call_backend(buf, 2048, shared_dtype=torch.float8_e4m3fn) == "urma"
+    assert backend_mod.select_call_backend(buf, 2048, compute_replay=True) == "mte"
 
-    # EP4 deepseek_v4_pro (I=3072, K=6, S=0: min_bs=2048): BS=512/1024 stay MTE, BS>=2048 go URMA
+    # EP4 deepseek_v4_pro (I=3072, K=6, S=0: min_bs=4096)
     buf_ds_ep4 = SimpleNamespace(
         _urma_capable=True,
         _mte_capable=True,
@@ -130,7 +236,7 @@ def test_backend_dispatch_ranges_and_fallbacks(monkeypatch):
     )
     assert backend_mod.select_call_backend(buf_ds_ep4, 512) == "mte"
     assert backend_mod.select_call_backend(buf_ds_ep4, 1024) == "mte"
-    assert backend_mod.select_call_backend(buf_ds_ep4, 2048) == "urma"
+    assert backend_mod.select_call_backend(buf_ds_ep4, 2048) == "mte"
     assert backend_mod.select_call_backend(buf_ds_ep4, 4096) == "urma"
 
     # Variable token counts decides uniformly from num_max_tokens_per_rank so ranks never mismatch:
@@ -144,7 +250,7 @@ def test_backend_dispatch_ranges_and_fallbacks(monkeypatch):
     assert backend_mod.select_call_backend(buf, 16) == "urma"
     # Even with DEEPEP_MEGAMOE_BACKEND=urma, unsupported fp8xfp8 or shared uint8 falls back cleanly to MTE:
     assert backend_mod.select_session_backend(ext, 4, 32, 4096, 8, 4096, 1536, "fp8xfp8", 0) == "mte"
-    assert backend_mod.select_call_backend(buf, 1024, shared_dtype=torch.uint8) == "mte"
+    assert backend_mod.select_call_backend(buf, 2048, shared_dtype=torch.uint8) == "mte"
 
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
     assert backend_mod.select_session_backend(ext, 4, 352, 4096, 8, 4096, 1536, "fp8xfp4", 1) == "mte"
@@ -171,8 +277,8 @@ def test_backend_dispatch_ranges_and_fallbacks(monkeypatch):
         num_shared_experts=1,
         variable_token_counts=False,
     )
-    assert backend_mod.select_call_backend(buf_ep8, 4096) == "mte"
-    assert backend_mod.select_call_backend(buf_ep8, 8192) == "mte"
+    assert backend_mod.select_call_backend(buf_ep8, 4096) == "urma"
+    assert backend_mod.select_call_backend(buf_ep8, 8192) == "urma"
     assert backend_mod.select_call_backend(buf_ep8, 12288) == "urma"
     assert backend_mod.select_call_backend(buf_ep8, 16384) == "urma"
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
@@ -338,13 +444,14 @@ def _live_worker(rank: int, world: int, port: int):
     shared_bf16_np = (sw1_bf_t.float().cpu().numpy(), sw2_bf_t.float().cpu().numpy())
 
     # -------------------------------------------------------------------------
-    # 1 & 2 & 3. Auto BS Dispatch (BS<512 -> MTE, BS>=512 -> URMA), Shared Workspace,
+    # 1 & 2 & 3. Automatic fixed-count dispatch and shared workspace,
     #            Shared Expert Formats (FP8 NZ, FP8 ND, BF16 ND, FP4 fallback), Clamp
     # -------------------------------------------------------------------------
     buf = SymmBuffer(
         group,
         num_experts=E,
-        num_max_tokens_per_rank=1024,
+        num_max_tokens_per_rank=2048,
+        variable_token_counts=False,
         num_topk=K,
         hidden=H,
         intermediate_hidden=intermediate,
@@ -353,13 +460,13 @@ def _live_worker(rank: int, world: int, port: int):
     ws_ptrs = set()
     for bs, expected_backend, sh_kind, sh_args, clamp in [
         (128, "mte_optimized", "fp8_nz", (sl1_fp8_nz, sl2_fp8_nz), None),
-        (512, "urma", "fp8_nz", (sl1_fp8_nz, sl2_fp8_nz), None),
+        (1280, "urma", "fp8_nz", (sl1_fp8_nz, sl2_fp8_nz), None),
         (256, "mte_optimized", "fp8_nz", (sl1_fp8_nz, sl2_fp8_nz), 1.5),
-        (512, "urma", "fp8_nd", (sl1_fp8_nd, sl2_fp8_nd), 1.5),
-        (512, "urma", "bf16", (sw1_bf_t, sw2_bf_t), 1.5),
+        (1280, "urma", "fp8_nd", (sl1_fp8_nd, sl2_fp8_nd), 1.5),
+        (1280, "urma", "bf16", (sw1_bf_t, sw2_bf_t), 1.5),
         (128, "mte_optimized", "bf16", (sw1_bf_t, sw2_bf_t), 1.5),
         (512, "mte_legacy", "fp4_fallback", (sl1_fp4_nz, sl2_fp4_nz), None),
-        (1024, "urma", "fp8_nz", (sl1_fp8_nz, sl2_fp8_nz), None),
+        (2048, "urma", "fp8_nz", (sl1_fp8_nz, sl2_fp8_nz), None),
     ]:
         x_f32, xq, xs, x_deq, ids, wts = make_inputs(bs, 100 + bs)
         buf.topk_idx[:bs].copy_(torch.from_numpy(ids))
@@ -417,7 +524,17 @@ def _live_worker(rank: int, world: int, port: int):
     # -------------------------------------------------------------------------
     # 2b. Session-level Fallbacks (S=2, A8W8 fp8xfp8) + route_weight_before_quant
     # -------------------------------------------------------------------------
-    buf_s2 = SymmBuffer(group, E, 512, K, H, intermediate, num_shared_experts=2)
+    buf_s2 = SymmBuffer(
+        group,
+        E,
+        512,
+        K,
+        H,
+        intermediate,
+        num_shared_experts=2,
+        route_weight_before_quant=False,
+        variable_token_counts=False,
+    )
     sh2_raw = make_weights(2, H, intermediate, seed + 8000, weight_bits=8)
     sh2 = transform_weights_for_mega_moe(*(to_dev_pair(p, fp8=True) for p in sh2_raw), shared=True)
     _, xq, xs, x_deq, ids, wts = make_inputs(512, 2200)
@@ -448,8 +565,10 @@ def _live_worker(rank: int, world: int, port: int):
     assert error_metrics(y_w8.float().cpu().numpy(), ref_w8)["relative_rmse"] < 0.02
     buf_w8.destroy()
 
-    buf_pre = SymmBuffer(group, E, 512, K, H, intermediate, route_weight_before_quant=True)
-    for bs_pre, exp_b in ((128, "mte_optimized"), (512, "urma")):
+    buf_pre = SymmBuffer(
+        group, E, 1280, K, H, intermediate, route_weight_before_quant=True, variable_token_counts=False
+    )
+    for bs_pre, exp_b in ((128, "mte_optimized"), (1280, "urma")):
         _, xq_p, xs_p, x_deq_p, ids_p, wts_p = make_inputs(bs_pre, 2600 + bs_pre)
         buf_pre.x[:bs_pre].copy_(torch.from_numpy(xq_p).view(torch.float8_e4m3fn))
         buf_pre.x_sf[:bs_pre].copy_(torch.from_numpy(xs_p).view(torch.float8_e8m0fnu))
@@ -479,7 +598,7 @@ def _live_worker(rank: int, world: int, port: int):
     # -------------------------------------------------------------------------
     rank_bs_list = [64, 320, 512, 768]
     my_bs = rank_bs_list[rank]
-    buf_var = SymmBuffer(group, E, 1024, K, H, intermediate, num_shared_experts=1, variable_token_counts=True)
+    buf_var = SymmBuffer(group, E, 2048, K, H, intermediate, num_shared_experts=1, variable_token_counts=True)
     _, xq_v, xs_v, x_deq_v, ids_v, wts_v = make_inputs(my_bs, 3300, allow_mask=True)
     buf_var.x[:my_bs].copy_(torch.from_numpy(xq_v).view(torch.float8_e4m3fn))
     buf_var.x_sf[:my_bs].copy_(torch.from_numpy(xs_v).view(torch.float8_e8m0fnu))
@@ -534,14 +653,14 @@ def _live_worker(rank: int, world: int, port: int):
     sh_l2_list = [(to_dev_pair(shared_fp8_raw[1], fp8=True)[0][0], to_dev_pair(shared_fp8_raw[1], fp8=True)[1][0])]
     shared_tl = prepare_weights_for_mega_moe(sh_l1_list, sh_l2_list, shared=True)
 
-    buf_g = SymmBuffer(group, E, 1024, K, H, intermediate, num_shared_experts=1)
+    buf_g = SymmBuffer(group, E, 2048, K, H, intermediate, num_shared_experts=1, variable_token_counts=False)
 
-    # Eager TensorList check against contiguous weights on MTE_optimized (128), MTE_legacy (128+fp4 shared), and URMA (512, 768)
+    # Eager TensorList check against contiguous weights on MTE_optimized (128), MTE_legacy (128+fp4 shared), and URMA (1280, 1536)
     for bs_tl, exp_b, sh_pair_cont, sh_pair_tl in [
         (128, "mte_optimized", (sl1_fp8_nz, sl2_fp8_nz), (shared_tl.l1, shared_tl.l2)),
         (128, "mte_legacy", (sl1_fp4_nz, sl2_fp4_nz), (sl1_fp4_nz, sl2_fp4_nz)),
-        (512, "urma", (sl1_fp8_nz, sl2_fp8_nz), (shared_tl.l1, shared_tl.l2)),
-        (768, "urma", (sl1_fp8_nz, sl2_fp8_nz), (shared_tl.l1, shared_tl.l2)),
+        (1280, "urma", (sl1_fp8_nz, sl2_fp8_nz), (shared_tl.l1, shared_tl.l2)),
+        (1536, "urma", (sl1_fp8_nz, sl2_fp8_nz), (shared_tl.l1, shared_tl.l2)),
     ]:
         _, xq_t, xs_t, _, ids_t, wts_t = make_inputs(bs_tl, 4400 + bs_tl)
         buf_g.x[:bs_tl].copy_(torch.from_numpy(xq_t).view(torch.float8_e4m3fn))
@@ -564,12 +683,12 @@ def _live_worker(rank: int, world: int, port: int):
     if rank == 0:
         print("[MERGE_TEST 4/5] TensorList on MTE (optimized + legacy) & URMA exact match PASS", flush=True)
 
-    # Capture multi-BS NPUGraphs (BS=128 MTE + BS=512 URMA + BS=768 URMA) on ONE SymmBuffer with TensorList
+    # Capture multi-BS NPUGraphs (BS=128 MTE + BS=1280 URMA + BS=1536 URMA) on ONE SymmBuffer with TensorList
     graphs = {}
     graph_outs = {}
     graph_ws_ptrs = set()
     capture_stream = torch.npu.Stream(device=device)
-    for bs_cap in (128, 512, 768):
+    for bs_cap in (128, 1280, 1536):
         buf_g.prepare(bs_cap)
         graph_ws_ptrs.add(int(buf_g._plan.workspace_tensor.data_ptr()))
         y_cap = torch.zeros((bs_cap, H), dtype=torch.bfloat16, device=device)
@@ -592,9 +711,9 @@ def _live_worker(rank: int, world: int, port: int):
 
     assert len(graph_ws_ptrs) == 1, f"All captured graphs must share ONE workspace, got {len(graph_ws_ptrs)}"
 
-    # Interleaved multi-round replay across BS=512 (URMA) -> BS=128 (MTE) -> BS=768 (URMA) -> BS=512 (URMA)
+    # Interleaved multi-round replay across BS=1280 (URMA) -> BS=128 (MTE) -> BS=1536 (URMA) -> BS=1280 (URMA)
     # mutating inputs in-place before each replay to verify zero stale state & device-side monotonic epoch!
-    for round_idx, bs_rep in enumerate((512, 128, 768, 512, 128, 512)):
+    for round_idx, bs_rep in enumerate((1280, 128, 1536, 1280, 128, 1280)):
         _, xq_r, xs_r, x_deq_r, ids_r, wts_r = make_inputs(bs_rep, 6000 + round_idx * 31)
         buf_g.x[:bs_rep].copy_(torch.from_numpy(xq_r).view(torch.float8_e4m3fn))
         buf_g.x_sf[:bs_rep].copy_(torch.from_numpy(xs_r).view(torch.float8_e8m0fnu))

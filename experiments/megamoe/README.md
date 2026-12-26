@@ -104,9 +104,42 @@ A8W4 后乘权时，LL 和普通 MTE 对中间激活使用不同的 FP8 缩放�
 
 普通 A8W4 使用旧版路由权重布局或 FP4 共享专家时，各卡须采用一致的兼容布局和相同的 BS。默认配置可在集体 `prepare(B)` 后回退到定长后乘权。显式要求前乘权或变长时，不支持该布局的调用会报错。
 
+#### A8W4 的 Direct URMA 路径
+
+当 URMA 后端建立直连通道后，所有批量的 Dispatch 都直接从原始输入读取远端 token，省去按专家展开的发送缓冲区。通信核负责收集 scale，本卡路由的行仍需写入本地接收区。未能建立直连时，SHMEM 使用连续发送缓冲区。输入、权重和 scale 的布局保持不变。
+
+Combine 在 GMM2 输出区能容纳本卡全部接收行时直接按专家区间回传。接收行数超出容量时，Combine 改用环形缓冲区重排，Dispatch 仍然直读。Ascend 950DT 根据每个专家和每个来源的实际行数、环形缓冲区容量决定是否合并中间计算波次。
+
+当两种后端均可用时，自动选路先按每卡缓冲区容量决定是否初始化 URMA。定长调用按实际每卡 BS 选路。变长调用在各 rank 完成 `prepare(local_bs)` 后，使用本次协商的每卡平均 BS 选路，向下取整。MTE 工作区仍按协商的上界检查。每当任意 rank 的 BS 变化，所有 rank 都要重新调用 `prepare`。未调用 `prepare` 时，按约定容量选路，前向不新增集合通信。
+
+以下为推理时的保守起点。记 I 为中间维度，K 为 TopK，S 为共享专家数，`A(x) = 256 × ceil(x / 256)`。只有达到起点时才优先选择 URMA。起点是性能策略，不能替代硬件、拓扑和容量检查。
+
+| 并行规模 | 自动选择 URMA 的条件 |
+|---|---|
+| EP4 | S=1 时为 `max(1280, A(5 × I / K))`，S=0 时为 `max(1280, A(8 × I / K))` |
+| EP8 | S=1 时为 `max(2048, A((I / K)² / 64))`，S=0 时优先使用 MTE |
+| EP16 | 默认 MTE。若 MTE 不支持该形状或超出对称内存容量，且 URMA 可用，则使用 URMA |
+
+| 模型 | EP4 起点 | EP8 起点 |
+|---|---:|---:|
+| model_1 | 1280 | 2048 |
+| DeepSeek V4.1 Flash | 2048 | 2304 |
+| DeepSeek V4 Pro，S=0 | 4096 | 优先 MTE |
+| DeepSeek V4 Pro，S=1 | 2560 | 4096 |
+
+若 MTE 不支持该形状或容纳不下本次调用，在 URMA 可用时仍会选 URMA。计算回放、FP4 共享权重等不支持 URMA 的请求仍走 MTE。使用专属 URMA 输入格式时，在所有 rank 上显式设置 `DEEPEP_MEGAMOE_BACKEND=urma`。可通过 `buffer.last_launched_backend` 和 `buffer.last_launched_ll` 确认实际路径。单机 FullMesh 使用 `DEEPEP_MEGAMOE_URMA_CLOS=0`，测试 CLOS 时设为 `1`。在具备相应互连的 POD 上，可用下面的命令测量预热后的 EP8 时延。
+
+```bash
+DEEPEP_MEGAMOE_BACKEND=urma DEEPEP_MEGAMOE_URMA_CLOS=0 \
+torchrun --standalone --nproc-per-node=8 -m deep_ep_experimental.megamoe.benchmark \
+    --config deepseek_v4_1 --bs-values 128,256,512 --capacity 1024 --input fp8 \
+    --no-route-weight-before-quant --no-variable-token-counts \
+    --mode perf --routing balanced --output-dir urma-ep8
+```
+
 #### W4 低时延推理
 
-`SymmBuffer` 沿用主干的 MTE 和 URMA Runtime。LL 是 MTE 内部的低时延执行路径，按实际输入、拓扑和资源自动选择。单机用 MTE 回传，多机可同时使用独占 UDMA 队列。EP4/8 沿用主干的大批量 URMA 选择条件。
+`SymmBuffer` 支持 MTE 和 URMA Runtime。LL 是 MTE 内部的低时延执行路径，按实际输入、拓扑和资源自动选择。单机用 MTE 回传，多机可同时使用独占 UDMA 队列。显式指定 `mte` 或 `urma` 会关闭自动 LL 选路。
 
 - 单机支持 2～8 个 rank，多机支持 2～8 个完整的 8 卡节点。按节点连续排列 rank，通过 `ranks_per_node` 或 torchrun 的 `LOCAL_WORLD_SIZE` 提供每机卡数。多机 LL 需要同序 HCCL 进程组和两条带宽比为 3∶1 的 CLOS 平面。计算侧需要 32 个 AIC 和 64 个 AIV。
 - 路由专家均匀切分，总数不超过 1024，每卡 1～128 个，K 为 1～16，S 为 0 或 1。缓冲区容量为 1～1024，支持各 rank 使用不同本地 BS。每个 token 的有效路由专家不重复。

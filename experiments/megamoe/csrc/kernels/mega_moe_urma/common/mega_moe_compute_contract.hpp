@@ -216,16 +216,206 @@ MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t RoutedOwnerResidue(bool gmm1, uin
     return gmm1 ? cubeCores - 1U - core : core;
 }
 
-// Per-group coprime phase shift (+ group) breaks gcd(tilesPerGroup, cubeCores)
-// resonance (e.g. tilesPerGroup=12 or 16 on 32 AICs), evenly distributing full
-// M=256 groups and partial tail groups across all CubeCores.
+// Break exact divisor resonance (e.g. tilesPerGroup=16 on 32 AICs) at full-cycle
+// boundaries while preserving exact global tile-count balance across all CubeCores
+// (spread == 0 whenever totalTiles is divisible by cubeCores).
 MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t FirstOwnedGroupTile(uint64_t groupTileBegin, uint32_t group, bool gmm1,
                                                                    uint32_t core, uint32_t cubeCores = kAic,
                                                                    uint32_t commCores = 0U, uint32_t tilesPerGroup = 0U)
 {
     (void)commCores;
-    (void)tilesPerGroup;
-    return FirstOwnedComputeTile(groupTileBegin + group, RoutedOwnerResidue(gmm1, core, cubeCores), cubeCores);
+    uint64_t shifted = groupTileBegin;
+    if (tilesPerGroup != 0U && tilesPerGroup < cubeCores && (cubeCores % tilesPerGroup) == 0U) {
+        const uint32_t groupsPerCycle = cubeCores / tilesPerGroup;
+        if (groupsPerCycle == 2U) {
+            shifted += static_cast<uint64_t>((group >> 1U) & 1U) * tilesPerGroup;
+        } else {
+            shifted += group;
+        }
+    }
+    return FirstOwnedComputeTile(shifted, RoutedOwnerResidue(gmm1, core, cubeCores), cubeCores);
+}
+
+// Per-wave contiguous tile partitioning for small-BS & Streaming Helper Dual-AIV:
+// partitions each wave's W = (range.end - range.begin) * tilesPerGroup tiles into
+// 32 disjoint contiguous ranges [outBegin, outEnd) with zero per-tile modulos.
+// Alternating forward/reverse core order across steps cancels rounding remainders.
+struct TileOwnerPlan {
+    uint32_t core = 0U;
+    uint32_t cubeCores = kAic;
+    uint32_t activeComm = 0U;
+    uint32_t wComm = 1U;
+    uint32_t wHelper = 1U;
+    uint32_t totalWeight = kAic;
+    uint32_t prefixBegin = 0U;
+    uint32_t prefixEnd = 1U;
+    bool contiguousWave = false;
+    bool costWeighted = false;
+
+    MEGAMOE_URMA_COMPUTE_INLINE bool IsUniform() const
+    {
+        return !contiguousWave && (wComm == wHelper || activeComm == 0U || activeComm >= cubeCores);
+    }
+
+    MEGAMOE_URMA_COMPUTE_INLINE bool IsContiguousWave() const
+    {
+        return contiguousWave;
+    }
+
+    MEGAMOE_URMA_COMPUTE_INLINE void SliceWave(uint32_t waveTiles, uint32_t batchIndex, uint64_t& stageCumTiles,
+                                               uint32_t& outBegin, uint32_t& outEnd) const
+    {
+        if (waveTiles == 0U || totalWeight == 0U) {
+            outBegin = 0U;
+            outEnd = 0U;
+            return;
+        }
+        const uint32_t minW = wComm < wHelper ? wComm : wHelper;
+        if (static_cast<uint64_t>(waveTiles) * minW >= totalWeight) {
+            // Exact telescoping cumulative partition: guarantees disjoint complete coverage
+            // of [0, waveTiles) AND global per-core spread <= 1 tile across all waves.
+            const uint64_t s0 = stageCumTiles;
+            const uint64_t s1 = s0 + waveTiles;
+            stageCumTiles = s1;
+            outBegin = static_cast<uint32_t>((s1 * prefixBegin) / totalWeight - (s0 * prefixBegin) / totalWeight);
+            outEnd = static_cast<uint32_t>((s1 * prefixEnd) / totalWeight - (s0 * prefixEnd) / totalWeight);
+            return;
+        }
+        const bool rev = (batchIndex & 1U) != 0U;
+        const uint32_t p0 = rev ? (totalWeight - prefixEnd) : prefixBegin;
+        const uint32_t p1 = rev ? (totalWeight - prefixBegin) : prefixEnd;
+        outBegin = static_cast<uint32_t>((static_cast<uint64_t>(waveTiles) * p0) / totalWeight);
+        outEnd = static_cast<uint32_t>((static_cast<uint64_t>(waveTiles) * p1) / totalWeight);
+    }
+
+    // Cost-weighted contiguous wave partitioning for skewed/hotspot routing:
+    // on uniform waves (maxR <= minR + 16), falls straight through to exact telescoping SliceWave
+    // with zero overhead; on skewed waves, partitions [0, waveTiles) contiguously by equal
+    // cumulative tile cost c0 + rows(g), eliminating intra-wave stragglers while keeping 100%
+    // disjoint complete coverage identically across AIC, AIV0, AIV1, and OwnedTileSequence.
+    template <class GroupRowsFn>
+    MEGAMOE_URMA_COMPUTE_INLINE void SliceWaveWeighted(uint32_t gBegin, uint32_t gEnd, uint32_t tilesPerGroup,
+                                                       uint32_t batchIndex, bool isGmm1, GroupRowsFn& getGroupRows,
+                                                       uint64_t& stageCumTiles, uint32_t& outBegin,
+                                                       uint32_t& outEnd) const
+    {
+        const uint32_t numGroups = (gEnd > gBegin) ? (gEnd - gBegin) : 0U;
+        const uint32_t waveTiles = numGroups * tilesPerGroup;
+        if (waveTiles == 0U || totalWeight == 0U) {
+            outBegin = 0U;
+            outEnd = 0U;
+            return;
+        }
+        if (!costWeighted || numGroups <= 1U) {
+            SliceWave(waveTiles, batchIndex, stageCumTiles, outBegin, outEnd);
+            return;
+        }
+        // Physical Ascend 950DT roofline cost per tile:
+        // Below mKnee (~80 rows GMM1 / ~96 rows GMM2), tiles are 100% weight-bandwidth bound
+        // at a flat floor; above mKnee, latency scales linearly with fragment rows (bounded
+        // max/min ratio <= 3.2x GMM1 / 2.67x GMM2, preventing cold-expert tile pile-up under Zipf).
+        const uint32_t mKnee = isGmm1 ? 80U : 96U;
+        uint32_t minCost = UINT32_MAX;
+        uint32_t maxCost = 0U;
+        uint64_t totalCost = 0ULL;
+        for (uint32_t g = gBegin; g < gEnd; ++g) {
+            const uint32_t r = getGroupRows(g);
+            const uint32_t c = (r > mKnee) ? r : mKnee;
+            if (c < minCost) minCost = c;
+            if (c > maxCost) maxCost = c;
+            totalCost += static_cast<uint64_t>(c) * tilesPerGroup;
+        }
+        if (maxCost <= minCost + 16U || totalCost == 0ULL) {
+            SliceWave(waveTiles, batchIndex, stageCumTiles, outBegin, outEnd);
+            return;
+        }
+        stageCumTiles += waveTiles;
+        const bool rev = (batchIndex & 1U) != 0U;
+        const uint32_t p0 = rev ? (totalWeight - prefixEnd) : prefixBegin;
+        const uint32_t p1 = rev ? (totalWeight - prefixBegin) : prefixEnd;
+        const uint64_t target0 = (totalCost * p0) / totalWeight;
+        const uint64_t target1 = (totalCost * p1) / totalWeight;
+        outBegin = (target0 == 0ULL) ? 0U : waveTiles;
+        outEnd = (target1 == 0ULL) ? 0U : waveTiles;
+        bool found0 = (target0 == 0ULL || target0 >= totalCost);
+        bool found1 = (target1 == 0ULL || target1 >= totalCost);
+        if (!found0 || !found1) {
+            uint64_t acc = 0ULL;
+            uint32_t tileOff = 0U;
+            for (uint32_t g = gBegin; g < gEnd && (!found0 || !found1); ++g) {
+                const uint32_t r = getGroupRows(g);
+                const uint64_t tileCost = static_cast<uint64_t>((r > mKnee) ? r : mKnee);
+                const uint64_t groupCost = tileCost * tilesPerGroup;
+                if (!found0 && acc + groupCost > target0) {
+                    const uint32_t inG = static_cast<uint32_t>((target0 - acc + (tileCost >> 1U)) / tileCost);
+                    outBegin = tileOff + (inG < tilesPerGroup ? inG : tilesPerGroup);
+                    found0 = true;
+                }
+                if (!found1 && acc + groupCost > target1) {
+                    const uint32_t inG = static_cast<uint32_t>((target1 - acc + (tileCost >> 1U)) / tileCost);
+                    outEnd = tileOff + (inG < tilesPerGroup ? inG : tilesPerGroup);
+                    found1 = true;
+                }
+                acc += groupCost;
+                tileOff += tilesPerGroup;
+            }
+        }
+    }
+};
+
+template <class S>
+MEGAMOE_URMA_COMPUTE_INLINE TileOwnerPlan MakeTileOwnerPlan(const Arguments& a, uint32_t core, uint32_t activeComm)
+{
+    TileOwnerPlan p{};
+    p.core = core;
+    p.cubeCores = S::kCubeCores;
+    p.activeComm = activeComm;
+    const uint32_t helpers = activeComm < S::kCubeCores ? (S::kCubeCores - activeComm) : 0U;
+    const uint32_t asymMode = ResolveAsymDequantMode<S>(a, activeComm);
+    const bool streamingDual = (asymMode != 0U) && activeComm > 0U && helpers > 0U;
+    p.contiguousWave = ContiguousWaveActive<S>(a) || streamingDual;
+    p.costWeighted = AsymCostSliceWave(a);
+    if (streamingDual) {
+        const uint32_t mode = (a.zeroPackFlags >> kZeroPackCommWeightShift) & kZeroPackCommWeightMask;
+        if (mode == 1U) {
+            p.wComm = 1U;
+            p.wHelper = 1U;
+        } else if (mode == 2U) {
+            p.wComm = 9U;
+            p.wHelper = 10U;
+        } else if (mode == 3U) {
+            p.wComm = 7U;
+            p.wHelper = 8U;
+        } else if (mode == 4U) {
+            p.wComm = 5U;
+            p.wHelper = 6U;
+        } else if (mode == 5U) {
+            p.wComm = 4U;
+            p.wHelper = 5U;
+        } else if (mode == 6U) {
+            p.wComm = 3U;
+            p.wHelper = 4U;
+        } else {
+            // Default: exact 1:1 uniform partition across all 32 cores! Since Comm cores also
+            // join Asymmetric AIV0:AIV1 at step >= CommAsymJoinStep, 1:1 aligns 4 cores = 1 expert
+            // with zero expert-boundary straddling and uniform wall finish time.
+            p.wComm = 1U;
+            p.wHelper = 1U;
+        }
+    } else {
+        p.wComm = 1U;
+        p.wHelper = 1U;
+    }
+    const uint32_t commSlots = activeComm * p.wComm;
+    p.totalWeight = commSlots + helpers * p.wHelper;
+    if (core < activeComm) {
+        p.prefixBegin = core * p.wComm;
+        p.prefixEnd = p.prefixBegin + p.wComm;
+    } else {
+        p.prefixBegin = commSlots + (core - activeComm) * p.wHelper;
+        p.prefixEnd = p.prefixBegin + p.wHelper;
+    }
+    return p;
 }
 
 struct OwnedComputeGroup {
@@ -260,6 +450,158 @@ MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t LastOwnedComputeGroup(uint64_t ti
     if (first >= tileCount) return groupCount;
     const uint64_t last = first + ((tileCount - 1U - first) / workerCount) * workerCount;
     return static_cast<uint32_t>(last / tilesPerGroup);
+}
+
+MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t SharedTileM(uint32_t bs)
+{
+    return bs <= 256U ? 128U : 256U;
+}
+
+MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t SharedGroupCount(uint32_t bs)
+{
+    const uint32_t stm = SharedTileM(bs);
+    return (bs + stm - 1U) / stm;
+}
+
+// Closed-form balanced Shared N-tiling for FP8-NZ:
+// Pick N=160 for SharedGmm2 only when it strictly lowers peak column work without increasing tile waves.
+// Pick N=192 for SharedGmm1 only when it lowers the JOINT SharedGmm1+SharedGmm2 LPT peak FLOP work
+// across S::kCubeCores (e.g. BS=512 picks 192+160; BS=1024 keeps 256+256 so 24 light cores run 2+3
+// and 8 heavy cores run 3+1, finishing all 4 SharedGmm2 groups before final-wave Combine!).
+template <class S>
+MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t SharedGmm2TileN(uint32_t bs)
+{
+    if constexpr (S::kSharedFp8Nz && !S::kSharedBf16) {
+        if ((S::kHidden % 160U) == 0U) {
+            const uint32_t groups = SharedGroupCount(bs);
+            const uint32_t tot256 = groups * (S::kHidden / 256U);
+            const uint32_t tot160 = groups * (S::kHidden / 160U);
+            const uint32_t waves256 = (tot256 + S::kCubeCores - 1U) / S::kCubeCores;
+            const uint32_t waves160 = (tot160 + S::kCubeCores - 1U) / S::kCubeCores;
+            // Pick N=160 when it lowers peak column work without adding tile waves
+            // (BS=128/256/512 -> 160; BS=1024/2048/4096 -> 256 for full-width Cube efficiency).
+            if (waves160 <= waves256 && waves160 * 160U < waves256 * 256U) return 160U;
+        }
+    }
+    return 256U;
+}
+
+template <class S>
+MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t SharedGmm1TileN(uint32_t bs, uint32_t sharedIntermediate)
+{
+    if constexpr (S::kSharedFp8Nz && !S::kSharedBf16) {
+        if (SharedTileM(bs) == 256U && (sharedIntermediate % 192U) == 0U) {
+            const uint32_t groups = SharedGroupCount(bs);
+            const uint32_t tot256 = groups * 2U * (sharedIntermediate / 256U);
+            const uint32_t tot192 = groups * 2U * (sharedIntermediate / 192U);
+            const uint32_t w256 = (tot256 + S::kCubeCores - 1U) / S::kCubeCores;
+            const uint32_t w192 = (tot192 + S::kCubeCores - 1U) / S::kCubeCores;
+            if (w192 <= w256 && w192 * 192U < w256 * 256U) return 192U;
+        }
+    }
+    return 256U;
+}
+
+template <class S>
+MEGAMOE_URMA_COMPUTE_INLINE constexpr uint32_t SharedGmm2BalanceG1Total(uint32_t bs, uint32_t sharedIntermediate)
+{
+    const uint32_t stm = SharedTileM(bs);
+    const uint32_t groups = SharedGroupCount(bs);
+    const uint32_t tn1 = SharedGmm1TileN<S>(bs, sharedIntermediate);
+    const uint32_t g1Total = groups * 2U * (sharedIntermediate / tn1);
+    const uint32_t maxG1TilesPerCore = (g1Total + S::kCubeCores - 1U) / S::kCubeCores;
+    return (maxG1TilesPerCore * tn1 * stm <= kComputeTileM * 512U) ? 0U : g1Total;
+}
+
+// Tail-wave M-split for SharedGmm2: when stm==256 leaves a partial final wave using <=50%
+// of CubeCores (0 < rem <= C/2, e.g. BS=1024: 80 tiles = 2*32 full + 16 tail), split ONLY the
+// rem remainder tiles in half along M (128+128) across 2*rem cores. Both halves share the exact
+// same W2 column simultaneously (2x L2 multicast hit -> zero extra HBM weight traffic), early
+// M256 groups keep full-M speed & early Reduce unlock, and the tail wave runs ~2x faster!
+template <class S>
+MEGAMOE_URMA_COMPUTE_INLINE constexpr bool SharedGmm2TailSplitActive(uint32_t bs, uint32_t sharedIntermediate)
+{
+    if constexpr (S::kSharedFp8Nz && !S::kSharedBf16) {
+        if (SharedTileM(bs) != 256U) return false;
+        const uint32_t g1ForBalance = SharedGmm2BalanceG1Total<S>(bs, sharedIntermediate);
+        if ((g1ForBalance % S::kCubeCores) != 0U) return false;
+        const uint32_t tn2 = SharedGmm2TileN<S>(bs);
+        const uint32_t g2Total = SharedGroupCount(bs) * (S::kHidden / tn2);
+        const uint32_t rem = g2Total % S::kCubeCores;
+        return rem > 0U && (2U * rem) <= S::kCubeCores;
+    }
+    return false;
+}
+
+template <class S>
+MEGAMOE_URMA_COMPUTE_INLINE constexpr int32_t SharedGmm2ExpectedFlags(uint32_t bs, uint32_t sharedIntermediate,
+                                                                      uint32_t m256Group)
+{
+    const uint32_t tn2 = SharedGmm2TileN<S>(bs);
+    const uint32_t g2PerGroup = S::kHidden / tn2;
+    const uint32_t rowBegin = m256Group * 256U;
+    const uint32_t groupRows = (bs - rowBegin < 256U) ? (bs - rowBegin) : 256U;
+    if (SharedTileM(bs) == 128U) {
+        return static_cast<int32_t>(g2PerGroup * ((groupRows + 127U) / 128U));
+    }
+    uint32_t extra = 0U;
+    if (SharedGmm2TailSplitActive<S>(bs, sharedIntermediate) && groupRows > 128U) {
+        const uint32_t g2Total = SharedGroupCount(bs) * g2PerGroup;
+        const uint32_t splitStart = (g2Total / S::kCubeCores) * S::kCubeCores;
+        const uint32_t gBegin = m256Group * g2PerGroup;
+        const uint32_t gEnd = gBegin + g2PerGroup;
+        if (gEnd > splitStart) {
+            const uint32_t lo = (gBegin > splitStart) ? gBegin : splitStart;
+            extra = gEnd - lo;
+        }
+    }
+    return static_cast<int32_t>(g2PerGroup + extra);
+}
+
+template <class S>
+MEGAMOE_URMA_COMPUTE_INLINE constexpr bool SharedGmm2UsesLowL1(uint32_t, uint32_t)
+{
+    // SharedGmm2 runs after CompleteComputeContext releases AIV0's L1B ring (or at head before
+    // RunCubeAndPrologue emits BEmpty), so full 512 KiB L1 is always available.
+    return false;
+}
+
+template <class S>
+MEGAMOE_URMA_COMPUTE_INLINE bool HeadHoistSharedGmm2Active(const Arguments& a)
+{
+    // Only safe on FP8 shared expert (BF16 shared aliases shared_bf16_x with sharedOutput).
+    if constexpr (S::kSharedBf16) return false;
+    if (a.sharedExperts == 0U) return false;
+    const uint32_t mode = AsymHeadShared2Mode(a);
+    if (mode == 0U) return false;
+    if (mode == 1U) return a.config.bs <= 256U;
+    if (mode == 2U) return a.config.bs <= 512U;
+    // mode == 3 (auto closed-form): hoist SharedGmm2 into the dead AIC head bubble whenever
+    // SharedGmm2 has <= 2 tiles/AIC AND fits within the small-M regime (avgRows <= 48).
+    const uint32_t tn2 = SharedGmm2TileN<S>(a.config.bs);
+    const uint32_t g2Total = SharedGroupCount(a.config.bs) * (S::kHidden / tn2);
+    return (g2Total <= 2U * S::kCubeCores) && (AvgRowsPerLocalExpert<S>(a) <= 48U);
+}
+
+template <class S>
+MEGAMOE_URMA_COMPUTE_INLINE bool WideGmm2Active(const Arguments& a)
+{
+    // Wide N=512 Zero-Reorder GMM2 (kb=128, L0_K=64): halves GMM2 A reads and halves GMM2 tiles.
+    // Outlier fragments with rows > 128 cleanly split into two N=256 calls inside RunComputeFragment.
+    return ZeroReorderActive(a) && ((a.zeroPackFlags & kZeroPackFlagWideGmm2) != 0U) && (S::kHidden % 512U == 0U) &&
+           (S::kIntermediate <= 2560U) && (S::kIntermediate % 128U == 0U) && AvgRowsPerLocalExpert<S>(a) <= 128U;
+}
+
+template <class S>
+MEGAMOE_URMA_COMPUTE_INLINE uint32_t RoutedGmm2TileN(const Arguments& a)
+{
+    return WideGmm2Active<S>(a) ? 512U : kComputeTileN;
+}
+
+template <class S>
+MEGAMOE_URMA_COMPUTE_INLINE uint32_t RoutedGmm2TilesPerGroup(const Arguments& a)
+{
+    return S::kHidden / RoutedGmm2TileN<S>(a);
 }
 
 #undef MEGAMOE_URMA_COMPUTE_INLINE

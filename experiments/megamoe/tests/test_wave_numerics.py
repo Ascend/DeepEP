@@ -9,6 +9,27 @@ import pytest
 from deep_ep_experimental.megamoe import api, benchmark, golden, mhc, reference as ref
 
 
+@pytest.mark.parametrize(
+    "paths,expected",
+    [
+        ([[False, "mte_optimized"]], "shmem_mte"),
+        ([(False, "mte_legacy"), (False, "mte_optimized")], "shmem_mte"),
+        ([(True, "mte_optimized")], "ll"),
+        ([(False, "urma")], "urma"),
+        ([(False, "mte_optimized"), (False, "urma")], "mixed"),
+        ([(True, "mte_optimized"), (False, "mte_optimized")], "mixed"),
+    ],
+)
+def test_benchmark_device_communication(paths, expected):
+    assert benchmark._device_communication(paths) == expected
+
+
+@pytest.mark.parametrize("paths", [[], [(False, "")], [(True, "urma")]])
+def test_benchmark_rejects_missing_or_inconsistent_paths(paths):
+    with pytest.raises(ValueError, match="execution path"):
+        benchmark._device_communication(paths)
+
+
 def test_mx_thresholds_and_signed_ties():
     # All groups except the first are homogeneous. Moving by one FP32 ULP
     # must affect only the exponent of the corresponding group.

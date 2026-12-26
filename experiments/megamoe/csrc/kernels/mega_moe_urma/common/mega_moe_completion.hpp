@@ -38,6 +38,12 @@ struct RoutedFixChannel {
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(static_cast<AscendC::TEventID>(0U));
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(static_cast<AscendC::TEventID>(0U));
     }
+    // Non-blocking vector-pipe wait: stalls only PIPE_V (never PIPE_MTE2 or PIPE_S)
+    // until AIC's FIX->UB mailbox write finishes.
+    __aicore__ static inline void WaitPipeV(uint32_t sequence)
+    {
+        asc_sync_intra_wait(PIPE_V, Full + sequence % Slots);
+    }
     __aicore__ static inline void Release(uint32_t sequence)
     {
         asc_sync_intra_arrive(PIPE_MTE3, Aiv1Target | (Empty + sequence % Slots));
@@ -65,19 +71,46 @@ struct RoutedCompletionItem {
     Fragment fragment{};
 };
 
+template <class Plan>
+struct PlanGroupRowsLookup {
+    const Plan* plan;
+    URMA_CURSOR_INLINE uint32_t operator()(uint32_t group) const
+    {
+        return plan->Group(group).rows;
+    }
+};
+
 // Production ownership iterator, independent of storage access. Tests compare
 // this cursor against a naive complete-task enumeration, including idle cores.
 template <class Plan, uint32_t CubeCores = kAic, uint32_t CommCores = 0U>
 class OwnedTileSequence {
 public:
     URMA_CURSOR_INLINE OwnedTileSequence(const Plan& p, uint32_t core) : plan_(p), core_(core) {}
+    URMA_CURSOR_INLINE void SetSkipGmm2(bool skip)
+    {
+        skipGmm2_ = skip;
+    }
+    URMA_CURSOR_INLINE void SetOwnerPlan(const TileOwnerPlan& ownerPlan)
+    {
+        ownerPlan_ = ownerPlan;
+    }
+    URMA_CURSOR_INLINE void SetStopStep(uint32_t stopStep)
+    {
+        stopStep_ = stopStep;
+    }
     URMA_CURSOR_INLINE bool Next(RoutedCompletionItem& item)
     {
-        while (step_ < plan_.TaskCount()) {
+        const bool contiguous = ownerPlan_.IsContiguousWave();
+        const uint32_t taskLimit = plan_.TaskCount() < stopStep_ ? plan_.TaskCount() : stopStep_;
+        while (step_ < taskLimit) {
             if (!active_) {
                 const auto task = plan_.Task(step_);
                 const auto batch = plan_.Batch(task.batchIndex);
                 gmm1_ = task.stage == ComputeBatchStage::Gmm1;
+                if (skipGmm2_ && !gmm1_) {
+                    ++step_;
+                    continue;
+                }
                 begin_ = batch.fragmentBegin;
                 end_ = begin_ + batch.fragmentCount;
                 tiles_ = plan_.Tiles(gmm1_);
@@ -85,11 +118,39 @@ public:
                     ++step_;
                     continue;
                 }
-                const auto first = plan_.Group(begin_);
-                base_ = gmm1_ ? first.gmm1TileBegin : first.gmm2TileBegin;
-                group_ = begin_;
-                tile_ = FirstOwnedGroupTile(base_, group_, gmm1_, core_, CubeCores, CommCores, tiles_);
-                active_ = true;
+                if (contiguous) {
+                    uint64_t& cumTiles = gmm1_ ? cumGmm1_ : cumGmm2_;
+                    PlanGroupRowsLookup<Plan> rowsFn{&plan_};
+                    ownerPlan_.SliceWaveWeighted(begin_, end_, tiles_, task.batchIndex, gmm1_, rowsFn, cumTiles,
+                                                 waveCursor_, waveEnd_);
+                    if (waveCursor_ >= waveEnd_) {
+                        ++step_;
+                        continue;
+                    }
+                    active_ = true;
+                } else {
+                    const auto first = plan_.Group(begin_);
+                    base_ = gmm1_ ? first.gmm1TileBegin : first.gmm2TileBegin;
+                    group_ = begin_;
+                    tile_ = FirstOwnedGroupTile(base_, group_, gmm1_, core_, CubeCores, CommCores, tiles_);
+                    active_ = true;
+                }
+            }
+            if (contiguous) {
+                if (waveCursor_ < waveEnd_) {
+                    const uint32_t rel = waveCursor_++;
+                    const uint32_t g = begin_ + rel / tiles_;
+                    const uint32_t t = rel % tiles_;
+                    item.gmm1 = gmm1_;
+                    item.group = g;
+                    item.tile = t;
+                    item.fragment = plan_.Group(g);
+                    item.logicalTile = (gmm1_ ? item.fragment.gmm1TileBegin : item.fragment.gmm2TileBegin) + t;
+                    return true;
+                }
+                active_ = false;
+                ++step_;
+                continue;
             }
             while (group_ < end_) {
                 if (tile_ < tiles_) {
@@ -115,9 +176,11 @@ public:
 
 private:
     const Plan& plan_;
-    uint32_t core_, step_ = 0U, begin_ = 0U, end_ = 0U, group_ = 0U, tile_ = 0U, tiles_ = 0U;
-    uint64_t base_ = 0U;
-    bool active_ = false, gmm1_ = false;
+    uint32_t core_, step_ = 0U, stopStep_ = UINT32_MAX, begin_ = 0U, end_ = 0U, group_ = 0U, tile_ = 0U, tiles_ = 0U;
+    uint32_t waveCursor_ = 0U, waveEnd_ = 0U;
+    uint64_t base_ = 0U, cumGmm1_ = 0U, cumGmm2_ = 0U;
+    bool active_ = false, gmm1_ = false, skipGmm2_ = false;
+    TileOwnerPlan ownerPlan_{};
 };
 }  // namespace MegaMoeUrma
 #undef URMA_CURSOR_INLINE
@@ -149,13 +212,46 @@ public:
         pending_ = true;
         gmm1_ = gmm1;
         tile_ = tile;
+        count_ = 1;
+        meta_ = meta;
+    }
+
+    URMA_OUTPUT_INLINE void ArmBatch(bool gmm1, uint64_t tile, int32_t count, const TraceMeta& meta)
+    {
+        Flush();
+        backend_.Arm();
+        pending_ = true;
+        gmm1_ = gmm1;
+        tile_ = tile;
+        count_ = count;
         meta_ = meta;
     }
 
     URMA_OUTPUT_INLINE void Flush()
     {
         if (!pending_) return;
-        backend_.Complete(gmm1_, tile_, meta_);
+        backend_.Complete(gmm1_, tile_, meta_, count_);
+        pending_ = false;
+    }
+
+    URMA_OUTPUT_INLINE bool IsPending() const
+    {
+        return pending_;
+    }
+    URMA_OUTPUT_INLINE uint64_t PendingTile() const
+    {
+        return tile_;
+    }
+    URMA_OUTPUT_INLINE int32_t PendingCount() const
+    {
+        return count_;
+    }
+    URMA_OUTPUT_INLINE const TraceMeta& PendingMeta() const
+    {
+        return meta_;
+    }
+    URMA_OUTPUT_INLINE void Detach()
+    {
         pending_ = false;
     }
 
@@ -164,6 +260,7 @@ private:
     bool pending_ = false;
     bool gmm1_ = false;
     uint64_t tile_ = 0U;
+    int32_t count_ = 1;
     TraceMeta meta_{};
 };
 
@@ -237,7 +334,7 @@ struct DeviceRoutePlanView {
     }
     __aicore__ inline uint32_t Tiles(bool g1) const
     {
-        return g1 ? Gmm1ComputeTileCount<S>(kComputeTileM) : ComputeTileCount(kComputeTileM, S::kHidden);
+        return g1 ? Gmm1ComputeTileCount<S>(kComputeTileM) : RoutedGmm2TilesPerGroup<S>(a);
     }
     __aicore__ inline Fragment Group(uint32_t group) const
     {
@@ -248,6 +345,18 @@ template <class S>
 class OwnedRouteTileCursor {
 public:
     __aicore__ OwnedRouteTileCursor(const Arguments& a, uint32_t core) : plan_{a}, sequence_(plan_, core) {}
+    __aicore__ inline void SetSkipGmm2(bool skip)
+    {
+        sequence_.SetSkipGmm2(skip);
+    }
+    __aicore__ inline void SetOwnerPlan(const TileOwnerPlan& ownerPlan)
+    {
+        sequence_.SetOwnerPlan(ownerPlan);
+    }
+    __aicore__ inline void SetStopStep(uint32_t stopStep)
+    {
+        sequence_.SetStopStep(stopStep);
+    }
     __aicore__ inline bool Next(RoutedCompletionItem& item)
     {
         return sequence_.Next(item);
@@ -261,6 +370,66 @@ __aicore__ inline __gm__ int32_t* RoutedIssued(const Arguments& a, uint32_t core
 {
     return reinterpret_cast<__gm__ int32_t*>(a.gmmIssued + uint64_t(core) * kFlagBytes);
 }
+
+// Handoff token allowing SharedGmm1's final FIX_S(EVENT_ID1) + sharedGmm1Done AtomicAdd
+// to overlap with RunCubeAndPrologue setup, AIV0 BEmpty release, and Gmm1Tile #0.
+struct DeferredSharedGmm1Flush {
+    bool pending = false;
+    uint64_t slot = 0U;
+    int32_t count = 0;
+    uint32_t waitVectorCores = 0U;
+    bool resetSeen = false;
+    TraceMeta meta{};
+
+    template <class TimerT>
+    __aicore__ inline void Flush(const Arguments& a, TimerT& timer)
+    {
+        if (!pending) return;
+        const auto start = timer.TraceBegin();
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID1);
+        timer.TraceEnd(TraceEvent::SharedGmm1Drain, start, meta);
+        if (waitVectorCores != 0U && !resetSeen) {
+            auto* f = reinterpret_cast<__gm__ int32_t*>(a.symmetric + a.config.epochOffset + 1U * kFlagBytes);
+            while (AscendC::ReadGmByPassDCache(f) < static_cast<int32_t>(waitVectorCores)) {
+                const uint64_t tick = AscendC::GetSystemCycle();
+                while (AscendC::GetSystemCycle() - tick < 64U) {
+                }
+            }
+            resetSeen = true;
+        }
+        auto* done = reinterpret_cast<__gm__ int32_t*>(a.sharedGmm1Done + slot * kFlagBytes);
+        if constexpr (g_coreType == AscendC::AIC) {
+            (void)__builtin_cce_atom_add_G_s32(done, count, 0U);
+        } else {
+            AscendC::AtomicAdd(done, count);
+        }
+        pending = false;
+    }
+};
+
+// AIC-side deferred FIX_S(EVENT_ID1) completion backend for Zero-Reorder GMM2
+// direct-GM Unit-Flag writes. Publishes gmm2Done[group] without touching AIV1 UB.
+template <class TimerT>
+struct RoutedGmm2OutputBackend {
+    const Arguments& a;
+    TimerT& timer;
+    __aicore__ inline void Arm()
+    {
+        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(EVENT_ID1);
+    }
+    __aicore__ inline void Complete(bool, uint64_t group, const TraceMeta& m, int32_t count = 1)
+    {
+        const auto start = timer.TraceBegin();
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID1);
+        auto* done = reinterpret_cast<__gm__ int32_t*>(a.gmm2Done + group * kFlagBytes);
+        if constexpr (g_coreType == AscendC::AIC) {
+            (void)__builtin_cce_atom_add_G_s32(done, count, 0U);
+        } else {
+            AscendC::AtomicAdd(done, count);
+        }
+        timer.TraceEnd(TraceEvent::Gmm2Drain, start, m);
+    }
+};
 
 class RoutedCompletionProducer {
 public:
@@ -294,6 +463,22 @@ template <class S>
 class RoutedCompletionConsumer {
 public:
     __aicore__ RoutedCompletionConsumer(const Arguments& a, uint32_t core) : a_(a), core_(core), cursor_(a, core) {}
+    __aicore__ inline void SetSkipGmm2(bool skip)
+    {
+        cursor_.SetSkipGmm2(skip);
+    }
+    __aicore__ inline void SetOwnerPlan(const TileOwnerPlan& ownerPlan)
+    {
+        cursor_.SetOwnerPlan(ownerPlan);
+    }
+    __aicore__ inline void SetStopStep(uint32_t stopStep)
+    {
+        cursor_.SetStopStep(stopStep);
+    }
+    __aicore__ inline uint32_t ConsumedCount() const
+    {
+        return consumed_;
+    }
     __aicore__ inline void Init()
     {
         RoutedFixChannel::InitConsumer();

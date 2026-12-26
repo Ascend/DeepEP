@@ -137,6 +137,10 @@ def _worker(rank: int, world: int, port: int):
             hidden=H,
             intermediate_hidden=intermediate,
             num_shared_experts=num_shared,
+            # The CPU reference applies route weights after GMM2.
+            route_weight_before_quant=False,
+            variable_token_counts=True,
+            ranks_per_node=world,
         )
         shared_raw = None
         shared_bf16_np = None

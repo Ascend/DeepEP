@@ -1,11 +1,10 @@
 # Copyright (c) 2026, Lu Lu
 # Modified by SimpleBrightMan 2026
 
-"""MegaMoE backend dispatch policy (Roofline-calibrated EP/shape/BS selection with automatic MTE fallback)."""
+"""MegaMoE session and per-call backend selection."""
 
 from __future__ import annotations
 
-import math
 import os
 
 # Maximum per-rank BS supported by URMA symmetric layouts.
@@ -38,22 +37,25 @@ def _board_supports_udma() -> bool:
 
 
 def urma_min_bs(world: int, intermediate: int, topk: int, num_shared_experts: int = 0) -> int | None:
-    """Roofline-calibrated minimum per-rank BS where URMA outperforms MTE.
+    """Minimum per-rank batch for automatic URMA selection when both paths are available.
 
-    Communication-to-compute ratio scales inversely with effective intermediate width
-    I_eff = I * (1 + 0.15 * S). URMA amortizes its fixed route/pack/CV overhead once
-    total routed tokens (BS * K) reach:
-      - EP4: 4.0 * I_eff
-      - EP8: 4.0 * I_eff * max(1.0, I_eff / 1792.0) ** 3
-
-    Returns None for EP sizes without a calibrated performance crossover (e.g. EP16),
-    which stay on MTE unless MTE cannot support the shape or exceeds its 1 GiB SHMEM limit.
+    Empirical guard bands for POD inference. Never preempt an LL-sized
+    session. None disables only the performance preference, not URMA itself.
     """
-    if world not in (4, 8) or intermediate <= 0 or topk <= 0 or num_shared_experts < 0:
+    if world not in (4, 8) or intermediate <= 0 or topk <= 0 or num_shared_experts not in (0, 1):
         return None
-    i_eff = float(intermediate) * (1.0 + 0.15 * float(num_shared_experts))
-    scale = 1.0 if world == 4 else max(1.0, i_eff / 1792.0) ** 3
-    return math.ceil(4.0 * i_eff * scale / float(topk))
+    if world == 4:
+        # Without a shared projection, defer the switch for wide experts.
+        factor = 5 if num_shared_experts else 8
+        minimum = max(1280, (factor * intermediate + topk - 1) // topk)
+    else:
+        if not num_shared_experts:
+            return None
+        # The EP8 advantage narrows for wider experts. Scale the floor
+        # quadratically in I/K, reaching 4096 at I/K = 512.
+        divisor = 64 * topk * topk
+        minimum = max(2048, (intermediate * intermediate + divisor - 1) // divisor)
+    return ((minimum + 255) // 256) * 256
 
 
 def urma_config_supported(
@@ -124,6 +126,8 @@ def select_session_backend(
     intermediate: int,
     mma_type: str,
     num_shared_experts: int,
+    *,
+    require_optimized: bool = False,
 ) -> str:
     """Decide whether SymmBuffer initializes a URMA-capable session ('urma') or pure MTE ('mte')."""
     override = get_backend_override()
@@ -147,7 +151,7 @@ def select_session_backend(
         return "urma"
     if hasattr(ext, "buffer_size"):
         try:
-            ext.buffer_size(world, num_experts // world, max_tokens, topk, hidden, False)
+            ext.buffer_size(world, num_experts // world, max_tokens, topk, hidden, require_optimized)
         except RuntimeError:
             return "urma"
     return "mte"
@@ -159,28 +163,38 @@ def select_call_backend(
     *,
     shared_dtype=None,
     compute_replay: bool = False,
+    prepared=None,
 ) -> str:
     """Select 'urma' or 'mte' for a specific BS/call, falling back to 'mte' when unsupported."""
     if not getattr(sym_buffer, "_urma_capable", False):
         return "mte"
     if compute_replay:
         return "mte"
-    import torch
-
     # Shared A8W4 (uint8 packed FP4) is unsupported on URMA -> automatic fallback to MTE.
-    if shared_dtype is not None and shared_dtype == torch.uint8:
-        return "mte"
+    if shared_dtype is not None:
+        import torch
+
+        if shared_dtype == torch.uint8:
+            return "mte"
     override = get_backend_override()
     if override == "mte":
         return "mte"
-    if not getattr(sym_buffer, "_mte_capable", True):
-        return "urma"
-    mte_max = getattr(sym_buffer, "_mte_max_tokens", None)
-    if mte_max is not None and bs > mte_max:
-        return "urma"
-    if override == "urma":
+    if override == "urma" or not getattr(sym_buffer, "_mte_capable", True):
         return "urma"
     world = sym_buffer.group.size()
+    effective_bs = required = bs
+    if sym_buffer.variable_token_counts:
+        # Use the same mean load on every rank, but size MTE for the
+        # negotiated upper bound. Unprepared calls only share the capacity.
+        if prepared is None:
+            effective_bs = required = sym_buffer.num_max_tokens_per_rank
+        else:
+            if bs != prepared.local_bs:
+                raise ValueError("Local BS changed after collective prepare. Call prepare on all ranks before forward")
+            effective_bs, required = prepared.mean_bs, prepared.bound
+    mte_max = getattr(sym_buffer, "_mte_max_tokens", None)
+    if mte_max is not None and required > mte_max:
+        return "urma"
     min_bs = urma_min_bs(
         world,
         getattr(sym_buffer, "intermediate_hidden", 0),
@@ -189,9 +203,6 @@ def select_call_backend(
     )
     if min_bs is None or min_bs > URMA_MAX_BS:
         return "mte"
-    # Under variable_token_counts, ranks have independent local BS values and cannot do
-    # a host collective on the hot/graph path; decide uniformly from buffer capacity.
-    effective_bs = sym_buffer.num_max_tokens_per_rank if sym_buffer.variable_token_counts else bs
     if min_bs <= effective_bs <= URMA_MAX_BS:
         return "urma"
     return "mte"
@@ -266,6 +277,18 @@ def ll_eligible(
     # Keep the main URMA crossover and its int64 routing.
     if mma_type == "fp8xfp4" and topk <= 8 and world in (4, 8):
         return (
-            select_session_backend(ext, world, experts, capacity, topk, hidden, intermediate, mma_type, shared) == "mte"
+            select_session_backend(
+                ext,
+                world,
+                experts,
+                capacity,
+                topk,
+                hidden,
+                intermediate,
+                mma_type,
+                shared,
+                require_optimized=preweighted or variable,
+            )
+            == "mte"
         )
     return True
