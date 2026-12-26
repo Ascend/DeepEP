@@ -181,18 +181,19 @@ def test_benchmark_only_provisions_hccl_for_capable_cross_host_w4(monkeypatch, w
     assert not needs_hccl()
 
 
-def test_build_isolates_git_libraries_and_preserves_framework_environment(tmp_path, monkeypatch):
+@pytest.mark.parametrize("timer_override", [None, "ON"])
+def test_build_isolates_git_libraries_and_preserves_framework_environment(tmp_path, monkeypatch, timer_override):
     spec = importlib.util.spec_from_file_location("megamoe_build", SCRIPTS / "build.py")
     builder = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(builder)
     lock = json.loads((ROOT / "dependencies.lock.json").read_text())
     (tmp_path / "dependencies.lock.json").write_text(json.dumps(lock))
-    for name in ("SHMEM_ROOT", "CATLASS_ROOT"):
+    for name in ("SHMEM_ROOT", "CATLASS_ROOT", "DEEPEP_BUILD_MEGAMOE", "DEEPEP_MEGAMOE_UDMA", "DEEPEP_MEGAMOE_TIMER"):
         monkeypatch.delenv(name, raising=False)
+    if timer_override is not None:
+        monkeypatch.setenv("DEEPEP_MEGAMOE_TIMER", timer_override)
     for name, value in {
         "DEEPEP_NPU_ARCH": lock["target"],
-        "DEEPEP_BUILD_MEGAMOE": "ON",
-        "DEEPEP_MEGAMOE_TIMER": "ON",
         "LD_LIBRARY_PATH": "/opt/conda/lib:/opt/cann/lib64",
         "LD_PRELOAD": "/opt/conda/lib/libstdc++.so.6",
         "HTTPS_PROXY": "http://proxy.example:8080",
@@ -223,6 +224,8 @@ def test_build_isolates_git_libraries_and_preserves_framework_environment(tmp_pa
             assert command[1:6] == ["submodule", "update", "--init", "--recursive", "--"]
             clones.append(command[-1])
         elif command[1:4] == ["-m", "pip", "install"]:
+            assert env["DEEPEP_BUILD_MEGAMOE"] == env["DEEPEP_MEGAMOE_UDMA"] == "ON"
+            assert env["DEEPEP_MEGAMOE_TIMER"] == (timer_override or "OFF")
             # Stop before package installation or compilation; only dependency preparation is exercised.
             raise DependenciesPrepared
         else:
@@ -257,6 +260,7 @@ def test_shmem_nested_git_preserves_compiler_environment_and_cleans_up(tmp_path,
     builder = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(builder)
     lock = json.loads((ROOT / "dependencies.lock.json").read_text())
+    lock["shmem"].pop("release_patch", None)  # This fixture exercises the unpatched build path.
     (tmp_path / "dependencies.lock.json").write_text(json.dumps(lock))
     source = tmp_path / "third-party/shmem"
     (source / "scripts").mkdir(parents=True)

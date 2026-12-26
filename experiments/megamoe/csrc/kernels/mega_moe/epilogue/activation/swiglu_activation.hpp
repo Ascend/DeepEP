@@ -77,6 +77,11 @@ __aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& co
                 SwiGluFp32<false, IsStep>(outputFp32Reg, gateFp32Reg, upFp32Reg, negReg, expReg, denominatorReg,
                                           sigmoidReg, fullMask, params.clampLimit);
                 if constexpr (FuseTopkWeight) {
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+                    // Match CANN SwigluGroupQuantWithDualAxis: round H to BF16 before route weighting.
+                    AscendC::Reg::Cast<bfloat16_t, float, CAST_FP32_TO_BF16>(outputReg, outputFp32Reg, fullMask);
+                    AscendC::Reg::Cast<float, bfloat16_t, CAST_INPUT_TO_FP32>(outputFp32Reg, outputReg, fullMask);
+#endif
                     AscendC::Reg::Mul(outputFp32Reg, outputFp32Reg, weightReg, fullMask);
                 }
 
@@ -108,6 +113,11 @@ __aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& co
                 SwiGluFp32<false, IsStep>(outputFp32Reg, gateFp32Reg, upFp32Reg, negReg, expReg, denominatorReg,
                                           sigmoidReg, tailComputeMask, params.clampLimit);
                 if constexpr (FuseTopkWeight) {
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+                    // Match CANN SwigluGroupQuantWithDualAxis: round H to BF16 before route weighting.
+                    AscendC::Reg::Cast<bfloat16_t, float, CAST_FP32_TO_BF16>(outputReg, outputFp32Reg, tailComputeMask);
+                    AscendC::Reg::Cast<float, bfloat16_t, CAST_INPUT_TO_FP32>(outputFp32Reg, outputReg, tailComputeMask);
+#endif
                     AscendC::Reg::Mul(outputFp32Reg, outputFp32Reg, weightReg, tailComputeMask);
                 }
 

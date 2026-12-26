@@ -57,15 +57,19 @@ MEGAMOE_BWD_WAVE_HD inline void VisitCanonicalPeerRows(const Prefix& prefix, uin
     }
 }
 
+}  // namespace MegaMoeBF16Impl
+
+namespace MegaMoeImpl {
 // Waves count complete expert-local M tiles. A short expert can finish in
 // the same logical wave in which the next expert starts, with separate flags.
-struct BackwardWavePlan {
-    static constexpr uint32_t tileM = 128;
+template <uint32_t TileRows>
+struct StagedBackwardWavePlan {
+    static constexpr uint32_t tileM = TileRows;
     uint32_t rows, tiles, groups, pivot, firstTile, cores;
     uint32_t chunkTiles, chunks, lastChunkTiles;
 
-    MEGAMOE_BWD_WAVE_HD constexpr BackwardWavePlan(uint32_t m, uint32_t n, uint32_t workers, uint32_t sourceBegin,
-                                                   uint32_t precedingTiles, uint32_t chunkSize = 1)
+    MEGAMOE_BWD_WAVE_HD constexpr StagedBackwardWavePlan(uint32_t m, uint32_t n, uint32_t workers, uint32_t sourceBegin,
+                                                         uint32_t precedingTiles, uint32_t chunkSize = 1)
         : rows(m),
           tiles(m / tileM + (m % tileM != 0)),
           groups(MegaMoeImpl::WaveGroups(workers, (uint64_t(n) + 255U) / 256U, 0, 2, false)),
@@ -87,7 +91,7 @@ struct BackwardWavePlan {
         if (rows <= groups * tileM) return 1U;
         uint32_t begin = 0, maxRows = 0;
         // Use node-sized source ranges only for a multi-node EP group. The
-        // canonical 128-row tiles and their addresses are independent of visit order.
+        // canonical M tiles and their addresses are independent of visit order.
         const uint32_t stride =
             ranksPerNode > 0 && ranksPerNode < sources && sources % ranksPerNode == 0 ? ranksPerNode : 1U;
         for (uint32_t first = 0; first < sources && begin < rows; first += stride) {
@@ -121,9 +125,8 @@ struct BackwardWavePlan {
 
     // Dispatch, dHp and SwiGLUGrad share the rotated visit order. The row
     // argument is the start of the canonical tile, before AIV subdivision.
-    MEGAMOE_BWD_WAVE_HD inline uint32_t WaveId(uint32_t row) const
+    MEGAMOE_BWD_WAVE_HD inline uint32_t VisitOrdinal(uint32_t tile) const
     {
-        const uint32_t tile = row / tileM;
         const uint32_t offset = tile >= pivot ? tile - pivot : tiles - pivot + tile;
         uint32_t ordinal = offset;
         if (chunkTiles > 1U) {
@@ -131,22 +134,68 @@ struct BackwardWavePlan {
             ordinal = column * chunks + offset / chunkTiles;
             if (column > lastChunkTiles) ordinal -= column - lastChunkTiles;
         }
-        return (firstTile + ordinal) / groups;
+        return ordinal;
+    }
+
+    MEGAMOE_BWD_WAVE_HD inline uint32_t WaveId(uint32_t row) const
+    {
+        return (firstTile + VisitOrdinal(row / tileM)) / groups;
+    }
+
+    // Stripe the packed visit stream, not the source IDs. Carry the row phase
+    // across experts using the existing exclusive offset. Each lane visits
+    // only its own 128-row windows, even when the short tile is visited first.
+    template <class Visit>
+    MEGAMOE_BWD_WAVE_HD inline void ForEachDyStripe(uint32_t base, uint32_t lane, uint32_t lanes, Visit visit) const
+    {
+        static_assert(tileM == 256);
+        constexpr uint32_t window = 128U;
+        const uint32_t tail = rows % tileM;
+        const uint32_t tailEnd = tail ? VisitOrdinal(tiles - 1U) * tileM + tail : rows;
+        const uint32_t phase = base % window;
+        const uint32_t shift = (base / window) % lanes;
+        const uint32_t skip = (lane + lanes - shift) % lanes;
+        for (uint32_t start = skip * window; start < rows + phase; start += lanes * window) {
+            uint32_t pos = start ? start - phase : 0U;
+            const uint32_t end = start + window - phase;
+            while (pos < rows && pos < end) {
+                const uint32_t padded = pos < tailEnd ? pos : pos + tileM - tail;
+                const uint32_t row = ((pivot + TileOffset(padded / tileM)) % tiles) * tileM;
+                const uint32_t first = row + padded % tileM;
+                const uint32_t stop = rows - row < tileM ? rows : row + tileM;
+                const uint32_t count = stop - first < end - pos ? stop - first : end - pos;
+                visit(row, first, count);
+                pos += count;
+            }
+        }
     }
 
     // Dispatch and SwiGLUGrad partition the canonical rows between AIVs.
-    template <class Visit>
+    // Weighted Dispatch assigns contiguous logical lanes to each team.
+    template <bool ContiguousLanes = false, class Visit>
     MEGAMOE_BWD_WAVE_HD inline void ForEach(uint32_t lane, Visit visit) const
     {
         for (uint32_t begin = 0; begin < tiles;) {
             const uint32_t count = SliceTiles(begin);
             const uint32_t teams = count < cores ? count : cores;
-            const uint32_t team = lane % teams;
+            uint32_t team = lane % teams;
+            uint32_t member = lane / teams;
+            if constexpr (ContiguousLanes) {
+                const uint32_t base = cores / teams, extra = cores % teams;
+                const uint32_t leadingLanes = extra * (base + 1U);
+                if (lane < leadingLanes) {
+                    team = lane / (base + 1U);
+                    member = lane % (base + 1U);
+                } else {
+                    team = extra + (lane - leadingLanes) / base;
+                    member = (lane - leadingLanes) % base;
+                }
+            }
             const uint32_t owners = 1U + (cores - 1U - team) / teams;
             for (uint32_t slot = team; slot < count; slot += teams) {
                 const uint32_t tile = (pivot + TileOffset(begin + slot)) % tiles;
                 const uint32_t row = tile * tileM;
-                visit(row, rows - row < tileM ? rows - row : tileM, lane / teams, owners);
+                visit(row, rows - row < tileM ? rows - row : tileM, member, owners);
             }
             begin += count;
         }
@@ -179,6 +228,56 @@ struct BackwardWavePlan {
             begin += count;
         }
     }
+
+    template <class Visit>
+    MEGAMOE_BWD_WAVE_HD inline void ForEachDhpRowWithNext(uint32_t lane, uint32_t columns, uint32_t startBlock,
+                                                          Visit visit) const
+    {
+        for (uint32_t begin = 0; begin < tiles;) {
+            const uint32_t count = SliceTiles(begin);
+            const uint32_t teams = count < cores ? count : cores;
+            const uint32_t tasks = count * columns;
+            const uint32_t dmaBase = cores / teams, dmaExtra = cores % teams;
+            const uint32_t nextStartBlock = MegaMoeImpl::GetGmmNextStartBlock(startBlock, tasks, cores);
+            uint32_t task = MegaMoeImpl::GetGmmFirstOwnedTile(lane, cores, startBlock);
+            while (task < tasks) {
+                const uint32_t slot = task / columns;
+                const uint32_t firstCol = task % columns;
+                const uint32_t row = ((pivot + TileOffset(begin + slot)) % tiles) * tileM;
+                const uint32_t extent = rows - row < tileM ? rows - row : tileM;
+                const uint32_t dmaOwners = dmaBase + (slot < dmaExtra);
+                uint32_t nextTask = task;
+                do {
+                    nextTask += cores;
+                } while (nextTask < (slot + 1U) * columns);
+                bool hasNext = false;
+                uint32_t nextRow = 0U, nextCol = 0U;
+                if (nextTask < tasks) {
+                    const uint32_t nSlot = nextTask / columns;
+                    nextCol = nextTask % columns;
+                    nextRow = ((pivot + TileOffset(begin + nSlot)) % tiles) * tileM;
+                    hasNext = true;
+                } else if (begin + count < tiles) {
+                    const uint32_t nCount = SliceTiles(begin + count);
+                    const uint32_t nTask = MegaMoeImpl::GetGmmFirstOwnedTile(lane, cores, nextStartBlock);
+                    if (nTask < nCount * columns) {
+                        const uint32_t nSlot = nTask / columns;
+                        nextCol = nTask % columns;
+                        nextRow = ((pivot + TileOffset(begin + count + nSlot)) % tiles) * tileM;
+                        hasNext = true;
+                    }
+                }
+                visit(row, extent, firstCol, extent < dmaOwners ? extent : dmaOwners, hasNext, nextRow, nextCol);
+                task = nextTask;
+            }
+            startBlock = nextStartBlock;
+            begin += count;
+        }
+    }
 };
+}  // namespace MegaMoeImpl
+
+namespace MegaMoeBF16Impl {
+using BackwardWavePlan = MegaMoeImpl::StagedBackwardWavePlan<128>;
 }  // namespace MegaMoeBF16Impl
 #undef MEGAMOE_BWD_WAVE_HD

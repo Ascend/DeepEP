@@ -56,8 +56,12 @@
 #include "epilogue/block_epilogue_swiglu_bf16_backward.hpp"
 #include "catlass/gemm/tile/tile_copy.hpp"
 #include "common/mega_moe_utils.hpp"
+#include "common/mega_moe_udma_qp.hpp"
 #include "stage/mega_moe_staged_wave_backward.hpp"
 #include "stage/mega_moe_combine_send.hpp"
+#ifdef DEEPEP_MEGAMOE_UDMA
+#include "../../mega_moe_urma/mega_moe_combine.hpp"
+#endif
 
 namespace MegaMoeImpl {
 // One cacheline per expert-local M tile. Word 0 counts completed dO transfers;
@@ -91,24 +95,28 @@ using ArchTag = Catlass::Arch::Ascend950;
 using RowMajor = Catlass::layout::RowMajor;
 using ColumnMajor = Catlass::layout::ColumnMajor;
 using DispatchPolicy = Catlass::Gemm::MmadPingpong<ArchTag, true, false, 1, false, 2, 2, 2, 2>;
-using L1TileShape = tla::Shape<tla::Int<128>, tla::Int<256>, tla::Int<256>>;
-using L0TileShape = tla::Shape<tla::Int<128>, tla::Int<256>, tla::Int<64>>;
 using BlockScheduler = Catlass::Gemm::Block::GemmIdentityBlockSwizzle<3, 1>;
 
 constexpr uint32_t L1_TILE_M = 128;
 constexpr uint32_t L1_TILE_N = 256;
 constexpr uint32_t L1_TILE_K = 256;
+constexpr uint32_t DW1_TILE_M = 256;
 constexpr uint32_t SWIGLU_N_HALF = MegaMoeBF16Impl::kSwigluNHalf;
 constexpr uint32_t MAX_SINGLE_MN = L1_TILE_M * L1_TILE_N;
 constexpr uint32_t DUAL_AIV_TARGET = 2;
 static_assert(2U * MAX_SINGLE_MN * sizeof(bfloat16_t) <= ArchTag::UB_SIZE, "The two BF16 GMM tiles must fit in A5 UB");
+
+template <uint32_t TileM>
+using L1TileShapeForM = tla::Shape<tla::Int<TileM>, tla::Int<L1_TILE_N>, tla::Int<L1_TILE_K>>;
+using L1TileShape = L1TileShapeForM<L1_TILE_M>;
+using WideL1TileShape = L1TileShapeForM<DW1_TILE_M>;
 
 // Backward TileCopy selects A/B layouts for transW and the GEMM phase.
 // Data gradients use RowMajor A; weight gradients use ColumnMajor A.
 // GmOutput selects L0C -> GM for recompute, saved-mode data gradients
 // and weight gradients; otherwise Fixpipe targets the paired AIV UB
 // for save=none data gradients.
-template <class LayoutA, class LayoutB, uint32_t TargetUBIdx, bool GmOutput>
+template <class LayoutA, class LayoutB, uint32_t TargetUBIdx, bool GmOutput, class OutputT>
 struct BackwardBF16TileCopy : Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bfloat16_t, LayoutA, bfloat16_t, LayoutB,
                                                                      bfloat16_t, RowMajor, void> {
     using Base = Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bfloat16_t, LayoutA, bfloat16_t, LayoutB, bfloat16_t,
@@ -137,11 +145,11 @@ struct BackwardBF16TileCopy : Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bf
 };
 
 // L0C -> GM specialization for recompute, saved data gradients and dW.
-template <class LayoutA, class LayoutB, uint32_t TargetUBIdx>
-struct BackwardBF16TileCopy<LayoutA, LayoutB, TargetUBIdx, true>
-    : Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bfloat16_t, LayoutA, bfloat16_t, LayoutB, bfloat16_t, RowMajor,
+template <class LayoutA, class LayoutB, uint32_t TargetUBIdx, class OutputT>
+struct BackwardBF16TileCopy<LayoutA, LayoutB, TargetUBIdx, true, OutputT>
+    : Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bfloat16_t, LayoutA, bfloat16_t, LayoutB, OutputT, RowMajor,
                                              void> {
-    using Base = Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bfloat16_t, LayoutA, bfloat16_t, LayoutB, bfloat16_t,
+    using Base = Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, bfloat16_t, LayoutA, bfloat16_t, LayoutB, OutputT,
                                                         RowMajor, void>;
     using TensorL0C = typename Base::TensorL0C;
 
@@ -150,12 +158,16 @@ struct BackwardBF16TileCopy<LayoutA, LayoutB, TargetUBIdx, true>
                                                              Catlass::Gemm::Tile::ScaleGranularity::NO_QUANT, false>;
 };
 
-template <class LayoutA, class LayoutB, uint32_t TargetUBIdx = 0, bool GmOutput = false>
+template <class LayoutA, class LayoutB, uint32_t TargetUBIdx = 0, bool GmOutput = false,
+          uint32_t TileM = L1_TILE_M, class OutputT = bfloat16_t, bool WideM = false>
 class BackwardGroupMatmulParam {
 public:
-    using TileCopy = BackwardBF16TileCopy<LayoutA, LayoutB, TargetUBIdx, GmOutput>;
-    using BaseBlockMmad = Catlass::Gemm::Block::BlockMmadTla<DispatchPolicy, L1TileShape, L0TileShape, bfloat16_t,
-                                                             bfloat16_t, bfloat16_t, void, TileCopy>;
+    static constexpr uint32_t EffectiveTileM = WideM ? DW1_TILE_M : TileM;
+    using TileCopy = BackwardBF16TileCopy<LayoutA, LayoutB, TargetUBIdx, GmOutput, OutputT>;
+    using L0TileShape = tla::Shape<tla::Int<EffectiveTileM>, tla::Int<L1_TILE_N>, tla::Int<64>>;
+    using L1Shape = L1TileShapeForM<EffectiveTileM>;
+    using BaseBlockMmad = Catlass::Gemm::Block::BlockMmadTla<DispatchPolicy, L1Shape, L0TileShape,
+                                                          bfloat16_t, bfloat16_t, OutputT, void, TileCopy>;
 
     struct BlockMmad : BaseBlockMmad {
         __aicore__ inline explicit BlockMmad(Catlass::Arch::Resource<ArchTag>& r) : BaseBlockMmad(r) {}
@@ -278,12 +290,23 @@ __aicore__ inline void GMM2GradStagedWave(
     BlockScheduler scheduler({m, n, k}, Catlass::MakeCoord(L1_TILE_M, L1_TILE_N));
     epilogue.SetTimer(addr.timer);
     if constexpr (g_coreType == AscendC::AIC) {
+        __gm__ int32_t* pendingSlot = nullptr;
+        uint32_t pendingEvt = 0U;
+        auto flushPending = [&]() __aicore__ {
+            if (pendingSlot != nullptr) {
+                if (pendingEvt == 0U) AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID0);
+                else AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID1);
+                AscendC::AtomicAdd(pendingSlot + 1, int32_t(1));
+                pendingSlot = nullptr;
+            }
+        };
         plan.ForEachDhpRow(
             params.blockIdx, columns, startBlock,
             [&](uint32_t row, uint32_t rows, uint32_t firstCol, uint32_t arrivals) __aicore__ {
                 auto* slot = ready.Slot(row);
                 if (addr.timer) addr.timer->SetWave(plan.WaveId(row));
                 if (!recompute && AscendC::ReadGmByPassDCache(slot) < static_cast<int32_t>(arrivals)) {
+                    flushPending();
                     while (borrow(slot, arrivals)) {
                         if (AscendC::ReadGmByPassDCache(slot) >= static_cast<int32_t>(arrivals)) break;
                     }
@@ -291,6 +314,7 @@ __aicore__ inline void GMM2GradStagedWave(
                 // Borrowing changes the Timer's expert to the dW2 donor. Tag only
                 // the remaining dO wait with the current dHp expert and row.
                 if (!recompute && AscendC::ReadGmByPassDCache(slot) < static_cast<int32_t>(arrivals)) {
+                    flushPending();
                     if (addr.timer) addr.timer->SetSlice(expert, row, rows);
                     MegaMoeTrainTimerWaitScope wait(addr.timer, MegaMoeTrainTimer::AIC_BW_DHP_WAIT);
                     do {
@@ -306,10 +330,14 @@ __aicore__ inline void GMM2GradStagedWave(
                     auto tileC = tla::GetTile(tensorC, tla::MakeCoord(row, col), tla::MakeShape(shape.m(), shape.n()));
                     params.blockMmad(tileA, tileB, tileC, shape);
                 }
-                AscendC::SetFlag<AscendC::HardEvent::FIX_S>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID0);
-                AscendC::AtomicAdd(slot + 1, int32_t(1));
+                const uint32_t nextEvt = pendingSlot != nullptr ? 1U - pendingEvt : 0U;
+                if (nextEvt == 0U) AscendC::SetFlag<AscendC::HardEvent::FIX_S>(EVENT_ID0);
+                else AscendC::SetFlag<AscendC::HardEvent::FIX_S>(EVENT_ID1);
+                flushPending();
+                pendingSlot = slot;
+                pendingEvt = nextEvt;
             });
+        flushPending();
     } else {
         const uint32_t writers = MegaMoeImpl::GetGmm2ProducerCount(columns, plan.cores);
         auto waitForDhp = [&](uint32_t row, uint32_t rows) __aicore__ {
@@ -574,32 +602,25 @@ __aicore__ inline void GMM2GradSwiGLUGradDualAiv(
     startBlockIdx = (startBlockIdx + coreLoops) % gmm2Params.blockNum;
 }
 
-// The caller must retire dZ/Hp producers and dW2 readers before dX overwrites dO.
-template <class WeightLayout>
-__aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true>& mm,
+// The caller owns dxBase until all senders have consumed this row interval.
+// Saved mode reuses dO after dW2. Recompute mode supplies a separate GM slot.
+template <class WeightLayout, bool WideM = false>
+__aicore__ inline void GMM1GradCombineGM(
+    BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true, L1_TILE_M, bfloat16_t, WideM>& mm,
                                          const MegaMoeImpl::Bf16Params& params,
                                          const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
                                          const MegaMoeImpl::Bf16GMMAddrInfo& addr, GM_ADDR dxBase,
-                                         uint32_t& startBlockIdx, uint32_t expertIdx, __gm__ int32_t* dxReady)
+                                         uint32_t& startBlockIdx, uint32_t expertIdx, __gm__ int32_t* dxReady,
+                                         uint32_t rowBase = 0, uint32_t generation = 1)
 {
     if (addr.timer != nullptr) {
-        addr.timer->SetSlice(expertIdx, 0, Get<M_VALUE>(problemShape));
+        addr.timer->SetSlice(expertIdx, rowBase, Get<M_VALUE>(problemShape));
         addr.timer->SetTaskContext(-1);
     }
 
     const uint32_t m = Get<M_VALUE>(problemShape);
     const uint32_t n = Get<N_VALUE>(problemShape);
     const uint32_t k = Get<K_VALUE>(problemShape);
-    if constexpr (g_coreType == AscendC::AIC) {
-        // The caller establishes this expert's input readiness before P2.
-
-    } else if (mm.subBlockIdx == 0) {
-        {
-            MegaMoeTrainTimerWaitScope timerWait(addr.timer, MegaMoeTrainTimer::AIV_BW_COMBINE_WAIT);
-            while (AscendC::ReadGmByPassDCache(dxReady) < static_cast<int32_t>(mm.blockNum)) {
-            }
-        }
-    }
     AscendC::GlobalTensor<bfloat16_t> a, b, c;
     a.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(addr.aGlobal));
     b.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(addr.bGlobal));
@@ -607,142 +628,78 @@ __aicore__ inline void GMM1GradCombineGM(BackwardGroupMatmulParam<RowMajor, Weig
     auto tensorA = tla::MakeTensor(a, tla::MakeLayout<bfloat16_t, RowMajor>(m, k), Catlass::Arch::PositionGM{});
     auto tensorB = tla::MakeTensor(b, tla::MakeLayout<bfloat16_t, WeightLayout>(k, n), Catlass::Arch::PositionGM{});
     auto tensorC = tla::MakeTensor(c, tla::MakeLayout<bfloat16_t, RowMajor>(m, n), Catlass::Arch::PositionGM{});
-    BlockScheduler scheduler({m, n, k}, Catlass::MakeCoord(L1_TILE_M, L1_TILE_N));
+    constexpr uint32_t tileM = WideM ? DW1_TILE_M : L1_TILE_M;
+    BlockScheduler scheduler({m, n, k}, Catlass::MakeCoord(tileM, L1_TILE_N));
     const uint32_t loops = scheduler.GetCoreLoops();
     const uint32_t first = (mm.blockIdx < startBlockIdx ? mm.blockIdx + mm.blockNum : mm.blockIdx) - startBlockIdx;
+    if constexpr (g_coreType == AscendC::AIV) {
+        if (mm.subBlockIdx == 0) {
+            {
+                MegaMoeTrainTimerWaitScope wait(addr.timer, MegaMoeTrainTimer::AIV_BW_COMBINE_WAIT);
+                while (AscendC::ReadGmByPassDCache(dxReady) < static_cast<int32_t>(generation * mm.blockNum)) {
+                }
+            }
+            // All N tiles in this interval have reached GM.
+            const auto band = MegaMoeImpl::GetBalancedTokenRange(m, mm.blockIdx, mm.blockNum);
+            MegaMoeTrainTimerPassiveScope timer(addr.timer, MegaMoeTrainTimer::AIV_BW_COMBINE, expertIdx,
+                                                rowBase + band.start, band.count);
+            const auto experts = params.tilingData->expertPerRank;
+            const MegaMoeBF16Impl::Wave::GmPeerPrefix prefix{
+                reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.ptrcumsumMM)};
+            auto* bases = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.ptrSumBeforeRank);
+            const uint32_t rowBytes = n * sizeof(bfloat16_t);
+            MegaMoeBF16Impl::VisitCanonicalPeerRows(
+                prefix, params.tilingData->epWorldSize, experts, expertIdx, rowBase + band.start,
+                rowBase + band.start + band.count,
+                [&](uint32_t peer, uint32_t ordinal, uint32_t row, uint32_t count) __aicore__ {
+                    const uint64_t dstRow =
+                        uint64_t(AscendC::ReadGmByPassDCache(bases + peer * experts + expertIdx)) + ordinal;
+                    const auto dst = params.peermemInfo.ptrD + dstRow * rowBytes;
+                    const auto src = dxBase + uint64_t(row - rowBase) * rowBytes;
+#ifdef DEEPEP_MEGAMOE_UDMA
+                    if (peer != params.tilingData->rankId &&
+                        (params.tilingData->udmaStages & MegaMoeTransport::BackwardCombine)) {
+                        const auto qp = MegaMoeImpl::TrainingUdmaQueueForOwner(
+                            mm.blockIdx, params.tilingData->rankId, params.tilingData->epWorldSize,
+                            params.tilingData->dispatchRanksPerNode, mm.blockNum);
+                        MegaMoeUrma::PutSpan(dst, src, count * rowBytes, peer, qp);
+                        return;
+                    }
+#endif
+                    const auto target = MegaMoeImpl::GetRankWinAddrWithOffset(MegaMoeImpl::bf16WinRankAddr, peer,
+                                                                              dst - params.peermemInfo.ptrBase);
+                    MegaMoeImpl::CopyContiguous(target, src, uint64_t(count) * rowBytes, 0, 1,
+                                                mm.l0cOutUbFirst.template ReinterpretCast<uint8_t>());
+                });
+        }
+        startBlockIdx = (startBlockIdx + loops) % mm.blockNum;
+        return;
+    }
     for (uint32_t index = first; index < loops; index += mm.blockNum) {
         const auto coord = scheduler.GetBlockCoord(index);
         auto shape = scheduler.GetActualBlockShape(coord);
-        const uint32_t row = coord.m() * L1_TILE_M;
+        const uint32_t row = coord.m() * tileM;
         const uint32_t col = coord.n() * L1_TILE_N;
         const uint32_t depth = coord.k() * L1_TILE_K;
-        MegaMoeTrainTimerTileScope timerTile(
-            (g_coreType == AscendC::AIC || mm.subBlockIdx == 0) ? addr.timer : nullptr,
-            g_coreType == AscendC::AIC ? MegaMoeTrainTimer::AIC_BW_DX : MegaMoeTrainTimer::AIV_BW_COMBINE, expertIdx,
-            row, col, shape.m(), shape.n(), shape.k(), L1_TILE_M, L1_TILE_N, 2U);
-
         if constexpr (g_coreType == AscendC::AIC) {
+            MegaMoeTrainTimerTileScope timerTile(addr.timer, MegaMoeTrainTimer::AIC_BW_DX, expertIdx, rowBase + row,
+                                                 col, shape.m(), shape.n(), shape.k(), tileM, L1_TILE_N, 2U);
             auto tileA = tla::GetTile(tensorA, tla::MakeCoord(row, depth), tla::MakeShape(shape.m(), shape.k()));
             auto tileB = tla::GetTile(tensorB, tla::MakeCoord(depth, col), tla::MakeShape(shape.k(), shape.n()));
             auto tileC = tla::GetTile(tensorC, tla::MakeCoord(row, col), tla::MakeShape(shape.m(), shape.n()));
             mm.blockMmad(tileA, tileB, tileC, shape);
-        } else if (mm.subBlockIdx == 0) {
-            // Retire MTE3's UB read before MTE2 refills the same tile.
-            SyncFunc<AscendC::HardEvent::MTE3_MTE2>();
-            AscendC::DataCopyExtParams copy{static_cast<uint16_t>(shape.m()),
-                                            static_cast<uint32_t>(shape.n() * sizeof(bfloat16_t)),
-                                            static_cast<uint32_t>((n - shape.n()) * sizeof(bfloat16_t)), 0, 0};
-            AscendC::DataCopyPadExtParams<bfloat16_t> pad{false, 0U, 0U, 0U};
-            AscendC::DataCopyPad(mm.l0cOutUbFirst, c[static_cast<int64_t>(row) * n + col], copy, pad);
-            SyncFunc<AscendC::HardEvent::MTE2_MTE3>();
-            MegaMoeCombineImpl::CombineTokens<bfloat16_t, Catlass::GemmCoord>(
-                row, col, n, expertIdx, 0, params.tilingData->rankId, mm.l0cOutUbFirst, shape, params);
         }
     }
     if constexpr (g_coreType == AscendC::AIC) {
         AscendC::PipeBarrier<PIPE_ALL>();  // Fixpipe GM writes before ready
         AtomicAdd(dxReady, int32_t(1));    // also for zero-tile cores
-
-    } else if (mm.subBlockIdx == 0) {
-        SyncFunc<AscendC::HardEvent::MTE3_S>();
     }
     startBlockIdx = (startBlockIdx + loops) % mm.blockNum;
 }
 
-// Save=none P2: canonical dX=dZ@W1; legacy dX=dZ@W1.T. AIC writes
-// AIV0 UB, and AIV0 returns each dX tile to its source (CombineTokens).
-// Ping-pong ownership uses the forward GMM2's cross-core protocol.
-template <uint32_t TargetUBIdx, class WeightLayout>
-__aicore__ inline void GMM1GradCombine(BackwardGroupMatmulParam<RowMajor, WeightLayout, TargetUBIdx>& gmm1Params,
-                                       const MegaMoeImpl::Bf16Params& params,
-                                       const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
-                                       const MegaMoeImpl::Bf16GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
-                                       int32_t& vecSetSyncCom, uint32_t expertIdx, int64_t expertRowBase,
-                                       uint16_t& pingpongIdx)
-{
-    if (gmmAddrInfo.timer != nullptr) {
-        gmmAddrInfo.timer->SetSlice(expertIdx, 0, Get<M_VALUE>(problemShape));
-        gmmAddrInfo.timer->SetTaskContext(-1);
-    }
-
-    const uint32_t m = Get<M_VALUE>(problemShape);
-    const uint32_t n = static_cast<uint32_t>(Get<N_VALUE>(problemShape));  // K
-    const uint32_t k = static_cast<uint32_t>(Get<K_VALUE>(problemShape));  // N
-
-    AscendC::GlobalTensor<bfloat16_t> aGlobal;
-    AscendC::GlobalTensor<bfloat16_t> bGlobal;
-    aGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.aGlobal);
-    bGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.bGlobal);
-
-    auto layoutA = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(m, k);
-    auto layoutB = tla::MakeLayout<bfloat16_t, WeightLayout>(k, n);
-    auto layoutC = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(L1_TILE_M, L1_TILE_N);
-    auto tensorA = tla::MakeTensor(aGlobal, layoutA, Catlass::Arch::PositionGM{});
-    auto tensorB = tla::MakeTensor(bGlobal, layoutB, Catlass::Arch::PositionGM{});
-    auto tensorUbFirst = tla::MakeTensor(gmm1Params.l0cOutUbFirst, layoutC, Catlass::Arch::PositionUB{});
-    auto tensorUbSecond = tla::MakeTensor(gmm1Params.l0cOutUbSecond, layoutC, Catlass::Arch::PositionUB{});
-
-    BlockScheduler scheduler({m, n, k}, Catlass::MakeCoord(L1_TILE_M, L1_TILE_N));
-    const uint32_t coreLoops = scheduler.GetCoreLoops();
-    constexpr uint16_t targetEventOffset = TargetUBIdx == 0 ? 0 : FLAG_ID_MAX;
-    const uint32_t startLoopIdx =
-        (gmm1Params.blockIdx < startBlockIdx ? gmm1Params.blockIdx + gmm1Params.blockNum : gmm1Params.blockIdx) -
-        startBlockIdx;
-
-    for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += gmm1Params.blockNum) {
-        const Catlass::GemmCoord blockCoord = scheduler.GetBlockCoord(loopIdx);
-        Catlass::GemmCoord actualShape = scheduler.GetActualBlockShape(blockCoord);
-        const uint32_t mLoc = blockCoord.m() * L1_TILE_M;
-        const uint32_t nLoc = blockCoord.n() * L1_TILE_N;
-        const uint32_t kLoc = blockCoord.k() * L1_TILE_K;
-        MegaMoeTrainTimerTileScope timerTile(
-            (g_coreType == AscendC::AIC || gmm1Params.subBlockIdx == 0) ? gmmAddrInfo.timer : nullptr,
-            g_coreType == AscendC::AIC ? MegaMoeTrainTimer::AIC_BW_DX : MegaMoeTrainTimer::AIV_BW_COMBINE, expertIdx,
-            mLoc, nLoc, actualShape.m(), actualShape.n(), actualShape.k(), L1_TILE_M, L1_TILE_N);
-
-        auto tensorUb = pingpongIdx == 0 ? tensorUbFirst : tensorUbSecond;
-        auto outputUb = pingpongIdx == 0 ? gmm1Params.l0cOutUbFirst : gmm1Params.l0cOutUbSecond;
-
-        if constexpr (g_coreType == AscendC::AIC) {
-            if (vecSetSyncCom >= 2) {
-                {
-                    MegaMoeTrainTimerWaitScope timerWait(gmmAddrInfo.timer, MegaMoeTrainTimer::AIC_BW_DX_UB_WAIT);
-                    WaitForVector(pingpongIdx + targetEventOffset);
-                }
-            }
-            auto tensorBlockA =
-                tla::GetTile(tensorA, tla::MakeCoord(mLoc, kLoc), tla::MakeShape(actualShape.m(), actualShape.k()));
-            auto tensorBlockB =
-                tla::GetTile(tensorB, tla::MakeCoord(kLoc, nLoc), tla::MakeShape(actualShape.k(), actualShape.n()));
-            auto tensorBlockUb =
-                tla::GetTile(tensorUb, tla::MakeCoord(0, 0), tla::MakeShape(actualShape.m(), actualShape.n()));
-            gmm1Params.blockMmad(tensorBlockA, tensorBlockB, tensorBlockUb, actualShape);
-            NotifyVector(pingpongIdx + targetEventOffset);
-        }
-
-        ++vecSetSyncCom;
-        if constexpr (g_coreType == AscendC::AIV) {
-            if (gmm1Params.subBlockIdx == TargetUBIdx) {
-                {
-                    MegaMoeTrainTimerWaitScope timerWait(gmmAddrInfo.timer, MegaMoeTrainTimer::AIV_BW_COMBINE_WAIT);
-                    WaitForCube(pingpongIdx);
-                }
-                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
-                MegaMoeCombineImpl::CombineTokens<bfloat16_t, Catlass::GemmCoord>(
-                    mLoc, nLoc, n, expertIdx, expertRowBase, params.tilingData->rankId, outputUb, actualShape, params);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
-                NotifyCube(pingpongIdx);
-            }
-        }
-        pingpongIdx = 1 - pingpongIdx;
-    }
-    startBlockIdx = (startBlockIdx + coreLoops) % gmm1Params.blockNum;
-}
-
 // View row-major expert bands as ColumnMajor transposes without moving GM data.
-__aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true>& gmm1Params,
+template <uint32_t TileM, class OutputT>
+__aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, TileM, OutputT>& gmm1Params,
                               const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
                               const MegaMoeImpl::Bf16GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
                               uint32_t expertIdx)
@@ -757,20 +714,20 @@ __aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0,
     const uint32_t k = static_cast<uint32_t>(Get<K_VALUE>(problemShape));  // Me
 
     AscendC::GlobalTensor<bfloat16_t> aGlobal, bGlobal;
-    AscendC::GlobalTensor<bfloat16_t> cGlobal;
+    AscendC::GlobalTensor<OutputT> cGlobal;
     aGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.aGlobal);
     bGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.bGlobal);
-    cGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.cGlobal);
+    cGlobal.SetGlobalBuffer(reinterpret_cast<__gm__ OutputT*>(gmmAddrInfo.cGlobal));
 
     // A is canonical dZ.T or legacy Xpacked.T, viewed as ColumnMajor.
     auto layoutA = tla::MakeLayout<bfloat16_t, Catlass::layout::ColumnMajor>(m, k);
     auto layoutB = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(k, n);
-    auto layoutC = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(m, n);
+    auto layoutC = tla::MakeLayout<OutputT, Catlass::layout::RowMajor>(m, n);
     auto tensorA = tla::MakeTensor(aGlobal, layoutA, Catlass::Arch::PositionGM{});
     auto tensorB = tla::MakeTensor(bGlobal, layoutB, Catlass::Arch::PositionGM{});
     auto tensorC = tla::MakeTensor(cGlobal, layoutC, Catlass::Arch::PositionGM{});
 
-    BlockScheduler scheduler({m, n, k}, Catlass::MakeCoord(L1_TILE_M, L1_TILE_N));
+    BlockScheduler scheduler({m, n, k}, Catlass::MakeCoord(TileM, L1_TILE_N));
     const uint32_t coreLoops = scheduler.GetCoreLoops();
     const uint32_t startLoopIdx =
         (gmm1Params.blockIdx < startBlockIdx ? gmm1Params.blockIdx + gmm1Params.blockNum : gmm1Params.blockIdx) -
@@ -779,12 +736,12 @@ __aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0,
     for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += gmm1Params.blockNum) {
         const Catlass::GemmCoord blockCoord = scheduler.GetBlockCoord(loopIdx);
         Catlass::GemmCoord actualShape = scheduler.GetActualBlockShape(blockCoord);
-        const uint32_t mLoc = blockCoord.m() * L1_TILE_M;
+        const uint32_t mLoc = blockCoord.m() * TileM;
         const uint32_t nLoc = blockCoord.n() * L1_TILE_N;
         const uint32_t kLoc = blockCoord.k() * L1_TILE_K;
         MegaMoeTrainTimerTileScope timerTile(g_coreType == AscendC::AIC ? gmmAddrInfo.timer : nullptr,
                                              MegaMoeTrainTimer::AIC_BW_DW1, expertIdx, mLoc, nLoc, actualShape.m(),
-                                             actualShape.n(), actualShape.k(), L1_TILE_M, L1_TILE_N);
+                                             actualShape.n(), actualShape.k(), TileM, L1_TILE_N);
 
         auto tensorBlockA =
             tla::GetTile(tensorA, tla::MakeCoord(mLoc, kLoc), tla::MakeShape(actualShape.m(), actualShape.k()));
@@ -799,7 +756,9 @@ __aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0,
 
 // GMM2 dW: canonical dO.T@Hp -> [K,F]; legacy Hp.T@dO -> [F,K].
 // Saved modes run this before per-expert P2 dO reuse; none runs it in P4.
-__aicore__ inline void GMM2DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true>& gmm2Params,
+template <class OutputT, bool WideM = false>
+__aicore__ inline void GMM2DW(
+    BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, L1_TILE_M, OutputT, WideM>& gmm2Params,
                               const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
                               const MegaMoeImpl::Bf16GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
                               uint32_t expertIdx, uint32_t firstLocal = 0, uint32_t count = ~0U,
@@ -816,20 +775,21 @@ __aicore__ inline void GMM2DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1,
 
     AscendC::GlobalTensor<bfloat16_t> aGlobal;
     AscendC::GlobalTensor<bfloat16_t> bGlobal;
-    AscendC::GlobalTensor<bfloat16_t> cGlobal;
+    AscendC::GlobalTensor<OutputT> cGlobal;
     aGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.aGlobal);
     bGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.bGlobal);
-    cGlobal.SetGlobalBuffer((__gm__ bfloat16_t*)gmmAddrInfo.cGlobal);
+    cGlobal.SetGlobalBuffer(reinterpret_cast<__gm__ OutputT*>(gmmAddrInfo.cGlobal));
 
     // A is canonical dO.T or legacy Hp.T, viewed as ColumnMajor.
     auto layoutA = tla::MakeLayout<bfloat16_t, Catlass::layout::ColumnMajor>(m, k);
     auto layoutB = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(k, n);
-    auto layoutC = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(m, n);
+    auto layoutC = tla::MakeLayout<OutputT, Catlass::layout::RowMajor>(m, n);
     auto tensorA = tla::MakeTensor(aGlobal, layoutA, Catlass::Arch::PositionGM{});
     auto tensorB = tla::MakeTensor(bGlobal, layoutB, Catlass::Arch::PositionGM{});
     auto tensorC = tla::MakeTensor(cGlobal, layoutC, Catlass::Arch::PositionGM{});
 
-    BlockScheduler scheduler({m, n, k}, Catlass::MakeCoord(L1_TILE_M, L1_TILE_N));
+    constexpr uint32_t tileM = WideM ? DW1_TILE_M : L1_TILE_M;
+    BlockScheduler scheduler({m, n, k}, Catlass::MakeCoord(tileM, L1_TILE_N));
     const uint32_t coreLoops = scheduler.GetCoreLoops();
     const uint32_t startLoopIdx =
         (gmm2Params.blockIdx < startBlockIdx ? gmm2Params.blockIdx + gmm2Params.blockNum : gmm2Params.blockIdx) -
@@ -842,12 +802,12 @@ __aicore__ inline void GMM2DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1,
         ++done;
         const Catlass::GemmCoord blockCoord = scheduler.GetBlockCoord(loopIdx);
         Catlass::GemmCoord actualShape = scheduler.GetActualBlockShape(blockCoord);
-        const uint32_t mLoc = blockCoord.m() * L1_TILE_M;
+        const uint32_t mLoc = blockCoord.m() * tileM;
         const uint32_t nLoc = blockCoord.n() * L1_TILE_N;
         const uint32_t kLoc = blockCoord.k() * L1_TILE_K;
         MegaMoeTrainTimerTileScope timerTile(g_coreType == AscendC::AIC ? gmmAddrInfo.timer : nullptr,
                                              MegaMoeTrainTimer::AIC_BW_DW2, expertIdx, mLoc, nLoc, actualShape.m(),
-                                             actualShape.n(), actualShape.k(), L1_TILE_M, L1_TILE_N);
+                                             actualShape.n(), actualShape.k(), tileM, L1_TILE_N);
 
         auto tensorBlockA =
             tla::GetTile(tensorA, tla::MakeCoord(mLoc, kLoc), tla::MakeShape(actualShape.m(), actualShape.k()));

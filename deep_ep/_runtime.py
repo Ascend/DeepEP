@@ -84,6 +84,10 @@ class Runtime:
 
     _megamoe = False
     _megamoe_train = False
+    _megamoe_udma_qps = 0
+    _megamoe_udma_port_weighted_qps = False
+    _use_caller_stream = False
+    _weight_arena = None
 
     def __init__(
         self,
@@ -161,6 +165,12 @@ class Runtime:
                 factory = partial(factory, bf16=True)
             elif megamoe_backend != "mte":
                 factory = partial(factory, backend=megamoe_backend)
+            if self._megamoe_udma_qps:
+                factory = partial(factory, udma_qps=self._megamoe_udma_qps)
+            if self._megamoe_udma_port_weighted_qps:
+                factory = partial(factory, udma_port_weighted_qps=True)
+            if self._weight_arena is not None:
+                factory = partial(factory, weight_arena=self._weight_arena)
         else:
             from .buffers._elastic_layout import WORLD_SIZES
 
@@ -231,6 +241,14 @@ class Runtime:
                     )
                 # Reserve eight flag bits: MegaMoE URMA and SHMEM metadata
                 # mode must not alias each other or the runtime instance ID.
+                if self._megamoe_train:
+                    local_values.extend(
+                        [
+                            self._weight_arena.size if self._weight_arena is not None else 0,
+                            self._megamoe_udma_qps,
+                            int(self._megamoe_udma_port_weighted_qps),
+                        ]
+                    )
                 local_values.append(
                     256 * instance_id
                     + int(udma)
@@ -288,6 +306,13 @@ class Runtime:
                                 f"{peer_rank} use physical device {value[6]} on the same Linux host"
                             )
                         devices[key] = peer_rank
+                if self._megamoe_train:
+                    if any(value[-4] != values[0][-4] for value in values):
+                        raise ValueError("Ranks disagree on the symmetric weight arena size")
+                    if any(value[-3] != values[0][-3] for value in values):
+                        raise ValueError("Ranks disagree on the MegaMoE UDMA QP configuration")
+                    if any(value[-2] != values[0][-2] for value in values):
+                        raise ValueError("Ranks disagree on the MegaMoE port-weighted QP configuration")
             uid = []
             if group is not None and not megamoe:
                 result = None
@@ -306,7 +331,9 @@ class Runtime:
             self.notify_lock = threading.RLock()
             self.notify_failed = False
             self.notify_inflight = None
-            self.stream = npu.current_stream(self.device) if self._megamoe_train else npu.Stream(device=self.device)
+            self.stream = (
+                npu.current_stream(self.device) if (self._megamoe_train or self._use_caller_stream) else npu.Stream(device=self.device)
+            )
             hosts = placement_hosts(group) if udma and group is not None else ()
             self.cross_host = bool(hosts)
             placement = (hosts,) if hosts else ()

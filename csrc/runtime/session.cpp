@@ -86,7 +86,9 @@ std::string check_clos_qps(uint32_t rank, uint32_t lanes)
 }
 
 SessionOptions make_legacy_options(bool udma, bool megamoe, bool mpi, bool combine_only, bool use_1g_huge_pages,
-                                   bool megamoe_train)
+                                   bool megamoe_train, uint32_t megamoe_udma_qps = 0,
+                                   bool udma_port_weighted_qps = false,
+                                   std::shared_ptr<SymmetricWeightArena> weight_arena = {})
 {
     if (megamoe && udma)
         throw std::invalid_argument("MegaMoE UDMA resources must be selected through its backend factory");
@@ -100,9 +102,103 @@ SessionOptions make_legacy_options(bool udma, bool megamoe, bool mpi, bool combi
     options.mpi = mpi;
     options.combine_only = combine_only;
     options.use_1g_huge_pages = use_1g_huge_pages;
+    options.megamoe_udma_qps = megamoe_udma_qps;
+    options.udma_port_weighted_qps = udma_port_weighted_qps;
+    options.weight_arena = std::move(weight_arena);
     return options;
 }
 }  // namespace
+
+SymmetricWeightArena::SymmetricWeightArena(uint64_t bytes, int32_t physical_device)
+{
+    constexpr uint64_t large = 1ULL << 30;
+    constexpr uint64_t small = 2ULL << 20;
+    if (bytes == 0 || bytes > uint64_t(std::numeric_limits<int64_t>::max()) - large || physical_device < 0)
+        throw std::invalid_argument("Invalid symmetric weight arena size or device");
+    check(aclrtGetCurrentContext(&context_), "aclrtGetCurrentContext");
+    int32_t logical_device = -1;
+    check(aclrtGetDevice(&logical_device), "aclrtGetDevice");
+    size_ = (bytes + small - 1) / small * small;
+    const uint64_t large_bytes = size_ / large * large;
+    // Descriptor order is also symmetric-heap order. Large descriptors must
+    // precede the 2 MiB tail for every segment offset to remain page-aligned.
+    const uint64_t segment_bytes[] = {large_bytes, size_ - large_bytes};
+    segments_.reserve(2);
+    try {
+        check(aclrtReserveMemAddress(&source_, size_, 0, nullptr, 0),
+              "aclrtReserveMemAddress(weight arena)");
+        uint64_t offset = 0;
+        for (size_t i = 0; i < 2; ++i) {
+            if (!segment_bytes[i]) continue;
+            auto& segment = segments_.emplace_back();
+            segment.source = static_cast<uint8_t*>(source_) + offset;
+            segment.bytes = segment_bytes[i];
+            aclrtPhysicalMemProp property{};
+            property.handleType = ACL_MEM_HANDLE_TYPE_NONE;
+            property.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
+            property.memAttr = i == 0 ? ACL_HBM_MEM_HUGE1G : ACL_HBM_MEM_HUGE;
+            property.location.type = ACL_MEM_LOCATION_TYPE_DEVICE;
+            property.location.id = logical_device;
+            size_t granularity = 0;
+            check(aclrtMemGetAllocationGranularity(&property, ACL_RT_MEM_ALLOC_GRANULARITY_MINIMUM, &granularity),
+                  "aclrtMemGetAllocationGranularity(weight arena)");
+            if (granularity != (i == 0 ? large : small) ||
+                reinterpret_cast<uintptr_t>(segment.source) % granularity != 0)
+                throw std::runtime_error("Unexpected physical page granularity for symmetric weights");
+            check(aclrtMallocPhysical(&segment.handle, segment.bytes, &property, 0),
+                  "aclrtMallocPhysical(weight arena)");
+            check(aclrtMapMem(segment.source, segment.bytes, 0, segment.handle, 0), "aclrtMapMem(weight arena)");
+            segment.mapped = true;
+            aclrtMemAccessDesc access{};
+            access.flags = ACL_RT_MEM_ACCESS_FLAGS_READWRITE;
+            access.location = property.location;
+            access.location.id = physical_device;
+            check(aclrtMemSetAccess(segment.source, segment.bytes, &access, 1), "aclrtMemSetAccess(weight arena)");
+            // Use the SDK handle type verbatim; SHMEM copies its full representation.
+            check(aclrtMemExportToShareableHandleV2(segment.handle, ACL_RT_VMM_EXPORT_FLAG_DISABLE_PID_VALIDATION,
+                                                   ACL_MEM_SHARE_HANDLE_TYPE_FABRIC, &segment.fabric),
+                  "aclrtMemExportToShareableHandleV2(weight arena)");
+            offset += segment.bytes;
+        }
+    } catch (...) {
+        release();
+        throw;
+    }
+}
+
+void SymmetricWeightArena::release() noexcept
+{
+    if (!source_) return;
+    aclrtContext current = nullptr;
+    if (aclrtGetCurrentContext(&current) != ACL_SUCCESS) return;
+    if (current != context_ && aclrtSetCurrentContext(context_) != ACL_SUCCESS) return;
+    for (auto it = segments_.rbegin(); it != segments_.rend(); ++it) {
+        if (it->mapped) aclrtUnmapMem(it->source);
+        if (it->handle) aclrtFreePhysical(it->handle);
+    }
+    aclrtReleaseMemAddress(source_);
+    source_ = nullptr;
+    if (current && current != context_) aclrtSetCurrentContext(current);
+}
+
+SymmetricWeightArena::~SymmetricWeightArena()
+{
+    release();
+}
+
+uintptr_t SymmetricWeightArena::local_address(uint64_t offset, uint64_t bytes) const
+{
+    if (offset > size_ || bytes == 0 || bytes > size_ - offset)
+        throw std::out_of_range("Symmetric weight plane exceeds its registered allocation");
+    return reinterpret_cast<uintptr_t>(source_) + offset;
+}
+
+uintptr_t SymmetricWeightArena::symmetric_address(uint64_t offset, uint64_t bytes) const
+{
+    local_address(offset, bytes);
+    if (!symmetric_) throw std::runtime_error("Symmetric weight arena is not registered with an active runtime");
+    return symmetric_ + offset;
+}
 
 bool Session::busy()
 {
@@ -112,10 +208,13 @@ bool Session::busy()
 
 Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint, unsigned timeout, bool udma,
                  bool megamoe, bool mpi, bool combine_only, bool use_1g_huge_pages,
-                 const std::vector<uint8_t>& uid_bytes, bool megamoe_train, const std::vector<uint32_t>& host_ids)
+                 const std::vector<uint8_t>& uid_bytes, bool megamoe_train, uint32_t megamoe_udma_qps,
+                 bool udma_port_weighted_qps, std::shared_ptr<SymmetricWeightArena> weight_arena,
+                 const std::vector<uint32_t>& host_ids)
     : Session(rank, size, bytes, endpoint, timeout,
-              make_legacy_options(udma, megamoe, mpi, combine_only, use_1g_huge_pages, megamoe_train), uid_bytes,
-              host_ids)
+              make_legacy_options(udma, megamoe, mpi, combine_only, use_1g_huge_pages, megamoe_train,
+                                  megamoe_udma_qps, udma_port_weighted_qps, std::move(weight_arena)),
+              uid_bytes, host_ids)
 {
 }
 
@@ -129,8 +228,17 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     const bool mpi = options.mpi;
     const bool combine_only = options.combine_only;
     const bool use_1g_huge_pages = options.use_1g_huge_pages;
+    weight_arena_ = options.weight_arena;
+    if (weight_arena_ && (!megamoe_train || weight_arena_->symmetric_))
+        throw std::invalid_argument("A weight arena requires its own MegaMoE training Session");
     if (megamoe_train && (udma || megamoe || mpi || combine_only || use_1g_huge_pages))
-        throw std::invalid_argument("Training requires a dedicated MTE Session");
+        throw std::invalid_argument("Training requires a dedicated MegaMoE Session");
+    if (options.udma_port_weighted_qps && (!megamoe_train || !options.megamoe_udma_qps))
+        throw std::invalid_argument("Port-weighted QPs require a MegaMoE training Session with UDMA");
+#ifndef ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS
+    if (options.udma_port_weighted_qps)
+        throw std::runtime_error("W8A8 UDMA requires the port-weighted QP support in the pinned SHMEM SDK");
+#endif
     if (combine_only && (!udma || megamoe)) throw std::invalid_argument("Combine-only requires UDMA");
     if (use_1g_huge_pages && (!udma || megamoe))
         throw std::invalid_argument("1 GiB huge pages require the Elastic UDMA runtime");
@@ -201,7 +309,9 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     // MPI_Init/Finalize when the application has not initialized MPI itself.
     attr.comm_args = mpi ? nullptr : &uid;
     attr.option_attr.data_op_engine_type =
-        udma ? static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA) : ACLSHMEM_DATA_OP_MTE;
+        (udma || options.megamoe_udma_qps)
+            ? static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA)
+            : ACLSHMEM_DATA_OP_MTE;
     attr.option_attr.shm_init_timeout = timeout;
     attr.option_attr.shm_create_timeout = timeout;
     attr.option_attr.control_operation_timeout = timeout;
@@ -212,7 +322,8 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     check(aclrtGetDevice(&device), "aclrtGetDevice");
     std::ostringstream config;
     config << "mesh_clos:" << device << ':' << rank << ':' << size << ':' << udma << ':' << combine_only << ':' << dense
-           << ':' << megamoe << ':' << mpi << ':' << megamoe_train << ':' << options.dedicated_peer_qp;
+           << ':' << megamoe << ':' << mpi << ':' << megamoe_train << ':' << options.dedicated_peer_qp << ':'
+           << options.megamoe_udma_qps << ':' << options.udma_port_weighted_qps;
     if (!shared_jetty_)
         for (uint32_t host : host_ids) config << ':' << host;
     const bool first = !deepep_has_instances();
@@ -220,6 +331,14 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     attr.instance_id = instance_id_;
     bool runtime_started = false;
     try {
+        if (options.megamoe_udma_qps) {
+            // Each Dispatch producer owns its QP across all peers, including shared Clos queues.
+            attr.runtime_config.udma_shared_jetty = ACLSHMEM_CONFIG_ENABLED;
+#ifdef ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS
+            if (options.udma_port_weighted_qps) attr.runtime_config.udma_port_weighted_qps = ACLSHMEM_CONFIG_ENABLED;
+#endif
+            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, options.megamoe_udma_qps), "aclshmemx_set_qp_num");
+        }
         sparse_qp_enabled_ = udma && !options.dedicated_peer_qp && dense != "1";
         if (udma && first) {
             // MegaMoE dedicated mode uses one independent QP per remote peer.
@@ -242,7 +361,32 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
             mode = ACLSHMEMX_INIT_WITH_UNIQUEID;
         }
         InstanceEndpoint endpoint_config(attr);
-        if (use_1g_huge_pages_) {
+        if (weight_arena_) {
+            std::vector<aclshmemx_buffer_optional_attr_t> options(weight_arena_->segments_.size());
+            std::vector<aclshmemx_buffer_desc_t> descriptors(options.size());
+            for (size_t i = 0; i < options.size(); ++i) {
+                auto& segment = weight_arena_->segments_[i];
+                options[i].mem_handle = segment.handle;
+                options[i].fabric_handle = &segment.fabric;
+                descriptors[i].addr = segment.source;
+                descriptors[i].size = segment.bytes;
+                descriptors[i].optional_attr = &options[i];
+            }
+            // attr.local_mem_size stays set to the SymmBuffer workspace tail.
+            check(aclshmemx_init_attr_with_buffers(mode, &attr, descriptors.data(), descriptors.size()),
+                  "aclshmemx_init_attr_with_buffers(weight arena)");
+            runtime_started = true;
+            const auto symmetric = reinterpret_cast<uintptr_t>(aclshmemx_get_buffer_ptr(descriptors.front().addr));
+            uint64_t offset = 0;
+            for (const auto& descriptor : descriptors) {
+                if (!symmetric ||
+                    reinterpret_cast<uintptr_t>(aclshmemx_get_buffer_ptr(descriptor.addr)) != symmetric + offset)
+                    throw std::runtime_error("SHMEM weight descriptors are not contiguous in symmetric address space");
+                offset += descriptor.size;
+            }
+            workspace_ = aclshmem_malloc(allocation_bytes);
+            weight_arena_->symmetric_ = symmetric;
+        } else if (use_1g_huge_pages_) {
             allocate_huge_workspace(allocation_bytes);
             aclshmemx_buffer_optional_attr_t optional{};
             optional.mem_handle = huge_page_handle_;
@@ -287,6 +431,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         closed_ = false;
     } catch (...) {
         const auto original_error = std::current_exception();
+        if (weight_arena_) weight_arena_->symmetric_ = 0;
         if (runtime_started && !use_1g_huge_pages_ && workspace_ != nullptr) {
             aclshmem_free(workspace_);
             workspace_ = nullptr;
@@ -521,6 +666,10 @@ void Session::release_resources(bool synchronize)
     } catch (...) {
         poisoned_ = true;
         throw;
+    }
+    if (weight_arena_) {
+        weight_arena_->symmetric_ = 0;
+        weight_arena_.reset();
     }
     deepep_release_instance(instance_id_);
     closed_ = true;

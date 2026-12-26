@@ -21,9 +21,35 @@ if(NOT DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE MATCHES "^[01]$")
     message(FATAL_ERROR "DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE must be 0 or 1")
 endif()
 
+set(DEEPEP_MEGAMOE_BUILD_MODE "full" CACHE STRING "MegaMoE entry points to build")
+set_property(CACHE DEEPEP_MEGAMOE_BUILD_MODE PROPERTY STRINGS full train w8a8_train bf16_train flexbal_train flexbal_dev)
+if(NOT DEEPEP_MEGAMOE_BUILD_MODE MATCHES "^(full|train|w8a8_train|bf16_train|flexbal_train|flexbal_dev)$")
+    message(FATAL_ERROR "Invalid DEEPEP_MEGAMOE_BUILD_MODE")
+endif()
+
 set(megamoe_definitions CATLASS_ARCH=3510)
+option(DEEPEP_MEGAMOE_UDMA "Use UDMA for remote MegaMoE training payloads" OFF)
+if(DEEPEP_MEGAMOE_BUILD_MODE MATCHES "^flexbal_(train|dev)$")
+    if(NOT DEEPEP_MEGAMOE_UDMA)
+        message(FATAL_ERROR "${DEEPEP_MEGAMOE_BUILD_MODE} requires UDMA")
+    endif()
+    list(APPEND megamoe_definitions DEEPEP_MEGAMOE_MOONEP_ONLY=1)
+    if(DEEPEP_MEGAMOE_BUILD_MODE STREQUAL "flexbal_dev")
+        list(APPEND megamoe_definitions DEEPEP_MEGAMOE_FLEXBAL_TRAIN_ONLY=1)
+    endif()
+endif()
+if(DEEPEP_MEGAMOE_UDMA)
+    list(APPEND megamoe_definitions DEEPEP_MEGAMOE_UDMA=1)
+endif()
 if(DEEPEP_MEGAMOE_TIMER)
     list(APPEND megamoe_definitions DEEPEP_MEGAMOE_TIMER=1)
+endif()
+option(DEEPEP_MEGAMOE_TIMER_DETAIL "Record every training wait and pipeline flag identity" OFF)
+if(DEEPEP_MEGAMOE_TIMER_DETAIL)
+    if(NOT DEEPEP_MEGAMOE_TIMER)
+        message(FATAL_ERROR "TIMER_DETAIL requires TIMER=ON")
+    endif()
+    list(APPEND megamoe_definitions DEEPEP_MEGAMOE_TIMER_DETAIL=1)
 endif()
 set(quantized_include_dirs
     "${PROJECT_SOURCE_DIR}"
@@ -56,7 +82,8 @@ set(bf16_include_dirs "${CMAKE_CURRENT_SOURCE_DIR}"
     "${ASCEND_HOME_PATH}/compiler/tikcpp" "${ASCEND_HOME_PATH}/compiler/tikcpp/tikcfw"
     "${ASCEND_HOME_PATH}/compiler/tikcpp/tikcfw/interface" "${ASCEND_HOME_PATH}/compiler/tikcpp/tikcfw/impl"
     "${PROJECT_SOURCE_DIR}")
-# BF16 Host and device share the schedule and workspace definitions.
+# The Host writes forwardSchedule into tiling. Keep the device-side definition
+# at its original default so changing this Host option preserves device caches.
 set(bf16_definitions DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=${DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE})
 
 # One compile configuration for every entry: the training kernels align to
@@ -67,9 +94,10 @@ set(megamoe_device_flags -O2 -std=c++17 -fPIC -xasc --npu-arch=dav-3510
     -DASCEND_DEEPEP_DIRECT_TENSOR_INPUT=1
     -DASCEND_DEEPEP_DISABLE_MEGA_MOE_EXCEPTION_DUMP=1 -DENABLE_TENSOR_API
     -DNOT_DYNAMIC_COMPILE -DHIGH_PERFORMANCE=1 -DDETERMINISTIC_MODE=0)
-foreach(definition IN LISTS megamoe_definitions bf16_definitions)
+foreach(definition IN LISTS megamoe_definitions)
     list(APPEND megamoe_device_flags "-D${definition}")
 endforeach()
+list(APPEND megamoe_device_flags -DDEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=0)
 foreach(path IN LISTS quantized_include_dirs bf16_include_dirs)
     list(APPEND megamoe_device_flags "-I${path}")
 endforeach()
@@ -82,6 +110,8 @@ if(api_header)
     list(APPEND megamoe_device_flags "-DASCENDC_API_VERSION=${api_version}")
 endif()
 
+# Header fingerprints for the panel objects; the URMA JIT identity below
+# fingerprints its own dependency set separately.
 file(GLOB_RECURSE megamoe_headers CONFIGURE_DEPENDS
     "csrc/kernels/mega_moe/*.hpp" "csrc/*.hpp" "${PROJECT_SOURCE_DIR}/csrc/kernels/common/*.hpp")
 list(FILTER megamoe_headers EXCLUDE REGEX "csrc/kernels/mega_moe_urma/|csrc/kernels/mega_moe_common/")
@@ -92,25 +122,76 @@ file(GLOB panel_headers CONFIGURE_DEPENDS
     "csrc/kernels/mega_moe/quantized/common/*panel*.hpp"
     "csrc/kernels/mega_moe/quantized/stage/*panel*.hpp")
 list(REMOVE_ITEM megamoe_headers ${panel_headers})
-set(megamoe_objects)
 list(APPEND megamoe_headers
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_urma/common/mega_moe_transport.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_urma/common/mega_moe_compute_contract.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_urma/mega_moe_urma_tiling.hpp")
-set(entry_source "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/mega_moe.cpp")
-set(object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe.o")
-add_custom_command(OUTPUT "${object}"
-    COMMAND "${BISHENG}" ${megamoe_device_flags} -c "${entry_source}" -o "${object}"
-    DEPENDS "${entry_source}" ${megamoe_headers} VERBATIM)
-list(APPEND megamoe_objects "${object}")
 
-set(optimized_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/quantized/mega_moe.cpp")
-set(optimized_object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_quantized.o")
-add_custom_command(OUTPUT "${optimized_object}"
-    COMMAND "${BISHENG}" ${megamoe_device_flags}
-        -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1 -c "${optimized_entry}" -o "${optimized_object}"
-    DEPENDS "${optimized_entry}" ${megamoe_headers} VERBATIM)
-list(APPEND megamoe_objects "${optimized_object}")
+# Reconfigure only invalidates an entry if its actual options changed.
+function(megamoe_device_object object source)
+    set(launcher "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile_device.py")
+    file(GENERATE OUTPUT "${object}.flags" CONTENT "${BISHENG}\n${ARGN}\n")
+    # The object cache fingerprints the compiler working directory as well as
+    # the full inputs. Keep it stable across different wheel build directories.
+    add_custom_command(OUTPUT "${object}"
+        COMMAND "${Python_EXECUTABLE}" "${launcher}" "${object}" "${source}" "${BISHENG}" ${ARGN}
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        DEPENDS "${source}" "${launcher}" "${BISHENG}" "${object}.flags"
+        DEPFILE "${object}.d" VERBATIM)
+endfunction()
+
+set(build_inference 0)
+set(build_bf16_train 0)
+set(build_w8a8_train 0)
+set(megamoe_entries)
+if(DEEPEP_MEGAMOE_BUILD_MODE STREQUAL "full")
+    set(build_inference 1)
+endif()
+if(DEEPEP_MEGAMOE_BUILD_MODE MATCHES "^(full|train|bf16_train)$")
+    set(build_bf16_train 1)
+    list(APPEND megamoe_entries mega_moe)
+endif()
+if(NOT DEEPEP_MEGAMOE_BUILD_MODE STREQUAL "bf16_train")
+    set(build_w8a8_train 1)
+    list(APPEND megamoe_entries mega_moe_w8a8_forward mega_moe_w8a8_backward)
+    if(NOT DEEPEP_MEGAMOE_BUILD_MODE MATCHES "^flexbal_(train|dev)$")
+        list(APPEND megamoe_entries mega_moe_balance)
+    endif()
+    list(APPEND megamoe_entries moonep_rank)
+    add_custom_target(megamoe_check_w8a8)
+    add_custom_target(megamoe_objects_w8a8)
+endif()
+if(NOT build_inference)
+    list(APPEND megamoe_device_flags -DDEEPEP_MEGAMOE_TRAIN_ONLY=1)
+endif()
+set(megamoe_objects)
+foreach(entry IN LISTS megamoe_entries)
+    set(entry_source "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/${entry}.cpp")
+    set(object "${CMAKE_CURRENT_BINARY_DIR}/${entry}.o")
+    megamoe_device_object("${object}" "${entry_source}" ${megamoe_device_flags})
+    if(entry MATCHES "^mega_moe_w8a8_(forward|backward)$")
+        # Developer-only. Use the actual flags for all three compiler passes.
+        # Do not publish a depfile, device object or object cache entry here.
+        set(check_target "megamoe_check_w8a8_${CMAKE_MATCH_1}")
+        add_custom_target(${check_target}
+            COMMAND "${BISHENG}" ${megamoe_device_flags} -fsyntax-only "${entry_source}"
+            VERBATIM)
+        add_dependencies(megamoe_check_w8a8 ${check_target})
+        # Reuse the production object rule, its depfile and its cache.
+        set(object_target "megamoe_objects_w8a8_${CMAKE_MATCH_1}")
+        add_custom_target(${object_target} DEPENDS "${object}")
+        add_dependencies(megamoe_objects_w8a8 ${object_target})
+    endif()
+    list(APPEND megamoe_objects "${object}")
+endforeach()
+
+if(build_inference)
+    set(optimized_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/quantized/mega_moe.cpp")
+    set(optimized_object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_quantized.o")
+    megamoe_device_object("${optimized_object}" "${optimized_entry}"
+        ${megamoe_device_flags} -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1)
+    list(APPEND megamoe_objects "${optimized_object}")
+endif()
 
 # Compile each input precision once. Shape and group size are launch arguments.
 set(panel_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/quantized/mega_moe_panel.cpp")
@@ -133,49 +214,64 @@ add_custom_command(OUTPUT "${clock_object}"
 list(APPEND megamoe_objects "${clock_object}")
 
 set(kernel_library "${CMAKE_CURRENT_BINARY_DIR}/libmegamoe_kernel.so")
+# A narrower mode may remove prerequisites without producing a newer object.
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/megamoe.entries" CONTENT "${megamoe_objects}\n")
 add_custom_command(OUTPUT "${kernel_library}"
     COMMAND "${BISHENG}" -shared --cce-fatobj-link ${megamoe_objects}
     "-L${ASCEND_HOME_PATH}/lib64" "-L${SHMEM_ROOT}/lib"
     -Wl,--no-as-needed -lruntime -lascendcl -lshmem -lgraph_base -ltiling_api -lplatform -lregister -ldl
     -Wl,--as-needed -lstdc++ -lm "-Wl,-rpath,$ORIGIN"
     -Wl,-soname,libmegamoe_kernel.so -o "${kernel_library}"
-    DEPENDS ${megamoe_objects} VERBATIM)
+    DEPENDS ${megamoe_objects} "${CMAKE_CURRENT_BINARY_DIR}/megamoe.entries" VERBATIM)
 add_custom_target(megamoe_device DEPENDS "${kernel_library}")
 add_library(megamoe_kernel SHARED IMPORTED)
 set_target_properties(megamoe_kernel PROPERTIES IMPORTED_LOCATION "${kernel_library}")
 
-include("${PROJECT_SOURCE_DIR}/cmake/DeepJIT.cmake")
-
-set(_mega_jit_identity "")
-file(GLOB_RECURSE _mega_jit_urma CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_urma/*.hpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_common/*.hpp")
-file(GLOB_RECURSE _mega_jit_catlass CONFIGURE_DEPENDS
-    "${CATLASS_ROOT}/include/*.h" "${CATLASS_ROOT}/include/*.hpp"
-    "${CATLASS_ROOT}/examples/common/*.h" "${CATLASS_ROOT}/examples/common/*.hpp")
-file(GLOB_RECURSE _mega_jit_shmem CONFIGURE_DEPENDS
-    "${SHMEM_ROOT}/include/*.h" "${SHMEM_ROOT}/include/*.hpp"
-    "${SHMEM_ROOT}/src/*.h" "${SHMEM_ROOT}/src/*.hpp")
-foreach(_file IN LISTS _mega_jit_urma _mega_jit_catlass _mega_jit_shmem)
-    file(SHA256 "${_file}" _digest)
-    string(APPEND _mega_jit_identity "${_digest}\n")
-endforeach()
-file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/prepare_jit_headers.py" _mega_jit_headers)
-string(APPEND _mega_jit_identity "headers=${_mega_jit_headers}\n")
-if(DEFINED ACLSHMEMI_HNS_1825_PI_ON_CHIP)
-    set(_mega_pi_on_chip "${ACLSHMEMI_HNS_1825_PI_ON_CHIP}")
-else()
-    set(_mega_pi_on_chip 0)
+if(build_inference)
+    include("${PROJECT_SOURCE_DIR}/cmake/DeepJIT.cmake")
+    set(_mega_jit_identity "")
+    file(GLOB_RECURSE _mega_jit_urma CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_urma/*.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_common/*.hpp")
+    file(GLOB_RECURSE _mega_jit_catlass CONFIGURE_DEPENDS
+        "${CATLASS_ROOT}/include/*.h" "${CATLASS_ROOT}/include/*.hpp"
+        "${CATLASS_ROOT}/examples/common/*.h" "${CATLASS_ROOT}/examples/common/*.hpp")
+    file(GLOB_RECURSE _mega_jit_shmem CONFIGURE_DEPENDS
+        "${SHMEM_ROOT}/include/*.h" "${SHMEM_ROOT}/include/*.hpp"
+        "${SHMEM_ROOT}/src/*.h" "${SHMEM_ROOT}/src/*.hpp")
+    foreach(_file IN LISTS _mega_jit_urma _mega_jit_catlass _mega_jit_shmem)
+        file(SHA256 "${_file}" _digest)
+        string(APPEND _mega_jit_identity "${_digest}\n")
+    endforeach()
+    file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/prepare_jit_headers.py" _mega_jit_headers)
+    string(APPEND _mega_jit_identity "headers=${_mega_jit_headers}\n")
+    if(DEFINED ACLSHMEMI_HNS_1825_PI_ON_CHIP)
+        set(_mega_pi_on_chip "${ACLSHMEMI_HNS_1825_PI_ON_CHIP}")
+    else()
+        set(_mega_pi_on_chip 0)
+    endif()
+    string(APPEND _mega_jit_identity "pi=${_mega_pi_on_chip}\n")
+    if(DEEPEP_MEGAMOE_TIMER)
+        string(APPEND _mega_jit_identity "timer=1\n")
+    endif()
+    string(SHA256 DEEPEP_MEGAMOE_JIT_SIGNATURE "${_mega_jit_identity}")
+    message(STATUS "MegaMoE URMA runtime kernel source identity: ${DEEPEP_MEGAMOE_JIT_SIGNATURE}")
 endif()
-string(APPEND _mega_jit_identity "pi=${_mega_pi_on_chip}\n")
-if(DEEPEP_MEGAMOE_TIMER)
-    string(APPEND _mega_jit_identity "timer=1\n")
-endif()
-string(SHA256 DEEPEP_MEGAMOE_JIT_SIGNATURE "${_mega_jit_identity}")
-message(STATUS "MegaMoE URMA runtime kernel source identity: ${DEEPEP_MEGAMOE_JIT_SIGNATURE}")
 
-pybind11_add_module(megamoe_ext csrc/bindings.cpp csrc/clock.cpp csrc/wave_window.cpp csrc/plan_quantized.cpp csrc/plan_optimized.cpp
-    csrc/plan_urma.cpp csrc/plan_bf16.cpp csrc/jit/mega_moe_jit.cpp csrc/forward.cpp csrc/backward.cpp)
+pybind11_add_module(megamoe_ext csrc/bindings.cpp csrc/backward.cpp)
+if(build_w8a8_train OR build_inference)
+    target_sources(megamoe_ext PRIVATE csrc/forward.cpp)
+endif()
+if(build_w8a8_train)
+    target_sources(megamoe_ext PRIVATE csrc/plan_quantized.cpp csrc/balance.cpp)
+endif()
+if(build_bf16_train)
+    target_sources(megamoe_ext PRIVATE csrc/plan_bf16.cpp)
+endif()
+if(build_inference)
+    target_sources(megamoe_ext PRIVATE csrc/clock.cpp csrc/wave_window.cpp csrc/plan_optimized.cpp
+        csrc/plan_urma.cpp csrc/jit/mega_moe_jit.cpp)
+endif()
 set_target_properties(megamoe_ext PROPERTIES OUTPUT_NAME _C CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON
     INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LINK_PATH FALSE)
 target_include_directories(megamoe_ext PRIVATE ${quantized_include_dirs} ${bf16_include_dirs}
@@ -183,13 +279,22 @@ target_include_directories(megamoe_ext PRIVATE ${quantized_include_dirs} ${bf16_
 separate_arguments(torch_flags NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
 target_compile_options(megamoe_ext PRIVATE ${torch_flags} -O2 -fstack-protector-strong)
 target_compile_definitions(megamoe_ext PRIVATE ${megamoe_definitions} ${bf16_definitions}
-    "DEEPEP_MEGAMOE_PI_ON_CHIP=${_mega_pi_on_chip}"
-    "DEEPEP_MEGAMOE_JIT_SIGNATURE=\"${DEEPEP_MEGAMOE_JIT_SIGNATURE}\"")
-deepep_apply_deepjit(megamoe_ext)
+    DEEPEP_MEGAMOE_BUILD_MODE="${DEEPEP_MEGAMOE_BUILD_MODE}"
+    DEEPEP_MEGAMOE_BUILD_INFERENCE=${build_inference}
+    DEEPEP_MEGAMOE_BUILD_W8A8_TRAIN=${build_w8a8_train}
+    DEEPEP_MEGAMOE_BUILD_BF16_TRAIN=${build_bf16_train})
+if(build_inference)
+    target_compile_definitions(megamoe_ext PRIVATE "DEEPEP_MEGAMOE_PI_ON_CHIP=${_mega_pi_on_chip}"
+        "DEEPEP_MEGAMOE_JIT_SIGNATURE=\"${DEEPEP_MEGAMOE_JIT_SIGNATURE}\"")
+endif()
 target_link_libraries(megamoe_ext PRIVATE ${TORCH_LIBRARIES} "${TORCH_PYTHON_LIBRARY}"
-    "${TORCH_NPU_LIBRARY}" megamoe_kernel shmem ascendcl ascend_runtime ${CMAKE_DL_LIBS})
+    "${TORCH_NPU_LIBRARY}" megamoe_kernel shmem ascendcl ascend_runtime)
 target_link_directories(megamoe_ext PRIVATE "${ASCEND_HOME_PATH}/lib64")
-target_link_libraries(megamoe_ext PRIVATE platform tiling_api hcomm c_sec)
+target_link_libraries(megamoe_ext PRIVATE platform tiling_api)
+if(build_inference)
+    target_link_libraries(megamoe_ext PRIVATE ${CMAKE_DL_LIBS} hcomm c_sec)
+    deepep_apply_deepjit(megamoe_ext)
+endif()
 target_link_options(megamoe_ext PRIVATE -Wl,-z,relro,-z,now,-z,noexecstack)
 add_dependencies(megamoe_ext megamoe_device)
 

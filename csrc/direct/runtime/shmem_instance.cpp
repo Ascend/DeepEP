@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <dlfcn.h>
 #include <exception>
 #include <limits>
 #include <mutex>
@@ -729,7 +730,14 @@ void ShmemInstance::ReleaseRuntime(bool local)
         deepep::select_instance(instance_id_);
         local_abort_started_ = true;
         initialized_ = false;
-        ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_abort());
+        // aclshmemx_abort is only exported by newer SHMEM dev pins; probe at
+        // runtime so this source also builds against the W8A8-pinned SHMEM,
+        // where the SDK remains finalize-only after a local abort.
+        using AbortFn = int (*)();
+        if (auto abort_fn = reinterpret_cast<AbortFn>(dlsym(RTLD_DEFAULT, "aclshmemx_abort"))) {
+            const int status = abort_fn();
+            TORCH_CHECK(status == 0, "aclshmemx_abort returned status ", status);
+        }
     } else if (sdk_state_ == SdkState::Active) {
         ASCEND_DEEPEP_CHECK_SHMEM(aclshmemx_finalize(instance_id_));
     }

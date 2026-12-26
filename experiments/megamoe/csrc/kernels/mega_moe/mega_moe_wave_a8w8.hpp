@@ -1,4 +1,12 @@
-// Copyright (c) 2026, Lu Lu
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See third-party/cann.LICENSE for the full text of the License.
+ */
 // Modified by SimpleBright_Man 2026
 
 /*!
@@ -15,7 +23,13 @@
 #include "mc2_common/mc2_kernel_utils.hpp"
 #include "kernel_operator_list_tensor_intf.h"
 #include "common/mega_moe_types.hpp"
+#include "common/mega_moe_flexbal_training.hpp"
+#include "common/mega_moe_w8a8_replica_window.hpp"
+#include "common/mega_moe_forward_transport.hpp"
+#include "common/mega_moe_forward_gmm2.hpp"
+#include "common/mega_moe_forward_burst.hpp"
 #include "common/mega_moe_workspace.hpp"
+#include "csrc/kernels/common/mega_moe_wave_math.hpp"
 #include "common/mega_moe_utils.hpp"
 #include "common/mega_moe_exception_dump_policy.hpp"
 #include "epilogue/block_epilogue_activation_mx_quant.hpp"
@@ -23,15 +37,30 @@
 #include "stage/mega_moe_send_mask.hpp"
 #include "stage/mega_moe_workspace_reset.hpp"
 #include "stage/mega_moe_shared_expert_input.hpp"
+#include "stage/mega_moe_shared_bf16.hpp"
 #include "stage/mega_moe_token_dispatch.hpp"
+#include "timer/ascend_timer_device.hpp"
 #include "stage/mega_moe_gmm1_activation.hpp"
 #include "stage/mega_moe_gmm2_combine.hpp"
 #include "stage/mega_moe_unpermute.hpp"
+#include "stage/mega_moe_w8a8_unpermute_forward.hpp"
 #include "mc2_common/quantize_functions.hpp"
 
 namespace MegaMoeImpl {
 
 using namespace AscendC;
+
+// Only the live layout may own the fixed MMAD events. The same owner spans
+// both routed GEMMs, including a lagged GMM2 from the preceding wave.
+template <typename Key, bool RowWeight = false, bool RowScale = false>
+struct WaveMmadSlot {
+    GmmKernel::BlockMmadContext<GmmKernel::CatlassMxMatmul<Key, false, RowWeight, RowScale>> context;
+
+    __aicore__ inline static void* operator new(size_t, void* address)
+    {
+        return address;
+    }
+};
 
 // 预留：XType OutputType TopkWeightsType Weight1Type
 #define TemplateMegaMoeA8W8WaveTypeClass                                                                    \
@@ -66,8 +95,154 @@ public:
                                 GM_ADDR expertTokenNumsOut, GM_ADDR workspaceGM, MegaMoeTilingData* tilingData,
                                 GM_ADDR tilingGM);
     __aicore__ inline void Process();
+    __aicore__ inline void ProcessWithSharedExpert(const SharedBF16Args& shared)
+    {
+        tokenUnpermuteConfig_.sharedOutput = shared.output;
+        if (!MegaMoeFlexTrain::kOnly && !shared.f) {
+            Process();
+            return;
+        }
+        shared_ = &shared;
+        tokenUnpermuteConfig_.sharedDownRows = (MegaMoeFlexTrain::kOnly || shared.mxW2.data) ? 256U : kBf16SharedDownRows;
+        tokenUnpermuteConfig_.sharedDownReady = reinterpret_cast<__gm__ int32_t*>(SharedFlag(SharedWaveFlag::Count));
+        sendMaskConfig_ = CreateSendMaskConfig(params_, aivCoreIdx_ / 2);
+        if constexpr (g_coreType == AIC) {
+            Catlass::Arch::Resource<Catlass::Arch::Ascend950> resource;
+            sharedResource_ = &resource;
+            Process();
+            MegaMoeSharedBF16::Fence();
+        } else {
+            // Shared MX quantization obtains its DMA/vector events from the active AIV pipe.
+            TPipe pipe;
+            Process();
+            MegaMoeSharedBF16::Fence();
+        }
+    }
+    __aicore__ inline void SetTrainingTimer(MegaMoeTrainTimerDevice* timer)
+    {
+        trainingTimer_ = timer;
+        replica_.timer = timer;
+    }
+    __aicore__ inline void BindReplica(const MegaMoeBalance::ReplicaDescriptor& descriptor)
+    {
+        replica_.Bind(descriptor);
+        replica_.weightSlotBase = descriptor[MegaMoeBalance::kForwardWeightSlotBase];
+    }
+    __aicore__ inline void BindForwardStaging(GM_ADDR staging)
+    {
+        if (staging) {
+            const auto* t = params_.tilingData;
+            params_.workspaceInfo.trainingRank = rankId_;
+            const uint64_t flags = ((uint64_t(t->maxOutputSize) + 255) / 256 + moeExpertPerRank_) * 64;
+            params_.workspaceInfo.combineRowsReady = staging;
+            params_.workspaceInfo.dispatchStaging =
+                (t->udmaStages & MegaMoeTransport::ForwardDispatch) ? staging + flags : nullptr;
+        }
+    }
+    __aicore__ inline void BindTrainingState(GM_ADDR dispatch, GM_ADDR scales, GM_ADDR routes, GM_ADDR gateUp,
+                                             GM_ADDR staging)
+    {
+        BindForwardStaging(staging);
+        params_.workspaceInfo.savedDispatchBf16Ptr = scales ? nullptr : dispatch;
+        params_.workspaceInfo.savedDispatchFp8Ptr = scales ? dispatch : nullptr;
+        params_.workspaceInfo.savedDispatchScalePtr = scales;
+        params_.workspaceInfo.savedRoutesPtr = routes;
+        params_.workspaceInfo.savedGateUpPtr = gateUp;
+        const uint64_t capacity = params_.tilingData->maxOutputSize;
+        params_.workspaceInfo.saveGateUpBf16 = params_.tilingData->saveGateUpBf16;
+        params_.workspaceInfo.savedPlaneRows = params_.workspaceInfo.saveGateUpBf16 ? capacity : (capacity + 31) / 32 * 32;
+        params_.workspaceInfo.savedClampLimit =
+            params_.tilingData->saveClipMasks ? params_.tilingData->clampLimit : -1.0f;
+#ifdef DEEPEP_MEGAMOE_UDMA
+        // Inference never binds training state. Saved-X calls keep the compact
+        // planes used by the backward pass, including saved BF16 Dispatch.
+        auto& workspace = params_.workspaceInfo;
+        const auto& t = *params_.tilingData;
+        if (workspace.dispatchStaging && routes && !dispatch && !scales && !t.bf16Dispatch &&
+            MegaMoeTransport::UseW8A8DirectRows(t.udmaStages)) {
+            const uint32_t pitch = W8A8DispatchRowPitch(t);
+            if (pitch && tokenDispatchConfig_.wireBytes <= pitch) {
+                workspace.dispatchRowPitch = pitch;
+                workspace.dispatchRevScalePtr = workspace.dispatchRevDataPtr + tokenDispatchConfig_.quantTokenAlignBytes;
+            }
+        }
+#endif
+    }
 
 private:
+    // Match the host policy and workspace reservation. Retain a second
+    // device gate for callers with no shared, no staging, or reusable slots.
+    __aicore__ inline uint32_t ForwardPipeline() const
+    {
+        const auto& t = *params_.tilingData;
+        const auto& ws = params_.workspaceInfo;
+        if (!TopkWeightsPrefetch || CombineQuantMode != COMBINE_NO_QUANT || t.scratchWaveSlots ||
+            !replica_.desc || !shared_ || !shared_->mxW2.data || !ws.savedRoutesPtr ||
+            !ws.combineRowsReady || !ws.savedGateUpPtr || t.numMaxTokensPerRank != commonConfig_.tokenNum)
+            return 0U;
+        // Host has already filtered feature bits. Leave public transport
+        // and diagnostic bits intact when repeating the device bounds.
+        const uint32_t allowed = MegaMoeTransport::FlexForwardCapabilities(
+            worldSize_, moeExpertPerRank_, commonConfig_.tokenNum, commonConfig_.topK, k_,
+            t.hiddenDim / 2U, blockNum_, mGroupsPerWave_, !ws.saveGateUpBf16);
+        constexpr uint32_t passthrough = ((1U << MegaMoeTransport::kFlexShift) - 1U) |
+            MegaMoeTransport::kDiagInputs | MegaMoeTransport::kDiagActivation | MegaMoeTransport::kDiagPublish;
+        return allowed ? (t.udmaStages & (allowed | passthrough)) : 0U;
+    }
+    // Progressive reduction reserves one completion word per (token, slot)
+    // after Combine. Final-only reduction uses the existing rank handshake.
+    __aicore__ inline bool PackedFoldEnabled() const
+    {
+        return MegaMoeTransport::PipelineEnabled(ForwardPipeline(), MegaMoeTransport::kFlexFold) &&
+               blockAivNum_ == MegaMoeTransport::kFlexFoldWorkers &&
+               tokenUnpermuteConfig_.sharedDownRows == MegaMoeTransport::kFlexFoldRows &&
+               tokenUnpermuteConfig_.sharedDownReady && tokenUnpermuteConfig_.sharedOutput &&
+               (params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine);
+    }
+    // All senders and receivers choose the same protocol from launch-wide
+    // properties, never from row counts, rank-local readiness or subblock ID.
+    __aicore__ inline bool FinalPacked() const
+    {
+        return PackedFoldEnabled() &&
+               ((params_.tilingData->udmaStages & MegaMoeTransport::kFlexFinalPacked) ||
+                !MegaMoeTransport::FitsFlexFold(worldSize_, moeExpertPerRank_, commonConfig_.tokenNum,
+                                                commonConfig_.topK, commonConfig_.tokenHiddenDim));
+    }
+    __aicore__ inline bool ProgressiveFold() const
+    {
+        // FlexLaunch requires final-only reduction in the fused profile.
+        // Keep FinalPacked's independent device checks for the final drain.
+        if constexpr (MegaMoeFlexTrain::kOnly) return false;
+        return PackedFoldEnabled() && !FinalPacked();
+    }
+    __aicore__ inline GM_ADDR FoldSignals() const
+    {
+        // The launch matches the allocated token capacity and H is a
+        // multiple of 256 BF16 elements, so each row is 512-byte aligned.
+        const uint64_t bytes = uint64_t(commonConfig_.tokenNum) * commonConfig_.topK *
+                               commonConfig_.tokenHiddenDim * sizeof(bfloat16_t);
+        return params_.peermemInfo.combineSendPtr + bytes;
+    }
+    static constexpr int32_t kFoldSenderDone = 3;  // AIV1-only input uses phases 1/2, full-AIV input uses neither.
+    __aicore__ inline void FoldReadyTokens(bool final);
+    __aicore__ inline void RunSharedMxDown(bool gap);
+    uint32_t sharedPrefix_ = 0U;
+    int32_t foldEpoch_ = 0;
+    uint32_t foldedGroups_ = 0;
+    MegaMoeBalance::MxReplica replica_;
+    uint32_t nextW1Row_ = 0;
+    const SharedBF16Args* shared_ = nullptr;
+    Catlass::Arch::Resource<Catlass::Arch::Ascend950>* sharedResource_ = nullptr;
+    __aicore__ inline GM_ADDR SharedFlag(SharedWaveFlag flag)
+    {
+        return reinterpret_cast<GM_ADDR>(shared_->waveFlags) +
+               uint64_t(flag) * GetBlockNum() * INT_CACHELINE * sizeof(int32_t);
+    }
+    __aicore__ inline void SetSharedFlag(SharedWaveFlag flag, uint32_t worker, int32_t value)
+    {
+        WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(SharedFlag(flag)) + worker * INT_CACHELINE, value);
+    }
+    MegaMoeTrainTimerDevice* trainingTimer_ = nullptr;
     using SendMaskBufferConfig = MegaMoeSendMaskBufferConfig;
     using DispatchBufferConfig = MegaMoeDispatchBufferConfig;
     using CombineBufferConfig = WaveCombineBufferConfig;
@@ -75,8 +250,9 @@ private:
     __aicore__ inline void InitInputPrepareConfigs();
     __aicore__ inline void InitGmmConfigs(int32_t dispatchFlagSlotsPerExpert);
     __aicore__ inline void InitTokenUnpermuteConfig();
+
     __aicore__ inline void DispatchBuffInit();
-    __aicore__ inline void SendAndQuantBuffInit();
+    __aicore__ inline uint32_t SendAndQuantBuffInit();
     __aicore__ inline CombineBufferConfig InitCombineBuffers();
     __aicore__ inline void ProcessSharedExpertGmm1();
     __aicore__ inline void ProcessMoeExpertStages();
@@ -84,17 +260,72 @@ private:
     __aicore__ inline void ProcessGmmPipeline();
     __aicore__ inline bool IsSameExpertTokenPosition(const ExpertTokenPosition& currentPosition,
                                                      const ExpertTokenPosition& targetPosition) const;
-    __aicore__ inline ExpertTokenPosition DispatchNextWave(ExpertTokenPosition& dispatchPosition);
+    __aicore__ inline void BindWaveScratch(uint32_t wave, uint32_t firstRow);
+    // W0/W1 need no counts. From W2 each worker has its block's full count table.
+    // Cache the plan, not a cursor. Dispatch and Combine advance independently.
+    uint32_t tailWave_ = 0U;
+    uint32_t middleWidth_ = 0U;
+    __aicore__ inline uint32_t WaveWidth(uint32_t wave)
+    {
+        const uint32_t steady = mGroupsPerWave_;
+        if constexpr (!TopkWeightsPrefetch || CombineQuantMode != COMBINE_NO_QUANT) return steady;
+        if (!params_.workspaceInfo.savedRoutesPtr || !MegaMoeTransport::UsePhasedDispatch(*params_.tilingData)) {
+            return steady;
+        }
+        const uint32_t edge = steady / 2U;
+        if (wave < 2U) return edge;
+        if (tailWave_ == 0U) {
+            uint32_t total = 0;
+            bool fragmented = false;
+            for (uint32_t e = 0; e < moeExpertPerRank_; ++e) {
+                const uint32_t rows = GetExpertTokenCountFromWorkspace(params_.workspaceInfo.expertRevTokenNumsPtr,
+                                                                      countWorkspace_, moeExpertPerRank_, e);
+                fragmented |= rows % (edge * GMM1_TILE_M) != 0U;
+                total += GetMGroupCountForRows(rows, GMM1_TILE_M);
+            }
+            middleWidth_ = steady;
+            if (fragmented) {
+                // Widen by at most one GMM1 round when the larger Wave crosses expert tails.
+                const uint32_t jobs = (params_.tilingData->hiddenDim / 2U + 255U) / 256U;
+                const uint32_t aic = params_.tilingData->aicNum;
+                const uint32_t rounds = (edge * jobs + aic - 1U) / aic;
+                const uint32_t width = 2U * (((rounds + 1U) * aic) / (2U * jobs));
+                middleWidth_ = width < steady ? width : steady;
+            }
+            // Keep two complete edge Waves at both ends, independent of the middle width.
+            tailWave_ = 2U + (total > 4U * edge ? (total - 4U * edge) / middleWidth_ : 0U);
+        }
+        return wave < tailWave_ ? middleWidth_ : edge;
+    }
+
+    __aicore__ inline ExpertTokenRange PlanWave(ExpertTokenPosition begin, uint32_t width, uint32_t* full = nullptr);
+    __aicore__ inline void DispatchAndSendReadyRows();
+    __aicore__ inline bool UsesStagedUdmaReplicaPull() const;
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+    __aicore__ inline uint32_t ForwardReplicaWeightWorkers() const;
+    __aicore__ inline void SubmitForwardReplicaGet(uint32_t slot, uint32_t expert, uint32_t matrix,
+                                                   uint32_t begin, uint32_t end, uint32_t workers);
+    __aicore__ inline void PublishForwardReplicaGet(uint32_t w1Rows, uint32_t w2Rows, uint32_t workers);
+#endif
+    __aicore__ inline void ReplicaWindows(GM_ADDR* windows) const;
+    __aicore__ inline uint32_t ReplicaCopyBytes() const;
+    __aicore__ inline void PullForwardReplica(uint32_t matrix, uint32_t firstRow = 0,
+                                              uint32_t limitRow = UINT32_MAX);
+    __aicore__ inline void PullWaveReplicaW1(const ExpertTokenRange& range, uint32_t wave,
+                                            bool chunkedDispatch = false);
+    __aicore__ inline ExpertTokenPosition DispatchNextWave(ExpertTokenPosition& dispatchPosition, uint32_t wave);
     __aicore__ inline ExpertTokenPosition ProcessGmm1Wave(ExpertTokenPosition& gmm1Position,
                                                           ExpertLoopState& gmm1ExpertState, GMMAddrInfo& gmm1AddrInfo,
-                                                          GmmRuntimeState& runtimeState);
+                                                          GmmRuntimeState& runtimeState,
+                                                          void* persistentBlockMmadContext, uint32_t groupBudget);
     __aicore__ inline void AdvanceStartBlockIdxForSkippedGmm1(const ExpertTokenPosition& waveBeginPosition,
                                                               const ExpertTokenPosition& waveEndPosition);
     __aicore__ inline void ProcessGmm2Wave(ExpertTokenPosition& gmm2Position,
                                            const ExpertTokenPosition& waveEndPosition, ExpertLoopState& gmm2ExpertState,
                                            GMMAddrInfo& gmm2AddrInfo, GmmRuntimeState& runtimeState,
                                            int32_t& gmm2TileSequence, uint32_t allCoreCombineExpertIndex,
-                                           ExpertLoopState& allCoreCombineExpertState);
+                                           ExpertLoopState& allCoreCombineExpertState,
+                                           void* persistentBlockMmadContext = nullptr);
     __aicore__ inline void ProcessCombineExperts(uint32_t expertBegin, uint32_t expertEnd,
                                                  ExpertLoopState& combineState, GMMAddrInfo& combineAddrInfo,
                                                  const CombineBufferConfig& bufferConfig,
@@ -105,6 +336,13 @@ private:
     __gm__ Mc2MoeContext* mc2Context_{nullptr};
     Params params_{};
     ExpertWeightTensorListAddrs moeWeightTensorListAddrs_{};
+    __aicore__ inline ExpertWeightTensorListAddrs WeightsForSlot(uint32_t slot) const
+    {
+        const auto& home = params_.tilingData->homeMX;
+        if (!home[0] || slot >= moeExpertPerRank_ / 2) return moeWeightTensorListAddrs_;
+        return {reinterpret_cast<GM_ADDR>(home[0]), reinterpret_cast<GM_ADDR>(home[1]),
+                reinterpret_cast<GM_ADDR>(home[2]), reinterpret_cast<GM_ADDR>(home[3])};
+    }
     ExpertWeightTensorListAddrs sharedWeightTensorListAddrs_{};
     MoeStageCommonConfig commonConfig_{};
     GmmExecutionConfig gmmExecutionConfig_{};
@@ -189,7 +427,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::InitGmm
     gmmExecutionConfig_ = {.blockJob = {.jobIndex = blockIdx_, .totalJobs = blockNum_},
                            .groupedMatmulMode = params_.tilingData->groupedMatmulMode,
                            .isPerExpertWeightTensor = params_.tilingData->isPerExpertWeightTensor,
-                           .isSharedPerExpertWeightTensor = params_.tilingData->sharedWeightList};
+                           .rowMajorWeight = params_.tilingData->w8a8RowMajorWeight != 0,
+                           .rowMajorWeightScale = params_.tilingData->w8a8RowMajorWeightScale != 0};
     countWorkspace_ = {.blockIdx = blockIdx_, .blockNum = params_.tilingData->aicNum};
     syncWorkspaceLayout_ = {.dispatchFlagSlotCountPerExpert = dispatchFlagSlotsPerExpert,
                             .activationFlagSlotCountPerExpert = dispatchFlagSlotsPerExpert,
@@ -323,14 +562,55 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     // 路由批次 Tensor 后依次放置 copyTmp 环形缓冲区和 32B metaInfo 环形缓冲区。
     // Tensor 用途：DispatchExpertTokens 中的动态 dispatch 环形缓冲区，配合
     // EVENT_ID0..EVENT_ID(bufferCount-1) 形成软流水；
-    // 只记基址：槽视图在热路径由 GetDispatchCopyBuffer 现场构造，
-    // Tensor 大小：bufferConfig.bufferCount 块（主线自适应 UB 预算给出的 2~6），
-    // 每块 tokenDispatchConfig_.quantTokenScaleAlignBytes；
-    // 该值即 Init() 算好的 Align256(token) + Align32(scale) + optional Align32(weight)，与 host
-    // CalcDispatchBufferConfig 的 copyBufferBytes 恒相等，故连续 ring 中每个槽位均保持 32B 对齐。
+    // Host 与 Device 使用相同的 slotBytes；BF16 槽还包含专家端 H 向量化的工作区。
+#ifdef DEEPEP_MEGAMOE_UDMA
+    // Reserve the tail of the route-index allocation for same-peer UDMA batches.
+    // Keep the payload slots at their original addresses and reserve whole index pages.
+    constexpr uint32_t indexPageItems = 256;
+    constexpr uint32_t wqeBytes = 64;
+    constexpr uint32_t wqeRegionBytes = 512;
+    static_assert(MAX_DISPATCH_BUFFER_COUNT * wqeBytes + wqeBytes - 1 <= wqeRegionBytes);
+    const auto stages = params_.tilingData->udmaStages;
+    const bool tuneCombine = MegaMoeTransport::UseW8A8UdmaTuning(stages) &&
+                             (stages & MegaMoeTransport::ForwardCombine);
+    if ((params_.workspaceInfo.dispatchStaging || tuneCombine) && routeItemsPerBatch >= 2 * indexPageItems) {
+        tokenDispatchConfig_.bufferConfig.routeItemsPerBatch -= indexPageItems;
+        const uint32_t tail = validTopkIndexTensorAddr + validTopkIndexTensorSize - wqeRegionBytes;
+        const uint32_t wqeAddr = (tail + wqeBytes - 1) / wqeBytes * wqeBytes;
+        LocalTensor<uint8_t> wqe(TPosition::VECCALC, wqeAddr, MAX_DISPATCH_BUFFER_COUNT * wqeBytes);
+        auto* wqeScratch = reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr());
+        if (params_.workspaceInfo.dispatchStaging) tokenDispatchScratch_.wqeScratch = wqeScratch;
+        if (tuneCombine && wqeAddr + 4U * wqeBytes <= WAVE_COMBINE_UB_BASE) {
+            waveCombineScratch_.wqeScratch = wqeScratch;
+        }
+#if defined(__DAV_C310_VEC__)
+        // The last 256 indices are already excluded from Dispatch. Keep
+        // its payload slots unchanged. Combine may reuse a larger
+        // view only after Dispatch has submitted and retired its UB accesses.
+        if (tuneCombine && ForwardBurst8::Enabled(ForwardPipeline())) {
+            const uint32_t addr = ForwardBurst8::Scratch(validTopkIndexTensorAddr + validTopkIndexTensorSize,
+                                                        indexPageItems * sizeof(int32_t), WAVE_COMBINE_UB_BASE);
+            if (addr && ForwardBurst8::kBatch < shm::UDMA_SQ_BASKBLK_CNT) {
+                // Use the same reserved page after Dispatch has retired its UB view.
+                // Only widen Combine when two adjacent, aligned 512-byte slices fit below the UB ring.
+                constexpr uint32_t halfBytes = ForwardBurst8::kScratchBytes;
+                const uint32_t pageFirst = validTopkIndexTensorAddr + validTopkIndexTensorSize -
+                                           indexPageItems * sizeof(int32_t);
+                const bool wide = params_.tilingData->multiPeerDirect && blockNum_ == 32U &&
+                                  addr >= pageFirst + halfBytes &&
+                                  16U < shm::UDMA_SQ_BASKBLK_CNT;
+                LocalTensor<uint8_t> batch(TPosition::VECCALC, wide ? addr - halfBytes : addr,
+                                           wide ? 2U * halfBytes : halfBytes);
+                waveCombineScratch_.burst16 = wide;
+                waveCombineScratch_.wqeScratch = reinterpret_cast<__ubuf__ uint8_t*>(batch.GetPhyAddr());
+                waveCombineScratch_.burst8 = true;
+            }
+        }
+#endif
+    }
+#endif
     tokenDispatchScratch_.copyTmpBaseAddr = validTopkIndexTensorAddr + validTopkIndexTensorSize;
-    uint32_t copyTmpTotalSize =
-        static_cast<uint32_t>(bufferConfig.bufferCount) * tokenDispatchConfig_.quantTokenScaleAlignBytes;
+    uint32_t copyTmpTotalSize = static_cast<uint32_t>(bufferConfig.bufferCount) * tokenDispatchConfig_.slotBytes;
     uint32_t expertTokenNumsOutTensorAddr = tokenDispatchScratch_.copyTmpBaseAddr + copyTmpTotalSize;
     uint32_t expertTokenNumsOutTensorSize = Ops::Base::CeilAlign(
         static_cast<uint64_t>(moeExpertPerRank_ * sizeof(int32_t)), static_cast<uint64_t>(ALIGN_32));
@@ -357,11 +637,11 @@ MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::InitCombineBuffers()
 // SendAndQuantBuffInit：申请公共 mask、workspace reset 和 token quant 函数使用的 buffer。
 // ======================================================================================
 template <TemplateMegaMoeA8W8WaveTypeClass>
-__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SendAndQuantBuffInit()
+__aicore__ inline uint32_t MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SendAndQuantBuffInit()
 {
     SendMaskBufferConfig bufferConfig{};
     if constexpr (g_coreType == AIC) {
-        return;
+        return 0U;
     }
 
     // 与 route batch 无关的固定占用
@@ -378,12 +658,14 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SendAnd
     // 单个 xOutTensor 槽位与 dispatch 的 token-scale-weight 通信记录使用相同布局。
     uint32_t xOutTensorSize = quantProcessConfig_.quantTokenScaleAlignBytes;
     uint32_t xInAlignSize = Ops::Base::CeilAlign(k_, static_cast<uint32_t>(ALIGN_128)) * sizeof(bfloat16_t);
-    uint32_t expertPerCoreMax = Ops::Base::CeilDiv(worldSize_ * moeExpertPerRank_, blockAivNum_);
+    const uint32_t routeCores = shared_ ? blockAivNum_ / 2 : blockAivNum_;
+    uint32_t expertPerCoreMax = CalcSendMaskExpertCapacity(params_.tilingData, routeCores);
     uint32_t sendCntAccSize =
         Ops::Base::CeilAlign(static_cast<int64_t>(expertPerCoreMax * sizeof(int32_t)), static_cast<int64_t>(ALIGN_32));
 
     // 必须与 host SetAdaptiveBufferConfigs 的 quotient/remainder 分核保持一致。
-    bufferConfig = aivCoreIdx_ < params_.tilingData->sendMaskCoreCountWithExtraExpert
+    const uint32_t routeCore = shared_ ? aivCoreIdx_ / 2 : aivCoreIdx_;
+    bufferConfig = routeCore < params_.tilingData->sendMaskCoreCountWithExtraExpert
                        ? params_.tilingData->sendMaskConfigForCoreWithExtraExpert
                        : params_.tilingData->sendMaskConfigForCoreWithoutExtraExpert;
     int32_t routeItemsPerBatch = bufferConfig.routeItemsPerBatch;
@@ -446,6 +728,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SendAnd
         sharedExpertPrepareScratch_.copyBuffer1 = quantProcessScratch_.xOutTensor1;
     }
     resetBatchElementCount_ = resetBatchElementCount;
+    return resetAddrActual;
 }
 
 // ===============================================================
@@ -531,24 +814,661 @@ __aicore__ inline bool MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::IsSameE
 
 // 规划并 Dispatch 紧接着的一个完整 WAVE，返回更新后的全局专家位置。
 template <TemplateMegaMoeA8W8WaveTypeClass>
-__aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::DispatchNextWave(
-    ExpertTokenPosition& dispatchPosition)
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::BindWaveScratch(uint32_t wave,
+                                                                                         uint32_t firstRow)
 {
-    ExpertTokenRange dispatchRange{dispatchPosition, dispatchPosition};
-    ExpertTokenPosition plannedDispatchPosition = dispatchPosition;
+    if (params_.tilingData->scratchWaveSlots != 0U) {
+        uint64_t physical = WaveScratchRow(wave, firstRow, firstRow, mGroupsPerWave_ * GMM1_TILE_M);
+        params_.workspaceInfo.waveRowDelta = static_cast<int64_t>(physical) - firstRow;
+    }
+}
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline ExpertTokenRange MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::PlanWave(
+    ExpertTokenPosition begin, uint32_t width, uint32_t* full)
+{
+    ExpertTokenRange dispatchRange{begin, begin};
+    ExpertTokenPosition plannedDispatchPosition = begin;
     uint32_t dispatchWaveMGroupCount = 0U;
-    while (plannedDispatchPosition.expertIdx < moeExpertPerRank_ && dispatchWaveMGroupCount < mGroupsPerWave_) {
+    while (plannedDispatchPosition.expertIdx < moeExpertPerRank_ && dispatchWaveMGroupCount < width) {
+        const uint32_t firstGroup = dispatchWaveMGroupCount;
         ExpertTokenRange nextDispatchRange = PlanNextExpertTokenRangeInWave<GMM1_TILE_M>(
-            params_.workspaceInfo.expertRevTokenNumsPtr, countWorkspace_, moeExpertPerRank_, mGroupsPerWave_,
+            params_.workspaceInfo.expertRevTokenNumsPtr, countWorkspace_, moeExpertPerRank_, width,
             dispatchWaveMGroupCount, plannedDispatchPosition);
+        // Reuse this slice's counts. Empty experts consume no bits and tails remain clear.
+        if (full && width < 32U) {
+            const uint32_t whole = static_cast<uint32_t>(
+                (nextDispatchRange.end.globalTokenIndex - nextDispatchRange.begin.globalTokenIndex) / L1_TILE_M_256);
+            *full |= ((1U << whole) - 1U) << firstGroup;
+        }
         plannedDispatchPosition = nextDispatchRange.end;
         dispatchRange.end = nextDispatchRange.end;
     }
-    DispatchTokenRange<ActivationType, QuantScaleOutType, GMM1_TILE_M, TopkWeightsPrefetch>(
+    return dispatchRange;
+}
+
+// AIV1 supplies upcoming GMM1 rows and returns completed GMM2 rows. Blocking on
+// another Cube's last N tile while its future GMM1 input is outstanding creates
+// a cycle. Only drain synchronously at slot reuse or after the final Dispatch.
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::DispatchAndSendReadyRows()
+{
+    const auto slots = params_.tilingData->scratchWaveSlots;
+    const auto buffers = InitWaveCombineBuffers<COMBINE_NO_QUANT, false, 2U>(commonConfig_, waveCombineScratch_);
+    auto* counters = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.combineRowsReady);
+    ExpertTokenPosition produced{}, sent{};
+    ExpertTokenRange pending{};
+    uint32_t producedWaves = 0, sentWaves = 0;
+    bool haveRange = false;
+    bool concentrated = false;
+    const uint32_t mode = ForwardPipeline();
+    const bool parkSends = MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kDiagPublish);
+    const bool stageInputs = MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kDiagInputs);
+    const bool deferSends = stageInputs || parkSends;
+    bool pipelineCombine = false;
+    uint32_t sentAhead = 0;
+    MegaMoeTransport::ForwardCombineDrain drain{};
+    const bool deferQuiet = !slots && MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kFlexDeferQuiet);
+    const bool fold = ProgressiveFold();
+    // One SQ submission per row in the worst case. This list never leaves
+    // the producer, and survives intervening Dispatch reuse of vector UB.
+    constexpr uint32_t noticeCapacity = MegaMoeTransport::kFlexDrainRowsPerWorker;
+    uint32_t notices[noticeCapacity];
+    uint32_t noticeCount = 0;
+    ForwardCombinePendingPeers dirtyUrmaPeers{};
+    const bool useAsyncUrma = (params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine) &&
+                              ForwardCombinePendingPeers::CanDefer(commonConfig_.worldSize);
+#ifdef DEEPEP_MEGAMOE_UDMA
+    const bool wideUrmaPeers = commonConfig_.worldSize > ForwardCombinePendingPeers::kWordBits;
+#if defined(__DAV_C310_VEC__)
+    // The host and the device admit at most one bounded four-wave batch
+    // plus a single Dispatch window before quiet, with no ring reuse.
+    constexpr uint32_t maxInFlight = noticeCapacity +
+                                     MegaMoeTransport::kLegacyDispatchWindowRows;
+    pipelineCombine = MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kFlexCombine) &&
+                      useAsyncUrma && MegaMoeTransport::UseTunedDispatchWindow(*params_.tilingData) &&
+                      MegaMoeTransport::W8A8StageMask(params_.tilingData->udmaStages) ==
+                          MegaMoeTransport::kW8A8Default &&
+                      MegaMoeTransport::TunedDispatchWindowRows(*params_.tilingData) <=
+                          MegaMoeTransport::kLegacyDispatchWindowRows &&
+                      maxInFlight < shm::UDMA_SQ_BASKBLK_CNT / 4U;
+#endif
+#endif
+    auto flushUrmaCombine = [&](uint32_t wave) __aicore__ {
+        (void)wave;
+#ifdef DEEPEP_MEGAMOE_UDMA
+        const bool empty = wideUrmaPeers ? dirtyUrmaPeers.Empty<true>() : dirtyUrmaPeers.Empty<false>();
+        if (empty && !noticeCount) return;
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+        MegaMoeTrainTimerFlagScope quiet(trainingTimer_, false, 0x85, sent.expertIdx, blockIdx_, wave);
+#endif
+        const uint32_t qp = ForwardUdmaQueueForOwner(params_, blockIdx_);
+        if (!empty) {
+            if (wideUrmaPeers) MegaMoeUrma::DrainForwardPeers<true>(dirtyUrmaPeers, qp);
+            else MegaMoeUrma::DrainForwardPeers<false>(dirtyUrmaPeers, qp);
+        }
+        if (noticeCount) {
+            // The destination may act immediately on the epoch. Complete
+            // both local MTE stores and remote PUTs before any notification.
+            SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID4>();
+            DataSyncBarrier<MemDsbT::ALL>();
+            const uint64_t offset = FoldSignals() - params_.peermemInfo.rankSyncInWorldPtr;
+            for (uint32_t i = 0; i < noticeCount; ++i) {
+                const uint32_t tag = notices[i];
+                auto* peer = reinterpret_cast<__gm__ int32_t*>(g_winRankAddr_[tag >> 16U] + offset);
+                WriteGmByPassDCache(peer + (tag & 0xffffU), foldEpoch_);
+            }
+            DataSyncBarrier<MemDsbT::ALL>();
+            noticeCount = 0;
+        }
+#endif
+    };
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+    const uint32_t weightWorkers = ForwardReplicaWeightWorkers();
+    const bool submitWeights = blockIdx_ < weightWorkers;
+    const uint32_t home = weightWorkers ? replica_.desc[MegaMoeBalance::kHomeExperts] : 0U;
+    const uint32_t physicalSlots = weightWorkers ? replica_.desc[MegaMoeBalance::kPhysicalExperts] : 0U;
+    const bool useWindow = MegaMoeBalance::UseForwardReplicaWindow(weightWorkers, k_, params_.tilingData->hiddenDim / 2);
+    const auto lookupReplica = [&](uint32_t slot) __aicore__ {
+        auto* map = reinterpret_cast<__gm__ int32_t*>(replica_.desc[MegaMoeBalance::kPhysicalMap]);
+        return ReadGmByPassDCache(map + rankId_ * physicalSlots + slot);
+    };
+    MegaMoeBalance::ForwardReplicaWindow window{home};
+    const uint32_t shortNode = MegaMoeBalance::ForwardReplicaShortNode(
+        MegaMoeFlexTrain::kOnly || MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kFlexDirectRows),
+        worldSize_, rankId_, tokenDispatchConfig_.ranksPerNode, home, physicalSlots, k_,
+        params_.tilingData->hiddenDim / 2U);
+    const auto submit = [&](uint32_t slot, uint32_t expert, uint32_t matrix, uint32_t begin, uint32_t end) __aicore__ {
+        SubmitForwardReplicaGet(slot, expert, matrix, begin, end, weightWorkers);
+    };
+    const auto retire = [&](uint32_t slot, uint32_t expert, uint32_t matrix, uint32_t begin, uint32_t end) __aicore__ {
+        const uint32_t owner = expert / home;
+        const uint32_t weightQp = blockNum_ + blockIdx_;
+        const uint32_t f = params_.tilingData->hiddenDim / 2;
+        MegaMoeTrainTimerPassiveScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_OWNER_W1_PUSH,
+                                            slot, begin, end - begin, weightQp, 256, 256, matrix ? f : k_,
+                                            matrix ? k_ : f, 0x4712U, owner);
+        aclshmemx_udma_qp_quiet(static_cast<int>(owner), weightQp);
+        DataSyncBarrier<MemDsbT::ALL>();
+        window.PublishLines(blockIdx_, weightWorkers, blockNum_, [&](uint32_t line) __aicore__ {
+            WriteGmByPassDCache(replica_.Line(matrix, slot, line), int32_t(end / 256U));
+        });
+        DataSyncBarrier<MemDsbT::ALL>();
+    };
+    const auto advanceReplica = [&](bool beforeDispatch, const ExpertTokenPosition& end) __aicore__ {
+        window.Advance(beforeDispatch, end.expertIdx, end.tokenIndexInExpert, physicalSlots,
+                       params_.tilingData->hiddenDim / 2, k_, lookupReplica, submit, retire, shortNode);
+    };
+    // Use the all-slot schedule when the weight lanes cannot support a window.
+    ForwardCombinePendingPeers replicaPeers{};
+    uint32_t w1Rows = 0, w2Rows = 0;
+    const auto retireReplica = [&]() __aicore__ {
+        if (wideUrmaPeers ? replicaPeers.Empty<true>() : replicaPeers.Empty<false>()) return;
+        const uint32_t weightQp = blockNum_ + blockIdx_;
+        const auto retireWord = [&](uint32_t word) __aicore__ {
+            uint64_t mask = replicaPeers.words[word];
+            while (mask != 0ULL) {
+                const uint32_t peer = word * ForwardCombinePendingPeers::kWordBits +
+                                      static_cast<uint32_t>(__builtin_ctzll(mask));
+                aclshmemx_udma_qp_quiet(static_cast<int>(peer), weightQp);
+                mask &= mask - 1ULL;
+            }
+            replicaPeers.words[word] = 0ULL;
+        };
+        MegaMoeTrainTimerPassiveScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_OWNER_W1_PUSH,
+                                            0, 0, 1, weightQp, 0, 0, 0, 0, 0x4712U);
+        retireWord(0U);
+        if (wideUrmaPeers) retireWord(1U);
+        PublishForwardReplicaGet(w1Rows, w2Rows, weightWorkers);
+    };
+    const auto submitAll = [&](uint32_t matrix, uint32_t begin, uint32_t end) __aicore__ {
+        if (begin == end) return;
+        for (uint32_t slot = home; slot < physicalSlots; ++slot) {
+            const int expert = lookupReplica(slot);
+            if (expert < 0) continue;
+            SubmitForwardReplicaGet(slot, expert, matrix, begin, end, weightWorkers);
+            const uint32_t owner = expert / home;
+            if (wideUrmaPeers) replicaPeers.Mark<true>(owner);
+            else replicaPeers.Mark<false>(owner);
+        }
+    };
+    const auto submitReplica = [&](bool lastHomeWave) __aicore__ {
+        const uint32_t f = params_.tilingData->hiddenDim / 2;
+        const uint32_t w1End = lastHomeWave ? f : Min(f, w1Rows + 256U);
+        const uint32_t w2End = lastHomeWave ? k_ : w1Rows == f ? Min(k_, w2Rows + 512U) : w2Rows;
+        submitAll(0U, w1Rows, w1End);
+        submitAll(1U, w2Rows, w2End);
+        w1Rows = w1End;
+        w2Rows = w2End;
+    };
+#endif
+#ifdef DEEPEP_MEGAMOE_UDMA
+    const bool pairCombine = pipelineCombine && blockNum_ == 32U && GMM1_TILE_M == L1_TILE_M_256 &&
+                             !slots && !fold && FinalPacked() && waveCombineScratch_.burst16;
+#else
+    constexpr bool pairCombine = false;
+#endif
+    uint32_t pairedGroups = 0U, groupHead = 0U;
+    const auto send = [&](bool blocking, bool dispatchPending) __aicore__ {
+        if (!haveRange) {
+            pairedGroups = 0U;
+            groupHead = 0U;
+            pending = PlanWave(sent, WaveWidth(sentWaves), pairCombine ? &pairedGroups : nullptr);
+            // Pair only (0,1), (2,3), ... within this wave. Lookahead never changes ownership.
+            const uint32_t starts = pairedGroups & (pairedGroups >> 1U) & 0x55555555U;
+            pairedGroups = starts | (starts << 1U);
+            haveRange = true;
+        }
+        if (trainingTimer_) trainingTimer_->SetWave(sentWaves);
+        // Pull an already ready Y prefix forward while the hot link still has
+        // subsequent X waves to hide it. Never wait here or cross a Wave.
+        const uint32_t lag = producedWaves - sentWaves;
+        const uint32_t turnGroups = concentrated && lag >= 2U ? 4U * kW8A8CombineGroupsPerTurn :
+                                    (pipelineCombine && lag >= 6U ? 3U : kW8A8CombineGroupsPerTurn);
+        // A three-group ready prefix can map to [16, 0, 16] on a sender.
+        // Keep the per-wave and four-wave SQ bounds and all quiet boundaries.
+        const uint32_t turnRows = pairCombine && turnGroups == 3U ? 32U : turnGroups * 8U;
+        // The low bit always refers to the first outstanding group. Scan at
+        // most two younger groups, never crossing a wave or a scratch slot.
+        uint32_t groups = 0, distance = 0, sentRows = 0;
+        ExpertTokenPosition candidate = sent;
+        while (!IsSameExpertTokenPosition(candidate, pending.end)) {
+            const uint32_t e = candidate.expertIdx;
+            const uint32_t rows = GetExpertTokenCountFromWorkspace(params_.workspaceInfo.expertRevTokenNumsPtr,
+                                                                   countWorkspace_, moeExpertPerRank_, e);
+            if (candidate.tokenIndexInExpert >= rows) {
+                ++candidate.expertIdx;
+                candidate.tokenIndexInExpert = 0;
+                if (!distance) sent = candidate;
+                continue;
+            }
+            const auto count = Min(rows - candidate.tokenIndexInExpert, uint32_t(L1_TILE_M_256));
+            auto* flag = counters + (candidate.globalTokenIndex / L1_TILE_M_256 + e) * INT_CACHELINE;
+            const bool isFinalWaveMte =
+                (pending.end.expertIdx >= moeExpertPerRank_) &&
+                !(params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine);
+            auto owned = isFinalWaveMte
+                ? GetRotatedBalancedTokenRange(count, aivCoreIdx_, blockAivNum_, candidate.globalTokenIndex)
+                : GetRotatedBalancedTokenRange(count, blockIdx_, blockNum_, candidate.globalTokenIndex);
+            if (pairedGroups & (1U << distance)) {
+                // Each half-team handles 16 rows in just one member, retaining 16 rows per pair.
+                const uint32_t team = (groupHead + distance) & 1U;
+                const uint32_t lane = blockIdx_ / 16U == team ? blockIdx_ % 16U : 16U;
+                owned = GetBalancedTokenRange(count, lane, 16U);
+            }
+            const bool done = (sentAhead & (1U << distance)) != 0;
+            const bool miss = !done && owned.count && !blocking &&
+                              ReadGmByPassDCache(flag) < int32_t(gmm2TilesPerMGroup_);
+            if (miss && !pipelineCombine) return false;
+            if (!done && !miss && owned.count) {
+                if (!blocking && pairCombine && sentRows + owned.count > turnRows) return false;
+                sentRows += owned.count;
+                // A nonblocking training hit already saw every FIX for this logical
+                // group. The counter is monotonic even when the data slot is reused.
+                if (!TopkWeightsPrefetch || blocking) {
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+                    MegaMoeTrainTimerFlagScope ready(trainingTimer_, false, 0x84, e, blockIdx_,
+                                                       candidate.tokenIndexInExpert / L1_TILE_M_256);
+#endif
+                    WaitUntilGmFlagAtLeast(flag, gmm2TilesPerMGroup_);
+                }
+                MegaMoeTrainTimerPassiveScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_COMBINE, e,
+                                                    candidate.tokenIndexInExpert + owned.start, owned.count);
+                // Routing metadata stays at the logical address under slot reuse.
+                const uint64_t physical = slots ? uint64_t(sentWaves % slots) * mGroupsPerWave_ * GMM1_TILE_M +
+                                                      candidate.globalTokenIndex - pending.begin.globalTokenIndex
+                                                : candidate.globalTokenIndex;
+                uint32_t seq = 0;
+                for (uint32_t done = 0; done < owned.count;) {
+                    const auto n = Min(owned.count - done, uint32_t(WAVE_COMBINE_META_INFO_TOKEN_CAPACITY));
+                    const uint32_t first = owned.start + done;
+                    PreloadWaveCombineMetaInfo(params_, waveCombineScratch_, candidate.globalTokenIndex + first, n, 0U);
+                    auto* data = params_.workspaceInfo.gmm2MmadResPtr + physical * k_ * sizeof(bfloat16_t);
+                    CombineWaveTokenRange<COMBINE_NO_QUANT>(commonConfig_, buffers, waveCombineScratch_, params_, data,
+                                                            first, n, 0U, seq,
+                                                            useAsyncUrma ? &dirtyUrmaPeers : nullptr);
+                    DrainCombineRowBuffers(seq, buffers.rowBufferCount);
+                    if (fold) {
+                        for (uint32_t i = 0; i < n; ++i) {
+                            const auto route = CombineImpl::LoadCombineTokenRoute(waveCombineScratch_.metaInfoTensor, i);
+                            // Only even AIVs can fold before the final barrier.
+                            if ((route.tokenIdx & 4U) || noticeCount == noticeCapacity) continue;
+                            const uint32_t row = route.tokenIdx * commonConfig_.topK + route.topkIdx;
+                            notices[noticeCount++] = (route.dstRankId << 16U) | row;
+                        }
+                    }
+                    done += n;
+                }
+            }
+            candidate.tokenIndexInExpert += count;
+            candidate.globalTokenIndex += count;
+            if (candidate.tokenIndexInExpert == rows) {
+                ++candidate.expertIdx;
+                candidate.tokenIndexInExpert = 0;
+            }
+            if (!miss) {
+                sentAhead |= 1U << distance;
+                if (!done) ++groups;
+            }
+            if (!distance && !miss) {
+                sent = candidate;
+                sentAhead >>= 1U;
+                pairedGroups >>= 1U;
+                ++groupHead;
+            } else if (++distance >= 3U) {
+                return false;
+            }
+            if (!blocking && groups == turnGroups && !IsSameExpertTokenPosition(sent, pending.end)) return false;
+        }
+        if (distance) return false;
+        if (drain.FinishWave(sentWaves, pipelineCombine, deferQuiet && dispatchPending && !blocking))
+            flushUrmaCombine(sentWaves);
+        if (slots) {
+            auto* released = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.scratchReleased);
+            AtomicAdd(released + (sentWaves % slots) * INT_CACHELINE, int32_t(1));
+        }
+        ++sentWaves;
+        haveRange = false;
+        return true;
+    };
+    const uint32_t keepAhead = (slots == 0U || slots >= 3U) ? 2U : 1U;
+    while (produced.expertIdx < moeExpertPerRank_) {
+        if (slots && producedWaves - sentWaves >= slots) send(true, false);
+        if (slots && producedWaves >= slots) {
+            auto* released = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.scratchReleased);
+            const auto expected = (producedWaves / slots) * gmmExecutionConfig_.blockJob.totalJobs;
+            WaitUntilGmFlagAtLeast(released + (producedWaves % slots) * INT_CACHELINE, int32_t(expected));
+        }
+        const auto range = PlanWave(produced, WaveWidth(producedWaves));
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+        const bool reachesReplica = submitWeights && !useWindow && range.end.expertIdx >= home;
+        if (submitWeights && useWindow && window.slot < physicalSlots) {
+            if (trainingTimer_) trainingTimer_->SetWave(producedWaves);
+            advanceReplica(true, range.end);
+        } else if (reachesReplica) {
+            if (trainingTimer_) trainingTimer_->SetWave(producedWaves);
+            submitReplica(true);
+        }
+#endif
+        BindWaveScratch(producedWaves, produced.globalTokenIndex);
+        // Retain the full-Wave peer and owner mapping while advancing each
+        // owner's part in bounded turns. Shorter Dispatch turns balance the
+        // two-group Combine limit without moving more work to the drain.
+        uint32_t dispatchRows = 16;
+#ifdef DEEPEP_MEGAMOE_UDMA
+        // A 16-row turn would prevent a steady segment from filling the transport window.
+        if (MegaMoeTransport::UseTunedDispatchWindow(*params_.tilingData)) {
+            dispatchRows = MegaMoeTransport::TunedDispatchWindowRows(*params_.tilingData);
+        }
+#endif
+        auto dispatchJob = gmmExecutionConfig_.blockJob;
+#ifdef DEEPEP_MEGAMOE_UDMA
+        // Full waves repeatedly map each peer node to one slot in every QP quartet.
+        // Permute logical bands only. All turns of this wave use the same owner mapping.
+        if (params_.workspaceInfo.savedRoutesPtr && (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) &&
+            dispatchJob.totalJobs == 32U && tokenDispatchConfig_.ranksPerNode == 8U &&
+            commonConfig_.worldSize >= 16U && commonConfig_.worldSize % 8U == 0U &&
+            (range.end.globalTokenIndex - range.begin.globalTokenIndex) % L1_TILE_M_256 == 0U) {
+            const uint32_t owner = dispatchJob.jobIndex;
+            dispatchJob.jobIndex = (owner & ~3U) | ((owner + (owner >> 2U) + producedWaves) & 3U);
+        }
+#endif
+        // Both workers in each pair must run the same two turns, even
+        // if just one of them has already caught up with Combine.
+        const bool frontload = params_.workspaceInfo.dispatchRowPitch &&
+            MegaMoeTransport::UseForwardFrontload(mode, producedWaves, dispatchJob.totalJobs, dispatchRows,
+                                                   range.begin.globalTokenIndex, range.end.globalTokenIndex,
+                                                   tokenDispatchConfig_.maxOutputSize);
+        // Only spend a larger nonblocking send budget while pulling a
+        // concentrated X wave. This decision never changes row ownership,
+        // the lookahead, the per-QP drain bound or the final blocking path.
+#if defined(DEEPEP_MEGAMOE_UDMA) && MEGAMOE_PREFILL_PEER_FAST_PATH
+        const uint32_t e = range.begin.expertIdx;
+        const uint32_t span = range.end.globalTokenIndex - range.begin.globalTokenIndex;
+        const bool oneExpert = range.end.expertIdx == e ||
+            (range.end.expertIdx == e + 1U && range.end.tokenIndexInExpert == 0U);
+        concentrated = false;
+        if (pipelineCombine && params_.workspaceInfo.dispatchRowPitch && oneExpert && span &&
+            range.end.globalTokenIndex <= tokenDispatchConfig_.maxOutputSize) {
+            DispatchPeerCounts counts{tokenDispatchScratch_.cumsumInfoTensor, e * commonConfig_.worldSize};
+            const auto& limits = GetCachedPeerRowLimits(tokenDispatchScratch_.peerRowLimitsCache, counts,
+                                                         e, commonConfig_.worldSize);
+            concentrated = limits.maximum >= GMM1_TILE_M && 4ULL * limits.maximum >= limits.total &&
+                           uint64_t(limits.maximum) * commonConfig_.worldSize >= 2ULL * limits.total;
+        }
+#endif
+        const uint32_t stepRows = (!frontload && sentWaves == producedWaves) ? UINT32_MAX : dispatchRows;
+        bool initialPeers = false;
+#ifdef DEEPEP_MEGAMOE_UDMA
+        // The first wave has no Y in flight. Never exchange ownership
+        // based on local progress, and never revisit a partial turn.
+        if (producedWaves == 0U && params_.workspaceInfo.savedRoutesPtr &&
+            params_.workspaceInfo.dispatchRowPitch && !slots &&
+            (params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch)) {
+            initialPeers = true;
+        }
+#endif
+        bool more;
+        for (uint32_t offset = 0;; offset += stepRows) {
+            if (trainingTimer_) trainingTimer_->SetWave(producedWaves);
+            {
+                MegaMoeTrainTimerPassiveScope dispatchTimer(
+                    trainingTimer_, MegaMoeTrainTimer::AIV_DISPATCH, range.begin.expertIdx,
+                    range.begin.tokenIndexInExpert, range.end.globalTokenIndex - range.begin.globalTokenIndex);
+                more = DispatchTokenRange<ActivationType, QuantScaleOutType, GMM1_TILE_M, TopkWeightsPrefetch,
+                                          CombineQuantMode == COMBINE_NO_QUANT>(
+                    tokenDispatchConfig_, commonConfig_, dispatchJob, syncWorkspaceLayout_, params_,
+                    g_winRankAddr_, tokenDispatchScratch_, range, offset, stepRows, frontload, initialPeers);
+            }
+            // The previous send can arm this only when a next turn was
+            // guaranteed. Packed GETs may quiet a subset of the same QPs.
+            // Keep the entire dirty mask and publish notices only after
+            // draining it, before any further send, weight pull or exit.
+            if (drain.AfterDispatch()) {
+                if (trainingTimer_) trainingTimer_->SetWave(sentWaves - 1U);
+                flushUrmaCombine(sentWaves - 1U);
+                if (trainingTimer_) trainingTimer_->SetWave(producedWaves);
+            }
+            if (!more) break;
+            if (!deferSends && sentWaves < producedWaves) send(false, true);
+        }
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+        if (weightWorkers) {
+            if (submitWeights) {
+                if (trainingTimer_) trainingTimer_->SetWave(producedWaves);
+                if (useWindow) {
+                    if (window.slot < physicalSlots) advanceReplica(false, range.end);
+                } else if (reachesReplica) {
+                    retireReplica();
+                } else if (producedWaves >= 2U) {
+                    submitReplica(false);
+                }
+            }
+        } else
+#endif
+        // The last dispatch turn has retired its transfers before W1 reuses the UB.
+        PullWaveReplicaW1(range, producedWaves, true);
+        produced = range.end;
+        ++producedWaves;
+        if (!deferSends && sentWaves < producedWaves) send(false, false);
+    }
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+    if (submitWeights) {
+        if (useWindow) {
+            if (window.slot < physicalSlots) advanceReplica(false, ExpertTokenPosition{physicalSlots, 0U, 0U});
+        } else {
+            retireReplica();
+        }
+    }
+#endif
+    // Diagnostics are dense-only. No dispatch/weight worker may be held
+    // behind a sender before the complete input dependency has been met.
+    if (stageInputs) {
+        DataSyncBarrier<MemDsbT::ALL>();
+        SetSharedFlag(SharedWaveFlag::RoutedTilePending, blockIdx_, 1);
+    }
+    if (parkSends) {
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+        MegaMoeTrainTimerFlagScope diag(trainingTimer_, false, 0x8d, 0, blockIdx_, 1);
+#endif
+        WaitForAllCoreFlags(SharedFlag(SharedWaveFlag::RoutedTilePending), blockNum_);
+    }
+    while (sentWaves < producedWaves) send(true, false);
+    flushUrmaCombine(sentWaves);
+    if (FinalPacked()) {
+        // Every remote payload has passed its original QP quiet. Retire
+        // local copies too, before the full-AIV join and rank handshake.
+        // This includes senders that had no remote peers in the last batch.
+        SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID4>();
+        DataSyncBarrier<MemDsbT::ALL>();
+    }
+    if (trainingTimer_) trainingTimer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
+}
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline bool MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::UsesStagedUdmaReplicaPull() const
+{
+    const auto* tiling = params_.tilingData;
+    return TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT &&
+           MegaMoeTransport::W8A8StageMask(tiling->udmaStages) == MegaMoeTransport::kW8A8Default &&
+           !MegaMoeTransport::UseW8A8UdmaTuning(tiling->udmaStages) &&
+           k_ % 256U == 0 && tiling->hiddenDim % 512U == 0 &&
+           tiling->homeMX[0] && !tiling->bf16Dispatch && shared_ && shared_->mxW2.data &&
+           params_.workspaceInfo.combineRowsReady && params_.workspaceInfo.savedRoutesPtr &&
+           replica_.desc && replica_.desc[MegaMoeBalance::kStagedUdmaPull] && !replica_.OwnerPush();
+}
+
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline uint32_t MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ForwardReplicaWeightWorkers() const
+{
+    if (!TopkWeightsPrefetch || CombineQuantMode != COMBINE_NO_QUANT ||
+        !(params_.tilingData->udmaStages & MegaMoeTransport::ForwardDispatch) ||
+        !params_.workspaceInfo.combineRowsReady || !tokenDispatchScratch_.wqeScratch ||
+        !replica_.desc || replica_.OwnerPush() ||
+        !ForwardCombinePendingPeers::CanDefer(worldSize_) || k_ % 256U != 0 ||
+        params_.tilingData->hiddenDim % 512U != 0) {
+        return 0;
+    }
+
+    // Token and weight banks are disjoint even if SHMEM shares a Jetty
+    // across several peers. Budget one projection or the entire slot set
+    // according to the same worker count used by the GET producer.
+    // A read aggregate uses one 64-byte SQ block per plane segment.
+    const uint32_t totalQps = aclshmemi_udma_qp_info_fetch()->qp_num;
+    if (totalQps <= blockNum_) return 0;
+    const uint32_t slots = replica_.desc[MegaMoeBalance::kPhysicalExperts] -
+                           replica_.desc[MegaMoeBalance::kHomeExperts];
+    const uint32_t workers = Min(totalQps - blockNum_, blockNum_);
+    const auto outstanding = MegaMoeBalance::ForwardReplicaOutstanding(
+        workers, slots, k_, params_.tilingData->hiddenDim / 2U);
+    return outstanding < shm::UDMA_SQ_BASKBLK_CNT / 4U ? workers : 0U;
+}
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::SubmitForwardReplicaGet(
+    uint32_t slot, uint32_t expert, uint32_t matrix, uint32_t begin, uint32_t end, uint32_t workers)
+{
+    const uint32_t owner = expert / static_cast<uint32_t>(replica_.desc[MegaMoeBalance::kHomeExperts]);
+    const uint32_t f = params_.tilingData->hiddenDim / 2;
+    const uint32_t depth = matrix ? f : k_, rows = matrix ? k_ : f;
+    const uint32_t halves = matrix ? 1U : 2U;
+    const uint64_t plane = uint64_t(halves) * rows * depth;
+    const uint32_t qp = blockNum_ + blockIdx_;
+    auto* scratch = tokenDispatchScratch_.wqeScratch;
+    const auto& w = moeWeightTensorListAddrs_;
+    auto* data = matrix ? w.weight2 : w.weight1;
+    auto* scale = matrix ? w.weightScales2 : w.weightScales1;
+    const auto source = replica_.WeightSource(matrix, expert, plane);
+    const uint64_t dstOffset = uint64_t(slot - replica_.weightSlotBase) * plane;
+    const uint32_t step = MegaMoeBalance::ForwardReplicaGetRows(workers, k_, f, matrix);
+    for (uint32_t row = begin; row < end; row += step) {
+        const uint32_t countRows = Min(step, end - row);
+        MegaMoeTrainTimerPassiveScope timer(trainingTimer_, matrix ? MegaMoeTrainTimer::AIV_REPLICA_W2
+                                                                    : MegaMoeTrainTimer::AIV_REPLICA_W1,
+                                             slot, row, countRows, qp, 256, 256, depth, depth, 0x4711U, owner);
+        aclshmemx_submit_state_t batch{};
+        const auto get = [&](GM_ADDR dst, GM_ADDR src, uint32_t bytes, bool submit) __aicore__ {
+            const auto segment = MegaMoeBalance::ForwardReplicaSlice(bytes, blockIdx_, workers);
+            const uint32_t offset = segment.offset, count = segment.bytes;
+            if (submit) {
+                aclshmemx_udma_qp_get_nbi<uint8_t>(dst + offset, src + offset, scratch, count, owner, qp,
+                                                  EVENT_ID7, aclshmemx_submit_t(batch));
+            } else {
+                aclshmemx_udma_qp_get_nbi<uint8_t>(dst + offset, src + offset, scratch, count, owner, qp,
+                                                  EVENT_ID7, aclshmemx_defer_t(batch));
+            }
+        };
+        for (uint32_t half = 0; half < halves; ++half) {
+            const uint64_t offset = uint64_t(half * rows + row) * depth;
+            get(data + dstOffset + offset, source.data + offset, countRows * depth, false);
+            get(scale + (dstOffset + offset) / 32U, source.scale + offset / 32U,
+                countRows * depth / 32U, half + 1 == halves);
+        }
+    }
+}
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::PublishForwardReplicaGet(
+    uint32_t w1Rows, uint32_t w2Rows, uint32_t workers)
+{
+    using namespace MegaMoeBalance;
+    DataSyncBarrier<MemDsbT::ALL>();
+    const uint32_t home = replica_.desc[kHomeExperts], slots = replica_.desc[kPhysicalExperts];
+    auto* map = reinterpret_cast<__gm__ int32_t*>(replica_.desc[kPhysicalMap]) + rankId_ * slots;
+    for (uint32_t slot = home; slot < slots; ++slot) {
+        if (ReadGmByPassDCache(map + slot) < 0) continue;
+        // Each of the original consumer lines is owned by exactly one
+        // weight sender, including lines for token-only AIV1 groups.
+        for (uint32_t line = blockIdx_; line < blockNum_; line += workers) {
+            WriteGmByPassDCache(replica_.Line(0, slot, line), int32_t(w1Rows / 256U));
+            WriteGmByPassDCache(replica_.Line(1, slot, line), int32_t(w2Rows / 256U));
+        }
+    }
+    DataSyncBarrier<MemDsbT::ALL>();
+}
+#endif
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ReplicaWindows(GM_ADDR* windows) const
+{
+    for (uint32_t r = 0; r < worldSize_; ++r)
+        windows[r] = reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[r]);
+}
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline uint32_t MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ReplicaCopyBytes() const
+{
+    return tokenDispatchConfig_.slotBytes < 16384U ? tokenDispatchConfig_.slotBytes : 16384U;
+}
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
+DEEPEP_MEGAMOE_FLEX_STAGE
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::PullForwardReplica(
+    uint32_t matrix, uint32_t firstRow, uint32_t limitRow)
+{
+    GM_ADDR windows[MegaMoeBalance::kMaxWorld];
+    ReplicaWindows(windows);
+    const auto& w = moeWeightTensorListAddrs_;
+    replica_.Pull(windows, replica_.desc[MegaMoeBalance::kBaseOffset], rankId_, k_,
+                  params_.tilingData->hiddenDim / 2, w.weight1, w.weightScales1, w.weight2, w.weightScales2,
+                  tokenDispatchScratch_.copyTmpBaseAddr, false, matrix, ReplicaCopyBytes(), firstRow, limitRow);
+}
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::PullWaveReplicaW1(
+    const ExpertTokenRange& range, uint32_t wave, bool chunkedDispatch)
+{
+    if (replica_.desc) {
+        const uint32_t f = params_.tilingData->hiddenDim / 2;
+        if (nextW1Row_ >= f) return;
+        const bool stagedUdma = chunkedDispatch && UsesStagedUdmaReplicaPull();
+        const bool stagedMte = shared_ && shared_->mxW2.data && !MegaMoeTransport::W8A8StageMask(params_.tilingData->udmaStages) && !replica_.OwnerPush();
+        const bool staged = stagedMte || stagedUdma;
+        if (staged) {
+            // Keep dispatch feeding home GEMMs while the same AIVs bring in W1.
+            // Finish all stripes as soon as a wave reaches the replica half so
+            // no ready-flag consumer can depend on a future dispatch wave.
+            const bool reachesReplica = range.end.expertIdx >=
+                                        static_cast<uint32_t>(replica_.desc[MegaMoeBalance::kHomeExperts]);
+            // Chunked UDMA Dispatch also shares this lane with ready-row Combine.
+            // Release it after one ready stripe while there are still home waves.
+            const uint32_t rowsPerWave = stagedUdma ? 256U : 512U;
+            const uint32_t limit = reachesReplica || f - nextW1Row_ < rowsPerWave ? f : nextW1Row_ + rowsPerWave;
+            PullForwardReplica(0, nextW1Row_, limit);
+            nextW1Row_ = limit;
+        } else if (!staged && wave == 0) {
+            PullForwardReplica(0);
+        }
+    }
+}
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::DispatchNextWave(
+    ExpertTokenPosition& dispatchPosition, uint32_t wave)
+{
+    uint32_t slots = params_.tilingData->scratchWaveSlots;
+    if (slots != 0U && wave >= slots) {
+        auto* released = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.scratchReleased);
+        uint32_t releasedCount = (wave / slots) * gmmExecutionConfig_.blockJob.totalJobs;
+        WaitUntilGmFlagAtLeast(released + (wave % slots) * INT_CACHELINE, static_cast<int32_t>(releasedCount));
+    }
+    BindWaveScratch(wave, dispatchPosition.globalTokenIndex);
+    const auto dispatchRange = PlanWave(dispatchPosition, WaveWidth(wave));
+    // Match W4A8's peer-balanced order for unquantized Combine. Route metadata
+    // moves with each row so GMM2 still returns every result to its original slot.
+    if (trainingTimer_ != nullptr) trainingTimer_->SetWave(wave);
+    MegaMoeTrainTimerPassiveScope dispatchTimer(
+        trainingTimer_, MegaMoeTrainTimer::AIV_DISPATCH, dispatchRange.begin.expertIdx,
+        dispatchRange.begin.tokenIndexInExpert,
+        dispatchRange.end.globalTokenIndex - dispatchRange.begin.globalTokenIndex);
+    DispatchTokenRange<ActivationType, QuantScaleOutType, GMM1_TILE_M, TopkWeightsPrefetch,
+                       CombineQuantMode == COMBINE_NO_QUANT>(
         tokenDispatchConfig_, commonConfig_, gmmExecutionConfig_.blockJob, syncWorkspaceLayout_, params_,
         g_winRankAddr_, tokenDispatchScratch_, dispatchRange);
+    PullWaveReplicaW1(dispatchRange, wave);
     // 整 WAVE 的数据和 ready flag 发布完成后，再提交 Dispatch 进度。
-    dispatchPosition = plannedDispatchPosition;
+    dispatchPosition = dispatchRange.end;
     return dispatchPosition;
 }
 
@@ -583,7 +1503,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Advance
 template <TemplateMegaMoeA8W8WaveTypeClass>
 __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ProcessGmm1Wave(
     ExpertTokenPosition& gmm1Position, ExpertLoopState& gmm1ExpertState, GMMAddrInfo& gmm1AddrInfo,
-    GmmRuntimeState& runtimeState)
+    GmmRuntimeState& runtimeState, void* persistentBlockMmadContext, uint32_t groupBudget)
 {
     if constexpr (g_coreType == AIV) {
         if (GetSubBlockIdx() == 1U) {
@@ -592,7 +1512,7 @@ __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTyp
     }
 
     uint32_t processedMGroupCount = 0U;
-    while (gmm1Position.expertIdx < moeExpertPerRank_ && processedMGroupCount < mGroupsPerWave_) {
+    while (gmm1Position.expertIdx < moeExpertPerRank_ && processedMGroupCount < groupBudget) {
         if (gmm1Position.tokenIndexInExpert == 0U) {
             if (!gmm1ExpertState.expertCountTableReady) {
                 WaitForMoeExpertTokenCountReady(params_.workspaceInfo.flagSendCntCalToUpdParamsPtr, countWorkspace_,
@@ -612,7 +1532,7 @@ __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTyp
             continue;
         }
 
-        uint32_t remainingMGroupCount = mGroupsPerWave_ - processedMGroupCount;
+        uint32_t remainingMGroupCount = groupBudget - processedMGroupCount;
         uint32_t waveEndTokenIndexInExpert = GetWaveEndRowOffsetInExpert(
             expertRowCount, gmm1Position.tokenIndexInExpert, remainingMGroupCount, GMM1_TILE_M);
         uint32_t waveRowCount = waveEndTokenIndexInExpert - gmm1Position.tokenIndexInExpert;
@@ -633,12 +1553,14 @@ __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTyp
             }
             continue;
         }
+        gmm1AddrInfo.replica = replica_;
+        gmm1AddrInfo.replicaSlot = gmm1Position.expertIdx;
         ProblemShape gmm1WaveProblemShape = gmm1ExpertState.problemShape;
         Get<M_VALUE>(gmm1WaveProblemShape) = waveEndTokenIndexInExpert - gmm1Position.tokenIndexInExpert;
         UpdateMoeExpertGmm1GlobalBuffer<ActivationType, Weight1Type, ActivationType, QuantScaleOutType,
                                         PackedElementTraits<QuantOutType>::ELEMENTS_PER_BYTE, false,
                                         TopkWeightsPrefetch>(
-            gmmExecutionConfig_, syncWorkspaceLayout_, params_.workspaceInfo, moeWeightTensorListAddrs_, epilogueOp_,
+            gmmExecutionConfig_, syncWorkspaceLayout_, params_.workspaceInfo, WeightsForSlot(gmm1Position.expertIdx), epilogueOp_,
             gmm1AddrInfo, gmm1ExpertState, gmm1Position.tokenIndexInExpert, gmm1TilesPerMGroup_);
         /*
          * 只有该 problem 从第 0 行覆盖到专家尾，后续 Wave 才不会再次读取同一份 GMM1 权重。
@@ -646,12 +1568,23 @@ __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTyp
          */
         bool isWholeExpert =
             gmm1Position.tokenIndexInExpert == 0U && static_cast<uint64_t>(waveEndTokenIndexInExpert) == expertRowCount;
+        const bool savedEager = gmm1AddrInfo.eagerPublish;
+        if (static_cast<uint64_t>(waveEndTokenIndexInExpert) >= expertRowCount &&
+            gmm1Position.expertIdx + 1U >= moeExpertPerRank_) {
+            gmm1AddrInfo.eagerPublish = true;
+        }
         uint32_t waveTokenStartIndex =
             static_cast<uint32_t>(gmm1ExpertState.globalTokenStartIndex) + gmm1Position.tokenIndexInExpert;
-        RunGmm1GenericByWeightFormat<QuantOutType, ActivationType, QuantScaleOutType, GMM1_TILE_M, EPILOGUE_TILE_M,
-                                     TopkWeightsPrefetch, GMM1_INTERLEAVED, true>(
-            gmmExecutionConfig_, params_, epilogueOp_, gmm1AddrInfo, gmm1WaveProblemShape, waveTokenStartIndex,
-            runtimeState, gmm1Position.expertIdx, nullptr, isWholeExpert);
+        {
+            MegaMoeTrainTimerPassiveScope timer(g_coreType == AIC ? trainingTimer_ : nullptr,
+                                                MegaMoeTrainTimer::AIC_GMM1, gmm1Position.expertIdx,
+                                                gmm1Position.tokenIndexInExpert, waveRowCount);
+            RunGmm1GenericByWeightFormat<QuantOutType, ActivationType, QuantScaleOutType, GMM1_TILE_M, EPILOGUE_TILE_M,
+                                         TopkWeightsPrefetch, GMM1_INTERLEAVED, true>(
+                gmmExecutionConfig_, params_, epilogueOp_, gmm1AddrInfo, gmm1WaveProblemShape, waveTokenStartIndex,
+                runtimeState, gmm1Position.expertIdx, persistentBlockMmadContext, isWholeExpert);
+        }
+        gmm1AddrInfo.eagerPublish = savedEager;
 
         processedMGroupCount += problemMGroupCount;
         gmm1Position.tokenIndexInExpert = waveEndTokenIndexInExpert;
@@ -665,10 +1598,12 @@ __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTyp
 }
 
 template <TemplateMegaMoeA8W8WaveTypeClass>
+DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ProcessGmm2Wave(
     ExpertTokenPosition& gmm2Position, const ExpertTokenPosition& waveEndPosition, ExpertLoopState& gmm2ExpertState,
     GMMAddrInfo& gmm2AddrInfo, GmmRuntimeState& runtimeState, int32_t& gmm2TileSequence,
-    uint32_t allCoreCombineExpertIndex, ExpertLoopState& allCoreCombineExpertState)
+    uint32_t allCoreCombineExpertIndex, ExpertLoopState& allCoreCombineExpertState,
+    void* persistentBlockMmadContext)
 {
     if constexpr (CombineQuantMode != COMBINE_NO_QUANT && g_coreType == AIV) {
         if (GetSubBlockIdx() == 1U) {
@@ -716,11 +1651,18 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             continue;
         }
 
+        gmm2AddrInfo.replica = replica_;
+        gmm2AddrInfo.replicaSlot = gmm2Position.expertIdx;
         ProblemShape gmm2WaveProblemShape = gmm2ExpertState.problemShape;
         Get<M_VALUE>(gmm2WaveProblemShape) = waveEndTokenIndexInExpert - gmm2Position.tokenIndexInExpert;
         UpdateMoeExpertGmm2GlobalBuffer<Weight1Type, ActivationType, QuantScaleOutType>(
-            gmmExecutionConfig_, syncWorkspaceLayout_, params_.workspaceInfo, moeWeightTensorListAddrs_, gmm2AddrInfo,
+            gmmExecutionConfig_, syncWorkspaceLayout_, params_.workspaceInfo, WeightsForSlot(gmm2Position.expertIdx), gmm2AddrInfo,
             gmm2ExpertState, gmm2Position.tokenIndexInExpert);
+        if (params_.workspaceInfo.combineRowsReady) {
+            const uint64_t group = uint64_t(gmm2Position.globalTokenIndex) / L1_TILE_M_256 + gmm2Position.expertIdx;
+            gmm2AddrInfo.combineRowsReady =
+                reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.combineRowsReady) + group * INT_CACHELINE;
+        }
         if constexpr (CombineQuantMode == COMBINE_NO_QUANT) {
             gmm2AddrInfo.gmmToEpilogueFlag =
                 reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.flagGmmToEpiloguePtr) +
@@ -733,11 +1675,17 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         if constexpr (CombineQuantMode == COMBINE_NO_QUANT) {
             tileSequence = &gmm2TileSequence;
         }
-        RunGmm2ByMode<COMBINE_NO_QUANT, QuantOutType, ActivationType, Weight1Type, QuantScaleOutType, false, false,
-                      GMM1_TILE_M, TopkWeightsPrefetch, false, GMM1_INTERLEAVED, true,
-                      CombineQuantMode == COMBINE_NO_QUANT>(gmmExecutionConfig_, gmm2AddrInfo, gmm2WaveProblemShape,
-                                                            runtimeState, nullptr, isWholeExpert,
-                                                            gmm2Position.tokenIndexInExpert, &params_, tileSequence);
+        {
+            constexpr auto stage = g_coreType == AIC ? MegaMoeTrainTimer::AIC_GMM2 : MegaMoeTrainTimer::AIV_COMBINE;
+            auto* timer = g_coreType == AIC || GetSubBlockIdx() == 1U ? trainingTimer_ : nullptr;
+            MegaMoeTrainTimerPassiveScope gmmTimer(timer, stage, gmm2Position.expertIdx,
+                                                   gmm2Position.tokenIndexInExpert, waveRowCount);
+            RunGmm2ByMode<COMBINE_NO_QUANT, QuantOutType, ActivationType, Weight1Type, QuantScaleOutType, false, false,
+                          GMM1_TILE_M, TopkWeightsPrefetch, false, GMM1_INTERLEAVED, true,
+                          CombineQuantMode == COMBINE_NO_QUANT>(
+                gmmExecutionConfig_, gmm2AddrInfo, gmm2WaveProblemShape, runtimeState, persistentBlockMmadContext,
+                isWholeExpert, gmm2Position.tokenIndexInExpert, &params_, tileSequence);
+        }
 
         gmm2Position.tokenIndexInExpert = waveEndTokenIndexInExpert;
         gmm2Position.globalTokenIndex += waveRowCount;
@@ -826,15 +1774,105 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     if constexpr (CombineQuantMode != COMBINE_NO_QUANT) {
         combineBufferConfig = InitCombineBuffers();
     }
-    PrepareMoeExpertTokenCountTable(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
+    if constexpr (g_coreType == AIV) {
+        if (GetSubBlockIdx() == 1U) {
+            {
+                MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_COUNT_EXCHANGE);
+                PrepareMoeExpertTokenCountTable(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
+            }
+            // The input handshake retires inbox clears on every rank. Service
+            // outgoing replicas even on a source with no local dispatch wave.
+            if constexpr (TopkWeightsPrefetch) {
+                if (replica_.OwnerPush()) {
+                    GM_ADDR windows[MegaMoeBalance::kMaxWorld];
+                    for (uint32_t r = 0; r < worldSize_; ++r)
+                        windows[r] = reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[r]);
+                    const auto& w = moeWeightTensorListAddrs_;
+                    replica_.Push(windows, rankId_, worldSize_, k_, params_.tilingData->hiddenDim / 2,
+                                  w.weight1, w.weightScales1, w.weight2, w.weightScales2,
+                                  tokenDispatchScratch_.copyTmpBaseAddr);
+                }
+            }
+        } else if (shared_) {
+            // AIV1 exchanges counts and starts Dispatch; AIV0 produces Down's MXFP8 input.
+            WaitForAllCoreFlags(SharedFlag(SharedWaveFlag::GateUpDone), GetBlockNum());
+        }
+    }
 
+    if constexpr (g_coreType == AIV && CombineQuantMode == COMBINE_NO_QUANT) {
+        if (GetSubBlockIdx() == 1U && (MegaMoeFlexTrain::kOnly || params_.workspaceInfo.combineRowsReady)) {
+            DispatchAndSendReadyRows();
+            // The input handshake has retired. Do not wait for a
+            // local fold consumer before publishing sender completion.
+            if (ProgressiveFold()) SetSharedFlag(SharedWaveFlag::InputHandshake, blockIdx_, kFoldSenderDone);
+            ExportCompactExpertTokenCounts(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
+            return;
+        }
+    }
+    bool stagedW2 = false;
+    uint32_t nextW2Row = 0;
+    if constexpr (g_coreType == AIV) {
+        if (replica_.desc && GetSubBlockIdx() == 0U
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+            && ForwardReplicaWeightWorkers() == 0U
+#endif
+        ) {
+            const bool stagedUdmaW2 = UsesStagedUdmaReplicaPull();
+            const bool stagedMteW2 = TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT &&
+                                     shared_ && shared_->mxW2.data && !MegaMoeTransport::W8A8StageMask(params_.tilingData->udmaStages) &&
+                                     !replica_.OwnerPush() && params_.workspaceInfo.savedRoutesPtr;
+            stagedW2 = stagedMteW2 || stagedUdmaW2;
+            if (!stagedW2) {
+                PullForwardReplica(1);
+            }
+        }
+    }
+    MegaMoeSharedBF16::ActivationCursor activation{shared_, trainingTimer_, static_cast<uint32_t>(GetBlockIdx() / 2)};
     GMMAddrInfo gmm1AddrInfo{};
+        int32_t ubSequence = 0;
+    if constexpr (g_coreType == AIV) {
+        if (shared_ && GetSubBlockIdx() == 0U) gmm1AddrInfo.sharedActivation = &activation;
+    }
+    if constexpr (!TopkWeightsPrefetch && !GMM1_INTERLEAVED) {
+        if (shared_) {
+            gmm1AddrInfo.gmm1UbTicket =
+                reinterpret_cast<__gm__ int32_t*>(SharedFlag(SharedWaveFlag::RoutedTilePending)) +
+                blockIdx_ * INT_CACHELINE;
+            gmm1AddrInfo.gmm1UbSequence = &ubSequence;
+        }
+    }
     GMMAddrInfo gmm2AddrInfo{};
+    const uint32_t mode = ForwardPipeline();
+    gmm1AddrInfo.forwardPipeline = gmm2AddrInfo.forwardPipeline = mode;
+    // Fresh after the input reset, private to this AIC. The dense replica
+    // planes and their monotonic Ready lines stay live for the whole launch.
+    // Shared Down and the backward kernel never inherit these observations.
+    MegaMoeBalance::ForwardReplicaPrefixes guestPrefixes{};
+    if constexpr (g_coreType == AIC) {
+        if (MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kFlexGuestPrefix)) {
+            gmm1AddrInfo.guestPrefixes = gmm2AddrInfo.guestPrefixes = &guestPrefixes;
+        }
+    }
+    const bool stageInputs = MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kDiagInputs);
+    const bool stageActivation = MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kDiagActivation);
+    const bool stagePublish = MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kDiagPublish);
+    const bool produce = MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kFlexProduce) && !stageActivation;
+    const bool fillShared = MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kFlexShared);
     GMMAddrInfo combineAddrInfo{};
+#ifdef DEEPEP_MEGAMOE_TIMER
+    gmm1AddrInfo.trainingTimer = trainingTimer_;
+    gmm2AddrInfo.trainingTimer = trainingTimer_;
+#endif
     ExpertLoopState gmm1ExpertState = CreateExpertLoopState(commonConfig_);
     ExpertLoopState gmm2ExpertState = CreateExpertLoopState(commonConfig_);
     ExpertLoopState combineExpertState = CreateExpertLoopState(commonConfig_);
     ExpertLoopState allCoreCombineExpertState = CreateExpertLoopState(commonConfig_);
+    if (shared_ && shared_->mxX.data && blockNum_ > 0U) {
+        // Rotate routed GMM1 start block past the extra Shared Gate+Up tiles so early-finishing AICs
+        // absorb the next wave's remainder tiles instead of double-loading blockIdx 0..(rem-1).
+        const uint32_t shTiles = 2U * Ops::Base::CeilDiv(shared_->m, 256U) * Ops::Base::CeilDiv(shared_->f, 256U);
+        startBlockIdx_ = shTiles % blockNum_;
+    }
     int32_t vecSetSyncCom = 0;
     int32_t gmm2TileSequence = 0;
     GmmRuntimeState gmm1RuntimeState{startBlockIdx_, vecSetSyncCom, gmm1PingPongIdx_};
@@ -845,11 +1883,18 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     ExpertTokenPosition gmm2Position{};
     ExpertTokenPosition preparedWaveEndPosition{};
     bool hasPreparedWave = false;
+    uint32_t wave = 0U;
     uint32_t combineBeginExpertIndex = 0U;
     uint32_t allCoreCombineExpertIndex = moeExpertPerRank_;
 
     if constexpr (g_coreType == AIV) {
         if (GetSubBlockIdx() == 0U) {
+            if (gmm1AddrInfo.sharedActivation) {
+                auto* ready = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.flagSendCntCalToUpdParamsPtr) +
+                              countWorkspace_.blockIdx * INT_CACHELINE;
+                while (ReadGmByPassDCache(ready) == 0 && activation.RunTile()) {
+                }
+            }
             WaitForMoeExpertTokenCountReady(params_.workspaceInfo.flagSendCntCalToUpdParamsPtr, countWorkspace_, 0U);
         }
         if constexpr (CombineQuantMode != COMBINE_NO_QUANT) {
@@ -867,19 +1912,225 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         }
     }
 
+    const uint32_t slots = params_.tilingData->scratchWaveSlots;
+    const bool lagGmm2 =
+        params_.workspaceInfo.savedRoutesPtr != nullptr && params_.tilingData->bs >= 512 && (slots == 0 || slots >= 3);
+    using WeightKey = GmmKernel::MxMatmulKey<QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType,
+                                             QuantScaleOutType, false>;
+    using RowKey = GmmKernel::MxMatmulKey<QuantOutType, QuantOutType, bfloat16_t, QuantScaleOutType,
+                                          QuantScaleOutType, false>;
+    using Canonical = WaveMmadSlot<WeightKey>;
+    using RowWeight = WaveMmadSlot<RowKey, true, false>;
+    using RowWeightScale = WaveMmadSlot<RowKey, true, true>;
+    union MmadSlots {
+        Canonical canonical;
+        RowWeight rowWeight;
+        RowWeightScale rowWeightScale;
+    };
+    struct Empty {};
+    using Storage = std::conditional_t<g_coreType == AIC, MmadSlots, Empty>;
+    alignas(Storage) uint8_t storage[sizeof(Storage)];
+    void* persistentMmadPtr = nullptr;
+    const auto startMmad = [&]() __aicore__ {
+        if constexpr (g_coreType == AIC) {
+            const auto& cfg = gmmExecutionConfig_;
+            if (cfg.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ ||
+                cfg.groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ) return;
+            if (!cfg.rowMajorWeight) {
+                auto* ctx = &(new (storage) Canonical)->context;
+                ctx->blockMmad.SetForwardBurst8(ForwardBurst8::Enabled(mode));
+                persistentMmadPtr = ctx;
+            } else if (cfg.rowMajorWeightScale) {
+                auto* ctx = &(new (storage) RowWeightScale)->context;
+                ctx->blockMmad.SetForwardBurst8(ForwardBurst8::Enabled(mode));
+                persistentMmadPtr = ctx;
+#if !defined(DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS)
+            } else {
+                persistentMmadPtr = &(new (storage) RowWeight)->context;
+#endif
+            }
+        }
+    };
+    const auto stopMmad = [&]() __aicore__ {
+        if constexpr (g_coreType == AIC) {
+            if (!persistentMmadPtr) return;
+            if (!gmmExecutionConfig_.rowMajorWeight) {
+                reinterpret_cast<Canonical*>(storage)->~Canonical();
+            } else if (gmmExecutionConfig_.rowMajorWeightScale) {
+                reinterpret_cast<RowWeightScale*>(storage)->~RowWeightScale();
+#if !defined(DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS)
+            } else {
+                reinterpret_cast<RowWeight*>(storage)->~RowWeight();
+#endif
+            }
+            persistentMmadPtr = nullptr;
+        }
+    };
+    startMmad();
+    ForwardFixCarry carry{};
+    if constexpr (g_coreType == AIC) {
+        if (persistentMmadPtr && produce && lagGmm2 && !slots && !stageInputs && !stagePublish &&
+            MegaMoeTransport::PipelineEnabled(mode, MegaMoeTransport::kFlexFixCarry)) {
+            gmm1AddrInfo.fixCarry = gmm2AddrInfo.fixCarry = &carry;
+            // The fused direct row path can reuse this ticket for a guest
+            // stripe. Retire it before a replica wait or FIX slot reuse.
+            carry.allowGuest = params_.tilingData->multiPeerDirect;
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+            carry.timer = trainingTimer_ && trainingTimer_->Enabled() ? trainingTimer_ : nullptr;
+#endif
+        }
+    }
+    uint32_t gmm2StartBlock = startBlockIdx_;
+    ForwardGmm2Queue<ExpertTokenRange> gmm2Queue{ForwardGmm2Depth(mode, slots, lagGmm2)};
+    const auto finishWave = [&](uint32_t computeWave, const ExpertTokenRange& range) __aicore__ {
+        BindWaveScratch(computeWave, range.begin.globalTokenIndex);
+        if (trainingTimer_ != nullptr) trainingTimer_->SetWave(computeWave);
+        if constexpr (g_coreType == AIC) carry.currentWave = computeWave;
+        gmm2AddrInfo.eagerPublish = (range.end.expertIdx >= moeExpertPerRank_);
+        GmmRuntimeState gmm2RuntimeState{lagGmm2 ? gmm2StartBlock : startBlockIdx_, vecSetSyncCom, gmm2PingPongIdx_};
+        ProcessGmm2Wave(gmm2Position, range.end, gmm2ExpertState, gmm2AddrInfo, gmm2RuntimeState, gmm2TileSequence,
+                        allCoreCombineExpertIndex, allCoreCombineExpertState, persistentMmadPtr);
+        UpdateGmmLoopCount(gmmLoopCount_, LoopCountIndex::GMM2, ++gmm2Count);
+        if constexpr (g_coreType == AIV && CombineQuantMode == COMBINE_NO_QUANT) {
+            uint32_t slots = params_.tilingData->scratchWaveSlots;
+            if (slots != 0U && GetSubBlockIdx() == 1U) {
+                // ProcessGmm2Wave waits for every tile assigned to this sender and
+                // drains its remote stores before returning, including tail tiles.
+                auto* released = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.scratchReleased);
+                SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID4>();
+                AscendC::AtomicAdd(released + (computeWave % slots) * INT_CACHELINE, int32_t(1));
+            }
+        }
+        if constexpr (CombineQuantMode != COMBINE_NO_QUANT) {
+            uint32_t combineEndExpertIndex = range.end.expertIdx;
+            ProcessCombineExperts(combineBeginExpertIndex, combineEndExpertIndex, combineExpertState, combineAddrInfo,
+                                  combineBufferConfig, allCoreCombineExpertIndex, allCoreCombineExpertState);
+            combineBeginExpertIndex = combineEndExpertIndex;
+        }
+    };
+
+    if constexpr (g_coreType == AIC) {
+        if (stageInputs) {
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+            MegaMoeTrainTimerFlagScope diag(trainingTimer_, false, 0x8b, 0, blockIdx_, 1);
+#endif
+            WaitForAllCoreFlags(SharedFlag(SharedWaveFlag::RoutedTilePending), blockNum_);
+        }
+    }
+    uint32_t remainingGroups = 0;
+    if (produce) {
+        // Count after the per-worker count table publication. The partition
+        // must match exactly on AIC and AIV0, including partial expert tails.
+        WaitForMoeExpertTokenCountReady(params_.workspaceInfo.flagSendCntCalToUpdParamsPtr, countWorkspace_, 0U);
+        gmm1ExpertState.expertCountTableReady = true;
+        for (uint32_t e = 0; e < moeExpertPerRank_; ++e) {
+            remainingGroups += GetMGroupCountForRows(GetExpertTokenCountFromWorkspace(
+                params_.workspaceInfo.expertRevTokenNumsPtr, countWorkspace_, moeExpertPerRank_, e), GMM1_TILE_M);
+        }
+    }
+    // AIC may reverse two *independent* problems only when every input
+    // of the older GMM2 is visible. Preserve CATLASS swizzle and ownership
+    // by never repartitioning a problem from a local readiness observation.
+    const auto activationReady = [&](const ExpertTokenRange& range) __aicore__ {
+        for (uint32_t e = range.begin.expertIdx; e <= range.end.expertIdx && e < moeExpertPerRank_; ++e) {
+            const uint32_t begin = e == range.begin.expertIdx ? range.begin.tokenIndexInExpert : 0U;
+            const uint32_t end = e == range.end.expertIdx ? range.end.tokenIndexInExpert :
+                GetExpertTokenCountFromWorkspace(params_.workspaceInfo.expertRevTokenNumsPtr, countWorkspace_,
+                                                 moeExpertPerRank_, e);
+            if (begin >= end) continue;
+            auto* flags = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.flagActivationToGmm2Ptr) +
+                          e * syncWorkspaceLayout_.activationFlagSlotCountPerExpert;
+            for (uint32_t r = begin; r < end; r += GMM1_TILE_M) {
+                const uint32_t rows = Min(end - r, GMM1_TILE_M);
+                const int32_t target = int32_t(CeilDiv(rows, EPILOGUE_TILE_M) * gmm1TilesPerMGroup_);
+                if (ReadGmByPassDCache(flags + (r / GMM1_TILE_M) * INT_CACHELINE) != target) return false;
+            }
+            if (guestPrefixes.Get(1U, e) < gmm2TilesPerMGroup_ &&
+                !replica_.AllStripesReady(1, e, gmm2TilesPerMGroup_)) return false;
+        }
+        return true;
+    };
+    bool sharedPublished = false;
     while (waveBeginPosition.expertIdx < moeExpertPerRank_) {
+        bool retiredEarly = false;
+        const uint32_t budget = produce && remainingGroups <= mGroupsPerWave_
+                                    ? (mGroupsPerWave_ + 1U) / 2U : WaveWidth(wave);
+        if constexpr (g_coreType == AIC) {
+            // Disable before the exposed short waves, including on a core
+            // assigned no further work. No ring slots participate in carry.
+            if (gmm1AddrInfo.fixCarry && remainingGroups <= mGroupsPerWave_) {
+                carry.Retire();
+                gmm1AddrInfo.fixCarry = gmm2AddrInfo.fixCarry = nullptr;
+            }
+            if (wave && (produce || (fillShared && !sharedPrefix_))) {
+                const uint32_t e = waveBeginPosition.expertIdx;
+                const uint32_t r = waveBeginPosition.tokenIndexInExpert;
+                const uint32_t end = GetExpertTokenCountFromWorkspace(params_.workspaceInfo.expertRevTokenNumsPtr,
+                                                                      countWorkspace_, moeExpertPerRank_, e);
+                auto* dispatch = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.flagDispatchToGmm1Ptr) +
+                    e * syncWorkspaceLayout_.dispatchFlagSlotCountPerExpert + (r / GMM1_TILE_M) * INT_CACHELINE;
+                const bool gap = end > r && (ReadGmByPassDCache(dispatch) < int32_t(Min(end - r, GMM1_TILE_M)) ||
+                    (!guestPrefixes.Get(0U, e) && !replica_.AllStripesReady(0, e, 1U)));
+                if (gap && produce && wave >= gmm2Queue.depth && activationReady(gmm2Queue.pending)) {
+                    finishWave(wave - gmm2Queue.depth, gmm2Queue.pending);
+                    retiredEarly = true;
+                } else if (gap && fillShared && !sharedPrefix_ && persistentMmadPtr) {
+                    auto* flags = reinterpret_cast<__gm__ int32_t*>(SharedFlag(SharedWaveFlag::ActivationDone));
+                    uint32_t worker = 0;
+                    while (worker < blockNum_ && ReadGmByPassDCache(flags + worker * INT_CACHELINE) == 1) ++worker;
+                    if (worker == blockNum_) {
+                        carry.Retire();
+                        stopMmad();
+                        PipeBarrier<PIPE_ALL>();
+                        RunSharedMxDown(true);
+                        PipeBarrier<PIPE_ALL>();
+                        startMmad();
+                    }
+                }
+            }
+        }
+        if (trainingTimer_ != nullptr) trainingTimer_->SetWave(wave);
+        if constexpr (g_coreType == AIC) carry.currentWave = wave;
         const uint32_t waveStartBlockIndex = startBlockIdx_;
+        BindWaveScratch(wave, waveBeginPosition.globalTokenIndex);
+        gmm1AddrInfo.eagerPublish = (wave == 0U) || (commonConfig_.tokenNum <= 1024U);
         ExpertTokenPosition waveEndPosition =
-            ProcessGmm1Wave(gmm1Position, gmm1ExpertState, gmm1AddrInfo, gmm1RuntimeState);
+            ProcessGmm1Wave(gmm1Position, gmm1ExpertState, gmm1AddrInfo, gmm1RuntimeState, persistentMmadPtr, budget);
+        if (produce) remainingGroups -= Min(remainingGroups, budget);
         if constexpr (g_coreType == AIV) {
-            if (GetSubBlockIdx() == 1U) {
-                waveEndPosition = hasPreparedWave ? preparedWaveEndPosition : DispatchNextWave(dispatchPosition);
+            if (fillShared && !sharedPublished && gmm1AddrInfo.sharedActivation &&
+                uint64_t(activation.next) * 4096U >= uint64_t(shared_->m) * shared_->f) {
+                SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID0>();
+                SetSharedFlag(SharedWaveFlag::ActivationDone, GetBlockIdx() / 2, 1);
+                sharedPublished = true;
+            }
+        }
+        if constexpr (g_coreType == AIV && TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT) {
+            if (stagedW2 && nextW2Row < k_) {
+                // Each GMM1 epilogue has returned its UB scratch. Feed home
+                // activation first, then fetch a few W2 stripes between waves.
+                // Complete the prefix before any wave containing a replica
+                // can enter GMM2. GMM1 only consumes W1, even on replica slots.
+                const bool reachesReplica = waveEndPosition.expertIdx >=
+                    static_cast<uint32_t>(replica_.desc[MegaMoeBalance::kHomeExperts]);
+                constexpr uint32_t rowsPerWave = 4 * 256;
+                const uint32_t limit = reachesReplica || k_ - nextW2Row < rowsPerWave ? k_ : nextW2Row + rowsPerWave;
+                PullForwardReplica(1, nextW2Row, limit);
+                nextW2Row = limit;
+            }
+        }
+        if constexpr (g_coreType == AIV) {
+            // Staged UDMA has already sent AIV1 through DispatchAndSendReadyRows.
+            if (!MegaMoeFlexTrain::kOnly && GetSubBlockIdx() == 1U) {
+                waveEndPosition = hasPreparedWave ? preparedWaveEndPosition : DispatchNextWave(dispatchPosition, wave);
                 if (waveEndPosition.expertIdx < moeExpertPerRank_) {
-                    preparedWaveEndPosition = DispatchNextWave(dispatchPosition);
+                    preparedWaveEndPosition = DispatchNextWave(dispatchPosition, wave + 1U);
                     hasPreparedWave = true;
                 } else {
                     hasPreparedWave = false;
                 }
+                // Dispatch can prepare the next slot. Combine consumes the current one.
+                BindWaveScratch(wave, waveBeginPosition.globalTokenIndex);
                 if constexpr (CombineQuantMode == COMBINE_NO_QUANT) {
                     AdvanceStartBlockIdxForSkippedGmm1(waveBeginPosition, waveEndPosition);
                 }
@@ -888,58 +2139,402 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         UpdateGmmLoopCount(gmmLoopCount_, LoopCountIndex::GMM1, ++gmm1Count);
         const uint32_t gmm1EndBlockIndex = startBlockIdx_;
 
-        GmmRuntimeState gmm2RuntimeState{startBlockIdx_, vecSetSyncCom, gmm2PingPongIdx_};
-        ProcessGmm2Wave(gmm2Position, waveEndPosition, gmm2ExpertState, gmm2AddrInfo, gmm2RuntimeState,
-                        gmm2TileSequence, allCoreCombineExpertIndex, allCoreCombineExpertState);
-        UpdateGmmLoopCount(gmmLoopCount_, LoopCountIndex::GMM2, ++gmm2Count);
-        if constexpr (CombineQuantMode != COMBINE_NO_QUANT) {
-            uint32_t combineEndExpertIndex = waveEndPosition.expertIdx;
-            ProcessCombineExperts(combineBeginExpertIndex, combineEndExpertIndex, combineExpertState, combineAddrInfo,
-                                  combineBufferConfig, allCoreCombineExpertIndex, allCoreCombineExpertState);
-            combineBeginExpertIndex = combineEndExpertIndex;
+        const ExpertTokenRange current{waveBeginPosition, waveEndPosition};
+        if (lagGmm2 && !stageActivation) {
+            gmm2Queue.Advance(wave, current, retiredEarly, finishWave);
+        } else {
+            gmm2Queue.last = current;
+            if (!lagGmm2) finishWave(wave, current);
         }
 
         const bool hasNextWave = waveEndPosition.expertIdx < moeExpertPerRank_;
         const bool fixedRoleResonance =
             startBlockIdx_ == waveStartBlockIndex && gmm1EndBlockIndex != waveStartBlockIndex;
-        if (hasNextWave && fixedRoleResonance) {
+        if (!lagGmm2 && hasNextWave && fixedRoleResonance) {
             startBlockIdx_ = gmm1EndBlockIndex;
         }
 
         waveBeginPosition = waveEndPosition;
+        ++wave;
     }
 
+    if (stageActivation) {
+        if constexpr (g_coreType == AIV) {
+            SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID0>();
+            SetSharedFlag(SharedWaveFlag::RoutedTilePending, blockIdx_, 1);
+        } else {
+            {
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+                MegaMoeTrainTimerFlagScope diag(trainingTimer_, false, 0x8c, 0, blockIdx_, 1);
+#endif
+                WaitForAllCoreFlags(SharedFlag(SharedWaveFlag::RoutedTilePending), blockNum_);
+            }
+            // Dense diagnostic buffers retain the entire activation. Replay
+            // precisely the same six-group wave cuts and GMM2 ownership.
+            uint32_t index = 0;
+            while (gmm2Position.expertIdx < moeExpertPerRank_) {
+                const auto ready = PlanWave(gmm2Position, WaveWidth(index));
+                finishWave(index++, ready);
+            }
+        }
+    } else if (lagGmm2) {
+        gmm2Queue.Drain(wave, finishWave);
+    }
+    if constexpr (g_coreType == AIC) {
+        carry.Retire();
+        if (stagePublish) {
+            SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
+            SetSharedFlag(SharedWaveFlag::RoutedTilePending, blockIdx_, 1);
+        }
+    }
+    if constexpr (g_coreType == AIV) {
+        if (gmm1AddrInfo.sharedActivation && !sharedPublished) {
+            while (activation.RunTile()) {
+            }
+            SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID0>();
+            SetSharedFlag(SharedWaveFlag::ActivationDone, GetBlockIdx() / 2, 1);
+        }
+    }
+    if constexpr (g_coreType == AIV && CombineQuantMode == COMBINE_NO_QUANT) {
+        if (!MegaMoeFlexTrain::kOnly && GetSubBlockIdx() == 0U && wave != 0U &&
+            params_.workspaceInfo.combineRowsReady != nullptr &&
+            !(params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine)) {
+            PipeBarrier<PIPE_ALL>();
+            const uint32_t finalWaveIdx = wave - 1U;
+            const auto buffers = InitWaveCombineBuffers<COMBINE_NO_QUANT, true, 4U>(commonConfig_, waveCombineScratch_);
+            auto* counters = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.combineRowsReady);
+            const auto& lastWaveRange = gmm2Queue.last;
+            ExpertTokenPosition sent = lastWaveRange.begin;
+            if (trainingTimer_) trainingTimer_->SetWave(finalWaveIdx);
+            while (!IsSameExpertTokenPosition(sent, lastWaveRange.end)) {
+                const uint32_t e = sent.expertIdx;
+                const uint32_t rows = GetExpertTokenCountFromWorkspace(params_.workspaceInfo.expertRevTokenNumsPtr,
+                                                                       countWorkspace_, moeExpertPerRank_, e);
+                if (sent.tokenIndexInExpert >= rows) {
+                    ++sent.expertIdx;
+                    sent.tokenIndexInExpert = 0U;
+                    continue;
+                }
+                const auto count = Min(rows - sent.tokenIndexInExpert, uint32_t(L1_TILE_M_256));
+                auto* flag = counters + (sent.globalTokenIndex / L1_TILE_M_256 + e) * INT_CACHELINE;
+                const auto owned = GetRotatedBalancedTokenRange(count, aivCoreIdx_, blockAivNum_, sent.globalTokenIndex);
+                if (owned.count) {
+                    WaitUntilGmFlagAtLeast(flag, gmm2TilesPerMGroup_);
+                    MegaMoeTrainTimerPassiveScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_COMBINE, e,
+                                                        sent.tokenIndexInExpert + owned.start, owned.count);
+                    const uint64_t physical = slots ? uint64_t(finalWaveIdx % slots) * mGroupsPerWave_ * GMM1_TILE_M +
+                                                          sent.globalTokenIndex - lastWaveRange.begin.globalTokenIndex
+                                                    : sent.globalTokenIndex;
+                    uint32_t seq = 0U;
+                    for (uint32_t done = 0U; done < owned.count;) {
+                        const auto n = Min(owned.count - done, uint32_t(WAVE_COMBINE_META_INFO_TOKEN_CAPACITY));
+                        const uint32_t first = owned.start + done;
+                        PreloadWaveCombineMetaInfo(params_, waveCombineScratch_, sent.globalTokenIndex + first, n, 0U);
+                        auto* data = params_.workspaceInfo.gmm2MmadResPtr + physical * k_ * sizeof(bfloat16_t);
+                        CombineWaveTokenRange<COMBINE_NO_QUANT>(commonConfig_, buffers, waveCombineScratch_, params_,
+                                                                data, first, n, 0U, seq);
+                        done += n;
+                    }
+                    DrainCombineRowBuffers(seq, buffers.rowBufferCount);
+                }
+                sent.tokenIndexInExpert += count;
+                sent.globalTokenIndex += count;
+                if (sent.tokenIndexInExpert == rows) {
+                    ++sent.expertIdx;
+                    sent.tokenIndexInExpert = 0U;
+                }
+            }
+            PipeBarrier<PIPE_ALL>();
+        }
+    }
+    if (trainingTimer_ != nullptr) trainingTimer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
     if constexpr (!TopkWeightsPrefetch) {
-        EndSync<GMM1_INTERLEAVED>(vecSetSyncCom, gmm1PingPongIdx_);
+        if (!gmm1AddrInfo.gmm1UbTicket) EndSync<GMM1_INTERLEAVED>(vecSetSyncCom, gmm1PingPongIdx_);
     }
     gmm1PingPongIdx_ = 0;
     ExportCompactExpertTokenCounts(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
+    stopMmad();
+}
+
+// Shared and routed MMAD reuse L1 and FIX events. A gap invocation may
+// only run after disposing of the routed context at a problem boundary.
+template <TemplateMegaMoeA8W8WaveTypeClass>
+DEEPEP_MEGAMOE_FLEX_STAGE
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::RunSharedMxDown(bool gap)
+{
+    const auto& s = *shared_;
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+    MegaMoeTrainTimerFlagScope downTimer(trainingTimer_, true, 0x86, 0, GetBlockIdx(), gap ? 1U : 2U);
+#endif
+    auto project = [&](auto layout) __aicore__ {
+        using Layout = decltype(layout);
+        MegaMoeTrainW8A8::KernelGemmFor<Layout> gemm(*sharedResource_);
+        const auto down = MegaMoeTrainW8A8::MakeReceivedParams<Layout>(
+            reinterpret_cast<GM_ADDR>(s.mxActivation.data), reinterpret_cast<GM_ADDR>(s.mxW2.data),
+            reinterpret_cast<GM_ADDR>(s.mxActivation.scale), reinterpret_cast<GM_ADDR>(s.mxW2.scale),
+            reinterpret_cast<GM_ADDR>(s.output), s.m, s.h, s.f, 0U);
+        const uint32_t nTiles = CeilDiv(s.h, 256U);
+        const uint32_t groups = CeilDiv(s.m, 256U);
+        const uint32_t workers = GetBlockNum();
+        const uint32_t workersPerGroup = groups && workers % groups == 0 ? workers / groups : 0;
+        const bool grouped = replica_.desc && workersPerGroup && nTiles && nTiles % workersPerGroup == 0;
+        const uint32_t columns = grouped ? nTiles / workersPerGroup : 0U;
+        const uint32_t first = grouped ? (GetBlockIdx() / workersPerGroup) * nTiles +
+                                             (GetBlockIdx() % workersPerGroup) * columns
+                                       : GetBlockIdx();
+        const uint32_t step = grouped ? 1U : workers;
+        const uint32_t limit = grouped ? first + columns : groups * nTiles;
+        const uint32_t end = gap ? first + MegaMoeTransport::SharedDownGapSpan(first, limit, step) : limit;
+        bool hasPending = false;
+        uint32_t pendingGrp = 0U;
+        uint32_t fixSlot = 0U;
+        auto retirePending = [&]() __aicore__ {
+            if (!hasPending) return;
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
+            AscendC::AtomicAdd(tokenUnpermuteConfig_.sharedDownReady + pendingGrp * INT_CACHELINE, 1);
+            hasPending = false;
+        };
+        for (uint32_t job = first + sharedPrefix_; job < end; job += step) {
+            const uint32_t group = job / nTiles;
+            const uint32_t next = job + step;
+            gemm.Run(down, job, group, job % nTiles, 0xffffffffU, false, false, true);
+            if (next < end) gemm.PrefetchNext(down, next, next / nTiles, next % nTiles, false, true, true);
+            retirePending();
+            fixSlot ^= 1U;
+            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
+            pendingGrp = group;
+            hasPending = true;
+        }
+        retirePending();
+        if (gap) sharedPrefix_ = end - first;
+    };
+    if (s.rowMajorForward) project(MegaMoeTrainW8A8::Row{});
+    else project(MegaMoeTrainW8A8::Col{});
 }
 
 template <TemplateMegaMoeA8W8WaveTypeClass>
 __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ProcessGmmPipeline()
 {
+#if !defined(DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS)
     if (sharedExpertNum_ > 0) {
         exceptionDump_.UpdateStage(MegaMoeImpl::Stage::SHARED_EXPERT_GMM1);
         ProcessSharedExpertGmm1();
     }
+#endif
 
     // 等待所有 rank 完成本轮输入准备，再读取远端 dispatch 数据。
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::CROSS_RANK_SYNC_INPUT);
-    CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
+    if (shared_) {
+        if constexpr (g_coreType == AIC) {
+            MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIC_SHARED_GATE_UP);
+            MegaMoeSharedBF16::Projections(*shared_, *sharedResource_);
+            SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
+            SetSharedFlag(SharedWaveFlag::GateUpDone, GetBlockIdx(), 1);
+        } else if (MegaMoeTransport::UseForwardRouteSplit(ForwardPipeline(), worldSize_, blockAivNum_,
+                                                           UseDecodeRailRouting(params_.tilingData))) {
+            // AIV0 is free until GateUpDone. Split only the expert dimension:
+            // one writer still scans every batch of a given expert in order.
+            // Each physical worker has the original block's full route UB,
+            // including its ring and count capacity for moeExpertPerRank_.
+            GatherAndSendExpertCompactRoutes(aivJob_, commonConfig_, params_, g_winRankAddr_, sendMaskConfig_,
+                                             sendMaskScratch_, trainingTimer_);
+            PipeBarrier<PIPE_ALL>();
+            MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_INPUT_CROSS_RANK_SYNC);
+            // Join all senders before any worker signals a peer. The full-AIV
+            // handshake advances each physical epoch exactly once and joins
+            // again before AIV1 loads the count table with its epoch check.
+            SyncAll<true>();
+            CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
+        } else if (GetSubBlockIdx() == 1U) {
+            const AivJobContext routeJob{blockIdx_, blockNum_};
+            GatherAndSendExpertCompactRoutes(routeJob, commonConfig_, params_, g_winRankAddr_, sendMaskConfig_,
+                                             sendMaskScratch_, trainingTimer_);
+            PipeBarrier<PIPE_ALL>();
+            MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_INPUT_CROSS_RANK_SYNC);
+            CrossRankSyncInWorldSize<true>(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, routeJob,
+                                           GetBlockIdx() - GetSubBlockIdx(),
+                                           SharedFlag(SharedWaveFlag::InputHandshake));
+        }
+    } else {
+        MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_INPUT_CROSS_RANK_SYNC);
+        CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
+    }
 
     // Dispatch、GMM1、SwiGLU、GMM2 与 Combine 使用同一 wave 边界滚动推进。
     ProcessMoeExpertStages();
 
     if constexpr (g_coreType == AIV) {
         PipeBarrier<PIPE_ALL>();
+        if (ProgressiveFold() && GetSubBlockIdx() == 0U) FoldReadyTokens(false);
         SyncAll<true>();
     }
 
+#if !defined(DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS)
     if (sharedExpertNum_ > 0) {
         exceptionDump_.UpdateStage(MegaMoeImpl::Stage::SHARED_EXPERT_GMM2);
         ProcessSharedExpertGmm2();
     }
+#endif
+    if (shared_) {
+        if constexpr (g_coreType == AIC) {
+            WaitForAllCoreFlags(SharedFlag(SharedWaveFlag::ActivationDone), GetBlockNum());
+            MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIC_SHARED_DOWN);
+            const auto& s = *shared_;
+            if (MegaMoeFlexTrain::kOnly || s.mxW2.data) {
+                RunSharedMxDown(false);
+            } else {
+                MegaMoeSharedBF16::Matmul<MegaMoeSharedBF16::Row, MegaMoeSharedBF16::Col, false, true>(
+                    *sharedResource_, s.activation, s.w2, s.output, s.m, s.h, s.f, tokenUnpermuteConfig_.sharedDownReady);
+            }
+        }
+    }
+}
+
+// Every AIV owns four adjacent tokens from each shared 256-row group.
+// An AIV0 can fold a group once every route receipt and all Shared
+// Down tiles are visible. Never wait on a missing receipt. The
+// original full-rank handshake remains the fallback for late/empty routes.
+template <TemplateMegaMoeA8W8WaveTypeClass>
+DEEPEP_MEGAMOE_FLEX_STAGE
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::FoldReadyTokens(bool final)
+{
+    const bool cutoff = !final && MegaMoeTransport::PipelineEnabled(
+        params_.tilingData->udmaStages, MegaMoeTransport::kFlexFoldCutoff);
+    auto* receipts = reinterpret_cast<__gm__ int32_t*>(FoldSignals());
+    auto* sent = reinterpret_cast<__gm__ int32_t*>(SharedFlag(SharedWaveFlag::InputHandshake)) +
+                 blockIdx_ * INT_CACHELINE;
+    const uint32_t tokens = commonConfig_.tokenNum, routes = commonConfig_.topK;
+    const uint32_t first = aivCoreIdx_ * 4U;
+    if (first >= tokens) return;
+    const uint32_t groups = 1U + (tokens - first - 1U) / 256U;
+    const uint32_t all = 0xffffffffU >> (32U - groups);
+    const int32_t columns = commonConfig_.tokenHiddenDim / 256U;
+    do {
+        for (uint32_t g = 0; g < groups; ++g) {
+            if (foldedGroups_ & (1U << g)) continue;
+            const uint32_t begin = g * 256U + first;
+            const uint32_t rows = tokens - begin < 4U ? tokens - begin : 4U;
+            if (!final) {
+                if (ReadGmByPassDCache(tokenUnpermuteConfig_.sharedDownReady + g * INT_CACHELINE) < columns) continue;
+                uint32_t r = 0;
+                while (r < rows * routes && ReadGmByPassDCache(receipts + begin * routes + r) == foldEpoch_) ++r;
+                if (r != rows * routes) continue;
+                // Sender completion is a scheduling hint only. Stop before
+                // committing another ready group, leaving its bit clear for
+                // the mandatory post-handshake fold. A stale read is safe.
+                if (cutoff && ReadGmByPassDCache(sent) >= kFoldSenderDone) return;
+                DataSyncBarrier<MemDsbT::ALL>();
+            }
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+            MegaMoeTrainTimerFlagScope reduce(trainingTimer_, true, 0x87, g, aivCoreIdx_, final ? 2U : 1U);
+#endif
+            // The final sweep did not probe shared Down. Keep its first wait.
+            UnpermuteW8A8Packed(tokenUnpermuteConfig_, commonConfig_, params_, begin, rows, true,
+                                final ? -1 : static_cast<int32_t>(g));
+            foldedGroups_ |= 1U << g;
+        }
+        // All activation producers have finished on this worker; peer AIV1
+        // independently reaches phase 3, even with no local experts.
+    } while (!final && foldedGroups_ != all && ReadGmByPassDCache(sent) < kFoldSenderDone);
+}
+
+// Borrow only the inactive route scratch before input publication. The reset
+// tensor has already been zeroed and is live until ResetSyncStatus.
+template <typename QuantOutType>
+__aicore__ inline bool TryQuantizePacketBatch(const AivJobContext& job, const MoeStageCommonConfig& common,
+                                              const Params& params, const QuantProcessConfig& config,
+                                              SharedMXPair sharedX, uint32_t resetOffset)
+{
+    if (params.tilingData->bf16RouteWeight || params.tilingData->bf16Dispatch ||
+        params.inputScaleGmAddr || !sharedX.data || !sharedX.scale) return false;
+    constexpr uint32_t batch = 4U;
+    const uint32_t h = common.tokenHiddenDim;
+    const uint32_t scales = h / 32U;
+    const uint32_t probBytes = common.topK * 4U;
+    const uint32_t scalePitch = config.quantScaleAlignBytes;
+    const uint32_t wire = config.quantTokenScaleAlignBytes;
+    // Only full vector rows with complete 32-byte probability blocks. All
+    // other layouts retain QuantizeLocalTokens, including its masked tails.
+    if (!h || h % 256U || scales > 256U || !probBytes || probBytes > 128U || probBytes % 32U ||
+        config.quantTokenAlignBytes != h || config.quantScaleNumAlignPerToken != scales ||
+        scalePitch != ((scales + 31U) / 32U) * 32U || wire != h + scalePitch + probBytes) return false;
+    constexpr uint32_t tempBytes = 2048U;
+    const uint32_t span = 2U * batch * (tempBytes + wire + h * 2U);
+    const uint32_t base = span <= resetOffset ? 0U : resetOffset + DISPATCH_RESET_BATCH * 4U;
+    if (base > kPackedUbBytes || span > kPackedUbBytes - base) return false;
+    const WorkRange range = TilingByJobContext(common.tokenNum, job.jobIndex, job.totalJobs, 1U);
+    if (!range.count) return true;
+    const uint32_t outBase = base + 2U * batch * tempBytes;
+    const uint32_t inBase = outBase + 2U * batch * wire;
+    LocalTensor<int16_t> clean(TPosition::VECCALC, base, (inBase - base) / 2U);
+    Duplicate<int16_t>(clean, 0, static_cast<int32_t>((inBase - base) / 2U));
+    SyncFuncStatic<HardEvent::V_MTE2, SYNC_EVENT_ID2>();
+    GlobalTensor<bfloat16_t> x;
+    GlobalTensor<float> probs;
+    GlobalTensor<uint8_t> packets, data, scale;
+    x.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.aGmAddr));
+    probs.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params.probsGmAddr));
+    packets.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(params.peermemInfo.quantTokenScalePtr));
+    data.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(sharedX.data));
+    scale.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(sharedX.scale));
+
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID2);
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
+    auto issue = [&](uint32_t first, uint32_t slot) __aicore__ {
+        const uint32_t n = range.count - first < batch ? range.count - first : batch;
+        const uint64_t row = uint64_t(range.start) + first;
+        const auto ev = slot ? EVENT_ID1 : EVENT_ID0;
+        LocalTensor<bfloat16_t> input(TPosition::VECCALC, inBase + slot * batch * h * 2U, batch * h);
+        WaitFlag<HardEvent::V_MTE2>(ev);
+        DataCopy(input, x[row * h], n * h);
+        // MTE2 owns the suffix only after all three preceding stores retired.
+        LocalTensor<uint8_t> out(TPosition::VECCALC, outBase + slot * batch * wire, batch * wire);
+        auto suffix = out[h + scalePitch].template ReinterpretCast<float>();
+        WaitFlag<HardEvent::MTE3_MTE2>(slot ? EVENT_ID3 : EVENT_ID2);
+        DataCopyPad(suffix, probs[row * common.topK],
+                    DataCopyExtParams{uint16_t(n), probBytes, 0U, (wire - probBytes) / 32U, 0U},
+                    DataCopyPadExtParams<float>{false, 0U, 0U, 0U});
+        SetFlag<HardEvent::MTE2_V>(ev);
+    };
+    issue(0U, 0U);
+    uint32_t slot = 0U;
+    for (uint32_t first = 0; first < range.count; first += batch, slot ^= 1U) {
+        if (first + batch < range.count) issue(first + batch, slot ^ 1U);
+        const auto inEvent = slot ? EVENT_ID1 : EVENT_ID0;
+        const auto outEvent = slot ? EVENT_ID3 : EVENT_ID2;
+        const uint16_t n = uint16_t(range.count - first < batch ? range.count - first : batch);
+        const uint64_t row = uint64_t(range.start) + first;
+        LocalTensor<bfloat16_t> input(TPosition::VECCALC, inBase + slot * batch * h * 2U, batch * h);
+        LocalTensor<uint8_t> out(TPosition::VECCALC, outBase + slot * batch * wire, batch * wire);
+        WaitFlag<HardEvent::MTE2_V>(inEvent);
+        for (uint32_t i = 0; i < n; ++i) {
+            LocalTensor<uint16_t> temp(TPosition::VECCALC, base + (slot * batch + i) * tempBytes, tempBytes / 2U);
+            Mxfp8::ComputeFp8Token<bfloat16_t, QuantOutType>(
+                reinterpret_cast<__ubuf__ bfloat16_t*>(input[i * h].GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint16_t*>(temp.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint16_t*>(out[i * wire + h].GetPhyAddr()),
+                reinterpret_cast<__ubuf__ uint16_t*>(temp[scalePitch].GetPhyAddr()),
+                reinterpret_cast<__ubuf__ int8_t*>(out[i * wire].GetPhyAddr()), h, scales);
+        }
+        SetFlag<HardEvent::V_MTE2>(inEvent);
+        SetFlag<HardEvent::V_MTE3>(outEvent);
+        WaitFlag<HardEvent::V_MTE3>(outEvent);
+        DataCopyPad(packets[row * wire], out, DataCopyExtParams{1U, n * wire, 0U, 0U, 0U});
+        DataCopyPad(data[row * h], out, DataCopyExtParams{n, h, (wire - h) / 32U, 0U, 0U});
+        // The UB stride skips from the end of the padded scale vector. GM
+        // deliberately remains dense even when the scale payload is unaligned.
+        DataCopyPad(scale[row * scales], out[h],
+                    DataCopyExtParams{n, scales, (wire - scalePitch) / 32U, 0U, 0U});
+        SetFlag<HardEvent::MTE3_MTE2>(outEvent);
+    }
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID2);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
+    SyncFuncStatic<HardEvent::MTE3_S, EVENT_ID0>();
+    return true;
 }
 
 template <TemplateMegaMoeA8W8WaveTypeClass>
@@ -948,16 +2543,69 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     // 保存入口时的溢出模式，并初始化输入准备阶段使用的 UB。
     int64_t oriOverflowMode = GetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>();
     SetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>(0);
-    SendAndQuantBuffInit();
+    const uint32_t resetOffset = SendAndQuantBuffInit();
 
     // 阶段 1：AIV 完成本卡输入量化、路由 mask 推送和 flag 清零。
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::INPUT_PREPARE);
-    QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, TopkWeightsPrefetch>(
-        aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_);
-    GatherAndSendExpertCompactRoutes(aivJob_, commonConfig_, params_, g_winRankAddr_, sendMaskConfig_,
-                                     sendMaskScratch_);
+    const SharedMXPair sharedX = shared_ && shared_->useRoutedQuantizedInput ? shared_->mxX : SharedMXPair{};
+    bool batched = false;
+    if constexpr (g_coreType == AIV && TopkWeightsPrefetch && QuantMode != E2M1_QUANT &&
+                  Std::IsSame<TopkWeightsType, float>::value && sizeof(ActivationType) == 1) {
+        batched = TryQuantizePacketBatch<QuantOutType>(aivJob_, commonConfig_, params_, quantProcessConfig_,
+                                                       sharedX, resetOffset);
+    }
+    if (!batched && TopkWeightsPrefetch && params_.tilingData->bf16RouteWeight) {
+        QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, bfloat16_t, TopkWeightsPrefetch>(
+            aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX);
+    } else if (!batched) {
+        QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, TopkWeightsPrefetch>(
+            aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX);
+    }
+    if (!MegaMoeFlexTrain::kOnly && !shared_) {
+        GatherAndSendExpertCompactRoutes(aivJob_, commonConfig_, params_, g_winRankAddr_, sendMaskConfig_,
+                                         sendMaskScratch_, trainingTimer_);
+    } else if constexpr (g_coreType == AIV) {
+        if (GetSubBlockIdx() == 0U) {
+            for (uint32_t g = GetBlockIdx() / 2; g < CeilDiv(shared_->m, tokenUnpermuteConfig_.sharedDownRows); g += GetBlockNum()) {
+                WriteGmByPassDCache(tokenUnpermuteConfig_.sharedDownReady + g * INT_CACHELINE, 0);
+            }
+            for (uint32_t i = 0; i < uint32_t(SharedWaveFlag::Count); ++i) {
+                SetSharedFlag(static_cast<SharedWaveFlag>(i), GetBlockIdx() / 2, 0);
+            }
+        }
+    }
+    if constexpr (g_coreType == AIV && TopkWeightsPrefetch) {
+        if (GetSubBlockIdx() == 1U) {
+            replica_.ResetReady(GetBlockIdx() / 2);
+        }
+        if (params_.workspaceInfo.combineRowsReady) {
+            auto* ready = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.combineRowsReady);
+            const uint32_t groups = CeilDiv(params_.tilingData->maxOutputSize, 256U) + moeExpertPerRank_;
+            for (uint32_t group = GetBlockIdx(); group < groups; group += GetBlockNum() * 2U)
+                WriteGmByPassDCache(ready + group * INT_CACHELINE, int32_t{0});
+        }
+        DataSyncBarrier<MemDsbT::ALL>();
+        if (GetSubBlockIdx() == 1 && replica_.OwnerPush())
+            replica_.ResetInbox(reinterpret_cast<GM_ADDR>(mc2Context_->epHcclBuffer_[rankId_]), k_,
+                                params_.tilingData->hiddenDim / 2);
+    }
     ResetSyncStatus<TopkWeightsPrefetch>(aivJob_, params_, resetBatchElementCount_, resetTensor_);
-    if (sharedExpertNum_ > 0) {
+    if constexpr (g_coreType == AIV) {
+        if (ProgressiveFold()) {
+            // Capture before InputHandshake increments all physical counters.
+            // Clear the trailer on every invocation (including after backward),
+            // then retire all clears before the input cross-rank handshake.
+            auto* epoch = reinterpret_cast<__gm__ int32_t*>(params_.peermemInfo.rankSyncInWorldPtr +
+                              RANK_SYNC_COUNTER_OFFSET_BYTES + uint64_t(aivCoreIdx_) * RANK_SYNC_COUNTER_SLOT_BYTES);
+            foldEpoch_ = int32_t((uint32_t(ReadGmByPassDCache(epoch)) & 0x3fffffffU) + 1U);
+            foldedGroups_ = 0;
+            ResetWorkspaceRegion<1>(aivJob_, FoldSignals(), commonConfig_.tokenNum * commonConfig_.topK,
+                                    resetBatchElementCount_, resetTensor_);
+            SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID4>();
+            DataSyncBarrier<MemDsbT::ALL>();
+        }
+    }
+    if (!MegaMoeFlexTrain::kOnly && sharedExpertNum_ > 0) {
         // 可选：为共享专家拆分连续布局的输入数据与 scale。
         PrepareSharedExpertInput<ActivationType, QuantScaleOutType, 1U>(
             aivJob_, commonConfig_, params_, quantProcessConfig_, sharedExpertPrepareScratch_);
@@ -973,11 +2621,36 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     // 阶段 3：等待所有 rank 的 Combine 发送完成，再执行本卡 Unpermute。
     if constexpr (g_coreType == AIV) {
         exceptionDump_.UpdateStage(MegaMoeImpl::Stage::CROSS_RANK_SYNC_OUTPUT);
-        CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
+        {
+            MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_FINAL_CROSS_RANK_WAIT);
+            CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
+        }
         exceptionDump_.UpdateStage(MegaMoeImpl::Stage::UNPERMUTE);
-        UnpermuteBufferConfig unpermuteBufferConfig = InitTokenUnpermuteBuffers();
-        UnpermuteTokens<CombineQuantMode, TopkWeightsType, TopkWeightsPrefetch, GMM1_TILE_M>(
-            tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig);
+        {
+            MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_UNPERMUTE);
+            const bool packed = TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT &&
+                                replica_.desc && (!MegaMoeTransport::W8A8StageMask(params_.tilingData->udmaStages) || UsesStagedUdmaReplicaPull()) &&
+                                shared_ && shared_->mxW2.data &&
+                                commonConfig_.sharedExpertNum == 0 && commonConfig_.topK == kPackedForwardRoutes &&
+                                commonConfig_.tokenHiddenDim == 2 * kPackedForwardCols &&
+                                tokenUnpermuteConfig_.sharedOutput &&
+                                tokenUnpermuteConfig_.sharedDownReady;
+            if (FinalPacked()) {
+                // CrossRankSyncInWorldSize has joined all 64 AIVs after the
+                // rank handshake. Down tiles become visible after FIX_S.
+                const bool early = MegaMoeTransport::PipelineEnabled(
+                    params_.tilingData->udmaStages, MegaMoeTransport::kFlexSharedEarly);
+                UnpermuteFinalPacked(tokenUnpermuteConfig_, commonConfig_, params_, aivCoreIdx_, early);
+            } else if (ProgressiveFold()) {
+                FoldReadyTokens(true);
+            } else if (packed) {
+                UnpermuteW8A8Packed(tokenUnpermuteConfig_, commonConfig_, params_);
+            } else {
+                UnpermuteBufferConfig unpermuteBufferConfig = InitTokenUnpermuteBuffers();
+                UnpermuteTokens<CombineQuantMode, TopkWeightsType, TopkWeightsPrefetch, GMM1_TILE_M>(
+                    tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig);
+            }
+        }
     }
     // 恢复入口时保存的溢出模式。
     SetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>(oriOverflowMode);

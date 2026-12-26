@@ -26,26 +26,30 @@ struct MegaMoeTrainTimerSchema {
     }
 };
 
-class MegaMoeTrainTimerDevice : public BasicAscendTimerDevice<MegaMoeTrainTimerSchema> {
-    using Base = BasicAscendTimerDevice<MegaMoeTrainTimerSchema>;
+using MegaMoeTrainTimerStorage = BasicAscendTimerDevice<
+    MegaMoeTrainTimerSchema, MegaMoeTrainTimer::kFirstFlexBalTiming, MegaMoeTrainTimer::kFlexBalTimings>;
+
+class MegaMoeTrainTimerDevice : public MegaMoeTrainTimerStorage {
+    using Base = MegaMoeTrainTimerStorage;
 
 public:
     __aicore__ inline void Init(GM_ADDR address)
     {
         int cores = 0, capacity = 0;
-        bool withWaves = false;
+        bool withWaves = false, withFlexBal = false;
 #ifdef DEEPEP_MEGAMOE_TIMER
         if (address != nullptr) {
             AscendC::GlobalTensor<int64_t> header;
             header.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(address));
             cores = static_cast<int>(header.GetValue(2));
             capacity = static_cast<int>(header.GetValue(3));
+            withFlexBal = header.GetValue(6) == MegaMoeTrainTimer::DYNAMIC_TYPE_COUNT;
             const auto version = header.GetValue(1);
             withWaves =
                 version == MegaMoeTrainTimer::kForwardWaveVersion || version == MegaMoeTrainTimer::kBackwardWaveVersion;
         }
 #endif
-        BasicAscendTimerDevice::Init(address, cores, capacity, withWaves);
+        Base::Init(address, cores, capacity, withWaves, withFlexBal);
     }
 
     __aicore__ inline void SetSlice(int expert, uint32_t rowStart, uint32_t rows)
@@ -57,6 +61,7 @@ public:
     __aicore__ inline bool BeginStageWait(MegaMoeTrainTimer::DynamicTimingType type)
     {
         if (!Enabled()) return false;
+#ifndef DEEPEP_MEGAMOE_TIMER_DETAIL
         if (type == MegaMoeTrainTimer::AIC_GMM1_UB_WAIT || type == MegaMoeTrainTimer::AIC_GMM2_UB_WAIT ||
             type == MegaMoeTrainTimer::AIC_BW_DHP_UB_WAIT || type == MegaMoeTrainTimer::AIC_BW_DX_UB_WAIT) {
             return false;
@@ -66,20 +71,17 @@ public:
         if (!shared && key != 0 && lastWaitExpert_[type] == key) return false;
         if (!Base::BeginWait(type)) return false;
         if (!shared && key != 0) lastWaitExpert_[type] = key;
+#else
+        if (!Base::BeginWait(type)) return false;
+#endif
         return true;
     }
 
     __aicore__ inline void EndStageWait(MegaMoeTrainTimer::DynamicTimingType type)
     {
-        // CrossCoreWaitFlag queues a V-pipe dependency. Retire that pipe
-        // to Scalar before recording completion with GetSystemCycle().
-        if constexpr (g_coreType == AscendC::AIV) {
-            if (type == MegaMoeTrainTimer::AIV_SWIGLU_WAIT || type == MegaMoeTrainTimer::AIV_COMBINE_WAIT ||
-                type == MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD_WAIT || type == MegaMoeTrainTimer::AIV_BW_COMBINE_WAIT) {
-                AscendC::SetFlag<AscendC::HardEvent::V_S>(0);
-                AscendC::WaitFlag<AscendC::HardEvent::V_S>(0);
-            }
-        }
+        // Scalar observation of the original wait. V-pipe dependencies
+        // retire at the next natural consumer, not at an injected V_S.
+        (void)type;
         Base::EndWait();
     }
 
@@ -108,35 +110,81 @@ public:
                                                  uint32_t n, uint32_t rows, uint32_t cols, uint32_t depth,
                                                  uint32_t tileM = 128, uint32_t tileN = 256, uint32_t flags = 0,
                                                  int source = -1)
-        : Base(Prepare(timer, expert, rows, cols, depth, tileM, tileN, flags, source), type, m, n, rows, tileN),
-          timer_(timer),
-          type_(type)
+        : Base(Prepare(timer, expert, rows, cols, depth, tileM, tileN, flags, source), type, m, n, rows, tileN)
     {
     }
-    __aicore__ inline ~MegaMoeTrainTimerTileScope()
-    {
-        if constexpr (g_coreType == AscendC::AIV) {
-            if (timer_ != nullptr && timer_->Enabled() &&
-                (type_ == MegaMoeTrainTimer::AIV_DISPATCH || type_ == MegaMoeTrainTimer::AIV_COMBINE ||
-                 type_ == MegaMoeTrainTimer::AIV_BW_DISPATCH || type_ == MegaMoeTrainTimer::AIV_BW_COMBINE)) {
-                AscendC::PipeBarrier<PIPE_ALL>();
-            }
-        }
-        if constexpr (g_coreType == AscendC::AIC) {
-            if (timer_ != nullptr && timer_->Enabled()) {
-                // Match W4A8's tile-ready boundary: retire this tile's Fixpipe
-                // output before ending its interval. Only a capture does this.
-                AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
-                AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
-            }
-        }
-    }
-
-private:
-    MegaMoeTrainTimerDevice* timer_;
-    MegaMoeTrainTimer::DynamicTimingType type_;
 };
 using MegaMoeTrainTimerSpanScope = BasicAscendTimerSpanScope<MegaMoeTrainTimerDevice>;
+
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+class MegaMoeTrainTimerRestoreTask {
+    MegaMoeTrainTimerDevice* timer_;
+    MegaMoeTrainTimerDevice::MetadataContext before_;
+public:
+    __aicore__ inline explicit MegaMoeTrainTimerRestoreTask(MegaMoeTrainTimerDevice* timer)
+        : timer_(timer != nullptr && timer->Enabled() ? timer : nullptr)
+    {
+        if (timer_) before_ = timer_->SaveMetadataContext();
+    }
+    __aicore__ inline ~MegaMoeTrainTimerRestoreTask()
+    {
+        if (timer_) timer_->RestoreMetadataContext(before_);
+    }
+};
+// Per-tile wait coordinates, without changing the enclosing recorded interval.
+class MegaMoeTrainTimerWaitTask {
+    MegaMoeTrainTimerDevice* timer_;
+    MegaMoeTrainTimerDevice::MetadataContext before_;
+public:
+    __aicore__ inline MegaMoeTrainTimerWaitTask(MegaMoeTrainTimerDevice* timer, uint32_t m,
+                                               uint32_t n, uint32_t rows, uint32_t cols,
+                                               uint32_t depth, uint32_t flagSlot)
+        : timer_(timer != nullptr && timer->Enabled() ? timer : nullptr)
+    {
+        if (!timer_) return;
+        before_ = timer_->SaveMetadataContext();
+        timer_->SetScopedTask(before_.expert, before_.slice + m, rows, n, cols, depth, flagSlot);
+    }
+    __aicore__ inline ~MegaMoeTrainTimerWaitTask()
+    {
+        if (timer_) timer_->RestoreMetadataContext(before_);
+    }
+};
+
+// The tuple (rank, invocation, section, expert, producer_worker, value)
+// identifies the actual caller-owned pipeline flag, including shared planes.
+class MegaMoeTrainTimerFlagScope {
+    MegaMoeTrainTimerDevice* timer_;
+    MegaMoeTrainTimerDevice::MetadataContext before_;
+    MegaMoeTrainTimer::DynamicTimingType type_;
+    int index_ = -1;
+public:
+    __aicore__ inline MegaMoeTrainTimerFlagScope(MegaMoeTrainTimerDevice* timer, bool publish,
+                                                uint32_t section, uint32_t expert, uint32_t worker,
+                                                uint32_t value, bool preserveTile = false)
+        : timer_(timer != nullptr && timer->Enabled() ? timer : nullptr),
+          type_(g_coreType == AscendC::AIC ? (publish ? MegaMoeTrainTimer::AIC_PIPELINE_PUBLISH :
+                                                      MegaMoeTrainTimer::AIC_PIPELINE_WAIT) :
+                                            (publish ? MegaMoeTrainTimer::AIV_PIPELINE_PUBLISH :
+                                                       MegaMoeTrainTimer::AIV_PIPELINE_WAIT))
+    {
+        if (!timer_) return;
+        before_ = timer_->SaveMetadataContext();
+        const uint32_t flags = section | (worker << 8) | (value << 16);
+        timer_->SetScopedTask(preserveTile ? before_.expert : int(expert),
+                             preserveTile ? before_.row : 0, preserveTile ? before_.rows : 1,
+                             preserveTile ? before_.nStart : uint32_t(-1),
+                             preserveTile ? before_.nCount : 0, preserveTile ? before_.kCount : 0, flags);
+        index_ = timer_->BeginPassiveInterval(type_, uint32_t(-1), 256);
+    }
+    __aicore__ inline ~MegaMoeTrainTimerFlagScope()
+    {
+        if (!timer_) return;
+        timer_->EndPassiveInterval(type_, index_);
+        timer_->RestoreMetadataContext(before_);
+    }
+};
+#endif
 
 // Record GM pipeline issue intervals. SwiGLU's input wait ends at MTE2 completion.
 class MegaMoeTrainTimerPassiveScope {
@@ -196,8 +244,15 @@ private:
 class MegaMoeTrainTimerFixedScope {
 public:
     __aicore__ inline MegaMoeTrainTimerFixedScope(MegaMoeTrainTimerDevice* timer, MegaMoeTrainTimer::FixedTiming type)
-        : timer_(g_coreType == AscendC::AIV ? timer : nullptr), type_(type)
+        : timer_(timer), type_(type)
     {
+        const bool cubeStage =
+            type == MegaMoeTrainTimer::AIC_SHARED_GATE_UP || type == MegaMoeTrainTimer::AIC_SHARED_DOWN ||
+            type == MegaMoeTrainTimer::AIC_BW_SHARED_INPUTS || type == MegaMoeTrainTimer::AIC_BW_SHARED_GRADS ||
+            (type >= MegaMoeTrainTimer::AIC_BW_SHARED_DW2 && type <= MegaMoeTrainTimer::AIC_BW_SHARED_DX_UP);
+        if ((g_coreType == AscendC::AIC) != cubeStage) {
+            timer_ = nullptr;
+        }
         if (timer_ != nullptr) {
             timer_->Start(type_);
         }
