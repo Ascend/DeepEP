@@ -62,39 +62,50 @@ class A8W4MatmulPipeline {
 
     struct Cube : Mmad {
         __aicore__ inline Cube(Resource& resource) : Mmad(resource, 0, false) {}
-        __aicore__ inline void Begin()
+        __aicore__ inline void Begin(uint32_t asymMode = 0U, bool /*highUb*/ = false, bool layoutAlreadySet = false,
+                                     bool bEmptyAlreadySent = false)
         {
-            this->Activate();
-            for (uint16_t i = 0; i < A8W4BDeepResources::BStages; ++i) {
-                AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(A8W4BDeepResources::BEmpty + i);
+            this->Activate(layoutAlreadySet, asymMode);
+            if (!bEmptyAlreadySent) {
+                // Under IsAiv1TileSlot (kIdx < 4 always AIV0), all 4 initial BEmpty credits
+                // unconditionally belong to AIV0.
+                for (uint32_t i = 0U; i < A8W4BDeepResources::BStages; ++i) {
+                    AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(A8W4BDeepResources::BEmpty + static_cast<uint16_t>(i));
+                }
             }
         }
-        __aicore__ inline void End(bool outputDrained)
+        __aicore__ inline void End(bool outputDrained, bool keepLayoutTransform = false)
         {
             // Finish GM stores before the base restores the MM layout and the next slice reuses L0C.
             if (!outputDrained) {
                 AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
                 AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
             }
-            this->Deactivate();
+            this->Deactivate(keepLayoutTransform);
         }
     };
     struct Vector {
         typename Prologue::Params params;
         Prologue op;
+        uint32_t asymMode_ = 0U;
         __aicore__ inline Vector(Resource& resource)
             : params{L1{}, tla::MakeLayout<W, LayoutB>(uint32_t{}, uint32_t{}), false, resource}, op(params, false)
         {
         }
-        __aicore__ inline void Begin()
+        __aicore__ inline void Begin(uint32_t asymMode = 0U, bool highUb = false, bool /*layoutAlreadySet*/ = false,
+                                     bool /*bEmptyAlreadySent*/ = false)
         {
-            op.Activate();
+            asymMode_ = asymMode;
+            op.Activate(asymMode, highUb);
         }
-        __aicore__ inline void End(bool /*outputDrained*/)
+        __aicore__ inline void End(bool /*outputDrained*/, bool /*keepLayoutTransform*/ = false)
         {
-            // Consume the final free-buffer tokens before another slice reuses the flags/L1.
-            for (uint16_t i = 0; i < A8W4BDeepResources::BStages; ++i) {
-                AscendC::CrossCoreWaitFlag<4, PIPE_MTE3>(A8W4BDeepResources::BEmpty + i);
+            // Under IsAiv1TileSlot (kIdx < 4 always AIV0), all 4 final unconsumed BEmpty credits
+            // belong exclusively to AIV0; AIV1 has zero BEmpty credits to drain.
+            if (AscendC::GetSubBlockIdx() == 0U) {
+                for (uint32_t i = 0U; i < A8W4BDeepResources::BStages; ++i) {
+                    AscendC::CrossCoreWaitFlag<4, PIPE_MTE3>(A8W4BDeepResources::BEmpty + static_cast<uint16_t>(i));
+                }
             }
             op.Deactivate();
         }
@@ -110,6 +121,8 @@ class A8W4MatmulPipeline {
     } addr_;
     GM_ADDR output_ = nullptr;
     bool active_ = false;
+    uint32_t asymMode_ = 0U;
+    bool bypassWeightL2_ = false;
     RowIO rowIO_{};
 
     template <class Element, class Layout>
@@ -127,6 +140,16 @@ public:
     __aicore__ inline void SetRowIO(const RowIO& rowIO)
     {
         rowIO_ = rowIO;
+    }
+
+    __aicore__ inline RowIO& MutableRowIO()
+    {
+        return rowIO_;
+    }
+
+    __aicore__ inline void SetBypassWeightL2(bool bypass)
+    {
+        bypassWeightL2_ = bypass;
     }
 
     // Construct fixed buffer views once, without touching shared hardware events.
@@ -167,52 +190,132 @@ public:
         }
     }
 
-    __aicore__ inline void Begin()
+    __aicore__ inline void Begin(uint32_t asymMode = 0U, bool highUb = false, bool layoutAlreadySet = false,
+                                 bool bEmptyAlreadySent = false)
     {
         if constexpr (g_coreType == AscendC::AIV) {
-            if (AscendC::GetSubBlockIdx() != 0) {
+            if (asymMode == 0U && AscendC::GetSubBlockIdx() != 0) {
                 return;
             }
         }
         if (!active_) {
-            block_.Begin();
+            asymMode_ = asymMode;
+            block_.Begin(asymMode, highUb, layoutAlreadySet, bEmptyAlreadySent);
             active_ = true;
         }
     }
 
     // Preserve the old slice boundary: GMM2/other stages may reuse the same
     // event IDs and L1/L0/UB storage while this C++ object remains alive.
-    __aicore__ inline void End(bool outputDrained = false)
+    __aicore__ inline void End(bool outputDrained = false, bool keepLayoutTransform = false)
     {
         if (active_) {
-            block_.End(outputDrained);
+            block_.End(outputDrained, keepLayoutTransform);
             active_ = false;
+        }
+    }
+
+    __aicore__ inline void SetAsymMode(uint32_t asymMode, uint32_t nextAsymMode = 0U)
+    {
+        asymMode_ = asymMode;
+        if constexpr (g_coreType == AscendC::AIC) {
+            block_.SetAsymMode(asymMode, nextAsymMode);
+        }
+    }
+
+    __aicore__ inline void SkipSlots(uint32_t count)
+    {
+        if constexpr (g_coreType == AscendC::AIV) {
+            if (active_) block_.op.SkipSlots(count);
+        }
+    }
+
+    __aicore__ inline void SkipProjectionSlots(uint32_t rows, uint32_t cols)
+    {
+        if constexpr (g_coreType == AscendC::AIV) {
+            if (!active_) return;
+            const auto kPlan = UrmaMegaMoeImpl::GmmKernel::MakeA8W4KPlan(rows, cols, config_.m < 256U);
+            const uint32_t kGmLoop = (config_.k + kPlan.kb - 1U) / kPlan.kb;
+            block_.op.SkipSlots(kGmLoop);
+        }
+    }
+
+    __aicore__ inline void PausePrologueUb()
+    {
+        if constexpr (g_coreType == AscendC::AIV) {
+            if (active_) block_.op.PauseUb();
+        }
+    }
+
+    __aicore__ inline void ResumePrologueUb()
+    {
+        if constexpr (g_coreType == AscendC::AIV) {
+            if (active_) block_.op.ResumeUb();
+        }
+    }
+
+    __aicore__ inline void SwitchPrologueUb(bool highUb)
+    {
+        if constexpr (g_coreType == AscendC::AIV) {
+            if (active_ && AscendC::GetSubBlockIdx() == 1U) block_.op.SwitchUbMode(highUb);
+        }
+    }
+
+    __aicore__ inline void PauseForLowL1()
+    {
+        if constexpr (g_coreType == AscendC::AIC) {
+            if (active_) block_.PauseForLowL1();
+        }
+    }
+
+    __aicore__ inline void ResumeFromLowL1()
+    {
+        if constexpr (g_coreType == AscendC::AIC) {
+            if (active_) block_.ResumeFromLowL1();
         }
     }
 
 protected:
     __aicore__ inline void ComputeProjection(uint32_t m, uint32_t weightN, uint32_t rows, uint32_t cols,
-                                             uint32_t outputN)
+                                             uint32_t outputN, uint64_t aCacheTag = UINT64_MAX,
+                                             uint32_t nextWeightN = UINT32_MAX)
     {
+        if constexpr (Policy::ENABLE_UNIT_FLAG && !RowIO::kScatterOutput && !Policy::ENABLE_L1_RESIDENT &&
+                      (!RowIO::kGatherInput || RowIO::kMayOutputToUb)) {
+            if (block_.CanUseFastSmallM(rows, cols, config_.k, config_.m < 256U)) {
+                block_.ComputeFastSmallM(addr_.aGlobal, addr_.aScaleGlobal, addr_.bScaleGlobal, output_, config_.m,
+                                         config_.n, config_.k, m, weightN, outputN, rows, cols, rowIO_, aCacheTag,
+                                         nextWeightN);
+                return;
+            }
+        }
         auto a = Tensor<A>(addr_.aGlobal, tla::MakeLayout<A, LayoutA>(config_.m, config_.k), BypassInputL2);
         auto sa = Tensor<SA>(addr_.aScaleGlobal,
                              tla::MakeMxScaleLayout<SA, LayoutScaleA, false>(config_.m, config_.scaleK), BypassInputL2);
-        auto sb =
-            Tensor<SB>(addr_.bScaleGlobal, tla::MakeMxScaleLayout<SB, LayoutScaleB, true>(config_.scaleK, config_.n));
+        // Never disable L2 on ScaleB: strided Dn2Nz loads amplify HBM traffic 4x under bypass.
+        auto sb = Tensor<SB>(addr_.bScaleGlobal,
+                             tla::MakeMxScaleLayout<SB, LayoutScaleB, true>(config_.scaleK, config_.n), false);
         auto c = Tensor<Out>(output_, tla::MakeLayout<Out, LayoutC>(config_.m, config_.n));
         auto tileA = tla::GetTile(a, tla::MakeCoord(m, 0), tla::MakeShape(rows, config_.k));
         auto tileSA = tla::GetTile(sa, tla::MakeCoord(m, 0), tla::MakeShape(rows, config_.scaleK));
         auto tileSB = tla::GetTile(sb, tla::MakeCoord(0, weightN), tla::MakeShape(config_.scaleK, cols));
+        const bool hasNextSb = (nextWeightN != UINT32_MAX);
+        auto tileSBNext = tla::GetTile(sb, tla::MakeCoord(0, hasNextSb ? nextWeightN : weightN),
+                                       tla::MakeShape(config_.scaleK, cols));
         auto tileC = tla::GetTile(c, tla::MakeCoord(m, outputN), tla::MakeShape(rows, cols));
         block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB, config_.m < 256U,
-               Catlass::EmptyClass{}, rowIO_, m, outputN);
+               Catlass::EmptyClass{}, rowIO_, m, outputN, asymMode_, aCacheTag, hasNextSb, tileSBNext);
     }
 
-    __aicore__ inline void DequantizeWeight(uint32_t weightN, uint32_t rows, uint32_t cols)
+    template <class MidKSubmit = typename Prologue::NoMidKHook, class MidKComplete = typename Prologue::NoMidKHook>
+    __aicore__ inline void DequantizeWeight(uint32_t weightN, uint32_t rows, uint32_t cols,
+                                            MidKSubmit&& midKSubmit = typename Prologue::NoMidKHook{},
+                                            MidKComplete&& midKComplete = typename Prologue::NoMidKHook{})
     {
-        auto b = Tensor<W>(addr_.bGlobal, block_.params.layoutPrologueB);
+        auto b = Tensor<W>(addr_.bGlobal, block_.params.layoutPrologueB, bypassWeightL2_);
         auto tileB = tla::GetTile(b, tla::MakeCoord(0, weightN), tla::MakeShape(config_.k, cols));
-        block_.op(tileB, Catlass::GemmCoord{rows, cols, config_.k}, block_.params, config_.m < 256U);
+        block_.op(tileB, Catlass::GemmCoord{rows, cols, config_.k}, block_.params, config_.m < 256U, asymMode_,
+                  midKSubmit, midKComplete);
     }
 };
 
@@ -232,6 +335,7 @@ public:
     __aicore__ inline CatlassGmm1() = default;
     using Pipeline::Begin;
     using Pipeline::End;
+    using Pipeline::SetBypassWeightL2;
     using Pipeline::SetRowIO;
 
     template <class ProblemConfig>
@@ -276,6 +380,7 @@ public:
     __aicore__ inline CatlassGmm2() = default;
     using Pipeline::Begin;
     using Pipeline::End;
+    using Pipeline::SetBypassWeightL2;
     using Pipeline::SetRowIO;
     __aicore__ inline CatlassGmm2(const Config& config, const GMMAddrInfo& addr)
         : Pipeline(config, addr, addr.gmm2OutGlobal)

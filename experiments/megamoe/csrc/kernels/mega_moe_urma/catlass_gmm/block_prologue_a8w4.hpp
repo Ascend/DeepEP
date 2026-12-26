@@ -53,45 +53,50 @@ public:
                   "Single-AIV weight output exceeds its UB stage");
     static_assert(L1B_STAGES == Buffers::BStages, "AIC/AIV0 B stages must match");
 
+    struct NoMidKHook {
+        CATLASS_DEVICE void operator()() const {}
+    };
+
     CATLASS_DEVICE
-    MegaMoeBlockPrologueA8W4(const Params& params, bool activate = true)
+    MegaMoeBlockPrologueA8W4(const Params& params, bool activate = true) : resource_(&params.resource)
     {
-        // Persistent GMM1 contexts also exist on AIV1, which owns no prologue resources.
-        if (AscendC::GetSubBlockIdx() != 0) {
-            return;
-        }
         for (uint32_t i = 0; i < L1B_STAGES; i++) {
-            // Assign L1/L0A/L0B space for each stages
-            l1BTensorList[i] =
-                params.resource.l1Buf.template GetBufferByByte<ElementOut>(Buffers::BBase + i * Buffers::BBytes);
+            // Assign Half-L1 bank-interleaved L1B slots: LOW (0, 2) <-> HIGH (1, 3).
+            l1BTensorList[i] = params.resource.l1Buf.template GetBufferByByte<ElementOut>(Buffers::BSlotOffsets[i]);
         }
-        // Four16KiB FP4 inputs and three32KiB FP8 outputs use independent
-        // cursors/credits. The output banks interleave256B vectors, total160KiB.
-        for (uint32_t i = 0; i < UB_INPUT_STAGES; ++i) {
-            ubCastInTensor[i] = params.resource.ubBuf.template GetBufferByByte<ElementIn>(i * UB_INPUT_BYTES);
-            ubInputEventList[i] = i;
-        }
-        for (uint32_t i = 0; i < UB_OUTPUT_STAGES; ++i) {
-            ubCastOutTensor[i] =
-                params.resource.ubBuf.template GetBufferByByte<ElementOut>(UB_INPUT_STAGES * UB_INPUT_BYTES + i * 256U);
-            ubOutputEventList[i] = i;
-        }
+        // Defer UB tensor/event init to Activate() when activate == false to avoid duplicate
+        // 10x LocalTensor construction on every AIV0/AIV1 entry into RunCubeAndPrologue.
         if (activate) {
-            Activate();
+            Activate(0U, false);
         }
     }
 
     CATLASS_DEVICE
-    void Activate()
+    void Activate(uint32_t asymMode = 0U, bool highUb = false)
     {
-        if (active_ || AscendC::GetSubBlockIdx() != 0) {
+        const bool dualAiv = (asymMode != 0U);
+        if (active_ || (!dualAiv && AscendC::GetSubBlockIdx() != 0)) {
             return;
         }
+        gSlot_ = 0U;
+        asymMode_ = asymMode;
+        highUb_ = highUb;
         l1BListId = ubInputListId = ubOutputListId = 0;
-        for (uint32_t i = 0; i < UB_INPUT_STAGES; ++i)
+        const uint32_t ubBase = highUb ? (128U * 1024U) : 0U;
+        ubInputStages_ = highUb ? 3U : UB_INPUT_STAGES;
+        ubOutputStages_ = highUb ? 2U : UB_OUTPUT_STAGES;
+        const int32_t evBase = highUb ? 4 : 0;
+        for (uint32_t i = 0; i < ubInputStages_; ++i) {
+            ubCastInTensor[i] = resource_->ubBuf.template GetBufferByByte<ElementIn>(ubBase + i * UB_INPUT_BYTES);
+            ubInputEventList[i] = evBase + static_cast<int32_t>(i);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ubInputEventList[i]);
-        for (uint32_t i = 0; i < UB_OUTPUT_STAGES; ++i)
+        }
+        const uint32_t outBase = ubBase + ubInputStages_ * UB_INPUT_BYTES;
+        for (uint32_t i = 0; i < ubOutputStages_; ++i) {
+            ubCastOutTensor[i] = resource_->ubBuf.template GetBufferByByte<ElementOut>(outBase + i * UB_OUTPUT_BYTES);
+            ubOutputEventList[i] = evBase + static_cast<int32_t>(i);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ubOutputEventList[i]);
+        }
         active_ = true;
     }
 
@@ -101,11 +106,70 @@ public:
         if (!active_) {
             return;
         }
-        for (uint32_t i = 0; i < UB_INPUT_STAGES; ++i)
+        for (uint32_t i = 0; i < ubInputStages_; ++i)
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ubInputEventList[i]);
-        for (uint32_t i = 0; i < UB_OUTPUT_STAGES; ++i)
+        for (uint32_t i = 0; i < ubOutputStages_; ++i)
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ubOutputEventList[i]);
         active_ = false;
+    }
+
+    // Temporarily release high-UB [128..240 KiB) input/output events between waves so Comm AIV1
+    // can safely stage URMA Combine WQEs in CooperativeUb without resetting gSlot_ or L1B state.
+    CATLASS_DEVICE
+    void PauseUb()
+    {
+        if (!active_) return;
+        for (uint32_t i = 0; i < ubInputStages_; ++i)
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ubInputEventList[i]);
+        for (uint32_t i = 0; i < ubOutputStages_; ++i)
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ubOutputEventList[i]);
+    }
+
+    CATLASS_DEVICE
+    void ResumeUb()
+    {
+        if (!active_) return;
+        for (uint32_t i = 0; i < ubInputStages_; ++i) AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ubInputEventList[i]);
+        for (uint32_t i = 0; i < ubOutputStages_; ++i)
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ubOutputEventList[i]);
+    }
+
+    // Switch AIV1 between High-UB [128..240 KiB) (3+2 stages, events 4..6/4..5, preserving Low UB
+    // [0..128 KiB) for FIX mailbox / UbRoutedActivation / Low-UB Combine) and Full-UB [0..240 KiB)
+    // (5+5 stages, events 0..4, matching AIV0 & Pure-GMM peak throughput during intermediate GMM2).
+    // Preserves gSlot_, l1BListId, and all L1B cross-core state with zero PipeBarrier<PIPE_ALL>.
+    CATLASS_DEVICE
+    void SwitchUbMode(bool highUb)
+    {
+        if (!active_ || highUb_ == highUb) return;
+        for (uint32_t i = 0; i < ubInputStages_; ++i)
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ubInputEventList[i]);
+        for (uint32_t i = 0; i < ubOutputStages_; ++i)
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ubOutputEventList[i]);
+        // Order PIPE_S (e.g. Low-UB Combine spansUb / scalar writes) strictly after all prior
+        // PIPE_V (RegComputeNz) and PIPE_MTE3 (CopyUb2L1) UB reads complete.
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(0);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+        ubInputListId = 0U;
+        ubOutputListId = 0U;
+        highUb_ = highUb;
+        const uint32_t ubBase = highUb ? (128U * 1024U) : 0U;
+        ubInputStages_ = highUb ? 3U : UB_INPUT_STAGES;
+        ubOutputStages_ = highUb ? 2U : UB_OUTPUT_STAGES;
+        const int32_t evBase = highUb ? 4 : 0;
+        for (uint32_t i = 0; i < ubInputStages_; ++i) {
+            ubCastInTensor[i] = resource_->ubBuf.template GetBufferByByte<ElementIn>(ubBase + i * UB_INPUT_BYTES);
+            ubInputEventList[i] = evBase + static_cast<int32_t>(i);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ubInputEventList[i]);
+        }
+        const uint32_t outBase = ubBase + ubInputStages_ * UB_INPUT_BYTES;
+        for (uint32_t i = 0; i < ubOutputStages_; ++i) {
+            ubCastOutTensor[i] = resource_->ubBuf.template GetBufferByByte<ElementOut>(outBase + i * UB_OUTPUT_BYTES);
+            ubOutputEventList[i] = evBase + static_cast<int32_t>(i);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ubOutputEventList[i]);
+        }
     }
 
     CATLASS_DEVICE
@@ -114,9 +178,23 @@ public:
         Deactivate();
     }
 
-    template <class TensorBIn, class ActualBlockShape>
+    CATLASS_DEVICE
+    uint32_t GlobalSlot() const
+    {
+        return gSlot_;
+    }
+
+    CATLASS_DEVICE
+    void SkipSlots(uint32_t count)
+    {
+        gSlot_ += count;
+        l1BListId = gSlot_ & (L1B_STAGES - 1U);
+    }
+
+    template <class TensorBIn, class ActualBlockShape, class MidKSubmit = NoMidKHook, class MidKComplete = NoMidKHook>
     CATLASS_DEVICE void operator()(const TensorBIn& bGlobal, const ActualBlockShape& actualBlockShape,
-                                   const Params& params, bool allowDynamicB = false)
+                                   const Params& params, bool allowDynamicB = false, uint32_t asymMode = 0U,
+                                   MidKSubmit&& midKSubmit = NoMidKHook{}, MidKComplete&& midKComplete = NoMidKHook{})
     {
         uint32_t kSize = tla::get<0>(params.layoutPrologueB.originShape());
         const auto kPlan =
@@ -125,27 +203,287 @@ public:
         const uint32_t halfK = kL1Size / 2U;
         const uint32_t kGmLoop = CeilDiv(kSize, kL1Size);
 
-        // AIV1 runs dispatch/epilogue concurrently and must never enter this pipeline.
-        if (AscendC::GetSubBlockIdx() != 0) {
+        const uint32_t sub = AscendC::GetSubBlockIdx();
+        const bool isAiv1 = (sub == 1U);
+        constexpr bool kHasMidK = !std::is_same_v<std::decay_t<MidKSubmit>, NoMidKHook>;
+        if (asymMode == 0U && isAiv1) {
+            // Advance gSlot_ so Comm AIV1 joining asymmetric mode at step >= commJoinStep stays
+            // bit-exact with AIC and AIV0 L1B ring indices.
+            gSlot_ += kGmLoop;
+            l1BListId = gSlot_ & (L1B_STAGES - 1U);
             return;
         }
-        for (uint32_t kLoopIdx = 0; kLoopIdx < kGmLoop; ++kLoopIdx) {
-            uint32_t actualK = Min(kL1Size, kSize - kLoopIdx * kL1Size);
-            auto layout = tla::MakeLayout<ElementOut, LayoutOut>(kL1Size, actualBlockShape.n());
-            auto tensorL1B = tla::MakeTensor(l1BTensorList[l1BListId], layout, Arch::PositionL1{});
-            for (uint32_t offset = 0; offset < actualK; offset += halfK) {
-                const uint32_t count = Min(halfK, actualK - offset);
-                auto gmTile = GetTile(bGlobal, tla::MakeCoord(kLoopIdx * kL1Size + offset, 0),
-                                      tla::MakeShape(count, actualBlockShape.n()));
-                auto l1Tile =
-                    GetTile(tensorL1B, tla::MakeCoord(offset, 0), tla::MakeShape(count, actualBlockShape.n()));
-                ProcessL1Nz(l1Tile, gmTile, offset == 0U);
-                ubInputListId = (ubInputListId + 1U) % UB_INPUT_STAGES;
-                ubOutputListId = (ubOutputListId + 1U) % UB_OUTPUT_STAGES;
+        const uint32_t nCols = actualBlockShape.n();
+        const bool canFast = kGmLoop > 0U && kL1Size == 2U * halfK && (kSize % kL1Size == 0U) && (halfK % 32U == 0U) &&
+                             (nCols % 16U == 0U) && (ubInputStages_ >= 3U);
+        if (asymMode == 0U && canFast) {
+            // Dedicated zero-branch Single-AIV0 fast path (PF_DEPTH=2 MTE2 lookahead + hoisted DMA/VF params):
+            // matches peak 1:0 baseline with zero asym/hook branching in the inner half-chunk loop.
+            gSlot_ += kGmLoop;
+            constexpr uint32_t PF_DEPTH = 2U;
+            const uint32_t totalHalfChunks = kGmLoop * 2U;
+            auto gm0 = GetTile(bGlobal, tla::MakeCoord(0, 0), tla::MakeShape(halfK, nCols));
+            auto gm1 = GetTile(bGlobal, tla::MakeCoord(halfK, 0), tla::MakeShape(halfK, nCols));
+            auto layoutCastIn0 = tla::MakeLayout<ElementOut, layout::Weight4BitnZ>(halfK, nCols);
+            auto layoutL1 = tla::MakeLayout<ElementOut, LayoutOut>(kL1Size, nCols);
+
+            AscendC::DataCopyExtParams repeatParams{};
+            repeatParams.blockCount = tla::get<0, 1>(gm0.shape());
+            repeatParams.blockLen = tla::get<0, 1>(layoutCastIn0.stride()) >> 1;
+            repeatParams.srcStride = (tla::get<0, 1>(gm0.stride()) - tla::get<0, 1>(layoutCastIn0.stride())) >> 1;
+            repeatParams.dstStride = 0U;
+            AscendC::DataCopyPadExtParams<ElementIn> padParams{};
+
+            int64_t curSrcOff = static_cast<int64_t>(gm0.layout()(gm0.coord()));
+            const int64_t chunkSrcStep = static_cast<int64_t>(gm1.layout()(gm1.coord())) - curSrcOff;
+            const auto bData = bGlobal.data();
+
+            const uint32_t l1HalfOff = static_cast<uint32_t>(layoutL1(tla::MakeCoord(halfK, 0)));
+            const uint32_t chunkOutElems = halfK * nCols;
+            AscendC::DataCopyParams mte3Params(1U, chunkOutElems / 32U, 0U, 0U);
+
+            VfParamsNz vfParams{};
+            vfParams.loopKNum = tla::get<0, 1>(layoutCastIn0.shape());
+            vfParams.nRealSizeAlign = tla::get<1, 1>(layoutCastIn0.shape()) * AscendC::BLOCK_CUBE;
+            vfParams.innerDstStride = AscendC::GetVecLen();
+            vfParams.innerLoopNum = (vfParams.nRealSizeAlign * tla::get<0, 0>(layoutCastIn0.shape())) /
+                                    static_cast<uint64_t>(AscendC::GetVecLen());
+            vfParams.loopKDstStride = vfParams.innerLoopNum * vfParams.innerDstStride;
+
+            uint32_t pfInSlot = ubInputListId;
+            for (uint32_t p = 0U; p < PF_DEPTH && p < totalHalfChunks; ++p) {
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ubInputEventList[pfInSlot]);
+                AscendC::DataCopyPad(ubCastInTensor[pfInSlot], bData[curSrcOff], repeatParams, padParams);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ubInputEventList[pfInSlot]);
+                curSrcOff += chunkSrcStep;
+                pfInSlot = (pfInSlot + 1U == ubInputStages_) ? 0U : (pfInSlot + 1U);
             }
-            // Publish only after both halves are stored in the same L1 B slot.
-            AscendC::CrossCoreSetFlag<SYNC_MODE, PIPE_MTE3>(AIV_SYNC_AIC_FLAG + l1BListId);
-            l1BListId = (l1BListId + 1) % L1B_STAGES;
+
+            for (uint32_t c = 0U; c < totalHalfChunks; ++c) {
+                if (c + PF_DEPTH < totalHalfChunks) {
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ubInputEventList[pfInSlot]);
+                    AscendC::DataCopyPad(ubCastInTensor[pfInSlot], bData[curSrcOff], repeatParams, padParams);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ubInputEventList[pfInSlot]);
+                    curSrcOff += chunkSrcStep;
+                    pfInSlot = (pfInSlot + 1U == ubInputStages_) ? 0U : (pfInSlot + 1U);
+                }
+
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ubInputEventList[ubInputListId]);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ubOutputEventList[ubOutputListId]);
+
+                vfParams.weightInUbAddr = (__ubuf__ ElementIn*)ubCastInTensor[ubInputListId].GetPhyAddr();
+                vfParams.weightOutUbAddr = (__ubuf__ ElementOut*)ubCastOutTensor[ubOutputListId].GetPhyAddr();
+                RegComputeNz<int, int>(vfParams);
+
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ubOutputEventList[ubOutputListId]);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ubInputEventList[ubInputListId]);
+
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ubOutputEventList[ubOutputListId]);
+                const uint32_t subChunk = c & 1U;
+                if (subChunk == 0U) {
+                    AscendC::CrossCoreWaitFlag<SYNC_MODE, PIPE_MTE3>(AIC_SYNC_AIV_FLAG + l1BListId);
+                }
+                AscendC::DataCopy(l1BTensorList[l1BListId][subChunk ? l1HalfOff : 0U], ubCastOutTensor[ubOutputListId],
+                                  mte3Params);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ubOutputEventList[ubOutputListId]);
+
+                ubInputListId = (ubInputListId + 1U == ubInputStages_) ? 0U : (ubInputListId + 1U);
+                ubOutputListId = (ubOutputListId + 1U == ubOutputStages_) ? 0U : (ubOutputListId + 1U);
+                if (subChunk == 1U) {
+                    AscendC::CrossCoreSetFlag<SYNC_MODE, PIPE_MTE3>(AIV_SYNC_AIC_FLAG + l1BListId);
+                    l1BListId = (l1BListId + 1U == L1B_STAGES) ? 0U : (l1BListId + 1U);
+                }
+            }
+            return;
+        }
+        if (canFast) {
+            // Tile-phase-aligned Asymmetric AIV0:AIV1 (asymMode > 0) fast path: PF_DEPTH=2 MTE2
+            // lookahead + hoisted DMA/VF params + head-window UbRoutedActivation overlap.
+            const uint32_t gSlotBase = gSlot_;
+            gSlot_ += kGmLoop;
+            l1BListId = gSlot_ & (L1B_STAGES - 1U);
+
+            auto nextOwnedK = [&](uint32_t k) __aicore__ -> uint32_t {
+                while (k < kGmLoop && UrmaMegaMoeImpl::GmmKernel::IsAiv1TileSlot(k, kGmLoop, asymMode) != isAiv1) {
+                    ++k;
+                }
+                return k;
+            };
+
+            uint32_t cK = nextOwnedK(0U);
+            if (cK >= kGmLoop) {
+                if constexpr (kHasMidK) {
+                    if (asymMode != 0U && isAiv1) {
+                        midKSubmit();
+                        midKComplete();
+                    }
+                }
+                return;
+            }
+
+            constexpr uint32_t PF_DEPTH = 2U;
+            auto gm0 = GetTile(bGlobal, tla::MakeCoord(0, 0), tla::MakeShape(halfK, nCols));
+            auto gm1 = GetTile(bGlobal, tla::MakeCoord(halfK, 0), tla::MakeShape(halfK, nCols));
+            auto layoutCastIn0 = tla::MakeLayout<ElementOut, layout::Weight4BitnZ>(halfK, nCols);
+            auto layoutL1 = tla::MakeLayout<ElementOut, LayoutOut>(kL1Size, nCols);
+
+            AscendC::DataCopyExtParams repeatParams{};
+            repeatParams.blockCount = tla::get<0, 1>(gm0.shape());
+            repeatParams.blockLen = tla::get<0, 1>(layoutCastIn0.stride()) >> 1;
+            repeatParams.srcStride = (tla::get<0, 1>(gm0.stride()) - tla::get<0, 1>(layoutCastIn0.stride())) >> 1;
+            repeatParams.dstStride = 0U;
+            AscendC::DataCopyPadExtParams<ElementIn> padParams{};
+
+            const int64_t baseSrcOff = static_cast<int64_t>(gm0.layout()(gm0.coord()));
+            const int64_t chunkSrcStep = static_cast<int64_t>(gm1.layout()(gm1.coord())) - baseSrcOff;
+            const int64_t kSlotSrcStep = chunkSrcStep * 2;
+            const auto bData = bGlobal.data();
+
+            const uint32_t l1HalfOff = static_cast<uint32_t>(layoutL1(tla::MakeCoord(halfK, 0)));
+            const uint32_t chunkOutElems = halfK * nCols;
+            AscendC::DataCopyParams mte3Params(1U, chunkOutElems / 32U, 0U, 0U);
+
+            VfParamsNz vfParams{};
+            vfParams.loopKNum = tla::get<0, 1>(layoutCastIn0.shape());
+            vfParams.nRealSizeAlign = tla::get<1, 1>(layoutCastIn0.shape()) * AscendC::BLOCK_CUBE;
+            vfParams.innerDstStride = AscendC::GetVecLen();
+            vfParams.innerLoopNum = (vfParams.nRealSizeAlign * tla::get<0, 0>(layoutCastIn0.shape())) /
+                                    static_cast<uint64_t>(AscendC::GetVecLen());
+            vfParams.loopKDstStride = vfParams.innerLoopNum * vfParams.innerDstStride;
+
+            uint32_t pfInSlot = ubInputListId;
+            uint32_t pfK = cK;
+            uint32_t pfSub = 0U;
+            int64_t pfSrcOff = (cK == 0U) ? baseSrcOff : (baseSrcOff + static_cast<int64_t>(cK) * kSlotSrcStep);
+            auto issuePrefetch = [&]() __aicore__ {
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ubInputEventList[pfInSlot]);
+                AscendC::DataCopyPad(ubCastInTensor[pfInSlot], bData[pfSrcOff], repeatParams, padParams);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ubInputEventList[pfInSlot]);
+                pfInSlot = (pfInSlot + 1U == ubInputStages_) ? 0U : (pfInSlot + 1U);
+                if (pfSub == 0U) {
+                    pfSub = 1U;
+                    pfSrcOff += chunkSrcStep;
+                } else {
+                    pfSub = 0U;
+                    pfSrcOff += chunkSrcStep;
+                    if (asymMode == 0U) {
+                        ++pfK;
+                    } else {
+                        const uint32_t prevK = pfK;
+                        pfK = nextOwnedK(pfK + 1U);
+                        if (pfK != prevK + 1U && pfK < kGmLoop) {
+                            const uint32_t skip = pfK - (prevK + 1U);
+                            pfSrcOff += (skip == 1U) ? kSlotSrcStep : (static_cast<int64_t>(skip) * kSlotSrcStep);
+                        }
+                    }
+                }
+            };
+            for (uint32_t p = 0U; p < PF_DEPTH && pfK < kGmLoop; ++p) {
+                issuePrefetch();
+            }
+
+            // Tile-phase-aligned overlap: AIV0 owns k in [0, head) (head>=4, 8 on GMM1), so right
+            // after issuing AIV1's first 2 MTE2 weight prefetches, submit the prior GMM1 tile's
+            // UbRoutedActivation on PIPE_V/PIPE_MTE3 immediately — running 100% in parallel with
+            // AIV0's head slots and AIV1's MTE2 prefetch, then retire MTE3_S(0) after AIV1's
+            // first published L1B slot (0 PIPE_S stall).
+            if constexpr (kHasMidK) {
+                if (asymMode != 0U && isAiv1) {
+                    midKSubmit();
+                }
+            }
+            bool completed = false;
+            uint32_t cSub = 0U;
+
+            while (cK < kGmLoop) {
+                if (pfK < kGmLoop) {
+                    issuePrefetch();
+                }
+
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ubInputEventList[ubInputListId]);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ubOutputEventList[ubOutputListId]);
+
+                vfParams.weightInUbAddr = (__ubuf__ ElementIn*)ubCastInTensor[ubInputListId].GetPhyAddr();
+                vfParams.weightOutUbAddr = (__ubuf__ ElementOut*)ubCastOutTensor[ubOutputListId].GetPhyAddr();
+                RegComputeNz<int, int>(vfParams);
+
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ubOutputEventList[ubOutputListId]);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ubInputEventList[ubInputListId]);
+
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ubOutputEventList[ubOutputListId]);
+                const uint32_t slot = (gSlotBase + cK) & (L1B_STAGES - 1U);
+                if (cSub == 0U) {
+                    AscendC::CrossCoreWaitFlag<SYNC_MODE, PIPE_MTE3>(AIC_SYNC_AIV_FLAG + slot);
+                }
+                AscendC::DataCopy(l1BTensorList[slot][cSub ? l1HalfOff : 0U], ubCastOutTensor[ubOutputListId],
+                                  mte3Params);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ubOutputEventList[ubOutputListId]);
+
+                ubInputListId = (ubInputListId + 1U == ubInputStages_) ? 0U : (ubInputListId + 1U);
+                ubOutputListId = (ubOutputListId + 1U == ubOutputStages_) ? 0U : (ubOutputListId + 1U);
+                if (cSub == 1U) {
+                    AscendC::CrossCoreSetFlag<SYNC_MODE, PIPE_MTE3>(AIV_SYNC_AIC_FLAG + slot);
+                    if constexpr (kHasMidK) {
+                        if (asymMode != 0U && isAiv1 && !completed) {
+                            midKComplete();
+                            completed = true;
+                        }
+                    }
+                    cSub = 0U;
+                    cK = nextOwnedK(cK + 1U);
+                } else {
+                    cSub = 1U;
+                }
+            }
+            if constexpr (kHasMidK) {
+                if (asymMode != 0U && isAiv1 && !completed) {
+                    midKComplete();
+                }
+            }
+            return;
+        }
+        if constexpr (kHasMidK) {
+            if (asymMode != 0U && isAiv1) {
+                midKSubmit();
+            }
+        }
+        bool completed = false;
+        for (uint32_t kLoopIdx = 0; kLoopIdx < kGmLoop; ++kLoopIdx) {
+            const uint32_t curGSlot = gSlot_++;
+            const uint32_t slot = curGSlot & (L1B_STAGES - 1U);
+            const bool mine = (asymMode == 0U)
+                                  ? !isAiv1
+                                  : (UrmaMegaMoeImpl::GmmKernel::IsAiv1TileSlot(kLoopIdx, kGmLoop, asymMode) == isAiv1);
+            l1BListId = slot;
+            if (mine) {
+                uint32_t actualK = Min(kL1Size, kSize - kLoopIdx * kL1Size);
+                auto layout = tla::MakeLayout<ElementOut, LayoutOut>(kL1Size, actualBlockShape.n());
+                auto tensorL1B = tla::MakeTensor(l1BTensorList[slot], layout, Arch::PositionL1{});
+                for (uint32_t offset = 0; offset < actualK; offset += halfK) {
+                    const uint32_t count = Min(halfK, actualK - offset);
+                    auto gmTile = GetTile(bGlobal, tla::MakeCoord(kLoopIdx * kL1Size + offset, 0),
+                                          tla::MakeShape(count, actualBlockShape.n()));
+                    auto l1Tile =
+                        GetTile(tensorL1B, tla::MakeCoord(offset, 0), tla::MakeShape(count, actualBlockShape.n()));
+                    ProcessL1Nz(l1Tile, gmTile, offset == 0U);
+                    ubInputListId = (ubInputListId + 1U) % ubInputStages_;
+                    ubOutputListId = (ubOutputListId + 1U) % ubOutputStages_;
+                }
+                // Publish only after both halves are stored in the same L1 B slot.
+                AscendC::CrossCoreSetFlag<SYNC_MODE, PIPE_MTE3>(AIV_SYNC_AIC_FLAG + slot);
+                if constexpr (kHasMidK) {
+                    if (asymMode != 0U && isAiv1 && !completed) {
+                        midKComplete();
+                        completed = true;
+                    }
+                }
+            }
+            l1BListId = gSlot_ & (L1B_STAGES - 1U);
+        }
+        if constexpr (kHasMidK) {
+            if (asymMode != 0U && isAiv1 && !completed) {
+                midKComplete();
+            }
         }
     }
 
@@ -193,15 +531,14 @@ public:
     {
         uint32_t blockCount = tla::get<0, 1>(srcTensor.shape());
         uint32_t blockLen = tla::get<0, 1>(dstTensor.stride()) >> 1;
-        AscendC::DataCopyExtParams repeatParams;
-
-        repeatParams.blockCount = blockCount;
-        repeatParams.blockLen = blockLen;
-        repeatParams.srcStride = (tla::get<0, 1>(srcTensor.stride()) - tla::get<0, 1>(dstTensor.stride())) >> 1;
-        repeatParams.dstStride = 0;
-
+        uint32_t srcStrideBytes = (tla::get<0, 1>(srcTensor.stride()) - tla::get<0, 1>(dstTensor.stride())) >> 1;
         auto dstOffset = dstTensor.layout()(dstTensor.coord());
         auto srcOffset = srcTensor.layout()(srcTensor.coord());
+        AscendC::DataCopyExtParams repeatParams;
+        repeatParams.blockCount = blockCount;
+        repeatParams.blockLen = blockLen;
+        repeatParams.srcStride = srcStrideBytes;
+        repeatParams.dstStride = 0;
         AscendC::DataCopyPadExtParams<typename TensorDst::Element> padParams;
         AscendC::DataCopyPad(dstTensor.data()[dstOffset], srcTensor.data()[srcOffset], repeatParams, padParams);
     }
@@ -215,7 +552,7 @@ public:
 
         params.loopKNum = tla::get<0, 1>(tensorCastIn.shape());
         params.nRealSizeAlign = tla::get<1, 1>(tensorCastIn.shape()) * AscendC::BLOCK_CUBE;
-        params.innerDstStride = AscendC::GetVecLen() * UB_OUTPUT_STAGES;
+        params.innerDstStride = AscendC::GetVecLen();
         params.innerLoopNum = (params.nRealSizeAlign * tla::get<0, 0>(tensorCastIn.shape())) /
                               static_cast<uint64_t>(AscendC::GetVecLen());
         params.loopKDstStride = params.innerLoopNum * params.innerDstStride;
@@ -226,44 +563,87 @@ public:
     template <class TensorCastOut, class TensorCastIn>
     CATLASS_DEVICE_SIMD_VF void RegComputeNz(VfParamsNz params)
     {
-        AscendC::Reg::RegTensor<int8_t> wShrReg;
-        AscendC::Reg::RegTensor<int8_t> wShlReg;
-        AscendC::Reg::RegTensor<int8_t> wAndReg;
-        AscendC::Reg::RegTensor<int8_t> wLoad;
-        AscendC::Reg::RegTensor<int8_t> wShl;
-        AscendC::Reg::RegTensor<int8_t> wShr0;
-        AscendC::Reg::RegTensor<int8_t> wShr1;
-        AscendC::Reg::RegTensor<int8_t> wSel;
-        AscendC::Reg::RegTensor<int8_t> wAnd;
+        const uint32_t vlen = AscendC::GetVecLen();
+        const uint32_t halfV = vlen >> 1;
+        const uint32_t totalIters = static_cast<uint32_t>(params.loopKNum) * params.innerLoopNum;
+        const uint32_t quads = totalIters >> 2U;
+        const uint32_t rem = totalIters & 3U;
+        __ubuf__ uint8_t* src = reinterpret_cast<__ubuf__ uint8_t*>(params.weightInUbAddr);
+        __ubuf__ uint8_t* dst = reinterpret_cast<__ubuf__ uint8_t*>(params.weightOutUbAddr);
 
-        AscendC::Reg::MaskReg preg = AscendC::Reg::CreateMask<uint8_t, AscendC::Reg::MaskPattern::ALL>();
-        AscendC::Reg::MaskReg pregVsel = AscendC::Reg::CreateMask<uint16_t, AscendC::Reg::MaskPattern::ALL>();
+        AscendC::Reg::RegTensor<int8_t> vShl04;
+        AscendC::Reg::RegTensor<int8_t> vShr2;
+        AscendC::Reg::RegTensor<int8_t> vMask9C;
+        AscendC::Reg::RegTensor<int8_t> x0, x1, x2, x3;
 
-        AscendC::Reg::Duplicate<int8_t, AscendC::Reg::MaskMergeMode::ZEROING>(wShrReg, E2M1_SHIFT_RIGHT_SIZE, preg);
-        AscendC::Reg::Duplicate<int8_t, AscendC::Reg::MaskMergeMode::ZEROING>(wShlReg, SHIFT_LEFT_SIZE, preg);
-        AscendC::Reg::Duplicate<int8_t, AscendC::Reg::MaskMergeMode::ZEROING>(wAndReg, E2M1_AND_MASK, preg);
+        AscendC::Reg::MaskReg preg8 = AscendC::Reg::CreateMask<uint8_t, AscendC::Reg::MaskPattern::ALL>();
+        AscendC::Reg::MaskReg preg16 = AscendC::Reg::CreateMask<uint16_t, AscendC::Reg::MaskPattern::ALL>();
 
-        for (uint16_t loopKIdx = 0; loopKIdx < params.loopKNum; ++loopKIdx) {
-            for (uint16_t innerLoopIdx = 0; innerLoopIdx < params.innerLoopNum; ++innerLoopIdx) {
-                // DIST_US_B8 load mode expands each packed B4 byte into lane-aligned B8 slots.
-                // Packed B4 address offset (bytes) = logical element index >> 1.
-                AscendC::Reg::AddrReg aregWeightB8In = AscendC::Reg::CreateAddrReg<uint8_t>(
-                    loopKIdx, (C0_SIZE_B8 * params.nRealSizeAlign) >> 1, innerLoopIdx, AscendC::GetVecLen() >> 1);
+        // 3-Op FP4(E2M1) -> FP8(E4M3) dequant (bit-exact with original 5-op), 4x unrolled
+        // to halve vector store-unit conflicts while preserving raw IV in CreateAddrReg.
+        AscendC::Reg::Duplicate<uint16_t, AscendC::Reg::MaskMergeMode::ZEROING>(
+            reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vShl04), static_cast<uint16_t>(0x0004U), preg16);
+        AscendC::Reg::Duplicate<int8_t, AscendC::Reg::MaskMergeMode::ZEROING>(
+            vShr2, static_cast<int8_t>(E2M1_SHIFT_RIGHT_SIZE), preg8);
+        AscendC::Reg::Duplicate<int8_t, AscendC::Reg::MaskMergeMode::ZEROING>(
+            vMask9C, static_cast<int8_t>(E2M1_AND_MASK), preg8);
+
+        __ubuf__ uint8_t* s1 = src + halfV;
+        __ubuf__ uint8_t* s2 = src + 2U * halfV;
+        __ubuf__ uint8_t* s3 = src + 3U * halfV;
+        __ubuf__ uint8_t* d1 = dst + vlen;
+        __ubuf__ uint8_t* d2 = dst + 2U * vlen;
+        __ubuf__ uint8_t* d3 = dst + 3U * vlen;
+
+        for (uint32_t i = 0U; i < quads; ++i) {
+            AscendC::Reg::AddrReg aIn = AscendC::Reg::CreateAddrReg<uint8_t>(0, 0, i, 2U * vlen);
+            AscendC::Reg::AddrReg aOut = AscendC::Reg::CreateAddrReg<uint8_t>(0, 0, i, 4U * vlen);
+            AscendC::Reg::LoadAlign<uint8_t, AscendC::Reg::LoadDist::DIST_US_B8>(
+                reinterpret_cast<AscendC::Reg::RegTensor<uint8_t>&>(x0), src, aIn);
+            AscendC::Reg::LoadAlign<uint8_t, AscendC::Reg::LoadDist::DIST_US_B8>(
+                reinterpret_cast<AscendC::Reg::RegTensor<uint8_t>&>(x1), s1, aIn);
+            AscendC::Reg::LoadAlign<uint8_t, AscendC::Reg::LoadDist::DIST_US_B8>(
+                reinterpret_cast<AscendC::Reg::RegTensor<uint8_t>&>(x2), s2, aIn);
+            AscendC::Reg::LoadAlign<uint8_t, AscendC::Reg::LoadDist::DIST_US_B8>(
+                reinterpret_cast<AscendC::Reg::RegTensor<uint8_t>&>(x3), s3, aIn);
+
+            AscendC::Reg::ShiftLeft(x0, x0, vShl04, preg8);
+            AscendC::Reg::ShiftLeft(x1, x1, vShl04, preg8);
+            AscendC::Reg::ShiftLeft(x2, x2, vShl04, preg8);
+            AscendC::Reg::ShiftLeft(x3, x3, vShl04, preg8);
+
+            AscendC::Reg::ShiftRight(x0, x0, vShr2, preg8);
+            AscendC::Reg::ShiftRight(x1, x1, vShr2, preg8);
+            AscendC::Reg::ShiftRight(x2, x2, vShr2, preg8);
+            AscendC::Reg::ShiftRight(x3, x3, vShr2, preg8);
+
+            AscendC::Reg::And(x0, x0, vMask9C, preg8);
+            AscendC::Reg::And(x1, x1, vMask9C, preg8);
+            AscendC::Reg::And(x2, x2, vMask9C, preg8);
+            AscendC::Reg::And(x3, x3, vMask9C, preg8);
+
+            AscendC::Reg::StoreAlign<uint8_t, AscendC::Reg::StoreDist::DIST_NORM_B8>(
+                dst, reinterpret_cast<AscendC::Reg::RegTensor<uint8_t>&>(x0), aOut, preg8);
+            AscendC::Reg::StoreAlign<uint8_t, AscendC::Reg::StoreDist::DIST_NORM_B8>(
+                d1, reinterpret_cast<AscendC::Reg::RegTensor<uint8_t>&>(x1), aOut, preg8);
+            AscendC::Reg::StoreAlign<uint8_t, AscendC::Reg::StoreDist::DIST_NORM_B8>(
+                d2, reinterpret_cast<AscendC::Reg::RegTensor<uint8_t>&>(x2), aOut, preg8);
+            AscendC::Reg::StoreAlign<uint8_t, AscendC::Reg::StoreDist::DIST_NORM_B8>(
+                d3, reinterpret_cast<AscendC::Reg::RegTensor<uint8_t>&>(x3), aOut, preg8);
+        }
+        if (rem > 0U) {
+            __ubuf__ uint8_t* srcTail = src + quads * 2U * vlen;
+            __ubuf__ uint8_t* dstTail = dst + quads * 4U * vlen;
+            for (uint32_t r = 0U; r < rem; ++r) {
+                AscendC::Reg::AddrReg aIn = AscendC::Reg::CreateAddrReg<uint8_t>(0, 0, r, halfV);
+                AscendC::Reg::AddrReg aOut = AscendC::Reg::CreateAddrReg<uint8_t>(0, 0, r, vlen);
                 AscendC::Reg::LoadAlign<uint8_t, AscendC::Reg::LoadDist::DIST_US_B8>(
-                    (AscendC::Reg::RegTensor<uint8_t>&)wLoad, (__ubuf__ uint8_t*&)params.weightInUbAddr,
-                    aregWeightB8In);
-
-                AscendC::Reg::ShiftRight(wShr0, wLoad, wShrReg, preg);
-                AscendC::Reg::ShiftLeft(wShl, wLoad, wShlReg, preg);
-                AscendC::Reg::ShiftRight(wShr1, wShl, wShrReg, preg);
-                AscendC::Reg::Select(wSel, wShr1, wShr0, pregVsel);
-                AscendC::Reg::And(wAnd, wSel, wAndReg, preg);
-
-                AscendC::Reg::AddrReg aregWeightB8Out = AscendC::Reg::CreateAddrReg<uint8_t>(
-                    loopKIdx, params.loopKDstStride, innerLoopIdx, params.innerDstStride);
+                    reinterpret_cast<AscendC::Reg::RegTensor<uint8_t>&>(x0), srcTail, aIn);
+                AscendC::Reg::ShiftLeft(x0, x0, vShl04, preg8);
+                AscendC::Reg::ShiftRight(x0, x0, vShr2, preg8);
+                AscendC::Reg::And(x0, x0, vMask9C, preg8);
                 AscendC::Reg::StoreAlign<uint8_t, AscendC::Reg::StoreDist::DIST_NORM_B8>(
-                    (__ubuf__ uint8_t*&)params.weightOutUbAddr, (AscendC::Reg::RegTensor<uint8_t>&)wAnd,
-                    aregWeightB8Out, preg);
+                    dstTail, reinterpret_cast<AscendC::Reg::RegTensor<uint8_t>&>(x0), aOut, preg8);
             }
         }
     }
@@ -271,13 +651,11 @@ public:
     template <class TensorDst, class TensorSrc>
     __aicore__ inline void CopyUb2L1(TensorDst const& dstTensor, TensorSrc const& srcTensor)
     {
-        // Gather this output bank's interleaved256B vectors into contiguous NZ L1.
-        constexpr uint32_t VECTOR_BYTES = 256U;
+        // Single contiguous burst from UB stage to NZ L1 slot.
         constexpr uint32_t BLOCK_BYTES = 32U;
         const uint32_t elements = tla::get<0, 1>(srcTensor.shape()) * C0_SIZE_B8 * tla::get<1, 0>(srcTensor.shape()) *
                                   tla::get<1, 1>(srcTensor.shape());
-        AscendC::DataCopyParams dataCopyParams(elements / VECTOR_BYTES, VECTOR_BYTES / BLOCK_BYTES,
-                                               (UB_OUTPUT_STAGES - 1U) * VECTOR_BYTES / BLOCK_BYTES, 0);
+        AscendC::DataCopyParams dataCopyParams(1U, elements / BLOCK_BYTES, 0U, 0U);
         auto dstOffset = dstTensor.layout()(dstTensor.coord());
         AscendC::DataCopy(dstTensor.data()[dstOffset], srcTensor.data(), dataCopyParams);
     }
@@ -292,11 +670,17 @@ public:
     constexpr static uint16_t AIV_SYNC_AIC_FLAG = Buffers::BFull;
     constexpr static uint16_t AIC_SYNC_AIV_FLAG = Buffers::BEmpty;
 
-    static constexpr uint32_t UB_INPUT_STAGES = 4U, UB_OUTPUT_STAGES = 3U;
+    // Single-AIV0 5+5 deep UB pipeline (5x16KiB FP4 + 5x32KiB FP8 = 240KiB <= 248KiB usable UB).
+    static constexpr uint32_t UB_INPUT_STAGES = 5U, UB_OUTPUT_STAGES = 5U;
     static constexpr uint32_t UB_INPUT_BYTES = 16U * 1024U, UB_OUTPUT_BYTES = 32U * 1024U;
-    static_assert(UB_INPUT_STAGES * UB_INPUT_BYTES + UB_OUTPUT_STAGES * UB_OUTPUT_BYTES <= 192U * 1024U);
+    static_assert(UB_INPUT_STAGES * UB_INPUT_BYTES + UB_OUTPUT_STAGES * UB_OUTPUT_BYTES <= 240U * 1024U);
+    static_assert(128U * 1024U + 3U * UB_INPUT_BYTES + 2U * UB_OUTPUT_BYTES <= 240U * 1024U);
+    MegaMoeResource* resource_ = nullptr;
     bool active_ = false;
+    bool highUb_ = false;
+    uint32_t ubInputStages_ = UB_INPUT_STAGES, ubOutputStages_ = UB_OUTPUT_STAGES;
     uint32_t l1BListId{0}, ubInputListId{0}, ubOutputListId{0};
+    uint32_t gSlot_{0}, asymMode_{0};
     int32_t ubInputEventList[UB_INPUT_STAGES], ubOutputEventList[UB_OUTPUT_STAGES];
     AscendC::LocalTensor<ElementIn> ubCastInTensor[UB_INPUT_STAGES];
     AscendC::LocalTensor<ElementOut> ubCastOutTensor[UB_OUTPUT_STAGES];

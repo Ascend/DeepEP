@@ -71,7 +71,12 @@ __aicore__ inline void RunProfiledCompute(const Arguments& args, uint32_t block,
         RunCubeAndPrologue<S>(args, block, disabled);
         timer.CoarseEnd(phase);
     } else {
+#ifdef DEEPEP_MEGAMOE_TIMER
         RunCubeAndPrologue<S>(args, block, timer);
+#else
+        NoopTimer disabled;
+        RunCubeAndPrologue<S>(args, block, disabled);
+#endif
     }
 }
 
@@ -89,19 +94,25 @@ __aicore__ inline void ProcessRouted(Arguments& args)
     SetCtrlSpr<UrmaMegaMoeImpl::OVERFLOW_MODE_CTRL, UrmaMegaMoeImpl::OVERFLOW_MODE_CTRL>(0);
 
     // 2. Publish readiness and fill the startup Pack rounds.
+    // In Zero-Pack mode, skip startup PackOneRound(0) and TraceLocalSync(0) completely:
+    // Comm AIV1s immediately enter RunCooperativeAiv1 to fire discrete WQEs, while
+    // AIV0 immediately starts RunAiv0RouteSummary and helpers run lightweight self+inverse.
+    const bool zeroPack = ZeroPackActive(args);
     if constexpr (g_coreType == AIV) {
-        if (GetSubBlockIdx() == 1U && block < communicationWorkers) {
-            PublishPeerStart<S>(args, block, timer);
-        }
-        timer.CoarseBegin(CoarsePhase::Pack);
-        const uint32_t worker = LocalWorkerIndex(block, GetSubBlockIdx());
-        for (uint32_t round = 0U; round < kPackStartupRounds; ++round) {
-            PackOneRound<S>(args, round, worker, S::kVectorCores, timer);
+        // PublishPeerStart was already issued inside PrepareDeviceRoutes right after SyncAll #1.
+        if (!zeroPack) {
+            timer.CoarseBegin(CoarsePhase::Pack);
+            const uint32_t worker = LocalWorkerIndex(block, GetSubBlockIdx());
+            for (uint32_t round = 0U; round < kPackStartupRounds; ++round) {
+                PackOneRound<S>(args, round, worker, S::kVectorCores, timer);
+            }
+            timer.CoarseEnd(CoarsePhase::Pack);
         }
     }
-    if constexpr (g_coreType == AIV) timer.CoarseEnd(CoarsePhase::Pack);
     // No CV loop contains a rank-wide or local full-core synchronization.
-    TraceLocalSync(timer, 0U);
+    if (!zeroPack) {
+        TraceLocalSync(timer, 0U);
+    }
     // 3. Each engine advances its role concurrently.
     if constexpr (g_coreType == AIC) {
         WaitRouteSummary(args, timer, S::kExperts <= 1984U);
@@ -127,7 +138,7 @@ __aicore__ inline void ProcessRouted(Arguments& args)
             // The legacy pipeline only exists for the H3584/TopK8 geometry; other
             // specializations never instantiate its fixed UB contract.
             if constexpr (S::kHidden == 3584U && S::kTopK == 8U) {
-                if (UseLegacyReduce<S>(args.config))
+                if (UseLegacyReduce<S>(args.config) && !ZeroReorderActive(args))
                     Reduce<S>(args, worker, timer);
                 else
                     ReduceGeneric<S>(args, worker, ReduceWorkers<S>(), timer);
@@ -139,13 +150,15 @@ __aicore__ inline void ProcessRouted(Arguments& args)
             timer.End(Phase::ReducePhase, owned * S::kHidden * sizeof(bfloat16_t));
             PipeBarrier<PIPE_ALL>();
         }
-        if (GetSubBlockIdx() == 1U && block < communicationWorkers) {
-            DirectUrmaQuiet(args, block);
+        if (GetSubBlockIdx() == 1U && block < ActiveCommWorkers<S>(args)) {
+            DirectUrmaQuiet(args, block % communicationWorkers, block / communicationWorkers);
         }
     }
     // A local MIX join, not a rank barrier: every reducer, peer owner and AIC
     // must finish before returning and reusing this invocation's workspaces.
-    TraceLocalSync(timer, 3U);
+    // PrepareDeviceRoutes already joined all 96 cores after MegaMoeUrmaPrologue, so
+    // writing epochPtr on block 0 subblock 0 before the single TraceLocalSync(3)
+    // guarantees global DDR visibility at kernel exit without a redundant 2nd SyncAll.
     if constexpr (g_coreType == AIV) {
         if (block == 0U && GetSubBlockIdx() == 0U) {
             auto* epochPtr = reinterpret_cast<__gm__ uint64_t*>(args.symmetric + args.config.epochOffset);
@@ -154,7 +167,7 @@ __aicore__ inline void ProcessRouted(Arguments& args)
             AscendC::PipeBarrier<PIPE_ALL>();
         }
     }
-    SyncAll<false>();
+    TraceLocalSync(timer, 3U);
     timer.FinishTrace();
     SetCtrlSpr<UrmaMegaMoeImpl::OVERFLOW_MODE_CTRL, UrmaMegaMoeImpl::OVERFLOW_MODE_CTRL>(originalOverflow);
 }
@@ -166,16 +179,26 @@ __aicore__ inline void RunSharedComputeSequence(Arguments& a, uint32_t block, T&
     if constexpr (g_coreType == AIC) {
         if (!decoupledShared) WaitRouteSummary(a, routeTimer);
     }
-    RunSharedGmm<S, true>(a, block, timer, false, 0U, decoupledShared);
+    const bool needSharedHeadFlag =
+        a.config.bs < 4096U && (!ZeroPackActive(a) || (a.zeroPackFlags & kZeroPackFlagRelaxSharedHead) == 0U);
+    const bool headHoistShared2 = HeadHoistSharedGmm2Active<S>(a);
+    const bool allowDeferSharedFix = !needSharedHeadFlag && !headHoistShared2 &&
+                                     ((a.zeroPackFlags & kZeroPackFlagDeferSharedFix) != 0U) &&
+                                     !StreamingDualAivActive<S>(a, ActiveCommWorkers<S>(a));
+    DeferredSharedGmm1Flush deferredShared{};
+    const bool sharedResetSeen = RunSharedGmm<S, true>(a, block, timer, false, 0U, decoupledShared,
+                                                       allowDeferSharedFix ? &deferredShared : nullptr);
     if constexpr (g_coreType == AIC) {
-        if (decoupledShared) WaitAivResetDone<S>(a);
-        // SharedMxGmm (including its destructor) no longer owns L1/events.
-        WriteGmByPassDCache(LocalCompletionFlag(a, kLocalFlagSharedL1Released + block), 1);
-        // RunSharedGmm has drained this core's shared GMM1 output and retired
-        // its context. Count also cores with zero assigned shared tiles.
-        // Do not wait for routed compute/shared GMM2: that would create a cycle
-        // with the remaining Dispatch data needed by the routed experts.
-        if (a.config.bs < 4096U) AtomicAdd(LocalCompletionFlag(a, kLocalFlagSharedGmm1Done), 1);
+        if (decoupledShared && !sharedResetSeen && !deferredShared.pending) WaitAivResetDone<S>(a);
+        // Only publish kLocalFlagSharedGmm1Done when Dispatch actually gates on it.
+        if (needSharedHeadFlag) UrmaAtomicAdd(LocalCompletionFlag(a, kLocalFlagSharedGmm1Done), 1);
+        // Head-Hoist SharedGmm2 into the dead AIC head bubble (before WaitRouteSummary & Wave-0
+        // InputScaleGather): AIV0 has not received BEmpty yet (full 512 KiB L1 available), and
+        // SharedGmm2 finishes while Routed Dispatch/RouteSummary are in flight, removing SharedGmm2
+        // completely from the tail and unlocking single-pass Reduce+SharedAdd.
+        if (headHoistShared2) {
+            RunSharedGmm<S, false>(a, block, timer, false, 0U, false, nullptr, false);
+        }
         if (decoupledShared) {
             WaitRouteSummary(a, routeTimer, true);
             if (a.config.inputIsBf16 != 0U) {
@@ -184,12 +207,31 @@ __aicore__ inline void RunSharedComputeSequence(Arguments& a, uint32_t block, T&
             }
         }
     }
-    RunCubeAndPrologue<S>(a, block, timer);
+    constexpr bool kKeepLayoutToShared2 = S::kSharedFp8Nz && !S::kSharedBf16;
+    const bool keepLayoutToTailShared2 = kKeepLayoutToShared2 && !headHoistShared2;
+    const bool layoutHot =
+        RunCubeAndPrologue<S>(a, block, timer, NoMidKernelHook{}, deferredShared.pending ? &deferredShared : nullptr,
+                              keepLayoutToTailShared2);
     if constexpr (g_coreType == AIC) MarkCubeComplete(a);  // routed self-return is ready before Shared GMM2
-    // AIV0 must finish/release routed B slots before the W8 AIC context
-    // initializes those same L1 addresses. AIV0 then proceeds to Reduce.
-    WaitComputeFlag(a.localFlags, LocalFlagRoutedPrologueReleased(S::kCubeCores) + block, 1);
-    RunSharedGmm<S, false>(a, block, timer);
+    // CompleteComputeContext already ordered AIV0 PIPE_MTE3 L1B release -> AIC PIPE_MTE1 -> PIPE_MTE2
+    // in hardware, so SharedGmm2 can enter immediately without a DDR prologue-release roundtrip.
+    if (!headHoistShared2) {
+        RunSharedGmm<S, false>(a, block, timer, false, 0U, false, nullptr, keepLayoutToTailShared2 && layoutHot);
+    }
+}
+
+// Exclude busy communication AIV1s from fused Reduce+SharedAdd only when comm count is small
+// (<= kCubeCores/4, e.g. 7 cores on EP8 CLOS=0 -> 57 reducers); never drop >25% of Reduce workers
+// (e.g. 28 comm cores on EP8 CLOS=1 keep all 64 reducers).
+template <class S>
+__aicore__ inline uint32_t SharedReduceSkipComm(const Arguments& a)
+{
+    const uint32_t activeComm = ActiveCommWorkers<S>(a);
+    if (activeComm > S::kCubeCores / 4U) return 0U;
+    constexpr uint32_t maxTokens = GenericReduce::ReduceUbContract::maxTokens;
+    const uint32_t minWorkers = (a.config.bs + maxTokens - 1U) / maxTokens;
+    const uint32_t maxSkip = (S::kVectorCores > minWorkers) ? (S::kVectorCores - minWorkers) : 0U;
+    return activeComm <= maxSkip ? activeComm : maxSkip;
 }
 
 template <class S>
@@ -215,11 +257,18 @@ __aicore__ inline void ProcessShared(Arguments& a)
     }
     if constexpr (g_coreType == AIC) {
         timer.CoarseBegin(CoarsePhase::Gmm);
+#ifdef DEEPEP_MEGAMOE_TIMER
         if (a.coarseTrace || (!a.trace && !a.timer)) {
             NoopTimer t;
             RunSharedComputeSequence<S>(a, block, t, timer, decoupledShared);
         } else
             RunSharedComputeSequence<S>(a, block, timer, timer, decoupledShared);
+#else
+        {
+            NoopTimer t;
+            RunSharedComputeSequence<S>(a, block, t, timer, decoupledShared);
+        }
+#endif
         timer.CoarseEnd(CoarsePhase::Gmm);
     } else if (GetSubBlockIdx() == 0) {
         RunAiv0RouteSummary<S>(a, block, timer);
@@ -230,24 +279,36 @@ __aicore__ inline void ProcessShared(Arguments& a)
         // L1 writes (CopyUb2L1 on PIPE_MTE3) remain strictly gated by AIC's
         // Cube::Begin() CrossCoreSetFlag(BEmpty) after SharedGmm1 releases L1.
         timer.CoarseBegin(CoarsePhase::Dequant);
+#ifdef DEEPEP_MEGAMOE_TIMER
         if (a.coarseTrace || (!a.trace && !a.timer)) {
             NoopTimer t;
             RunCubeAndPrologue<S>(a, block, t);
         } else
             RunCubeAndPrologue<S>(a, block, timer);
+#else
+        {
+            NoopTimer t;
+            RunCubeAndPrologue<S>(a, block, t);
+        }
+#endif
         timer.CoarseEnd(CoarsePhase::Dequant);
         // This AIV0 has finished its own dequant contexts. Release its local
         // UB/event use before Reduce; do not wait for other AIC/AIV workers.
         PipeBarrier<PIPE_ALL>();
         WriteGmByPassDCache(LocalCompletionFlag(a, LocalFlagRoutedPrologueReleased(S::kCubeCores) + block), 1);
+        const uint32_t skipComm = SharedReduceSkipComm<S>(a);
+        const uint32_t reduceWorkers = S::kVectorCores - skipComm;
+        const uint32_t lateWorkers = (!StreamingDualAivActive<S>(a, ActiveCommWorkers<S>(a)) && skipComm > 0U &&
+                                      skipComm == ActiveCommWorkers<S>(a))
+                                         ? S::kCubeCores
+                                         : 0U;
         NoReduceObserver observer;  // incoming counters remain AIV1-owned
         timer.CoarseBegin(CoarsePhase::Reduce);
-        ReduceGeneric<S, true>(a, LocalWorkerIndex(block, 0U), S::kVectorCores, timer, observer);
+        ReduceGeneric<S, true>(a, block, reduceWorkers, timer, observer, lateWorkers);
         timer.CoarseEnd(CoarsePhase::Reduce);
     } else {
-        if (block < comm) {
-            PublishPeerStart<S>(a, block, timer);
-        } else {
+        // PublishPeerStart was already issued inside PrepareDeviceRoutes* right after sync1.
+        if (block >= comm && !ZeroPackActive(a)) {
             timer.CoarseBegin(CoarsePhase::Pack);
             PackBatch<S> pack(a, timer);
             const uint32_t packWorkers = S::kCubeCores - comm;
@@ -257,37 +318,94 @@ __aicore__ inline void ProcessShared(Arguments& a)
             timer.CoarseEnd(CoarsePhase::Pack);
         }
         SharedIncoming<S> incoming{a, block};
-        RunCooperativeAiv1<S>(a, block, timer, incoming);
+        const uint32_t skipComm = SharedReduceSkipComm<S>(a);
+        const uint32_t coopStatus = RunCooperativeAiv1<S>(a, block, timer, incoming, block < skipComm);
+        const bool deferredCombineFinish = (coopStatus == 1U);
+        const bool commQuietDone = (coopStatus == 2U);
         PipeBarrier<PIPE_ALL>();
-        timer.CoarseBegin(CoarsePhase::Reduce);
-        ReduceGeneric<S, true>(a, LocalWorkerIndex(block, 1U), S::kVectorCores, timer, incoming);
-        timer.CoarseEnd(CoarsePhase::Reduce);
-        if (block < comm) {
-            while (!ObserveIncomingCompletion<S>(a, block, incoming.peer, incoming.self)) {
-                const auto t = GetSystemCycle();
-                while (GetSystemCycle() - t < 200U) {
+        const uint32_t reduceWorkers = S::kVectorCores - skipComm;
+        const uint32_t lateWorkers = (!StreamingDualAivActive<S>(a, ActiveCommWorkers<S>(a)) && skipComm > 0U &&
+                                      skipComm == ActiveCommWorkers<S>(a))
+                                         ? S::kCubeCores
+                                         : 0U;
+        if (block >= skipComm) {
+            timer.CoarseBegin(CoarsePhase::Reduce);
+            ReduceGeneric<S, true>(a, S::kCubeCores + (block - skipComm), reduceWorkers, timer, incoming, lateWorkers);
+            timer.CoarseEnd(CoarsePhase::Reduce);
+        }
+        if (block < ActiveCommWorkers<S>(a) && !commQuietDone) {
+            const uint32_t peerOrd = block % comm;
+            const uint32_t qpIdx = block / comm;
+            if (deferredCombineFinish) {
+                if (qpIdx > 0U) {
+                    DirectUrmaQuiet(a, peerOrd, qpIdx);
+                    AscendC::AtomicAdd(LocalCompletionFlag(a, kLocalFlagCombineSecondaryDone + peerOrd), 1);
+                } else {
+                    const uint32_t qpsPerPeer = DirectQpsPerPeer<S>(a);
+                    const uint32_t peer = PeerForOwner(a.config.rank, peerOrd);
+                    DirectUrmaLane lane;
+                    lane.Init(a.directUrmaChannels, peer, 0U, a.config.world);
+                    while (ReadGmByPassDCache(LocalCompletionFlag(a, kLocalFlagCombineSecondaryDone + peerOrd)) !=
+                           static_cast<int32_t>(qpsPerPeer - 1U)) {
+                        lane.PollOne();
+                        const auto t = GetSystemCycle();
+                        while (GetSystemCycle() - t < 64U) {
+                        }
+                    }
+                    const uint64_t start = timer.TraceBegin();
+                    lane.EnsureSpace(1U, 1U);
+                    const uint64_t epochSlot = a.directUrmaEpoch + static_cast<uint64_t>(block) * 8ULL * kFlagBytes;
+                    lane.WriteWqe(PeerPhaseSlot<S>(a, 1U, a.config.rank), epochSlot, sizeof(uint64_t), true, true);
+                    lane.Commit();
+                    TraceMeta m;
+                    m.peer = peer;
+                    timer.TraceEnd(TraceEvent::CombinePublish, start, m);
+                    while (!ObserveIncomingCompletion<S>(a, block, incoming.peer, incoming.self)) {
+                        lane.PollOne();
+                        const auto t = GetSystemCycle();
+                        while (GetSystemCycle() - t < 200U) {
+                        }
+                    }
+                    lane.Drain();
                 }
+            } else {
+                if (block < comm) {
+                    while (!ObserveIncomingCompletion<S>(a, block, incoming.peer, incoming.self)) {
+                        const auto t = GetSystemCycle();
+                        while (GetSystemCycle() - t < 200U) {
+                        }
+                    }
+                }
+                DirectUrmaQuiet(a, peerOrd, qpIdx);
             }
-            DirectUrmaQuiet(a, block);
         }
     }
     // SharedAdd is now fused into ReduceGeneric<S, true>; one final local join suffices.
-    TraceLocalSync(timer, 3U);
+    // Under decoupledShared, all 64 AIVs already passed WaitAivResetDone (reading sync1 &
+    // epochPtr); waiting for kLocalFlagAicDone == kCubeCores (0 cycles in steady state since
+    // Reduce already waited for SharedGmm2) guarantees all 32 AICs also finished reading
+    // epochPtr & sync1 before block 0 subblock 0 resets them ahead of the single SyncAll.
     if constexpr (g_coreType == AIV) {
         if (block == 0U && GetSubBlockIdx() == 0U) {
+            if (decoupledShared) {
+                while (ReadGmByPassDCache(LocalCompletionFlag(a, kLocalFlagAicDone)) <
+                       static_cast<int32_t>(S::kCubeCores)) {
+                    const uint64_t tick = GetSystemCycle();
+                    while (GetSystemCycle() - tick < 64U) {
+                    }
+                }
+            }
             auto* epochPtr = reinterpret_cast<__gm__ uint64_t*>(a.symmetric + a.config.epochOffset);
             AscendC::WriteGmByPassDCache(epochPtr, a.config.epoch);
             if (decoupledShared) {
                 AscendC::WriteGmByPassDCache(
                     reinterpret_cast<__gm__ int32_t*>(a.symmetric + a.config.epochOffset + 1U * kFlagBytes), 0);
-                AscendC::WriteGmByPassDCache(
-                    reinterpret_cast<__gm__ int32_t*>(a.symmetric + a.config.epochOffset + 2U * kFlagBytes), 0);
             }
             AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
             AscendC::PipeBarrier<PIPE_ALL>();
         }
     }
-    SyncAll<false>();
+    TraceLocalSync(timer, 3U);
     timer.FinishTrace();
     SetCtrlSpr<UrmaMegaMoeImpl::OVERFLOW_MODE_CTRL, UrmaMegaMoeImpl::OVERFLOW_MODE_CTRL>(overflow);
 }

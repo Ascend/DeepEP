@@ -21,13 +21,78 @@ namespace MegaMoeUrma {
 #else
 #define SHARED_INLINE inline
 #endif
+SHARED_INLINE constexpr uint32_t SharedGmm2CoreQuota(uint32_t c, uint32_t cubeCores, uint32_t r1, uint32_t g2Total,
+                                                     uint32_t kEff)
+{
+    if (r1 == 0U) {
+        return g2Total / cubeCores + (c < (g2Total % cubeCores) ? 1U : 0U);
+    }
+    const uint32_t lightN = cubeCores - r1;
+    const uint32_t catchup = lightN * kEff;
+    if (g2Total <= catchup) {
+        if (c < r1) return 0U;
+        const uint32_t idx = c - r1;
+        return g2Total / lightN + (idx < (g2Total % lightN) ? 1U : 0U);
+    }
+    const uint32_t rem = g2Total - catchup;
+    const uint32_t q = rem / cubeCores;
+    const uint32_t r2 = rem % cubeCores;
+    const uint32_t ord = (c >= r1) ? (c - r1) : (lightN + c);
+    return (c >= r1 ? kEff : 0U) + q + (ord < r2 ? 1U : 0U);
+}
+SHARED_INLINE uint32_t SharedGmm2WaveTask(uint32_t core, uint32_t idx, uint32_t cubeCores, uint32_t g1Total,
+                                          uint32_t g2Total, uint32_t hidden, uint32_t sharedIntermediate,
+                                          uint32_t comm = 0U)
+{
+    const uint32_t r1 = g1Total % cubeCores;
+    if (r1 == 0U) {
+        // Left-aligned group-major order prioritizing non-comm helper cores for extra remainder tiles:
+        // unlocks early M256 SharedGmm2 groups immediately for single-pass Reduce while avoiding
+        // placing remainder tiles on comm-paired cores.
+        const uint32_t ord = (core + cubeCores - (comm % cubeCores)) % cubeCores;
+        return idx * cubeCores + ord;
+    }
+    const uint32_t lightN = cubeCores - r1;
+    const uint32_t kRaw = (hidden + sharedIntermediate / 2U) / sharedIntermediate;
+    const uint32_t kEff = kRaw > 0U ? kRaw : 1U;
+    uint32_t maxQ = 0U;
+    for (uint32_t c = 0U; c < cubeCores; ++c) {
+        const uint32_t q = SharedGmm2CoreQuota(c, cubeCores, r1, g2Total, kEff);
+        if (q > maxQ) maxQ = q;
+    }
+    const uint32_t myQ = SharedGmm2CoreQuota(core, cubeCores, r1, g2Total, kEff);
+    const uint32_t round = maxQ - myQ + idx;
+    const uint32_t thresh = maxQ - round;
+    const uint32_t myOrd = (core >= r1) ? (core - r1) : (lightN + core);
+    uint32_t base = 0U;
+    uint32_t pos = 0U;
+    for (uint32_t ord = 0U; ord < cubeCores; ++ord) {
+        const uint32_t c = (ord < lightN) ? (r1 + ord) : (ord - lightN);
+        const uint32_t q = SharedGmm2CoreQuota(c, cubeCores, r1, g2Total, kEff);
+        if (q > thresh) base += q - thresh;
+        if (ord < myOrd && q >= thresh) ++pos;
+    }
+    return base + pos;
+}
+SHARED_INLINE uint32_t SharedGmm2MyCount(uint32_t core, uint32_t cubeCores, uint32_t g1Total, uint32_t g2Total,
+                                         uint32_t hidden, uint32_t sharedIntermediate, uint32_t comm = 0U)
+{
+    const uint32_t r1 = g1Total % cubeCores;
+    if (r1 == 0U) {
+        const uint32_t ord = (core + cubeCores - (comm % cubeCores)) % cubeCores;
+        return g2Total / cubeCores + (ord < (g2Total % cubeCores) ? 1U : 0U);
+    }
+    const uint32_t kRaw = (hidden + sharedIntermediate / 2U) / sharedIntermediate;
+    const uint32_t kEff = kRaw > 0U ? kRaw : 1U;
+    return SharedGmm2CoreQuota(core, cubeCores, r1, g2Total, kEff);
+}
 SHARED_INLINE constexpr uint32_t SharedTaskCount(uint32_t bs, uint32_t intermediate)
 {
     return ((bs + 255U) / 256U) * (intermediate / 256U) * 2U;
 }
 SHARED_INLINE constexpr uint32_t SharedOwnedTasks(uint32_t total, uint32_t worker, uint32_t cubeCores = kAic)
 {
-    return worker < total ? (total - 1U - worker) / cubeCores + 1U : 0U;
+    return (worker < cubeCores && worker < total) ? (total - 1U - worker) / cubeCores + 1U : 0U;
 }
 struct SharedTask {
     uint32_t group, tile, slice;
@@ -60,7 +125,8 @@ class SharedMxGmm {
     using SA = decltype(tla::MakeMxScaleLayout<S, Row, false>(uint32_t{}, uint32_t{}));
     using SB = decltype(tla::MakeMxScaleLayout<S, Col, true>(uint32_t{}, uint32_t{}));
     using Copy = Catlass::Gemm::Tile::PackedMxTileCopyTla<Arch, F, Row, F, BLayout, S, SA, S, SB, C, Row, void>;
-    using Policy = Catlass::Gemm::MmadMx<Arch, true, 2, 1, false, 2, 2, 2, 2>;
+    // Bump L1_SCALE_FACTOR_K from 2 -> 20 (5120 K, 416KiB <= 512KiB L1) to eliminate 8x ScaleB reload on ND path.
+    using Policy = Catlass::Gemm::MmadMx<Arch, true, 20, 1, false, 2, 2, 2, 2>;
     using L1 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<256>>;
     using L0 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<128>>;
     using Block = Catlass::Gemm::Block::MegaMoeBlockMmadMx<Policy, L1, L0, F, F, C, void, Copy>;
@@ -91,7 +157,7 @@ class SharedMxGmm {
     }
 
 public:
-    __aicore__ inline SharedMxGmm() : block_(resource_) {}
+    __aicore__ inline explicit SharedMxGmm(bool = false) : block_(resource_) {}
     template <class Problem>
     __aicore__ inline void UpdateProblem(const Problem& p, const UrmaMegaMoeImpl::GMMAddrInfo& addr)
     {
@@ -101,16 +167,460 @@ public:
         scaleK_ = p.scaleK;
         addr_ = addr;
     }
-    __aicore__ inline void Begin() {}
-    __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols)
+    __aicore__ inline void Begin(bool = false) {}
+    __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols, uint32_t = UINT32_MAX,
+                                   uint32_t = UINT32_MAX, uint32_t = 0U, uint32_t = 0U)
     {
         Projection(m, n, rows, cols);
         if constexpr (First) Projection(m, n + n_ / 2U, rows, cols);
     }
-    __aicore__ inline void End(bool = false)
+    __aicore__ inline void ComputeHalf(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols, uint32_t = UINT32_MAX,
+                                       uint32_t = UINT32_MAX, uint32_t = 0U, uint32_t = 0U)
+    {
+        Projection(m, n, rows, cols);
+    }
+    __aicore__ inline void End(bool = false, bool = false)
     {
         AscendC::SetFlag<AscendC::HardEvent::FIX_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID0);
+    }
+};
+
+// Zero-TLA Hoisted Direct FP8-NZ Shared Engine: K_STEP=256, L0_K=128, 2x40KiB DB Full-K ScaleA
+// (K_SA=5120) & 2x40KiB DB Full-K ScaleB (K_SB=5120), cross-tile pipelined AB/SA/SB prefetch.
+template <bool First>
+class SharedMxGmm<First, true> {
+    using Arch = Catlass::Arch::Ascend950;
+    using Row = Catlass::layout::RowMajor;
+    using Col = Catlass::layout::ColumnMajor;
+    using F = fp8_e4m3fn_t;
+    using S = fp8_e8m0_t;
+    using C = bfloat16_t;
+    using SA = decltype(tla::MakeMxScaleLayout<S, Row, false>(uint32_t{}, uint32_t{}));
+    using SB = decltype(tla::MakeMxScaleLayout<S, Col, true>(uint32_t{}, uint32_t{}));
+    using Copy =
+        Catlass::Gemm::Tile::PackedMxTileCopyTla<Arch, F, Row, F, Catlass::layout::nZ, S, SA, S, SB, C, Row, void>;
+
+    static constexpr uint32_t L0_K = 128U;
+
+    Catlass::Gemm::Block::MegaMoeResource resource_;
+    AscendC::LocalTensor<F> l1A_[2], l1B_[2];
+    AscendC::LocalTensor<S> l1SA_[2], l1SB_[2];
+    AscendC::LocalTensor<AscendC::mx_fp8_e4m3_t> l0A_[2], l0B_[2];
+    AscendC::LocalTensor<float> l0C_;
+    UrmaMegaMoeImpl::GMMAddrInfo addr_{};
+    uint32_t kStep_ = 256U, kSa_ = 5120U, kSb_ = 5120U;
+    uint32_t m_ = 0U, n_ = 0U, k_ = 0U, scaleK_ = 0U;
+    uint32_t abSlot_ = 0U, saSlot_ = 0U, sbSlot_ = 0U, l0Id_ = 0U;
+    bool active_ = false;
+    bool saHold_ = false;
+    bool sbHold_ = false;
+    bool abPrefetched_ = false;
+    bool saPrefetched_ = false;
+    bool sbPrefetched_ = false;
+    GM_ADDR cachedSaPtr_ = nullptr;
+    uint32_t cachedSaM_ = UINT32_MAX, cachedSaRows_ = 0U, cachedSaK_ = 0U;
+    GM_ADDR cachedSbPtr_ = nullptr;
+    uint32_t cachedSbN_ = UINT32_MAX, cachedSbCols_ = 0U, cachedSbK_ = 0U;
+
+    __aicore__ inline void ReleaseSaCache()
+    {
+        if (saHold_) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(2 + saSlot_);
+            saSlot_ ^= 1U;
+            saHold_ = false;
+        }
+    }
+
+    __aicore__ inline void ReleaseSbCache()
+    {
+        if (sbHold_) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(4 + sbSlot_);
+            sbSlot_ ^= 1U;
+            sbHold_ = false;
+        }
+    }
+
+    __aicore__ inline void Activate(bool layoutAlreadySet = false)
+    {
+        if constexpr (g_coreType != AscendC::AIC) return;
+        if (active_) return;
+        abSlot_ = saSlot_ = sbSlot_ = l0Id_ = 0U;
+        saHold_ = sbHold_ = false;
+        abPrefetched_ = saPrefetched_ = sbPrefetched_ = false;
+        cachedSaPtr_ = nullptr;
+        cachedSaM_ = UINT32_MAX;
+        cachedSaRows_ = cachedSaK_ = 0U;
+        cachedSbPtr_ = nullptr;
+        cachedSbN_ = UINT32_MAX;
+        cachedSbCols_ = cachedSbK_ = 0U;
+        if (!layoutAlreadySet) {
+            AscendC::SetMMLayoutTransform(true);
+        }
+        for (int32_t e = 0; e < 6; ++e) AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(e);
+        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(0);
+        AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(1);
+        active_ = true;
+    }
+
+    __aicore__ inline void Deactivate(bool outputDrained = false, bool keepLayoutTransform = false)
+    {
+        if constexpr (g_coreType != AscendC::AIC) return;
+        if (!active_) return;
+        if (abPrefetched_) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(abSlot_);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(abSlot_);
+            abPrefetched_ = false;
+        }
+        ReleaseSaCache();
+        if (saPrefetched_) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(2 + saSlot_);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(2 + saSlot_);
+            saPrefetched_ = false;
+        }
+        ReleaseSbCache();
+        if (sbPrefetched_) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(4 + sbSlot_);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(4 + sbSlot_);
+            sbPrefetched_ = false;
+        }
+        if (!outputDrained) {
+            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID0);
+        }
+        if (!keepLayoutTransform) {
+            AscendC::SetMMLayoutTransform(false);
+        }
+        for (int32_t e = 0; e < 6; ++e) AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(e);
+        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(1);
+        active_ = false;
+    }
+
+    __aicore__ inline void Projection(uint32_t m, uint32_t n, uint32_t rows, uint32_t columns,
+                                      uint32_t nextM = UINT32_MAX, uint32_t nextN = UINT32_MAX, uint32_t nextRows = 0U,
+                                      uint32_t nextCols = 0U)
+    {
+        if constexpr (g_coreType != AscendC::AIC) return;
+        Activate();
+        const uint32_t alignedM = (rows + 15U) / 16U * 16U;
+        const uint32_t scFull = k_ / 32U;
+        const uint32_t kStep = kStep_;
+        const uint32_t kSa = kSa_;
+        const uint32_t kSb = kSb_;
+        const bool hasNext = (nextM != UINT32_MAX && nextN != UINT32_MAX && nextRows > 0U && nextCols > 0U);
+
+        AscendC::GlobalTensor<F> gmA, gmB;
+        AscendC::GlobalTensor<S> gmSA, gmSB;
+        gmA.SetGlobalBuffer(reinterpret_cast<__gm__ F*>(addr_.aGlobal));
+        gmB.SetGlobalBuffer(reinterpret_cast<__gm__ F*>(addr_.bGlobal));
+        gmSA.SetGlobalBuffer(reinterpret_cast<__gm__ S*>(addr_.aScaleGlobal));
+        gmSB.SetGlobalBuffer(reinterpret_cast<__gm__ S*>(addr_.bScaleGlobal));
+
+        auto loadAB = [&](uint32_t slot, uint32_t tm, uint32_t tn, uint32_t tRows, uint32_t tCols,
+                          uint32_t kStart) __aicore__ {
+            const uint32_t kAct = (k_ - kStart < kStep) ? (k_ - kStart) : kStep;
+            const uint32_t tAlignedM = (tRows + 15U) / 16U * 16U;
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
+            AscendC::Nd2NzParams pA{};
+            pA.ndNum = 1U;
+            pA.nValue = tRows;
+            pA.dValue = kAct;
+            pA.srcDValue = k_;
+            pA.dstNzC0Stride = tAlignedM;
+            pA.dstNzNStride = 1U;
+            AscendC::DataCopy(l1A_[slot], gmA[static_cast<uint64_t>(tm) * k_ + kStart], pA);
+
+            AscendC::DataCopyParams pB{};
+            pB.blockCount = static_cast<uint16_t>(kAct / 32U);
+            pB.blockLen = static_cast<uint16_t>(tCols);
+            pB.srcStride = static_cast<uint16_t>(n_ - tCols);
+            pB.dstStride = 0U;
+            AscendC::DataCopy(l1B_[slot], gmB[static_cast<uint64_t>(kStart) * n_ + static_cast<uint64_t>(tn) * 32ULL],
+                              pB);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(slot);
+        };
+        auto loadSA = [&](uint32_t slot, uint32_t tm, uint32_t tRows, uint32_t kStart) __aicore__ {
+            const uint32_t kAct = (k_ - kStart < kSa) ? (k_ - kStart) : kSa;
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(2 + slot);
+            AscendC::Dn2NzParams p{};
+            p.dnNum = 1U;
+            p.nValue = kAct / 64U;
+            p.dValue = tRows;
+            p.srcDValue = scFull / 2U;
+            p.dstNzC0Stride = kAct / 64U;
+            p.dstNzNStride = 1U;
+            AscendC::DataCopy(
+                l1SA_[slot].template ReinterpretCast<half>(),
+                gmSA[static_cast<uint64_t>(tm) * scFull + (kStart / 32U)].template ReinterpretCast<half>(), p);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(2 + slot);
+        };
+        auto loadSB = [&](uint32_t slot, uint32_t tn, uint32_t tCols, uint32_t kStart) __aicore__ {
+            const uint32_t kAct = (k_ - kStart < kSb) ? (k_ - kStart) : kSb;
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(4 + slot);
+            AscendC::Dn2NzParams p{};
+            p.dnNum = 1U;
+            p.nValue = kAct / 64U;
+            p.dValue = tCols;
+            p.srcDValue = scFull / 2U;
+            p.dstNzC0Stride = kAct / 64U;
+            p.dstNzNStride = 1U;
+            AscendC::DataCopy(
+                l1SB_[slot].template ReinterpretCast<half>(),
+                gmSB[static_cast<uint64_t>(tn) * scFull + (kStart / 32U)].template ReinterpretCast<half>(), p);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(4 + slot);
+        };
+
+        const bool fullKSa = (k_ <= kSa);
+        const bool fullKSb = (k_ <= kSb);
+        const bool sameSa = fullKSa && !saPrefetched_ && saHold_ && (addr_.aScaleGlobal == cachedSaPtr_) &&
+                            (m == cachedSaM_) && (rows == cachedSaRows_) && (k_ == cachedSaK_);
+        const bool sameSb = fullKSb && !sbPrefetched_ && sbHold_ && (addr_.bScaleGlobal == cachedSbPtr_) &&
+                            (n == cachedSbN_) && (columns == cachedSbCols_) && (k_ == cachedSbK_);
+
+        if (!abPrefetched_) {
+            loadAB(abSlot_, m, n, rows, columns, 0U);
+        } else {
+            abPrefetched_ = false;
+        }
+        bool needWaitSa = !sameSa;
+        if (saPrefetched_) {
+            saPrefetched_ = false;
+            saHold_ = true;
+            cachedSaPtr_ = addr_.aScaleGlobal;
+            cachedSaM_ = m;
+            cachedSaRows_ = rows;
+            cachedSaK_ = k_;
+        } else if (!sameSa) {
+            ReleaseSaCache();
+            loadSA(saSlot_, m, rows, 0U);
+            if (fullKSa) {
+                saHold_ = true;
+                cachedSaPtr_ = addr_.aScaleGlobal;
+                cachedSaM_ = m;
+                cachedSaRows_ = rows;
+                cachedSaK_ = k_;
+            }
+        }
+        bool needWaitSb = !sameSb;
+        if (sbPrefetched_) {
+            sbPrefetched_ = false;
+            sbHold_ = true;
+            cachedSbPtr_ = addr_.bScaleGlobal;
+            cachedSbN_ = n;
+            cachedSbCols_ = columns;
+            cachedSbK_ = k_;
+        } else if (!sameSb) {
+            ReleaseSbCache();
+            loadSB(sbSlot_, n, columns, 0U);
+            if (fullKSb) {
+                sbHold_ = true;
+                cachedSbPtr_ = addr_.bScaleGlobal;
+                cachedSbN_ = n;
+                cachedSbCols_ = columns;
+                cachedSbK_ = k_;
+            }
+        }
+
+        AscendC::LoadData2DParamsV2 pA{}, pB{};
+        pA.mStep = static_cast<uint8_t>(alignedM / 16U);
+        pA.srcStride = static_cast<uint16_t>(alignedM / 16U);
+        pA.dstStride = static_cast<uint16_t>(alignedM / 16U);
+        pB.mStep = static_cast<uint8_t>(columns / 16U);
+        pB.srcStride = static_cast<uint16_t>(columns / 16U);
+        pB.dstStride = static_cast<uint16_t>(columns / 16U);
+
+        AscendC::LoadData2DMxParams mxA{}, mxB{};
+        mxA.xStep = static_cast<uint8_t>(alignedM / 16U);
+        mxB.xStep = static_cast<uint8_t>(columns / 16U);
+
+        AscendC::MmadParams mp{};
+        mp.m = static_cast<uint16_t>(rows);
+        mp.n = static_cast<uint16_t>(columns);
+        mp.disableGemv = true;
+
+        const uint32_t kSteps = (k_ + kStep - 1U) / kStep;
+        const uint32_t scalePrefetchKIdx = (kSteps >= 3U) ? 1U : 0U;
+        uint32_t saStart = 0U, sbStart = 0U;
+        uint16_t yPosA = 0U, yPosB = 0U;
+
+        for (uint32_t kIdx = 0U; kIdx < kSteps; ++kIdx) {
+            const uint32_t kOff = kIdx * kStep;
+            const uint32_t kAct = (k_ - kOff < kStep) ? (k_ - kOff) : kStep;
+
+            if (kOff == sbStart) {
+                if (needWaitSb || !fullKSb) {
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(4 + sbSlot_);
+                    needWaitSb = false;
+                }
+                const uint32_t kActSB = (k_ - sbStart < kSb) ? (k_ - sbStart) : kSb;
+                mxB.srcStride = static_cast<uint16_t>(kActSB / 64U);
+                yPosB = 0U;
+                if (!fullKSb && sbStart + kSb < k_) {
+                    loadSB(sbSlot_ ^ 1U, n, columns, sbStart + kSb);
+                }
+            }
+            if (kOff == saStart) {
+                if (needWaitSa || !fullKSa) {
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(2 + saSlot_);
+                    needWaitSa = false;
+                }
+                const uint32_t kActSA = (k_ - saStart < kSa) ? (k_ - saStart) : kSa;
+                mxA.srcStride = static_cast<uint16_t>(kActSA / 64U);
+                yPosA = 0U;
+                if (!fullKSa && saStart + kSa < k_) {
+                    loadSA(saSlot_ ^ 1U, m, rows, saStart + kSa);
+                }
+            }
+
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(abSlot_);
+            if (kOff + kStep < k_) {
+                loadAB(abSlot_ ^ 1U, m, n, rows, columns, kOff + kStep);
+            } else if (hasNext) {
+                loadAB(abSlot_ ^ 1U, nextM, nextN, nextRows, nextCols, 0U);
+                abPrefetched_ = true;
+            }
+            // Issue next-tile full-K ScaleA/ScaleB prefetches AFTER loadAB so kIdx==0's
+            // AB[k=256] load never stalls behind strided Dn2Nz scale DMAs on PIPE_MTE2.
+            if (hasNext && kIdx == scalePrefetchKIdx) {
+                if (fullKSb && (nextN != n || nextCols != columns)) {
+                    loadSB(sbSlot_ ^ 1U, nextN, nextCols, 0U);
+                    sbPrefetched_ = true;
+                }
+                if (fullKSa && (nextM != m || nextRows != rows)) {
+                    loadSA(saSlot_ ^ 1U, nextM, nextRows, 0U);
+                    saPrefetched_ = true;
+                }
+            }
+
+            const uint32_t subSteps = (kAct + L0_K - 1U) / L0_K;
+            for (uint32_t sub = 0U; sub < subSteps; ++sub) {
+                const uint32_t subK = (kAct - sub * L0_K < L0_K) ? (kAct - sub * L0_K) : L0_K;
+                const uint8_t kStepC0 = static_cast<uint8_t>(subK / 32U);
+                const uint8_t yStepMx = static_cast<uint8_t>(subK / 64U);
+                pA.kStep = kStepC0;
+                pB.kStep = kStepC0;
+                pA.kStartPosition = static_cast<uint16_t>(sub * 4U);
+                pB.kStartPosition = static_cast<uint16_t>(sub * 4U);
+                mxA.yStep = yStepMx;
+                mxA.dstStride = yStepMx;
+                mxA.yStartPosition = yPosA;
+                mxB.yStep = yStepMx;
+                mxB.dstStride = yStepMx;
+                mxB.yStartPosition = yPosB;
+                mp.k = static_cast<uint16_t>(subK);
+
+                AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0Id_);
+                AscendC::LoadData(l0A_[l0Id_], l1A_[abSlot_], l1SA_[saSlot_], pA, mxA);
+                AscendC::LoadData(l0B_[l0Id_], l1B_[abSlot_], l1SB_[sbSlot_], pB, mxB);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0Id_);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0Id_);
+                mp.cmatrixInitVal = (kIdx == 0U && sub == 0U);
+                mp.unitFlag = (kIdx == kSteps - 1U && sub == subSteps - 1U) ? 0b11 : 0b10;
+                AscendC::Mmad(l0C_, l0A_[l0Id_], l0B_[l0Id_], mp);
+                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0Id_);
+                l0Id_ ^= 1U;
+                yPosA += yStepMx;
+                yPosB += yStepMx;
+            }
+
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(abSlot_);
+            abSlot_ ^= 1U;
+            const uint32_t nextK = kOff + kAct;
+            if (!fullKSa && (nextK == k_ || nextK >= saStart + kSa)) {
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(2 + saSlot_);
+                saSlot_ ^= 1U;
+                saStart += kSa;
+            }
+            if (!fullKSb && (nextK == k_ || nextK >= sbStart + kSb)) {
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(4 + sbSlot_);
+                sbSlot_ ^= 1U;
+                sbStart += kSb;
+            }
+        }
+        if (saPrefetched_) ReleaseSaCache();
+        if (sbPrefetched_) ReleaseSbCache();
+
+        AscendC::GlobalTensor<C> gc;
+        gc.SetGlobalBuffer(reinterpret_cast<__gm__ C*>(First ? addr_.gmm1OutGlobal : addr_.gmm2OutGlobal));
+        auto cv = tla::MakeTensor(gc, tla::MakeLayout<C, Row>(m_, n_), Catlass::Arch::PositionGM{});
+        auto tileC = tla::GetTile(cv, tla::MakeCoord(m, n), tla::MakeShape(rows, columns));
+        auto tL0C = tla::MakeTensor(l0C_, tla::MakeLayoutL0C(rows, columns), Catlass::Arch::PositionL0C{});
+        typename Copy::template CopyL0CToDst<decltype(tileC)> copyC;
+        copyC(tileC, tL0C, 0b11);
+    }
+
+public:
+    __aicore__ inline explicit SharedMxGmm(bool lowL1 = false)
+    {
+        if (lowL1) {
+            // Strictly disjoint from AIV0/AIV1's Half-L1 B ring [128, 384 KiB):
+            //   Stage 0 in LOW  [0, 128K)  : A0[0,64K),   B0[64,104K),  SA0[104,114K), SB0[114,128K)
+            //   Stage 1 in HIGH [384, 512K): A1[384,448K), B1[448,488K), SA1[488,498K), SB1[498,512K)
+            kStep_ = 256U;
+            kSa_ = 1280U;
+            kSb_ = 2560U;
+            for (uint32_t i = 0U; i < 2U; ++i) {
+                const uint32_t base = (i == 0U) ? 0U : (384U * 1024U);
+                l1A_[i] = resource_.l1Buf.template GetBufferByByte<F>(base + 0U);
+                l1B_[i] = resource_.l1Buf.template GetBufferByByte<F>(base + 64U * 1024U);
+                l1SA_[i] = resource_.l1Buf.template GetBufferByByte<S>(base + 104U * 1024U);
+                l1SB_[i] = resource_.l1Buf.template GetBufferByByte<S>(base + 114U * 1024U);
+                l0A_[i] = resource_.l0ABuf.template GetBufferByByte<AscendC::mx_fp8_e4m3_t>(i * 32U * 1024U);
+                l0B_[i] = resource_.l0BBuf.template GetBufferByByte<AscendC::mx_fp8_e4m3_t>(i * 32U * 1024U);
+            }
+        } else {
+            // Full-K double-buffered ScaleA (2x40KiB) & ScaleB (2x40KiB): total 416 KiB <= 512 KiB.
+            kStep_ = 256U;
+            kSa_ = 5120U;
+            kSb_ = 5120U;
+            for (uint32_t i = 0U; i < 2U; ++i) {
+                l1A_[i] = resource_.l1Buf.template GetBufferByByte<F>(i * 64U * 1024U);
+                l1B_[i] = resource_.l1Buf.template GetBufferByByte<F>(128U * 1024U + i * 64U * 1024U);
+                l1SA_[i] = resource_.l1Buf.template GetBufferByByte<S>(256U * 1024U + i * 40U * 1024U);
+                l1SB_[i] = resource_.l1Buf.template GetBufferByByte<S>(336U * 1024U + i * 40U * 1024U);
+                l0A_[i] = resource_.l0ABuf.template GetBufferByByte<AscendC::mx_fp8_e4m3_t>(i * 32U * 1024U);
+                l0B_[i] = resource_.l0BBuf.template GetBufferByByte<AscendC::mx_fp8_e4m3_t>(i * 32U * 1024U);
+            }
+        }
+        l0C_ = resource_.l0CBuf.template GetBufferByByte<float>(0U);
+    }
+    __aicore__ inline ~SharedMxGmm()
+    {
+        Deactivate(false);
+    }
+    template <class Problem>
+    __aicore__ inline void UpdateProblem(const Problem& p, const UrmaMegaMoeImpl::GMMAddrInfo& addr)
+    {
+        m_ = p.m;
+        n_ = p.n;
+        k_ = p.k;
+        scaleK_ = p.scaleK;
+        addr_ = addr;
+    }
+    __aicore__ inline void Begin(bool layoutAlreadySet = false)
+    {
+        Activate(layoutAlreadySet);
+    }
+    __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols, uint32_t nextM = UINT32_MAX,
+                                   uint32_t nextN = UINT32_MAX, uint32_t nextRows = 0U, uint32_t nextCols = 0U)
+    {
+        if constexpr (First) {
+            Projection(m, n, rows, cols, m, n + n_ / 2U, rows, cols);
+            Projection(m, n + n_ / 2U, rows, cols, nextM, nextN, nextRows, nextCols);
+        } else {
+            Projection(m, n, rows, cols, nextM, nextN, nextRows, nextCols);
+        }
+    }
+    __aicore__ inline void ComputeHalf(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols,
+                                       uint32_t nextM = UINT32_MAX, uint32_t nextN = UINT32_MAX, uint32_t nextRows = 0U,
+                                       uint32_t nextCols = 0U)
+    {
+        Projection(m, n, rows, cols, nextM, nextN, nextRows, nextCols);
+    }
+    __aicore__ inline void End(bool outputDrained = false, bool keepLayoutTransform = false)
+    {
+        Deactivate(outputDrained, keepLayoutTransform);
     }
 };
 
@@ -151,7 +661,7 @@ class SharedBf16Gmm {
     }
 
 public:
-    __aicore__ inline SharedBf16Gmm() : block_(resource_) {}
+    __aicore__ inline explicit SharedBf16Gmm(bool = false) : block_(resource_) {}
     template <class Problem>
     __aicore__ inline void UpdateProblem(const Problem& p, const UrmaMegaMoeImpl::GMMAddrInfo& addr)
     {
@@ -160,13 +670,19 @@ public:
         k_ = p.k;
         addr_ = addr;
     }
-    __aicore__ inline void Begin() {}
-    __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols)
+    __aicore__ inline void Begin(bool = false) {}
+    __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols, uint32_t = UINT32_MAX,
+                                   uint32_t = UINT32_MAX, uint32_t = 0U, uint32_t = 0U)
     {
         Projection(m, n, rows, cols);
         if constexpr (First) Projection(m, n + n_ / 2U, rows, cols);
     }
-    __aicore__ inline void End(bool = false)
+    __aicore__ inline void ComputeHalf(uint32_t m, uint32_t n, uint32_t rows, uint32_t cols, uint32_t = UINT32_MAX,
+                                       uint32_t = UINT32_MAX, uint32_t = 0U, uint32_t = 0U)
+    {
+        Projection(m, n, rows, cols);
+    }
+    __aicore__ inline void End(bool = false, bool = false)
     {
         AscendC::SetFlag<AscendC::HardEvent::FIX_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID0);
@@ -273,10 +789,16 @@ __aicore__ inline Arguments SharedView(const Arguments& a)
     return v;
 }
 template <class S>
+__aicore__ inline Fragment SharedFragmentM(const Arguments& a, uint32_t group, uint32_t stm)
+{
+    const uint32_t row = group * stm;
+    const uint32_t rows = a.config.bs - row < stm ? a.config.bs - row : stm;
+    return {0, 0, row, rows, 0, uint64_t(group) * (a.sharedIntermediate / 256U), uint64_t(group) * (S::kHidden / 256U)};
+}
+template <class S>
 __aicore__ inline Fragment SharedFragment(const Arguments& a, uint32_t group)
 {
-    const uint32_t row = group * 256U, rows = a.config.bs - row < 256U ? a.config.bs - row : 256U;
-    return {0, 0, row, rows, 0, uint64_t(group) * (a.sharedIntermediate / 256), uint64_t(group) * (S::kHidden / 256)};
+    return SharedFragmentM<S>(a, group, 256U);
 }
 template <class T, bool First>
 struct SharedOutputBackend {
@@ -288,7 +810,7 @@ struct SharedOutputBackend {
     {
         SetFlag<HardEvent::FIX_S>(EVENT_ID1);
     }
-    __aicore__ inline void Complete(bool, uint64_t tile, const TraceMeta& m)
+    __aicore__ inline void Complete(bool, uint64_t tile, const TraceMeta& m, int32_t count = 1)
     {
         const auto start = timer.TraceBegin();
         WaitFlag<HardEvent::FIX_S>(EVENT_ID1);
@@ -303,11 +825,11 @@ struct SharedOutputBackend {
                 }
                 resetSeen = true;
             }
-            WriteGmByPassDCache(ComputeFlag(a.sharedGmm1Done, tile), 1);
+            UrmaAtomicAdd(ComputeFlag(a.sharedGmm1Done, tile), count);
         } else {
             // Publish per-group SharedGmm2 completion into the head of sharedRoutedOutput
             // so Reduce can fuse SharedAdd per M256 group without a global barrier.
-            AtomicAdd(ComputeFlag(a.sharedRoutedOutput, tile), 1);
+            UrmaAtomicAdd(ComputeFlag(a.sharedRoutedOutput, tile), count);
         }
     }
 };
@@ -358,81 +880,302 @@ __aicore__ inline bool RunSharedGmm1PreSync(const Arguments& a, uint32_t core, u
 }
 
 template <class S, bool First, class T>
-__aicore__ inline void RunSharedGmm(const Arguments& a, uint32_t core, T& timer, bool hasPreSync = false,
-                                    uint64_t preSyncTile = 0U, bool waitAivReset = false)
+__aicore__ inline bool RunSharedGmm(const Arguments& a, uint32_t core, T& timer, bool hasPreSync = false,
+                                    uint64_t preSyncTile = 0U, bool waitAivReset = false,
+                                    DeferredSharedGmm1Flush* deferredOut = nullptr, bool layoutAlreadySet = false)
 {
+    (void)hasPreSync;
+    (void)preSyncTile;
     auto v = SharedView(a);
     using GmmType = std::conditional_t<S::kSharedBf16, SharedBf16Gmm<First>, SharedMxGmm<First, S::kSharedFp8Nz>>;
-    if constexpr (First && g_coreType == AIC) {
-        if (hasPreSync) {
-            WriteGmByPassDCache(ComputeFlag(a.sharedGmm1Done, preSyncTile), 1);
-        }
-    }
-    GmmType gmm;
+    const bool lowL1 = !First && SharedGmm2UsesLowL1<S>(a.config.bs, a.sharedIntermediate);
+    GmmType gmm(lowL1);
     SharedOutputBackend<T, First> backend{a, timer, waitAivReset ? S::kVectorCores : 0U, false};
-    TileCompletion<SharedOutputBackend<T, First>> pending(backend);
+    DeferredOutput<SharedOutputBackend<T, First>> pending(backend);
+    const uint32_t stm = SharedTileM(a.config.bs);
+    const uint32_t sharedGroups = SharedGroupCount(a.config.bs);
+    const uint32_t tn1 = SharedGmm1TileN<S>(a.config.bs, a.sharedIntermediate);
+    const uint32_t tn2 = SharedGmm2TileN<S>(a.config.bs);
+    const uint32_t nPerHalf = a.sharedIntermediate / tn1;
+    const uint32_t g1PerGroup = 2U * nPerHalf;
+    const uint32_t g2PerGroup = S::kHidden / tn2;
+    const uint32_t g1Total = sharedGroups * g1PerGroup;
+    const uint32_t g2Total = sharedGroups * g2PerGroup;
+    const uint32_t actTilesPerM128 = a.sharedIntermediate / 256U;
     bool active = false;
-    bool skipNext = First && hasPreSync;
-    for (uint32_t group = 0; group < (a.config.bs + 255) / 256; ++group) {
-        const auto f = SharedFragment<S>(a, group);
-        const uint32_t count = First ? a.sharedIntermediate / 256 : S::kHidden / 256;
-        const uint32_t first = FirstOwnedComputeTile(uint64_t(group) * count,
-                                                     RoutedOwnerResidue(First, core, S::kCubeCores), S::kCubeCores);
-        if (first >= count) continue;
-        uint32_t startTile = first;
-        if constexpr (First) {
-            if (skipNext) {
-                skipNext = false;
-                startTile += S::kCubeCores;
-                if (startTile >= count) continue;
-            }
-        }
-        const UrmaMegaMoeImpl::BlockJobContext job{core, S::kCubeCores};
-        auto config =
-            UrmaGmmConfig::BuildGmm1ProblemConfig(FragmentShape<S>(v, f, a.sharedIntermediate), job, kComputeTileM);
-        // Both builders have the same ProblemConfig type; shared gate/up stays planar.
-        if constexpr (!First)
-            config =
-                UrmaGmmConfig::BuildGmm2ProblemConfig(FragmentShape<S>(v, f, a.sharedIntermediate), job, kComputeTileM);
-        auto addr = First ? Gmm1Addresses<S>(v, f, a.sharedIntermediate) : Gmm2Addresses<S>(v, f, a.sharedIntermediate);
-        if constexpr (First) {
+    uint32_t prevGroup = UINT32_MAX;
+    uint32_t waitedM256Group = UINT32_MAX;
+    Fragment curFrag{};
+    const UrmaMegaMoeImpl::BlockJobContext job{core, S::kCubeCores};
+
+    if constexpr (First) {
+        // Column-synchronized same-group SharedGmm1 when tn1 != 256 and groups cleanly divide CubeCores:
+        // all groups read the exact same W1 columns simultaneously (sharedGroups-x L2 multicast hit),
+        // keeping A hot per core and collapsing per-tile FIX_S + AtomicAdd into one batched completion.
+        const bool colSync = (tn1 != 256U) && (sharedGroups >= 2U) && ((S::kCubeCores % sharedGroups) == 0U) &&
+                             ((g1PerGroup % (S::kCubeCores / sharedGroups)) == 0U);
+        if (colSync) {
+            const uint32_t coresPerGroup = S::kCubeCores / sharedGroups;
+            const uint32_t group = core / coresPerGroup;
+            const uint32_t lane = core % coresPerGroup;
+            curFrag = SharedFragmentM<S>(a, group, stm);
+            auto config = UrmaGmmConfig::BuildGmm1ProblemConfig(FragmentShape<S>(v, curFrag, a.sharedIntermediate), job,
+                                                                kComputeTileM);
+            auto addr = Gmm1Addresses<S>(v, curFrag, a.sharedIntermediate);
             if constexpr (S::kSharedBf16) {
-                addr.aGlobal = reinterpret_cast<GM_ADDR>(a.rawBf16X + f.rowBegin * S::kHidden * sizeof(bfloat16_t));
+                addr.aGlobal =
+                    reinterpret_cast<GM_ADDR>(a.rawBf16X + curFrag.rowBegin * S::kHidden * sizeof(bfloat16_t));
                 addr.aScaleGlobal = nullptr;
             } else {
-                addr.aGlobal = reinterpret_cast<GM_ADDR>(a.x + f.rowBegin * S::kHidden);
-                addr.aScaleGlobal = reinterpret_cast<GM_ADDR>(a.xScale + f.rowBegin * (S::kHidden / 32));
+                addr.aGlobal = reinterpret_cast<GM_ADDR>(a.x + curFrag.rowBegin * S::kHidden);
+                addr.aScaleGlobal = reinterpret_cast<GM_ADDR>(a.xScale + curFrag.rowBegin * (S::kHidden / 32U));
+            }
+            gmm.UpdateProblem(config, addr);
+            gmm.Begin(layoutAlreadySet);
+            active = true;
+            TraceMeta lastMeta{};
+            int32_t batchCount = 0;
+            for (uint32_t inGroup = lane; inGroup < g1PerGroup; inGroup += coresPerGroup) {
+                const uint32_t nTile = inGroup >> 1U;
+                const uint32_t half = inGroup & 1U;
+                const uint32_t colOffset = (half * nPerHalf + nTile) * tn1;
+                const uint32_t nextInGroup = inGroup + coresPerGroup;
+                uint32_t nextM = UINT32_MAX, nextCol = UINT32_MAX, nextRows = 0U, nextCols = 0U;
+                if (nextInGroup < g1PerGroup) {
+                    const uint32_t nnTile = nextInGroup >> 1U;
+                    const uint32_t nHalf = nextInGroup & 1U;
+                    nextM = 0U;
+                    nextCol = (nHalf * nPerHalf + nnTile) * tn1;
+                    nextRows = curFrag.rows;
+                    nextCols = tn1;
+                }
+                TraceMeta meta = FragmentTraceMeta(curFrag, group);
+                meta.expert = S::kExperts;
+                meta.tileN = colOffset;
+                meta.columns = tn1;
+                const auto start = timer.TraceBegin();
+                if constexpr (g_coreType == AIC) {
+                    gmm.ComputeHalf(0U, colOffset, curFrag.rows, tn1, nextM, nextCol, nextRows, nextCols);
+                }
+                timer.TraceEnd(TraceEvent::SharedGmm1Tile, start, meta);
+                lastMeta = meta;
+                ++batchCount;
+            }
+            if constexpr (g_coreType == AIC) {
+                if (batchCount > 0) pending.ArmBatch(true, uint64_t(group), batchCount, lastMeta);
             }
         } else {
+            // Unpaired Gate/Up N=tn1 tasks across all CubeCores; adjacent cores own Gate
+            // and Up of the same (group, nTile) so SharedActivation unlocks immediately.
+            // When SharedGmm2 does not balance against SharedGmm1 (small BS), shift by
+            // activeComm so remainder tiles land on Helper AICs instead of delaying Comm AICs.
+            const uint32_t g1Bal = SharedGmm2BalanceG1Total<S>(a.config.bs, a.sharedIntermediate);
+            const uint32_t g1Shift = (g1Bal == 0U) ? (ActiveCommWorkers<S>(a) % S::kCubeCores) : 0U;
+            const uint32_t g1Ord = (core + S::kCubeCores - g1Shift) % S::kCubeCores;
+            for (uint32_t task = g1Ord; task < g1Total; task += S::kCubeCores) {
+                const uint32_t group = task / g1PerGroup;
+                const uint32_t inGroup = task % g1PerGroup;
+                const uint32_t nTile = inGroup >> 1U;
+                const uint32_t half = inGroup & 1U;
+                if (group != prevGroup) {
+                    curFrag = SharedFragmentM<S>(a, group, stm);
+                    auto config = UrmaGmmConfig::BuildGmm1ProblemConfig(
+                        FragmentShape<S>(v, curFrag, a.sharedIntermediate), job, kComputeTileM);
+                    auto addr = Gmm1Addresses<S>(v, curFrag, a.sharedIntermediate);
+                    if constexpr (S::kSharedBf16) {
+                        addr.aGlobal =
+                            reinterpret_cast<GM_ADDR>(a.rawBf16X + curFrag.rowBegin * S::kHidden * sizeof(bfloat16_t));
+                        addr.aScaleGlobal = nullptr;
+                    } else {
+                        addr.aGlobal = reinterpret_cast<GM_ADDR>(a.x + curFrag.rowBegin * S::kHidden);
+                        addr.aScaleGlobal = reinterpret_cast<GM_ADDR>(a.xScale + curFrag.rowBegin * (S::kHidden / 32U));
+                    }
+                    gmm.UpdateProblem(config, addr);
+                    gmm.Begin();
+                    active = true;
+                    prevGroup = group;
+                }
+                const uint32_t colOffset = (half * nPerHalf + nTile) * tn1;
+                TraceMeta meta = FragmentTraceMeta(curFrag, group);
+                meta.expert = S::kExperts;
+                meta.tileN = colOffset;
+                meta.columns = tn1;
+                const auto start = timer.TraceBegin();
+                if constexpr (g_coreType == AIC) gmm.ComputeHalf(0U, colOffset, curFrag.rows, tn1);
+                timer.TraceEnd(TraceEvent::SharedGmm1Tile, start, meta);
+                if constexpr (g_coreType == AIC) {
+                    const uint64_t doneSlot = (tn1 == 256U) ? (uint64_t(group) * nPerHalf + nTile) : uint64_t(group);
+                    pending.AfterSubmit(true, doneSlot, meta);
+                }
+            }
+        }
+    } else {
+        // Right-aligned wave LPT SharedGmm2 + Tail-Wave M-Split when the partial final wave
+        // uses <=50% of CubeCores (splits ONLY those remainder tiles into 128+128 M-halves
+        // sharing W2 in L2, cutting tail-wave latency ~2x with zero extra HBM weight traffic).
+        const uint32_t g1ForBalance = SharedGmm2BalanceG1Total<S>(a.config.bs, a.sharedIntermediate);
+        const uint32_t comm = CommunicationWorkers<S>();
+        const uint32_t activeComm = ActiveCommWorkers<S>(a);
+        const uint32_t helpers = (activeComm < S::kCubeCores) ? (S::kCubeCores - activeComm) : 0U;
+        const bool tailSplit = SharedGmm2TailSplitActive<S>(a.config.bs, a.sharedIntermediate);
+        // Under Streaming Dual-AIV on small BS, Comm AICs (0..activeComm-1) lag Helper AICs
+        // by ~12-18us due to Dispatch + Combine detours. Offload all tail SharedGmm2 tiles onto
+        // Helper AICs so SharedGmm2 completes hidden behind Comm's final GMM2 wave and unlocks
+        // all Reducers ~10-15us earlier (exact SharedGmm2ExpectedFlags unchanged).
+        const bool skipCommShared2 = AsymSkipCommShared2(a) && !tailSplit && StreamingDualAivActive<S>(a, activeComm) &&
+                                     (activeComm > 0U) && (activeComm * 8U <= S::kCubeCores) && (helpers >= 16U) &&
+                                     (stm == 128U);
+        const uint32_t fullWaves = g2Total / S::kCubeCores;
+        const uint32_t tailRem = g2Total % S::kCubeCores;
+        const uint32_t ord = (core + S::kCubeCores - (comm % S::kCubeCores)) % S::kCubeCores;
+        struct Sg2Step {
+            uint32_t group;
+            uint32_t tile;
+            uint32_t m256Group;
+            uint32_t rowBegin;
+            uint32_t rows;
+            bool valid;
+        };
+        auto resolveStep = [&](uint32_t idx) __aicore__ -> Sg2Step {
+            if (skipCommShared2) {
+                const uint32_t hCore = core - activeComm;
+                const uint32_t task = idx * helpers + hCore;
+                const uint32_t group = task / g2PerGroup;
+                const uint32_t tile = task % g2PerGroup;
+                const uint32_t m256Group = (stm == 128U) ? (group >> 1U) : group;
+                const auto f = SharedFragmentM<S>(a, group, stm);
+                return {group, tile, m256Group, static_cast<uint32_t>(f.rowBegin), f.rows, f.rows > 0U};
+            }
+            if (tailSplit && idx == fullWaves) {
+                const uint32_t task = fullWaves * S::kCubeCores + (ord < tailRem ? ord : (ord - tailRem));
+                const uint32_t group = task / g2PerGroup;
+                const uint32_t tile = task % g2PerGroup;
+                const auto f = SharedFragmentM<S>(a, group, stm);
+                if (ord < tailRem) {
+                    const uint32_t r = (f.rows > 128U) ? 128U : f.rows;
+                    return {group, tile, group, static_cast<uint32_t>(f.rowBegin), r, r > 0U};
+                }
+                if (f.rows <= 128U) return {group, tile, group, 0U, 0U, false};
+                return {group, tile, group, static_cast<uint32_t>(f.rowBegin + 128U), f.rows - 128U, true};
+            }
+            const uint32_t task = SharedGmm2WaveTask(core, idx, S::kCubeCores, g1ForBalance, g2Total, S::kHidden,
+                                                     a.sharedIntermediate, comm);
+            const uint32_t group = task / g2PerGroup;
+            const uint32_t tile = task % g2PerGroup;
+            const uint32_t m256Group = (stm == 128U) ? (group >> 1U) : group;
+            const auto f = SharedFragmentM<S>(a, group, stm);
+            return {group, tile, m256Group, static_cast<uint32_t>(f.rowBegin), f.rows, f.rows > 0U};
+        };
+        uint32_t myCount = 0U;
+        if (skipCommShared2) {
+            if (core >= activeComm) {
+                const uint32_t hCore = core - activeComm;
+                myCount = g2Total / helpers + (hCore < (g2Total % helpers) ? 1U : 0U);
+            }
+        } else if (tailSplit) {
+            myCount = fullWaves + (ord < 2U * tailRem ? 1U : 0U);
+            if (myCount > fullWaves && !resolveStep(fullWaves).valid) --myCount;
+        } else {
+            myCount =
+                SharedGmm2MyCount(core, S::kCubeCores, g1ForBalance, g2Total, S::kHidden, a.sharedIntermediate, comm);
+        }
+        if (myCount > 0U) {
+            // Configure full-batch [bs, I] -> [bs, H] base pointers once so cross-group
+            // AB/SA/SB prefetch can stream directly across consecutive SharedGmm2 groups.
+            Fragment fullFrag{0U, 0U, 0U, a.config.bs, 0U, 0U, 0U};
+            auto config = UrmaGmmConfig::BuildGmm2ProblemConfig(FragmentShape<S>(v, fullFrag, a.sharedIntermediate),
+                                                                job, kComputeTileM);
+            auto addr = Gmm2Addresses<S>(v, fullFrag, a.sharedIntermediate);
             if constexpr (S::kSharedBf16) {
-                addr.aGlobal = reinterpret_cast<GM_ADDR>(a.sharedActivation +
-                                                         f.rowBegin * a.sharedIntermediate * sizeof(bfloat16_t));
+                addr.aGlobal = reinterpret_cast<GM_ADDR>(a.sharedActivation);
                 addr.aScaleGlobal = nullptr;
             }
-            addr.gmm2OutGlobal = reinterpret_cast<GM_ADDR>(a.sharedOutput + f.rowBegin * S::kHidden * 2);
-            if constexpr (g_coreType == AIC)
-                WaitComputeFlag(a.sharedActivationDone, group, (a.sharedIntermediate / 256) * ((f.rows + 127) / 128));
+            addr.gmm2OutGlobal = reinterpret_cast<GM_ADDR>(a.sharedOutput);
+            gmm.UpdateProblem(config, addr);
+            gmm.Begin(layoutAlreadySet);
+            active = true;
         }
-        gmm.UpdateProblem(config, addr);
-        gmm.Begin();
-        active = true;
-        for (uint32_t tile = startTile; tile < count; tile += S::kCubeCores) {
-            TraceMeta meta = FragmentTraceMeta(f, group);
+        for (uint32_t idx = 0U; idx < myCount; ++idx) {
+            const Sg2Step cur = resolveStep(idx);
+            const uint32_t group = cur.group;
+            const uint32_t tile = cur.tile;
+            const uint32_t m256Group = cur.m256Group;
+            if (group != prevGroup) {
+                curFrag = SharedFragmentM<S>(a, group, stm);
+                if constexpr (g_coreType == AIC) {
+                    if (m256Group != waitedM256Group) {
+                        const uint32_t m256Row = m256Group * 256U;
+                        const uint32_t m256Rows = a.config.bs - m256Row < 256U ? a.config.bs - m256Row : 256U;
+                        const uint32_t expected = actTilesPerM128 * ((m256Rows + 127U) / 128U);
+                        const bool ready = ReadGmByPassDCache(ComputeFlag(a.sharedActivationDone, m256Group)) >=
+                                           static_cast<int32_t>(expected);
+                        pending.BeforeDependency(ready);
+                        if (!ready) WaitComputeFlag(a.sharedActivationDone, m256Group, expected);
+                        waitedM256Group = m256Group;
+                    }
+                }
+                prevGroup = group;
+            }
+            uint32_t nextM = UINT32_MAX, nextN = UINT32_MAX, nextRows = 0U, nextCols = 0U;
+            if constexpr (g_coreType == AIC) {
+                if (idx + 1U < myCount) {
+                    const Sg2Step nxt = resolveStep(idx + 1U);
+                    bool nextReady = (nxt.m256Group == waitedM256Group);
+                    if (!nextReady) {
+                        const uint32_t nmRow = nxt.m256Group * 256U;
+                        const uint32_t nmRows = a.config.bs - nmRow < 256U ? a.config.bs - nmRow : 256U;
+                        const uint32_t nExp = actTilesPerM128 * ((nmRows + 127U) / 128U);
+                        nextReady = ReadGmByPassDCache(ComputeFlag(a.sharedActivationDone, nxt.m256Group)) >=
+                                    static_cast<int32_t>(nExp);
+                    }
+                    if (nextReady && nxt.valid) {
+                        nextM = nxt.rowBegin;
+                        nextN = nxt.tile * tn2;
+                        nextRows = nxt.rows;
+                        nextCols = tn2;
+                    }
+                }
+            }
+            TraceMeta meta = FragmentTraceMeta(curFrag, group);
             meta.expert = S::kExperts;
-            meta.tileN = tile * 256;
-            meta.columns = 256;
+            meta.row = cur.rowBegin;
+            meta.rows = cur.rows;
+            meta.tileN = tile * tn2;
+            meta.columns = tn2;
             const auto start = timer.TraceBegin();
-            if constexpr (g_coreType == AIC) gmm.Compute(0, tile * 256, f.rows, 256);
-            timer.TraceEnd(First ? TraceEvent::SharedGmm1Tile : TraceEvent::SharedGmm2Tile, start, meta);
-            if constexpr (g_coreType == AIC) pending.AfterSubmit(First, First ? (f.gmm1TileBegin + tile) : group, meta);
+            if constexpr (g_coreType == AIC) {
+                gmm.Compute(cur.rowBegin, tile * tn2, cur.rows, tn2, nextM, nextN, nextRows, nextCols);
+            }
+            timer.TraceEnd(TraceEvent::SharedGmm2Tile, start, meta);
+            if constexpr (g_coreType == AIC) pending.AfterSubmit(false, m256Group, meta);
         }
     }
-    if constexpr (g_coreType == AIC) pending.Flush();
+    bool keepLayoutTransform = false;
+    if constexpr (g_coreType == AIC) {
+        if constexpr (First && S::kSharedFp8Nz && !S::kSharedBf16) {
+            if (deferredOut != nullptr && active && pending.IsPending()) {
+                deferredOut->pending = true;
+                deferredOut->slot = pending.PendingTile();
+                deferredOut->count = pending.PendingCount();
+                deferredOut->waitVectorCores = backend.waitVectorCores;
+                deferredOut->resetSeen = backend.resetSeen;
+                deferredOut->meta = pending.PendingMeta();
+                pending.Detach();
+                keepLayoutTransform = true;
+            }
+        }
+        pending.Flush();
+    }
     if (active) {
         const auto start = timer.TraceBegin();
-        gmm.End(First && g_coreType == AIC);  // W8 has no paired AIV0 context to retire.
+        gmm.End(g_coreType == AIC, keepLayoutTransform);
         timer.TraceEnd(First ? TraceEvent::SharedGmm1Drain : TraceEvent::SharedGmm2Drain, start);
+    } else if constexpr (g_coreType == AIC && S::kSharedFp8Nz && !S::kSharedBf16) {
+        if (layoutAlreadySet) {
+            AscendC::SetMMLayoutTransform(false);
+        }
     }
+    return backend.resetSeen;
 }
 
 struct SharedWaitScope {
@@ -452,15 +1195,29 @@ struct SharedWaitScope {
 template <class S>
 class SharedActivationState {
 public:
-    __aicore__ inline SharedActivationState(const Arguments& a, uint32_t worker, Timer& t)
-        : a_(a), worker_(worker), timer_(t)
+    __aicore__ inline SharedActivationState(const Arguments& a, uint32_t worker, Timer& t,
+                                            uint32_t workers = S::kCubeCores)
+        : a_(a), worker_(worker), workers_(workers), timer_(t)
     {
         total_ = SharedTaskCount(a.config.bs, a.sharedIntermediate);
-        owned_ = SharedOwnedTasks(total_, worker, S::kCubeCores);
+        owned_ = SharedOwnedTasks(total_, worker_, workers_);
+    }
+    __aicore__ inline void ResetWorkers(uint32_t worker, uint32_t workers)
+    {
+        worker_ = worker;
+        workers_ = workers;
+        owned_ = SharedOwnedTasks(total_, worker_, workers_);
+        finished_ = 0U;
+        cursor_ = 0U;
+        for (uint32_t w = 0U; w < kSharedDoneWords; ++w) done_[w] = 0ULL;
     }
     __aicore__ inline bool Done() const
     {
         return finished_ == owned_;
+    }
+    __aicore__ inline uint32_t TotalTasks() const
+    {
+        return total_;
     }
     template <class BeforeWork>
     __aicore__ inline bool TryOne(BeforeWork& before)
@@ -468,7 +1225,7 @@ public:
         for (uint32_t j = 0; j < owned_; ++j) {
             const uint32_t local = (cursor_ + j) % owned_;
             if (done_[local / 64] & (uint64_t{1} << (local % 64))) continue;
-            const uint32_t task = worker_ + local * S::kCubeCores;
+            const uint32_t task = worker_ + local * workers_;
             const auto assignment = SharedTaskAt(task, a_.sharedIntermediate);
             const uint32_t group = assignment.group, tile = assignment.tile, slice = assignment.slice;
             const auto f = SharedFragment<S>(a_, group);
@@ -476,7 +1233,17 @@ public:
                 Mark(local);
                 continue;
             }
-            if (!ReadGmByPassDCache(ComputeFlag(a_.sharedGmm1Done, f.gmm1TileBegin + tile))) continue;
+            const uint32_t tn1 = SharedGmm1TileN<S>(a_.config.bs, a_.sharedIntermediate);
+            if (tn1 != 256U) {
+                const int32_t expectedGmm1 = static_cast<int32_t>(2U * (a_.sharedIntermediate / tn1));
+                if (ReadGmByPassDCache(ComputeFlag(a_.sharedGmm1Done, group)) < expectedGmm1) continue;
+            } else {
+                const uint64_t gmm1FlagIdx =
+                    (SharedTileM(a_.config.bs) == 128U)
+                        ? (uint64_t(group * 2U + slice) * (a_.sharedIntermediate / 256U) + tile)
+                        : (f.gmm1TileBegin + tile);
+                if (ReadGmByPassDCache(ComputeFlag(a_.sharedGmm1Done, gmm1FlagIdx)) < 2) continue;
+            }
             before.Before();  // End a prior idle bar before recording actual shared work.
             // Soft shared activation must never overwrite the low128KiB FIX
             // mailbox, even while no issue has yet been observed by Scalar.
@@ -591,6 +1358,7 @@ private:
     }
     const Arguments& a_;
     uint32_t worker_;
+    uint32_t workers_;
     Timer& timer_;
     uint64_t done_[kSharedDoneWords]{};  // BS16384/I16384: at most293 tasks per AIV1
     uint32_t total_ = 0, owned_ = 0, finished_ = 0, cursor_ = 0;

@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -36,12 +38,449 @@ uint64_t Address(const torch::Tensor& tensor)
     return reinterpret_cast<uint64_t>(tensor.data_ptr());
 }
 
-uint32_t SelectCv(int64_t world, int64_t bs, bool variable_token_counts)
+enum class AutoToggle : int { Off = 0, On = 1, Auto = 2 };
+
+AutoToggle ParseAutoToggleEnv(const char* name, AutoToggle default_val)
 {
-    if (variable_token_counts) {
-        return world == 16 ? 128U : 256U;
+    const char* raw = std::getenv(name);
+    if (raw == nullptr || *raw == '\0') return default_val;
+    if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "off") == 0 || std::strcmp(raw, "OFF") == 0) {
+        return AutoToggle::Off;
     }
-    return world == 16 && bs <= 2560 ? 128U : 256U;
+    if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "on") == 0 || std::strcmp(raw, "ON") == 0) {
+        return AutoToggle::On;
+    }
+    if (std::strcmp(raw, "auto") == 0 || std::strcmp(raw, "AUTO") == 0) {
+        return AutoToggle::Auto;
+    }
+    TORCH_CHECK(false, name, " must be 0, 1, or auto; got '", raw, "'");
+}
+
+int64_t ParsePositiveIntEnv(const char* name, int64_t default_val)
+{
+    const char* raw = std::getenv(name);
+    if (raw == nullptr || *raw == '\0') return default_val;
+    char* end = nullptr;
+    const long long val = std::strtoll(raw, &end, 10);
+    TORCH_CHECK(end != raw && *end == '\0' && val > 0, name, " must be a positive integer; got '", raw, "'");
+    return static_cast<int64_t>(val);
+}
+
+bool IsAscend950DtSoc()
+{
+    static const bool is_950dt = []() {
+        const char* soc = aclrtGetSocName();
+        return soc != nullptr && std::strncmp(soc, "Ascend950DT", 11) == 0;
+    }();
+    return is_950dt;
+}
+
+uint32_t ResolveZeroReorderMode(int64_t bs, bool use_direct_urma)
+{
+    if (!use_direct_urma) return 0U;
+    const AutoToggle toggle = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_ZERO_REORDER", AutoToggle::Auto);
+    const char* raw_max_bs = std::getenv("DEEPEP_MEGAMOE_URMA_ZERO_REORDER_MAX_BS");
+    // Runtime ZeroReorderActive guard falls back cleanly to 16-CV ring Reorder if receiveRows > gmm2CapacityRows.
+    const bool within_budget = (raw_max_bs != nullptr && *raw_max_bs != '\0')
+                                   ? (bs <= ParsePositiveIntEnv("DEEPEP_MEGAMOE_URMA_ZERO_REORDER_MAX_BS", 2048))
+                                   : true;
+    const bool enable = (toggle == AutoToggle::On) || (toggle == AutoToggle::Auto && within_budget);
+    return enable ? 1U : 0U;
+}
+
+bool ZeroReorderPossible(bool use_direct_urma)
+{
+    if (!use_direct_urma) return false;
+    return ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_ZERO_REORDER", AutoToggle::Auto) != AutoToggle::Off;
+}
+
+uint64_t ReceiveXPeerSkewRows(int64_t world, int64_t max_tokens, int64_t topk, int64_t hidden)
+{
+    const AutoToggle toggle = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_RECVX_SKEW", AutoToggle::Auto);
+    if (toggle == AutoToggle::Off || world < 4) return 0ULL;
+    const uint64_t base_bytes =
+        static_cast<uint64_t>(max_tokens) * static_cast<uint64_t>(topk) * static_cast<uint64_t>(hidden);
+    if (toggle == AutoToggle::Auto && (base_bytes % 65536ULL) != 0ULL) return 0ULL;
+    // Skew per-peer receiveX stride by 13 rows (65 KiB at H=5120, odd in 1 KiB & 64 KiB,
+    // 512B-aligned; 14 rows if hidden%512!=0) so multi-peer GatherDirect reads spread evenly
+    // across HBM channels and L2 sets instead of colliding 16-to-1 on power-of-2 BS strides.
+    return (hidden % 512 == 0) ? 13ULL : 14ULL;
+}
+
+uint32_t ResolveZeroPackFlags()
+{
+    const char* raw = std::getenv("DEEPEP_MEGAMOE_URMA_ZERO_PACK_FLAGS");
+    uint32_t flags = 0U;
+    if (raw == nullptr || *raw == '\0') {
+        // Default: MTE3 tiny payloads (<= 128 KiB/QP). On FullMesh (CLOS=0, 1 QP/peer),
+        // 64-thread SIMT 64B WQEs + local gathered xScale WQE strictly beat scalar Multi-SGE
+        // and blocking remote MTE3 xScale across BS=128..1024; CLOS=1 (4 QPs/peer) retains
+        // Multi-SGE + direct MTE3 xScale unless overridden via env.
+        // Asymmetric dual-AIV weight dequantization is enabled by default ONLY on Ascend950DT
+        // (high HBM bandwidth); Ascend950PR stays on Single-AIV0 (1:0).
+        bool use_clos = false;
+        try {
+            use_clos = UseClosDirectUrma();
+        } catch (...) {
+            use_clos = false;
+        }
+        const bool is_950dt = IsAscend950DtSoc();
+        // On 950DT POD, allow MTE3 for tiny payloads (<= 128 KiB/QP); on 950PR, disable
+        // default remote MTE3 small-payload path so CLOS peers never stall on remote MTE3.
+        const uint32_t default_mte_units64k = is_950dt ? 2U : 0U;
+        const uint32_t default_asym = is_950dt ? MegaMoeUrma::kZeroPackAsymAuto : 0U;
+        const uint32_t default_wave = is_950dt ? MegaMoeUrma::kZeroPackWaveFat3 : 0U;
+        flags = MegaMoeUrma::kZeroPackFlagRelaxSharedHead | MegaMoeUrma::kZeroPackFlagSmallBsDualQp |
+                MegaMoeUrma::kZeroPackFlagWave12 | MegaMoeUrma::kZeroPackFlagContiguousWave |
+                MegaMoeUrma::kZeroPackFlagDeferSharedFix | (default_asym << MegaMoeUrma::kZeroPackAsymShift) |
+                (default_mte_units64k << MegaMoeUrma::kZeroPackMteMaxShift) |
+                (default_wave << MegaMoeUrma::kZeroPackWaveShift);
+        // Only enable Multi-SGE + direct MTE3 xScale by default on 950DT POD 4-QP CLOS hybrid;
+        // 950PR stays on 1-QP 64-thread SIMT 64B WQEs + Dispatch2CvDb regardless of CLOS=0/1.
+        if (use_clos && is_950dt) {
+            flags |= MegaMoeUrma::kZeroPackFlagMultiSgeToken | MegaMoeUrma::kZeroPackFlagMteScale;
+        } else {
+            flags |= MegaMoeUrma::kZeroPackFlagDispatch2CvDb;
+        }
+    } else {
+        char* end = nullptr;
+        const unsigned long val = std::strtoul(raw, &end, 0);
+        TORCH_CHECK(end != raw && *end == '\0', "DEEPEP_MEGAMOE_URMA_ZERO_PACK_FLAGS must be an integer; got '", raw,
+                    "'");
+        flags = static_cast<uint32_t>(val);
+    }
+    const AutoToggle msge_tok = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_MULTI_SGE_TOKEN", AutoToggle::Auto);
+    if (msge_tok == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kZeroPackFlagMultiSgeToken;
+    } else if (msge_tok == AutoToggle::On) {
+        flags |= MegaMoeUrma::kZeroPackFlagMultiSgeToken;
+    }
+    const AutoToggle mte_scale = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_MTE_SCALE", AutoToggle::Auto);
+    if (mte_scale == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kZeroPackFlagMteScale;
+    } else if (mte_scale == AutoToggle::On) {
+        flags |= MegaMoeUrma::kZeroPackFlagMteScale;
+    }
+    const AutoToggle mte_mesh = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_MTE_MESH_QP", AutoToggle::Auto);
+    if (mte_mesh == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kZeroPackFlagMteMeshQp;
+    } else if (mte_mesh == AutoToggle::On) {
+        flags |= MegaMoeUrma::kZeroPackFlagMteMeshQp;
+    }
+    const AutoToggle wide_gmm2 = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_WIDE_GMM2", AutoToggle::Auto);
+    if (wide_gmm2 == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kZeroPackFlagWideGmm2;
+    } else if (wide_gmm2 == AutoToggle::On) {
+        flags |= MegaMoeUrma::kZeroPackFlagWideGmm2;
+    }
+    const AutoToggle no_late_prered = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_NO_LATE_PREREDUCE", AutoToggle::Auto);
+    if (no_late_prered == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kZeroPackFlagNoLatePreReduce;
+    } else if (no_late_prered == AutoToggle::On) {
+        flags |= MegaMoeUrma::kZeroPackFlagNoLatePreReduce;
+    }
+    const AutoToggle defer_sh_fix = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_DEFER_SHARED_FIX", AutoToggle::Auto);
+    if (defer_sh_fix == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kZeroPackFlagDeferSharedFix;
+    } else if (defer_sh_fix == AutoToggle::On) {
+        flags |= MegaMoeUrma::kZeroPackFlagDeferSharedFix;
+    }
+    const AutoToggle disp_2cv = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_DISP_2CV_DB", AutoToggle::Auto);
+    if (disp_2cv == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kZeroPackFlagDispatch2CvDb;
+    } else if (disp_2cv == AutoToggle::On) {
+        flags |= MegaMoeUrma::kZeroPackFlagDispatch2CvDb;
+    }
+    const AutoToggle comb_128 = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_COMBINE_128", AutoToggle::Auto);
+    if (comb_128 == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kZeroPackFlagCombine128;
+    } else if (comb_128 == AutoToggle::On) {
+        flags |= MegaMoeUrma::kZeroPackFlagCombine128;
+    }
+    if (const char* raw_asym = std::getenv("DEEPEP_MEGAMOE_URMA_ASYM_MODE"); raw_asym != nullptr && *raw_asym != '\0') {
+        uint32_t asym_bits = IsAscend950DtSoc() ? MegaMoeUrma::kZeroPackAsymAuto : 0U;
+        if (std::strcmp(raw_asym, "auto") == 0 || std::strcmp(raw_asym, "AUTO") == 0) {
+            asym_bits = IsAscend950DtSoc() ? MegaMoeUrma::kZeroPackAsymAuto : 0U;
+        } else if (std::strcmp(raw_asym, "0") == 0 || std::strcmp(raw_asym, "off") == 0 ||
+                   std::strcmp(raw_asym, "OFF") == 0 || std::strcmp(raw_asym, "1:0") == 0) {
+            asym_bits = 0U;
+        } else if (std::strcmp(raw_asym, "1") == 0 || std::strcmp(raw_asym, "4:1") == 0) {
+            asym_bits = 1U;
+        } else if (std::strcmp(raw_asym, "2") == 0 || std::strcmp(raw_asym, "3:1") == 0) {
+            asym_bits = 2U;
+        } else if (std::strcmp(raw_asym, "3") == 0 || std::strcmp(raw_asym, "2:1") == 0) {
+            asym_bits = 3U;
+        } else if (std::strcmp(raw_asym, "4") == 0 || std::strcmp(raw_asym, "5:3") == 0) {
+            asym_bits = 4U;
+        } else if (std::strcmp(raw_asym, "5") == 0 || std::strcmp(raw_asym, "1:1") == 0) {
+            asym_bits = 5U;
+        } else {
+            TORCH_CHECK(false, "DEEPEP_MEGAMOE_URMA_ASYM_MODE must be auto, 0..5, or 1:0/4:1/3:1/2:1/5:3/1:1; got '",
+                        raw_asym, "'");
+        }
+        flags = (flags & ~(MegaMoeUrma::kZeroPackAsymMask << MegaMoeUrma::kZeroPackAsymShift)) |
+                (asym_bits << MegaMoeUrma::kZeroPackAsymShift);
+    }
+    const AutoToggle asym_force128 = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_ASYM_FORCE128", AutoToggle::Auto);
+    if (asym_force128 == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kZeroPackFlagAsymForce128;
+    } else if (asym_force128 == AutoToggle::On) {
+        flags |= MegaMoeUrma::kZeroPackFlagAsymForce128;
+    }
+    if (const char* raw_cw = std::getenv("DEEPEP_MEGAMOE_URMA_COMM_WEIGHT_MODE");
+        raw_cw != nullptr && *raw_cw != '\0') {
+        char* end = nullptr;
+        const long cw = std::strtol(raw_cw, &end, 10);
+        TORCH_CHECK(end != raw_cw && *end == '\0' && cw >= 0 && cw <= 6,
+                    "DEEPEP_MEGAMOE_URMA_COMM_WEIGHT_MODE must be in [0, 6]; got '", raw_cw, "'");
+        flags = (flags & ~(MegaMoeUrma::kZeroPackCommWeightMask << MegaMoeUrma::kZeroPackCommWeightShift)) |
+                (static_cast<uint32_t>(cw) << MegaMoeUrma::kZeroPackCommWeightShift);
+    }
+    if (const char* raw_wg = std::getenv("DEEPEP_MEGAMOE_URMA_WAVE_GROUPS"); raw_wg != nullptr && *raw_wg != '\0') {
+        const int64_t wg = ParsePositiveIntEnv("DEEPEP_MEGAMOE_URMA_WAVE_GROUPS", 8);
+        TORCH_CHECK(wg >= 1 && wg <= static_cast<int64_t>(MegaMoeUrma::kZeroPackWaveMask),
+                    "DEEPEP_MEGAMOE_URMA_WAVE_GROUPS must be in [1, 31]; got ", wg);
+        flags = (flags & ~(MegaMoeUrma::kZeroPackWaveMask << MegaMoeUrma::kZeroPackWaveShift)) |
+                (static_cast<uint32_t>(wg) << MegaMoeUrma::kZeroPackWaveShift);
+    }
+    if (const char* raw_fw = std::getenv("DEEPEP_MEGAMOE_URMA_FAT_WAVE"); raw_fw != nullptr && *raw_fw != '\0') {
+        char* end = nullptr;
+        const long fw = std::strtol(raw_fw, &end, 10);
+        TORCH_CHECK(end != raw_fw && *end == '\0' && fw >= 0 && fw <= 2,
+                    "DEEPEP_MEGAMOE_URMA_FAT_WAVE must be in [0, 2]; got '", raw_fw, "'");
+        const uint32_t enc =
+            (fw == 1L) ? MegaMoeUrma::kZeroPackWaveFat4 : ((fw == 2L) ? MegaMoeUrma::kZeroPackWaveFat3 : 0U);
+        flags = (flags & ~(MegaMoeUrma::kZeroPackWaveMask << MegaMoeUrma::kZeroPackWaveShift)) |
+                (enc << MegaMoeUrma::kZeroPackWaveShift);
+    }
+    if (const char* raw_mte_kb = std::getenv("DEEPEP_MEGAMOE_URMA_MTE_MAX_KB");
+        raw_mte_kb != nullptr && *raw_mte_kb != '\0') {
+        char* end = nullptr;
+        const long kb = std::strtol(raw_mte_kb, &end, 10);
+        TORCH_CHECK(end != raw_mte_kb && *end == '\0' && kb >= 0,
+                    "DEEPEP_MEGAMOE_URMA_MTE_MAX_KB must be a non-negative integer; got '", raw_mte_kb, "'");
+        const uint32_t units =
+            (kb == 0) ? 0U : static_cast<uint32_t>(std::min<long>((kb + 63L) / 64L, MegaMoeUrma::kZeroPackMteMaxMask));
+        flags = (flags & ~(MegaMoeUrma::kZeroPackMteMaxMask << MegaMoeUrma::kZeroPackMteMaxShift)) |
+                (units << MegaMoeUrma::kZeroPackMteMaxShift);
+    }
+    return flags;
+}
+
+uint32_t ResolveAsymSchedFlags()
+{
+    uint32_t flags = 0U;
+    if (const char* raw = std::getenv("DEEPEP_MEGAMOE_URMA_ASYM_SCHED"); raw != nullptr && *raw != '\0') {
+        char* end = nullptr;
+        const unsigned long val = std::strtoul(raw, &end, 0);
+        TORCH_CHECK(end != raw && *end == '\0', "DEEPEP_MEGAMOE_URMA_ASYM_SCHED must be an integer; got '", raw, "'");
+        flags = static_cast<uint32_t>(val);
+    } else {
+        // Verified closed-form defaults (zero balanced overhead, large skewed/hotspot wins):
+        // - Universal: fast O(1) cvLastGroup Combine probe + scalar Combine WQEs + burst Dispatch
+        //   + post-CV0 multi-CV Dispatch coalescing + roofline cost-weighted wave slicing
+        //   + small-BS (bs*topK<=4096) Helper-AIV0 RouteExchange offload & t=0 PeerStart.
+        // - Ascend 950DT only: periodic Dual-AIV GMM1(mode 3) + intermediate GMM2(mode 5) with
+        //   tail-1 detach (TS=1), final-tile Combine detour (CP=7), Clean Late-Join Wave-0 Tile #0
+        //   (dInitComm=1, dInitHelper=auto [1 iff shG1Tiles > kCubeCores], zero PausePrologueUb),
+        //   row-adaptive GMM1 head (>48 -> head=8), closed-form auto-deferred Helper SharedActivation,
+        //   Helper-only tail SharedGmm2 offload (activeComm*8<=C && stm==128), and Low-UB xScale
+        //   Dispatch cache (outRows > 256).
+        flags = MegaMoeUrma::kAsymSchedFlagFastCommCombine | MegaMoeUrma::kAsymSchedFlagCoalesceDispCv |
+                MegaMoeUrma::kAsymSchedFlagCostSliceWave | MegaMoeUrma::kAsymSchedFlagEarlyStartup;
+        if (IsAscend950DtSoc()) {
+            flags |= (1U << MegaMoeUrma::kAsymSchedTailSkipShift) | (1U << MegaMoeUrma::kAsymSchedInitCommShift) |
+                     (7U << MegaMoeUrma::kAsymSchedInitHelperShift) | (7U << MegaMoeUrma::kAsymSchedCombPeriodShift) |
+                     MegaMoeUrma::kAsymSchedFlagRowAdaptHead | MegaMoeUrma::kAsymSchedFlagDeferSharedAct |
+                     MegaMoeUrma::kAsymSchedFlagSkipCommShared2 | MegaMoeUrma::kAsymSchedFlagUbXScaleDisp;
+        }
+    }
+    auto parse_small_uint = [](const char* name, uint32_t max_val, uint32_t& out_val) -> bool {
+        const char* raw = std::getenv(name);
+        if (raw == nullptr || *raw == '\0') return false;
+        if (std::strcmp(raw, "auto") == 0 || std::strcmp(raw, "AUTO") == 0) {
+            out_val = max_val;
+            return true;
+        }
+        char* end = nullptr;
+        const long v = std::strtol(raw, &end, 10);
+        TORCH_CHECK(end != raw && *end == '\0' && v >= 0 && v <= static_cast<long>(max_val), name, " must be in [0, ",
+                    max_val, "]; got '", raw, "'");
+        out_val = static_cast<uint32_t>(v);
+        return true;
+    };
+    uint32_t v = 0U;
+    if (parse_small_uint("DEEPEP_MEGAMOE_URMA_ASYM_TAIL_SKIP", MegaMoeUrma::kAsymSchedTailSkipMask, v)) {
+        flags = (flags & ~(MegaMoeUrma::kAsymSchedTailSkipMask << MegaMoeUrma::kAsymSchedTailSkipShift)) |
+                (v << MegaMoeUrma::kAsymSchedTailSkipShift);
+    }
+    if (parse_small_uint("DEEPEP_MEGAMOE_URMA_ASYM_INIT_COMM", MegaMoeUrma::kAsymSchedInitCommMask, v)) {
+        flags = (flags & ~(MegaMoeUrma::kAsymSchedInitCommMask << MegaMoeUrma::kAsymSchedInitCommShift)) |
+                (v << MegaMoeUrma::kAsymSchedInitCommShift);
+    }
+    if (parse_small_uint("DEEPEP_MEGAMOE_URMA_ASYM_INIT_HELPER", MegaMoeUrma::kAsymSchedInitHelperMask, v)) {
+        flags = (flags & ~(MegaMoeUrma::kAsymSchedInitHelperMask << MegaMoeUrma::kAsymSchedInitHelperShift)) |
+                (v << MegaMoeUrma::kAsymSchedInitHelperShift);
+    }
+    if (parse_small_uint("DEEPEP_MEGAMOE_URMA_ASYM_COMB_PERIOD", MegaMoeUrma::kAsymSchedCombPeriodMask, v)) {
+        flags = (flags & ~(MegaMoeUrma::kAsymSchedCombPeriodMask << MegaMoeUrma::kAsymSchedCombPeriodShift)) |
+                (v << MegaMoeUrma::kAsymSchedCombPeriodShift);
+    }
+    if (parse_small_uint("DEEPEP_MEGAMOE_URMA_ASYM_DISP_PERIOD", MegaMoeUrma::kAsymSchedDispPeriodMask, v)) {
+        flags = (flags & ~(MegaMoeUrma::kAsymSchedDispPeriodMask << MegaMoeUrma::kAsymSchedDispPeriodShift)) |
+                (v << MegaMoeUrma::kAsymSchedDispPeriodShift);
+    }
+    if (parse_small_uint("DEEPEP_MEGAMOE_URMA_ASYM_GMM2_STYLE", MegaMoeUrma::kAsymSchedGmm2StyleMask, v)) {
+        flags = (flags & ~(MegaMoeUrma::kAsymSchedGmm2StyleMask << MegaMoeUrma::kAsymSchedGmm2StyleShift)) |
+                (v << MegaMoeUrma::kAsymSchedGmm2StyleShift);
+    }
+    if (parse_small_uint("DEEPEP_MEGAMOE_URMA_ASYM_GMM1_BOOST", MegaMoeUrma::kAsymSchedGmm1BoostMask, v)) {
+        flags = (flags & ~(MegaMoeUrma::kAsymSchedGmm1BoostMask << MegaMoeUrma::kAsymSchedGmm1BoostShift)) |
+                (v << MegaMoeUrma::kAsymSchedGmm1BoostShift);
+    }
+    const AutoToggle no_s0_pre = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_NO_STEP0_PREGATHER", AutoToggle::Auto);
+    if (no_s0_pre == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kAsymSchedFlagNoStep0PreGather;
+    } else if (no_s0_pre == AutoToggle::On) {
+        flags |= MegaMoeUrma::kAsymSchedFlagNoStep0PreGather;
+    }
+    const AutoToggle early_start = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_EARLY_STARTUP", AutoToggle::Auto);
+    if (early_start == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kAsymSchedFlagEarlyStartup;
+    } else if (early_start == AutoToggle::On) {
+        flags |= MegaMoeUrma::kAsymSchedFlagEarlyStartup;
+    }
+    const AutoToggle early_cv0 = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_EARLY_CV0", AutoToggle::Auto);
+    if (early_cv0 == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kAsymSchedFlagEarlyCv0;
+    } else if (early_cv0 == AutoToggle::On) {
+        flags |= MegaMoeUrma::kAsymSchedFlagEarlyCv0;
+    }
+    const AutoToggle helper_g2_g = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_HELPER_GMM2_GATHER", AutoToggle::Auto);
+    if (helper_g2_g == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kAsymSchedFlagHelperGmm2Gather;
+    } else if (helper_g2_g == AutoToggle::On) {
+        flags |= MegaMoeUrma::kAsymSchedFlagHelperGmm2Gather;
+    }
+    const AutoToggle fast_comb = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_FAST_COMBINE", AutoToggle::Auto);
+    if (fast_comb == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kAsymSchedFlagFastCommCombine;
+    } else if (fast_comb == AutoToggle::On) {
+        flags |= MegaMoeUrma::kAsymSchedFlagFastCommCombine;
+    }
+    const AutoToggle early_sh_act = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_EARLY_SHARED_ACT", AutoToggle::Auto);
+    if (early_sh_act == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kAsymSchedFlagEarlySharedAct;
+    } else if (early_sh_act == AutoToggle::On) {
+        flags |= MegaMoeUrma::kAsymSchedFlagEarlySharedAct;
+    }
+    if (parse_small_uint("DEEPEP_MEGAMOE_URMA_HEAD_SHARED2", MegaMoeUrma::kAsymSchedHeadShared2Mask, v)) {
+        flags = (flags & ~(MegaMoeUrma::kAsymSchedHeadShared2Mask << MegaMoeUrma::kAsymSchedHeadShared2Shift)) |
+                (v << MegaMoeUrma::kAsymSchedHeadShared2Shift);
+    }
+    const AutoToggle row_adapt = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_ROW_ADAPT_HEAD", AutoToggle::Auto);
+    if (row_adapt == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kAsymSchedFlagRowAdaptHead;
+    } else if (row_adapt == AutoToggle::On) {
+        flags |= MegaMoeUrma::kAsymSchedFlagRowAdaptHead;
+    }
+    const AutoToggle cost_slice = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_COST_SLICE", AutoToggle::Auto);
+    if (cost_slice == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kAsymSchedFlagCostSliceWave;
+    } else if (cost_slice == AutoToggle::On) {
+        flags |= MegaMoeUrma::kAsymSchedFlagCostSliceWave;
+    }
+    const AutoToggle gmm2_full_ub = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_GMM2_FULL_UB", AutoToggle::Auto);
+    if (gmm2_full_ub == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kAsymSchedFlagGmm2FullUb;
+    } else if (gmm2_full_ub == AutoToggle::On) {
+        flags |= MegaMoeUrma::kAsymSchedFlagGmm2FullUb;
+    }
+    const AutoToggle coal_disp = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_COALESCE_DISP_CV", AutoToggle::Auto);
+    if (coal_disp == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kAsymSchedFlagCoalesceDispCv;
+    } else if (coal_disp == AutoToggle::On) {
+        flags |= MegaMoeUrma::kAsymSchedFlagCoalesceDispCv;
+    }
+    const AutoToggle defer_sha = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_DEFER_SHARED_ACT", AutoToggle::Auto);
+    if (defer_sha == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kAsymSchedFlagDeferSharedAct;
+    } else if (defer_sha == AutoToggle::On) {
+        flags |= MegaMoeUrma::kAsymSchedFlagDeferSharedAct;
+    }
+    const AutoToggle skip_comm_sh2 = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_SKIP_COMM_SHARED2", AutoToggle::Auto);
+    if (skip_comm_sh2 == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kAsymSchedFlagSkipCommShared2;
+    } else if (skip_comm_sh2 == AutoToggle::On) {
+        flags |= MegaMoeUrma::kAsymSchedFlagSkipCommShared2;
+    }
+    const AutoToggle ub_xscale = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_UB_XSCALE_DISP", AutoToggle::Auto);
+    if (ub_xscale == AutoToggle::Off) {
+        flags &= ~MegaMoeUrma::kAsymSchedFlagUbXScaleDisp;
+    } else if (ub_xscale == AutoToggle::On) {
+        flags |= MegaMoeUrma::kAsymSchedFlagUbXScaleDisp;
+    }
+    return flags;
+}
+
+int64_t ReservedFlagCv(int64_t max_tokens, int64_t topk)
+{
+    // Reserve ready-flag capacity down to the smallest power-of-2 CV in [16, 128] that stays
+    // strictly within kMaxPeerChunks (1024), so any per-BS adaptive CV shares identical
+    // symmetric buffer offsets even when small BS runs reuse a larger max_tokens buffer.
+    const int64_t rows = max_tokens * topk;
+    if (rows <= 16384) return 16;
+    if (rows <= 32768) return 32;
+    if (rows <= 65536) return 64;
+    return 128;
+}
+
+uint32_t SelectCv(int64_t world, int64_t max_tokens, int64_t bs, int64_t topk, bool variable_token_counts,
+                  bool use_direct_urma)
+{
+    const int64_t min_cv = ReservedFlagCv(max_tokens, topk);
+    const AutoToggle zr = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_ZERO_REORDER", AutoToggle::Auto);
+    const bool small_bs_opt = use_direct_urma || (zr != AutoToggle::Off);
+    const char* raw_small_cv = std::getenv("DEEPEP_MEGAMOE_URMA_SMALL_BS_CV");
+    if (!variable_token_counts && small_bs_opt && raw_small_cv != nullptr && *raw_small_cv != '\0' &&
+        std::strcmp(raw_small_cv, "auto") != 0 && std::strcmp(raw_small_cv, "AUTO") != 0) {
+        const int64_t small_cv = ParsePositiveIntEnv("DEEPEP_MEGAMOE_URMA_SMALL_BS_CV", 128);
+        const bool valid_pow2 =
+            (small_cv == 16 || small_cv == 32 || small_cv == 64 || small_cv == 128 || small_cv == 256);
+        TORCH_CHECK(valid_pow2 && small_cv >= min_cv, "DEEPEP_MEGAMOE_URMA_SMALL_BS_CV must be a power of 2 in [",
+                    min_cv, ", 256]; got ", small_cv);
+        if (bs <= 1024 || small_cv >= 128) {
+            return static_cast<uint32_t>(small_cv);
+        }
+    }
+    if (variable_token_counts) {
+        return (world == 16 || max_tokens <= 1024) ? 128U : 256U;
+    }
+    // Closed-form adaptive small-BS CV for uniform-BS Zero-Pack:
+    // Wave 0 consumes ~1/6 of local experts (~avg_peer_rows / 6 per peer).
+    // Choose CV to cover Wave 0 in 1 single PUT round without spilling into CV 1:
+    //   wave0_peer = ceil(avg_peer_rows / 6)
+    //   target     = (wave0_peer <= 16) ? (wave0_peer * 2) : wave0_peer
+    // rounded to a power of 2 in [min_cv, 128]:
+    //   EP16 K=6: BS128->16, BS256->32, BS512->32/64, BS1024->64/128
+    //   EP8  K=6: BS128->32, BS256->32, BS512->64,    BS1024->128
+    if (use_direct_urma && min_cv < 128 && bs * topk <= 6144) {
+        const int64_t avg_peer_rows = (bs * topk + world - 1) / world;
+        const int64_t wave0_peer = std::max<int64_t>(1, (avg_peer_rows + 5) / 6);
+        const int64_t target = (wave0_peer <= 16) ? (wave0_peer * 2) : wave0_peer;
+        uint32_t cv = static_cast<uint32_t>(min_cv);
+        while (cv < 128U && static_cast<int64_t>(cv) < target) {
+            cv <<= 1U;
+        }
+        return cv;
+    }
+    if (world == 16) {
+        return max_tokens <= 2560 ? 128U : 256U;
+    }
+    if (small_bs_opt && max_tokens <= 1024) {
+        return 128U;
+    }
+    return 256U;
 }
 
 Config UrmaLayout(int64_t world, int64_t max_tokens, int64_t topk, int64_t hidden, int64_t max_recv_rows,
@@ -63,17 +502,21 @@ Config UrmaLayout(int64_t world, int64_t max_tokens, int64_t topk, int64_t hidde
                                                    : static_cast<uint32_t>(hidden / 32);
     config.maxPeerChunks = static_cast<uint32_t>((max_tokens * topk + cv_rows - 1) / cv_rows);
     config.sourceRowCapacity = static_cast<uint64_t>(max_tokens) * topk;
+    config.receiveXPeerRows = config.sourceRowCapacity + ReceiveXPeerSkewRows(world, max_tokens, topk, hidden);
     config.receiveXOffset = 0;
-    config.receiveScaleOffset = Align(static_cast<uint64_t>(max_recv_rows) * hidden);
+    config.receiveScaleOffset = Align(static_cast<uint64_t>(world) * config.receiveXPeerRows * hidden);
     config.returnYOffset =
         Align(config.receiveScaleOffset + static_cast<uint64_t>(max_recv_rows) * config.dispatchScaleStride);
+    const int64_t flag_cv = ReservedFlagCv(max_tokens, topk);
+    const uint64_t reserved_peer_chunks = static_cast<uint64_t>((max_tokens * topk + flag_cv - 1) / flag_cv);
+    TORCH_CHECK(config.maxPeerChunks <= reserved_peer_chunks && reserved_peer_chunks <= MegaMoeUrma::kMaxPeerChunks,
+                "URMA maxPeerChunks ", config.maxPeerChunks, " exceeds reserved ", reserved_peer_chunks, " / limit ",
+                MegaMoeUrma::kMaxPeerChunks);
     config.dispatchReadyOffset = Align(config.returnYOffset + static_cast<uint64_t>(max_tokens) * topk * hidden * 2);
-    config.combineReadyOffset =
-        Align(config.dispatchReadyOffset +
-              static_cast<uint64_t>(world) * ((max_tokens * topk + 127) / 128) * MegaMoeUrma::kFlagBytes);
-    config.barrierOffset =
-        Align(config.combineReadyOffset +
-              static_cast<uint64_t>(world) * ((max_tokens * topk + 127) / 128) * MegaMoeUrma::kFlagBytes);
+    config.combineReadyOffset = Align(config.dispatchReadyOffset +
+                                      static_cast<uint64_t>(world) * reserved_peer_chunks * MegaMoeUrma::kFlagBytes);
+    config.barrierOffset = Align(config.combineReadyOffset +
+                                 static_cast<uint64_t>(world) * reserved_peer_chunks * MegaMoeUrma::kFlagBytes);
     config.routeInboxOffset = Align(config.barrierOffset + 4ULL * world * MegaMoeUrma::kFlagBytes);
     config.routeEntryOffset = Align(config.routeInboxOffset + world * MegaMoeUrma::kRouteMailboxBytes);
     config.routeReadyOffset = config.routeEntryOffset + world * MegaMoeUrma::kFlagBytes;
@@ -92,7 +535,8 @@ uint64_t BuildUrmaWorkspaceLayout(MegaMoeUrma::Arguments& args, uint64_t& shared
                                   int64_t local_experts, uint32_t topk_weights_type, const PlatformInfo& platform,
                                   bool use_direct_urma)
 {
-    const int64_t workspace_cv = world == 16 ? 128 : 256;
+    // Reserve packReady capacity down to ReservedFlagCv so adaptive small-BS cvRows never overflows packReady.
+    const int64_t workspace_cv = ReservedFlagCv(max_tokens, topk);
     const int64_t max_recv_rows = world * max_tokens * topk;
     const int64_t num_experts = world * local_experts;
     const Config layout = UrmaLayout(world, max_tokens, topk, hidden, max_recv_rows, workspace_cv, topk_weights_type);
@@ -110,8 +554,17 @@ uint64_t BuildUrmaWorkspaceLayout(MegaMoeUrma::Arguments& args, uint64_t& shared
     const uint64_t act_rows = use_act_ring ? (static_cast<uint64_t>(kActRingGroups) * MegaMoeUrma::kComputeTileM)
                                            : static_cast<uint64_t>(max_recv_rows);
     const uint64_t chunks = static_cast<uint64_t>(world) * layout.maxPeerChunks;
-    // When linear gmm2Output is used (e.g. small BS or SHMEM fallback), sub-allocate inside its untouched self-hole.
-    const uint64_t hole_bytes = !use_gmm2_ring ? (expanded_rows * static_cast<uint64_t>(hidden) * 2ULL) : 0ULL;
+    // Zero-Reorder writes expert-major contiguous rows into gmm2Output[0..receiveRows),
+    // so never alias metadata inside gmm2Output's self-hole when Zero-Reorder is possible.
+    const bool zero_reorder_possible = ZeroReorderPossible(use_direct_urma);
+    const uint64_t hole_bytes =
+        (!use_gmm2_ring && !zero_reorder_possible) ? (expanded_rows * static_cast<uint64_t>(hidden) * 2ULL) : 0ULL;
+    const uint64_t ring_rows = static_cast<uint64_t>(world - 1) * kGmm2RingCvs * 256ULL;
+    const uint64_t zr_linear_rows = std::min<uint64_t>(static_cast<uint64_t>(max_recv_rows), expanded_rows * 2ULL);
+    const uint64_t gmm2_capacity_rows =
+        use_gmm2_ring ? (zero_reorder_possible ? std::max<uint64_t>(ring_rows, zr_linear_rows) : ring_rows)
+                      : static_cast<uint64_t>(max_recv_rows);
+    args.gmm2CapacityRows = zero_reorder_possible ? static_cast<uint32_t>(gmm2_capacity_rows) : 0U;
     uint64_t hole_used = 0;
     uint64_t offset = 0;
     std::vector<std::pair<uint64_t*, uint64_t>> regions;
@@ -133,22 +586,24 @@ uint64_t BuildUrmaWorkspaceLayout(MegaMoeUrma::Arguments& args, uint64_t& shared
         }
     };
 
-    const uint64_t gmm2_out_bytes =
-        use_gmm2_ring
-            ? (static_cast<uint64_t>(world - 1) * kGmm2RingCvs * 256ULL * static_cast<uint64_t>(hidden) * 2ULL)
-            : (static_cast<uint64_t>(max_recv_rows) * static_cast<uint64_t>(hidden) * 2ULL);
+    const uint64_t gmm2_out_bytes = gmm2_capacity_rows * static_cast<uint64_t>(hidden) * 2ULL;
     reserve(args.gmm2Output, gmm2_out_bytes);
     if (use_gmm2_ring) {
         reserve(args.gmm2SlotFree, static_cast<uint64_t>(MegaMoeUrma::kWorld) * kGmm2RingCvs * MegaMoeUrma::kFlagBytes);
     } else {
         args.gmm2SlotFree = 0;
     }
-    reserve_reusable(args.expandedX, expanded_rows * static_cast<uint64_t>(hidden));
+    // Only SHMEM needs a contiguous send buffer. Direct WQEs read the original token rows.
+    args.expandedX = 0;
+    if (!use_direct_urma) {
+        reserve_reusable(args.expandedX, expanded_rows * static_cast<uint64_t>(hidden));
+    }
     reserve_reusable(args.expandedScale, expanded_rows * layout.dispatchScaleStride);
     reserve_reusable(args.expertRoutes, static_cast<uint64_t>(num_experts) * expanded_rows * sizeof(int32_t));
     if (shared_experts > 0) {
         const uint64_t si = static_cast<uint64_t>(shared_intermediate);
         const uint64_t shared_groups = (static_cast<uint64_t>(max_tokens) + 255U) / 256U;
+        const uint64_t shared_m128_groups = (static_cast<uint64_t>(max_tokens) + 127U) / 128U;
         reserve_reusable(args.sharedOutput, static_cast<uint64_t>(max_tokens) * static_cast<uint64_t>(hidden) * 2ULL);
         reserve_reusable(args.sharedGmm1, static_cast<uint64_t>(max_tokens) * si * 4ULL);
         // Allocate 2 bytes per element so both FP8 (1B) and BF16 (2B) shared activations fit.
@@ -156,7 +611,7 @@ uint64_t BuildUrmaWorkspaceLayout(MegaMoeUrma::Arguments& args, uint64_t& shared
         reserve_reusable(args.sharedActivationScale, static_cast<uint64_t>(max_tokens) * (si / 32ULL));
         // Fused Reduce+SharedAdd only uses per-M256-group completion flags at the head of sharedRoutedOutput.
         reserve_reusable(args.sharedRoutedOutput, shared_groups * MegaMoeUrma::kFlagBytes);
-        reserve_reusable(args.sharedGmm1Done, shared_groups * (si / 256ULL) * MegaMoeUrma::kFlagBytes);
+        reserve_reusable(args.sharedGmm1Done, shared_m128_groups * (si / 256ULL) * MegaMoeUrma::kFlagBytes);
         reserve_reusable(args.sharedActivationDone, shared_groups * MegaMoeUrma::kFlagBytes);
     }
     reserve_reusable(args.quantX, static_cast<uint64_t>(max_tokens) * static_cast<uint64_t>(hidden));
@@ -179,7 +634,7 @@ uint64_t BuildUrmaWorkspaceLayout(MegaMoeUrma::Arguments& args, uint64_t& shared
     reserve_reusable(args.inputScaleDone, groups * MegaMoeUrma::kFlagBytes);
     reserve_reusable(args.activationDone, groups * MegaMoeUrma::kFlagBytes);
     reserve_reusable(args.gmm2Done, groups * MegaMoeUrma::kFlagBytes);
-    reserve(args.order, 0);
+    reserve_reusable(args.order, expanded_rows * sizeof(int32_t));
     reserve_reusable(args.reduceIndex, expanded_rows * sizeof(int64_t));
     reserve(args.reduceDependencies, 0);
     reserve_reusable(args.routeCounts, static_cast<uint64_t>(num_experts) * sizeof(int64_t));
@@ -191,8 +646,8 @@ uint64_t BuildUrmaWorkspaceLayout(MegaMoeUrma::Arguments& args, uint64_t& shared
     reserve(args.peerReorderRanges, 0);
     reserve(args.peerReorderSpans, 0);
     reserve(args.localFlags,
-            (shared_experts ? MegaMoeUrma::SharedLocalFlagCount(platform.aic) : 16U) * MegaMoeUrma::kFlagBytes);
-    const uint64_t direct_epoch_bytes = MegaMoeUrma::kWorld * 8ULL * MegaMoeUrma::kFlagBytes;
+            (shared_experts ? MegaMoeUrma::SharedLocalFlagCount(platform.aic) : 32U) * MegaMoeUrma::kFlagBytes);
+    const uint64_t direct_epoch_bytes = static_cast<uint64_t>(platform.aic) * 8ULL * MegaMoeUrma::kFlagBytes;
     reserve(args.directUrmaEpoch, direct_epoch_bytes);
     reserve(args.gmmIssued, platform.aic * MegaMoeUrma::kFlagBytes);
     reserve(args.systemWorkspace, platform.system_workspace + (2ULL << 20));
@@ -257,7 +712,6 @@ int64_t urma_buffer_size(int64_t world, int64_t local_experts, int64_t max_token
 
 bool is_pod_direct_urma_machine(int64_t world, int64_t ranks_per_node)
 {
-    if (world > 8 || (ranks_per_node > 0 && world > 0 && ranks_per_node < world)) return false;
     bool use_clos = false;
     try {
         use_clos = UseClosDirectUrma();
@@ -265,12 +719,21 @@ bool is_pod_direct_urma_machine(int64_t world, int64_t ranks_per_node)
         return false;
     }
     int32_t local_id = -1;
+    uint32_t board_id = 0U;
+    uint64_t host_hash = 0ULL;
+    bool has_clos = false;
     EndpointDesc clos_desc{};
     EndpointDescInit(&clos_desc, 1U);
     std::unordered_map<int32_t, EndpointDesc> mesh_descs;
-    if (!DirectUrmaContext::ProbeLocalPodTopology(use_clos, local_id, clos_desc, mesh_descs)) return false;
-    if (!use_clos && world > 1 && static_cast<size_t>(world) > mesh_descs.size() + 1U) return false;
-    return true;
+    if (!DirectUrmaContext::ProbeLocalPodTopology(local_id, board_id, host_hash, has_clos, clos_desc, mesh_descs)) {
+        return false;
+    }
+    if (use_clos) return has_clos;
+    if (world > 1 && static_cast<size_t>(world) <= mesh_descs.size() + 1U &&
+        (ranks_per_node <= 0 || ranks_per_node >= world)) {
+        return true;
+    }
+    return has_clos;
 }
 
 int64_t urma_workspace_bytes(int64_t world, int64_t intermediate, int64_t topk, int64_t max_tokens, int64_t hidden,
@@ -362,10 +825,10 @@ UrmaPlan::UrmaPlan(torch::Tensor example, int64_t bs, int64_t intermediate, int6
 
         bind_workspace_regions(shared_experts > 0 ? reserved_shared_intermediate_ : 0);
         if (!reused_hint && base_args_.directUrmaEpoch != 0) {
-            constexpr uint64_t kDirectEpochBytes = MegaMoeUrma::kWorld * 8ULL * MegaMoeUrma::kFlagBytes;
+            const uint64_t direct_epoch_bytes = static_cast<uint64_t>(platform_.aic) * 8ULL * MegaMoeUrma::kFlagBytes;
             const auto stream = c10_npu::getCurrentNPUStream();
             ASCEND_DEEPEP_CHECK_ACL(aclrtMemsetAsync(reinterpret_cast<void*>(base_args_.directUrmaEpoch),
-                                                     kDirectEpochBytes, 0, kDirectEpochBytes, stream.stream()));
+                                                     direct_epoch_bytes, 0, direct_epoch_bytes, stream.stream()));
         }
     } catch (...) {
         release_direct_channels();
@@ -398,8 +861,16 @@ void UrmaPlan::bind_workspace_regions(int64_t shared_intermediate)
     // Select CV from (world_, max_tokens_) and keep maxPeerChunks anchored to
     // max_tokens_ (from UrmaLayout) so cross-rank dispatchReady/combineReady flag
     // strides and cvRows always match when ranks run with different active BS values.
-    const int64_t cv_rows = SelectCv(world_, max_tokens_, variable_token_counts_);
+    uint32_t cv_rows = SelectCv(world_, max_tokens_, bs_, topk_, variable_token_counts_, direct_urma_channels_ != 0U);
     const int64_t max_recv_rows = world_ * max_tokens_ * topk_;
+    base_args_.zeroReorderMode = ResolveZeroReorderMode(bs_, direct_urma_channels_ != 0U);
+    // An unaligned M256 fragment can touch 17 CVs of 16 rows. If those CVs
+    // wrap the output ring, GMM2 waits for a slot that only this fragment
+    // can release. Use the same receive bound on every rank before routing.
+    const int64_t receive_bound = variable_token_counts_ ? max_recv_rows : world_ * bs_ * topk_;
+    if (base_args_.gmm2RingCvs && (!base_args_.zeroReorderMode || receive_bound > base_args_.gmm2CapacityRows)) {
+        while ((base_args_.gmm2RingCvs - 1U) * cv_rows < MegaMoeUrma::kComputeTileM) cv_rows *= 2U;
+    }
     base_args_.config = UrmaLayout(world_, max_tokens_, topk_, hidden_, max_recv_rows, cv_rows, topk_weights_type_);
     base_args_.config.bs = static_cast<uint32_t>(bs_);
     base_args_.config.intermediate = static_cast<uint32_t>(intermediate_);
@@ -413,6 +884,10 @@ void UrmaPlan::bind_workspace_regions(int64_t shared_intermediate)
     base_args_.symmetric = symmetric_address_;
     base_args_.ffts = ffts_;
     base_args_.directUrmaChannels = direct_urma_channels_;
+    base_args_.scaleMultiSge = direct_urma_channels_ != 0U && ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_SCALE_MULTI_SGE",
+                                                                                 AutoToggle::Off) == AutoToggle::On;
+    base_args_.zeroPackFlags = ResolveZeroPackFlags();
+    base_args_.asymSchedFlags = ResolveAsymSchedFlags();
 }
 
 void UrmaPlan::warmup_jit(uint32_t shared_mode)

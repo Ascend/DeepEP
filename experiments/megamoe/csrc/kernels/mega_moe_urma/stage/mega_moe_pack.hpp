@@ -24,37 +24,6 @@ URMA_COMM_INLINE constexpr uint32_t DispatchBatchLimit(uint32_t step, uint32_t r
     return cap < remaining ? cap : remaining;
 }
 
-// Base post-submit quota: prepare send-count + 1 original CV quotas.
-// Counts are 2,2,3,5,9,... for sends 1,1,2,4,8,...; startup's two rounds
-// are already complete. Bound by unprocessed quotas, never repeat a row.
-URMA_COMM_INLINE constexpr uint32_t DispatchPackLimit(uint32_t sendCount, uint32_t nextPackRound,
-                                                      uint32_t totalPackRounds)
-{
-    if (nextPackRound >= totalPackRounds) return nextPackRound;
-    const uint32_t count = sendCount + 1U;
-    const uint32_t left = totalPackRounds - nextPackRound;
-    return nextPackRound + (count < left ? count : left);
-}
-
-// Run AFTER this batch's X/scale PUTs and SO publications. Startup already
-// packed two rounds. The base quota alone is insufficient at the 4->8 ramp:
-// 2+2+2+3+5=14 packed, but the next cumulative send needs 16. Extend only the
-// post-submit quota to cover that next batch; never Pack before the current PUT.
-URMA_COMM_INLINE constexpr uint32_t DispatchPackAfterLimit(uint32_t sendCount, uint32_t sentAfter, uint32_t nextStep,
-                                                           uint32_t peerCvs, uint32_t nextPackRound,
-                                                           uint32_t totalPackRounds)
-{
-    uint32_t limit = DispatchPackLimit(sendCount, nextPackRound, totalPackRounds);
-    if (sentAfter < peerCvs) {
-        const uint32_t nextCount = DispatchBatchLimit(nextStep, peerCvs - sentAfter, false);
-        const uint32_t need = sentAfter + nextCount;
-        if (limit < need) limit = need;
-    }
-    // Keep the exhausted startup cursor (2) for an empty/single-CV stream.
-    if (nextPackRound >= totalPackRounds) return nextPackRound;
-    return limit < totalPackRounds ? limit : totalPackRounds;
-}
-
 URMA_COMM_INLINE constexpr bool AdjacentChunks(const Chunk& first, uint64_t rows, uint32_t count, const Chunk& next)
 {
     return next.peer == first.peer && next.cv == first.cv + count && next.localRow == first.localRow + rows &&
@@ -121,7 +90,7 @@ public:
     {
         return active_;
     }
-    template <class S, class Completion>
+    template <class S, class Completion, bool WriteInverse = true>
     __aicore__ inline void Submit(const Arguments& args, uint64_t begin, uint64_t count, Completion& completion)
     {
         if (count == 0U) return;
@@ -130,20 +99,28 @@ public:
         const uint32_t scales = h / 32U;
         const uint32_t wireScales = S::kDispatchScaleStride;
         GlobalTensor<uint8_t> x, xScale, expandedX, expandedScale, selfX, selfScale;
-        GlobalTensor<int32_t> routes;
+        GlobalTensor<int32_t> routes, orderGm;
         GlobalTensor<int64_t> inverse;
         GlobalTensor<float> routeWeights;
         routeWeights.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(args.weights));
-        x.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.x));
         xScale.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.xScale));
-        expandedX.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.expandedX));
         expandedScale.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.expandedScale));
-        selfX.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.symmetric + args.config.receiveXOffset));
         selfScale.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.symmetric + args.config.receiveScaleOffset));
-        routes.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(args.expertRoutes));
-        inverse.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(args.reduceIndex));
+        x.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.x));
+        expandedX.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.expandedX));
+        selfX.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.symmetric + args.config.receiveXOffset));
+        const bool useOrder = args.order != 0U;
+        if (useOrder) {
+            orderGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(args.order));
+        } else {
+            routes.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(args.expertRoutes));
+        }
+        if constexpr (WriteInverse) {
+            inverse.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(args.reduceIndex));
+        }
         LocalTensor<int32_t> routeIndices(TPosition::VECCALC, kPackUbBase + kPackOrderOffset, kPackMetadataRows);
-        const auto* info = RouteInfo(args);
+        // outgoing[0..E] is immutable and D-cache flushed before Pack runs.
+        const auto* info = reinterpret_cast<const __gm__ DeviceRouteInfo*>(args.routeInfo);
         if (!active_) {
             for (uint32_t slot = 0U; slot < kPackPipelineSlots; ++slot)
                 SetFlag<HardEvent::MTE3_MTE2>(static_cast<TEventID>(slot));
@@ -151,88 +128,95 @@ public:
             nextSlot_ = 0U;
         }
         const uint64_t retireAfter = count < kPackPipelineSlots - 1U ? count : kPackPipelineSlots - 1U;
-        uint32_t low = 0U, high = S::kExperts;
-        while (low < high) {
-            const uint32_t mid = (low + high) / 2U;
-            if (info->outgoing[mid + 1U] <= begin)
-                low = mid + 1U;
-            else
-                high = mid;
+        uint32_t expert = 0U;
+        if (!useOrder) {
+            uint32_t low = 0U, high = S::kExperts;
+            while (low < high) {
+                const uint32_t mid = (low + high) / 2U;
+                if (info->outgoing[mid + 1U] <= begin)
+                    low = mid + 1U;
+                else
+                    high = mid;
+            }
+            expert = low;
         }
-        uint32_t expert = low;
         for (uint64_t batch = 0U; batch < count;) {
             const uint64_t first = begin + batch;
-            while (info->outgoing[expert + 1U] <= first) ++expert;
-            const uint64_t expertRows = info->outgoing[expert + 1U] - first;
-            const uint64_t remaining = count - batch < expertRows ? count - batch : expertRows;
+            uint64_t remaining = count - batch;
+            if (!useOrder) {
+                while (info->outgoing[expert + 1U] <= first) ++expert;
+                const uint64_t expertRows = info->outgoing[expert + 1U] - first;
+                if (expertRows < remaining) remaining = expertRows;
+            }
             const uint32_t batchRows =
                 static_cast<uint32_t>(remaining < kPackMetadataRows ? remaining : kPackMetadataRows);
-            // MTE3_MTE2 credits protect token buffers, not inverse metadata.
-            // Wait only when this particular bank is reused. The other bank's
-            // previous batch may remain in flight while the next segment
-            // submits its first five rows and retires the old Pack quota.
-            // Batch limits are 96 rows or the current expert boundary; bank
-            // reuse and Close wait for MTE3_S before their metadata buffers are reused.
             const uint32_t inverseBank = nextInverseBank_;
-            RetireInverseMetadata(inverseBank);
+            if constexpr (WriteInverse) {
+                RetireInverseMetadata(inverseBank);
+            }
             LocalTensor<int64_t> inverseRows(TPosition::VECCALC,
                                              kPackUbBase + kPackInverseOffset + inverseBank * kPackInverseBankBytes,
                                              kPackInverseBankBytes / sizeof(int64_t));
-            // This dependency protects the preceding batch's scalar UB reads.
-            // The MTE2_S wait occurs once per index batch, never once per token.
             SetFlag<HardEvent::S_MTE2>(EVENT_ID0);
             WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
-            const uint64_t bucketRow = uint64_t(expert) * S::kSourceRowCapacity + first - info->outgoing[expert];
-            DataCopyPad(routeIndices, routes[bucketRow],
-                        {1U, static_cast<uint32_t>(batchRows * sizeof(int32_t)), 0U, 0U, 0U}, {false, 0U, 0U, 0U});
-            asc_vf_call<PackInverseRowsVF>(reinterpret_cast<__ubuf__ uint32_t*>(inverseRows.GetPhyAddr()),
-                                           static_cast<uint32_t>(first), batchRows);
-            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            if (useOrder) {
+                DataCopyPad(routeIndices, orderGm[first],
+                            {1U, static_cast<uint32_t>(batchRows * sizeof(int32_t)), 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+            } else {
+                const uint64_t bucketRow = uint64_t(expert) * S::kSourceRowCapacity + first - info->outgoing[expert];
+                DataCopyPad(routeIndices, routes[bucketRow],
+                            {1U, static_cast<uint32_t>(batchRows * sizeof(int32_t)), 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+            }
+            if constexpr (WriteInverse) {
+                asc_vf_call<PackInverseRowsVF>(reinterpret_cast<__ubuf__ uint32_t*>(inverseRows.GetPhyAddr()),
+                                               static_cast<uint32_t>(first), batchRows);
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            }
             SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
             for (uint32_t index = 0U; index < batchRows; ++index) {
                 const uint64_t localRow = batch + index;
                 const uint64_t row = begin + localRow;
+                const uint32_t flat = static_cast<uint32_t>(routeIndices.GetValue(index));
                 const uint32_t slot = nextSlot_;
                 const auto event = static_cast<TEventID>(slot);
-                LocalTensor<uint8_t> token(TPosition::VECCALC, kPackUbBase + slot * kPackSlotBytes, kPackTokenCapacity);
-                LocalTensor<uint8_t> scale(TPosition::VECCALC, kPackUbBase + slot * kPackSlotBytes + kPackTokenCapacity,
-                                           kPackScaleCapacity);
-                const uint32_t flat = static_cast<uint32_t>(routeIndices.GetValue(index));
                 const uint64_t tokenRow = flat / S::kTopK;
                 WaitFlag<HardEvent::MTE3_MTE2>(event);
+                LocalTensor<uint8_t> token(TPosition::VECCALC, kPackUbBase + slot * kPackSlotBytes, kPackTokenCapacity);
                 DataCopyPad(token, x[tokenRow * h], {1U, h, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
+                LocalTensor<uint8_t> scale(TPosition::VECCALC, kPackUbBase + slot * kPackSlotBytes + kPackTokenCapacity,
+                                           kPackScaleCapacity);
                 DataCopyPad(scale, xScale[tokenRow * scales], {1U, scales, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
                 if (S::kWeightsType) {
-                    // Append the selected route's FP32 weight in a padded,
-                    // 32B-aligned block of the existing scale PUT payload.
                     auto weight = scale[(scales + 31U) / 32U * 32U].ReinterpretCast<float>();
                     DataCopyPad(weight, routeWeights[flat], {1U, 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0.0F});
                 }
                 SetFlag<HardEvent::MTE2_MTE3>(event);
                 WaitFlag<HardEvent::MTE2_MTE3>(event);
                 if (IsSelfExpandedRow(row, args.config)) {
+                    const uint64_t selfLocalRow = row - args.config.selfSendRow;
                     const uint64_t receiveRow = SelfReceiveRow(row, args.config);
-                    DataCopyPad(selfX[receiveRow * h], token, {1U, h, 0U, 0U, 0U});
+                    const uint64_t receiveXRow = ReceiveXRow(args.config, args.config.rank, selfLocalRow);
+                    DataCopyPad(selfX[receiveXRow * h], token, {1U, h, 0U, 0U, 0U});
                     DataCopyPad(selfScale[receiveRow * wireScales], scale, {1U, wireScales, 0U, 0U, 0U});
                 } else {
                     DataCopyPad(expandedX[row * h], token, {1U, h, 0U, 0U, 0U});
                     DataCopyPad(expandedScale[row * wireScales], scale, {1U, wireScales, 0U, 0U, 0U});
                 }
-                // Byte-exact DMA avoids dirty Scalar cache-line writeback when
-                // different Pack owners update adjacent inverse entries.
-                DataCopyPad(inverse[flat], inverseRows[index * kPackInverseStride / sizeof(int64_t)],
-                            {1U, static_cast<uint32_t>(sizeof(int64_t)), 0U, 0U, 0U});
+                if constexpr (WriteInverse) {
+                    DataCopyPad(inverse[flat], inverseRows[index * kPackInverseStride / sizeof(int64_t)],
+                                {1U, static_cast<uint32_t>(sizeof(int64_t)), 0U, 0U, 0U});
+                }
                 SetFlag<HardEvent::MTE3_MTE2>(event);
                 nextSlot_ = (nextSlot_ + 1U) % kPackPipelineSlots;
-                // Retire only the PREVIOUS segment's captured fence, after this
-                // segment has submitted five rows (or its entire short tail).
                 if (localRow + 1U == retireAfter) completion.RetirePending();
             }
-            SetFlag<HardEvent::MTE3_S>(static_cast<TEventID>(kPackMetadataEventBase + inverseBank));
-            inverseMetadataPending_[inverseBank] = true;
-            nextInverseBank_ = (inverseBank + 1U) % kPackMetadataBanks;
+            if constexpr (WriteInverse) {
+                SetFlag<HardEvent::MTE3_S>(static_cast<TEventID>(kPackMetadataEventBase + inverseBank));
+                inverseMetadataPending_[inverseBank] = true;
+                nextInverseBank_ = (inverseBank + 1U) % kPackMetadataBanks;
+            }
             batch += batchRows;
         }
     }
@@ -267,7 +251,7 @@ struct NoPackCompletion {
     __aicore__ inline void RetirePending() {}
 };
 
-// Blocking compatibility entry point, used by standalone full Expand callers.
+// The SHMEM startup round publishes each chunk only after its DMA pipeline drains.
 template <class S>
 __aicore__ inline void ExpandRows(const Arguments& args, uint64_t begin, uint64_t count)
 {
@@ -276,18 +260,6 @@ __aicore__ inline void ExpandRows(const Arguments& args, uint64_t begin, uint64_
     pipeline.template Submit<S>(args, begin, count, completion);
     pipeline.Close();
 }
-
-// Retain the original full-expand entry point for standalone callers.
-template <class S>
-__aicore__ inline void Expand(const Arguments& args, uint32_t worker)
-{
-    const uint64_t rows = static_cast<uint64_t>(args.config.bs) * S::kTopK;
-    ExpandRows<S>(args, LocalRowBegin(rows, worker, S::kVectorCores), LocalOwnedRows(rows, worker, S::kVectorCores));
-}
-
-}  // namespace MegaMoeUrma
-
-namespace MegaMoeUrma {
 
 constexpr uint32_t kPackStartupRounds = 1U;
 
@@ -370,7 +342,7 @@ public:
         if (rows == 0U) return;
         timer_.Begin(Phase::Pack);
         const uint64_t start = timer_.TraceBegin();
-        pipeline_.template Submit<S>(args_, row, rows, *this);
+        pipeline_.template Submit<S, PackBatch<S>, false>(args_, row, rows, *this);
         // Submit retires an older fence at min(5,rows), so event0 is free here.
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(static_cast<AscendC::TEventID>(0U));
         meta_ = TraceMeta{};
@@ -384,6 +356,31 @@ public:
         // quota's retirement. Its own ready may be published in a later bar.
         timer_.TraceEnd(TraceEvent::Pack, start, meta_);
         timer_.End(Phase::Pack, meta_.bytes);
+    }
+    __aicore__ inline void SubmitRawNoReady(uint32_t peer, uint32_t cv, uint64_t row, uint64_t rows)
+    {
+        if (rows == 0U) return;
+        RetirePending();
+        timer_.Begin(Phase::Pack);
+        const uint64_t start = timer_.TraceBegin();
+        pipeline_.template Submit<S, PackBatch<S>, false>(args_, row, rows, *this);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(static_cast<AscendC::TEventID>(0U));
+        TraceMeta m{};
+        m.peer = peer;
+        m.cv = cv;
+        m.row = row;
+        m.rows = rows;
+        m.bytes = rows * (S::kHidden + S::kHidden / 32U);
+        timer_.TraceEnd(TraceEvent::Pack, start, m);
+        timer_.End(Phase::Pack, m.bytes);
+    }
+    __aicore__ inline void WaitRawDone()
+    {
+        const uint64_t start = timer_.TraceBegin();
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(static_cast<AscendC::TEventID>(0U));
+        TraceMeta m = meta_;
+        m.bytes = 0U;
+        timer_.TraceEnd(TraceEvent::PackRetire, start, m);
     }
     __aicore__ inline void FlushReady()
     {
@@ -438,6 +435,57 @@ __aicore__ inline void PackOneRound(const Arguments& args, uint32_t round, uint3
             }
         }
         cursor = next;
+    }
+}
+
+// Direct dispatch reads remote tokens from X and gathers their scales on the communication core.
+// Only local rows need a copy to the receive buffer and a packReady publication.
+template <class S>
+__aicore__ inline void PackOneRoundZeroPack(const Arguments& args, uint32_t round, uint32_t worker, uint32_t workers,
+                                            PackBatch<S>& pack)
+{
+    if (round >= args.config.packRoundCount) return;
+    const uint32_t selfRank = args.config.rank;
+    const Chunk selfChunk = LoadPackChunk<S>(args, round, selfRank);
+    if (selfChunk.rows != 0U) {
+        const uint64_t selfBegin = PackPartitionBegin(selfChunk.rows, worker, workers);
+        const uint64_t selfEnd = PackPartitionBegin(selfChunk.rows, worker + 1U, workers);
+        if (selfBegin < selfEnd) {
+            pack.Submit(selfRank, round, selfChunk.localRow + selfBegin, selfEnd - selfBegin);
+        }
+    }
+    pack.FlushReady();
+}
+
+// Single-burst contiguous self-Pack for remaining CVs [firstRound .. end):
+// partitions [firstRound*cvRows .. selfRows) contiguously across `workers` so each helper
+// issues ONE pipelined Submit + ONE MTE3_S wait and updates PackReadyFlag ONLY for the 1-2
+// CVs its slice spans (eliminating per-CV serial FlushReady stalls on small BS).
+template <class S>
+__aicore__ inline void PackSelfRemainingZeroPack(const Arguments& args, uint32_t firstRound, uint32_t worker,
+                                                 uint32_t workers, PackBatch<S>& pack)
+{
+    const uint32_t selfRank = args.config.rank;
+    const uint64_t selfRows = args.config.selfRows;
+    const uint64_t cvRows = args.config.cvRows;
+    const uint64_t startOffset = static_cast<uint64_t>(firstRound) * cvRows;
+    if (startOffset >= selfRows || workers == 0U || cvRows == 0U) return;
+    const uint64_t remRows = selfRows - startOffset;
+    const uint64_t beg = startOffset + PackPartitionBegin(remRows, worker, workers);
+    const uint64_t end = startOffset + PackPartitionBegin(remRows, worker + 1U, workers);
+    if (beg >= end) return;
+    pack.SubmitRawNoReady(selfRank, firstRound, args.config.selfSendRow + beg, end - beg);
+    pack.WaitRawDone();
+    uint32_t cv = static_cast<uint32_t>(beg / cvRows);
+    const uint32_t lastCv = static_cast<uint32_t>((end - 1U) / cvRows);
+    for (; cv <= lastCv; ++cv) {
+        const uint64_t cvLo = static_cast<uint64_t>(cv) * cvRows;
+        const uint64_t cvHi = RouteMin(cvLo + cvRows, selfRows);
+        const uint64_t lo = beg > cvLo ? beg : cvLo;
+        const uint64_t hi = end < cvHi ? end : cvHi;
+        if (hi > lo) {
+            AscendC::AtomicAdd(PackReadyFlag(args, selfRank, cv), static_cast<int32_t>(hi - lo));
+        }
     }
 }
 

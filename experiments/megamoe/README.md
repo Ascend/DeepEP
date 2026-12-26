@@ -104,6 +104,22 @@ A8W4 后乘权时，LL 和普通 MTE 对中间激活使用不同的 FP8 缩放�
 
 普通 A8W4 使用旧版路由权重布局或 FP4 共享专家时，各卡须采用一致的兼容布局和相同的 BS。默认配置可在集体 `prepare(B)` 后回退到定长后乘权。显式要求前乘权或变长时，不支持该布局的调用会报错。
 
+#### A8W4 的 Direct URMA 路径
+
+当 URMA 后端建立直连通道后，所有批量的 Dispatch 都直接从原始输入读取远端 token，省去按专家展开的发送缓冲区。通信核负责收集 scale，本卡路由的行仍需写入本地接收区。未能建立直连时，SHMEM 使用连续发送缓冲区。输入、权重和 scale 的布局保持不变。
+
+Combine 在 GMM2 输出区能容纳本卡全部接收行时直接按专家区间回传。接收行数超出容量时，Combine 改用环形缓冲区重排，Dispatch 仍然直读。Ascend 950DT 根据每个专家和每个来源的实际行数、环形缓冲区容量决定是否合并中间计算波次。
+
+自动选择后端的条件保持不变。要单独测量小批量 URMA，在所有 rank 上设置 `DEEPEP_MEGAMOE_BACKEND=urma`，用 `buffer.last_launched_backend` 确认实际执行路径。单机 FullMesh 使用 `DEEPEP_MEGAMOE_URMA_CLOS=0`，测试 CLOS 时设为 `1`。在具备相应互连的 POD 上，可用下面的命令测量预热后的 EP8 时延。
+
+```bash
+DEEPEP_MEGAMOE_BACKEND=urma DEEPEP_MEGAMOE_URMA_CLOS=0 \
+torchrun --standalone --nproc-per-node=8 -m deep_ep_experimental.megamoe.benchmark \
+    --config deepseek_v4_1 --bs-values 128,256,512 --capacity 1024 --input fp8 \
+    --no-route-weight-before-quant --no-variable-token-counts \
+    --mode perf --routing balanced --output-dir urma-ep8
+```
+
 #### W4 低时延推理
 
 `SymmBuffer` 沿用主干的 MTE 和 URMA Runtime。LL 是 MTE 内部的低时延执行路径，按实际输入、拓扑和资源自动选择。单机用 MTE 回传，多机可同时使用独占 UDMA 队列。EP4/8 沿用主干的大批量 URMA 选择条件。
