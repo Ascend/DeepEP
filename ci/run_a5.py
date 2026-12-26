@@ -645,6 +645,8 @@ def main():
                 "32",
                 "--input",
                 "bf16",
+                # Keep BF16 smoke on post-GMM2 weighting. Pre-quant routing requires FP8.
+                "--no-route-weight-before-quant",
                 "--golden-dir",
                 output / f"megamoe-golden-attempt-{attempt}",
             ]

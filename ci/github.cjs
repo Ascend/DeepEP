@@ -133,9 +133,13 @@ function validateMegaMoE(root, report) {
     const rankPath = `${directory}/rank_${rank}`;
     const manifest = readReport(`${rankPath}/manifest.json`);
     const model = manifest.config?.model;
+    // Older reports name MTE only in the manifest. Auto records the actual backend per rank.
+    const legacy = manifest.device_communication === 'shmem_mte';
+    const isMte = backend => (legacy && backend === undefined) ||
+      backend === 'mte_optimized' || backend === 'mte_legacy';
     if (manifest.rank !== rank || manifest.ep_size !== report.world || manifest.mode !== 'accuracy' ||
         manifest.input !== 'bf16' || manifest.routing !== 'balanced' || manifest.api !== 'fp8_fp4_mega_moe' ||
-        manifest.device_communication !== 'shmem_mte' || manifest.build?.source_sha256 !== report.source_sha256 ||
+        (!legacy && manifest.device_communication !== 'auto') || manifest.build?.source_sha256 !== report.source_sha256 ||
         manifest.build?.megamoe?.enabled !== true || model?.hidden !== 1024 || model.intermediate_hidden !== 256 ||
         model.num_experts !== 8 || model.num_topk !== 2 || model.num_shared_experts !== 0) {
       throw new Error(`Invalid MegaMoE manifest for rank ${rank}`);
@@ -143,6 +147,7 @@ function validateMegaMoE(root, report) {
     const accuracy = readReport(`${rankPath}/bs_32/accuracy.json`);
     if (!Array.isArray(accuracy) || accuracy.length !== report.world ||
         accuracy.some((item, index) => item?.rank !== index || item.passed !== true ||
+          !isMte(item.backend) ||
           item.total_tokens !== 32 || item.checked_token_count !== 32 ||
           item.counts_equal !== true || item.cumulative_counts_equal !== true)) {
       throw new Error(`Invalid MegaMoE accuracy evidence for rank ${rank}`);

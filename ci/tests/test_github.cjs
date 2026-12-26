@@ -413,6 +413,35 @@ function writeArtifacts(workspace, result, wheelName = 'test.whl') {
   }
 }
 
+test('MegaMoE auto selection requires actual MTE evidence for every rank', async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-megamoe-'));
+  try {
+    const m = mocks();
+    m.env = { ...env, CI_PR: '', GITHUB_WORKSPACE: workspace };
+    writeArtifacts(workspace, { ...report(), pr: '' });
+    const root = path.join(workspace, 'reports/megamoe/rank_1');
+    const manifestPath = path.join(root, 'manifest.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const accuracyPath = path.join(root, 'bs_32/accuracy.json');
+    const rows = JSON.parse(fs.readFileSync(accuracyPath, 'utf8'));
+    manifest.device_communication = 'auto';
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+    for (const row of rows) row.backend = 'mte_optimized';
+    rows[1].backend = 'mte_legacy';
+    fs.writeFileSync(accuracyPath, JSON.stringify(rows));
+    await finalizeDaily(m);
+    assert.deepEqual(m.failures, []);
+    for (const backend of ['urma', undefined]) {
+      rows[1].backend = backend;
+      fs.writeFileSync(accuracyPath, JSON.stringify(rows));
+      await finalizeDaily(m);
+      assert.match(m.failures.pop(), /Invalid MegaMoE accuracy evidence for rank 1/);
+    }
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
 test('only Nightly points to the archived CANN log when the test report is missing', async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-daily-log-'));
   try {

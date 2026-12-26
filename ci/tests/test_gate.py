@@ -512,6 +512,10 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
                     tokens = command[command.index("--tokens") + 1]
                     hidden = command[command.index("--hidden") + 1]
                     self.assertIn(f"-t{tokens}-h{hidden}-", log.name)
+                if log.name.startswith("megamoe-"):
+                    self.assertEqual(command[command.index("--input") + 1], "bf16")
+                    self.assertIn("--no-route-weight-before-quant", command)
+                    self.assertNotIn("--route-weight-before-quant", command)
                 if log.name.startswith(f"{case}-attempt-"):
                     self.assertEqual(command[command.index("--output") + 1], output / "default" / case)
                     log.write_text("failed")
