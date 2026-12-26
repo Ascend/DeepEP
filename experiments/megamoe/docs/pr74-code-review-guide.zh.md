@@ -30,9 +30,32 @@ flowchart TD
     G --> H --> I --> J --> K --> L
 ```
 
+## 函数入口和源码定位
+
+讲解时可以按下表逐行跳转。路径均从仓库根目录写出，函数名对应当前 PR 的实现。
+
+| 顺序 | 文件和函数 | 代码位置 | 作用 |
+|---:|---|---|---|
+| 1 | `experiments/megamoe/python/deep_ep_experimental/megamoe/int4_weights.py` — `IntWeightSpec.liquid64()`、`prepare_int8_int4_weights()`、`_pack()` | [`int4_weights.py:38`](../python/deep_ep_experimental/megamoe/int4_weights.py#L38)、[`int4_weights.py:179`](../python/deep_ep_experimental/megamoe/int4_weights.py#L179)、[`int4_weights.py:252`](../python/deep_ep_experimental/megamoe/int4_weights.py#L252) | 声明量化格式，校验 checkpoint 元数据并生成 W1/W2 的设备 tile。 |
+| 2 | `experiments/megamoe/python/deep_ep_experimental/megamoe/int4.py` — `SymmBuffer.__init__()`、`SymmBuffer.prepare()` | [`int4.py:26`](../python/deep_ep_experimental/megamoe/int4.py#L26)、[`int4.py:101`](../python/deep_ep_experimental/megamoe/int4.py#L101) | 校验 EP16 配置，分配输入/路由张量，建立并缓存 BS 专用 `UrmaPlan`。 |
+| 3 | `deep_ep/_runtime.py` — `_MEGAMOE_PROFILES["urma_int4"]`；`experiments/megamoe/csrc/runtime/megamoe_session.cpp` — `options_for()`；`csrc/runtime/session.hpp` — `SessionOptions`；`csrc/runtime/session.cpp` — dedicated QP 初始化 | [`_runtime.py:37`](../../../deep_ep/_runtime.py#L37)、[`megamoe_session.cpp:16`](../csrc/runtime/megamoe_session.cpp#L16)、[`session.hpp:33`](../../../csrc/runtime/session.hpp#L33)、[`session.cpp:242`](../../../csrc/runtime/session.cpp#L242) | 从 opt-in backend 到 SHMEM session，选择 EP16 专用的 UDMA transport 和三条 per-peer QP。 |
+| 4 | `experiments/megamoe/python/deep_ep_experimental/megamoe/int4_native.py` — `_compile()`、`LiquidKernels.__init__()` | [`int4_native.py:23`](../python/deep_ep_experimental/megamoe/int4_native.py#L23)、[`int4_native.py:110`](../python/deep_ep_experimental/megamoe/int4_native.py#L110) | 编译设备代码并绑定 ctypes ABI，后续 host launch 通过这里暴露的函数指针提交。 |
+| 5 | `experiments/megamoe/python/deep_ep_experimental/megamoe/int4_runtime.py` — `check_config()`、`preflight()`、`int8_int4_mega_moe()` | [`int4_runtime.py:42`](../python/deep_ep_experimental/megamoe/int4_runtime.py#L42)、[`int4_runtime.py:177`](../python/deep_ep_experimental/megamoe/int4_runtime.py#L177)、[`int4_runtime.py:276`](../python/deep_ep_experimental/megamoe/int4_runtime.py#L276) | 约束配置和输入，作为公开整数前向入口并分派到 URMA 实现。 |
+| 6 | `experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py` — `forward()`、`UrmaPlan.run()` | [`int4_urma.py:184`](../python/deep_ep_experimental/megamoe/int4_urma.py#L184)、[`int4_urma.py:476`](../python/deep_ep_experimental/megamoe/int4_urma.py#L476) | 预检输入，按当前计划选择短包或融合大批路径，依序提交设备任务。 |
+| 7 | `experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py` — `UrmaPlan.run()`；`experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp` — `liquid_route_pack_int8()`、`LiquidRoutePack<int8_t>()` | [`int4_urma.py:252`](../python/deep_ep_experimental/megamoe/int4_urma.py#L252)、[`exchange.hpp:994`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp#L994)、[`exchange.hpp:1209`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp#L1209) | 生成 inverse/ends，按专家打包 INT8 行和 scale，并发布首批 route metadata 与可读数据。 |
+| 8 | `experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp` — `PostDispatch()`、`SourceReady()`、`WaitSource()`、`PrefetchGroup()`、`PrefetchRows()` | [`exchange.hpp:245`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp#L245)、[`exchange.hpp:333`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp#L333)、[`exchange.hpp:349`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp#L349)、[`exchange.hpp:2631`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp#L2631)、[`exchange.hpp:2680`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp#L2680) | 发布 Push 前缀和 epoch，探测来源是否 ready，再按 wave 需求发起 GET。 |
+| 9 | `experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py` — `UrmaPlan.run()`；`experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp` — `liquid_gmm_activation()`、`LiquidGmmActivation()` | [`int4_urma.py:373`](../python/deep_ep_experimental/megamoe/int4_urma.py#L373)、[`exchange.hpp:2926`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp#L2926)、[`exchange.hpp:3638`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp#L3638) | 启动 28-block MIX kernel，接收 Map/GET、Cube GMM 和 AIV epilogue 在同一条设备流水中协作。 |
+| 10 | `experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp` — `WaveEnd()`、`LoadWeight()`、`ExpandG64()`、`Produce()`、`Consume()`、`RunGmm()`、`StreamGmm()` | [`liquid_gmm.hpp:64`](../csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp#L64)、[`liquid_gmm.hpp:178`](../csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp#L178)、[`liquid_gmm.hpp:258`](../csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp#L258)、[`liquid_gmm.hpp:277`](../csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp#L277)、[`liquid_gmm.hpp:352`](../csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp#L352)、[`liquid_gmm.hpp:665`](../csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp#L665)、[`liquid_gmm.hpp:791`](../csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp#L791) | 解码并预取权重，管理 UB/L1 ring，按专家或按 wave 发起 GMM。 |
+| 11 | `experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/liquid.hpp` — `ActivateStripe()`、`ReturnRowsPipelined()` | [`liquid.hpp:443`](../csrc/kernels/mega_moe_urma/int8_int4/liquid.hpp#L443)、[`liquid.hpp:548`](../csrc/kernels/mega_moe_urma/int8_int4/liquid.hpp#L548) | 对 FC1 结果执行 SwiGLU 和中间 INT8 量化，对 FC2 输出执行逐行 return quant。 |
+| 12 | `experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py` — `UrmaPlan.run()`；`experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp` — `liquid_combine_return()`、`LiquidCombineReturn()` | [`int4_urma.py:408`](../python/deep_ep_experimental/megamoe/int4_urma.py#L408)、[`exchange.hpp:1981`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp#L1981)、[`exchange.hpp:2386`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp#L2386) | 逐段发布 FC2 结果，消费本地/远端 slot，按 TopK slot 顺序规约并写 BF16 输出。 |
+| 13 | `experiments/megamoe/python/deep_ep_experimental/megamoe/int4_urma.py` — `_short_packets()`；`experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/short_packets.hpp` — `liquid_short_forward()`；`experiments/megamoe/csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp` — `LiquidShortMix()` | [`int4_urma.py:128`](../python/deep_ep_experimental/megamoe/int4_urma.py#L128)、[`short_packets.hpp:820`](../csrc/kernels/mega_moe_urma/int8_int4/short_packets.hpp#L820)、[`exchange.hpp:2547`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp#L2547) | BS=1～16 的 case3 G64 短包专用路径，避免大批量 GET 设置成本。 |
+| 14 | `experiments/megamoe/python/deep_ep_experimental/megamoe/int4_reference.py` — `forward()`；`experiments/megamoe/tests/w4a8/test_liquid256.py` — `test_liquid_forward()` | [`int4_reference.py:59`](../python/deep_ep_experimental/megamoe/int4_reference.py#L59)、[`test_liquid256.py:35`](../tests/w4a8/test_liquid256.py#L35) | 独立 CPU golden 和 UT 对照权重布局、两层整数计算、量化与 TopK 结果。 |
+
 ## 从 Python 入口走到设备端
 
 ### 1. 权重在前向计时区外准备
+
+**源码文件** [`int4_weights.py`](../python/deep_ep_experimental/megamoe/int4_weights.py)。入口是 `prepare_int8_int4_weights()`，布局转换在 `_pack()`。
 
 调用方先用 `IntWeightSpec.liquid64()` 或 `liquid256()` 描述两层权重，再调用 `prepare_int8_int4_weights()`。FC1 输入逻辑布局为 `[E, 2I, H]`，通道顺序 gate 在前、up 在后。FC2 逻辑布局为 `[E, H, I]`。
 
@@ -40,11 +63,15 @@ flowchart TD
 
 ### 2. `SymmBuffer` 只为显式整数调用建立新 session
 
+**源码文件** [`int4.py`](../python/deep_ep_experimental/megamoe/int4.py)、[`int4_runtime.py`](../python/deep_ep_experimental/megamoe/int4_runtime.py)、[`deep_ep/_runtime.py`](../../../deep_ep/_runtime.py)、[`megamoe_session.cpp`](../csrc/runtime/megamoe_session.cpp)、[`session.hpp`](../../../csrc/runtime/session.hpp) 和 [`session.cpp`](../../../csrc/runtime/session.cpp)。
+
 调用方导入 `int4` 后创建 `int4.SymmBuffer(..., schedule="static")`。构造函数先通过 `check_config()` 集体验证所有 rank 的配置一致，再分配 INT8 输入、逐 token scale、TopK expert ID 和路由权重张量。`schedule="static"` 让它构造融合 URMA kernel，并通过 `_MegaRuntime(..., backend="urma_int4")` 创建专用通信 session。
 
 `SymmBuffer.prepare(bs)` 做 BS 范围检查并缓存 `UrmaPlan`。`UrmaPlan.wire` 保存 rank、实际路由槽数 `BS × TopK`、隐藏宽度、本卡专家数和通信容量。固定容量与实际 BS 分开，是为了让设备代码复用一块对称区，也允许多个 BS plan 在同一个 buffer 生命周期内复用。
 
 ### 3. 公共前向入口和集体验证
+
+**源码文件** [`int4_runtime.py`](../python/deep_ep_experimental/megamoe/int4_runtime.py) 的 `int8_int4_mega_moe()`，转到 [`int4_urma.py`](../python/deep_ep_experimental/megamoe/int4_urma.py) 的 `forward()` 和 `UrmaPlan.run()`。
 
 调用 `int8_int4_mega_moe(y, weights, buf)`。入口验证 buffer 类型，在锁和 `no_grad` 范围中调用 `int4_urma.forward()`。`forward()` 执行 `preflight()`，检查输入输出张量和路由，处理图捕获 warm-up 的对象生命周期，随后调度 `UrmaPlan.run()`。
 
@@ -54,6 +81,8 @@ flowchart TD
 
 ### 4. RoutePack 生成专家布局，并与输入准备重叠
 
+**源码文件** host 调度在 [`int4_urma.py`](../python/deep_ep_experimental/megamoe/int4_urma.py) 的 `UrmaPlan.run()`，C++ 入口和设备实现分别在 [`exchange.hpp`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp) 的 `liquid_route_pack_int8()` 与 `LiquidRoutePack<int8_t>()`。
+
 `UrmaPlan.run()` 先根据输入 dtype 和计划决定 route/pack 分支。已经是 INT8 的输入不会重新量化。BS=448 的 case3 配置中 `local=24`，`slots=448×8=3584`。G64 下 `StandaloneSlots(24)=16×8=128`，所以此场景进入通用融合分支，不走短包 kernel。
 
 这个 BS 满足 `hybrid` 条件。INT8 输入下 `send_in_pack=True`，`ids` 规范到 int32，route 和 pack 合并到 `liquid_route_pack_int8()`。`LiquidRoutePack<int8_t>` 分片读取 token 的 8 个 route ID，统计专家命中数并构建 inverse/ends。对每个 token 只取一次 INT8 行和现成 scale，再将它写入命中的专家段。route histogram/scan 使用向量计算，MTE 搬入当前 stripe 时可以并行做 route metadata 计算。
@@ -61,6 +90,8 @@ flowchart TD
 每个活动发送核负责一个 peer edge。`PostDispatch()` 发出对应专家的路由元数据、首批有限前缀和 epoch。有限前缀的目的在于尽早提供可开始 FC1 的输入。其余 expert ranges 由接收侧根据自己的计算进度 GET。通信因此是分阶段 Push 加接收端 GET，不是单一全量 Push，也不是所有行一开始都拉取。
 
 ### 5. 接收侧 map、GET 与 GMM 使用同一条融合设备流水
+
+**源码文件** host 侧仍在 [`int4_urma.py`](../python/deep_ep_experimental/megamoe/int4_urma.py)，C++ host wrapper `liquid_gmm_activation()` 和设备 kernel `LiquidGmmActivation()` 都在 [`exchange.hpp`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp)。GET helper 也在同一个 `exchange.hpp`。
 
 `UrmaPlan.run()` 在这个分支不再单独启动 `liquid_map()`。它分配接收行缓冲、route map 和 row expert 元数据，然后提交 `liquid_gmm_activation()`。这个 wrapper 根据槽位数量选 `LiquidGmmActivation<2>` 或 `<3>`，均为 28 blocks。BS=448 的 3584 个槽位选择三 bank 实例。
 
@@ -72,6 +103,8 @@ flowchart TD
 
 ### 6. G64 解码在 AIV 权重生产与 Cube 计算间流水化
 
+**源码文件** [`liquid_gmm.hpp`](../csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp)。`LoadWeight()`、`ExpandG64()`、`Produce()`、`Consume()`、`WaveEnd()`、`RunGmm()` 和 `StreamGmm()` 都可从前面的函数定位表直接跳转。
+
 `liquid_gmm.hpp` 的 `LoadWeight()` 从 GM 读取一段 packed INT4 和它对应的 group 参数，放进同一 UB ring bank。`ExpandG64()` 拆出两个半字节，按 64 个 K 值的 step/offset 恢复为 Cube 入口需要的有符号 INT8 tile。`Produce()` 将展开后的 tile 写入 L1，并占用 ring credit，直到 Cube 两个 K128 operand 都消费完成。
 
 Cube 的 `LoadActivation()` 把激活行块装入 L1。`Consume()` 对一个逻辑 256-wide K tile 发起两个 K128 矩阵乘，并在最终 K 片段完成后发布累加结果。多 bank 输入与输出 ring 让 AIV 可以准备后续 weight tile，Cube 消费当前 tile，双方通过 event/credit 控制重用时机。
@@ -80,6 +113,8 @@ Cube 的 `LoadActivation()` 把激活行块装入 L1。`Consume()` 对一个逻�
 
 ### 7. SwiGLU、FC2 和 return quant 可以按 wave 接续
 
+**源码文件** SwiGLU 和逐行量化原语在 [`liquid.hpp`](../csrc/kernels/mega_moe_urma/int8_int4/liquid.hpp)，wave 协调、Return send 和进度发布在 [`exchange.hpp`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp)。
+
 FC1 INT32 dot 完成后，AIV epilogue 读取 gate/up 通道比例，按 kernel 约定还原并执行 SwiGLU，再对中间激活量化为 INT8 供 FC2 使用。FC2 使用第二层 packed INT4 权重和分组参数，输出仍保留量化所需的 dot、scale 等信息。
 
 在非 `ExpertStream` 分支中，主 kernel 用 `WaveEnd()` 生成四段边界。Cube 和 AIV 以 wave event 通知数据可用。Return quant 对已经完成的 FC2 wave 逐行处理，由 `ReturnRowsPipelined()` 用多 bank 在搬入 dot、执行投影缩放与量化、写出 INT8 及 scale 之间交错。15 个远端 owner 负责相应 peer 方向的 Return send，其他核仍可做量化或协助工作。
@@ -87,6 +122,8 @@ FC1 INT32 dot 完成后，AIV epilogue 读取 gate/up 通道比例，按 kernel 
 每个 wave 的 return 不必等待整个 FC2 任务组都结束。`ReturnPrefix()` 和进度通知描述本轮已经写出的数据范围，Combine 可以按行或专家 prefix 取可用贡献。最终信号依然会收敛并回收通信队列，保证下次 replay 不会读到旧 epoch 或覆盖在途数据。
 
 ### 8. Return 和 Combine 的确定性边界
+
+**源码文件** Python 调用位于 [`int4_urma.py`](../python/deep_ep_experimental/megamoe/int4_urma.py)，host wrapper `liquid_combine_return()` 和设备 kernel `LiquidCombineReturn()` 位于 [`exchange.hpp`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp)。
 
 `LiquidCombineReturn()` 同时承担融合 Return 与 Combine。它读取当前 token 的原始 TopK route 和每个 slot 的 packed row 位置，区分本地贡献和远端 return inbox。大批量 merged path 可用 return-row frontier 追踪 peer 已完成到哪个行位置。token 引用的 contribution 可用时就开始规约，不必等所有无关 token 的 return 都完成。
 
