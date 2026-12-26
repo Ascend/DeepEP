@@ -382,8 +382,20 @@ Dispatch 测试沿用默认的 1 GiB 大页配置，请为专用 runner 预留�
 
 ## 状态和产物
 
-指向默认分支的非草稿 PR 就绪、新建、更新、重开或修改时，元数据 workflow 使用默认分支的状态脚本，
-仅为当前 head SHA 补写 `default` 的六个分项和 `DeepEP / A5 HT` 中缺少的 pending 状态。
+新建、重开、编辑 PR、推送新提交或结束草稿时，GitHub 会请求运行 `DeepEP CI Contract`。
+`DeepEP NPU pending` 收到这次 PR 的运行请求后，用默认分支的脚本核对来源仓库、分支和提交号。
+只有 PR 仍开放、已结束草稿且目标为默认分支时，才为该提交补齐 `default` 的六个分项和
+`DeepEP / A5 HT` 中缺少的状态。已有状态保持不变。此步骤不执行 PR 代码，也不占用 NPU。
+
+检查面板中的 `pending` 有两种含义。
+
+| 提示 | 当前进度 |
+| --- | --- |
+| `Awaiting a collaborator to run /run-npu-ci` | 等待有写权限的协作者评论 `/run-npu-ci`。 |
+| `Single-host NPU checks queued` | 已接受测试请求，点击检查链接可查看排队或执行进度。 |
+
+例如，提交 A 测试期间推送了提交 B，A 的结果只写回 A。请在 B 的检查面板确认等待提示，再次评论 `/run-npu-ci`。
+如果 PR 存在合并冲突，GitHub 可能不会触发 CI Contract，解决冲突并推送后再检查。
 手动触发 `auto` 时只写入三个 Auto 分项和 `DeepEP / Auto HT`，不会覆盖默认检查的结果。
 
 | 模式 | PR 检查名 | 内容 |

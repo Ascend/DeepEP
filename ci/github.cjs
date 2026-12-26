@@ -170,7 +170,17 @@ async function validateArtifacts(root, report) {
 }
 
 async function markPending({ github, context }) {
-  const pr = context.payload.pull_request;
+  const { workflow_run: run, repository } = context.payload;
+  const source = run.head_repository;
+  if (!source || !run.head_branch) return;
+
+  // Fork runs can have an empty pull_requests array. Resolve the live PR before writing to its head.
+  const { data: pulls } = await github.rest.pulls.list({
+    ...context.repo, state: 'open', base: repository.default_branch, head: `${source.owner.login}:${run.head_branch}`,
+  });
+  const pr = pulls.find(p => !p.draft && p.head.repo?.id === source.id && p.head.sha === run.head_sha);
+  if (!pr) return;
+
   const { data } = await github.rest.repos.getCombinedStatusForRef({
     ...context.repo, ref: pr.head.sha, per_page: 100,
   });

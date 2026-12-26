@@ -882,8 +882,18 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
                     if step is not source:
                         self.assertEqual(step["with"]["ref"], "${{ github.workflow_sha }}")
         pending = read("npu-status.yml")
-        self.assertIn("pull_request_target", pending["on"])
-        self.assertIn("default_branch", pending["jobs"]["pending"]["if"])
+        contract = read("ci-contract.yml")
+        self.assertEqual(
+            set(contract["on"]["pull_request"]["types"]),
+            {"opened", "synchronize", "reopened", "ready_for_review", "edited"},
+        )
+        self.assertEqual(pending["on"], {"workflow_run": {"workflows": [contract["name"]], "types": ["requested"]}})
+        self.assertEqual(pending["permissions"], {"contents": "read", "pull-requests": "read", "statuses": "write"})
+        job = pending["jobs"]["pending"]
+        self.assertIn("github.event.workflow_run.event == 'pull_request'", job["if"])
+        self.assertIn("github.event.workflow.path == '.github/workflows/ci-contract.yml'", job["if"])
+        self.assertEqual([step["uses"] for step in job["steps"]], ["actions/checkout@v6", "actions/github-script@v8"])
+        self.assertIn("require('./ci/github.cjs').markPending(", job["steps"][1]["with"]["script"])
         comments = read("npu-comment.yml")
         self.assertEqual(set(comments["on"]), {"issue_comment"})
         self.assertIn("issue.pull_request", comments["jobs"]["dispatch"]["if"])

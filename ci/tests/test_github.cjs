@@ -107,10 +107,29 @@ function mocks() {
   return { github, core, context, pr, dispatches, statuses, comments, warnings, failures, outputs, env };
 }
 
-test('initialize only missing default contexts on the PR head', async () => {
+function pendingRun() {
   const m = mocks();
+  m.pr.head.repo.id = 42;
+  m.context.payload = {
+    repository: { default_branch: 'main' },
+    workflow_run: {
+      head_repository: { id: 42, owner: { login: 'fork' } },
+      head_branch: 'ci/topic', head_sha: env.CI_HEAD_SHA, pull_requests: [],
+    },
+  };
+  m.github.rest.pulls.list = async input => {
+    assert.deepEqual(input, { ...m.context.repo, state: 'open', base: 'main', head: 'fork:ci/topic' });
+    return { data: [m.pr] };
+  };
+  return m;
+}
+
+test('initialize only missing default contexts on a fork PR without a run-to-PR link', async () => {
+  const m = pendingRun();
   await markPending(m);
   assert.deepEqual(m.statuses.map(s => s.context), [defaultContexts.at(-1), ...defaultContexts.slice(0, -1)]);
+  assert.ok(m.statuses.every(s => s.sha === env.CI_HEAD_SHA && s.target_url === m.pr.html_url && s.state === 'pending'));
+  assert.equal(m.dispatches.length, 0);
   m.statuses.length = 0;
   m.github.rest.repos.getCombinedStatusForRef = async () => ({
     data: { statuses: [{ context: 'DeepEP / A5 HT', state: 'success' }] },
@@ -118,6 +137,34 @@ test('initialize only missing default contexts on the PR head', async () => {
   await markPending(m);
   assert.deepEqual(m.statuses.map(s => s.context), defaultContexts.slice(0, -1));
   assert.ok(m.statuses.every(status => status.sha === env.CI_HEAD_SHA && status.state === 'pending'));
+});
+
+test('skip stale runs, drafts, missing forks and PRs no longer open against the default branch', async () => {
+  for (const change of [
+    m => { m.pr.head.sha = 'f'.repeat(40); },
+    m => { m.pr.draft = true; },
+    m => { m.pr.head.repo.id = 43; },
+    m => { m.pr.head.repo = null; },
+    m => { m.context.payload.workflow_run.head_repository = null; },
+    m => { m.context.payload.workflow_run.head_branch = null; },
+    m => { m.github.rest.pulls.list = async () => ({ data: [] }); },
+  ]) {
+    const m = pendingRun();
+    change(m);
+    m.github.rest.repos.getCombinedStatusForRef = async () => assert.fail('unexpected status lookup');
+    await markPending(m);
+    assert.equal(m.statuses.length, 0);
+  }
+});
+
+test('a delayed pending request preserves all statuses from an existing NPU run', async () => {
+  const m = pendingRun();
+  m.github.rest.repos.getCombinedStatusForRef = async ({ ref }) => {
+    assert.equal(ref, env.CI_HEAD_SHA);
+    return { data: { statuses: defaultContexts.map(context => ({ context, state: 'pending' })) } };
+  };
+  await markPending(m);
+  assert.equal(m.statuses.length, 0);
 });
 
 test('write collaborators can request the default suite or optional Auto suite', async () => {
