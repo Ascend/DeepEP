@@ -215,13 +215,14 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     const WeightAddresses routed =
         routed_table ? WeightAddresses::FromTable(routed_table->data_ptr<int64_t>(), experts)
                      : WeightAddresses{ptr(weight1), ptr(weight2), ptr(weight_scales1), ptr(weight_scales2)};
-    const WeightAddresses shared =
-        shared_table ? WeightAddresses::FromTable(shared_table->data_ptr<int64_t>(), shared_experts)
-                     : WeightAddresses{opt(shared_weight1), opt(shared_weight2), opt(shared_weight_scales1),
-                                       opt(shared_weight_scales2)};
-    const QuantizedInputs inputs{platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_),
-                                 ptr(x), opt(x_scales), ptr(topk_ids), ptr(topk_weights), routed, shared, ptr(y),
-                                 ptr(expert_tokens), ptr(workspace_), opt(timer), ffts_};
+    const WeightAddresses shared = shared_table
+                                       ? WeightAddresses::FromTable(shared_table->data_ptr<int64_t>(), shared_experts)
+                                       : WeightAddresses{opt(shared_weight1), opt(shared_weight2),
+                                                         opt(shared_weight_scales1), opt(shared_weight_scales2)};
+    const QuantizedInputs inputs{platform_.block_dim, platform_.ub,    stream.stream(), is_a8w4,
+                                 ptr(context_),       ptr(x),          opt(x_scales),   ptr(topk_ids),
+                                 ptr(topk_weights),   routed,          shared,          ptr(y),
+                                 ptr(expert_tokens),  ptr(workspace_), opt(timer),      ffts_};
 
     // Only this invocation sees the optional overrides. Keep cached plans immutable,
     // including when another stream reuses a prepared plan for graph replay.
@@ -234,7 +235,8 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
             local.softClamp = soft_clamp;
             if (activation_clamp) {
                 const float bound = static_cast<float>(*activation_clamp);
-                TORCH_CHECK(bound > 0 && (!soft_clamp || std::isfinite(2.0F / bound)), "Unrepresentable activation limit");
+                TORCH_CHECK(bound > 0 && (!soft_clamp || std::isfinite(2.0F / bound)),
+                            "Unrepresentable activation limit");
                 local.clampLimit = soft_clamp ? -bound : bound;
             }
             if (rms_weight) {

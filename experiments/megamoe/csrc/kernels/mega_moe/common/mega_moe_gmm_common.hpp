@@ -69,7 +69,10 @@ struct Config {
     static constexpr bool TopkWeightsPrefetch = false;
     static constexpr bool IS_A4W4 = !IsA8W4 && PackedElementTraits<ElementA>::ELEMENTS_PER_BYTE == 2U &&
                                     PackedElementTraits<ElementB>::ELEMENTS_PER_BYTE == 2U;
-    __aicore__ static inline bool SmallBatch(const SharedExpertPolicy& policy) { return policy.useSmallBatchTiles; }
+    __aicore__ static inline bool SmallBatch(const SharedExpertPolicy& policy)
+    {
+        return policy.useSmallBatchTiles;
+    }
 #else
 template <bool IsA8W4, uint8_t CombineQuantMode, typename ElementA, typename ElementB, typename ElementC,
           typename ElementMxScaleA, typename ElementMxScaleB, bool IsWeightNZ = false, bool TopkWeightsPrefetch = false,
@@ -77,7 +80,10 @@ template <bool IsA8W4, uint8_t CombineQuantMode, typename ElementA, typename Ele
           bool FuseGateUp = false>
 struct Config {
     static constexpr bool IS_A4W4 = false;
-    __aicore__ static inline bool SmallBatch(const SharedExpertPolicy& policy) { return policy.decode; }
+    __aicore__ static inline bool SmallBatch(const SharedExpertPolicy& policy)
+    {
+        return policy.decode;
+    }
 #endif
     static_assert(!FuseGateUp || (IsA8W4 && !IsShared && !IsLayered && !IsGmm1Interleaved),
                   "Fused gate/up is restricted to routed local W4A8");

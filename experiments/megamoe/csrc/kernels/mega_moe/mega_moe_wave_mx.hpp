@@ -829,8 +829,8 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessMoeExpertStag
                         gmm2TileSequence);
     };
     auto combine = [&](const ExpertTokenPosition&) __aicore__ {};
-    MegaMoeWave::Driver::RunMxWaves<ExpertTokenPosition, LoopCountIndex, true>(
-        *this, splitRows_, !splitRows_, gateUp, down, combine);
+    MegaMoeWave::Driver::RunMxWaves<ExpertTokenPosition, LoopCountIndex, true>(*this, splitRows_, !splitRows_, gateUp,
+                                                                               down, combine);
     EndSync<false>(vecSetSyncCom, gmm1PingPongIdx_);
     if constexpr (A4W4 && g_coreType == AIC) {
         if (vecSetSyncCom == 2) WaitForVector(GmmKernel::FP4_AIV1);
@@ -929,11 +929,10 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessInputPreparat
 }
 
 template <int32_t QuantMode, bool Preweight>
-__aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::UnpermuteOutput(
-    UnpermuteBufferConfig& buffers)
+__aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::UnpermuteOutput(UnpermuteBufferConfig& buffers)
 {
-    UnpermuteTokens<COMBINE_NO_QUANT, TopkWeightsType, Preweight, WAVE_ROWS>(
-        tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, buffers);
+    UnpermuteTokens<COMBINE_NO_QUANT, TopkWeightsType, Preweight, WAVE_ROWS>(tokenUnpermuteConfig_, commonConfig_,
+                                                                             params_, tokenUnpermuteScratch_, buffers);
     FinishWaveRms(tokenUnpermuteConfig_, commonConfig_, params_);
 }
 

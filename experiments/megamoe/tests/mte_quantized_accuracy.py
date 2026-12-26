@@ -52,9 +52,7 @@ def reference(x, ids, weights, routed, bits, shared, shared_bits):
     expected = np.zeros_like(x)
     for owner, pair in enumerate(routed):
         l1, l2 = (unpack_weight(p, weight_bits=bits) for p in pair)
-        expected += local_reference(
-            x, ids, weights, l1, l2, owner * LOCAL_EXPERTS, routed_mode=f"a8w{bits}"
-        )
+        expected += local_reference(x, ids, weights, l1, l2, owner * LOCAL_EXPERTS, routed_mode=f"a8w{bits}")
     if shared:
         l1, l2 = (unpack_weight(p, weight_bits=shared_bits)[0] for p in shared)
         expected += expert_forward(x, l1, l2, shared=True)
@@ -81,9 +79,17 @@ def run_case(label):
 
     # Capacity > 1024 keeps the low-latency Panel kernel out of this Wave test.
     buf = SymmBuffer(
-        dist.group.WORLD, experts, 2048, TOPK, HIDDEN, INTERMEDIATE,
-        num_shared_experts=int(bool(shared_bits)), mma_type=f"fp8xfp{bits}", ranks_per_node=world,
-        route_weight_before_quant=False, variable_token_counts=False,
+        dist.group.WORLD,
+        experts,
+        2048,
+        TOPK,
+        HIDDEN,
+        INTERMEDIATE,
+        num_shared_experts=int(bool(shared_bits)),
+        mma_type=f"fp8xfp{bits}",
+        ranks_per_node=world,
+        route_weight_before_quant=False,
+        variable_token_counts=False,
     )
     try:
         buf.x[:bs].copy_(torch.from_numpy(xq).npu().view(torch.float8_e4m3fn))
@@ -98,8 +104,21 @@ def run_case(label):
             # Call the real legacy Plan directly on a synchronized stream.
             torch.npu.synchronize()
             y, stats = buf._plan.forward(
-                buf.x[:bs], buf.x_sf[:bs], buf.topk_idx[:bs], buf.topk_weights[:bs],
-                l1[0], l2[0], l1[1], l2[1], None, None, None, None, None, y, use_optimized=False,
+                buf.x[:bs],
+                buf.x_sf[:bs],
+                buf.topk_idx[:bs],
+                buf.topk_weights[:bs],
+                l1[0],
+                l2[0],
+                l1[1],
+                l2[1],
+                None,
+                None,
+                None,
+                None,
+                None,
+                y,
+                use_optimized=False,
             )
         else:
             stats = torch.zeros(LOCAL_EXPERTS, dtype=torch.int32, device="npu")

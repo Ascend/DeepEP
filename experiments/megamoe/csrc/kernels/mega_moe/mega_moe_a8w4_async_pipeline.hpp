@@ -43,6 +43,7 @@ using namespace AscendC;
 template <TemplateMegaMoeTypeClass>
 class MegaMoe {
     friend struct MegaMoeWave::Driver;
+
 public:
     template <int32_t QM>
     struct QuantTraits {

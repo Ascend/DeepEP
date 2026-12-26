@@ -90,7 +90,10 @@ public:
 
 public:
     __aicore__ inline void Init(Params const& params);
-    __aicore__ inline auto GetTopkWeightTensor() { return weightUb_; }
+    __aicore__ inline auto GetTopkWeightTensor()
+    {
+        return weightUb_;
+    }
     __aicore__ inline void LoadRouteWeights(GM_ADDR metadata, uint32_t row, uint32_t count)
     {
         if constexpr (TopkWeightsPrefetch) {
@@ -405,7 +408,8 @@ BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeig
         }
     } else if (actMode == ActMode::SWIGLU_STEP) {
         const Activation::SwiGluParams swiGluParams{clampLimit_};
-        Activation::RunSwiGLU<DataTypeIn, TopkWeightsPrefetch, true, WEIGHT_INDEX>(gatedActivationContext, swiGluParams);
+        Activation::RunSwiGLU<DataTypeIn, TopkWeightsPrefetch, true, WEIGHT_INDEX>(gatedActivationContext,
+                                                                                   swiGluParams);
     } else if (actMode == ActMode::SWIGLU_OAI) {
         const Activation::SwiGluOaiParams swiGluOaiParams{clampLimit_, activationAlpha_, activationBeta_};
         Activation::RunSwiGLUOAI<DataTypeIn, TopkWeightsPrefetch>(gatedActivationContext, swiGluOaiParams);
@@ -420,7 +424,7 @@ BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeig
         }
         const Activation::SwiGluParams swiGluParams{clampLimit_};
         Activation::RunSwiGLU<DataTypeIn, TopkWeightsPrefetch, false, WEIGHT_INDEX>(gatedActivationContext,
-                                                                                     swiGluParams);
+                                                                                    swiGluParams);
     }
 }
 
