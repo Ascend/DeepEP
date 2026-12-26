@@ -8,15 +8,12 @@
 #include <limits>
 
 #include <ATen/MemoryOverlap.h>
-#include "kernel_launch.hpp"
+#include "quantized_launch.hpp"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "kernels/mega_moe/common/ascend_timer_v2.hpp"
 #include "kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
-#include "kernels/mega_moe/quantized/mega_moe_optimized_launch.hpp"
-#include "kernels/mega_moe/quantized/common/mega_moe_constants.hpp"
-#include "kernels/mega_moe/quantized/mega_moe_optimized_tiling.hpp"
 
 namespace deepep::megamoe {
 
@@ -158,7 +155,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                 "all four shared weight and scale tensors must be supplied together");
     TORCH_CHECK(!shared_table.has_value() || has_shared, "shared_table requires shared weights");
     int64_t shared_experts = 0;
-    bool shared_weight_fp8 = false;
+    auto shared_type = SharedWeightType::None;
     if (has_shared) {
         TORCH_CHECK(is_a8w4, "shared experts currently require A8W4 weights");
         CheckTensor(*shared_weight1, 3, "shared_weight1");
@@ -182,13 +179,14 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
             TORCH_CHECK(tensor->device() == x.device(), "shared tensors must be on the same device as x");
         }
         const auto shared_dtype = shared_weight1->scalar_type();
-        shared_weight_fp8 = shared_dtype == c10::ScalarType::Float8_e4m3fn;
+        const bool shared_weight_fp8 = shared_dtype == c10::ScalarType::Float8_e4m3fn;
         TORCH_CHECK(
             (shared_dtype == torch::kUInt8 || shared_weight_fp8) && shared_weight2->scalar_type() == shared_dtype,
             "shared weights must use the same dtype, packed E2M1 uint8 or FP8 E4M3 NZ storage");
         TORCH_CHECK(shared_weight_scales1->scalar_type() == c10::ScalarType::Float8_e8m0fnu &&
                         shared_weight_scales2->scalar_type() == c10::ScalarType::Float8_e8m0fnu,
                     "shared weight scales must be FP8 E8M0");
+        shared_type = shared_weight_fp8 ? SharedWeightType::FP8 : SharedWeightType::FP4;
         const int64_t packing = shared_weight_fp8 ? 1 : 2;
         TORCH_CHECK(shared_weight1->sizes() == torch::IntArrayRef({stored_shared, hidden, h / packing}) &&
                         shared_weight2->sizes() == torch::IntArrayRef({stored_shared, h, (hidden / 2) / packing}),
@@ -203,7 +201,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     TORCH_CHECK(shared_experts == tiling_.sharedExpertNum, "Shared experts differ from the prepared plan");
     if (use_optimized) {
         TORCH_CHECK(optimized_available(), "The optimized MegaMoE kernel is unavailable for this plan");
-        TORCH_CHECK(!has_shared || shared_weight_fp8, "The optimized MegaMoE kernel requires FP8 shared weights");
+        TORCH_CHECK(shared_type != SharedWeightType::FP4, "The optimized MegaMoE kernel requires FP8 shared weights");
     }
     torch::Tensor y = out.has_value() ? *out : torch::empty(x.sizes(), x.options().dtype(torch::kBFloat16));
     CheckTensor(y, 2, "out");
@@ -214,65 +212,54 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     const auto stream = c10_npu::getCurrentNPUStream();
     auto ptr = [](const torch::Tensor& tensor) { return static_cast<uint8_t*>(tensor.data_ptr()); };
     auto opt = [&](const c10::optional<torch::Tensor>& tensor) { return tensor ? ptr(*tensor) : nullptr; };
-    last_launched_backend_ = use_optimized ? "mte_optimized" : "mte_legacy";
-    const auto* tiling = use_optimized ? reinterpret_cast<const uint8_t*>(optimized_tiling_.get())
-                                       : reinterpret_cast<const uint8_t*>(&tiling_);
-    MegaMoeTilingData local_legacy_tiling;
-    MegaMoeOptimizedTilingData local_opt_tiling;
-    if (use_optimized && (activation_clamp || routed_table || shared_table || rms_weight)) {
-        local_opt_tiling = *optimized_tiling_;
-        local_opt_tiling.softClamp = soft_clamp;
-        if (activation_clamp) {
-            const float bound = static_cast<float>(*activation_clamp);
-            TORCH_CHECK(bound > 0 && (!soft_clamp || std::isfinite(2.0F / bound)), "Unrepresentable activation limit");
-            local_opt_tiling.clampLimit = soft_clamp ? -bound : bound;
-        }
-        if (rms_weight) {
-            local_opt_tiling.rmsWeight = reinterpret_cast<uint64_t>(rms_weight->data_ptr());
-            local_opt_tiling.rmsEps = static_cast<float>(rms_eps);
-        }
-        local_opt_tiling.isPerExpertWeightTensor = routed_table.has_value();
-        local_opt_tiling.sharedWeightList = shared_table.has_value();
-        tiling = reinterpret_cast<const uint8_t*>(&local_opt_tiling);
-    } else if (!use_optimized && (routed_table || shared_table)) {
-        local_legacy_tiling = tiling_;
-        local_legacy_tiling.isPerExpertWeightTensor = routed_table.has_value();
-        local_legacy_tiling.sharedWeightList = shared_table.has_value();
-        tiling = reinterpret_cast<const uint8_t*>(&local_legacy_tiling);
-    }
-    uint8_t* w1_ptr = ptr(weight1);
-    uint8_t* w2_ptr = ptr(weight2);
-    uint8_t* s1_ptr = ptr(weight_scales1);
-    uint8_t* s2_ptr = ptr(weight_scales2);
-    if (routed_table.has_value()) {
-        auto* rows = routed_table->data_ptr<int64_t>();
-        w1_ptr = reinterpret_cast<uint8_t*>(rows);
-        w2_ptr = reinterpret_cast<uint8_t*>(rows + experts);
-        s1_ptr = reinterpret_cast<uint8_t*>(rows + 2 * experts);
-        s2_ptr = reinterpret_cast<uint8_t*>(rows + 3 * experts);
-    }
-    uint8_t* sw1_ptr = opt(shared_weight1);
-    uint8_t* sw2_ptr = opt(shared_weight2);
-    uint8_t* ss1_ptr = opt(shared_weight_scales1);
-    uint8_t* ss2_ptr = opt(shared_weight_scales2);
-    if (shared_table.has_value()) {
-        auto* rows = shared_table->data_ptr<int64_t>();
-        sw1_ptr = reinterpret_cast<uint8_t*>(rows);
-        sw2_ptr = reinterpret_cast<uint8_t*>(rows + shared_experts);
-        ss1_ptr = reinterpret_cast<uint8_t*>(rows + 2 * shared_experts);
-        ss2_ptr = reinterpret_cast<uint8_t*>(rows + 3 * shared_experts);
-    }
-    const bool launch_flag = use_optimized ? compute_replay_ : shared_weight_fp8;
+    const WeightAddresses routed =
+        routed_table ? WeightAddresses::FromTable(routed_table->data_ptr<int64_t>(), experts)
+                     : WeightAddresses{ptr(weight1), ptr(weight2), ptr(weight_scales1), ptr(weight_scales2)};
+    const WeightAddresses shared = shared_table
+                                       ? WeightAddresses::FromTable(shared_table->data_ptr<int64_t>(), shared_experts)
+                                       : WeightAddresses{opt(shared_weight1), opt(shared_weight2),
+                                                         opt(shared_weight_scales1), opt(shared_weight_scales2)};
+    const QuantizedInputs inputs{platform_.block_dim, platform_.ub,    stream.stream(), is_a8w4,
+                                 ptr(context_),       ptr(x),          opt(x_scales),   ptr(topk_ids),
+                                 ptr(topk_weights),   routed,          shared,          ptr(y),
+                                 ptr(expert_tokens),  ptr(workspace_), opt(timer),      ffts_};
+
+    // Only this invocation sees the optional overrides. Keep cached plans immutable,
+    // including when another stream reuses a prepared plan for graph replay.
     if (use_optimized) {
-        mega_moe_optimized_kernel_do(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x),
-                                     opt(x_scales), ptr(topk_ids), ptr(topk_weights), w1_ptr, w2_ptr, s1_ptr, s2_ptr,
-                                     sw1_ptr, sw2_ptr, ss1_ptr, ss2_ptr, ptr(y), ptr(expert_tokens), ptr(workspace_),
-                                     opt(timer), tiling, ffts_, launch_flag, opt(x_fp4), opt(x_fp4_sf));
+        last_launched_backend_ = "mte_optimized";
+        const auto* tiling = optimized_tiling_.get();
+        MegaMoeOptimizedTilingData local;
+        if (activation_clamp || routed_table || shared_table || rms_weight) {
+            local = *tiling;
+            local.softClamp = soft_clamp;
+            if (activation_clamp) {
+                const float bound = static_cast<float>(*activation_clamp);
+                TORCH_CHECK(bound > 0 && (!soft_clamp || std::isfinite(2.0F / bound)),
+                            "Unrepresentable activation limit");
+                local.clampLimit = soft_clamp ? -bound : bound;
+            }
+            if (rms_weight) {
+                local.rmsWeight = reinterpret_cast<uint64_t>(rms_weight->data_ptr());
+                local.rmsEps = static_cast<float>(rms_eps);
+            }
+            local.isPerExpertWeightTensor = routed_table.has_value();
+            local.sharedWeightList = shared_table.has_value();
+            tiling = &local;
+        }
+        const auto mode = compute_replay_ ? ComputeMode::Replay : ComputeMode::Normal;
+        LaunchQuantized(inputs, OptimizedLaunch{*tiling, mode, opt(x_fp4), opt(x_fp4_sf)});
     } else {
-        mega_moe_kernel_do(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x),
-                           opt(x_scales), ptr(topk_ids), ptr(topk_weights), w1_ptr, w2_ptr, s1_ptr, s2_ptr, sw1_ptr,
-                           sw2_ptr, ss1_ptr, ss2_ptr, ptr(y), ptr(expert_tokens), ptr(workspace_), opt(timer), tiling,
-                           ffts_, launch_flag);
+        last_launched_backend_ = "mte_legacy";
+        const auto* tiling = &tiling_;
+        MegaMoeTilingData local;
+        if (routed_table || shared_table) {
+            local = *tiling;
+            local.isPerExpertWeightTensor = routed_table.has_value();
+            local.sharedWeightList = shared_table.has_value();
+            tiling = &local;
+        }
+        LaunchQuantized(inputs, LegacyLaunch{*tiling, shared_type});
     }
     // The direct kernel launch bypasses the PyTorch dispatcher; record that
     // every argument remains live until the current NPU stream reaches it.

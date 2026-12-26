@@ -28,6 +28,7 @@ private:
     using MegaMoeBase = MegaMoe<XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, CombineQuantMode,
                                 TopkWeightsPrefetch, SharedWeightType>;
     friend MegaMoeBase;
+    friend struct MegaMoeWave::Driver;
 
 public:
     using MegaMoeBase::Init;
@@ -668,7 +669,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
 template <TemplateMegaMoeA8W4WaveTypeClass>
 __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process()
 {
-    this->ProcessWave(*this);
+    MegaMoeWave::Driver::RunA8W4<Stage, false>(static_cast<MegaMoeBase&>(*this), *this);
 }
 
 }  // namespace MegaMoeImpl

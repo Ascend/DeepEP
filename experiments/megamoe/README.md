@@ -452,6 +452,28 @@ python -m pip install -r experiments/megamoe/tests/requirements.txt
 python -m pytest experiments/megamoe/tests -q
 ```
 
+### MTE 量化入口回归
+
+`csrc/forward.cpp` 通过 `quantized_launch.hpp` 的两个重载绑定 Tiling 和启动选项。
+Legacy 使用 224 字节的 Tiling 和共享专家格式，Optimized 使用 256 字节的 Tiling、计算重放模式及可选的 FP4 输入指针。
+两个 C 符号仍由不同的编译单元导出。`tests/test_quantized_launch.py` 用 C++17 编译记录参数的测试桩，检查类型、字段偏移和传参顺序。
+
+设备代码按功能组织在 `csrc/kernels/mega_moe/`。`common/mega_moe_wave_driver.hpp` 统一 A8W4 和 MX 的阶段推进，
+由具体策略提供权重布局、分发、跨核事件和工作区操作。`DEEPEP_MEGAMOE_OPTIMIZED_WAVE` 仅用于 Optimized 和 Panel 编译单元。
+Legacy 和 Optimized 的通信记录分别使用权重槽 3 和 7。修改共享 Stage 时需要同时编译两个入口并回归 BF16。
+
+在安装了被测 wheel 的单机上运行以下测试。使用相同的卡数和输入对比重构前后的输出摘要，并确认各自通过 CPU 参考误差和逐专家计数检查。
+
+```bash
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 DEEPEP_SHMEM_ENDPOINT=tcp://127.0.0.1:29631 \
+  python -m torch.distributed.run --standalone --nproc-per-node=4 \
+  experiments/megamoe/tests/mte_quantized_accuracy.py
+```
+
+L1/L2 使用 FP8 共享权重，L3/L4 使用 FP4 共享权重，两组分别覆盖 BS 256 和 257。
+L5 通过原生 `Plan.forward(use_optimized=False)` 检查 Legacy A8W8。O1/O2 通过公开接口检查 Optimized A8W4 和 A8W8。
+该组测试只覆盖普通 MTE Wave。LL Panel、A4W4、变长输入和计算重放需单独运行相应用例。
+
 | 设备验证路径 | 精度对照 | 性能和打点 |
 | --- | --- | --- |
 | W4A8 推理 | 同输入的 CPU Golden，对比全量输出和专家计数，包含配置的共享专家 | profiler 统计前向 kernel 耗时；Timer 单独采集 |
