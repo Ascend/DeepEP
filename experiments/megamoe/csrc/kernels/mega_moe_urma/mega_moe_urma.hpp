@@ -189,7 +189,12 @@ __aicore__ inline void RunSharedComputeSequence(Arguments& a, uint32_t block, T&
     const bool sharedResetSeen = RunSharedGmm<S, true>(a, block, timer, false, 0U, decoupledShared,
                                                        allowDeferSharedFix ? &deferredShared : nullptr);
     if constexpr (g_coreType == AIC) {
-        if (decoupledShared && !sharedResetSeen && !deferredShared.pending) WaitAivResetDone<S>(a);
+        if (decoupledShared && !sharedResetSeen) {
+            // The route-ready bit is reused between calls. Even with a pending
+            // shared FIX, observe this invocation's reset before reading it.
+            WaitAivResetDone<S>(a);
+            deferredShared.resetSeen = true;
+        }
         // Only publish kLocalFlagSharedGmm1Done when Dispatch actually gates on it.
         if (needSharedHeadFlag) UrmaAtomicAdd(LocalCompletionFlag(a, kLocalFlagSharedGmm1Done), 1);
         // Head-Hoist SharedGmm2 into the dead AIC head bubble (before WaitRouteSummary & Wave-0

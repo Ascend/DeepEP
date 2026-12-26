@@ -137,6 +137,10 @@ def _worker(rank: int, world: int, port: int):
             hidden=H,
             intermediate_hidden=intermediate,
             num_shared_experts=num_shared,
+            # The CPU reference applies route weights after GMM2.
+            route_weight_before_quant=False,
+            variable_token_counts=True,
+            ranks_per_node=world,
         )
         shared_raw = None
         shared_bf16_np = None
@@ -192,7 +196,7 @@ def _worker(rank: int, world: int, port: int):
 
         outs = []
         stats = torch.zeros((local_e,), dtype=torch.int32, device=device)
-        for _ in range(3):
+        for step in range(200):
             stats.zero_()
             fp8_fp4_mega_moe(
                 y,
@@ -205,12 +209,13 @@ def _worker(rank: int, world: int, port: int):
             )
             torch_npu.npu.synchronize()
             assert buf.last_launched_backend == "urma", f"Expected urma, got {buf.last_launched_backend}"
-            outs.append(y.clone())
+            if step < 3:
+                outs.append(y.clone())
 
         exact = torch.equal(outs[0], outs[1]) and torch.equal(outs[0], outs[2])
         assert exact, f"[{name}] rank {rank}: 3-epoch determinism failed!"
 
-        got = outs[0].float().cpu().numpy()
+        got = y.float().cpu().numpy()
         assert np.isfinite(got).all(), f"[{name}] rank {rank}: non-finite output!"
 
         all_masked_rows = np.where((routes == -1).all(axis=-1))[0]

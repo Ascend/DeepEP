@@ -947,6 +947,7 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
     bool allInputsReady = GenericAllReduceInputsReady<S>(args);
     if (allInputsReady) GenericGateReduceInputs();
     static_assert(TopK >= 1U && TopK <= ReduceUbContract::topk);
+    bool allowPreReduce = false;
     if (column == 0U) {
         WaitPackInverseReady<S>(args);
         GlobalTensor<uint8_t> ids;
@@ -979,6 +980,15 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
         SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
         const auto* info = reinterpret_cast<const __gm__ DeviceRouteInfo*>(args.routeInfo);
+        if constexpr (FuseShared) {
+            // Masked routes can become ready before the shared result. Always
+            // add the shared term before rounding those batches to BF16, so
+            // arrival order cannot introduce a second rounding of the routed sum.
+            const bool dense = info->outgoing[S::kExperts] == args.config.bs * TopK;
+            const bool skipLate =
+                (args.zeroPackFlags & kZeroPackFlagNoLatePreReduce) != 0U && lateWorkers > 0U && worker < lateWorkers;
+            allowPreReduce = dense && !skipLate;
+        }
         const uint32_t wordStride = args.topkIdBytes / sizeof(uint32_t);
         const uint32_t cvRows = args.config.cvRows;
         const bool cvPow2 = (cvRows != 0U) && ((cvRows & (cvRows - 1U)) == 0U);
@@ -1110,8 +1120,6 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
             }
         }
         if constexpr (FuseShared) {
-            const bool allowPreReduce = !((args.zeroPackFlags & kZeroPackFlagNoLatePreReduce) != 0U &&
-                                          lateWorkers > 0U && worker < lateWorkers);
             if (allowPreReduce && !progress && admitted != owned) {
                 uint32_t preCount = 0U;
                 for (uint32_t s = 0U; s < numSlices && preCount < 2U; ++s) {
