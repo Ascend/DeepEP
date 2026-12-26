@@ -88,12 +88,23 @@ __aicore__ inline void LoadMoeExpertInput(const TokenUnpermuteConfig& context, c
 // 累加一个 token 对应的全部 MoE 专家输入。
 template <uint8_t CombineMode, bool TopkWeightsPrefetch>
 __aicore__ inline void AccumulateMoeExpertsForToken(const TokenUnpermuteConfig& context,
-                                                    const MoeStageCommonConfig& common, TokenUnpermuteScratch& scratch,
-                                                    int32_t tokenIdx, int32_t localIdx,
+                                                    const MoeStageCommonConfig& common, const Params& params,
+                                                    TokenUnpermuteScratch& scratch, int32_t tokenIdx, int32_t localIdx,
                                                     const GlobalTensor<bfloat16_t>& expandedX,
                                                     const MegaMoeUnpermuteBufferConfig& bufferConfig)
 {
+    bool hasValue = false;
     for (int32_t expertIdx = 0; expertIdx < static_cast<int32_t>(common.topK); ++expertIdx) {
+        const uint64_t expertInputIndex = static_cast<uint64_t>(tokenIdx) * common.topK + expertIdx;
+        float weight = 1.0F;
+        if constexpr (!TopkWeightsPrefetch) {
+            weight = scratch.topKWeightsTensor.GetValue(localIdx * common.topK + expertIdx);
+            // Legacy fallback accepts equal batches with masked routes.
+            // Only a zero-weight slot can be masked. Avoid an ID read on
+            // the normal path and never load an unwritten Combine row.
+            if (weight == 0.0F && reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr)[expertInputIndex] == -1)
+                continue;
+        }
         int32_t accumulationItemIdx = localIdx * static_cast<int32_t>(common.topK + common.sharedExpertNum) + expertIdx;
         int32_t inputBufferIdx = accumulationItemIdx % bufferConfig.inputBufferCount;
         TEventID event = static_cast<TEventID>(inputBufferIdx);
@@ -101,19 +112,20 @@ __aicore__ inline void AccumulateMoeExpertsForToken(const TokenUnpermuteConfig& 
             scratch.dataResTensor[(inputBufferIdx + 1) * bufferConfig.bf16SlotElementCount];
         LocalTensor<float> dataInFp32 =
             scratch.dataResFp32Tensor[(inputBufferIdx + 1) * bufferConfig.fp32SlotElementCount];
-        uint64_t expertInputIndex = static_cast<uint64_t>(tokenIdx) * common.topK + expertIdx;
         LoadMoeExpertInput<CombineMode>(context, common, scratch, expandedX, expertInputIndex, event, dataInBf16,
                                         dataInFp32);
         SetFlag<HardEvent::S_V>(event);
         WaitFlag<HardEvent::S_V>(event);
         PipeBarrier<PIPE_V>();
-        float weight = 1.0F;
-        if constexpr (!TopkWeightsPrefetch)
-            weight = scratch.topKWeightsTensor.GetValue(localIdx * common.topK + expertIdx);
-        AccumulateRoute<!TopkWeightsPrefetch>(scratch.dataResFp32Tensor, dataInFp32, common.tokenHiddenDim,
-                                              expertIdx == 0, weight);
-        if (expertIdx != 0) PipeBarrier<PIPE_V>();
+        AccumulateRoute<!TopkWeightsPrefetch>(scratch.dataResFp32Tensor, dataInFp32, common.tokenHiddenDim, !hasValue,
+                                              weight);
+        if (hasValue) PipeBarrier<PIPE_V>();
+        hasValue = true;
         SetFlag<HardEvent::V_MTE2>(event);
+    }
+    if (!hasValue) {
+        Duplicate(scratch.dataResFp32Tensor, 0.0F, common.tokenHiddenDim);
+        PipeBarrier<PIPE_V>();
     }
 }
 
@@ -177,8 +189,8 @@ __aicore__ inline void ProcessTokenUnpermuteBatch(
     }
     for (int32_t localIdx = 0; localIdx < batchTokenCount; ++localIdx) {
         int32_t tokenIdx = jobOffset + batchTokenOffset + localIdx;
-        AccumulateMoeExpertsForToken<CombineMode, TopkWeightsPrefetch>(context, common, scratch, tokenIdx, localIdx,
-                                                                       expandedX, bufferConfig);
+        AccumulateMoeExpertsForToken<CombineMode, TopkWeightsPrefetch>(context, common, params, scratch, tokenIdx,
+                                                                       localIdx, expandedX, bufferConfig);
         for (uint32_t sharedExpertIdx = 0; sharedExpertIdx < common.sharedExpertNum; ++sharedExpertIdx) {
             AccumulateSharedExpertForToken<Gmm1TileM>(common, params, scratch, tokenIdx, localIdx, sharedExpertIdx,
                                                       bufferConfig);

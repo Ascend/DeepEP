@@ -8,6 +8,8 @@
 
 namespace MegaMoeOptimizedImpl {
 struct Aiv1ResidentUbLayout {
+    // On A4W4 the next wave's dispatch can overlap the upper half of a GMM1 FIX write.
+    static constexpr uint32_t A4DispatchLimit = 112U * 1024U;
     // Double the activation row span to amortize the UB events for
     // Flash. Both the launch check and the kernel consume this layout.
     static constexpr uint32_t ActivationRows = 128U;

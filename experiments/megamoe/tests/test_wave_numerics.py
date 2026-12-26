@@ -162,6 +162,35 @@ def test_golden_uses_fp8_for_shared_with_no_local_routes(monkeypatch, pre):
         golden.contract(cfg, 2, 3, "bf16", "skewed", 0)
 
 
+def test_bf16_input_keeps_ordinary_w4_placement():
+    config = benchmark.load_config("deepseek_v4_pro", "96")
+    spec = golden.contract(config, 64, 96, "bf16", "balanced", 0)
+    assert spec["route_weight_before_quant"] and not spec["panel_quant"] and not spec["deepgemm_input"]
+    assert not golden.contract(config, 64, 96, "bf16", "balanced", 0, capacity=1025)["route_weight_before_quant"]
+    assert not golden.contract(dict(config, route_weight_before_quant=False), 64, 96, "bf16", "balanced", 0)[
+        "route_weight_before_quant"
+    ]
+    assert golden.contract(config, 64, 96, "fp8", "balanced", 0)["route_weight_before_quant"]
+    for override in (dict(numerics="deepll-a8w4"), dict(routed_mode="a4w4")):
+        with pytest.raises(ValueError, match="--input fp8"):
+            golden.contract({**config, **override}, 64, 96, "bf16", "balanced", 0)
+
+
+def test_urma_preweight_uses_native_scale_and_distinct_cache(tmp_path):
+    config = benchmark.load_config("deepseek_v4_pro", "96")
+    args = (config, 8, 96, "fp8", "balanced", 0)
+    wave = golden.contract(*args)
+    urma = golden.contract(*args, urma=True)
+    assert urma["route_weight_before_quant"] and urma["deepgemm_input"]
+    assert golden.cache_path(tmp_path, wave, 0) != golden.cache_path(tmp_path, urma, 0)
+    x = np.ones((1, 64), np.float32)
+    eye = np.eye(64, dtype=np.float32)
+    w1 = np.vstack([2 * eye, 2.125 * eye])
+    kwargs = dict(route_weight_before_quant=True, route_weight=[0.5])
+    np.testing.assert_array_equal(ref.expert_forward(x, w1, eye, urma=True, **kwargs), 1.75)
+    np.testing.assert_array_equal(ref.expert_forward(x, w1, eye, **kwargs), 1.875)
+
+
 def test_typo_must_not_generate_postweighted_golden():
     model = dict(num_experts=2, num_shared_experts=0)
     with pytest.raises(ValueError, match="numerics"):

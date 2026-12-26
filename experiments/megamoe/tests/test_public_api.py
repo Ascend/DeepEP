@@ -22,6 +22,17 @@ def test_output_and_stats_aliases_rejected_before_launch(backend):
     assert not any(isinstance(event, tuple) and event[0] == "launch" for event in backend.events)
 
 
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
+def test_cumulative_stats_cannot_modify_original_rms_weight(backend, dtype):
+    b = backend.buffer
+    gamma = Tensor(np.ones(b.hidden), dtype)
+    stats = gamma.view("int32")[:2]
+    y = Tensor(np.zeros((17, b.hidden)), "bfloat16")
+    with pytest.raises(ValueError, match="alias RMS weight"):
+        api.fp8_fp4_mega_moe(y, *weights(), b, rms_weight=gamma, cumulative_local_expert_recv_stats=stats)
+    assert not any(isinstance(event, tuple) and event[0] == "launch" for event in backend.events)
+
+
 @pytest.mark.parametrize("bad", [-1, 4, 0])
 def test_collective_routing_preflight_rejects_bad_ids(backend, bad):
     backend.buffer.topk_idx.data[0, 1] = bad
@@ -52,6 +63,20 @@ def test_timer_disabled_and_destroyed_buffer_fail_explicitly(backend):
     backend.buffer.destroy()
     with pytest.raises(RuntimeError, match="destroyed"):
         api.fp8_fp4_mega_moe(Tensor(np.zeros((17, 1024)), "bfloat16"), *weights(), backend.buffer)
+
+
+def test_timer_follows_warmed_plan_for_same_batch(backend, monkeypatch):
+    from deep_ep_experimental.megamoe import backend as policy
+
+    b = backend.buffer
+    monkeypatch.setattr(policy, "select_call_backend", lambda *a, **kw: "urma")
+    backend.ext.allocate_timer = lambda x, backend: backend
+    b._prepare(4, call_backend="mte")
+    assert b.allocate_timer() == "mte"
+    assert b.allocate_timer(bs=4) == "mte"
+    assert b.allocate_timer(bs=5) == "urma"
+    b._prepare(4, call_backend="urma")
+    assert b.allocate_timer() == "urma"
 
 
 def test_ll_weight_invalidation_drops_cached_panels(backend):

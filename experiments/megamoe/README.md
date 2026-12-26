@@ -85,7 +85,7 @@ buffer = SymmBuffer(
 
 填入输入和路由后，依次调用 `buffer.validate_inputs(B)`、`buffer.prepare(B)` 和 `fp8_fp4_mega_moe(...)`。直接传 BF16 激活时，预检和算子调用都传 `x=x_bf16`。各 rank 按相同顺序调用；固定 BS 时切换 B 在计时前集体调用 `prepare(B)`，变长 BS 时使用 `variable_token_counts=True` 并让每个 rank 传入自己的实际 B。它会确保各 rank 使用同一通信协议。所有 rank 使用结束后同序调用 `buffer.destroy()`、`group.close()`。完整调用及异常处理见 [example.py](python/deep_ep_experimental/megamoe/example.py)。
 
-量化推理支持 EP=2～128，E 须能被 EP 整除，每卡最多 128 个路由专家。B=1～65536，H=1024～8192 且为 64 的倍数，I=256～4096 且为 128 的倍数，1≤K≤min(32,E)。默认各 rank 使用相同的 B，W4A8 可选用变长 token。同一缓冲区内的前向与图重放应串行提交。
+量化推理支持 EP=2～128，E 须能被 EP 整除，每卡最多 128 个路由专家。B=1～65536，H=1024～8192 且为 64 的倍数，I=256～4096 且为 128 的倍数，1≤K≤min(32,E)。优化的 A8W4、A4W4 默认允许各 rank 输入不同的 B，可用 `variable_token_counts=False` 强制等长。A8W8 保持等长。同一缓冲区内的前向与图重放应串行提交。
 
 量化接口签名参照 DeepGEMM `78b6900`。兼容入口 `mega_moe(x, ids, weights, w1, w2, buffer, ...)` 返回 `(y, per_call_counts)`。
 
@@ -98,9 +98,9 @@ A8W4 和 A4W4 在构造 `SymmBuffer` 时用 `route_weight_before_quant` 选择�
 | `False` | SwiGLU → 量化 → GMM2 → 乘权 → 归并 | 符合下节条件时可使用 LL |
 | `True` | SwiGLU → 乘权 → 量化 → GMM2 → 归并 | 符合下节条件时可使用 LL |
 
-benchmark、CPU Golden 和级联验证应指定相同的 `--route-weight-before-quant` 或 `--no-route-weight-before-quant`。省略参数时沿用配置，`deepll-a8w4` 和 `deepll-a4w4` 预设默认前乘。`SymmBuffer.mixed_ll` 的 W4 路径沿用前乘。
+benchmark、CPU Golden 和级联验证应指定相同的 `--route-weight-before-quant` 或 `--no-route-weight-before-quant`。省略参数时沿用配置，`deepll-a8w4` 和 `deepll-a4w4` 预设默认前乘。`SymmBuffer.mixed_ll` 的 W4 路径默认前乘，设 `route_weight_before_quant=False` 可切换到 GMM2 后乘权。
 
-A8W4 后乘权时，LL 和普通 MTE 对中间激活使用不同的 FP8 缩放规则。CPU Golden 命令在两条路径均可能执行时分别生成参考结果，benchmark 根据预热后实际启动的路径读取缓存。仅验证其中一条时，可在生成参考结果时使用 `--panel`（LL）或 `--no-panel`（普通路径）。升级后请重新生成缓存。
+A8W4 后乘权时，LL 和普通 MTE 对中间激活使用不同的 FP8 缩放规则。CPU Golden 命令在两条路径均可能执行时分别生成参考结果，benchmark 根据预热后实际启动的路径读取缓存。仅验证其中一条时，可在生成参考结果时使用 `--panel`（LL）或 `--no-panel`（普通路径）。A8W4 前乘权命中 URMA 时，参考计算在乘权后先舍入到 BF16，再按组最大指数确定 FP8 尺度。Golden 为可能使用 URMA 的前乘权配置分别准备缓存，预热后按实际后端选择。升级后请重新生成缓存。
 
 普通 A8W4 使用旧版路由权重布局或 FP4 共享专家时，各卡须采用一致的兼容布局和相同的 BS。默认配置可在集体 `prepare(B)` 后回退到定长后乘权。显式要求前乘权或变长时，不支持该布局的调用会报错。
 
@@ -113,14 +113,40 @@ A8W4 后乘权时，LL 和普通 MTE 对中间激活使用不同的 FP8 缩放�
 - H 为 1024～8192 的 512 倍数，I 为 256～4096 的 128 倍数。BF16 归并帧满足 `2 * H * (K + S) <= 208 * 1024`。I 未按 256 对齐时，首次预热在私有权重副本中补齐 Gate、Up、Down 和量化尺度。调用方仍传原始 I。
 - LL 支持量化前乘权和 GMM2 后乘权的 A8W4、A4W4、标准 SwiGLU（可选正限幅）、缓冲区内的量化输入和同宽 A8W8 共享专家。权重可用连续的预处理张量或 A8W4 连续 `PreparedWeights`。TensorList、训练、软限幅和融合 RMSNorm 继续按各自能力选路。
 - LL 窗口占用 `38 MiB + 4 * 1024 * H * K` 字节，包含两个回传区。普通 Wave 支持同一配置时，单精度缓冲区为其保留独立地址。各 rank 在预热时共同确定执行路径。更换权重、输入来源或融合操作后，同序执行 `prepare(B)` 并重新预热。图捕获与计时期间复用同一组权重和缓冲区。LL 需要实时路由，计算回放使用普通 MTE。
-- 在 `torch.inference_mode()` 下原地更新权重或 scale 后，所有 rank 必须同序调用 `buffer.invalidate_ll_weights()`，再调用 `prepare(B)` 并完成一次预热，避免复用旧的 LL 权重 panel。
-- 普通 MTE 的 A4W4 支持 EP2～128、每卡 1～128 个专家、S0/S1、固定容量 1～1024、H 按 256 对齐、I 为 256～4096 的 128 倍数。使用 `mma_type="fp4xfp4"`，按 `layout="a4w4_nd"` 准备权重，调用 `fp4_fp4_mega_moe`。
+- 多个同精度层可以串行共用一个 Buffer。每层保留一套预处理后的权重和 scale，首次使用时在所有 rank 同序执行 `prepare(B)` 并预热该层。完成预热后，在输入来源、权重布局、执行路径和融合操作不变的情况下，可以轮换这些层，也可以分别捕获计算图。重复调用请复用同一批张量对象，重新创建视图会导致缓存未命中。
+- LL 为每套活跃的路由和共享权重组合保留转换后的布局，会增加常驻显存。释放源张量后，对应的普通缓存自动释放。调用 `buffer.invalidate_ll_weights()` 会清空该 Buffer 所有层的普通缓存。在 `torch.inference_mode()` 下原地更新权重或 scale 后，所有 rank 必须同序执行此操作，再调用 `prepare(B)` 并重新预热。已捕获的图仍引用原有布局，更新权重后需要重新捕获。图使用的布局保留到 Buffer 销毁。
+- 双卡回归可运行 `torchrun --standalone --nproc-per-node=2 experiments/megamoe/tests/w4a4/ll_multilayer_smoke.py`，分别检查 A8W4 和 A4W4 两层交替回放与各层预热输出是否逐元素一致。
+- 普通 MTE 的 A4W4 支持 EP2～128、每卡 1～128 个专家、S0/S1、每卡容量 1～65536、H 为 1024～8192 的 256 倍数、I 为 256～4096 的 128 倍数。使用 `mma_type="fp4xfp4"`，按 `layout="a4w4_nd"` 准备权重，调用 `fp4_fp4_mega_moe`。
+- 65536 是输入行数上限。实际可用容量还受 1 GiB 对称通信窗口和工作区显存限制，取决于 H、TopK、专家数和乘权位置。普通 W4 在容量不超过 1024 时默认量化前乘权，超过 1024 时默认 GMM2 后乘权。各容量均默认支持变长。两项可独立选择。LL 的容量上限仍为 1024。
 
 **变长 W4 的协议和执行计划**
 
-为避免不同卡读写不同的路由格式，`SymmBuffer.prepare(B)` 在原有的集体检查中收集本轮各卡的实际 BS。最大 BS 不超过 64 时 LL 把首条路由和计数合并发布，超过 64 时分开发布。容量不超过 1024 且各卡 BS 不同时，接收上界向上取到最接近的 2 的幂，并限制在容量内，让相近的最大 BS 复用执行计划。各卡只处理真实行数。等长时使用本地 BS。报告中的 `max_bs` 是协商得到的实际最大值，`protocol_bs` 是执行计划使用的上界。
+为避免不同卡读写不同的路由格式，`SymmBuffer.prepare(B)` 在原有的集体检查中收集本轮各卡的实际 BS。最大 BS 不超过 64 时 LL 把首条路由和计数合并发布，超过 64 时分开发布。各卡 BS 不同时，接收上界向上取到最接近的 2 的幂，并限制在容量内，让相近的最大 BS 复用执行计划。各卡只处理真实行数。等长时使用本地 BS。报告中的 `max_bs` 是协商得到的实际最大值，`protocol_bs` 是执行计划使用的上界。
 
-从未执行 `prepare` 的变长 buffer 始终使用共享容量。开始集体准备后，只要任一卡的 BS 改变，所有 rank 都应在下一次前向前同序调用 `prepare`，包括本地 BS 未变的 rank。单卡检查无法发现其他卡的 BS 已改变。混合精度视图按约定在各卡使用相同 BS，可轮换已准备的尺寸。
+每个 Buffer 最多缓存 128 个普通计划，计算图和显式保留的计划独立保活。使用计时器前先按实际输入和融合选项预热，再调用 `allocate_timer()`，让计时器与本次执行后端一致。命中 URMA 时，benchmark 在各选中 rank 的批次目录下直接输出 `urma_trace.json` 和 `communication_bandwidth.json`，无需运行 Wave 计时器解析脚本。
+
+从未执行 `prepare` 的单精度变长 buffer 始终使用共享容量。开始集体准备后，只要任一卡的 BS 改变，所有 rank 都应在下一次前向前同序调用 `prepare`，包括本地 BS 未变的 rank。单卡检查无法发现其他卡的 BS 已改变。
+
+**在同一会话交替执行 A4W4 和 A8W4**
+
+两种精度共用通信会话和工作流，各自保留输入、工作区和执行计划。只用 W4 时可通过 `modes` 省去 A8W8 的分配。各卡须选择相同的精度集合，并按相同顺序调用前向。
+
+```python
+owner = SymmBuffer.mixed_ll(
+    group, num_experts=384, num_max_tokens_per_rank=2249, num_topk=6,
+    hidden=5120, intermediate_hidden=2304, num_shared_experts=1,
+    modes=("a4w4", "a8w4"), variable_token_counts=True, route_weight_before_quant=False,
+)
+try:
+    owner.prepare(local_bs)
+    # 分别填写 owner.a4w4 和 owner.a8w4 的输入，再调用各自的前向。
+finally:
+    owner.destroy()
+```
+
+- 首次变长前向前及任一卡 BS 改变时，所有卡调用 `owner.prepare(local_bs)`。各卡一次协商两种精度的接收上界，全部准备成功后一起切换计划。BS 不变时可直接交替前向。W4 在各容量下默认支持变长，MixedLL 默认前乘权。
+- 所有 LL 视图已预热，且仅改变 BS 或路由值时，可用 `owner.prepare(local_bs, reuse_ll=True)` 复用各卡已确认的 LL 选择。更换输入存储、权重布局或融合操作时，使用默认值重新预热。
+- 省略 `modes` 时仍创建 A8W4、A4W4 和 A8W8。未选择的视图为 `None`。A8W8 只支持等长，变长后需在所有卡以相同 BS 调用 `owner.prepare` 才能恢复使用。等长时仍可轮换已准备的等长尺寸。
 
 仅更改 BS 或路由值时，普通变长 W4 buffer 可使用 `prepare(B, reuse_ll=True)`。只有所有 rank 都请求复用且此前均已选中 LL 才跳过下一次 LL 能力确认。更换输入存储、权重布局或融合操作时使用默认的 `prepare(B)` 并重新预热。原地更新权重仍须按上文调用 `invalidate_ll_weights()`。
 
@@ -371,7 +397,7 @@ python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --
 # 全量精度测试，关闭设备打点。
 python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --mode accuracy --bs-values 96,4096 --no-timer
 
-# W4A8 使用 BF16 激活输入，测性能并解析流水。
+# W4A8 使用 BF16 激活输入，容量 96 默认前乘权，测性能并解析流水。
 python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --input bf16 --bs-values 96
 
 # EP128：将 HOSTS_FILE 改为包含16个节点的配置。
@@ -441,6 +467,15 @@ Ascend950 设备验证按配置分别记录：
 - 各 EP 规模分别核验。性能对照固定输入、软件版本和计时范围，分别记录各测试入口的性能指标。
 
 ### W4 变长和路由切换验证
+
+单机双卡可用下列命令检查普通 MTE A4W4 跨过 1024 的批量切换。测试复用同一个缓冲区，按顺序重复两轮，并核对后端、专家计数和全部输出。去掉 `--variable-capacity 4097` 可测等长输入，将 `--no-route-weight-before-quant` 改为 `--route-weight-before-quant` 可测前乘权。切换参数时请使用新的输出目录。
+
+```bash
+torchrun --standalone --nproc-per-node=2 experiments/megamoe/tests/w4a4/npu_cascade.py \
+  --experts 16 --hidden 1024 --intermediate-hidden 256 --topk 6 --mode a4w4 \
+  --require-mte --bs-values 1024,1025,2048,4097 --variable-capacity 4097 \
+  --no-route-weight-before-quant --repeat-batches 2 --output-dir ./a4-mte-variable-post
+```
 
 单机 EP8 可在配置好 SHMEM 端口后运行以下命令，在同一个计划中依次检查全有效、最后一张卡屏蔽一个槽、全部屏蔽和恢复有效。加 `--require-mte` 时只接受普通优化 MTE Wave，去掉该参数时要求 LL。可切换为 `--mode a4w4`，也可加 `--no-shared` 测试无共享专家的情况。
 

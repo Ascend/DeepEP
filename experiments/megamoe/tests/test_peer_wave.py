@@ -98,6 +98,52 @@ def test_a4_mte_layout_is_independent_of_ll(ep, experts, h, inner, k, shared):
     assert not backend.mte_config_supported(ep, experts, 1024, k, h + 64, inner, "fp4xfp4", shared)
 
 
+@pytest.mark.parametrize("capacity", [1025, 4096, 65536])
+def test_large_a4_capacity_is_mte_only(peer, capacity):
+    # Admission checks geometry. The native window query checks the byte limit separately.
+    peer.update(mma_type="fp4xfp4", capacity=capacity)
+    assert not backend.ll_eligible(**peer)
+    assert backend.mte_config_supported(2, 16, capacity, 2, 1024, 256, "fp4xfp4", 1)
+    for invalid in (0, 65537):
+        assert not backend.mte_config_supported(2, 16, invalid, 2, 1024, 256, "fp4xfp4", 1)
+
+
+@pytest.mark.parametrize("pre", [None, False, True])
+@pytest.mark.parametrize("variable", [None, False, True])
+def test_large_a4_prepares_mte_with_requested_protocol(backend, pre, variable):
+    backend.ext.ll_device_supported = lambda: True
+    sizes = []
+
+    def size(*args, **kwargs):
+        sizes.append((args[2], kwargs))
+        return 2 << 20
+
+    backend.ext.buffer_size = size
+    buf = api.SymmBuffer(
+        backend.buffer.group,
+        16,
+        2048,
+        6,
+        1024,
+        256,
+        1,
+        "fp4xfp4",
+        ranks_per_node=2,
+        route_weight_before_quant=pre,
+        variable_token_counts=variable,
+    )
+    try:
+        assert buf._session_backend == "mte" and not buf.uses_ll
+        assert buf.route_weight_before_quant is bool(pre)
+        assert buf.variable_token_counts is (variable is not False)
+        assert sizes == [(2048, dict(is_a4w4=True, route_weight_before_quant=bool(pre)))]
+        buf.prepare(1025)
+        assert buf._plan.bs == 1025 and buf._plan.plan_kwargs["is_a4w4"]
+        assert "ll_channels" not in buf._plan.plan_kwargs
+    finally:
+        buf.destroy()
+
+
 def test_dedicated_queue_required(peer, monkeypatch):
     monkeypatch.setenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "elastic")
     assert not backend.ll_eligible(**peer)
@@ -402,6 +448,205 @@ def test_mixed_views_share_main_mte_runtime_without_ll(backend):
         owner.destroy()
 
 
+@pytest.fixture
+def mixed(backend):
+    backend.ext.ll_device_supported = lambda: False
+    backend.ext.buffer_size = lambda *args, **kwargs: 2 << 20
+
+    def create(capacity=1024, **kwargs):
+        return api.SymmBuffer.mixed_ll(backend.buffer.group, 4, capacity, 2, 1024, 384, **kwargs)
+
+    return create
+
+
+@pytest.mark.parametrize("capacity,remote,bound", [(1024, 64, 64), (1024, 65, 128), (2249, 2049, 2249)])
+@pytest.mark.parametrize("pre", [True, False])
+def test_mixed_w4_prepare_once(backend, mixed, capacity, remote, bound, pre):
+    owner = mixed(capacity, modes=("a4w4", "a8w4"), variable_token_counts=True, route_weight_before_quant=pre)
+    calls = []
+    native = backend.ext.Plan
+
+    def plan(*args, **kwargs):
+        assert args[13:15] == (pre, True)
+        return native(*args, **kwargs)
+
+    def gather(out, value, **kwargs):
+        calls.append(value)
+        out[:] = [value, (None, remote, value[2]) if len(value) == 3 else value]
+
+    backend.ext.Plan = plan
+    backend.dist.all_gather_object = gather
+    try:
+        assert owner.a8w8 is None and owner.symmetric_buffer_bytes == 4 << 20
+        assert owner.prepare(63) is owner
+        assert len(calls) == 2
+        for view in (owner.a4w4, owner.a8w4):
+            assert view._plan.bs == 63 and view._plan.plan_kwargs["protocol_bs"] == bound
+            assert view._plan.plan_kwargs["all_equal"] is False
+            assert view._prepared_protocol.max_bs == remote
+            with pytest.raises(ValueError, match="Local BS changed"):
+                view._prepare(64)
+            with pytest.raises(ValueError, match="owner.prepare"):
+                view.prepare(64)
+        old = [v._plan for v in owner._layers]
+        owner.prepare(63)
+        assert [v._plan for v in owner._layers] == old
+        assert old[0].workspace_tensor is not old[1].workspace_tensor
+    finally:
+        owner.destroy()
+
+
+def test_mixed_equal_ragged_equal_and_failed_prepare(backend, mixed):
+    owner = mixed()
+    peer = 32
+    failure = None
+
+    def gather(out, value, **kwargs):
+        out[:] = [value, (None, peer, False) if len(value) == 3 else (failure, None)]
+
+    backend.dist.all_gather_object = gather
+    try:
+        owner.prepare(32)
+        original = [v._plan for v in owner._layers]
+        peer = 65
+        failure = "plan creation failed"
+        with pytest.raises(ValueError, match="rank=1: plan creation failed"):
+            owner.prepare(32)
+        assert [v._plan for v in owner._layers] == original
+        assert owner.a8w4._prepared_protocol.all_equal and owner.a4w4._prepared_protocol.all_equal
+        failure = None
+        owner.prepare(32)
+        for v in (owner.a8w4, owner.a4w4):
+            assert v._plan.plan_kwargs["protocol_bs"] == 128
+        assert owner.a8w8._plan is original[2]
+        with pytest.raises(ValueError, match="requires equal BS"):
+            owner.a8w8._prepare(32)
+        with pytest.raises(ValueError, match="rank=0"):
+            owner.prepare(0)
+        peer = 32
+        owner.prepare(32)
+        assert [v._plan for v in owner._layers] == original
+        peer = 64
+        owner.prepare(64)
+        for v, plan in zip(owner._layers, original):
+            v._prepare(32)
+            assert v._plan is plan
+    finally:
+        owner.destroy()
+
+
+@pytest.mark.parametrize("modes", [(), "a8w4", ("a8w4", "a8w4"), ("unknown",)])
+def test_mixed_invalid_modes(mixed, modes):
+    with pytest.raises(ValueError, match="modes"):
+        mixed(modes=modes)
+
+
+def test_mixed_reuse_requires_every_ll_view_and_rank(backend, mixed):
+    owner = mixed(modes=("a8w4", "a4w4"))
+    remote_ready = True
+
+    def gather(out, value, **kwargs):
+        out[:] = [value, (None, 33, remote_ready) if len(value) == 3 else value]
+
+    backend.dist.all_gather_object = gather
+    try:
+        for view in owner._layers:
+            view._use_ll, view._ll_channels = True, 1
+        for local, remote_ready in ((True, True), (False, True), (True, False)):
+            owner.a8w4._agreed_ll = True
+            owner.a4w4._agreed_ll = local
+            owner.prepare(32, reuse_ll=True)
+            expected = True if local and remote_ready else None
+            assert all(v._agreed_ll is expected for v in owner._layers)
+    finally:
+        owner.destroy()
+
+
+def test_mixed_legacy_only_after_equal_prepare(backend, mixed):
+    owner = mixed(route_weight_before_quant=False, modes=("a8w4", "a4w4"))
+    view = owner.a8w4
+    peer = 32
+
+    def gather(out, value, **kwargs):
+        out[:] = [value, (None, peer, False) if len(value) == 3 else value]
+
+    backend.dist.all_gather_object = gather
+    try:
+        with pytest.raises(ValueError, match="equal BS"):
+            view._prepare(32, legacy=True)
+        owner.prepare(32)
+        view._prepare(32, legacy=True)
+        legacy = view._plan
+        peer = 65
+        owner.prepare(32)
+        with pytest.raises(ValueError, match="equal BS"):
+            view._prepare(32, legacy=True)
+        peer = 32
+        owner.prepare(32)
+        view._prepare(32, legacy=True)
+        assert view._plan is legacy
+    finally:
+        owner.destroy()
+
+
+@pytest.mark.parametrize("mma", ["fp8xfp4", "fp4xfp4"])
+def test_large_dynamic_plans_are_bounded(backend, mma):
+    backend.ext.buffer_size = lambda *args, **kwargs: 2 << 20
+    b = api.SymmBuffer(backend.buffer.group, 4, 4097, 2, 1024, 256, mma_type=mma)
+
+    def gather(out, value, **kwargs):
+        out[:] = [value, (None, peer, False) if len(value) == 3 else value]
+
+    backend.dist.all_gather_object = gather
+    try:
+        assert b.variable_token_counts and not b.route_weight_before_quant
+        for peer in range(33, 513):
+            b.prepare(32)
+            assert peer <= b._prepared_protocol.bound <= 512
+        assert len(b._plans_by_key) == 4
+        peer = 4097
+        b.prepare(32)
+        pinned = b._plan
+        b.retain_prepared_plan()
+        b.prepare(33)
+        b._prepare(33, capturing=True)
+        captured = b._plan
+        for bs in range(34, 400):
+            b.prepare(bs)
+        assert len(b._plans_by_key) <= api._PLAN_CACHE_LIMIT + 2
+        b.prepare(32)
+        assert b._plan is pinned
+        b.prepare(33)
+        assert b._plan is captured
+    finally:
+        b.destroy()
+
+
+def test_mixed_fixed_rejects_different_counts(backend, mixed):
+    owner = mixed(variable_token_counts=False)
+    try:
+        owner.prepare(32)
+
+        def disagree(out, value, **kwargs):
+            out[:] = [value, (None, 33)]
+
+        backend.dist.all_gather_object = disagree
+        with pytest.raises(ValueError, match="ranks disagree"):
+            owner.prepare(32)
+        assert all(v._plan.bs == 32 and not v.variable_token_counts for v in owner._layers)
+    finally:
+        owner.destroy()
+
+
+def test_mixed_modes_must_agree_before_partition(backend, mixed):
+    def disagree(out, value, **kwargs):
+        out[:] = [value, (None, ("a4w4",))]
+
+    backend.dist.all_gather_object = disagree
+    with pytest.raises(ValueError, match="mixed modes: ranks disagree"):
+        mixed(modes=("a8w4",))
+
+
 def test_ll_and_wave_use_independent_protocol_state(backend):
     buf = backend.buffer
     buf._fallback_bytes = 3 << 20
@@ -429,9 +674,68 @@ def test_ll_and_wave_use_independent_protocol_state(backend):
     assert plans[0][2] == {"ll_channels": 1}
     assert plans[1] == (4096 + (2 << 20), 3 << 20, {})
     buf.retain_prepared_plan()
-    assert buf._graph_plans[2] is ll_plan
+    assert ll_plan in buf._graph_plans.values()
     with pytest.raises(RuntimeError, match="live dispatch"):
         buf.enable_compute_replay()
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_ll_fallback_sizes_wave_once_and_isolates_retained_workspace(backend, monkeypatch, packed):
+    b = backend.buffer
+    b._use_ll, b._ll_channels, b._fallback_bytes = True, 1, 2 << 20
+    b.mma_type = "fp4xfp4" if packed else "fp8xfp4"
+    monkeypatch.setattr(type(b.x), "numel", lambda t: t.data.size, raising=False)
+    b._shared_workspace = b.x[:1]
+    calls = []
+
+    def size(*args, **kwargs):
+        calls.append((args[5], args[11], kwargs.get("is_a4w4", False), kwargs.get("native_ll", False)))
+        return 4096
+
+    backend.ext.max_workspace_bytes = size
+    b.prepare(2)
+    assert not calls
+    for bs in (2, 3, 4, 2):
+        b.prepare(bs)
+        b._prepare(bs, call_backend="mte", fallback=True)
+        assert b._plan.workspace_tensor.numel() == 4096
+    assert calls == [(17, False, packed, False)]
+    wave = b._plan.workspace_tensor
+    assert all(p.workspace_tensor is wave for k, p in b._plans_by_key.items() if k[3])
+    b.retain_prepared_plan()
+    b._prepare(3, call_backend="mte", fallback=True)
+    assert b._plan.workspace_tensor is not wave
+    b._prepare(2, call_backend="mte", fallback=True)
+    assert b._plan.workspace_tensor is wave
+
+
+@pytest.mark.parametrize("backend_name,force_s0", [("urma", False), ("mte", True)])
+def test_retained_special_plan_does_not_override_ordinary_wave(backend, backend_name, force_s0):
+    b = backend.buffer
+    b._prepare(2, call_backend=backend_name, force_s0_mte=force_s0)
+    special = b._plan
+    b.retain_prepared_plan()
+    b._prepare(2, call_backend="mte")
+    assert b._plan is not special
+    assert b._plan.plan_kwargs.get("backend", "mte") == "mte"
+    b._prepare(2, call_backend=backend_name, force_s0_mte=force_s0)
+    assert b._plan is special
+
+
+def test_recapture_keeps_evicted_graph_alive_without_reusing_pinned_workspace(backend):
+    b = backend.buffer
+    b._prepare(2, call_backend="mte", capturing=True)
+    original = b._plan
+    b._prepare(3, call_backend="mte", capturing=False)
+    assert b._plan.workspace_tensor is original.workspace_tensor
+    b.retain_prepared_plan()
+
+    # A new graph for BS 2 needs its own scratch. The first graph still
+    # references the old plan's device resources until buffer destruction.
+    b._prepare(2, call_backend="mte", capturing=True)
+    assert b._plan.workspace_tensor is not original.workspace_tensor
+    assert original in b._graph_plans.values()
+    assert b._plan in b._graph_plans.values()
 
 
 def test_ll_registration_failure_falls_back_before_post(backend):
@@ -564,3 +868,62 @@ def test_ll_pads_gate_up_and_down_as_one_layer(monkeypatch, packed):
     for actual, expected in zip(convert(False), convert(True)):
         assert actual.dtype == expected.dtype
         assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_ll_multilayer_capture_and_release(monkeypatch, packed, with_shared):
+    import gc
+    import weakref
+
+    torch = pytest.importorskip("torch")
+    if not hasattr(torch, "float8_e8m0fnu"):
+        pytest.skip("CPU torch lacks E8M0")
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_format_cast=lambda x, fmt: x))
+    owner = SimpleNamespace(num_shared_experts=int(with_shared))
+
+    def layer(seed, dense=False):
+        def projection(n, k):
+            w = torch.full((1, n, k if dense else k // 2), seed, dtype=torch.uint8)
+            sf = torch.full((1, n, k // 64, 2), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+            if dense:
+                w = w.view(torch.float8_e4m3fn)
+            elif not packed:
+                w = api._tilepack_fp4_for_nz_cast(w)
+                sf = api._pack_weight_scale_blocks(sf)
+            return w, sf
+
+        u, su = projection(512, 1024)
+        v, sv = projection(1024, 256)
+        return u, v, su, sv
+
+    shared = layer(3, True) if with_shared else (None,) * 4
+    a, b = layer(1), layer(2)
+    first = ll_weights.streams(owner, a, shared, packed, False)
+    second = ll_weights.streams(owner, b, shared, packed, False)
+    assert ll_weights.streams(owner, a, shared, packed, True) is first
+    assert ll_weights.streams(owner, b, shared, packed, False) is second
+    assert not torch.equal(first[0][0], second[0][0])
+    if with_shared:
+        other = layer(4, True)
+        with pytest.raises(RuntimeError, match="Warm up"):
+            ll_weights.streams(owner, a, other, packed, True)
+        ll_weights.streams(owner, a, other, packed, False)
+        assert ll_weights.streams(owner, a, shared, packed, True) is first
+        del other
+
+    # Only B has changed. Its old version must not remain in the cache.
+    stale = weakref.ref(second[0][0])
+    del second
+    b[2].view(torch.uint8).add_(1)
+    with pytest.raises(RuntimeError, match="Warm up"):
+        ll_weights.streams(owner, b, shared, packed, True)
+    ll_weights.streams(owner, b, shared, packed, False)
+    gc.collect()
+    assert stale() is None
+    assert ll_weights.streams(owner, a, shared, packed, True) is first
+    source, panel = weakref.ref(a[0]), weakref.ref(first[0][0])
+    del a, first
+    gc.collect()
+    assert source() is None and panel() is None
+    ll_weights.streams(owner, b, shared, packed, True)

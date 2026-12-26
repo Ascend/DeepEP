@@ -603,7 +603,7 @@ __aicore__ inline void prepareMasks(const Flow& f, uint32_t first)
         auto* ids = ub<volatile int32_t>(Ids + i * RouteBytes);
         uint32_t masked = 0;
         for (uint32_t r = 0; r < f.routesN(); ++r) {
-            if (ids[r] < 0) masked |= 1U << r;
+            if (ids[r] == -1) masked |= 1U << r;
         }
         ids[0] = static_cast<int32_t>(masked);
     }
