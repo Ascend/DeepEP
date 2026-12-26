@@ -529,7 +529,8 @@ c10::intrusive_ptr<ascend_deepep::ops::CombineEpilogue> BufferRuntime::BeginComb
     int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit, c10::optional<torch::Tensor> expanded_x,
     c10::optional<torch::Tensor> single_source_slots, c10::optional<torch::Tensor> early_unpermute_map,
     int64_t pipeline_chunk_tokens, int64_t reduce_num_aiv, const std::vector<int64_t>& launch_plan,
-    c10::optional<torch::Tensor> send_channel_prefix_matrix)
+    c10::optional<torch::Tensor> send_channel_prefix_matrix, c10::optional<torch::Tensor> routing_topk_idx,
+    int64_t routing_num_experts)
 {
     TORCH_CHECK(reduce_num_aiv >= 0 && reduce_num_aiv <= num_device_aiv_,
                 "reduce_num_aiv must be between zero and the device AIV count");
@@ -567,7 +568,7 @@ c10::intrusive_ptr<ascend_deepep::ops::CombineEpilogue> BufferRuntime::BeginComb
         allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit, &epilogue,
         expanded_x, single_source_slots, unpermute, pipeline_chunk_tokens ? early_unpermute_map : c10::nullopt,
         pipeline_chunk_tokens ? original_values : c10::nullopt, pipeline_chunk_tokens, reduce_num_aiv, launch_plan,
-        send_channel_prefix_matrix, kernel_trace_.get());
+        send_channel_prefix_matrix, kernel_trace_.get(), routing_topk_idx, routing_num_experts);
     symmetric_workspace_active_ = true;
     epilogue->SetOwner(c10::intrusive_ptr<BufferRuntime>::reclaim_copy(this));
     return epilogue;

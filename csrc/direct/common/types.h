@@ -149,6 +149,9 @@ struct alignas(8) DispatchTilingData {
 #undef DEEPEP_DIRECT_FIELD
 };
 
+inline constexpr uint32_t kCombineRouteLimit = 128;
+inline constexpr uint32_t kCombineRankLimit = 1024;
+
 struct alignas(8) CombineTilingData {
     uint64_t combine_device_trace = 0;
     uint32_t rank;
@@ -202,6 +205,10 @@ struct alignas(8) CombineTilingData {
     // Ordinary V2 reduction reads this rank's contribution from the input.
     // Internal eligibility, not a user-selectable scheduling policy.
     uint32_t combine_direct_self = 0;
+    // Source routes for non-expanded V2 payload reduction. num_topk is the optional weight width.
+    uint32_t routing_topk = 0;
+    uint32_t experts_per_rank = 0;
+    uint64_t routing_topk_idx = 0;
     uint64_t kernel_trace_slot = 0;
     uint64_t kernel_trace_seq = 0;
 };

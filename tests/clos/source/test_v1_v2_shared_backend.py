@@ -85,6 +85,43 @@ def check_cached_weight_replay(buffer, handle, x, weights, ref, args):
         golden._assert_equal("replayed cached weights", recv_weights[:count], ref["recv_topk_weights"] * factor)
 
 
+def check_combine_order(buffer, combine, x, idx_cpu, rank, args):
+    # In FP32 (1 + 2**-24) - 1 rounds to zero, while (1 - 1) + 2**-24
+    # survives the final BF16 conversion. The bias is added first.
+    if args.ep_size < 2 or args.num_topk < 2 or args.num_tokens == 0:
+        return
+    tiny = 2.0**-24
+    peer = args.experts_per_rank
+    # Two experts on rank 0 straddle rank 1. Only the last hit counts.
+    last_hit = [0, peer, 1] if args.num_topk >= 3 and peer >= 2 else [peer, 0]
+    rows = [last_hit, [0, peer], [], [peer, 0]][: args.num_tokens]
+    routes = torch.full((len(rows), args.num_topk), -1, dtype=idx_cpu.dtype)
+    for token, ids in enumerate(rows):
+        routes[token, : len(ids)] = torch.tensor(ids, dtype=routes.dtype)
+    inputs = x[: len(rows)]
+    received, _, weights, handle, _ = wait(
+        buffer.dispatch(
+            inputs,
+            topk_idx=routes.to("npu"),
+            topk_weights=torch.ones_like(routes, dtype=torch.float32).to("npu"),
+            num_experts=args.ep_size * peer,
+            num_sms=args.num_aiv,
+            async_with_compute_stream=True,
+            allocate_on_comm_stream=args.allocate_on_comm_stream,
+        )
+    )
+    values = torch.full_like(received, tiny if rank == 0 else -1.0)
+    expected = torch.tensor([tiny, 0.0, 1.0, tiny][: len(rows)], dtype=x.dtype)[:, None].expand(inputs.shape)
+    bias = torch.ones_like(inputs)
+    for weighted in (False, True):
+        actual, returned, _ = wait(combine(values, handle, weights if weighted else None, bias))
+        golden._assert_equal("V2 last-hit combine", actual, expected)
+        if weighted:
+            golden._assert_equal("V2 last-hit weights", returned, (routes >= 0).float())
+        else:
+            assert returned is None
+
+
 def check_combine_events(buffer, owned, handle, recv_weights, bias0, bias1, rank, args, config):
     """Independent producer/consumer streams, using the existing CPU golden.
 
@@ -351,6 +388,8 @@ def run_rank(rank, args):
             check_cached_weight_replay(buffer, handle, x, weights, ref, args)
         if args.check_events:
             check_combine_events(buffer, owned, handle, recv_weights, bias0, bias1, rank, args, config)
+        if args.api == "v2":
+            check_combine_order(buffer, combine, x, idx_cpu, rank, args)
         print(
             f"rank {rank} shared backend precision passed: api={args.api}, fixed_capacity={args.fixed_capacity}",
             flush=True,

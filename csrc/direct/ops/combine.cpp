@@ -34,7 +34,7 @@ uint32_t ParseCombinePayloadMaxRows(const char* value, uint64_t payload_row_byte
 }
 
 constexpr int64_t kMaxCombineAiv = ascend_deepep::platform::kMaxNumAiv;
-constexpr int64_t kMaxCombineTopk = 128;
+constexpr int64_t kMaxCombineTopk = ascend_deepep::kCombineRouteLimit;
 constexpr int64_t kCombineUbBytes = ascend_deepep::platform::kKernelUbBytes;
 constexpr int64_t kCombineAlignmentBytes = 32;
 constexpr int64_t kCombineWorkspaceBaseAlignment = 512;
@@ -170,7 +170,7 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
     std::function<void()> unpermute, c10::optional<torch::Tensor> pipeline_mapping,
     c10::optional<torch::Tensor> pipeline_values, int64_t pipeline_chunk_tokens, int64_t reduce_num_aiv,
     const std::vector<int64_t>& launch_plan, c10::optional<torch::Tensor> send_channel_prefix_matrix,
-    trace::KernelTrace* trace_sink)
+    trace::KernelTrace* trace_sink, c10::optional<torch::Tensor> routing_topk_idx, int64_t routing_num_experts)
 {
     const auto udma_launch =
         shmem.ResolveLaunch(launch_plan, true, udma_peers_per_worker, udma_wqes_per_visit, num_aiv);
@@ -242,6 +242,24 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
     }
 
     const int64_t num_tokens = send_head.size(0);
+    if (routing_topk_idx.has_value()) {
+        TORCH_CHECK(epilogue && !expanded_x && !unpermute && !pipeline_chunk_tokens,
+                    "original routes require non-expanded V2 combine");
+        const auto& routes = *routing_topk_idx;
+        CheckNpuContiguous(routes, "routing_topk_idx");
+        TORCH_CHECK(routes.device() == x.device(), "routing_topk_idx must be on the same device as x");
+        TORCH_CHECK(routes.scalar_type() == c10::CppTypeToScalarType<ascend_deepep::topk_idx_t>::value,
+                    "routing_topk_idx must have dtype deep_ep.topk_idx_t");
+        TORCH_CHECK(routes.dim() == 2 && routes.size(0) == num_tokens && routes.size(1) > 0 &&
+                        routes.size(1) <= kMaxCombineTopk,
+                    "routing_topk_idx must have one row per source token and 1..", kMaxCombineTopk, " columns");
+        TORCH_CHECK(world_size <= static_cast<int>(ascend_deepep::kCombineRankLimit) && routing_num_experts > 0 &&
+                        routing_num_experts <= std::numeric_limits<int32_t>::max() &&
+                        routing_num_experts % world_size == 0,
+                    "routing_num_experts must fit int32 and divide evenly across the EP group");
+    } else {
+        TORCH_CHECK(routing_num_experts == 0, "routing_num_experts requires routing_topk_idx");
+    }
     const int64_t token_capacity = num_max_tokens_per_rank.value_or(num_tokens);
     TORCH_CHECK(token_capacity > 0 && num_tokens <= token_capacity,
                 "combine requires a positive common capacity >= local token count");
@@ -353,6 +371,11 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
     tiling.num_recv_tokens = static_cast<uint32_t>(num_recv_tokens);
     tiling.hidden = static_cast<uint32_t>(hidden);
     tiling.num_topk = static_cast<uint32_t>(num_topk);
+    if (routing_topk_idx.has_value()) {
+        tiling.routing_topk_idx = reinterpret_cast<uint64_t>(routing_topk_idx->data_ptr());
+        tiling.routing_topk = static_cast<uint32_t>(routing_topk_idx->size(1));
+        tiling.experts_per_rank = static_cast<uint32_t>(routing_num_experts / world_size);
+    }
     tiling.block_dim = static_cast<uint32_t>(resolved_num_aiv);
     tiling.num_channels = static_cast<uint32_t>(num_channels);
     tiling.udma_peer_order = udma_launch.order;
@@ -530,6 +553,10 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
         auto* phase_trace_sink = trace_sink;
         auto phase_trace_metadata = trace_metadata;
         if (phase == CombinePhase::Reduction) {
+            // Capture the route owner in the continuation and record its use on the actual Reduce stream.
+            if (routing_topk_idx.has_value()) {
+                StreamAllocator(c10::nullopt).Record({routing_topk_idx});
+            }
             phase_tiling.block_dim = static_cast<uint32_t>(reduce_aivs);
             // An eager begin may be followed by reduction on a captured stream.
             if (phase_trace_sink && c10_npu::currentStreamCaptureStatusMayInitCtx() != c10_npu::CaptureStatus::None) {

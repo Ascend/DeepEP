@@ -1271,6 +1271,9 @@ class ElasticBuffer(BufferLifecycle):
         and final reduction AIVs. Zero inherits num_sms (or the handle when it
         is also zero). unpermute_num_sms independently selects ordinary
         pre-combine aggregation AIVs; zero uses all available device AIVs.
+        With do_expand=False, each rank contributes once at its last valid
+        top-k position. Keep the handle's original routing indices unchanged
+        until reduction completes, including when do_handle_copy=False.
         Private early-single/pipeline modes are rejected: unpermute always
         materializes contiguous rows before combine.
         """
@@ -1388,6 +1391,8 @@ class ElasticBuffer(BufferLifecycle):
                 reduce_sms,
                 policy.native_plan() if policy else [],
                 send_channel_prefix_matrix,
+                None if handle.do_expand else handle.topk_idx,
+                0 if handle.do_expand else handle.num_experts,
             )
             if previous_event_before_epilogue is not None:
                 previous_event_before_epilogue.current_stream_wait()
