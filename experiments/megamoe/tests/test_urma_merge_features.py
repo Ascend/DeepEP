@@ -36,33 +36,68 @@ def _mock_ext():
     return SimpleNamespace(urma_shape_supported=urma_shape_supported)
 
 
+@pytest.mark.parametrize(
+    "experts,hidden,intermediate,topk,shared",
+    [
+        (8, 1024, 256, 2, 0),
+        (352, 4096, 1536, 8, 1),
+        (384, 5120, 2304, 6, 1),
+        (384, 7168, 3072, 6, 0),
+        (384, 7168, 3072, 6, 1),
+    ],
+)
+def test_ep8_urma_threshold(monkeypatch, experts, hidden, intermediate, topk, shared):
+    monkeypatch.setattr(backend_mod, "_board_supports_udma", lambda: True)
+    monkeypatch.delenv("DEEPEP_MEGAMOE_BACKEND", raising=False)
+    ext = _mock_ext()
+    assert backend_mod.urma_min_bs(8, intermediate, topk, shared) == 2048
+    for cap, expected in ((1024, "mte"), (2047, "mte"), (2048, "urma"), (4096, "urma")):
+        assert (
+            backend_mod.select_session_backend(ext, 8, experts, cap, topk, hidden, intermediate, "fp8xfp4", shared)
+            == expected
+        )
+    pytest.importorskip("torch")
+    buf = SimpleNamespace(
+        _urma_capable=True,
+        _mte_capable=True,
+        group=SimpleNamespace(size=lambda: 8),
+        num_max_tokens_per_rank=4096,
+        intermediate_hidden=intermediate,
+        num_topk=topk,
+        num_shared_experts=shared,
+        variable_token_counts=False,
+    )
+    for bs, expected in ((1, "mte"), (2047, "mte"), (2048, "urma"), (2049, "urma")):
+        assert backend_mod.select_call_backend(buf, bs) == expected
+    buf.variable_token_counts = True
+    assert backend_mod.select_call_backend(buf, 1) == backend_mod.select_call_backend(buf, 4096) == "urma"
+    buf.num_max_tokens_per_rank = 2047
+    assert backend_mod.select_call_backend(buf, 1) == "mte"
+    buf._mte_max_tokens = 1500
+    assert backend_mod.select_call_backend(buf, 1) == backend_mod.select_call_backend(buf, 2047) == "urma"
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
+    assert backend_mod.select_call_backend(buf, 2047) == "mte"
+
+
 def test_backend_dispatch_ranges_and_fallbacks(monkeypatch):
     monkeypatch.setattr(backend_mod, "_board_supports_udma", lambda: True)
     monkeypatch.delenv("DEEPEP_MEGAMOE_BACKEND", raising=False)
     ext = _mock_ext()
 
-    # Verify Roofline-calibrated minimum BS across representative shapes (EP4, EP8, EP16):
-    # model_1 (I=1536, K=8, S=1): EP4 -> 884, EP8 -> 884
+    # EP4 retains the shape-dependent rule.
     assert backend_mod.urma_min_bs(4, 1536, 8, 1) == 884
-    assert backend_mod.urma_min_bs(8, 1536, 8, 1) == 884
-    # deepseek_v4_1 (I=2304, K=6, S=1): EP4 -> 1767, EP8 -> 5710
     assert backend_mod.urma_min_bs(4, 2304, 6, 1) == 1767
-    assert backend_mod.urma_min_bs(8, 2304, 6, 1) == 5710
-    # deepseek_v4_pro (I=3072, K=6, S=0): EP4 -> 2048, EP8 -> 10318
     assert backend_mod.urma_min_bs(4, 3072, 6, 0) == 2048
-    assert backend_mod.urma_min_bs(8, 3072, 6, 0) == 10318
-    # deepseek_v4_pro_shared1 (I=3072, K=6, S=1): EP4 -> 2356, EP8 -> 18051 (>16384 -> MTE until 1GiB limit)
     assert backend_mod.urma_min_bs(4, 3072, 6, 1) == 2356
-    assert backend_mod.urma_min_bs(8, 3072, 6, 1) > backend_mod.URMA_MAX_BS
     # EP16 returns None (conservative MTE unless exceeding MTE bounds/SHMEM)
     assert backend_mod.urma_min_bs(16, 1536, 8, 1) is None
 
-    # Session selection follows Roofline thresholds:
+    # Select the session using the configured capacity.
     assert backend_mod.select_session_backend(ext, 4, 352, 4096, 8, 4096, 1536, "fp8xfp4", 1) == "urma"
     assert backend_mod.select_session_backend(ext, 8, 352, 4096, 8, 4096, 1536, "fp8xfp4", 1) == "urma"
     assert backend_mod.select_session_backend(ext, 4, 352, 512, 8, 4096, 1536, "fp8xfp4", 1) == "mte"
-    assert backend_mod.select_session_backend(ext, 8, 384, 4096, 6, 7168, 3072, "fp8xfp4", 0) == "mte"
-    assert backend_mod.select_session_backend(ext, 8, 384, 8192, 6, 7168, 3072, "fp8xfp4", 1) == "mte"
+    assert backend_mod.select_session_backend(ext, 8, 384, 4096, 6, 7168, 3072, "fp8xfp4", 0) == "urma"
+    assert backend_mod.select_session_backend(ext, 8, 384, 8192, 6, 7168, 3072, "fp8xfp4", 1) == "urma"
     assert backend_mod.select_session_backend(ext, 4, 384, 1024, 6, 7168, 3072, "fp8xfp4", 0) == "mte"
     assert backend_mod.select_session_backend(ext, 4, 384, 4096, 6, 7168, 3072, "fp8xfp4", 0) == "urma"
 
@@ -157,8 +192,8 @@ def test_backend_dispatch_ranges_and_fallbacks(monkeypatch):
         num_shared_experts=1,
         variable_token_counts=False,
     )
-    assert backend_mod.select_call_backend(buf_ep8, 4096) == "mte"
-    assert backend_mod.select_call_backend(buf_ep8, 8192) == "mte"
+    assert backend_mod.select_call_backend(buf_ep8, 4096) == "urma"
+    assert backend_mod.select_call_backend(buf_ep8, 8192) == "urma"
     assert backend_mod.select_call_backend(buf_ep8, 12288) == "urma"
     assert backend_mod.select_call_backend(buf_ep8, 16384) == "urma"
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")

@@ -110,7 +110,15 @@ A8W4 后乘权时，LL 和普通 MTE 对中间激活使用不同的 FP8 缩放�
 
 Combine 在 GMM2 输出区能容纳本卡全部接收行时直接按专家区间回传。接收行数超出容量时，Combine 改用环形缓冲区重排，Dispatch 仍然直读。Ascend 950DT 根据每个专家和每个来源的实际行数、环形缓冲区容量决定是否合并中间计算波次。
 
-自动选择后端的条件保持不变。要单独测量小批量 URMA，在所有 rank 上设置 `DEEPEP_MEGAMOE_BACKEND=urma`，用 `buffer.last_launched_backend` 确认实际执行路径。单机 FullMesh 使用 `DEEPEP_MEGAMOE_URMA_CLOS=0`，测试 CLOS 时设为 `1`。在具备相应互连的 POD 上，可用下面的命令测量预热后的 EP8 时延。
+当两种后端均可用时，自动选路先按每卡缓冲区容量决定是否初始化 URMA，再按本次每卡 BS 选择执行路径。变长模式统一按各 rank 约定的容量判断，避免各卡选择不同后端。
+
+| 并行规模 | 自动选择 URMA 的条件 |
+|---|---|
+| EP4 | 沿用每卡 BS ≥ `ceil(4 × I × (1 + 0.15 × S) / K)`，其中 I 为中间维度，S 为共享专家数，K 为 TopK。DeepSeek V4.1 Flash 的阈值为 1767 |
+| EP8 | 所有支持 URMA 的模型统一使用每卡 BS ≥ 2048。较小批量保留 MTE，满足 LL 条件时可自动进入 LL |
+| EP16 | 默认 MTE。若 MTE 不支持该形状或超出对称内存容量，且 URMA 可用，则使用 URMA |
+
+硬件、形状、工作区和数值约束优先。计算回放、FP4 共享权重等不支持 URMA 的请求仍走 MTE。要单独测量小批量 URMA，在所有 rank 上设置 `DEEPEP_MEGAMOE_BACKEND=urma`，用 `buffer.last_launched_backend` 确认实际执行路径。单机 FullMesh 使用 `DEEPEP_MEGAMOE_URMA_CLOS=0`，测试 CLOS 时设为 `1`。在具备相应互连的 POD 上，可用下面的命令测量预热后的 EP8 时延。
 
 ```bash
 DEEPEP_MEGAMOE_BACKEND=urma DEEPEP_MEGAMOE_URMA_CLOS=0 \
@@ -122,7 +130,7 @@ torchrun --standalone --nproc-per-node=8 -m deep_ep_experimental.megamoe.benchma
 
 #### W4 低时延推理
 
-`SymmBuffer` 沿用主干的 MTE 和 URMA Runtime。LL 是 MTE 内部的低时延执行路径，按实际输入、拓扑和资源自动选择。单机用 MTE 回传，多机可同时使用独占 UDMA 队列。EP4/8 沿用主干的大批量 URMA 选择条件。
+`SymmBuffer` 支持 MTE 和 URMA Runtime。LL 是 MTE 内部的低时延执行路径，按实际输入、拓扑和资源自动选择。单机用 MTE 回传，多机可同时使用独占 UDMA 队列。显式指定 `mte` 或 `urma` 会关闭自动 LL 选路。
 
 - 单机支持 2～8 个 rank，多机支持 2～8 个完整的 8 卡节点。按节点连续排列 rank，通过 `ranks_per_node` 或 torchrun 的 `LOCAL_WORLD_SIZE` 提供每机卡数。多机 LL 需要同序 HCCL 进程组和两条带宽比为 3∶1 的 CLOS 平面。计算侧需要 32 个 AIC 和 64 个 AIV。
 - 路由专家均匀切分，总数不超过 1024，每卡 1～128 个，K 为 1～16，S 为 0 或 1。缓冲区容量为 1～1024，支持各 rank 使用不同本地 BS。每个 token 的有效路由专家不重复。

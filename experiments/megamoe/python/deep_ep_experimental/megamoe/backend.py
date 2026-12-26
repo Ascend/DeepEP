@@ -1,7 +1,7 @@
 # Copyright (c) 2026, Lu Lu
 # Modified by SimpleBrightMan 2026
 
-"""MegaMoE backend dispatch policy (Roofline-calibrated EP/shape/BS selection with automatic MTE fallback)."""
+"""MegaMoE session and per-call backend selection."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import os
 
 # Maximum per-rank BS supported by URMA symmetric layouts.
 URMA_MAX_BS: int = 16384
+URMA_EP8_MIN_BS: int = 2048
 
 
 def get_backend_override() -> str | None:
@@ -33,22 +34,18 @@ def _board_supports_udma() -> bool:
 
 
 def urma_min_bs(world: int, intermediate: int, topk: int, num_shared_experts: int = 0) -> int | None:
-    """Roofline-calibrated minimum per-rank BS where URMA outperforms MTE.
+    """Minimum per-rank batch for automatic URMA selection when both paths are available.
 
-    Communication-to-compute ratio scales inversely with effective intermediate width
-    I_eff = I * (1 + 0.15 * S). URMA amortizes its fixed route/pack/CV overhead once
-    total routed tokens (BS * K) reach:
-      - EP4: 4.0 * I_eff
-      - EP8: 4.0 * I_eff * max(1.0, I_eff / 1792.0) ** 3
-
-    Returns None for EP sizes without a calibrated performance crossover (e.g. EP16),
-    which stay on MTE unless MTE cannot support the shape or exceeds its 1 GiB SHMEM limit.
+    EP8 keeps the LL and intermediate MTE range available for all supported
+    shapes. EP4 uses the effective intermediate width. Other EP sizes keep
+    MTE unless the shape or symmetric buffer requires URMA.
     """
     if world not in (4, 8) or intermediate <= 0 or topk <= 0 or num_shared_experts < 0:
         return None
+    if world == 8:
+        return URMA_EP8_MIN_BS
     i_eff = float(intermediate) * (1.0 + 0.15 * float(num_shared_experts))
-    scale = 1.0 if world == 4 else max(1.0, i_eff / 1792.0) ** 3
-    return math.ceil(4.0 * i_eff * scale / float(topk))
+    return math.ceil(4.0 * i_eff / float(topk))
 
 
 def urma_config_supported(
@@ -168,14 +165,15 @@ def select_call_backend(
     override = get_backend_override()
     if override == "mte":
         return "mte"
-    if not getattr(sym_buffer, "_mte_capable", True):
+    if override == "urma" or not getattr(sym_buffer, "_mte_capable", True):
         return "urma"
-    mte_max = getattr(sym_buffer, "_mte_max_tokens", None)
-    if mte_max is not None and bs > mte_max:
-        return "urma"
-    if override == "urma":
-        return "urma"
+    # EP8 uses the common capacity for both the threshold and workspace
+    # checks in variable-count mode. Preserve other EPs' workspace policy.
     world = sym_buffer.group.size()
+    effective_bs = sym_buffer.num_max_tokens_per_rank if sym_buffer.variable_token_counts else bs
+    mte_max = getattr(sym_buffer, "_mte_max_tokens", None)
+    if mte_max is not None and (effective_bs if world == 8 else bs) > mte_max:
+        return "urma"
     min_bs = urma_min_bs(
         world,
         getattr(sym_buffer, "intermediate_hidden", 0),
@@ -184,9 +182,6 @@ def select_call_backend(
     )
     if min_bs is None or min_bs > URMA_MAX_BS:
         return "mte"
-    # Under variable_token_counts, ranks have independent local BS values and cannot do
-    # a host collective on the hot/graph path; decide uniformly from buffer capacity.
-    effective_bs = sym_buffer.num_max_tokens_per_rank if sym_buffer.variable_token_counts else bs
     if min_bs <= effective_bs <= URMA_MAX_BS:
         return "urma"
     return "mte"
