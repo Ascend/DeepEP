@@ -78,6 +78,35 @@ H=1024～8192 且为64的倍数，I=256～4096 且为128的倍数，1≤K≤min(
 各 rank 同序、同 B 推理。图捕获前准备全部计划，保持输入、输出、权重 owner 和 buffer 存活至最后一次 replay 完成。
 `mma_type="fp8xfp8"` 使用 A8W8 路由专家，不支持共享专家/timer；**下文 benchmark 固定测试 W4A8，不提供权重 dtype 开关**。
 
+### EP16 整数 W4A8
+
+在 Ascend 950PR 上显式导入 `deep_ep_experimental.megamoe.int4` 使用整数路径。每个进程绑定一张卡，16 个进程使用同一个 HCCL 进程组和 SHMEM 初始化地址。构建时开启 `DEEPEP_BUILD_MEGAMOE`。所有 rank 按相同顺序创建、准备、执行和销毁缓冲区。
+
+静态调度接受每卡 1～512 个 token、TopK 8 和两层相同分组大小的 LiquidQuant 权重。支持的 (H, I, E) 为 (3840, 1280, 384) 和 (4096, 1536, 640)。FC1 的输出通道顺序为 gate 后接 up，FC2 的输出宽度为 H。每层的原始权重元组依次为打包的 UINT8 权重、FP32 通道比例、UINT8 分组步长和 UINT8 偏移。K 维每字节存两个值，默认低四位在前。G64 的后三个张量形状分别为 `[E/16, N]`、`[E/16, N, K/64]`、`[E/16, N, K/64]`，其中 N 为该层输出宽度。
+
+```python
+from deep_ep_experimental.megamoe import int4
+
+weights = int4.prepare_int8_int4_weights(
+    fc1, fc2, spec1=int4.IntWeightSpec.liquid64(0, "fc1"), spec2=int4.IntWeightSpec.liquid64(0, "fc2"),
+    smooth1=smooth1, smooth2=smooth2,
+)
+buf = int4.SymmBuffer(group, 384, 512, 8, 3840, 1280, quant_spec=weights.spec, schedule="static")
+try:
+    buf.prepare(bs)
+    buf.x[:bs].copy_(x_int8)
+    buf.x_sf[:bs].copy_(row_scales)
+    buf.topk_idx[:bs].copy_(expert_ids)
+    buf.topk_weights[:bs].copy_(route_weights)
+    int4.int8_int4_mega_moe(y, weights, buf)
+finally:
+    buf.destroy()
+```
+
+输入激活为 INT8，每个 token 提供一个正的 FP32 比例。路由编号为 INT32，使用 -1 屏蔽的槽位权重必须为零。也可以通过 `x=` 传入 BF16 激活，由算子量化。输出 y 为预分配的 BF16 张量。捕获 ACLGraph 前先用相同地址预热，回放期间只更新输入内容，完成最后一次回放后再销毁缓冲区。需要逐核计时时，先用 `timer = buf.allocate_timer()` 分配记录区，预热和捕获时传入同一个 `timer`。
+
+整数 URMA 采用单独的会话类型。专用队列模式下每个对端使用三条队列，QP0 负责回传和完成信号，QP1、QP2 交替拉取后续批次。原 FP8 接口使用原有的队列配置。
+
 ### 共享计划和权重更新
 
 EP32 使用 `SymmBuffer(group, ..., base=root)` 为主模型和草稿模型分别建立 view。各 view 可以使用不同的专家数、Top-K 和最大 BS，在根 buffer 容量内分别保留控制区，共用通信 payload。最后一个 view 的 `destroy()` 关闭通信资源。

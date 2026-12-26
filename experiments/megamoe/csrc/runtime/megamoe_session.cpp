@@ -22,16 +22,19 @@ SessionOptions options_for(const std::string& backend)
         options.maximum_bytes = 1ULL << 30;
         return options;
     }
-    if (backend != "urma") throw std::invalid_argument("MegaMoE backend must be mte or urma");
+    if (backend == "urma_int4") {
+        // 回传和完成标志共用 QP0，QP1 和 QP2 交替预取两批输入。
+        options.dedicated_udma_qps = 3;
+    } else if (backend != "urma") {
+        throw std::invalid_argument("MegaMoE backend must be mte, ep32, urma or urma_int4");
+    }
 
     options.udma = true;
     options.maximum_bytes = 32ULL << 30;
     options.required_peer_transports = ACLSHMEM_TRANSPORT_MTE | ACLSHMEM_TRANSPORT_UDMA;
     options.dedicated_peer_qp = true;
 
-    // This is an internal A/B switch for the resource smoke test.  Production
-    // MegaMoE keeps one QP per peer; setting it to elastic selects the existing
-    // shared-jetty UDMA allocation without changing the Python API.
+    // Resource smoke tests can opt into the existing shared-jetty allocation.
     const char* resource_mode = std::getenv("DEEPEP_MEGAMOE_RESOURCE_MODE");
     if (resource_mode != nullptr && resource_mode[0] != '\0') {
         const std::string mode(resource_mode);
