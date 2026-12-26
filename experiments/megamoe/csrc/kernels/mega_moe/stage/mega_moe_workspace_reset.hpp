@@ -6,7 +6,11 @@
 
 #include "../common/mega_moe_utils.hpp"
 
+#if defined(DEEPEP_MEGAMOE_OPTIMIZED_WAVE)
+namespace MegaMoeOptimizedImpl {
+#else
 namespace MegaMoeImpl {
+#endif
 
 using namespace AscendC;
 
@@ -27,14 +31,16 @@ __aicore__ inline void ResetSyncStatus(const AivJobContext& job, const Params& p
     ResetWorkspaceRegion<1>(job, params.workspaceInfo.flagActivationToGmm2Ptr,
                             static_cast<int32_t>(params.workspaceInfo.flagResetElementCount), resetBatchElementCount,
                             resetTensor);
+#if !defined(DEEPEP_MEGAMOE_OPTIMIZED_WAVE)
     if constexpr (TopkWeightsPrefetch) {
         ResetWorkspaceRegion<1>(job, params.workspaceInfo.gmm1TileStatusPtr,
                                 static_cast<int32_t>(params.workspaceInfo.gmm1TileStatusElementCount),
                                 resetBatchElementCount, resetTensor);
     }
+#endif
 }
 #endif
 
-}  // namespace MegaMoeImpl
+}  // namespace
 
 #endif  // MEGA_MOE_WORKSPACE_RESET_H

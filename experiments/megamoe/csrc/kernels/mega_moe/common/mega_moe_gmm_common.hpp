@@ -7,18 +7,33 @@
 #include "kernel_operator.h"
 #include "tensor_api/tensor.h"
 #include "mega_moe_constants.hpp"
+#if defined(DEEPEP_MEGAMOE_OPTIMIZED_WAVE)
+#include "mega_moe_types_optimized.hpp"
+#else
 #include "mega_moe_types.hpp"
+#endif
 #include "mega_moe_utils.hpp"
 #include "../catlass_gmm/mega_moe_mx_matmul.hpp"
-#include "../catlass_gmm/mega_moe_grouped_matmul.hpp"
 #include "mega_moe_gmm_utils.hpp"
 #include "mega_moe_block_scheduler.hpp"
 
+// The two launchers keep their template argument order. Only the choice of
+// tensor types and weight reader belongs to the compilation target.
+#if defined(DEEPEP_MEGAMOE_OPTIMIZED_WAVE)
+#include "../catlass_gmm/mega_moe_grouped_matmul_optimized.hpp"
+namespace MegaMoeOptimizedImpl {
+#else
+#include "../catlass_gmm/mega_moe_grouped_matmul.hpp"
 namespace MegaMoeImpl {
+#endif
 
 using namespace AscendC;
 
 namespace GmmKernel {
+
+#if defined(DEEPEP_MEGAMOE_OPTIMIZED_WAVE)
+using MegaMoeImpl::GmmKernel::BlockScheduler;
+#endif
 
 constexpr uint32_t L1_TILE_K = 256U;
 
@@ -28,7 +43,7 @@ struct BlockMmadSelector;
 
 template <typename C>
 struct BlockMmadSelector<false, C> {
-    using type = CatlassMxMatmul<C>;
+    using type = MegaMoeImpl::GmmKernel::CatlassMxMatmul<C, C::IS_A4W4>;
 };
 
 // A8W4 execution uses CatlassGmm1/Gmm2 directly; only tiling metadata is shared.
@@ -45,11 +60,25 @@ struct BlockMmadSelector<true, C> {
 };
 
 // 汇总 GMM1/GMM2 在不同量化路径下共用的类型、shape 和 layout 配置。
+#if defined(DEEPEP_MEGAMOE_OPTIMIZED_WAVE)
+template <bool IsA8W4, typename ElementA, typename ElementB, typename ElementC, typename ElementMxScaleA,
+          typename ElementMxScaleB, bool IsWeightNZ = false, bool IsShared = false, bool IsGmm1Interleaved = false,
+          bool IsWaveFlagGrained = false, bool FuseGateUp = false>
+struct Config {
+    static constexpr bool IsLayered = false;
+    static constexpr bool TopkWeightsPrefetch = false;
+    static constexpr bool IS_A4W4 = !IsA8W4 && PackedElementTraits<ElementA>::ELEMENTS_PER_BYTE == 2U &&
+                                    PackedElementTraits<ElementB>::ELEMENTS_PER_BYTE == 2U;
+    __aicore__ static inline bool SmallBatch(const SharedExpertPolicy& policy) { return policy.useSmallBatchTiles; }
+#else
 template <bool IsA8W4, uint8_t CombineQuantMode, typename ElementA, typename ElementB, typename ElementC,
           typename ElementMxScaleA, typename ElementMxScaleB, bool IsWeightNZ = false, bool TopkWeightsPrefetch = false,
           bool IsShared = false, bool IsLayered = false, bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false,
           bool FuseGateUp = false>
 struct Config {
+    static constexpr bool IS_A4W4 = false;
+    __aicore__ static inline bool SmallBatch(const SharedExpertPolicy& policy) { return policy.decode; }
+#endif
     static_assert(!FuseGateUp || (IsA8W4 && !IsShared && !IsLayered && !IsGmm1Interleaved),
                   "Fused gate/up is restricted to routed local W4A8");
     static constexpr bool IS_SHARED = IsShared;
@@ -102,7 +131,9 @@ struct Config {
     static __aicore__ inline BlockMmadTilingConfig SelectBlockMmadTilingConfig(uint32_t, uint32_t, uint32_t tileM)
     {
         // A8W4 selects kaL1/kbL1 from the actual slice M/N inside the CATLASS blocks.
-        // Generic MX uses the source adapter's fixed K256 / scale-K512 plan.
+        if constexpr (IS_A4W4) {
+            return {tileM, L1_TILE_N, {BlockMmad::L1K, BlockMmad::L1K * BlockMmad::SCALE_STRIPS}};
+        }
         return {tileM, L1_TILE_N, {L1_TILE_K, IsA8W4 ? 4096U : 512U}};
     }
 
@@ -158,7 +189,7 @@ struct Config {
         config.outputN = config.n / ACTIVATION_N_HALF;
         config.tileM = gmm1TileM;
         FinalizeProblemConfig(config, blockJob, gmm1TileM);
-        config.schedulerN = (IsGmm1Interleaved || config.sharedPolicy.decode) ? config.n : config.outputN;
+        config.schedulerN = (IsGmm1Interleaved || SmallBatch(config.sharedPolicy)) ? config.n : config.outputN;
         // Fused routed tasks are logical N128 with physical N256 MMAD/prologue.
         config.tileN = FuseGateUp ? GMM1_FUSED_TILE_N : config.sharedPolicy.gmm1TileN;
         config.blockMmadTiling.tileN = FuseGateUp ? L1_TILE_N : config.tileN;
@@ -232,7 +263,7 @@ __aicore__ inline void InitBlockMmad(MmadContext& context, const ProblemConfig& 
                                               tilingConfig.l1Params.kL1,
                                               tilingConfig.l1Params.scaleKL1};
     if (!context.initialized || context.initConfig != requestedConfig) {
-        typename BlockMmad::BlockShape l0TileShape{tilingConfig.tileM, tilingConfig.tileN, L0_TILE_K, 0};
+        typename BlockMmad::BlockShape l0TileShape{tilingConfig.tileM, tilingConfig.tileN, BlockMmad::L0K, 0};
         typename BlockMmad::ProblemShape matmulShape{config.m, config.n, config.k, 0};
         constexpr bool enableL0CPingPong = false;
         context.blockMmad.Init(matmulShape, l0TileShape, tilingConfig.l1Params, false, enableL0CPingPong);
@@ -293,6 +324,6 @@ struct GroupMatmulWorkSet {
 };
 
 }  // namespace GmmKernel
-}  // namespace MegaMoeImpl
+}  // namespace selected by the launcher
 
 #endif  // MEGA_MOE_GMM_COMMON_H

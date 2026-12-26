@@ -16,14 +16,48 @@
 namespace MegaMoeImpl {
 namespace Activation {
 
+// The scalar caller selects a specialization before entering the vector loop.
+// Clamp the exp argument so neither half of the quotient can overflow.
+__simd_callee__ inline void SmoothBound(AscendC::Reg::RegTensor<float>& x, float limit, AscendC::Reg::MaskReg mask)
+{
+    constexpr float cut = 1.0F / 128.0F;
+    AscendC::Reg::RegTensor<float> z, magnitude, cubic, numerator;
+    AscendC::Reg::MaskReg regular;
+    // tanh has saturated at |z|=10. Bound the ratio before doubling it.
+    AscendC::Reg::Abs(magnitude, x, mask);
+    AscendC::Reg::Muls(magnitude, magnitude, 0.1F, mask);
+    AscendC::Reg::Maxs(magnitude, magnitude, limit, mask);
+    AscendC::Reg::Div(z, x, magnitude, mask);
+    AscendC::Reg::Abs(magnitude, z, mask);
+    AscendC::Reg::CompareScalar<float, AscendC::CMPMODE::GE>(regular, magnitude, cut, mask);
+
+    // Form x*(1-z^2/3) without subtracting nearly equal exponentials.
+    // Bound the polynomial even in lanes whose result will be discarded.
+    AscendC::Reg::Mins(magnitude, magnitude, cut, mask);
+    AscendC::Reg::Mul(cubic, magnitude, magnitude, mask);
+    AscendC::Reg::Muls(cubic, cubic, -1.0F / 3.0F, mask);
+    AscendC::Reg::Adds(cubic, cubic, 1.0F, mask);
+    AscendC::Reg::Mul(cubic, cubic, x, mask);
+
+    AscendC::Reg::Muls(z, z, 2.0F, mask);
+    AscendC::Reg::Exp(z, z, mask);
+    AscendC::Reg::Adds(numerator, z, -1.0F, mask);
+    AscendC::Reg::Adds(z, z, 1.0F, mask);
+    AscendC::Reg::Div(magnitude, numerator, z, mask);
+    AscendC::Reg::Muls(magnitude, magnitude, limit, mask);
+    AscendC::Reg::Select(x, magnitude, cubic, regular);
+}
+
 // SwiGLU 直接调用接口使用的最小参数集。
 struct SwiGluParams {
     float clampLimit = 0.0F;
 };
 
-template <typename InputType, bool FuseTopkWeight, bool IsStep>
+// Legacy and optimized metadata have the same stride but use different slots for the weight.
+template <typename InputType, bool FuseTopkWeight, bool IsStep, uint32_t WeightIndex, bool Smooth = false>
 __aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& context, const SwiGluParams& params)
 {
+    static_assert(WeightIndex < INT32_PER_256B);
     bfloat16_t zeroValue = 0;
     const uint16_t rowLoopCount = context.rowLoopCount;
     const uint16_t fullVectorLoopCount = context.fullVectorLoopCount;
@@ -56,7 +90,7 @@ __aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& co
         for (uint16_t rowIndex = 0; rowIndex < rowLoopCount; rowIndex++) {
             if constexpr (FuseTopkWeight) {
                 AscendC::Reg::DataCopy<float, AscendC::Reg::LoadDist::DIST_BRC_B32>(
-                    weightReg, context.topkWeights + rowIndex * INT32_PER_256B + WEIGHT_INDEX);
+                    weightReg, context.topkWeights + rowIndex * INT32_PER_256B + WeightIndex);
             }
             for (uint16_t vectorIndex = 0; vectorIndex < fullVectorLoopCount; vectorIndex++) {
                 AscendC::Reg::AddrReg inputOffset = AscendC::Reg::CreateAddrReg<InputType>(
@@ -68,11 +102,16 @@ __aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& co
                 AscendC::Reg::Cast<float, InputType, CAST_INPUT_TO_FP32>(gateFp32Reg, gateReg, fullMask);
                 AscendC::Reg::Cast<float, InputType, CAST_INPUT_TO_FP32>(upFp32Reg, upReg, fullMask);
 
-                if constexpr (!IsStep) {
-                    AscendC::Reg::Mins(gateFp32Reg, gateFp32Reg, params.clampLimit, fullMask);
+                if constexpr (Smooth) {
+                    SmoothBound(gateFp32Reg, params.clampLimit, fullMask);
+                    SmoothBound(upFp32Reg, params.clampLimit, fullMask);
+                } else {
+                    if constexpr (!IsStep) {
+                        AscendC::Reg::Mins(gateFp32Reg, gateFp32Reg, params.clampLimit, fullMask);
+                    }
+                    AscendC::Reg::Mins(upFp32Reg, upFp32Reg, params.clampLimit, fullMask);
+                    AscendC::Reg::Maxs(upFp32Reg, upFp32Reg, -params.clampLimit, fullMask);
                 }
-                AscendC::Reg::Mins(upFp32Reg, upFp32Reg, params.clampLimit, fullMask);
-                AscendC::Reg::Maxs(upFp32Reg, upFp32Reg, -params.clampLimit, fullMask);
 
                 SwiGluFp32<false, IsStep>(outputFp32Reg, gateFp32Reg, upFp32Reg, negReg, expReg, denominatorReg,
                                           sigmoidReg, fullMask, params.clampLimit);
@@ -99,11 +138,16 @@ __aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& co
                 AscendC::Reg::Cast<float, InputType, CAST_INPUT_TO_FP32>(gateFp32Reg, gateReg, tailComputeMask);
                 AscendC::Reg::Cast<float, InputType, CAST_INPUT_TO_FP32>(upFp32Reg, upReg, tailComputeMask);
 
-                if constexpr (!IsStep) {
-                    AscendC::Reg::Mins(gateFp32Reg, gateFp32Reg, params.clampLimit, tailComputeMask);
+                if constexpr (Smooth) {
+                    SmoothBound(gateFp32Reg, params.clampLimit, tailComputeMask);
+                    SmoothBound(upFp32Reg, params.clampLimit, tailComputeMask);
+                } else {
+                    if constexpr (!IsStep) {
+                        AscendC::Reg::Mins(gateFp32Reg, gateFp32Reg, params.clampLimit, tailComputeMask);
+                    }
+                    AscendC::Reg::Mins(upFp32Reg, upFp32Reg, params.clampLimit, tailComputeMask);
+                    AscendC::Reg::Maxs(upFp32Reg, upFp32Reg, -params.clampLimit, tailComputeMask);
                 }
-                AscendC::Reg::Mins(upFp32Reg, upFp32Reg, params.clampLimit, tailComputeMask);
-                AscendC::Reg::Maxs(upFp32Reg, upFp32Reg, -params.clampLimit, tailComputeMask);
 
                 SwiGluFp32<false, IsStep>(outputFp32Reg, gateFp32Reg, upFp32Reg, negReg, expReg, denominatorReg,
                                           sigmoidReg, tailComputeMask, params.clampLimit);

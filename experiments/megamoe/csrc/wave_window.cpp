@@ -4,7 +4,7 @@
 #include <hccl/hccl_comm.h>
 #include <hccl/hccl_rank_graph.h>
 #include "urma_dual_path.hpp"
-#include "kernels/mega_moe/quantized/common/mega_moe_window_layout.hpp"
+#include "kernels/mega_moe/common/mega_moe_window_layout.hpp"
 
 namespace deepep::megamoe {
 namespace {

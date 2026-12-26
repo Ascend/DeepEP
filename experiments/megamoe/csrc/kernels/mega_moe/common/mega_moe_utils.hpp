@@ -15,10 +15,16 @@
 #include "lib/std/tuple.h"
 #include "op_common/op_kernel/math_util.h"
 #include "mega_moe_constants.hpp"
+#if defined(DEEPEP_MEGAMOE_OPTIMIZED_WAVE)
+#include "mega_moe_types_optimized.hpp"
+
+namespace MegaMoeOptimizedImpl {
+#else
 #include "mega_moe_types.hpp"
 #include "csrc/kernels/common/mega_moe_wave_math.hpp"
 
 namespace MegaMoeImpl {
+#endif
 
 using namespace AscendC;
 
@@ -26,6 +32,45 @@ constexpr uint8_t SYNC_AIC_AIV_MODE = 4;
 constexpr uint16_t AIC_SYNC_AIV_FLAG = 4;
 constexpr uint16_t AIV_SYNC_AIC_FLAG = 6;
 
+#if defined(DEEPEP_MEGAMOE_OPTIMIZED_WAVE)
+constexpr uint32_t UINT64_BYTE_OFFSET_SHIFT = 3U;
+
+struct WorkRange {
+    uint32_t start = 0;
+    uint32_t count = 0;
+};
+
+// 向量到达校验使用 Prefill 的 expert-major 通信布局。
+// 检查每一个有效槽（不能仅检查尾槽），同时剥离 epoch；status 临时复用专家输出区。
+__simd_vf__ inline void CheckExpertCountEpochVF(__ubuf__ uint32_t* counts, __ubuf__ uint32_t* status,
+                                                uint32_t elementCount, uint32_t expectedEpoch)
+{
+    constexpr uint32_t lanes = GetVecLen() / sizeof(uint32_t);
+    auto full = AscendC::Reg::CreateMask<uint32_t, AscendC::Reg::MaskPattern::ALL>();
+    AscendC::Reg::RegTensor<uint32_t> values, epochs, lowMask, missing, one, staleLanes, total;
+    AscendC::Reg::Duplicate(lowMask, 0x00FFFFFFU, full);
+    AscendC::Reg::Duplicate(missing, UINT32_MAX, full);
+    AscendC::Reg::Duplicate(one, 1U, full);
+    AscendC::Reg::Duplicate(staleLanes, 0U, full);
+    for (uint32_t offset = 0U; offset < elementCount; offset += lanes) {
+        uint32_t remaining = elementCount - offset;
+        auto active = AscendC::Reg::UpdateMask<uint32_t>(remaining);
+        AscendC::Reg::LoadAlign(values, counts + offset);
+        AscendC::Reg::ShiftRights(epochs, values, static_cast<int16_t>(24), active);
+        AscendC::Reg::MaskReg stale;
+        AscendC::Reg::Compares<uint32_t, AscendC::CMPMODE::NE>(stale, epochs, expectedEpoch, active);
+        AscendC::Reg::Add<uint32_t, AscendC::Reg::MaskMergeMode::MERGING>(staleLanes, staleLanes, one, stale);
+        AscendC::Reg::And(values, values, lowMask, active);
+        // Counts occupy only 24 bits. Preserve which lanes need an uncached retry.
+        AscendC::Reg::Select(values, missing, values, stale);
+        AscendC::Reg::StoreAlign(counts + offset, values, active);
+    }
+    AscendC::Reg::Reduce<AscendC::Reg::ReduceType::SUM>(total, staleLanes, full);
+    AscendC::Reg::UnalignRegForStore statusStore;
+    AscendC::Reg::StoreUnAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(status, total, statusStore, 1U);
+    AscendC::Reg::StoreUnAlignPost(status, statusStore, 0);
+}
+#else
 __aicore__ inline void NotifyCube(uint16_t value = 0)
 {
     AscendC::CrossCoreSetFlag<SYNC_AIC_AIV_MODE, PIPE_V>(AIV_SYNC_AIC_FLAG + value);
@@ -175,6 +220,7 @@ __simd_vf__ inline void CheckExpertCountEpochVF(__ubuf__ uint32_t* counts, __ubu
     AscendC::Reg::StoreUnAlign<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(status, total, statusStore, 1U);
     AscendC::Reg::StoreUnAlignPost(status, statusStore, 0);
 }
+#endif
 
 /*
  * 对一段连续 int32 数据原地执行 inclusive prefix-scan。
@@ -347,6 +393,15 @@ __aicore__ inline uint32_t GetMGroupCountForRows(uint64_t rowCount, uint32_t row
     return static_cast<uint32_t>((rowCount - 1U) / rowsPerMGroup + 1U);
 }
 
+#if defined(DEEPEP_MEGAMOE_OPTIMIZED_WAVE)
+// 仅反转 tile 分配的逻辑核号；物理核号、配对 AIV 和同步槽保持不变。
+__aicore__ inline uint32_t GetGmmFirstOwnedTile(uint32_t physicalBlockIdx, uint32_t blockNum, uint32_t startBlockIdx,
+                                                bool reverseBlocks = false)
+{
+    uint32_t logicalBlockIdx = reverseBlocks ? blockNum - 1U - physicalBlockIdx : physicalBlockIdx;
+    return (logicalBlockIdx + blockNum - startBlockIdx) % blockNum;
+}
+#endif
 // 当前 AIC 未分到该 Wave problem 的任何 tile 时，补偿推进 rolling 游标并返回 true。
 __aicore__ inline bool HandleWaveProblemWithoutWork(uint32_t problemTileCount, const BlockJobContext& blockJob,
                                                     uint32_t& startBlockIdx, bool reverseBlocks = false)
@@ -356,7 +411,11 @@ __aicore__ inline bool HandleWaveProblemWithoutWork(uint32_t problemTileCount, c
             uint32_t firstOwnedTile =
                 GetGmmFirstOwnedTile(blockJob.jobIndex, blockJob.totalJobs, startBlockIdx, reverseBlocks);
             if (firstOwnedTile >= problemTileCount) {
+#if defined(DEEPEP_MEGAMOE_OPTIMIZED_WAVE)
+                startBlockIdx = (startBlockIdx + problemTileCount) % blockJob.totalJobs;
+#else
                 startBlockIdx = GetGmmNextStartBlock(startBlockIdx, problemTileCount, blockJob.totalJobs);
+#endif
                 return true;
             }
         }
@@ -375,6 +434,32 @@ __aicore__ inline uint32_t GetWaveEndRowOffsetInExpert(uint64_t expertRowCount, 
         static_cast<uint64_t>(currentRowOffsetInExpert) + static_cast<uint64_t>(remainingMGroupCount) * rowsPerMGroup;
     return static_cast<uint32_t>(expertRowCount < maxWaveEndRowOffset ? expertRowCount : maxWaveEndRowOffset);
 }
+
+#if defined(DEEPEP_MEGAMOE_OPTIMIZED_WAVE)
+// 连续均衡分配 token，前 totalTokens % workerCount 个任务各多处理一个 token。
+__aicore__ inline WorkRange GetBalancedTokenRange(uint32_t totalTokens, uint32_t workerIdx, uint32_t workerCount)
+{
+    if (workerCount == 0U || workerIdx >= workerCount) {
+        return {};
+    }
+    uint32_t base = totalTokens / workerCount;
+    uint32_t remainder = totalTokens % workerCount;
+    uint32_t extraBefore = workerIdx < remainder ? workerIdx : remainder;
+    return {workerIdx * base + extraBefore, base + static_cast<uint32_t>(workerIdx < remainder)};
+}
+
+// 以全局 row 前缀轮转“多一个 token”的首 owner；Dispatch/Combine 共用这一公式。
+__aicore__ inline WorkRange GetRotatedBalancedTokenRange(uint32_t totalTokens, uint32_t workerIdx, uint32_t workerCount,
+                                                         uint64_t globalRowPrefix)
+{
+    if (workerCount == 0U || workerIdx >= workerCount) {
+        return {};
+    }
+    uint32_t firstOwner = static_cast<uint32_t>(globalRowPrefix % workerCount);
+    uint32_t logicalWorkerIdx = workerIdx >= firstOwner ? workerIdx - firstOwner : workerIdx + workerCount - firstOwner;
+    return GetBalancedTokenRange(totalTokens, logicalWorkerIdx, workerCount);
+}
+#endif
 
 #if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
 // 使用调用方准备的全零 UB Tensor，清理当前 AIV 任务负责的连续 GM 区域。
@@ -397,6 +482,27 @@ __aicore__ inline void ResetWorkspaceRegion(const AivJobContext& job, GM_ADDR re
 
 #endif
 
+#if defined(DEEPEP_MEGAMOE_OPTIMIZED_WAVE)
+__aicore__ inline void NotifyCube(uint16_t value = 0)
+{
+    CrossCoreSetFlag<SYNC_AIC_AIV_MODE, PIPE_V>(AIV_SYNC_AIC_FLAG + value);
+}
+
+__aicore__ inline void WaitForVector(uint16_t value = 0)
+{
+    CrossCoreWaitFlag<SYNC_AIC_AIV_MODE, PIPE_FIX>(AIV_SYNC_AIC_FLAG + value);
+}
+
+__aicore__ inline void NotifyVector(uint16_t value = 0)
+{
+    CrossCoreSetFlag<SYNC_AIC_AIV_MODE, PIPE_FIX>(AIC_SYNC_AIV_FLAG + value);
+}
+
+__aicore__ inline void WaitForCube(uint16_t value = 0)
+{
+    CrossCoreWaitFlag<SYNC_AIC_AIV_MODE, PIPE_V>(AIC_SYNC_AIV_FLAG + value);
+}
+#endif
 template <bool IsPingPong = false>
 __aicore__ inline void EndSync(int32_t vecSetSyncCom, uint16_t pingpongIdx = 0)
 {
@@ -416,6 +522,24 @@ __aicore__ inline void EndSync(int32_t vecSetSyncCom, uint16_t pingpongIdx = 0)
         }
     }
 }
+
+#if defined(DEEPEP_MEGAMOE_OPTIMIZED_WAVE)
+__aicore__ inline void TilingByCore(int32_t totalLen, int32_t& coreLen, int32_t& coreOffset, int32_t align = ALIGN_32)
+{
+    int32_t coreIdx = GetBlockIdx();
+    int32_t coreNum = GetBlockNum() * 2;
+    int32_t lenPerCore = Ops::Base::CeilDiv(static_cast<uint32_t>(totalLen), static_cast<uint32_t>(coreNum));
+    int32_t lenPerCoreAlign = Ops::Base::CeilAlign(static_cast<uint32_t>(lenPerCore), static_cast<uint32_t>(align));
+    coreLen = lenPerCoreAlign;
+    coreOffset = coreIdx * lenPerCoreAlign;
+    if (coreOffset + coreLen >= totalLen) {
+        coreLen = totalLen - coreOffset;
+    }
+    if (coreOffset >= totalLen) {
+        coreLen = 0;
+    }
+}
+#endif
 
 // 普通路径沿用 [expert][block] 的 32B 槽；Wave 一次发布完整表后使用
 // [block][expert] 连续布局，减少逐专家元数据同步。
@@ -446,12 +570,19 @@ __aicore__ inline uint64_t GetUrmaCommHandle(__gm__ Mc2MoeContext* mc2Context, u
 }
 
 inline GM_ADDR g_winRankAddr_[HCCL_MAX_RANK_SIZE];
+#if defined(DEEPEP_MEGAMOE_OPTIMIZED_WAVE)
+__aicore__ inline GM_ADDR GetRankWinAddrWithOffset(uint32_t rankId, uint64_t offset)
+{
+    return (GM_ADDR)(g_winRankAddr_[rankId] + offset);
+}
+#else
 inline GM_ADDR bf16WinRankAddr[Mc2Aclnn::HCCL_MAX_RANK_SIZE];
 
 __aicore__ inline GM_ADDR GetRankWinAddrWithOffset(GM_ADDR const* rankWindows, uint32_t rankId, uint64_t offset)
 {
     return rankWindows[rankId] + offset;
 }
+#endif
 
 __aicore__ inline GM_ADDR GetTensorAddr(uint16_t index, GM_ADDR tensorPtr)
 {
@@ -487,6 +618,64 @@ __aicore__ inline GM_ADDR GetExpertWeightAddr(GM_ADDR tensorListAddr, bool isPer
     return tensorAddr + elementOffset * sizeof(ElementType);
 }
 
+#if defined(DEEPEP_MEGAMOE_OPTIMIZED_WAVE)
+template <size_t I, typename T>
+__aicore__ constexpr inline decltype(auto) Get(T&& value)
+{
+    return AscendC::Std::get<I>(AscendC::Std::forward<T>(value));
+}
+
+template <size_t First, size_t Second, size_t... Rest, typename T>
+__aicore__ constexpr inline decltype(auto) Get(T&& value)
+{
+    return Get<Second, Rest...>(AscendC::Std::get<First>(AscendC::Std::forward<T>(value)));
+}
+
+__aicore__ inline ExpertContext CreateExpertContext(const MoeStageCommonConfig& context)
+{
+    ExpertContext expertContext;
+    Get<N_VALUE>(expertContext.problemShape) = context.gmm1OutputDim;
+    Get<K_VALUE>(expertContext.problemShape) = context.tokenHiddenDim;
+    return expertContext;
+}
+
+// 按专家顺序推进连续 token 行偏移，并用当前专家的 token 数更新 M 维度。
+// 仅支持顺序遍历（包括空专家），不是按任意 expertIdx 查询前缀；不要跳过中间专家。
+__aicore__ inline void UpdateExpertContext(ExpertContext& expertContext, uint32_t expertIdx, uint64_t expertTokenCount)
+{
+    if (expertIdx != expertContext.expertIdx) {
+        expertContext.globalTokenStartIndex += Get<M_VALUE>(expertContext.problemShape);
+    }
+    expertContext.expertIdx = expertIdx;
+    Get<M_VALUE>(expertContext.problemShape) = static_cast<int64_t>(expertTokenCount);
+}
+
+// 轮询 GM 中的 int32 ready flag，并在两次读取之间加入短暂退避。
+__aicore__ inline int32_t WaitUntilGmFlagIsNonZero(__gm__ int32_t* flagAddr)
+{
+    int32_t observed;
+    while ((observed = AscendC::ReadGmByPassDCache(flagAddr)) == 0) {
+        int64_t startCycle = AscendC::GetSystemCycle();
+        while (AscendC::GetSystemCycle() - startCycle < GM_FLAG_POLL_BACKOFF_CYCLES) {
+        }
+    }
+    return observed;
+}
+
+/*
+ * 等待 Dispatch 发布当前 expert/block 的 token 总数。这里只同步专家级元数据；每个 256-row group
+ * 的 Dispatch 数据就绪依赖由 WaitForGmm1InputReady 处理。
+ */
+__aicore__ inline int32_t WaitForMoeExpertTokenCountReady(GM_ADDR tokenCountReadyFlagWorkspace,
+                                                          const BlockWorkspaceContext& countWorkspace,
+                                                          uint32_t expertIdx)
+{
+    __gm__ int32_t* tokenCountReadyFlag = reinterpret_cast<__gm__ int32_t*>(tokenCountReadyFlagWorkspace) +
+                                          static_cast<uint64_t>(expertIdx) * countWorkspace.blockNum * INT_CACHELINE +
+                                          static_cast<uint64_t>(countWorkspace.blockIdx) * INT_CACHELINE;
+    return WaitUntilGmFlagIsNonZero(tokenCountReadyFlag);
+}
+#else
 __aicore__ inline ExpertLoopState CreateExpertLoopState(const MoeStageCommonConfig& context)
 {
     ExpertLoopState state;
@@ -546,6 +735,7 @@ __aicore__ inline void WaitForMoeExpertTokenCountReady(GM_ADDR tokenCountReadyFl
                                           static_cast<uint64_t>(countWorkspace.blockIdx) * INT_CACHELINE;
     WaitUntilGmFlagIsNonZero(tokenCountReadyFlag);
 }
+#endif
 
 // 从当前 block 的 [block][expert] workspace 行读取专家 token 数。
 __aicore__ inline uint32_t GetExpertTokenCountFromWorkspace(GM_ADDR expertTokenCountWorkspace,
@@ -648,6 +838,7 @@ __aicore__ inline void AdvanceInputEpochLocally(GM_ADDR rankSyncInWorldPtr, cons
     WriteGmByPassDCache(counter, ReadGmByPassDCache(counter) + 1);
 }
 
+#if !defined(DEEPEP_MEGAMOE_OPTIMIZED_WAVE)
 // BF16 publishes the next local epoch after every AIV has completed the peer handshake.
 __aicore__ inline void Bf16CrossRankSyncInWorldSize(GM_ADDR const* rankWindows, GM_ADDR localWindow,
                                                     uint64_t counterOffset, uint32_t rankId, uint32_t worldSize,
@@ -668,6 +859,7 @@ __aicore__ inline void Bf16CrossRankSyncInWorldSize(GM_ADDR const* rankWindows, 
     SyncAll<true>();
     *counter = next;
 }
+#endif
 
 // 两种同步模式共用跨卡握手；逻辑分工和物理计数槽由调用方明确指定。
 __aicore__ inline int32_t CrossRankHandshakeInWorldSize(GM_ADDR rankSyncInWorldPtr, uint32_t rankId, uint32_t worldSize,
@@ -729,6 +921,6 @@ __aicore__ inline void SyncFuncStatic()
     AscendC::WaitFlag<event>(static_cast<event_t>(eventId));
 }
 
-}  // namespace MegaMoeImpl
+}  // namespace
 
 #endif  // MEGA_MOE_UTILS_H

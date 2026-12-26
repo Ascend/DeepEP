@@ -18,8 +18,7 @@
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/common/mega_moe_workspace.hpp"
 #include "kernels/mega_moe/mc2_common/mc2_moe_context.hpp"
-#include "kernels/mega_moe/quantized/common/mega_moe_constants.hpp"
-#include "kernels/mega_moe/quantized/common/mega_moe_window_layout.hpp"
+#include "kernels/mega_moe/common/mega_moe_window_layout.hpp"
 #include "plan_quantized_buffers.hpp"
 
 namespace deepep::megamoe {

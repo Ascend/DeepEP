@@ -7,7 +7,14 @@
 #include "../common/mega_moe_utils.hpp"
 #include "mega_moe_route_compact.hpp"
 
+#if defined(DEEPEP_MEGAMOE_OPTIMIZED_WAVE)
+namespace MegaMoeOptimizedImpl {
+using MegaMoeImpl::CompactExpertRoutes;
+using MegaMoeImpl::SplitRouteExperts;
+using MegaMoeImpl::RelayCompactRoutesVF;
+#else
 namespace MegaMoeImpl {
+#endif
 
 using namespace AscendC;
 
@@ -703,6 +710,9 @@ __aicore__ inline void GatherAndSendExpertCompactRoutes(const AivJobContext& job
                                                         const Params& params, GM_ADDR* winRankAddr,
                                                         const SendMaskConfig& config, SendMaskScratch& scratch)
 {
+    if constexpr (g_coreType == AIC) {
+        return;
+    }
     if (UseDecodeRailRouting(params.tilingData)) {
         GatherAndSendExpertCompactRoutesRail(job, common, params, winRankAddr, config, scratch);
     } else {
@@ -710,6 +720,6 @@ __aicore__ inline void GatherAndSendExpertCompactRoutes(const AivJobContext& job
     }
 }
 
-}  // namespace MegaMoeImpl
+}  // namespace
 
 #endif  // MEGA_MOE_SEND_MASK_H

@@ -5,9 +5,17 @@
 #define MEGA_MOE_SHARED_EXPERT_INPUT_H
 
 #include "../common/mega_moe_utils.hpp"
+#if defined(DEEPEP_MEGAMOE_OPTIMIZED_WAVE)
+#include "mega_moe_token_quant_optimized.hpp"
+#else
 #include "mega_moe_token_quant.hpp"
+#endif
 
+#if defined(DEEPEP_MEGAMOE_OPTIMIZED_WAVE)
+namespace MegaMoeOptimizedImpl {
+#else
 namespace MegaMoeImpl {
+#endif
 
 using namespace AscendC;
 
@@ -75,6 +83,6 @@ __aicore__ inline void PrepareSharedExpertInput(const AivJobContext& job, const 
     PipeBarrier<PIPE_ALL>();
 }
 
-}  // namespace MegaMoeImpl
+}  // namespace
 
 #endif  // MEGA_MOE_SHARED_EXPERT_INPUT_H

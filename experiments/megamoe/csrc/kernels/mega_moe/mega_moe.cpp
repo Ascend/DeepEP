@@ -13,6 +13,7 @@
 #include "basic_api/kernel_basic_intf.h"
 #include "kernel_launch.hpp"
 #include "mega_moe_quantized_tiling.hpp"
+#include "quantized_tiling_abi.hpp"
 #include "common/mega_moe_constants.hpp"
 #include <type_traits>
 #if defined(__NPU_DEVICE__)
