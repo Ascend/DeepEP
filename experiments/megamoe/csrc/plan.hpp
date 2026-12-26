@@ -54,7 +54,8 @@ public:
         c10::optional<torch::Tensor> routed_table = c10::nullopt,
         c10::optional<torch::Tensor> shared_table = c10::nullopt, bool shared_is_nz = false,
         c10::optional<torch::Tensor> x_fp4 = c10::nullopt, c10::optional<torch::Tensor> x_fp4_sf = c10::nullopt,
-        c10::optional<torch::Tensor> rms_weight = c10::nullopt, double rms_eps = 1e-6, bool soft_clamp = false);
+        c10::optional<torch::Tensor> rms_weight = c10::nullopt, double rms_eps = 1e-6, bool soft_clamp = false,
+        bool routed_is_nz = false, bool routed_is_kstrip = false);
 
     std::map<std::string, int64_t> flash_schedule() const;
     bool is_a4w4() const { return is_a4w4_; }

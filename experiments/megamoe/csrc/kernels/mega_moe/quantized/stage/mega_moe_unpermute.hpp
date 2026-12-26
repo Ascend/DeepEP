@@ -141,9 +141,12 @@ __aicore__ inline void WaitForSharedExpertResult(const MoeStageCommonConfig& com
         reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.sharedExpertGmm2TileCounterPtr) +
             static_cast<uint64_t>(sharedExpertIdx) * sharedExpertStride,
         tokenGroupIndex);
-    const auto sharedPolicy = SelectSharedExpertPolicy(params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4,
-                                                       common.sharedExpertNum, common.tokenNum);
-    uint32_t gmm2NTilesPerGroup = Ops::Base::CeilDiv(common.tokenHiddenDim, sharedPolicy.gmm2TileN);
+    const bool isA8W4 = params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4;
+    const bool isA4W4 = params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4;
+    const auto sharedPolicy = SelectSharedExpertPolicy(isA8W4, common.sharedExpertNum, common.tokenNum);
+    const uint32_t gmm2TileN = SelectSharedGmm2TileN(isA8W4, isA4W4, sharedPolicy, common.tokenNum, Gmm1TileM,
+                                                     common.tokenHiddenDim, params.tilingData->aicNum);
+    uint32_t gmm2NTilesPerGroup = Ops::Base::CeilDiv(common.tokenHiddenDim, gmm2TileN);
     WaitUntilGmFlagEquals(counterAddr, static_cast<int32_t>(gmm2NTilesPerGroup));
 }
 

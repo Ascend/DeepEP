@@ -49,5 +49,21 @@ MEGAMOE_SHARED_POLICY_INLINE constexpr SharedExpertPolicy SelectSharedExpertPoli
     const bool smallBatch = sharedExperts > 0U && UsesCountEpochInputReady(isA8W4, bs);
     return {smallBatch, smallBatch ? 192U : 256U, smallBatch ? 224U : 256U};
 }
+
+MEGAMOE_SHARED_POLICY_INLINE constexpr uint32_t SelectSharedGmm2TileN(bool isA8W4, bool isA4W4,
+                                                                      const SharedExpertPolicy& policy, uint32_t m,
+                                                                      uint32_t tileM, uint32_t outputN,
+                                                                      uint32_t blockNum)
+{
+    if (!isA8W4 && !isA4W4 && m <= tileM && blockNum > 0U) {
+        if (outputN % 192U == 0U && outputN / 192U >= blockNum) {
+            return 192U;
+        }
+        if (outputN % 128U == 0U && outputN / 128U >= blockNum) {
+            return 128U;
+        }
+    }
+    return policy.gmm2TileN;
+}
 }  // namespace MegaMoeOptimizedImpl
 #undef MEGAMOE_SHARED_POLICY_INLINE

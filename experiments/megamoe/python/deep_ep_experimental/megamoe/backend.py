@@ -105,7 +105,8 @@ def mte_config_supported(
     if mma_type == "fp4xfp4":
         return (hidden % 256 == 0 and max_tokens <= 1024 and topk <= num_experts
                 and num_shared_experts in (0, 1))
-    if not (0 <= num_shared_experts <= 8) or (num_shared_experts > 0 and mma_type != "fp8xfp4"):
+    max_shared = 8 if mma_type == "fp8xfp4" else 1
+    if not (0 <= num_shared_experts <= max_shared):
         return False
     return True
 

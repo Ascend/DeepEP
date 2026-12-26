@@ -33,15 +33,21 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         auto gmBlockScaleA =
             workSet.gmScaleA.Slice(Te::MakeCoord(mLoc, 0), Te::MakeShape(Get<M_VALUE>(actualShape), config.scaleK));
 
+        bool needInputWait = false;
         if constexpr (std::remove_reference_t<decltype(config)>::IS_WAVE_FLAG_GRAINED) {
             uint32_t waveIdx = mLoc / L1_TILE_M_256;
             if (waveIdx != lastWaveWaited) {
-                WaitForGmm2InputReady<IsShared>(gmmAddrInfo, config, mLoc);
+                needInputWait = true;
                 lastWaveWaited = waveIdx;
             }
         } else if (loopIdx == startLoopIdx) {
-            WaitForGmm2InputReady<IsShared>(gmmAddrInfo, config, mLoc);
+            needInputWait = true;
         }
+        auto inputReady = [&]() __aicore__ {
+            if (needInputWait) {
+                WaitForGmm2InputReady<IsShared>(gmmAddrInfo, config, mLoc);
+            }
+        };
 
         typename BlockMmad::BlockShape singleShape{Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape),
                                                    Get<K_VALUE>(actualShape), 0};
@@ -52,7 +58,7 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
             workSet.gmScaleB.Slice(Te::MakeCoord(0, nLoc), Te::MakeShape(config.scaleK, Get<N_VALUE>(actualShape)));
         auto gmBlockC = workSet.gmC.Slice(Te::MakeCoord(mLoc, nLoc),
                                           Te::MakeShape(Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
-        blockMmad(gmBlockA, gmBlockB, gmBlockScaleA, gmBlockScaleB, workSet.gmBias, gmBlockC, singleShape);
+        blockMmad(gmBlockA, gmBlockB, gmBlockScaleA, gmBlockScaleB, workSet.gmBias, gmBlockC, singleShape, inputReady);
         if constexpr (NotifyCombineTileReady && !IsShared) {
             // GMM2 tile 与配对 AIV1 的 Combine tile 一对一通知。
             if (gmmAddrInfo.a4TileEvents) {
@@ -95,7 +101,8 @@ __aicore__ inline void Gmm2ExecGeneric(Scheduler& scheduler, const GMMAddrInfo& 
         Te::MakeMemPtr<Te::Location::GM>(reinterpret_cast<__gm__ ElementMxScaleB*>(gmmAddrInfo.bScaleGlobal)),
         layouts.scaleB);
     if constexpr (Config::IS_WAVE_FLAG_GRAINED && g_coreType == AscendC::AIC) {
-        SetWaveWeightL2CacheHint<KernelConfig::IS_WEIGHT_NZ, KernelConfig>(config, allowWeightL2Bypass, gmB, gmScaleB);
+        SetWaveWeightL2CacheHint<KernelConfig::IS_WEIGHT_NZ || KernelConfig::IS_WEIGHT_KSTRIP, KernelConfig>(
+            config, allowWeightL2Bypass, gmB, gmScaleB);
     }
     auto gmBias =
         Te::MakeTensor(Te::MakeMemPtr<Te::Location::GM>(reinterpret_cast<__gm__ BiasType*>(0UL)), layouts.bias);
@@ -131,7 +138,8 @@ __aicore__ inline void Gmm2ExecGeneric(Scheduler& scheduler, const GMMAddrInfo& 
 
 template <typename ElementA, typename ElementB, typename ElementC, typename ElementMxScaleA, typename ElementMxScaleB,
           bool IsWeightNZ = false, uint32_t Gmm1TileM = L1_TILE_M_256, bool IsShared = false,
-          bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false, bool NotifyCombineTileReady = false>
+          bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false, bool NotifyCombineTileReady = false,
+          bool IsWeightKStrip = false>
 __aicore__ inline void RunGmm2Generic(const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
                                       const GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
                                       const BlockJobContext& blockJob, void* blockMmadContext = nullptr,
@@ -140,7 +148,8 @@ __aicore__ inline void RunGmm2Generic(const AscendC::Shape<int64_t, int64_t, int
 {
     static_assert(!IsShared || !NotifyCombineTileReady, "Shared expert GMM2 has its own completion counter");
     using GmmConfig = GmmKernel::Config<false, ElementA, ElementB, ElementC, ElementMxScaleA, ElementMxScaleB,
-                                        IsWeightNZ, IsShared, IsGmm1Interleaved, IsWaveFlagGrained>;
+                                        IsWeightNZ, IsShared, IsGmm1Interleaved, IsWaveFlagGrained, false,
+                                        IsWeightKStrip>;
     // Each nonempty GMM1 half publishes one credit per gate/up pair. This
     // leaves the GMM2 M256 ownership unchanged, including partial final rows.
     uint32_t activationRows = GmmConfig::IS_A4W4 && gmmAddrInfo.a4SplitRows ? L1_TILE_M_128 : Gmm1TileM;
@@ -148,7 +157,7 @@ __aicore__ inline void RunGmm2Generic(const AscendC::Shape<int64_t, int64_t, int
 
     GmmKernel::BlockScheduler scheduler({config.m, config.schedulerN, config.k},
                                         GmmKernel::BlockScheduler::Params{Te::MakeCoord(
-                                            static_cast<int64_t>(config.tileM), static_cast<int64_t>(L1_TILE_N))});
+                                            static_cast<int64_t>(config.tileM), static_cast<int64_t>(config.tileN))});
     uint32_t tileNum = scheduler.GetTileNum();
 
     if constexpr (0 == COMBINE_NO_QUANT && g_coreType == AscendC::AIV && !NotifyCombineTileReady) {
@@ -194,7 +203,17 @@ __aicore__ inline void RunGmm2Mx(const GmmExecutionConfig& gmmConfig, const GMMA
                                    int32_t* gmTileSequence = nullptr)
 {
     if constexpr (PackedElementTraits<GenericElementA>::ELEMENTS_PER_BYTE == 1U) {
-        if (gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ) {
+        if (!IsShared && gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_KSTRIP) {
+            RunGmm2Generic<GenericElementA, GenericElementA, bfloat16_t, QuantScaleType, QuantScaleType, false,
+                           Gmm1TileM, IsShared, IsGmm1Interleaved, IsWaveFlagGrained, NotifyCombineTileReady, true>(
+                problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob, persistentBlockMmadContext,
+                allowWeightL2Bypass, rowOffsetInExpert, params, gmTileSequence);
+            return;
+        }
+        // A8W8 shared FP8 weights are FRACTAL_NZ (see RunGmm1Mx), while A4W4 shared FP8 weights stay native ND.
+        const bool weightIsNZ = gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ ||
+                                (IsShared && gmmConfig.groupedMatmulMode != GROUPED_MATMUL_MODE_A4W4);
+        if (weightIsNZ) {
             RunGmm2Generic<GenericElementA, GenericElementA, bfloat16_t, QuantScaleType, QuantScaleType, true,
                            Gmm1TileM, IsShared, IsGmm1Interleaved, IsWaveFlagGrained, NotifyCombineTileReady>(
                 problemShape, gmmAddrInfo, runtimeState.startBlockIdx, gmmConfig.blockJob, persistentBlockMmadContext,

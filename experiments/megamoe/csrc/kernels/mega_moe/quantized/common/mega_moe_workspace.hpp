@@ -123,9 +123,8 @@ private:
             workspaceSize += static_cast<int64_t>(tilingData->aicNum) * INT_CACHELINE * SIZE_INT_32;
         }
 
-        if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 ||
-            tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4) {
-            // 两种 W4 路径的整行 Combine 每个 slice 按首 M-group 独占一个 64B 计数槽。
+        {
+            // 整行 Combine 每个 slice 按首 M-group 独占一个 64B 计数槽。
             // 预留大小不依赖队列选择，保证 max_workspace_bytes 和实际发射使用同一布局。
             // 用最大 M-group 数预留地址，避免跨 wave 复用槽而让快核提前放行旧 slice。
             // 本区位于连续 flag reset 范围内，每次算子调用统一清零。
@@ -162,7 +161,7 @@ private:
             flagSharedGmm1DonePtr = base + workspaceSize;
             workspaceSize += coreFlagBytes;
         }
-        if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4 && tilingData->sharedExpertNum > 0) {
+        if (tilingData->groupedMatmulMode != GROUPED_MATMUL_MODE_A8W4 && tilingData->sharedExpertNum > 0) {
             // Reserve at session capacity too, even when only a smaller call uses overlap.
             // One cache line for each AIV0, including lanes with no shared
             // gate/up tile. Reset with the other per-launch flags.

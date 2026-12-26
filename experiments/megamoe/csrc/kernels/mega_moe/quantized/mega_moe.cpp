@@ -85,7 +85,7 @@ __schedmode__(1) __global__
                                               kDispatchE4M3> op;
         op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
                 shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-                workspace, &tiling, nullptr);
+                workspace, &tiling, nullptr, nullptr, nullptr, traceBuffer);
         op.Process();
     }
 #endif

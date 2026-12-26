@@ -166,6 +166,35 @@ def test_backend_dispatch_ranges_and_fallbacks(monkeypatch):
     assert backend_mod.select_call_backend(buf_ep8, 16384) == "mte"
 
 
+def test_w8a8_accepts_exactly_one_shared_expert_on_mte(monkeypatch):
+    """W8A8 (fp8xfp8) may fuse one FP8 shared expert; it stays on MTE because URMA is W4A8 only."""
+    monkeypatch.setattr(backend_mod, "_board_supports_udma", lambda: True)
+    monkeypatch.delenv("DEEPEP_MEGAMOE_BACKEND", raising=False)
+    ext = _mock_ext()
+    # GLM-5.4 prefill: EP16, 256 routed experts (16 per rank), H=6144, I=2048, top-k 8, BS=2048.
+    shape = dict(world=16, num_experts=256, max_tokens=2048, topk=8, hidden=6144, intermediate=2048)
+
+    assert backend_mod.mte_config_supported(**shape, mma_type="fp8xfp8", num_shared_experts=0)
+    assert backend_mod.mte_config_supported(**shape, mma_type="fp8xfp8", num_shared_experts=1)
+    assert not backend_mod.mte_config_supported(**shape, mma_type="fp8xfp8", num_shared_experts=2)
+    assert not backend_mod.mte_config_supported(**shape, mma_type="fp8xfp8", num_shared_experts=8)
+
+    # The shared W8A8 session cannot use URMA, so neither the override nor the BS moves it off MTE.
+    assert not backend_mod.urma_config_supported(ext, **shape, mma_type="fp8xfp8", num_shared_experts=1)
+    assert backend_mod.select_session_backend(ext, **shape, mma_type="fp8xfp8", num_shared_experts=1) == "mte"
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "urma")
+    assert backend_mod.select_session_backend(ext, **shape, mma_type="fp8xfp8", num_shared_experts=1) == "mte"
+
+    # W4A8 keeps its wider MTE range of up to 8 shared experts; URMA stays limited to one.
+    for shared in (0, 1, 2, 8):
+        assert backend_mod.mte_config_supported(**shape, mma_type="fp8xfp4", num_shared_experts=shared)
+    for shared in (0, 1):
+        assert backend_mod.urma_config_supported(ext, **shape, mma_type="fp8xfp4", num_shared_experts=shared)
+    for shared in (2, 8):
+        assert not backend_mod.urma_config_supported(ext, **shape, mma_type="fp8xfp4", num_shared_experts=shared)
+    assert not backend_mod.mte_config_supported(**shape, mma_type="fp8xfp4", num_shared_experts=9)
+
+
 def _quantize_deepinfer(x):
     """Exact NumPy model of DeepInferSwiGluQuant's FP32->MXFP8 ceil_pow2(max(amax,1e-4)/448) contract."""
     from deep_ep_experimental.megamoe.reference import fp8_encode

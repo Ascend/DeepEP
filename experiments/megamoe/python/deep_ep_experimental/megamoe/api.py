@@ -263,8 +263,10 @@ class SymmBuffer:
                     if raw_urma_clos not in ("", "0", "1"):
                         raise ValueError("DEEPEP_MEGAMOE_URMA_CLOS must be 0 or 1")
                     urma_clos = raw_urma_clos == "1"
-            if mma_type not in ("fp8xfp4", "fp4xfp4") and num_shared_experts:
-                raise ValueError("Shared experts currently require FP8xFP4 weights")
+            if mma_type == "bf16xbf16" and num_shared_experts:
+                raise ValueError("Shared experts require FP8xFP4, FP4xFP4, or FP8xFP8 weights")
+            if mma_type == "fp8xfp8" and num_shared_experts > 1:
+                raise ValueError("FP8xFP8 currently supports at most one shared expert")
             if type(route_weight_before_quant) is not bool or type(variable_token_counts) is not bool:
                 raise TypeError("route_weight_before_quant and variable_token_counts must be bool")
             if variable_token_counts and mma_type not in ("fp8xfp4", "fp4xfp4"):
@@ -1010,7 +1012,7 @@ class SymmBuffer:
 
     @property
     def timer_enabled(self) -> bool:
-        return bool(_extension().timer_enabled and self.mma_type in ("fp8xfp4", "fp4xfp4"))
+        return bool(_extension().timer_enabled and self.mma_type in ("fp8xfp4", "fp4xfp4", "fp8xfp8"))
 
     def allocate_timer(self, *, bs: int | None = None) -> Tensor:
         """Fresh zeroed device trace; pass only to a separate diagnostic invocation."""
@@ -1018,7 +1020,9 @@ class SymmBuffer:
 
         self._runtime.ensure_alive()
         if not self.timer_enabled:
-            raise RuntimeError("W4A8 timer requires DEEPEP_MEGAMOE_TIMER=ON")
+            raise RuntimeError(
+                "MegaMoE timer requires DEEPEP_MEGAMOE_TIMER=ON and quantized mma_type (fp8xfp4, fp4xfp4, or fp8xfp8)"
+            )
         ext = _extension()
         if hasattr(ext, "allocate_timer"):
             from .backend import select_call_backend
@@ -1161,11 +1165,12 @@ class _RoutedWeightPair(tuple):
 
     _legacy_preparation_lock = threading.Lock()
 
-    def __new__(cls, standard, planar=None, *, tiled=False, fused=True, allow_legacy_fallback=False):
+    def __new__(cls, standard, planar=None, *, tiled=False, fused=True, allow_legacy_fallback=False, kstrip=False):
         value = super().__new__(cls, standard)
         value._planar = planar
         value.tiled = tiled
         value.fused = fused
+        value.kstrip = kstrip
         value._versions = tuple(t._version for t in value.tensors())
         value._allow_legacy_fallback = allow_legacy_fallback
         value._legacy_layouts = None
@@ -1378,8 +1383,8 @@ def transform_weights_for_mega_moe(
             _native_nd_pair(l1_weights, shared, pair_gate_up=not shared),
             _native_nd_pair(l2_weights, shared),
         )
-    if layout not in ("auto", "tiled", "legacy") or type(keep_planar) is not bool:
-        raise ValueError("layout must be auto, tiled, legacy or a4w4_nd and keep_planar must be bool")
+    if layout not in ("auto", "tiled", "legacy", "a8w8_nz", "a8w8_kstrip") or type(keep_planar) is not bool:
+        raise ValueError("layout must be auto, tiled, legacy, a8w8_nz, a8w8_kstrip or a4w4_nd and keep_planar must be bool")
     integer("legacy_batch_size", legacy_batch_size, 1, 65536)
     from .weights import _expert_group, prepare_weights_for_mega_moe
 
@@ -1419,6 +1424,15 @@ def transform_weights_for_mega_moe(
         l1_weights = (w1_raw.unsqueeze(0), s1_raw.unsqueeze(0))
         l2_weights = (w2_raw.unsqueeze(0), s2_raw.unsqueeze(0))
     raw_weights = (_pair(l1_weights, "l1_weights")[0], _pair(l2_weights, "l2_weights")[0])
+    if layout == "a8w8_nz" and any(w.dtype != torch.float8_e4m3fn for w in raw_weights):
+        raise ValueError("layout='a8w8_nz' requires FP8 E4M3 weights")
+    if layout == "a8w8_kstrip":
+        if shared:
+            raise ValueError("layout='a8w8_kstrip' is supported only for routed FP8 weights")
+        if any(w.dtype != torch.float8_e4m3fn for w in raw_weights):
+            raise ValueError("layout='a8w8_kstrip' requires FP8 E4M3 weights")
+        if raw_weights[0].shape[1] % 512 or raw_weights[0].shape[2] % 256 or raw_weights[1].shape[1] % 256 or raw_weights[1].shape[2] % 256:
+            raise ValueError("layout='a8w8_kstrip' requires H and intermediate divisible by 256")
     tile_supported = all(w.ndim == 3 and w.shape[1] % 256 == 0 for w in raw_weights)
     tiled = not shared and layout != "legacy" and tile_supported
     if layout == "tiled" and not tiled:
@@ -1505,9 +1519,24 @@ def transform_weights_for_mega_moe(
                 continue
             weight = _cast_fp4_nz(weight)
             _check_fp4_weight_format(weight, name)
-        elif shared:
+        elif layout == "a8w8_kstrip":
             if torch_npu.get_npu_format(weight) != 2:
-                raise ValueError(f"{name}: prepare shared FP8 from raw ND weights")
+                raise ValueError(f"{name}: prepare a8w8_kstrip FP8 from raw ND weights")
+            experts, cols, width = weight.shape
+            packed_w = (
+                weight.view(torch.uint8)
+                .reshape((experts, cols // 256, 256, width // 32, 32))
+                .transpose(2, 3)
+                .contiguous()
+                .reshape((experts, cols, width))
+                .view(torch.float8_e4m3fn)
+            )
+            packed_s = _pack_weight_scale_blocks(scale)
+            transformed.append(_RoutedWeightPair((packed_w, packed_s), tiled=False, fused=None, kstrip=True))
+            continue
+        elif shared or (layout == "a8w8_nz" and weight.dtype == torch.float8_e4m3fn):
+            if torch_npu.get_npu_format(weight) != 2:
+                raise ValueError(f"{name}: prepare {'shared ' if shared else ''}FP8 from raw ND weights")
             weight = torch_npu.npu_format_cast(weight, 29)
             _check_shared_fp8_weight_format(weight, name)
         transformed.append((weight, scale))
@@ -1786,6 +1815,32 @@ def _run(
 
     shared_is_nz = False
     shared_is_bf16 = False
+    routed_is_nz = False
+    routed_kstrip_1 = bool(getattr(l1_weights, "kstrip", False))
+    routed_kstrip_2 = bool(getattr(l2_weights, "kstrip", False))
+    if routed_kstrip_1 != routed_kstrip_2:
+        raise ValueError("Both routed projections must use layout='a8w8_kstrip' together")
+    routed_is_kstrip = routed_kstrip_1
+    if routed_is_kstrip and urma:
+        raise ValueError("layout='a8w8_kstrip' is not supported by URMA")
+    if routed_is_kstrip and routed_table is not None:
+        raise ValueError("layout='a8w8_kstrip' does not support routed_table")
+    if not urma and w1.dtype == torch.float8_e4m3fn and not native_a4:
+        import torch_npu
+
+        fmt1, fmt2 = torch_npu.get_npu_format(w1), torch_npu.get_npu_format(w2)
+        if fmt1 in (29, 51) and fmt2 in (29, 51):
+            if routed_is_kstrip:
+                raise ValueError("routed a8w8_kstrip weights must be contiguous ND/NCDHW, got NZ")
+            routed_is_nz = True
+        elif routed_is_kstrip and w1.is_contiguous() and w2.is_contiguous():
+            # 5D transpose->contiguous->reshape(3D) retains ACL_FORMAT_NCDHW (30) metadata
+            # on a contiguous linear buffer; the kstrip kernel reads raw linear bytes.
+            pass
+        elif not (fmt1 == 2 and fmt2 == 2):
+            raise ValueError(
+                f"Routed FP8 weights must both be NZ (29/51) or both be contiguous ND (2), got {fmt1} and {fmt2}"
+            )
     if shared[0] is not None:
         import torch_npu
 
@@ -1937,10 +1992,16 @@ def _run(
                     native_args = (use_optimized, activation_clamp)
                 if ll:
                     (w1, w2, s1, s2), call_shared = panels
+                extra_kw = {}
+                if rms_weight is not None or soft_clamp:
+                    extra_kw.update(rms_weight=rms_weight, rms_eps=rms_eps, soft_clamp=soft_clamp)
+                if routed_is_nz:
+                    extra_kw["routed_is_nz"] = True
+                if routed_is_kstrip:
+                    extra_kw["routed_is_kstrip"] = True
                 result = b._plan.forward(
                     data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *call_shared, out, *native_args,
-                    **({"rms_weight": rms_weight, "rms_eps": rms_eps, "soft_clamp": soft_clamp}
-                       if rms_weight is not None or soft_clamp else {}),
+                    **extra_kw,
                 )
                 if force_s0_mte:
                     import torch.nn.functional as F

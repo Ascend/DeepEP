@@ -7,16 +7,60 @@
 #include "catlass/detail/alignment.hpp"
 #include "catlass/gemm/block/block_mmad.hpp"
 #include "block_mmad_mx.hpp"
+#include <c_api/asc_simd.h>
 
 namespace MegaMoeImpl::GmmKernel {
+
+__aicore__ inline constexpr uint64_t ReusedActivationReadAddress(uint64_t address)
+{
+    constexpr uint64_t shift = 60U;
+    constexpr uint64_t mask = (uint64_t{1} << shift) - 1U;
+    return (address & mask) | (static_cast<uint64_t>(asc_load_l2_cache_mode::NORMAL_LAST_VICTIM) << shift);
+}
 
 // Paired FP4 activation reserves the same UB band on both AIVs. The memory
 // below it belongs to Dispatch/Combine and the upper region holds peer routes.
 inline constexpr uint32_t FP4_PAIR_UB = 112U * 1024U;
 inline constexpr uint32_t FP4_PAIR_ROWS = 128U;
 
-template <class Base, bool NativeFP4>
+template <class Base, bool NativeFP4, bool IsKStrip = false>
 struct MxStageTileCopy : Base {
+    static_assert(!IsKStrip || !NativeFP4, "K-strip burst copy is for dense FP8 weights only");
+
+    template <class TensorB>
+    struct CopyGmToL1B {
+        template <class TensorDst, class TensorSrc>
+        CATLASS_DEVICE void operator()(TensorDst const& dst, TensorSrc const& src) const
+        {
+            if constexpr (IsKStrip) {
+                constexpr uint32_t ELE_NUM_PER_C0 =
+                    Catlass::BytesToBits(Catlass::BYTE_PER_C0) / Catlass::SizeOfBits<typename TensorSrc::Element>::value;
+                const uint32_t blockCount = ::CeilDiv(tla::get<0>(src.originShape()), ELE_NUM_PER_C0);
+                const uint32_t blockLen = tla::get<1>(src.originShape());
+                const uint32_t srcStride = tla::get<0, 1>(src.stride()) / ELE_NUM_PER_C0 - blockLen;
+                const uint32_t dstStride = tla::get<0, 1>(dst.stride()) / ELE_NUM_PER_C0 - blockLen;
+                AscendC::DataCopyParams params;
+                if (srcStride == 0U && dstStride == 0U) {
+                    params.blockCount = 1U;
+                    params.blockLen = static_cast<uint16_t>(blockCount * blockLen);
+                    params.srcStride = 0U;
+                    params.dstStride = 0U;
+                } else {
+                    params.blockCount = static_cast<uint16_t>(blockCount);
+                    params.blockLen = static_cast<uint16_t>(blockLen);
+                    params.srcStride = static_cast<uint16_t>(srcStride);
+                    params.dstStride = static_cast<uint16_t>(dstStride);
+                }
+                auto dstOffset = dst.layout()(dst.coord());
+                auto srcOffset = src.layout()(src.coord());
+                AscendC::DataCopy(dst.data()[dstOffset], src.data()[srcOffset], params);
+            } else {
+                typename Base::template CopyGmToL1B<TensorB> copy;
+                copy(dst, src);
+            }
+        }
+    };
+
     template <class TensorC>
     struct CopyL0CToDst {
         static constexpr AscendC::FixpipeConfig splitFix{AscendC::CO2Layout::ROW_MAJOR, true};
@@ -64,6 +108,11 @@ struct MxStageTileCopy : Base {
     };
 };
 
+template <class T, class = void>
+struct HasWeightKStrip : std::false_type {};
+template <class T>
+struct HasWeightKStrip<T, std::void_t<decltype(T::IS_WEIGHT_KSTRIP)>> : std::bool_constant<T::IS_WEIGHT_KSTRIP> {};
+
 // Adapter for the stage's tensor-API views. Slices already carry their byte
 // offsets; reconstruct TLA views with the parent strides, never compact a tile.
 template <class Config, bool NativeFP4 = false>
@@ -76,13 +125,19 @@ class CatlassMxMatmul {
     using Arch = Catlass::Arch::Ascend950;
     using Row = Catlass::layout::RowMajor;
     using Col = Catlass::layout::ColumnMajor;
-    using BLayout = std::conditional_t<Config::IS_WEIGHT_NZ, Catlass::layout::nZ, Catlass::layout::ColumnMajor>;
+    static constexpr bool IS_WEIGHT_KSTRIP = HasWeightKStrip<Config>::value;
+    static_assert(!IS_WEIGHT_KSTRIP || (!NativeFP4 && !Config::IS_WEIGHT_NZ),
+                  "A8W8 K-strip requires native FP8 and cannot combine with NZ");
+    using BLayout = std::conditional_t<Config::IS_WEIGHT_NZ || IS_WEIGHT_KSTRIP, Catlass::layout::nZ,
+                                       Catlass::layout::ColumnMajor>;
     using SALayout = decltype(tla::MakeMxScaleLayout<SA, Row, false>(uint32_t{}, uint32_t{}));
-    // Weight scales are [N, ceil(K/64), 2]: contiguous K-scale pairs for each N.
-    using SBLayout = decltype(tla::MakeMxScaleLayout<SB, Col, true>(uint32_t{}, uint32_t{}));
+    // Standard weight scales are [N, ceil(K/64), 2]; K-strip packs each N256 panel as [ceil(K/64), 256, 2].
+    using SBLayout = std::conditional_t<IS_WEIGHT_KSTRIP,
+                                        decltype(tla::MakeMxScaleLayout<SB, Row, true>(uint32_t{}, uint32_t{})),
+                                        decltype(tla::MakeMxScaleLayout<SB, Col, true>(uint32_t{}, uint32_t{}))>;
     using TileCopy = MxStageTileCopy<
         Catlass::Gemm::Tile::PackedMxTileCopyTla<Arch, A, Row, B, BLayout, SA, SALayout, SB, SBLayout, C, Row, void>,
-        NativeFP4>;
+        NativeFP4, IS_WEIGHT_KSTRIP>;
     // Keep both double-buffered operands at the FP8 byte footprint. FP4
     // processes twice as many K elements per transfer and loads longer scale strips.
     static constexpr uint32_t TILE = 256U;
@@ -97,10 +152,12 @@ public:
     static_assert(!NativeFP4 || Arch::L1_SIZE >= OPERANDS + FP4_SCALES);
     static constexpr uint32_t L1K = NativeFP4 ? 2U * TILE : TILE;
     static constexpr uint32_t L0K = L1K / 2U;
-    static constexpr uint32_t SCALE_STRIPS = NativeFP4 ? (Arch::L1_SIZE - OPERANDS) / FP4_SCALES : 2U;
+    static constexpr uint32_t L1A_STAGES = NativeFP4 ? 2U : 3U;
+    static constexpr uint32_t L1B_STAGES = NativeFP4 ? 2U : 3U;
+    static constexpr uint32_t SCALE_STRIPS = NativeFP4 ? (Arch::L1_SIZE - OPERANDS) / FP4_SCALES : 8U;
 
 private:
-    using Policy = Catlass::Gemm::MmadMx<Arch, !NativeFP4, SCALE_STRIPS, 1, false, 2, 2, 2, 2>;
+    using Policy = Catlass::Gemm::MmadMx<Arch, !NativeFP4, SCALE_STRIPS, 1, false, L1A_STAGES, L1B_STAGES, 2, 2>;
     using L1 = tla::Shape<tla::Int<TILE>, tla::Int<TILE>, tla::Int<L1K>>;
     using L0 = tla::Shape<tla::Int<TILE>, tla::Int<TILE>, tla::Int<L0K>>;
     using Block = Catlass::Gemm::Block::MegaMoeBlockMmadMx<Policy, L1, L0, A, B, C, void, TileCopy>;
@@ -109,14 +166,20 @@ private:
     uint32_t k_ = 0;
     uint32_t n_ = 0;
 
-    template <class Element, class Tensor, class Layout>
+    template <class Element, class Tensor, class Layout, bool ReuseL2Hint = false>
     __aicore__ inline auto GlobalView(const Tensor& src, const Layout& layout)
     {
         AscendC::GlobalTensor<Element> gm;
-        gm.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(src.Data().Get()));
-        const bool bypass =
-            src.Engine().GetCacheMode() == static_cast<uint8_t>(AscendC::Te::CacheMode::CACHE_MODE_DISABLE);
-        gm.SetL2CacheHint(bypass ? AscendC::CacheMode::CACHE_MODE_DISABLE : AscendC::CacheMode::CACHE_MODE_NORMAL);
+        uint64_t addr = reinterpret_cast<uint64_t>(src.Data().Get());
+        if constexpr (ReuseL2Hint && !NativeFP4) {
+            addr = ReusedActivationReadAddress(addr);
+        }
+        gm.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(addr));
+        if constexpr (!ReuseL2Hint || NativeFP4) {
+            const bool bypass =
+                src.Engine().GetCacheMode() == static_cast<uint8_t>(AscendC::Te::CacheMode::CACHE_MODE_DISABLE);
+            gm.SetL2CacheHint(bypass ? AscendC::CacheMode::CACHE_MODE_DISABLE : AscendC::CacheMode::CACHE_MODE_NORMAL);
+        }
         return tla::MakeTensor(gm, layout, Catlass::Arch::PositionGM{});
     }
 
@@ -144,17 +207,26 @@ public:
         k_ = AscendC::Std::get<2>(shape);
     }
 
-    template <class TA, class TB, class TSA, class TSB, class TBias, class TC>
-    __aicore__ inline void operator()(TA& a, TB& b, TSA& sa, TSB& sb, TBias&, TC& c, const BlockShape& shape)
+    template <class TA, class TB, class TSA, class TSB, class TBias, class TC, class InputReady = Catlass::EmptyClass>
+    __aicore__ inline void operator()(TA& a, TB& b, TSA& sa, TSB& sb, TBias&, TC& c, const BlockShape& shape,
+                                      InputReady inputReady = {})
     {
         const uint32_t rows = AscendC::Std::get<0>(shape);
         const uint32_t cols = AscendC::Std::get<1>(shape);
         const uint32_t k = AscendC::Std::get<2>(shape);
         const uint32_t scaleK = ::CeilDiv(k_, 64U) * 2U;
-        auto av = GlobalView<A>(a, tla::MakeLayout<A, Row>(rows, k_));
-        auto bv = GlobalView<B>(b, tla::MakeLayout<B, BLayout>(k_, n_));
-        auto sav = GlobalView<SA>(sa, tla::MakeMxScaleLayout<SA, Row, false>(rows, scaleK));
-        auto sbv = GlobalView<SB>(sb, tla::MakeMxScaleLayout<SB, Col, true>(scaleK, n_));
+        auto av = GlobalView<A, TA, decltype(tla::MakeLayout<A, Row>(rows, k_)), true>(
+            a, tla::MakeLayout<A, Row>(rows, k_));
+        const uint32_t bParentN = IS_WEIGHT_KSTRIP ? 256U : n_;
+        auto bv = GlobalView<B>(b, tla::MakeLayout<B, BLayout>(k_, bParentN));
+        auto sav = GlobalView<SA, TSA, SALayout, true>(sa, tla::MakeMxScaleLayout<SA, Row, false>(rows, scaleK));
+        auto sbv = [&]() __aicore__ {
+            if constexpr (IS_WEIGHT_KSTRIP) {
+                return GlobalView<SB>(sb, tla::MakeMxScaleLayout<SB, Row, true>(scaleK, 256U));
+            } else {
+                return GlobalView<SB>(sb, tla::MakeMxScaleLayout<SB, Col, true>(scaleK, n_));
+            }
+        }();
         auto at = tla::GetTile(av, tla::MakeCoord(0, 0), tla::MakeShape(rows, k));
         auto bt = tla::GetTile(bv, tla::MakeCoord(0, 0), tla::MakeShape(k, cols));
         auto sat = tla::GetTile(sav, tla::MakeCoord(0, 0), tla::MakeShape(rows, scaleK));
@@ -164,11 +236,11 @@ public:
                                        rows * 256U);
             auto cv = tla::MakeTensor(ub, tla::MakeLayout<C, Row>(rows, 256U), Catlass::Arch::PositionUB{});
             auto ct = tla::GetTile(cv, tla::MakeCoord(0, 0), tla::MakeShape(rows, cols));
-            block_(at, bt, ct, Catlass::GemmCoord{rows, cols, k}, sat, sbt);
+            block_(at, bt, ct, Catlass::GemmCoord{rows, cols, k}, sat, sbt, Catlass::EmptyClass{}, inputReady);
         } else {
             auto cv = GlobalView<C>(c, tla::MakeLayout<C, Row>(rows, n_));
             auto ct = tla::GetTile(cv, tla::MakeCoord(0, 0), tla::MakeShape(rows, cols));
-            block_(at, bt, ct, Catlass::GemmCoord{rows, cols, k}, sat, sbt);
+            block_(at, bt, ct, Catlass::GemmCoord{rows, cols, k}, sat, sbt, Catlass::EmptyClass{}, inputReady);
         }
     }
 };

@@ -254,10 +254,11 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::Init(
     params_.probsGmAddr = topkWeights;
     params_.workspaceInfo = WorkspaceInfo(workspaceGM, tilingData);
     params_.peermemInfo = PeermemInfo(g_winRankAddr_[rankId_], tilingData, A_ELEMS_PER_BYTE);
+    params_.tilingData = tilingData;
+    rowCombine_ = Enabled(A4Option::WHOLE_ROWS);
     if constexpr (A4W4) {
         params_.workspaceInfo.sharedExpertInputDataPtr = sharedX;
         params_.workspaceInfo.sharedExpertInputScalePtr = sharedScales;
-        rowCombine_ = (tilingData->a4Schedule & A4W4Policy::WHOLE_ROWS) != 0;
         // Tile Combine uses UB [64,192) KiB. Only the compact row ring
         // releases enough space for the upper half of the GMM1 tile.
         constexpr uint32_t ringBudget = MegaMoeImpl::GmmKernel::FP4_PAIR_UB - WAVE_COMBINE_UB_BASE;
@@ -271,7 +272,6 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::Init(
                                            L1_TILE_N / 4U + L1_TILE_N / (2U * MXFP_SCALE_GROUP_NUM)) <=
                       192U * 1024U);
     }
-    params_.tilingData = tilingData;
     epilogueOp_.Init({.yGmAddr = params_.workspaceInfo.activationQuantDataPtr,
                       .yScaleGmAddr = params_.workspaceInfo.activationQuantScalePtr,
                       .clampLimit = tilingData->clampLimit,
@@ -551,10 +551,8 @@ __aicore__ inline bool MegaMoeMxWave<QuantMode, Preweight>::IsSameExpertTokenPos
 template <int32_t QuantMode, bool Preweight>
 __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::DispatchNextWave(ExpertTokenPosition& dispatchPosition)
 {
-    if constexpr (A4W4) {
-        if (rowSequence_) {
-            DrainCombineRowBuffers(rowSequence_, combineBuffers_.rowBufferCount, combineBuffers_.eventBase);
-        }
+    if (rowCombine_ && rowSequence_) {
+        DrainCombineRowBuffers(rowSequence_, combineBuffers_.rowBufferCount, combineBuffers_.eventBase);
     }
     timer_.StartSpan(OptimizedAscendTimer::AIV_DISPATCH);
     uint32_t groups = 0;
@@ -723,7 +721,7 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessGmm2Wave(
             gmm2ExpertContext, gmm2Cursor.tokenIndexInExpert);
         const bool isWholeExpert = gmm2Cursor.tokenIndexInExpert == 0U && waveEndTokenIndexInExpert == expertRowCount;
         timer_.SetSlice(gmm2Cursor.expertIdx, gmm2Cursor.tokenIndexInExpert, waveRowCount);
-        if (A4W4 && rowCombine_) {
+        if (rowCombine_) {
             // Match the producer set before the down projection rotates startBlockIdx.
             // A core with multiple N tiles sends one FIX completion for the entire slice.
             const bool contributes = GetGmmFirstOwnedTile(blockIdx_, blockNum_, runtimeState.startBlockIdx, false) <
@@ -776,14 +774,12 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessMoeExpertStag
     tokenDispatchScratch_.expertRevNumsGlobalTensor.SetGlobalBuffer(
         reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.expertRevTokenNumsPtr));
     DispatchBuffInit();
-    if constexpr (A4W4) {
-        if (Enabled(A4W4Policy::ASYNC_DOWN)) MegaMoeA4W4Gmm2Completion::Init();
-        if constexpr (g_coreType == AIV) {
-            if (rowCombine_ && GetSubBlockIdx() == 1U) {
-                combineBuffers_ =
-                    InitWaveCombineBuffers<false, Aiv1AsyncEvents::CombineSlots>(commonConfig_, waveCombineScratch_);
-                combineBuffers_.eventBase = Aiv1AsyncEvents::CombineBase;
-            }
+    if (Enabled(A4Option::ASYNC_DOWN)) MegaMoeA4W4Gmm2Completion::Init();
+    if constexpr (g_coreType == AIV) {
+        if (rowCombine_ && GetSubBlockIdx() == 1U) {
+            combineBuffers_ =
+                InitWaveCombineBuffers<false, Aiv1AsyncEvents::CombineSlots>(commonConfig_, waveCombineScratch_);
+            combineBuffers_.eventBase = Aiv1AsyncEvents::CombineBase;
         }
     }
 
@@ -855,11 +851,13 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessMoeExpertStag
 
     timer_.SetWave(OptimizedAscendTimer::NO_WAVE);
     EndSync<false>(vecSetSyncCom, gmm1PingPongIdx_);
-    if constexpr (A4W4 && g_coreType == AIC) {
-        if (vecSetSyncCom == 2) WaitForVector(GmmKernel::FP4_AIV1);
-        if (Enabled(A4W4Policy::ASYNC_DOWN)) MegaMoeA4W4Gmm2Completion::Drain();
+    if constexpr (g_coreType == AIC) {
+        if constexpr (A4W4) {
+            if (vecSetSyncCom == 2) WaitForVector(GmmKernel::FP4_AIV1);
+        }
+        if (Enabled(A4Option::ASYNC_DOWN)) MegaMoeA4W4Gmm2Completion::Drain();
     }
-    if constexpr (A4W4 && g_coreType == AIV) {
+    if constexpr (g_coreType == AIV) {
         if (rowCombine_ && GetSubBlockIdx() == 1U) {
             DrainCombineRowBuffers(rowSequence_, combineBuffers_.rowBufferCount, combineBuffers_.eventBase);
         }
@@ -877,13 +875,15 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessGmmPipeline()
         // The MTE count table uses a world handshake. Complete it before
         // separating AIV0 for shared FP8 and AIV1 for Dispatch.
         exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::CROSS_RANK_SYNC_INPUT);
+        if constexpr (g_coreType == AIV) timer_.Start(OptimizedAscendTimer::AIV_INPUT_CROSS_RANK_SYNC);
         CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
+        if constexpr (g_coreType == AIV) timer_.End(OptimizedAscendTimer::AIV_INPUT_CROSS_RANK_SYNC);
     }
     // AIC and AIV0 own shared FP8. AIV1 can collect counts and feed the first routed tile.
     if (sharedExpertNum_ && (!overlap || g_coreType == AIC || GetSubBlockIdx() == 0U)) {
         exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::SHARED_EXPERT_GMM1);
         ProcessSharedExpertGmm1();
-        if constexpr (A4W4 && g_coreType == AIV) {
+        if constexpr (g_coreType == AIV) {
             if (overlap) {
                 SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID0>();
                 auto* done = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.flagSharedActivationDonePtr);
@@ -893,7 +893,9 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessGmmPipeline()
     }
     if (!overlap) {
         exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::CROSS_RANK_SYNC_INPUT);
+        if constexpr (g_coreType == AIV) timer_.Start(OptimizedAscendTimer::AIV_INPUT_CROSS_RANK_SYNC);
         CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
+        if constexpr (g_coreType == AIV) timer_.End(OptimizedAscendTimer::AIV_INPUT_CROSS_RANK_SYNC);
     }
 
     if constexpr (A4W4) {
@@ -903,26 +905,56 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessGmmPipeline()
             Ops::Base::CeilDiv(commonConfig_.gmm1OutputDim / ACTIVATION_N_HALF, static_cast<uint32_t>(L1_TILE_N));
         startBlockIdx_ = sharedGroups * sharedN * sharedExpertNum_ % blockNum_;
     }
-    if constexpr (A4W4 && g_coreType == AIC) {
-        // Gate/up and down use one MX layout. Keep its events live only across routed work.
-        using Config = GmmKernel::Config<false, QuantOutType, QuantOutType, bfloat16_t, QuantScaleOutType,
-                                         QuantScaleOutType, false, false, GMM1_INTERLEAVED, true>;
-        GmmKernel::BlockMmadContext<typename Config::BlockMmad> routed;
-        routedMmad_ = &routed;
-        ProcessMoeExpertStages();
-        routedMmad_ = nullptr;
+    if constexpr (g_coreType == AIC) {
+        if constexpr (!A4W4) {
+            if (gmmExecutionConfig_.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ) {
+                using NzConfig = GmmKernel::Config<false, QuantOutType, QuantOutType, bfloat16_t,
+                                                   QuantScaleOutType, QuantScaleOutType, true, false,
+                                                   GMM1_INTERLEAVED, true>;
+                GmmKernel::BlockMmadContext<typename NzConfig::BlockMmad> routedNz;
+                routedMmad_ = &routedNz;
+                ProcessMoeExpertStages();
+                routedMmad_ = nullptr;
+            } else if (gmmExecutionConfig_.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_KSTRIP) {
+                using KStripConfig = GmmKernel::Config<false, QuantOutType, QuantOutType, bfloat16_t,
+                                                       QuantScaleOutType, QuantScaleOutType, false, false,
+                                                       GMM1_INTERLEAVED, true, false, true>;
+                GmmKernel::BlockMmadContext<typename KStripConfig::BlockMmad> routedKStrip;
+                routedMmad_ = &routedKStrip;
+                ProcessMoeExpertStages();
+                routedMmad_ = nullptr;
+            } else {
+                using NdConfig = GmmKernel::Config<false, QuantOutType, QuantOutType, bfloat16_t,
+                                                   QuantScaleOutType, QuantScaleOutType, false, false,
+                                                   GMM1_INTERLEAVED, true>;
+                GmmKernel::BlockMmadContext<typename NdConfig::BlockMmad> routed;
+                routedMmad_ = &routed;
+                ProcessMoeExpertStages();
+                routedMmad_ = nullptr;
+            }
+        } else {
+            using NdConfig = GmmKernel::Config<false, QuantOutType, QuantOutType, bfloat16_t,
+                                               QuantScaleOutType, QuantScaleOutType, false, false,
+                                               GMM1_INTERLEAVED, true>;
+            GmmKernel::BlockMmadContext<typename NdConfig::BlockMmad> routed;
+            routedMmad_ = &routed;
+            ProcessMoeExpertStages();
+            routedMmad_ = nullptr;
+        }
     } else {
         ProcessMoeExpertStages();
     }
 
     if constexpr (g_coreType == AIV) {
+        timer_.Start(OptimizedAscendTimer::AIV_EXPORT_SYNC);
         PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
+        timer_.End(OptimizedAscendTimer::AIV_EXPORT_SYNC);
     }
 
     if (sharedExpertNum_ > 0) {
         exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::SHARED_EXPERT_GMM2);
-        if constexpr (A4W4 && g_coreType == AIC) {
+        if constexpr (g_coreType == AIC) {
             if (overlap) {
                 WaitForAllCoreFlags(params_.workspaceInfo.flagSharedActivationDonePtr, blockNum_);
             }
@@ -949,8 +981,10 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::Process()
     QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, Preweight>(
         aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_);
     if constexpr (g_coreType == AIV) timer_.End(OptimizedAscendTimer::AIV_QUANT);
+    if constexpr (g_coreType == AIV) timer_.Start(OptimizedAscendTimer::AIV_ROUTE_MASK);
     GatherAndSendExpertCompactRoutes(aivJob_, commonConfig_, params_, g_winRankAddr_, sendMaskConfig_,
                                      sendMaskScratch_);
+    if constexpr (g_coreType == AIV) timer_.End(OptimizedAscendTimer::AIV_ROUTE_MASK);
     if constexpr (g_coreType == AIV) timer_.Start(OptimizedAscendTimer::AIV_RESET);
     ResetSyncStatus<false>(aivJob_, params_, resetBatchElementCount_, resetTensor_);
     if constexpr (g_coreType == AIV) timer_.End(OptimizedAscendTimer::AIV_RESET);

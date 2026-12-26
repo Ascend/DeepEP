@@ -28,7 +28,8 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out, bool use_optimized,
     c10::optional<double> activation_clamp, c10::optional<torch::Tensor> routed_table,
     c10::optional<torch::Tensor> shared_table, bool shared_is_nz, c10::optional<torch::Tensor> x_fp4,
-    c10::optional<torch::Tensor> x_fp4_sf, c10::optional<torch::Tensor> rms_weight, double rms_eps, bool soft_clamp)
+    c10::optional<torch::Tensor> x_fp4_sf, c10::optional<torch::Tensor> rms_weight, double rms_eps, bool soft_clamp,
+    bool routed_is_nz, bool routed_is_kstrip)
 {
     TORCH_CHECK(!(soft_clamp || rms_weight) || (use_optimized && optimized_tiling_ &&
                 !compute_replay_ && !urma_plan_ && !optimized_tiling_->panelPipeline),
@@ -84,11 +85,16 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     TORCH_CHECK(topk_ids.scalar_type() == torch::kInt32, "topk_ids must be int32");
     TORCH_CHECK(topk_weights.scalar_type() == torch::kFloat32, "topk_weights must be float32");
     const bool is_a8w4 = weight1.scalar_type() == torch::kUInt8;
+    TORCH_CHECK(!routed_is_nz || (!is_a8w4 && !is_a4w4_ && use_optimized),
+                "routed_is_nz is supported only by the optimized A8W8 wave kernel");
+    TORCH_CHECK(!routed_is_kstrip || (!routed_is_nz && !is_a8w4 && !is_a4w4_ && use_optimized && !routed_table.has_value()),
+                "routed_is_kstrip is supported only by the optimized A8W8 wave kernel without NZ or routed_table");
     if (timer.has_value()) {
 #ifndef DEEPEP_MEGAMOE_TIMER
         TORCH_CHECK(false, "Rebuild with DEEPEP_MEGAMOE_TIMER=ON before passing timer");
 #endif
-        TORCH_CHECK(is_a8w4, "MegaMoE timer is supported only by the A8W4 wave kernel");
+        TORCH_CHECK(is_a8w4 || is_a4w4_ || use_optimized,
+                    "MegaMoE timer is supported only by the optimized A8W4/A4W4/A8W8 wave kernels");
         CheckTensor(*timer, 1, "timer");
         TORCH_CHECK(timer->scalar_type() == torch::kInt64, "timer must be int64");
         TORCH_CHECK(timer->numel() == AscendTimer::TOTAL_BUFFER_SIZE, "timer must contain exactly ",
@@ -159,7 +165,10 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     int64_t shared_experts = 0;
     bool shared_weight_fp8 = false;
     if (has_shared) {
-        TORCH_CHECK(is_a8w4, "shared experts currently require A8W4 weights");
+        // W4A8 has shared stages in every wave; A4W4 uses native ND FP8 shared experts.
+        // W8A8 only implements shared experts in the optimized wave, for exactly one expert.
+        TORCH_CHECK(is_a8w4 || is_a4w4_ || (use_optimized && tiling_.sharedExpertNum == 1),
+                    "A8W8 shared experts require the optimized plan with exactly one shared expert");
         CheckTensor(*shared_weight1, 3, "shared_weight1");
         CheckTensor(*shared_weight2, 3, "shared_weight2");
         CheckTensor(*shared_weight_scales1, 4, "shared_weight_scales1");
@@ -218,9 +227,19 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                                        : reinterpret_cast<const uint8_t*>(&tiling_);
     MegaMoeTilingData local_legacy_tiling;
     MegaMoeOptimizedTilingData local_opt_tiling;
-    if (use_optimized && (activation_clamp || routed_table || shared_table || rms_weight)) {
+    if (routed_is_kstrip) {
+        TORCH_CHECK((hidden / 2) % 256 == 0 && h % 256 == 0 && h % 64 == 0 && (hidden / 2) % 64 == 0,
+                    "routed_is_kstrip requires H and intermediate divisible by 256");
+    }
+    if (use_optimized && (activation_clamp || routed_table || shared_table || rms_weight || routed_is_nz ||
+                          routed_is_kstrip)) {
         local_opt_tiling = *optimized_tiling_;
         local_opt_tiling.softClamp = soft_clamp;
+        if (routed_is_kstrip) {
+            local_opt_tiling.groupedMatmulMode = MegaMoeOptimizedImpl::GROUPED_MATMUL_MODE_A8W8_KSTRIP;
+        } else if (routed_is_nz) {
+            local_opt_tiling.groupedMatmulMode = MegaMoeOptimizedImpl::GROUPED_MATMUL_MODE_A8W8_NZ;
+        }
         if (activation_clamp) {
             const float bound = static_cast<float>(*activation_clamp);
             TORCH_CHECK(bound > 0 && (!soft_clamp || std::isfinite(2.0F / bound)), "Unrepresentable activation limit");

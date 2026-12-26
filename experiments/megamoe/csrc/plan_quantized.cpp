@@ -278,8 +278,10 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                 "Plan BS must be in [1, max_tokens], max_tokens <= 65536");
     TORCH_CHECK(intermediate >= 256 && intermediate <= 4096 && intermediate % 128 == 0,
                 "Plan intermediate_hidden must be divisible by 128, in [256,4096]");
-    TORCH_CHECK(shared_experts >= 0 && shared_experts <= 8 && (is_a8w4 || shared_experts == 0),
-                "Plan shared experts require W4A8, with count in [0,8]");
+    // W4A8 plans up to 8 shared experts on MTE and URMA; W8A8 only has the serial shared
+    // stages of the optimized MTE wave, written for exactly one expert.
+    TORCH_CHECK(shared_experts >= 0 && shared_experts <= (is_a8w4 ? 8 : 1),
+                "Plan shared experts require W4A8 with count in [0,8], or W8A8/A4W4 with count in [0,1]");
     TORCH_CHECK(ranks_per_node == 0 || (ranks_per_node > 0 && ranks_per_node <= world && world % ranks_per_node == 0),
                 "Plan ranks_per_node must divide EP");
     const auto optimized_required = OptimizedBufferSize(world, experts, max_tokens, topk, example.size(1),

@@ -49,12 +49,14 @@ struct BlockMmadSelector<true, C> {
 // 汇总 GMM1/GMM2 在不同量化路径下共用的类型、shape 和 layout 配置。
 template <bool IsA8W4, typename ElementA, typename ElementB, typename ElementC, typename ElementMxScaleA,
           typename ElementMxScaleB, bool IsWeightNZ = false, bool IsShared = false, bool IsGmm1Interleaved = false,
-          bool IsWaveFlagGrained = false, bool FuseGateUp = false>
+          bool IsWaveFlagGrained = false, bool FuseGateUp = false, bool IsWeightKStrip = false>
 struct Config {
     static_assert(!FuseGateUp || (IsA8W4 && !IsShared && !IsGmm1Interleaved),
                   "Fused gate/up is restricted to routed local W4A8");
+    static_assert(!(IsWeightNZ && IsWeightKStrip), "IsWeightNZ and IsWeightKStrip are mutually exclusive");
     static constexpr bool IS_SHARED = IsShared;
     static constexpr bool IS_WEIGHT_NZ = IsWeightNZ;
+    static constexpr bool IS_WEIGHT_KSTRIP = IsWeightKStrip;
     static constexpr bool IS_A4W4 = !IsA8W4 && PackedElementTraits<ElementA>::ELEMENTS_PER_BYTE == 2U &&
                                     PackedElementTraits<ElementB>::ELEMENTS_PER_BYTE == 2U;
     using ElementAType = ElementA;
@@ -165,6 +167,15 @@ struct Config {
         config.schedulerN = (IsGmm1Interleaved || config.sharedPolicy.useSmallBatchTiles) ? config.n : config.outputN;
         // Fused routed tasks are logical N128 with physical N256 MMAD/prologue.
         config.tileN = FuseGateUp ? GMM1_FUSED_TILE_N : config.sharedPolicy.gmm1TileN;
+        if constexpr (!IsA8W4 && !IS_A4W4 && IsShared && !IsGmm1Interleaved) {
+            if (config.m <= config.tileM && config.blockNum > 0U) {
+                if (config.outputN % 64U == 0U && config.outputN / 64U >= config.blockNum) {
+                    config.tileN = 64U;
+                } else if (config.outputN % 128U == 0U && config.outputN / 128U >= config.blockNum) {
+                    config.tileN = 128U;
+                }
+            }
+        }
         config.blockMmadTiling.tileN = FuseGateUp ? L1_TILE_N : config.tileN;
         return config;
     }
@@ -180,7 +191,9 @@ struct Config {
         config.schedulerN = config.outputN;
         config.tileM = L1_TILE_M_256;
         FinalizeProblemConfig(config, blockJob, gmm1TileM);
-        config.tileN = config.sharedPolicy.gmm2TileN;
+        config.tileN = IsShared ? SelectSharedGmm2TileN(IsA8W4, IS_A4W4, config.sharedPolicy, config.m, config.tileM,
+                                                        config.outputN, config.blockNum)
+                                : config.sharedPolicy.gmm2TileN;
         config.blockMmadTiling.tileN = config.tileN;
         return config;
     }

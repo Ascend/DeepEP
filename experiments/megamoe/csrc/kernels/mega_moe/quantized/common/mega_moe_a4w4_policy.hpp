@@ -19,7 +19,10 @@ struct MegaMoeA4W4Policy {
 
     __aicore__ static inline bool Enabled(bool isA4W4, unsigned schedule, Option option)
     {
-        return isA4W4 && (schedule & static_cast<unsigned>(option)) != 0U;
+        if (option == SPLIT_ROWS && !isA4W4) {
+            return false;
+        }
+        return (schedule & static_cast<unsigned>(option)) != 0U;
     }
 };
 

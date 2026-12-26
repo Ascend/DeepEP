@@ -132,7 +132,14 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
     // Row combine consumes FIX completions on the second vector lane.
     // The kernel additionally checks the row ring fits before splitting GMM1.
     const bool paired = platform.block_dim == t.aicNum && t.blockAivNum == 2U * t.aicNum;
-    t.a4Schedule = is_a4w4 && paired ? 15U : 0U;
+    const bool is_a8w8 = !is_a8w4 && !is_a4w4;
+    using Layout = optimized::Aiv1ResidentUbLayout;
+    constexpr auto meta_end = (200U << 10) + Layout::CombineMetaRows * Layout::MetaWords * sizeof(int32_t);
+    const bool mx_row_ub_ok =
+        paired && platform.ub >= meta_end && uint64_t(world) * local_experts * sizeof(int32_t) <= (64U << 10);
+    // A8W8 enables ASYNC_DOWN (1) | WHOLE_ROWS (2) | OVERLAP_SHARED (4) = 7 when UB fits;
+    // SPLIT_ROWS (8) remains A4W4-only.
+    t.a4Schedule = is_a4w4 && paired ? 15U : (is_a8w8 && mx_row_ub_ok ? 7U : 0U);
     t.numMaxTokensPerRank = max_tokens;
     t.dispatchBufferConfig = quantized_buffers::DispatchConfig<MegaMoeOptimized::MegaMoeDispatchBufferConfig>(
         t, DispatchCopyBytes(t), platform.ub);
@@ -140,8 +147,6 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
         // Wave reuses Dispatch scratch after draining the previous Combine.
         // Only the count prefix survives below the 64 KiB Combine tile.
         // Its metadata lives at META_INFO_TENSOR_ADDR in mega_moe_gmm2_combine.hpp.
-        using Layout = optimized::Aiv1ResidentUbLayout;
-        constexpr auto meta_end = (200U << 10) + Layout::CombineMetaRows * Layout::MetaWords * sizeof(int32_t);
         TORCH_CHECK(platform.ub >= meta_end && uint64_t(world) * local_experts * sizeof(int32_t) <= (64U << 10),
                     "A4W4 Wave requires 208 KiB UB and a count prefix within 64 KiB");
     } else if (is_a8w4) {

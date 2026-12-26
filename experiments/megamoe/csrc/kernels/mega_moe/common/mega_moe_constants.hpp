@@ -75,6 +75,7 @@ constexpr uint8_t GROUPED_MATMUL_MODE_A8W8_NZ = 2U;
 // a4w4 混合场景：GMM1 走 generic a4w4，GMM2 走 A8W4。
 constexpr uint8_t GROUPED_MATMUL_MODE_A4W4 = 3U;
 constexpr uint8_t GROUPED_MATMUL_MODE_A4W4_NZ = 4U;
+constexpr uint8_t GROUPED_MATMUL_MODE_A8W8_KSTRIP = 5U;
 
 constexpr uint32_t L1_TILE_M_256 = 256U;
 constexpr uint32_t L1_TILE_M_128 = 128U;

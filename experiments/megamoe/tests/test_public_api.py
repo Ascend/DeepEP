@@ -2,6 +2,7 @@
 # Modified by SimpleBright_Man 2026
 
 from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -54,6 +55,50 @@ def test_timer_disabled_and_destroyed_buffer_fail_explicitly(backend):
         api.fp8_fp4_mega_moe(Tensor(np.zeros((17, 1024)), "bfloat16"), *weights(), backend.buffer)
 
 
+def test_fp8xfp8_timer_allocation_and_forward_pass_through(backend):
+    buf = api.SymmBuffer(backend.buffer.group, 4, 17, 2, 1024, 256, num_shared_experts=1, mma_type="fp8xfp8")
+    try:
+        backend.ext.timer_enabled = False
+        assert not buf.timer_enabled
+        with pytest.raises(RuntimeError, match="DEEPEP_MEGAMOE_TIMER"):
+            buf.allocate_timer()
+
+        backend.ext.timer_enabled = True
+        assert buf.timer_enabled
+        timer = buf.allocate_timer()
+        assert timer.dtype == "int64"
+        assert timer.shape == (backend.ext.timer_numel,)
+
+        routed_w = (
+            (Tensor(np.zeros((2, 512, 1024)), "float8_e4m3fn"), Tensor(np.full((2, 512, 16, 2), 127), "float8_e8m0fnu")),
+            (Tensor(np.zeros((2, 1024, 256)), "float8_e4m3fn"), Tensor(np.full((2, 1024, 4, 2), 127), "float8_e8m0fnu")),
+        )
+        shared_w = (
+            (Tensor(np.zeros((1, 512, 1024)), "float8_e4m3fn"), Tensor(np.full((1, 512, 16, 2), 127), "float8_e8m0fnu")),
+            (Tensor(np.zeros((1, 1024, 256)), "float8_e4m3fn"), Tensor(np.full((1, 1024, 4, 2), 127), "float8_e8m0fnu")),
+        )
+        for t, _ in shared_w:
+            t.npu_format = 51
+        buf.topk_idx.data[:] = [0, 1]
+        buf.topk_weights.data[:] = [0.4, 0.6]
+        buf.prepare(17)
+        y = Tensor(np.zeros((17, 1024)), "bfloat16")
+        api.fp8_fp4_mega_moe(
+            y,
+            routed_w[0],
+            routed_w[1],
+            buf,
+            shared_l1_weights=shared_w[0],
+            shared_l2_weights=shared_w[1],
+            timer=timer,
+        )
+        launches = [item[1] for item in backend.events if isinstance(item, tuple) and item[0] == "launch"]
+        assert len(launches) == 1
+        assert timer in launches[0]
+    finally:
+        buf.destroy()
+
+
 def test_ll_weight_invalidation_drops_cached_panels(backend):
     b = backend.buffer
     b._ll_panels = ("sources", "versions", "panels")
@@ -85,6 +130,110 @@ def test_fp8_weights_remain_nd_without_fp4_format_cast(backend):
         assert weight is pair[0]
         np.testing.assert_array_equal(scale.data, pair[1].data)
     assert not any(isinstance(event, tuple) and event[0] == "format_cast" for event in backend.events)
+
+
+def test_fp8xfp8_routed_nz_transform_and_forward_pass_through(backend, monkeypatch):
+    raw_l1 = (Tensor(np.zeros((2, 512, 1024)), "float8_e4m3fn"), Tensor(np.full((2, 512, 16, 2), 127), "float8_e8m0fnu"))
+    raw_l2 = (Tensor(np.zeros((2, 1024, 256)), "float8_e4m3fn"), Tensor(np.full((2, 1024, 4, 2), 127), "float8_e8m0fnu"))
+    routed_w = api.transform_weights_for_mega_moe(raw_l1, raw_l2, layout="a8w8_nz")
+    casts = [event for event in backend.events if isinstance(event, tuple) and event[0] == "format_cast"]
+    assert len(casts) == 2
+    assert casts[0][1] is raw_l1[0] and casts[1][1] is raw_l2[0]
+    assert routed_w[0][0].npu_format == 51 and routed_w[1][0].npu_format == 51
+
+    captured = {}
+    orig_forward = backend.ext.Plan.forward
+
+    def spy_forward(self, *args, **kwargs):
+        captured["kwargs"] = kwargs
+        return orig_forward(self, *args)
+
+    monkeypatch.setattr(backend.ext.Plan, "forward", spy_forward)
+    buf = api.SymmBuffer(backend.buffer.group, 4, 17, 2, 1024, 256, num_shared_experts=0, mma_type="fp8xfp8")
+    try:
+        buf.topk_idx.data[:] = [0, 1]
+        buf.topk_weights.data[:] = [0.4, 0.6]
+        buf.prepare(17)
+        y = Tensor(np.zeros((17, 1024)), "bfloat16")
+        backend.events.clear()
+        api.fp8_fp4_mega_moe(y, routed_w[0], routed_w[1], buf)
+        launches = [item for item in backend.events if isinstance(item, tuple) and item[0] == "launch"]
+        assert len(launches) == 1
+        assert captured["kwargs"].get("routed_is_nz") is True
+    finally:
+        buf.destroy()
+
+
+def test_a8w8_kstrip_transform_and_forward_flag(backend, monkeypatch):
+    w1_raw = np.arange(2 * 512 * 1024, dtype=np.uint32).reshape(2, 512, 1024).astype(np.uint8)
+    w2_raw = np.arange(2 * 1024 * 256, dtype=np.uint32).reshape(2, 1024, 256).astype(np.uint8)
+    s1_raw = np.arange(2 * 512 * 16 * 2, dtype=np.uint32).reshape(2, 512, 16, 2).astype(np.uint8)
+    s2_raw = np.arange(2 * 1024 * 4 * 2, dtype=np.uint32).reshape(2, 1024, 4, 2).astype(np.uint8)
+    raw_l1 = (Tensor(w1_raw, "float8_e4m3fn"), Tensor(s1_raw, "float8_e8m0fnu"))
+    raw_l2 = (Tensor(w2_raw, "float8_e4m3fn"), Tensor(s2_raw, "float8_e8m0fnu"))
+    routed_w = api.transform_weights_for_mega_moe(raw_l1, raw_l2, layout="a8w8_kstrip")
+    assert not any(isinstance(event, tuple) and event[0] == "format_cast" for event in backend.events)
+    assert routed_w[0].kstrip is True and routed_w[1].kstrip is True
+    assert routed_w[0][0].shape == w1_raw.shape and routed_w[1][0].shape == w2_raw.shape
+    expected_w1 = w1_raw.reshape(2, 2, 256, 32, 32).transpose(0, 1, 3, 2, 4).reshape(w1_raw.shape)
+    expected_s1 = s1_raw.reshape(2, 2, 256, 16, 2).transpose(0, 1, 3, 2, 4).reshape(s1_raw.shape)
+    np.testing.assert_array_equal(routed_w[0][0].data, expected_w1)
+    np.testing.assert_array_equal(routed_w[0][1].data, expected_s1)
+
+    captured = {}
+    orig_forward = backend.ext.Plan.forward
+
+    def spy_forward(self, *args, **kwargs):
+        captured["kwargs"] = kwargs
+        return orig_forward(self, *args)
+
+    monkeypatch.setattr(backend.ext.Plan, "forward", spy_forward)
+    buf = api.SymmBuffer(backend.buffer.group, 4, 17, 2, 1024, 256, num_shared_experts=0, mma_type="fp8xfp8")
+    try:
+        buf.topk_idx.data[:] = [0, 1]
+        buf.topk_weights.data[:] = [0.4, 0.6]
+        buf.prepare(17)
+        y = Tensor(np.zeros((17, 1024)), "bfloat16")
+        backend.events.clear()
+        api.fp8_fp4_mega_moe(y, routed_w[0], routed_w[1], buf)
+        launches = [item for item in backend.events if isinstance(item, tuple) and item[0] == "launch"]
+        assert len(launches) == 1
+        assert captured["kwargs"].get("routed_is_kstrip") is True
+        assert not captured["kwargs"].get("routed_is_nz")
+
+        with pytest.raises(ValueError, match="layout='a8w8_kstrip'"):
+            api.fp8_fp4_mega_moe(y, routed_w[0], raw_l2, buf)
+
+        from deep_ep_experimental.megamoe import backend as backend_mod
+        from deep_ep_experimental.megamoe import weights as weights_mod
+
+        monkeypatch.setattr(backend_mod, "select_call_backend", lambda *a, **k: "urma")
+        with pytest.raises(ValueError, match="not supported by URMA"):
+            api.fp8_fp4_mega_moe(y, routed_w[0], routed_w[1], buf)
+
+        monkeypatch.setattr(backend_mod, "select_call_backend", lambda *a, **k: "mte")
+
+        class _FakeHandle:
+            def __init__(self, owner, index, kstrip=True):
+                self.owner, self.index, self.kstrip = owner, index, kstrip
+
+        fake_table = Tensor(np.zeros((4, 2)), "int64")
+        fake_owner = SimpleNamespace(
+            shared=False,
+            count=2,
+            tiled=False,
+            storage_bases=(),
+            select_for_call=lambda mode: (
+                (Tensor(np.zeros((1, 512, 1024)), "float8_e4m3fn"), Tensor(np.full((1, 512, 16, 2), 127), "float8_e8m0fnu")),
+                (Tensor(np.zeros((1, 1024, 256)), "float8_e4m3fn"), Tensor(np.full((1, 1024, 4, 2), 127), "float8_e8m0fnu")),
+                fake_table,
+            ),
+        )
+        monkeypatch.setattr(weights_mod, "WeightHandle", _FakeHandle)
+        with pytest.raises(ValueError, match="routed_table"):
+            api.fp8_fp4_mega_moe(y, _FakeHandle(fake_owner, 0), _FakeHandle(fake_owner, 1), buf)
+    finally:
+        buf.destroy()
 
 
 @pytest.mark.parametrize("table", [None, "routed", "shared"])
