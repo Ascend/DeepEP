@@ -1,5 +1,28 @@
 """Convert the native Wave weight handles once per LL layer and version."""
 
+from weakref import ref
+
+
+class _LayerPanels(dict):
+    """Index by tensor identity within one buffer's work stream.
+
+    Both tagged pairs and continuous PreparedWeights expose these tensors.
+    Tensor equality is elementwise, so use ids for lookup and weak references
+    for lifetime. Neither a model nor an unloaded layer is owned by the cache.
+    """
+
+    def store(self, key, inputs, versions, panels):
+        cache_ref = ref(self)
+
+        def discard(source):
+            cache = cache_ref()
+            if cache is not None:
+                entry = cache.get(key)
+                if entry is not None and any(r is source for r in entry[0]):
+                    del cache[key]
+
+        self[key] = tuple(ref(x, discard) for x in inputs), versions, panels
+
 
 def _pair_fp4_vectors_(nz):
     """Pair two consecutive 256-lane vectors in each 256-byte NZ packet."""
@@ -26,10 +49,12 @@ def streams(owner, routed, shared, packed, capturing):
     has_shared = bool(owner.num_shared_experts)
     inputs = (*routed, *shared) if has_shared else routed
     versions = tuple(None if x.is_inference() else x._version for x in inputs)
-    cached = getattr(owner, "_ll_panels", None)
+    cache = getattr(owner, "_ll_panels", None)
+    key = (packed, *map(id, inputs))
+    cached = cache.get(key) if cache is not None else None
     if cached is not None:
         sources, revision, result = cached
-        if versions == revision and all(x is y for x, y in zip(inputs, sources)):
+        if versions == revision and all(x is source() for x, source in zip(inputs, sources)):
             return result
     if capturing:
         raise RuntimeError("Warm up these LL weights with the same buffer before capture")
@@ -88,5 +113,7 @@ def streams(owner, routed, shared, packed, capturing):
         return u, v, su, sv
 
     result = (layer(routed, False), layer(shared, True) if has_shared else shared)
-    owner._ll_panels = inputs, versions, result
+    if cache is None:
+        owner._ll_panels = cache = _LayerPanels()
+    cache.store(key, inputs, versions, result)
     return result

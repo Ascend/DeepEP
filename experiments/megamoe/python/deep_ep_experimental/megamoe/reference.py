@@ -153,6 +153,7 @@ def expert_forward(
     soft_clamp=False,
     shared=False,
     panel=False,
+    urma=False,
 ):
     """Evaluate a projection from dequantized input and planar weights.
 
@@ -182,7 +183,9 @@ def expert_forward(
         value *= weight
     # LL uses upward-rounded FP8 scales even for post-GMM2 weighting
     # and the unweighted shared projection. Ordinary A8W4 uses MaxExp.
-    if panel or route_weight_before_quant or routed_mode == "a4w4":
+    # URMA rounds SwiGLU (including pre-weighting when requested)
+    # to BF16 before computing each 32-value group's maximum exponent.
+    if panel or (route_weight_before_quant and not urma) or routed_mode == "a4w4":
         packed = routed_mode == "a4w4" and not shared
         pair = quantize_deepgemm(value, fp4=packed)
         activation = unpack_weight(pair) if packed else dequantize_input(*pair)

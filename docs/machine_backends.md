@@ -113,7 +113,7 @@ DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛
 自动探测，但不修改 SHMEM 自身的拓扑初始化；依赖的驱动/SDK 仍须支持该环境。
 传入 EP ProcessGroup/MPI communicator 时，构造阶段先核对全组的后端选择和探测错误，
 再进入 SHMEM 初始化。保留 Mesh+Clos 的显式 rank/world_size/MPI 启动方式；没有 EP group 时
-不增加框架进程组，调用方须保证全体 rank 选择一致。
+DeepEP 不会额外创建进程组，调用方须保证全体 rank 选择一致。
 
 后端只在构造时选择一次。全 Clos 按实际 EP group 的 rank 数工作，保留单服务器
 16 卡，不加入 `rank // 8` 的分组假设。rank ID 和物理 device ID 不是同一个编号。
@@ -337,93 +337,17 @@ hidden、负零/NaN 位模式，以及 fresh/cached permute 跨核数复用映�
 
 ## 生命周期
 
-同一进程不能并存 Mesh+Clos 和 Direct SHMEM 会话。初始化/销毁使用共享锁，native 端检查
-SDK 初始化状态，禁止覆盖另一后端的 QP/heap 配置。必须在整个 EP group 中按相同顺序
-完成操作、`destroy()` 后再重建。handle 不能跨 Buffer 或后端复用；公共 EventHandle
-可作为 Clos 的 previous_event/epilogue 依赖，等待语义和原有 stream 顺序保留。
+同一进程不能并存 Mesh+Clos 和 Direct SHMEM 会话。初始化和销毁共用一把锁，原生层检查 SDK
+状态，防止覆盖另一后端的 QP 和 heap 配置。业务使用 `deep_ep.Buffer` 或 `deep_ep.ElasticBuffer`。
+`benchmarks/clos/` 的带宽入口固定选择 Global Clos，后端测试也可直接导入 `deep_ep.backends.direct`。
 
-业务代码通过 `deep_ep.Buffer` / `deep_ep.ElasticBuffer` 选择后端。
-`benchmarks/clos/` 保留现有命令路径，其带宽入口通过 `deep_ep.backends.global_clos`
-使用固定的 Global Clos 后端，不经过公开入口的
-自动机型选择；`check_machine.py` 的检查结果不会改变这些脚本的后端。
-后端专用测试也可直接导入 `deep_ep.backends.direct`。
-导入、CPU 契约检查、编译成功都不等于 NPU 精度或性能验证通过。
+健康 EP 组按相同顺序完成通信和集合销毁。计划内重建使用 `new_buf = buf.reinitialize()`，
+原对象销毁后按原参数创建新对象。调用前须等待所有 Host 和设备任务结束，并停止使用旧工作区。
+**通信中断或成员失联后，禁止用旧组的 barrier、`destroy()` 或 `reinitialize()` 探测可用性。**
+旧同步轮次可能已不一致，再次同步可能超时。
 
-### 中断 notify 主机等待、单边释放与重建
+### 快速恢复
 
-Direct 后端（Global Clos 的 V1/V2）提供以下故障恢复接口。
-
-- `abort_host_wait()` 可由另一个 Python 线程调用，仅设置当前 Buffer 的原子取消标志，
-  不获取通信操作锁，不执行设备同步。正在轮询映射内存的 notify 计数等待抛出
-  `deep_ep.NotifyWaitAborted`；没有取消时仍按原超时规则退出。
-- 可中断的是 UDMA fresh dispatch 的 mapped host-count 路径，包括融合 notify。
-  cached/fixed-capacity 路径没有这段计数等待；MTE、禁用 host polling 或映射失败后的
-  阻塞 `.cpu()` 回读、SDK/设备同步不在可中断范围。取消不会停止 kernel 或撤销 WQE。
-- 取消标志持续有效，后续 `dispatch()` 和 `combine()` 会抛出 `deep_ep.NotifyWaitAborted`。
-  `barrier()` 仍可用于设备任务能够正常结束时的集合收尾。调用方须停止提交，
-  等待正在执行的 Python 调用退出，并确认设备任务能够正常结束后再进行集合销毁。
-  **host 取消返回不代表设备已停止；如果某些 rank 未提交后续通信，不能直接假设
-  正常销毁会成功。** 设备停止与单边释放的前提见下文。
-- `reinitialize()` 在同一组所有 rank 上以相同顺序调用，使用原构造参数先销毁旧对象的
-  native 资源，再返回新的同后端 Buffer。必须接收返回值；旧对象保持 destroyed，
-  旧 handle、图捕获及 SHMEM-backed Tensor 不能用于新对象。新 UID 使用原初始化流程生成，
-  显式 endpoint 配置也保持原值；构造时依赖的环境配置应保持不变。
-- `reinitialize()` 不要求 `explicitly_destroy=True`，但保留正常销毁的同步和全员参与要求。
-  正常 dispatch/combine 不获取新增的生命周期锁；上层必须先停止提交并 join 所有 host 调用，
-  库不自动检测它们是否仍在执行。生命周期锁只防止销毁／重建互相并发。
-  销毁失败不会开始新建；新建失败时旧对象保持已销毁。
-  不支持成员替换、切换 EP group 或重置失效的设备运行时。
-
-**设备强制停止后的限制：** `abort_host_wait()` 只中断 CPU 轮询，与上层的设备停止、
-kernel 强制终止或设备 reset 不同。如果设备 kernel 在 SHMEM 同步过程中被停止，
-各 rank 的 barrier 轮次和信号槽可能只完成部分更新。旧实例上的下一次设备 barrier
-不具备修复这些状态的能力，可能继续等待或超时；不能把“再做一次全卡同步”作为恢复保证。
-
-设备同步返回错误不等于通信已安全结束；即使本地任务已停止，也不能据此证明远端访问已结束。
-SHMEM finalize 内部的 Host control barrier 只协调清理进度，不修复设备侧同步状态。
-当旧 EP 有成员失联时，使用默认固定地址 SDK 的存活进程可调用 `buffer.abort_local()`。
-故障恢复框架须先停止旧任务提交、join 所有旧 Host 调用，并在旧 SHMEM 域之外确认
-本地 kernel 已停止且所有对端（含在途 DMA）都不能再访问此实例。调用线程应切回创建
-Buffer 的 ACL 设备上下文，退出图捕获，并停用旧 handle、图及 SHMEM 内存视图。
-已完成的 Direct dispatch 输出由 Tensor 独立持有，本地释放后仍可读取。
-
-`abort_local()` 选择本进程内该 Buffer 的 instance ID，调用 SHMEM 单边释放。
-它跳过旧域的 Buffer barrier 和集合式内存释放；成功后再次调用可直接返回。
-同进程内其他 Buffer 各自持有独立的 SHMEM 实例。SHMEM abort 返回错误后，DeepEP
-保留实例编号和外部大页内存，阻止集合式销毁和重建。排除本地故障后可在原对象上重试
-`abort_local()`。若 SDK 已成功释放，仅重试剩余的本地内存清理。若 SDK 已移除实例
-且仍报告失败，保留错误并由框架重启该进程。动态 metadata 旧 SDK
-缺少单边释放接口，调用会在销毁前报错。
-
-新一轮由框架建立可用的 process group，所有新成员共同调用 Buffer 构造函数，
-获得新的堆、链路和 handle。`reinitialize()` 用于旧成员均健康的集合式重建。
-若进程中还保留其他旧域实例，构造仍会校验组身份和各 rank 的可用实例编号。不要
-通过忽略这些校验将替换进程接入旧域。
-
-可在四卡环境运行多实例回归，依次释放两组 rank，并校验存活 Buffer 的 dispatch 和 combine：
-
-```bash
-python tests/clos/source/test_multi_buffer.py --api v2 --ep-size 4 --cycles 1 --abort-local
-```
-
-```python
-from deep_ep import NotifyWaitAborted
-
-# 通信线程：捕获主动取消，与原有超时异常分别处理。
-try:
-    result = buffer.dispatch(x, topk_idx=topk_idx, num_experts=256)
-except NotifyWaitAborted:
-    pass  # 通知上层停止流程；此处不代表设备工作已完成。
-
-# 停止线程：只中断当前 Buffer 的 host 计数等待。
-buffer.abort_host_wait()
-
-# 独立的正常重建流程：所有 rank 都可用，上层已停止提交并 join 所有 host 调用，
-# 已确认既有设备工作正常完成，且没有强制停止 kernel/reset 设备。
-# 不要将这行无条件放到上面的异常处理里。
-buffer = buffer.reinitialize()
-```
-
-远端验证需配套重编 Host 扩展和 kernel，以匹配 permute/unpermute 的导出符号。先验证正常
-fresh/cached/combine 与多轮重建，再验证另一线程的取消响应和新旧 handle 隔离；
-取消后不得直接宣称故障域可以正常销毁。
+Global Clos V1 和 V2 均支持 `abort_host_wait()` 取消 Notify 等待和 `abort_local()` 单边释放实例。
+构造时开启 `enable_fast_recovery=True`（默认关闭）后，同成员恢复可用 `resume()` 自动复用或重建通信域。
+接入步骤与安全前提见[快速恢复指南](fast_recovery.md)。

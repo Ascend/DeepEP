@@ -13,6 +13,11 @@ URMA_MAX_BS: int = 16384
 URMA_EP8_MIN_BS: int = 2048
 
 
+def default_preweight(mma_type: str, capacity: int) -> bool:
+    """Ordinary W4 placement. MixedLL and model presets specify their own defaults."""
+    return mma_type in ("fp8xfp4", "fp4xfp4") and capacity <= 1024
+
+
 def get_backend_override() -> str | None:
     raw = os.environ.get("DEEPEP_MEGAMOE_BACKEND", "").strip().lower()
     if raw in ("", "auto"):
@@ -100,7 +105,7 @@ def mte_config_supported(
     if not (256 <= intermediate <= 4096 and intermediate % 128 == 0):
         return False
     if mma_type == "fp4xfp4":
-        return hidden % 256 == 0 and max_tokens <= 1024 and topk <= num_experts and num_shared_experts in (0, 1)
+        return hidden % 256 == 0 and topk <= num_experts and num_shared_experts in (0, 1)
     if not (0 <= num_shared_experts <= 8) or (num_shared_experts > 0 and mma_type != "fp8xfp4"):
         return False
     return True

@@ -53,10 +53,10 @@ void CheckLlPlan(int64_t world, int64_t experts, int64_t tokens, int64_t topk, i
 
 void CheckA4MteWindow(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden)
 {
-    TORCH_CHECK(world >= 2 && world <= 128 && experts >= 1 && experts <= 128 && tokens >= 1 && tokens <= 1024 &&
+    TORCH_CHECK(world >= 2 && world <= 128 && experts >= 1 && experts <= 128 && tokens >= 1 && tokens <= 65536 &&
                     topk >= 1 && topk <= 32 && topk <= world * experts && hidden >= 1024 && hidden <= 8192 &&
                     hidden % 256 == 0,
-                "A4W4 MTE requires EP=2..128, 1..128 local experts, capacity 1..1024, "
+                "A4W4 MTE requires EP=2..128, 1..128 local experts, capacity 1..65536, "
                 "top-k 1..min(32,E) and H=1024..8192 aligned to 256");
 }
 

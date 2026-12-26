@@ -28,7 +28,8 @@ public:
                   int64_t udma_combine_peer_order = 0, int64_t udma_ranks_per_group = 0,
                   int64_t udma_peers_per_group_per_worker = 0, int64_t udma_workers_per_peer = 1,
                   int64_t udma_qps_per_worker = 1, bool auto_resources = false, std::string auto_qp_plans = {},
-                  bool combine_notify = false, bool fused_layout_notify = false, int64_t shmem_init_timeout_secs = 600);
+                  bool combine_notify = false, bool fused_layout_notify = false, int64_t shmem_init_timeout_secs = 600,
+                  bool defer_for_rebuild = false);
 
     ~BufferRuntime() noexcept;
 
@@ -42,6 +43,11 @@ public:
     void Destroy();
     void AbortInitialization();
     void AbortHostWait();
+    void EnableFastRecovery(int64_t generation);
+    void RebuildStep(std::string stage, std::vector<int64_t> unique_id);
+    void Freeze();
+    std::vector<int64_t> PrepareResume(int64_t generation);
+    void CommitResume();
     void AbortLocal();
     bool LocalAbortStarted() const;
     std::vector<std::string> MteMappingErrors() const;
@@ -172,6 +178,7 @@ public:
 
 private:
     void AllocateCommMeta();
+    void AllocateOutputControl();
     void AllocateWorkspace();
     void FreeResources();
     void ReleaseResources(bool synchronize);

@@ -712,9 +712,10 @@ def test_generated_device_checks_cover_dispatch_tiling_and_reject_abi_mismatch(h
             continue
         assert f"sizeof(ascend_deepep::{name})" in generated
         assert f"alignof(ascend_deepep::{name})" in generated
-        expected.update((name, field) for field in re.findall(r"uint(?:32|64)_t\s+(\w+)", body))
+        expected.update((name, field) for field in re.findall(r"(?:uint(?:32|64)_t|RecoveryTicket)\s+(\w+)", body))
     actual = set(re.findall(r"__builtin_offsetof\(ascend_deepep::(\w+), (\w+)\)", generated))
-    assert expected and actual == expected
+    assert ("DispatchTilingData", "recovery") in expected
+    assert actual == expected
     source = directory / "device-abi.cpp"
     source.write_text(generated + "\nint main() {}\n")
     command = [*flags, "-I" + str(DIRECT), "-c", str(source), "-o", str(directory / "device-abi.o")]

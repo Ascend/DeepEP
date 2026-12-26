@@ -17,6 +17,7 @@
 #include "common/mega_moe_types.hpp"
 #include "common/ascend_timer_v2_device.hpp"
 #include "common/aiv1_async_events.hpp"
+#include "common/mega_moe_aiv1_ub_layout.hpp"
 #include "common/mega_moe_workspace.hpp"
 #include "common/mega_moe_utils.hpp"
 #include "common/mega_moe_exception_dump_policy.hpp"
@@ -260,6 +261,7 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::Init(
         // Tile Combine uses UB [64,192) KiB. Only the compact row ring
         // releases enough space for the upper half of the GMM1 tile.
         constexpr uint32_t ringBudget = MegaMoeImpl::GmmKernel::FP4_PAIR_UB - WAVE_COMBINE_UB_BASE;
+        static_assert(Aiv1ResidentUbLayout::A4DispatchLimit == MegaMoeImpl::GmmKernel::FP4_PAIR_UB);
         const uint32_t stride =
             Ops::Base::CeilAlign(static_cast<uint32_t>(k_ * sizeof(bfloat16_t)), static_cast<uint32_t>(ALIGN_32));
         splitRows_ = rowCombine_ && (tilingData->a4Schedule & A4W4Policy::SPLIT_ROWS) &&

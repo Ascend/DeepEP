@@ -42,6 +42,19 @@ def test_local_plan_rejects_pre_quant_routing(native):
         )
 
 
+@pytest.mark.parametrize("pre", [False, True])
+def test_a4_mte_window_has_independent_batch_and_byte_limits(native, pre):
+    options = dict(is_a4w4=True, route_weight_before_quant=pre)
+    for capacity in (1025, 4096, 65536):
+        assert 0 < native.buffer_size(2, 8, capacity, 1, 1024, True, **options) <= 1 << 30
+    with pytest.raises(RuntimeError, match="LL requires"):
+        native.buffer_size(2, 8, 1025, 1, 1024, True, native_ll=True, **options)
+    with pytest.raises(RuntimeError, match="A4W4 MTE"):
+        native.buffer_size(2, 8, 65537, 1, 1024, True, **options)
+    with pytest.raises(RuntimeError, match="symmetric heap capacity"):
+        native.buffer_size(8, 48, 65536, 6, 5120, True, **options)
+
+
 def test_buffer_size_falls_back_to_legacy_within_capacity_limit(native):
     assert native.buffer_size(8, 48, 15716, 6, 5120) == 1 << 30
     assert native.buffer_size(8, 48, 15720, 6, 5120) == 1 << 30

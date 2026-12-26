@@ -21,6 +21,20 @@ from deep_ep_experimental.megamoe.reference import (
 )
 
 
+def test_native_timer_counters_precede_trace():
+    from deep_ep_experimental.megamoe.urma_trace import _split_timer
+
+    counters = 3 * 8 * 16
+    buffer = np.zeros(counters + 3 * (16 + 65536 * 16), dtype=np.int64)
+    buffer[:2] = [12000, 30000]
+    buffer[counters : counters + 2] = [1, 65536]
+    trace, coarse = _split_timer(buffer)
+    assert coarse.size == counters and tuple(coarse[:2]) == (12000, 30000)
+    assert tuple(trace[:2]) == (1, 65536)
+    with pytest.raises(ValueError, match="Invalid combined"):
+        _split_timer(buffer[:-1])
+
+
 def _mock_ext():
     def urma_shape_supported(world, experts, max_tokens, topk, hidden, intermediate, is_a8w4, shared):
         if not is_a8w4 or world not in (4, 8, 16) or shared > 1 or topk > 8 or max_tokens > 16384:

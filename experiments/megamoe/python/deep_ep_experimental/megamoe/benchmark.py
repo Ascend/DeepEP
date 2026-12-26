@@ -117,6 +117,7 @@ def accuracy(
         check_tokens,
         capacity=capacity,
         panel=buffer.last_launched_ll if buffer is not None else None,
+        urma=buffer is not None and buffer.last_launched_backend == "urma",
     )
     expected, expected_local, selected = load(golden_dir, spec, rank)
     actual = output.float().cpu().numpy()[selected]
@@ -480,17 +481,28 @@ def run(args, config, group):
                     flush=True,
                 )
         # Keep collective layout selection and panel preparation outside profiling.
-        for _ in range(max(config["warmup"], int(buffer.uses_ll))):
+        for _ in range(max(config["warmup"], 1)):
             call()
         torch.npu.synchronize()
-        ll_ranks = group.all_gather(bool(buffer.last_launched_ll), f"LL path BS={bs}")
+        paths = group.all_gather(
+            (bool(buffer.last_launched_ll), buffer.last_launched_backend), f"execution path BS={bs}"
+        )
+        ll_ranks = [path[0] for path in paths]
         if getattr(args, "require_ll", False) and not all(ll_ranks):
             raise RuntimeError(f"BS={bs}: --require-ll requested, but ranks reported LL flags {ll_ranks}")
-        # Only the warmup knows whether post-weighted A8W4 used LL.
-        if len(set(ll_ranks)) != 1:
+        # Resolve the intermediate scale only after the actual backend is known.
+        if any(path != paths[0] for path in paths):
             raise RuntimeError("Ranks disagree on the executed communication path")
         actual = contract(
-            config, world, bs, args.input, args.routing, args.check_tokens, capacity=capacity, panel=ll_ranks[0]
+            config,
+            world,
+            bs,
+            args.input,
+            args.routing,
+            args.check_tokens,
+            capacity=capacity,
+            panel=ll_ranks[0],
+            urma=paths[0][1] == "urma",
         )
         if args.mode == "accuracy":
             from .golden import load
@@ -504,6 +516,7 @@ def run(args, config, group):
         # The collective warmup may have selected a fallback plan.
         resources = dict(
             numerical_contract=actual["numerical_contract"],
+            backend=buffer.last_launched_backend,
             workspace_bytes=buffer.workspace_bytes,
             symmetric_buffer_bytes=buffer.symmetric_buffer_bytes,
             uses_ll=buffer.uses_ll,
@@ -614,23 +627,28 @@ def run(args, config, group):
                 (case / "timer_accuracy.json").write_text(json.dumps(comparisons, indent=2), encoding="utf-8")
                 if any(not item["finite"] or item["relative_rmse"] > args.relative_rmse for item in comparisons):
                     raise AssertionError(f"BS={bs}: timer-on/off output mismatch")
-            timer_dir = args.output_dir / f"bs_{bs}" / "timer"
-            breakdown = None
-            if timer is not None:
-                from .timer.w4a8.breakdown import compact_events, rank_breakdown
+            if buffer.last_launched_backend == "urma":
+                from .urma_trace import export_diagnostics
 
-                timer_dir.mkdir(parents=True, exist_ok=True)
-                raw_timer = timer.cpu().numpy().astype("<i8", copy=False).reshape(-1)
-                raw_timer.tofile(timer_dir / f"rank_{rank}_npu_time.bin")
-                breakdown = rank_breakdown(compact_events(raw_timer, rank), rank)
-                del raw_timer
-                print(f"[TIMER] rank={rank} BS={bs} raw saved; offline parse required", flush=True)
-            records = group.all_gather(breakdown, f"timer breakdown BS={bs}")
-            if rank == 0:
-                from .timer.w4a8.breakdown import write_breakdown
+                export_diagnostics(group, timer, case, timer_ranks=timer_ranks)
+            else:
+                timer_dir = args.output_dir / f"bs_{bs}" / "timer"
+                breakdown = None
+                if timer is not None:
+                    from .timer.w4a8.breakdown import compact_events, rank_breakdown
 
-                timer_dir.mkdir(parents=True, exist_ok=True)
-                write_breakdown([r for r in records if r is not None], timer_dir, f"BS={bs}")
+                    timer_dir.mkdir(parents=True, exist_ok=True)
+                    raw_timer = timer.cpu().numpy().astype("<i8", copy=False).reshape(-1)
+                    raw_timer.tofile(timer_dir / f"rank_{rank}_npu_time.bin")
+                    breakdown = rank_breakdown(compact_events(raw_timer, rank), rank)
+                    del raw_timer
+                    print(f"[TIMER] rank={rank} BS={bs} raw saved; offline parse required", flush=True)
+                records = group.all_gather(breakdown, f"timer breakdown BS={bs}")
+                if rank == 0:
+                    from .timer.w4a8.breakdown import write_breakdown
+
+                    timer_dir.mkdir(parents=True, exist_ok=True)
+                    write_breakdown([r for r in records if r is not None], timer_dir, f"BS={bs}")
             del timer
         del prefix
         group.barrier(f"case complete BS={bs}")
