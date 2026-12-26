@@ -120,7 +120,8 @@ static auto get_symm_buffer_size_for_mega_moe(
     uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
     uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
     const std::string& activation, uint32_t num_shared_experts = 0) {
-    DJ_HOST_ASSERT((mma_type == "fp8xfp4" or mma_type == "fp4xfp4") and activation == "swiglu");
+    DJ_HOST_ASSERT(mma_type == "fp8xfp4" or mma_type == "fp4xfp4");
+    DJ_HOST_ASSERT(activation == "swiglu" or (mma_type == "fp4xfp4" and activation == "swiglu_oai"));
     const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_shared_experts, mma_type == "fp4xfp4");
     auto slice_input_buffers = [config = workspace.config](SymmBuffer& handle) {
@@ -208,7 +209,8 @@ static void fp8_fp4_mega_moe(
     // Config checks
     const auto [rm, rn, rk] = recipe;
     DJ_HOST_ASSERT(rm == 1 and rn == 1 and rk == 32);
-    DJ_HOST_ASSERT(activation == "swiglu" and fast_math);
+    const bool swiglu_oai = native_a4 and activation == "swiglu_oai";
+    DJ_HOST_ASSERT((activation == "swiglu" or swiglu_oai) and fast_math);
     DJ_HOST_ASSERT(num_max_tokens_per_rank > 0 and num_experts > 0 and num_topk > 0);
     DJ_HOST_ASSERT(hidden > 0 and intermediate_hidden > 0 and num_shared_experts >= 0);
     const auto num_ranks = static_cast<uint32_t>(sym_buffer_ptrs.size());
@@ -278,7 +280,8 @@ static void fp8_fp4_mega_moe(
                                   hidden / layout::BLOCK_N, workspace.config.shared_intermediate_hidden);
     }
     // NOTES: All weights/SFs must be on the current device, like y and sym_buffer
-    const auto activation_clamp = activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
+    const auto activation_clamp = activation_clamp_opt.value_or(swiglu_oai ? 7.0f : std::numeric_limits<float>::infinity());
+    DJ_HOST_ASSERT(not swiglu_oai or activation_clamp == 7.0f);
     DJ_HOST_ASSERT(activation_clamp >= 0);
     launch_mega_moe({
         .workspace = workspace,
@@ -288,6 +291,7 @@ static void fp8_fp4_mega_moe(
             cumulative_local_expert_recv_stats->data_ptr<int32_t>() : nullptr,
         .weights = {l1, l2, shared_l1, shared_l2},
         .num_tokens = num_tokens,
+        .swiglu_oai = swiglu_oai,
         .activation_clamp = static_cast<float>(c10::BFloat16(activation_clamp)),
         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
         .rms_eps = rms_eps.value_or(0.0f),

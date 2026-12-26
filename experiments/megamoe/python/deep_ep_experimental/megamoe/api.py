@@ -999,8 +999,8 @@ def transform_weights_for_mega_moe(
     import torch
     import torch_npu
 
-    if activation != "swiglu":
-        raise NotImplementedError("Only SwiGLU is supported")
+    if activation != "swiglu" and not (mma_type == "fp4xfp4" and activation == "swiglu_oai"):
+        raise NotImplementedError("swiglu_oai requires packed W4A4")
     if mma_type == "fp4xfp4":
         from .native_a4 import transform
         return transform(l1_weights, l2_weights)
@@ -1571,8 +1571,8 @@ def fp4_fp4_mega_moe(
     if not isinstance(sym_buffer, SymmBuffer) or sym_buffer.mma_type != "fp4xfp4":
         raise TypeError("fp4_fp4_mega_moe requires a fp4xfp4 SymmBuffer")
     fp8_fp4_mega_moe(y, l1_weights, l2_weights, sym_buffer, shared_l1_weights, shared_l2_weights,
-                     cumulative_local_expert_recv_stats, activation_clamp=activation_clamp,
-                     y_fp4=sym_buffer.x_A4 if x is None else x)
+                     cumulative_local_expert_recv_stats, activation=sym_buffer.activation,
+                     activation_clamp=activation_clamp, y_fp4=sym_buffer.x_A4 if x is None else x)
 
 
 def fp8_fp4_mega_moe(
@@ -1598,12 +1598,12 @@ def fp8_fp4_mega_moe(
     Positional parameters follow DeepGEMM. Ascend-only keyword extensions:
     x is optional BF16 [BS,H] (quantized internally, NOT BF16 GEMM);
     timer is a fresh buffer.allocate_timer() for a separate diagnostic call.
-    Packed A4 uses y_fp4 plus the buffer's x_A4_sf. Its route weights are
-    applied before the intermediate FP4 quantization. See README for A8.
+    Packed A4 uses y_fp4 plus the buffer's x_A4_sf. Standard SwiGLU weights
+    before FP4 quantization. MiniMax swiglu_oai weights at Combine.
     """
     if isinstance(sym_buffer, SymmBuffer) and sym_buffer.mma_type == "fp4xfp4":
-        if x is not None or recipe != (1, 1, 32) or activation != "swiglu" or not fast_math:
-            raise ValueError("Native A4 requires packed y_fp4, SwiGLU, fast math and groups of 32")
+        if x is not None or recipe != (1, 1, 32) or activation != sym_buffer.activation or not fast_math:
+            raise ValueError("Native A4 requires packed y_fp4, matching activation, fast math and groups of 32")
         return sym_buffer.launch(y, l1_weights, l2_weights, shared_l1_weights, shared_l2_weights,
                                  cumulative_local_expert_recv_stats, y_fp4=y_fp4,
                                  activation_clamp=activation_clamp, low_latency=low_latency, timer=timer)

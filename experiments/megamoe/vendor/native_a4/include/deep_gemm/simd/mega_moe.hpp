@@ -7,6 +7,12 @@
 
 namespace deep_gemm::mega_moe {
 
+#if DEEP_GEMM_SWIGLU_OAI
+inline constexpr bool kSwigluOai = true;
+#else
+inline constexpr bool kSwigluOai = false;
+#endif
+
 // Expand FP4 to FP8 divided by 64, preserving element order; weight SFs compensate with +6
 template <uint32_t kNumElements, uint32_t kNZVectorStride = 1>
 __simd_vf__ inline void vf_cast_fp4_to_fp8_scaled(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
@@ -109,7 +115,7 @@ __simd_callee__ __attribute__((always_inline)) inline void round_to_e2m1(vector_
 #else
 // Linear1 epilogue: SwiGLU and FP8 quantization
 #endif
-template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M>
+template <bool kRouted, uint32_t STORE_BLOCK_M>
 __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
                                         __ubuf__ int16_t* output_sf, __ubuf__ float* route_weights,
                                         uint32_t valid_m, float activation_clamp) {
@@ -156,7 +162,7 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
 
         // Load route weights; odd tails use the allocated padding row
         vector_float route_weight[kNumRowsPerIteration];
-        if constexpr (kApplyRouteWeight) {
+        if constexpr (kRouted and not kSwigluOai) {
             asc_loadalign_brc_postupdate(route_weight[0], route_weights, 1);
 #if DEEP_GEMM_NATIVE_A4
 
@@ -171,16 +177,23 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
             asc_min_scalar(gate[pair_idx], gate[pair_idx], activation_clamp, pair_mask_b32);
             asc_min_scalar(up[pair_idx], up[pair_idx], activation_clamp, pair_mask_b32);
             asc_max_scalar(up[pair_idx], up[pair_idx], -activation_clamp, pair_mask_b32);
-            asc_exp_sub(value[pair_idx], reinterpret_cast<vector_float&>(zero_bf16), gate[pair_idx], pair_mask_b32);
+            if constexpr (kSwigluOai) {
+                // Keep the clipped gate as numerator. Only the sigmoid argument is scaled.
+                asc_mul_scalar(value[pair_idx], gate[pair_idx], 1.702f, pair_mask_b32);
+                asc_exp_sub(value[pair_idx], reinterpret_cast<vector_float&>(zero_bf16), value[pair_idx], pair_mask_b32);
+                asc_add_scalar(up[pair_idx], up[pair_idx], 1.0f, pair_mask_b32);
+            } else {
+                asc_exp_sub(value[pair_idx], reinterpret_cast<vector_float&>(zero_bf16), gate[pair_idx], pair_mask_b32);
+            }
         }
 
-        // SwiGLU: gate * up / (1 + exp(-gate))
+        // Both variants share the divide, product and MX quantization.
         #pragma unroll
         for (uint32_t pair_idx = 0; pair_idx < kNumPairs; ++ pair_idx) {
             asc_add_scalar(value[pair_idx], value[pair_idx], 1.0f, pair_mask_b32);
             asc_div(value[pair_idx], gate[pair_idx], value[pair_idx], pair_mask_b32);
             asc_mul(value[pair_idx], value[pair_idx], up[pair_idx], pair_mask_b32);
-            if constexpr (kApplyRouteWeight)
+            if constexpr (kRouted and not kSwigluOai)
                 asc_mul(value[pair_idx], value[pair_idx], route_weight[pair_idx / kNumPairsPerRow], pair_mask_b32);
         }
 
@@ -211,7 +224,7 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
             vector_uint32_t inv_scale_bits;
 #if DEEP_GEMM_NATIVE_A4
             vector_bool finite;
-            if constexpr (kApplyRouteWeight) {
+            if constexpr (kRouted) {
                 // DynamicMxQuantV3 scaleAlg=2 uses the rounded FP32 reciprocal product.
                 vector_bool zero_peak, normal;
                 vector_uint32_t ratio, rounded, zero, nan_recip;
@@ -244,7 +257,7 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
             asc_mul(value[pair_idx], value[pair_idx], reinterpret_cast<vector_float&>(inv_scale_bits), pair_mask_b32);
 
 #if DEEP_GEMM_NATIVE_A4
-            if constexpr (kApplyRouteWeight) {
+            if constexpr (kRouted) {
                 round_to_e2m1(value[pair_idx], pair_mask_b32);
                 vector_float mag;
                 vector_uint32_t code, sign, one, zero;
@@ -366,11 +379,30 @@ __simd_vf__ inline void vf_check_sentinel(__ubuf__ bfloat16_t* row, uint32_t num
     asc_storealign_1st(status, acc0, static_cast<int32_t>(status_idx));
 }
 
+// Combine compresses valid rows but the source probabilities retain their original
+// top-k slots. The optional shared row follows the routed rows and has unit weight.
+__simd_callee__ inline void weight_routed_row(vector_float& lo, vector_float& hi,
+                                              __ubuf__ float*& weights, uint32_t& valid) {
+    if (valid == 0)
+        return;
+    while ((valid & 1u) == 0) {
+        ++weights;
+        valid >>= 1;
+    }
+    vector_float probability;
+    asc_loadalign_brc_postupdate(probability, weights, 1);
+    valid >>= 1;
+    const auto mask = asc_create_mask_b32(PAT_ALL);
+    asc_mul(lo, lo, probability, mask);
+    asc_mul(hi, hi, probability, mask);
+}
+
 template <bool kHasShared, bool kCheckSentinel, typename rmsnorm_type>
 __simd_callee__ inline void combine_reduce_sentinel_vec(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type*& output_ptr,
                                                         uint32_t channel_idx, uint32_t num_routed, uint32_t num_channels,
                                                         const vector_bfloat16_t& zero_bf16,
-                                                        vector_uint16_t& sentinel_max0, vector_uint16_t& sentinel_max1) {
+                                                        vector_uint16_t& sentinel_max0, vector_uint16_t& sentinel_max1,
+                                                        __ubuf__ float* weights, uint32_t valid) {
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
     const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
@@ -382,6 +414,8 @@ __simd_callee__ inline void combine_reduce_sentinel_vec(__ubuf__ bfloat16_t* inp
         if constexpr (kCheckSentinel)
             asc_max(sentinel_max0, sentinel_max0, reinterpret_cast<vector_uint16_t&>(first), mask_b16);
         asc_intlv(reinterpret_cast<vector_bfloat16_t&>(sum0), reinterpret_cast<vector_bfloat16_t&>(sum1), zero_bf16, first);
+        if constexpr (kSwigluOai)
+            weight_routed_row(sum0, sum1, weights, valid);
         uint32_t input_idx = 1;
         for (; input_idx + 1 < num_routed; input_idx += 2) {
             vector_bfloat16_t v_a, v_b;
@@ -393,7 +427,11 @@ __simd_callee__ inline void combine_reduce_sentinel_vec(__ubuf__ bfloat16_t* inp
                 asc_max(sentinel_max0, sentinel_max0, reinterpret_cast<vector_uint16_t&>(v_b), mask_b16);
             }
             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(f0), reinterpret_cast<vector_bfloat16_t&>(f1), zero_bf16, v_a);
+            if constexpr (kSwigluOai)
+                weight_routed_row(f0, f1, weights, valid);
             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(g0), reinterpret_cast<vector_bfloat16_t&>(g1), zero_bf16, v_b);
+            if constexpr (kSwigluOai)
+                weight_routed_row(g0, g1, weights, valid);
             asc_add(sum0, sum0, f0, mask_b32);
             asc_add(sum1, sum1, f1, mask_b32);
             asc_add(sum0, sum0, g0, mask_b32);
@@ -406,12 +444,19 @@ __simd_callee__ inline void combine_reduce_sentinel_vec(__ubuf__ bfloat16_t* inp
             if constexpr (kCheckSentinel)
                 asc_max(sentinel_max1, sentinel_max1, reinterpret_cast<vector_uint16_t&>(value), mask_b16);
             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
+            if constexpr (kSwigluOai)
+                weight_routed_row(value0, value1, weights, valid);
             asc_add(sum0, sum0, value0, mask_b32);
             asc_add(sum1, sum1, value1, mask_b32);
         }
     } else {
         asc_duplicate_scalar(sum0, 0.0f);
         asc_duplicate_scalar(sum1, 0.0f);
+    }
+    if constexpr (kSwigluOai) {
+        // MiniMax M3.1 scales only the routed sum, before the shared add.
+        asc_mul_scalar(sum0, sum0, 2.0f, mask_b32);
+        asc_mul_scalar(sum1, sum1, 2.0f, mask_b32);
     }
     if constexpr (kHasShared) {
         vector_bfloat16_t value;
@@ -439,10 +484,11 @@ __simd_callee__ inline void combine_reduce_sentinel_vec(__ubuf__ bfloat16_t* inp
 // When kCheck512BOnly is true (and 512B chunks arrive atomically), only the second 256B vector of each 512B chunk
 // (holding the 32B tail flag) is checked with asc_max, halving sentinel-check SIMD instructions with zero extra loads.
 // Stores max_u16 across checked routed elements into status[status_idx] (0xFFFF iff any checked sentinel remains).
-template <bool kHasShared, bool kCheck512BOnly = false, typename rmsnorm_type>
+template <bool kHasShared, bool kCheck512BOnly, uint32_t kDenseRoutes = 0, typename rmsnorm_type>
 __simd_vf__ inline void vf_combine_reduce_sentinel(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,
                                                    uint32_t num_routed, uint32_t num_channels,
-                                                   __ubuf__ uint16_t* status, uint32_t status_idx) {
+                                                   __ubuf__ uint16_t* status, uint32_t status_idx,
+                                                   __ubuf__ float* weights, uint32_t valid) {
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
     static_assert(not kCheck512BOnly or sizeof(vector_bfloat16_t) == 256);
     const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
@@ -453,17 +499,23 @@ __simd_vf__ inline void vf_combine_reduce_sentinel(__ubuf__ bfloat16_t* inputs, 
     asc_duplicate_scalar(sentinel_max1, uint16_t{0});
     auto output_ptr = output;
 
+    // Full routing is known once per token. Constant propagation removes slot
+    // scanning and the dynamic reduction tail from the inner channel loop.
+    if constexpr (kDenseRoutes > 0) {
+        num_routed = kDenseRoutes;
+        valid = static_cast<uint32_t>((1ull << kDenseRoutes) - 1);
+    }
     if constexpr (kCheck512BOnly) {
         for (uint32_t channel_idx = 0; channel_idx < num_channels; channel_idx += 2 * kNumChannelsPerVector) {
             combine_reduce_sentinel_vec<kHasShared, false>(
-                inputs, output_ptr, channel_idx, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1);
+                inputs, output_ptr, channel_idx, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1, weights, valid);
             combine_reduce_sentinel_vec<kHasShared, true>(
-                inputs, output_ptr, channel_idx + kNumChannelsPerVector, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1);
+                inputs, output_ptr, channel_idx + kNumChannelsPerVector, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1, weights, valid);
         }
     } else {
         for (uint32_t channel_idx = 0; channel_idx < num_channels; channel_idx += kNumChannelsPerVector)
             combine_reduce_sentinel_vec<kHasShared, true>(
-                inputs, output_ptr, channel_idx, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1);
+                inputs, output_ptr, channel_idx, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1, weights, valid);
     }
     asc_max(sentinel_max0, sentinel_max0, sentinel_max1, mask_b16);
     asc_reduce_max(sentinel_max0, sentinel_max0, mask_b16);
@@ -471,9 +523,10 @@ __simd_vf__ inline void vf_combine_reduce_sentinel(__ubuf__ bfloat16_t* inputs, 
 }
 
 // Combine BF16 inputs in their fixed route order; input stride is num_channels
-template <bool kRMSNorm, typename rmsnorm_type>
+template <bool kRMSNorm, bool kHasShared, uint32_t kDenseRoutes = 0, typename rmsnorm_type>
 __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,
-                                          uint32_t num_inputs, uint32_t num_channels, __ubuf__ float* row_square_sum, bool is_first_chunk) {
+                                          uint32_t num_inputs, uint32_t num_channels, __ubuf__ float* row_square_sum, bool is_first_chunk,
+                                          __ubuf__ float* route_weights, uint32_t routed_mask) {
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
     const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
@@ -481,6 +534,10 @@ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ 
     asc_duplicate_scalar(zero_bf16, 0);
     auto output_ptr = output;
 
+    if constexpr (kDenseRoutes > 0) {
+        num_inputs = kDenseRoutes + kHasShared;
+        routed_mask = static_cast<uint32_t>((1ull << kDenseRoutes) - 1);
+    }
     vector_float square_sum;
     if constexpr (kRMSNorm) {
         if (is_first_chunk)
@@ -494,6 +551,8 @@ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ 
         asc_duplicate_scalar(sum0, 0.0f);
         asc_duplicate_scalar(sum1, 0.0f);
         auto input_ptr = inputs + channel_idx;
+        auto weights = route_weights;
+        auto valid = routed_mask;
         for (uint32_t input_idx = 0; input_idx < num_inputs; ++ input_idx) {
             vector_bfloat16_t value;
             vector_float value0, value1;
@@ -501,8 +560,16 @@ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ 
 
             // Widen BF16 exactly with zero low bits
             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
+            if constexpr (kSwigluOai)
+                weight_routed_row(value0, value1, weights, valid);
             asc_add(sum0, sum0, value0, mask_b32);
             asc_add(sum1, sum1, value1, mask_b32);
+            if constexpr (kSwigluOai) {
+                if (input_idx + 1 + kHasShared == num_inputs) {
+                    asc_mul_scalar(sum0, sum0, 2.0f, mask_b32);
+                    asc_mul_scalar(sum1, sum1, 2.0f, mask_b32);
+                }
+            }
         }
 
         // Store output; RMS uses the rounded BF16 values

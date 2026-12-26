@@ -45,7 +45,8 @@ def test_routed_nz_and_packed_scales():
         assert torch.equal(sf.transpose(-1, -2), expected(scale))
 
 
-def test_a4_launch_requires_packed_activation():
+@pytest.mark.parametrize("activation,limit", [("swiglu", None), ("swiglu_oai", 7.0)])
+def test_a4_launch_requires_packed_activation(activation, limit):
     torch = pytest.importorskip("torch")
     from types import SimpleNamespace
     from deep_ep_experimental.megamoe.native_a4 import NativeBuffer
@@ -56,11 +57,17 @@ def test_a4_launch_requires_packed_activation():
     buf.handle, buf._ptrs, buf._rank, buf._ll = object(), [], 0, False
     buf.num_experts, buf.num_topk, buf.num_shared_experts = 4, 2, 0
     buf.num_max_tokens_per_rank, buf.hidden, buf._h, buf._i = 17, 1024, 1024, 512
-    buf.mma_type, buf.activation, buf._staging = "fp4xfp4", "swiglu", []
+    buf.mma_type, buf.activation, buf._staging = "fp4xfp4", activation, []
     buf.buffer = buf.x_A4 = torch.empty((17, 512), dtype=torch.int8)
     y = torch.empty((17, 1024), dtype=torch.bfloat16)
     api.fp4_fp4_mega_moe(y, None, None, buf)
     assert calls[0][-1] is buf.x_A4
+    assert calls[0][16:18] == (activation, limit)
+    if activation == "swiglu_oai":
+        with pytest.raises(ValueError, match="activation_clamp"):
+            api.fp4_fp4_mega_moe(y, None, None, buf, activation_clamp=6.0)
+        with pytest.raises(ValueError, match="matching activation"):
+            api.fp8_fp4_mega_moe(y, None, None, buf, activation="swiglu", y_fp4=buf.x_A4)
     assert buf.last_launched_backend == "mte"
     with pytest.raises(TypeError, match="packed int8"):
         api.fp4_fp4_mega_moe(y, None, None, buf, x=y)
@@ -69,6 +76,8 @@ def test_a4_launch_requires_packed_activation():
 
 
 def test_mode_isolation(backend):
+    with pytest.raises(NotImplementedError, match="SwiGLU"):
+        api.fp8_fp4_mega_moe(None, None, None, backend.buffer, activation="swiglu_oai")
     with pytest.raises(TypeError, match="fp4xfp4"):
         api.fp4_fp4_mega_moe(None, None, None, backend.buffer)
 

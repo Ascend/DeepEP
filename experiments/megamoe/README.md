@@ -42,6 +42,8 @@ buf.destroy()
 
 也可用 `mma_type="fp4xfp4"` 构造，调用 `fp4_fp4_mega_moe(y, w1, w2, buf, sw1, sw2)` 直接使用 buf.x_A4。输出 y 为连续 BF16 或 FP32 [B,H]。两次路由 GMM 均为 FP4 输入和 FP4 权重，标准 SwiGLU 后先乘路由权重再量化。共享专家两次使用 FP8。权重转换在初始化时完成，先按 128 行交错 Gate 和 Up，再按 32 字节重排为 NZ。H、I 不匹配内核分块时使用补零后的内部视图。
 
+MiniMax M3.1 Flash 使用 `SymmBuffer(..., mma_type="fp4xfp4", activation="swiglu_oai")`，再调用 `fp4_fp4_mega_moe`。如直接调用 `fp8_fp4_mega_moe`，需同时传入相同的 `activation`。路由和共享专家均使用 `g = min(gate, 7)` 和 `g * sigmoid(1.702 * g) * (clip(up, -7, 7) + 1)`，再分别量化为 MXFP4 和 MXFP8。此模式接收归一化后、尚未乘模型缩放系数的 Top-K 权重。Combine 对路由专家的第二次 GMM 输出加权求和，乘 2 后再加共享输出。调用方无需再乘 2。普通 SwiGLU 的默认行为不变。
+
 Dispatch 使用 MTE Pull。默认容量不超过 4096、EP 为 8/16/32/64、各 rank 支持 UDMA 且拓扑适配时，Combine 尝试 URMA V0。同机多节点分组内走 MTE，跨节点按 peer 表发送。单机 EP8 可用 URMA。其他配置走 MTE。通道构造失败将报错，可用 `low_latency=False` 或 `DEEPEP_MEGAMOE_BACKEND=mte` 统一选择 MTE。强制 LL 需可用通道和 B ≤ 4096。实际容量还受注册窗口、设备内存和 JIT 资源限制。
 
 在安装后运行跨卡检查，去掉 `--shared` 可单测路由专家。

@@ -165,6 +165,13 @@ struct CombineReduceState {
     uint32_t reduced_token_mask[ceil_div(kWorkspace.config.num_max_tokens_per_rank, kNumAIVs * kNumBitsPerWord)]{};
 };
 
+// Reserve an aligned probability row per in-flight stage before its data tiles.
+// The original SwiGLU schedule consumes no additional UB.
+template <const auto& kWorkspace>
+__aicore__ constexpr uint32_t combine_weight_bytes() {
+    return kSwigluOai ? aligned(static_cast<uint32_t>(kWorkspace.config.num_topk * sizeof(float)), kDataBlockBytes) : 0;
+}
+
 // Use the remaining UB for reduce stages, rounded down to whole vectors
 template <const auto& kWorkspace, bool kRMSNorm, typename rmsnorm_type, bool kFinalCombine = false>
 __aicore__ constexpr auto make_reduce_buffer(uint32_t addr = 0, uint32_t end_addr = UBSizeBytes) {
@@ -175,6 +182,7 @@ __aicore__ constexpr auto make_reduce_buffer(uint32_t addr = 0, uint32_t end_add
     constexpr uint32_t kNumBF16Rows = kNumInputs + kNumOutputBF16Rows;
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
     constexpr uint32_t kReservedBytes = kRMSNorm ? (1 + kFinalCombine) * kConfig.hidden * sizeof(rmsnorm_type) + sizeof(vector_float) : 0;
+    addr += kMaxReduceStages * combine_weight_bytes<kWorkspace>();
     const uint32_t num_available_bytes = addr + kReservedBytes <= end_addr ? end_addr - addr - kReservedBytes : 0;
     const uint32_t num_channels = num_available_bytes / (kNumReduceStages * kNumBF16Rows * sizeof(bfloat16_t)) /
         kNumChannelsPerVector * kNumChannelsPerVector;
@@ -199,18 +207,12 @@ __aicore__ constexpr uint32_t combine_sentinel_base_addr() {
 
 template <const auto& kWorkspace, bool kSentinel, typename rmsnorm_type>
 __aicore__ constexpr uint32_t final_reduce_stages() {
-    if constexpr (kSentinel) {
-        constexpr uint32_t kBase = combine_sentinel_base_addr<kWorkspace>();
-        constexpr uint32_t kEnd = UBSizeBytes;
-        constexpr uint32_t kStageBytes = make_reduce_buffer<kWorkspace, false, rmsnorm_type, true>(kBase, kEnd).size_per_stage();
-        constexpr uint32_t kFit = (kStageBytes and kBase < kEnd) ? (kEnd - kBase) / kStageBytes : 0;
-        return kFit < kMaxReduceStages ? kFit : kMaxReduceStages;
-    } else {
-        constexpr uint32_t kEnd = UBSizeBytes - kDataBlockBytes;
-        constexpr uint32_t kStageBytes = make_reduce_buffer<kWorkspace, false, rmsnorm_type, true>(0, kEnd).size_per_stage();
-        constexpr uint32_t kFit = kStageBytes ? kEnd / kStageBytes : 0;
-        return kFit < kMaxReduceStages ? kFit : kMaxReduceStages;
-    }
+    constexpr uint32_t kBase = kSentinel ? combine_sentinel_base_addr<kWorkspace>() : 0;
+    constexpr uint32_t kEnd = kSentinel ? UBSizeBytes : UBSizeBytes - kDataBlockBytes;
+    constexpr auto tiles = make_reduce_buffer<kWorkspace, false, rmsnorm_type, true>(kBase, kEnd);
+    constexpr uint32_t kFit = tiles.size_per_stage() and tiles.addr < kEnd ?
+        (kEnd - tiles.addr) / tiles.size_per_stage() : 0;
+    return kFit < kMaxReduceStages ? kFit : kMaxReduceStages;
 }
 
 // True once all output chunks are issued; in kSentinel mode polls 0xFFFF sentinels in the active bank
@@ -234,9 +236,22 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
     const auto combine_input = kWorkspace.combine_input.get_ptr(buffer, active_bank * kWorkspace.combine_bank_elems);
     const auto shared_output = kWorkspace.shared_output.get_ptr(buffer);
     auto& stage_idx = state.stage_idx;
+    // Source-rank probabilities stay in the input buffer until Combine completes.
+    const auto load_weights = [&](uint32_t stage, uint32_t token) __aicore__ -> __ubuf__ float* {
+        if constexpr (kSwigluOai) {
+            const auto dst = reinterpret_cast<__ubuf__ float*>(
+                ub_reduce_inputs.addr - (stage + 1) * combine_weight_bytes<kWorkspace>());
+            const auto src = kWorkspace.input.topk_weights.get_ptr(buffer, token * kConfig.num_topk);
+            copy_gm_to_ub(dst, src, 1, kConfig.num_topk, kConfig.num_topk * sizeof(float),
+                          asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+            return dst;
+        }
+        return nullptr;
+    };
     const auto emit_chunk = [&](uint32_t reduce_stage_idx, uint32_t token_idx, uint32_t channel_base,
-                                uint32_t num_inputs, uint32_t num_channels) __aicore__ {
+                                uint32_t num_inputs, uint32_t num_channels, uint32_t routed_mask) __aicore__ {
         TimerScope<kTimer> trace(timer, AIV_REDUCE_ISSUE);
+        const auto weights = load_weights(reduce_stage_idx, token_idx);
         notify<PIPE_MTE2, PIPE_V>(kReduceFull, reduce_stage_idx);
         // Accumulate in FP32; keep widening stores separate from unread inputs
         const auto ub_inputs = ub_reduce_inputs[reduce_stage_idx].ptr();
@@ -252,7 +267,13 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
             if (channel_base == 0)
                 wait<PIPE_MTE3, PIPE_V>(kOutputRowEmpty);
         }
-        vf_combine_reduce<kRMSNorm>(ub_inputs, ub_output, num_inputs, num_channels, ub_square_sum.ptr(), channel_base == 0);
+        if (kSwigluOai and kConfig.num_topk <= 8 and num_inputs == kNumInputs) {
+            vf_combine_reduce<kRMSNorm, kHasSharedExperts, kConfig.num_topk>(
+                ub_inputs, ub_output, num_inputs, num_channels, ub_square_sum.ptr(), channel_base == 0, weights, routed_mask);
+        } else {
+            vf_combine_reduce<kRMSNorm, kHasSharedExperts>(
+                ub_inputs, ub_output, num_inputs, num_channels, ub_square_sum.ptr(), channel_base == 0, weights, routed_mask);
+        }
         const auto output_row = output + static_cast<uint64_t>(token_idx) * kConfig.hidden;
         if constexpr (kRMSNorm) {
             notify<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, reduce_stage_idx);
@@ -465,10 +486,17 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     ub_output = reinterpret_cast<__ubuf__ rmsnorm_type*>(ub_inputs);
                 {
                     TimerScope<kTimer> trace(timer, AIV_REDUCE_ISSUE);
+                    const auto weights = load_weights(s, item.tok);
                     notify<PIPE_MTE2, PIPE_V>(kReduceFull, s);
                     wait<PIPE_MTE2, PIPE_V>(kReduceFull, s);
-                    vf_combine_reduce_sentinel<kHasSharedExperts, kCheck512BOnly>(
-                        ub_inputs, ub_output, num_routed, kConfig.hidden, ub_sentinel_status, s);
+                    // Limit unrolling to small top-k. Masked tokens retain the compact-row path.
+                    if (kSwigluOai and kConfig.num_topk <= 8 and routed_valid == kRoutedMask) {
+                        vf_combine_reduce_sentinel<kHasSharedExperts, kCheck512BOnly, kConfig.num_topk>(
+                            ub_inputs, ub_output, num_routed, kConfig.hidden, ub_sentinel_status, s, weights, routed_valid);
+                    } else {
+                        vf_combine_reduce_sentinel<kHasSharedExperts, kCheck512BOnly>(
+                            ub_inputs, ub_output, num_routed, kConfig.hidden, ub_sentinel_status, s, weights, routed_valid);
+                    }
                     notify<PIPE_V, PIPE_MTE3>(kReduceOutputFull, s);
                     notify<PIPE_V, PIPE_S>(kSentinelChecked, s);
                 }
@@ -588,7 +616,8 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                         }
                     }
                     if (slot.tok != ~0u and slot.pending == 0) {
-                        emit_chunk(s, slot.tok, 0, static_cast<uint32_t>(asc_popc(slot.valid)), kConfig.hidden);
+                        emit_chunk(s, slot.tok, 0, static_cast<uint32_t>(asc_popc(slot.valid)), kConfig.hidden,
+                                   slot.valid & ((1u << kConfig.num_topk) - 1u));
                         slot.tok = ~0u, -- state.num_remaining_tokens, emitted = true;
                     }
                 }
@@ -644,9 +673,11 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 } else if (not is_route_ready(dst_metadata)) {
                     state.token_idx = next_token_idx;
                     return false;
+                } else if constexpr (kSwigluOai) {
+                    valid_routed |= 1ull << topk_slot_idx;
                 }
             }
-            if constexpr (kSentinel)
+            if constexpr (kSentinel or kSwigluOai)
                 state.active_routed_mask = valid_routed;
         }
 
@@ -711,7 +742,8 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     ++ num_inputs;
                 }
             }
-            emit_chunk(stage_idx, token_idx, channel_base, num_inputs, num_channels);
+            emit_chunk(stage_idx, token_idx, channel_base, num_inputs, num_channels,
+                       static_cast<uint32_t>(state.active_routed_mask));
             stage_idx = (stage_idx + 1) % kNumReduceStages;
 
             // Save the resume position
@@ -1001,7 +1033,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
     }
     int64_t start = 0;
     if constexpr (kTimer) start = asc_get_system_cycle();
-    if (not is_shared) {
+    if (not kSwigluOai and not is_shared) {
         const auto route_weights = kWorkspace.routed.topk_weights.get_ptr(
             buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M + stage_m_begin);
         wait<PIPE_V, PIPE_MTE2>(kTopkEmpty);
@@ -1009,7 +1041,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
                       stage_valid_m * sizeof(float), asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
         notify<PIPE_MTE2, PIPE_V>(kTopkFull);
     }
-    if (not is_shared)
+    if (not kSwigluOai and not is_shared)
         wait<PIPE_MTE2, PIPE_V>(kTopkFull);
 
     // Apply SwiGLU and quantize one epilogue stage in place
@@ -1023,7 +1055,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
         pack_routed_rows(reinterpret_cast<__ubuf__ uint8_t*>(ub_output), stage_valid_m);
     }
     // Finish GM stores before FIX reuses this UB stage
-    if (not is_shared)
+    if (not kSwigluOai and not is_shared)
         notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
     notify<PIPE_V, PIPE_MTE3>(kQuantFull);
     wait<PIPE_V, PIPE_MTE3>(kQuantFull);
@@ -1069,7 +1101,8 @@ __aicore__ inline void aiv0_linear1_epilogue(__gm__ uint8_t* buffer, uint32_t nu
         ub_progress_delta.ptr()[i] = i == 0;
     asc_sync_data_barrier(DSB_UB);
     notify_intra_block<PIPE_MTE3, 0>(kLinear1Empty);
-    notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
+    if constexpr (not kSwigluOai)
+        notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
     const uint32_t num_shared_m_blocks = kConfig.num_shared_experts ? ceil_div(num_tokens, BLOCK_M) : 0;
     const uint32_t blocks = asc_load_dev(kWorkspace.routed_m_block_count.get_ptr(buffer)) & layout::kCountValueMask;
     uint32_t phase0 = 0;
@@ -1707,7 +1740,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     notify_intra_block<PIPE_MTE3, 1, kNumEpilogueStages>(kLinear1Empty);
 #endif
     notify_intra_block<PIPE_S, 1, kNumEpilogueStages>(kLinear2Empty);
-    notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
+    if constexpr (not kSwigluOai)
+        notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
     notify<PIPE_MTE3, PIPE_MTE2, kPullDepth>(kPullEmpty);
 
     const auto routed_output = kWorkspace.routed.output.get_ptr(buffer);
@@ -2283,7 +2317,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t stage_idx = epi.m_idx_in_block / STORE_BLOCK_M;
             const uint32_t stage_m_begin = stage_idx * STORE_BLOCK_M;
             const uint32_t stage_valid_m = min(STORE_BLOCK_M, epi.valid_m - stage_m_begin);
-            if (not is_shared) {
+            if (not kSwigluOai and not is_shared) {
                 const auto route_weights = kWorkspace.routed.topk_weights.get_ptr(
                     buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M + stage_m_begin);
                 wait<PIPE_V, PIPE_MTE2>(kTopkEmpty);
@@ -2292,7 +2326,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 notify<PIPE_MTE2, PIPE_V>(kTopkFull);
             }
             wait_intra_block<PIPE_V, 1>(kLinear1Full, stage_idx);
-            if (not is_shared)
+            if (not kSwigluOai and not is_shared)
                 wait<PIPE_MTE2, PIPE_V>(kTopkFull);
 
             // Apply SwiGLU and quantize one epilogue stage in place
@@ -2307,7 +2341,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             epi.m_idx_in_block += stage_valid_m;
 
             // Finish GM stores before FIX reuses this UB stage
-            if (not is_shared)
+            if (not kSwigluOai and not is_shared)
                 notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
             notify<PIPE_V, PIPE_MTE3>(kQuantFull);
             wait<PIPE_V, PIPE_MTE3>(kQuantFull);

@@ -44,11 +44,12 @@ def prepare_weights(buf, h, intermediate, shared):
     )
 
 
-def run(group, shared, bs):
+def run(group, shared, bs, activation):
+    oai = activation == "swiglu_oai"
     h, intermediate = 1088, 384  # exercise both H and I tails
     rank, world = group.rank(), group.size()
     buf = SymmBuffer(
-        group, world * 2, bs, 1, h, intermediate, mma_type="fp4xfp4",
+        group, world * 2, bs, 2 if oai else 1, h, intermediate, mma_type="fp4xfp4", activation=activation,
         ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]), num_shared_experts=int(shared),
     )
     w1, w2 = prepare_weights(buf, h, intermediate, False)
@@ -58,8 +59,14 @@ def run(group, shared, bs):
     # Choose a remote peer for contiguous host-rank placement. Split rows into contiguous runs.
     peer = (rank + world // 2) % world
     expert = (torch.arange(bs) >= (bs + 1) // 2).int()
-    buf.topk_idx.copy_((2 * peer + expert)[:, None])
-    buf.topk_weights.fill_(1)
+    ids = (2 * peer + expert)[:, None]
+    if oai:
+        # A hole in slot zero must not shift the second slot's probability.
+        buf.topk_idx.copy_(torch.cat((torch.full_like(ids, -1), ids), dim=1))
+        buf.topk_weights.copy_(torch.tensor([0., 0.375]).expand(bs, -1).contiguous())
+    else:
+        buf.topk_idx.copy_(ids)
+        buf.topk_weights.fill_(1)
     packed = torch.zeros((bs, h // 2), dtype=torch.uint8)
     packed[:, 0], packed[:, 1], packed[:, -1] = 0x26, 0x01, 0xE0
     buf.x_A4.copy_(packed.view(torch.int8))
@@ -74,10 +81,15 @@ def run(group, shared, bs):
 
     # The second MX quantization rounds SiLU(8) * 1.0625 to 8.
     expected = torch.zeros_like(x)
-    expected[:, 0], expected[:, 1], expected[:, 2], expected[:, -1] = 8, 2, 8, -8
+    if oai:
+        # Gate clips to 7. Up + 1 gives [2, 1.25, 2.0625, 0].
+        # E2M1 at scale 2 yields [12, 8, 12, 0] before 0.375 * 2.
+        expected[:, 0], expected[:, 1], expected[:, 2] = 9, 6, 9
+    else:
+        expected[:, 0], expected[:, 1], expected[:, 2], expected[:, -1] = 8, 2, 8, -8
     expected *= 1 + expert[:, None]
     if shared:
-        expected[:, 3] = 8
+        expected[:, 3] = 14 if oai else 8
     error = None
     try:
         torch.testing.assert_close(y.cpu(), expected, rtol=0, atol=0)
@@ -94,11 +106,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shared", action="store_true")
     parser.add_argument("--bs", type=int, default=17)
+    parser.add_argument("--activation", choices=("swiglu", "swiglu_oai"), default="swiglu")
     args = parser.parse_args()
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     torch.distributed.init_process_group("hccl")
     try:
-        run(torch.distributed.group.WORLD, args.shared, args.bs)
+        run(torch.distributed.group.WORLD, args.shared, args.bs, args.activation)
     finally:
         torch.distributed.destroy_process_group()
 

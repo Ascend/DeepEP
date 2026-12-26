@@ -101,15 +101,19 @@ class NativeBuffer(SymmBuffer):
     def __init__(self, group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
                  num_shared_experts=0, mma_type="fp8xfp4", activation="swiglu", *, input_dtype=None,
                  base=None, low_latency=None, ranks_per_node=0, variable_token_counts=False,
-                 route_weight_before_quant=True, need_grad=False, timeout=120, debug_collectives=False):
+                 route_weight_before_quant=None, need_grad=False, timeout=120, debug_collectives=False):
         self.handle = None
         if not isinstance(group, dist.ProcessGroup):
             raise TypeError("Packed A4 requires an HCCL ProcessGroup")
         ep = group.size()
         shape = (ep, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden)
         override = get_backend_override()
+        preweight = activation == "swiglu"
+        if route_weight_before_quant is None:
+            route_weight_before_quant = preweight
         collective_check(group, "A4 configuration", None,
-                         (*shape, num_shared_experts, low_latency, override, base is None, variable_token_counts))
+                         (*shape, num_shared_experts, low_latency, override, base is None, variable_token_counts,
+                          activation, route_weight_before_quant))
         extended = (ep in (4, 8, 16) and 1 <= num_max_tokens_per_rank <= 16384
                     and 1 <= num_topk <= min(8, num_experts) and num_experts % ep == 0
                     and 1 <= num_experts <= 1024 and num_experts // ep <= 128
@@ -122,10 +126,12 @@ class NativeBuffer(SymmBuffer):
             if low_latency is not None and (override == "urma") != low_latency:
                 raise ValueError("low_latency conflicts with DEEPEP_MEGAMOE_BACKEND")
             low_latency = override == "urma"
-        if not route_weight_before_quant or not 0 <= ranks_per_node <= ep:
-            raise ValueError("Native A4 applies route weights before quantization and requires valid ranks_per_node")
-        if need_grad or activation != "swiglu" or mma_type not in ("fp4xfp4", "fp8xfp4"):
-            raise ValueError("Native A4 requires inference with SwiGLU and FP4 routed weights")
+        if need_grad or activation not in ("swiglu", "swiglu_oai") or mma_type not in ("fp4xfp4", "fp8xfp4"):
+            raise ValueError("Native A4 requires inference with swiglu or swiglu_oai and FP4 routed weights")
+        if route_weight_before_quant != preweight:
+            raise ValueError("swiglu weights before quantization, swiglu_oai weights after the down projection")
+        if not 0 <= ranks_per_node <= ep:
+            raise ValueError("ranks_per_node must be between 0 and EP")
         if input_dtype not in (None, torch.int8) or low_latency not in (None, True, False):
             raise ValueError("Use input_dtype=torch.int8 and low_latency=True, False or None")
         self.group, self.num_experts, self.num_topk = group, num_experts, num_topk
@@ -134,7 +140,7 @@ class NativeBuffer(SymmBuffer):
         self.num_shared_experts, self.activation = num_shared_experts, activation
         self.input_dtype, self.mma_type = torch.int8, "fp4xfp4"
         self.variable_token_counts = variable_token_counts
-        self.route_weight_before_quant = True
+        self.route_weight_before_quant = preweight
         self._h = (hidden + 511) // 512 * 512
         self._i = max(512, (intermediate_hidden + 255) // 256 * 256)
         self._native = _native()
@@ -253,6 +259,10 @@ class NativeBuffer(SymmBuffer):
                 setattr(self, name, None)
 
     def launch(self, y, w1, w2, sw1, sw2, stats, *, y_fp4, activation_clamp, low_latency, timer):
+        if self.activation == "swiglu_oai":
+            if activation_clamp is not None and activation_clamp != 7.0:
+                raise ValueError("MiniMax swiglu_oai requires activation_clamp=7")
+            activation_clamp = 7.0
         tokens = y.size(0)
         self.prepare(tokens)
         if y.dtype not in (torch.float32, torch.bfloat16) or not y.is_contiguous():
