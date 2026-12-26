@@ -87,10 +87,10 @@ file(GLOB_RECURSE megamoe_headers CONFIGURE_DEPENDS
 list(FILTER megamoe_headers EXCLUDE REGEX "csrc/kernels/mega_moe_urma/|csrc/kernels/mega_moe_common/")
 # Keep device-only panel dependencies out of the ordinary Wave and training builds.
 file(GLOB panel_headers CONFIGURE_DEPENDS
-    "csrc/kernels/mega_moe/quantized/cube/*.hpp"
-    "csrc/kernels/mega_moe/quantized/*panel*.hpp"
-    "csrc/kernels/mega_moe/quantized/common/*panel*.hpp"
-    "csrc/kernels/mega_moe/quantized/stage/*panel*.hpp")
+    "csrc/kernels/mega_moe/cube/*.hpp"
+    "csrc/kernels/mega_moe/*panel*.hpp"
+    "csrc/kernels/mega_moe/common/*panel*.hpp"
+    "csrc/kernels/mega_moe/stage/*panel*.hpp")
 list(REMOVE_ITEM megamoe_headers ${panel_headers})
 set(megamoe_objects)
 list(APPEND megamoe_headers
@@ -104,20 +104,20 @@ add_custom_command(OUTPUT "${object}"
     DEPENDS "${entry_source}" ${megamoe_headers} VERBATIM)
 list(APPEND megamoe_objects "${object}")
 
-set(optimized_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/quantized/mega_moe.cpp")
+set(optimized_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/mega_moe_optimized.cpp")
 set(optimized_object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_quantized.o")
 add_custom_command(OUTPUT "${optimized_object}"
     COMMAND "${BISHENG}" ${megamoe_device_flags}
-        -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1 -c "${optimized_entry}" -o "${optimized_object}"
+        -DDEEPEP_MEGAMOE_OPTIMIZED_WAVE=1 -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1 -c "${optimized_entry}" -o "${optimized_object}"
     DEPENDS "${optimized_entry}" ${megamoe_headers} VERBATIM)
 list(APPEND megamoe_objects "${optimized_object}")
 
 # Compile each input precision once. Shape and group size are launch arguments.
-set(panel_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/quantized/mega_moe_panel.cpp")
+set(panel_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/mega_moe_panel.cpp")
 foreach(packed IN ITEMS 0 1)
     set(panel_object "${CMAKE_CURRENT_BINARY_DIR}/wave_panel_${packed}.o")
     add_custom_command(OUTPUT "${panel_object}"
-        COMMAND "${BISHENG}" ${megamoe_device_flags} -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1
+        COMMAND "${BISHENG}" ${megamoe_device_flags} -DDEEPEP_MEGAMOE_OPTIMIZED_WAVE=1 -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1
             --cce-disable-vf-stack-reserved-ubuf -mllvm -enable-hiipu-vf-loop-unroll
             -mllvm -cce-aicore-dcpreload-args=false
             -DDEEPEP_PANEL_FP4=${packed} -c "${panel_entry}" -o "${panel_object}"

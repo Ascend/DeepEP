@@ -10,6 +10,7 @@
 #define MEGA_MOE_ARCH35_H
 
 #include "kernel_operator.h"
+#include "common/mega_moe_wave_driver.hpp"
 #include "kernel_tiling/kernel_tiling.h"
 #include "mc2_common/mc2_kernel_utils.hpp"
 #include "kernel_operator_list_tensor_intf.h"
@@ -43,6 +44,7 @@ using namespace AscendC;
 
 template <TemplateMegaMoeTypeClass = Weight1Type>
 class MegaMoe {
+    friend struct MegaMoeWave::Driver;
 public:
     template <int32_t QM>
     struct QuantTraits {
@@ -106,8 +108,8 @@ protected:
         bool done = false;
     };
     __aicore__ inline bool TryRunSharedExpertActivation(SharedActivationCursor& cursor);
-    template <typename Derived>
-    __aicore__ inline void ProcessWave(Derived& derived);
+    __aicore__ inline void ProcessInputRouteHandshake();
+    __aicore__ inline void UnpermuteOutput(UnpermuteBufferConfig& buffers);
 
     __gm__ Mc2MoeContext* mc2Context_{nullptr};
     Params params_{};
@@ -898,38 +900,9 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
     }
 }
 
-/*
- * 所有 MTE Wave 路径共用相同的阶段边界，派生类只负责 MoE 专家 Wave 的具体编排。
- */
 template <TemplateMegaMoeTypeClass>
-template <typename Derived>
-__aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& derived)
+__aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputRouteHandshake()
 {
-    timer_.Start(AscendTimer::KERNEL_TIMING);
-    // 保存入口时的溢出模式，计算期间关闭溢出检查。
-    int64_t oriOverflowMode = GetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>();
-    SetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>(0);
-
-    // Decode: dual-AIV Quant/Route/reset; prefill shared: Route follows the public barrier.
-    exceptionDump_.UpdateStage(MegaMoeImpl::Stage::INPUT_PREPARE);
-    ProcessInputPreparationStage();
-    if constexpr (g_coreType == AIV) {
-        PipeBarrier<PIPE_ALL>();
-    } else {
-        timer_.Start(AscendTimer::AIC_WAIT_INPUT_PREP);
-    }
-    SyncAll<false>();  // AIC 等待 AIV 完成输入准备后再进入 GMM。
-    if constexpr (g_coreType == AIC) {
-        timer_.End(AscendTimer::AIC_WAIT_INPUT_PREP);
-    }
-
-    int32_t gmm1TileReadySequence = 0;
-    if (sharedExpertNum_ > 0U) {
-        // Shared AIC/AIV0 start GMM1; AIV1 enters count/Dispatch (decode) or Route/handshake (prefill).
-        exceptionDump_.UpdateStage(MegaMoeImpl::Stage::SHARED_EXPERT_GMM1);
-        ProcessSharedExpertGmm1(gmm1TileReadySequence);
-    }
-
     // Decode uses per-slot epoch/count readiness; prefill retains its rank handshake.
     if (!decodeInputReady_) {
         exceptionDump_.UpdateStage(MegaMoeImpl::Stage::CROSS_RANK_SYNC_INPUT);
@@ -959,48 +932,13 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
             timer_.End(AscendTimer::AIV_INPUT_CROSS_RANK_SYNC);
         }
     }
-    // 阶段 3：由派生类编排 MoE 专家的 Dispatch、GMM1/Activation 和 GMM2/Combine。
-    if constexpr (ENABLE_A8W4) {
-        derived.ProcessMoeExpertStages(gmm1TileReadySequence);
-    } else {
-        derived.ProcessMoeExpertStages();
-    }
-    if (ENABLE_A8W4 && sharedExpertNum_ > 0U) {
-        // AIC/AIV0 enter the shared tail without waiting for AIV1's final Combine.
-        ProcessSharedExpertTail();
-    }
-    if constexpr (g_coreType == AIV) {
-        timer_.Start(AscendTimer::AIV_EXPORT_SYNC);
-        ExportCompactExpertTokenCounts(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
-        PipeBarrier<PIPE_ALL>();
-        SyncAll<true>();
-        timer_.End(AscendTimer::AIV_EXPORT_SYNC);
-    }
-    if (sharedExpertNum_ > 0U && !ENABLE_A8W4) {
-        // 阶段 4：可选的共享专家 GMM2，其结果由输出聚合阶段合并。
-        exceptionDump_.UpdateStage(MegaMoeImpl::Stage::SHARED_EXPERT_GMM2);
-        ProcessSharedExpertGmm2();
-    }
+}
 
-    // 阶段 5：所有 rank 完成 Combine 结果发送后，AIV 执行输出聚合。
-    if constexpr (g_coreType == AIV) {
-        exceptionDump_.UpdateStage(MegaMoeImpl::Stage::CROSS_RANK_SYNC_OUTPUT);
-        timer_.Start(AscendTimer::AIV_FINAL_CROSS_RANK_WAIT);
-        CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
-        timer_.End(AscendTimer::AIV_FINAL_CROSS_RANK_WAIT);
-        exceptionDump_.UpdateStage(MegaMoeImpl::Stage::UNPERMUTE);
-        MegaMoeUnpermuteBufferConfig unpermuteBufferConfig = InitTokenUnpermuteBuffers();
-        timer_.Start(AscendTimer::AIV_UNPERMUTE);
-        UnpermuteTokens<CombineQuantMode, TopkWeightsType, TopkWeightsPrefetch, GMM1_TILE_M>(
-            tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig);
-        timer_.End(AscendTimer::AIV_UNPERMUTE);
-    }
-
-    // 恢复入口时的溢出模式。
-    SetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>(oriOverflowMode);
-    exceptionDump_.UpdateStage(MegaMoeImpl::Stage::COMPLETE);
-    timer_.End(AscendTimer::KERNEL_TIMING);
-    timer_.FlushDynamicCounts();
+template <TemplateMegaMoeTypeClass>
+__aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::UnpermuteOutput(UnpermuteBufferConfig& buffers)
+{
+    UnpermuteTokens<CombineQuantMode, TopkWeightsType, TopkWeightsPrefetch, GMM1_TILE_M>(
+        tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, buffers);
 }
 
 }  // namespace MegaMoeImpl
