@@ -230,6 +230,23 @@ private:
     {
         return e + DEEPEP_EP32_PACK_AIV0_TAIL >= commonConfig_.moeExpertPerRank;
     }
+#ifdef DEEPEP_EP32_TOKEN_PIPELINE
+    // Dispatch preserves source-rank order in each M tile. Start at the
+    // remote half, then walk by one complete round of physical workers.
+    template <class Job>
+    __aicore__ inline WorkRange RemoteFirst(const Job& job, uint32_t rows, uint32_t prefix) const
+    {
+        const uint32_t n = job.totalJobs;
+        const uint32_t index = (job.jobIndex + n - prefix % n) % n;
+        if (index >= rows) return {0U, 0U};
+        return {commonConfig_.rankId < 16U ? rows - 1U - index : index, 1U + (rows - 1U - index) / n};
+    }
+    template <class Job>
+    __aicore__ inline int32_t RemoteStep(const Job& job) const
+    {
+        return commonConfig_.rankId < 16U ? -static_cast<int32_t>(job.totalJobs) : static_cast<int32_t>(job.totalJobs);
+    }
+#endif
     __aicore__ inline void SendTail()
     {
         static_assert(DEEPEP_EP32_PACK_AIV0_TAIL <= 20U);
@@ -242,7 +259,11 @@ private:
             const uint32_t total = Get<M_VALUE>(state.problemShape);
             for (uint32_t offset = 0; offset < total; offset += GMM1_TILE_M) {
                 const uint32_t rows = total-offset < GMM1_TILE_M ? total-offset : GMM1_TILE_M;
+#ifdef DEEPEP_EP32_TOKEN_PIPELINE
+                const auto owned = RemoteFirst(job, rows, state.globalTokenStartIndex + offset);
+#else
                 const auto owned = GetRotatedBalancedTokenRange(rows,job.jobIndex,job.totalJobs,state.globalTokenStartIndex+offset);
+#endif
                 if (!owned.count) continue;
                 WaitUntilGmFlagAtLeast(GetTokenCombineReadyCounter(params_,e,offset),
                                         GetTokenCombineProducerCount(commonConfig_,job,rows));
@@ -251,7 +272,11 @@ private:
                 timer_.SetSlice(e,offset+owned.start,owned.count);
                 const auto issue = timer_.IssueStart();
 #endif
+#ifdef DEEPEP_EP32_TOKEN_PIPELINE
+                combinePipeline_.IssueSlice(commonConfig_, params_, state, offset, owned, RemoteStep(job));
+#else
                 combinePipeline_.IssueSlice(commonConfig_,params_,state,offset,owned);
+#endif
 #ifdef DEEPEP_MEGAMOE_TIMER
                 timer_.RecordIssue(AscendTimer::AIV_COMBINE,issue);
                 timer_.ClearSlice();
@@ -762,6 +787,10 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
     WorkRange owned = GetWaveCombineOwnedRange(combineJob, rows, begin.globalTokenIndex);
 #ifdef DEEPEP_MEGAMOE_ROCE
     int32_t step = 1;
+#ifdef DEEPEP_EP32_TOKEN_PIPELINE
+    owned = RemoteFirst(combineJob, rows, begin.globalTokenIndex);
+    step = RemoteStep(combineJob);
+#endif
 #ifdef DEEPEP_EP32_NATIVE
     if (schedule_.cores == 28U && rows > 28U && rows <= 56U) {
         // Small-batch dispatch stores rows in ascending source rank. Start at the remote end.
@@ -958,7 +987,12 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
                 TryProgressHierarchicalReducedCombine(commonConfig_, params_, this->hierarchicalCombine_,
                                                       waveCombineJob_.jobIndex, HierarchicalRoceScratch(params_), 1U, 4U);
 #endif
+#ifdef DEEPEP_EP32_TOKEN_PIPELINE
+            // Interleave a bounded gateway turn between ready expert slices.
+            if (!issued || !combinePipeline_.Independent() || combine.slice.begin.expertIdx < 4U) continue;
+#else
             continue;
+#endif
         }
 #ifdef DEEPEP_MEGAMOE_ROCE
 
@@ -1001,11 +1035,22 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
                 }
             }
 #else
+#ifdef DEEPEP_EP32_TOKEN_PIPELINE
+            if (!combinePipeline_.Independent()) DrainCombine();
+#else
             DrainCombine();
+#endif
 #ifdef DEEPEP_MEGAMOE_TIMER
             const auto progressStart = timer_.IssueStart();
 #endif
+#ifdef DEEPEP_EP32_TOKEN_PIPELINE
+            auto* nextActivation = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.flagGmmToEpiloguePtr) +
+                                   gmmExecutionConfig_.blockJob.jobIndex * INT_CACHELINE;
+            if (TryProgressHierarchicalReducedCombine(commonConfig_, params_, progress, lane, scratch,
+                    1U, issued ? 4U : 1U, hasActivation ? nextActivation : nullptr, readySequence)) {
+#else
             if (TryProgressHierarchicalReducedCombine(commonConfig_, params_, progress, lane, scratch)) {
+#endif
 #ifdef DEEPEP_MEGAMOE_TIMER
                 timer_.RecordIssue(AscendTimer::AIV_GATEWAY_PROGRESS, progressStart);
 #endif
@@ -1013,6 +1058,9 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
             }
 #endif
         }
+#endif
+#ifdef DEEPEP_EP32_TOKEN_PIPELINE
+        if (issued) continue;
 #endif
         // 没有可执行任务才退避；不能进入 Combine 的阻塞等待，否则可能挡住 GMM2 所需的 SwiGLU。
         int64_t start = AscendC::GetSystemCycle();

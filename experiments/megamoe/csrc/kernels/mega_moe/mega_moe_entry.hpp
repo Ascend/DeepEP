@@ -7,10 +7,14 @@
 // share one ABI, exactly like the LL dispatch entry.
 #pragma once
 #ifdef DEEPEP_EP32_PACKTAIL
-#define DEEPEP_EP32_PACK_AIV0_TAIL 6U
 #define DEEPEP_EP32_PACK_GROUP 1
 #if defined(DEEPEP_EP32_TOKEN_INT8) && defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
 #define DEEPEP_EP32_READY_RETURN 1
+#define DEEPEP_EP32_TOKEN_PIPELINE 1
+#define DEEPEP_EP32_TOKEN_EPOCH 1
+#define DEEPEP_EP32_PACK_AIV0_TAIL 3U
+#else
+#define DEEPEP_EP32_PACK_AIV0_TAIL 6U
 #endif
 #endif
 

@@ -152,7 +152,11 @@ HOST_DEVICE uint32_t HostExpertMultiplier(uint32_t experts)
 }
 HOST_DEVICE uint32_t PartialStride(uint32_t hidden)
 {
-#ifdef DEEPEP_EP32_PACK_GROUP
+#ifdef DEEPEP_EP32_TOKEN_EPOCH
+    // Each HNS Write starts on a packet boundary. The 32-byte suffix is
+    // the final fragment. The arena already reserves a full FP32 plane.
+    return (hidden + 512U) / sizeof(float);
+#elif defined(DEEPEP_EP32_PACK_GROUP)
     return (hidden + 32U) / sizeof(float);
 #elif defined(DEEPEP_EP32_DIRECT96)
     return (hidden + 8U + 127U) / 128U * 128U;
@@ -244,7 +248,12 @@ HOST_DEVICE uint32_t HierarchicalCombineOwnerCount(const MegaMoeTilingData* t)
 {
     const bool prefill = UseHierarchicalRoce(t) && t->bs > 256U && t->aicNum == 28U &&
                          t->h == 4096U && t->hiddenDim == 3072U && t->moeExpertPerRank == 20U && t->topK == 8U;
+#ifdef DEEPEP_EP32_TOKEN_EPOCH
+    // QP1..28 are reserved by the EP32 session. Only QP1 needs a control line.
+    const uint32_t lanes = t->aicNum < 28U ? t->aicNum : 28U;
+#else
     const uint32_t lanes = (t->bf16Decode || prefill) ? HIERARCHICAL_COMBINE_QPS : 16U;
+#endif
     return t->aicNum != 0U && t->aicNum < lanes ? t->aicNum : lanes;
 }
 

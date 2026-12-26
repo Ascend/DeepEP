@@ -281,6 +281,13 @@ __aicore__ inline void AccumulateHierarchicalReducedToken(const TokenUnpermuteCo
         return;
     }
     // Acquire the remote partial while the vector pipe finishes using the local input slot.
+#ifdef DEEPEP_EP32_TOKEN_EPOCH
+    auto* suffix = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.combinePartialRecvPtr) +
+                   static_cast<uint64_t>(tokenIdx) * PartialStride(common.tokenHiddenDim) +
+                   RETURN_BYTES / sizeof(int32_t) - 1U;
+    RoceWaitCommit(suffix, params.tilingData->hierarchicalSequence,
+                   HierarchicalGateway(common.rankId), nullptr, ~0U, tokenIdx);
+#else
     if (UseInputEarlyClosure(params.tilingData, params.inputScaleGmAddr != nullptr) && params.tilingData->aicNum == BF16_DECODE_AICS) {
 #ifdef DEEPEP_EP32_NATIVE
         auto* row = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.combinePartialRecvPtr) +
@@ -298,6 +305,7 @@ __aicore__ inline void AccumulateHierarchicalReducedToken(const TokenUnpermuteCo
         }
 #endif
     }
+#endif
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
     auto partial = scratch.dataResFp32Tensor[bufferConfig.fp32SlotElementCount];
     GlobalTensor<float> partialGm;

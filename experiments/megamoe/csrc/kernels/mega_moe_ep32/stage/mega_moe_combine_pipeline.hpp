@@ -22,7 +22,7 @@ public:
     {
         if (!initialized_) {
             const uint32_t stride = CalcGatewayCombinePacketRowBytes(common.tokenHiddenDim);
-#ifdef DEEPEP_EP32_NATIVE
+#if defined(DEEPEP_EP32_NATIVE) || defined(DEEPEP_EP32_TOKEN_PIPELINE)
             const uint32_t slots = NativeReturnSlots(stride);
 #else
             const uint32_t slots = params.tilingData->bf16Decode && stride * 4U <=
@@ -31,7 +31,7 @@ public:
             mask_ = slots - 1U;
             buffers_ = slots == 4U ? InitWaveCombineBuffers<COMBINE_NO_QUANT, true, 4U>(common, scratch_, true)
                                     : InitWaveCombineBuffers<COMBINE_NO_QUANT, true, 2U>(common, scratch_, true);
-#ifdef DEEPEP_EP32_NATIVE
+#if defined(DEEPEP_EP32_NATIVE) || defined(DEEPEP_EP32_TOKEN_PIPELINE)
             // Direct SwiGLU uses [128,136) KiB, MX scratch starts at 192 KiB, Cube at 208 KiB.
             const uint32_t bytes = slots * buffers_.slotStrideBytes;
             independent_ = bytes <= 44U * 1024U && UsePacketizedGatewayCombine(params.tilingData);
@@ -71,7 +71,7 @@ public:
         }
     }
 
-#ifdef DEEPEP_EP32_NATIVE
+#if defined(DEEPEP_EP32_NATIVE) || defined(DEEPEP_EP32_TOKEN_PIPELINE)
     __aicore__ inline bool Independent() const { return !inFlight_ || independent_; }
 
     __aicore__ inline void BeforeActivation(bool direct)
@@ -84,7 +84,7 @@ public:
     {
         if (!inFlight_) return;
         while (inFlight_) RetireOldest();
-#ifdef DEEPEP_EP32_NATIVE
+#if defined(DEEPEP_EP32_NATIVE) || defined(DEEPEP_EP32_TOKEN_PIPELINE)
         SyncFuncStatic<HardEvent::MTE2_S, EVENT_ID0>();
         // The GM activation loads gate/up on MTE2 then waits MTE2_V before its first VF.
         // Direct FIX input has no such edge. Keep the explicit handoff for a shared ring.
@@ -102,7 +102,7 @@ private:
     WaveCombineBufferConfig buffers_{};
     WaveCombineScratch scratch_{};
     bool initialized_ = false;
-#ifdef DEEPEP_EP32_NATIVE
+#if defined(DEEPEP_EP32_NATIVE) || defined(DEEPEP_EP32_TOKEN_PIPELINE)
     bool independent_ = false;
 #endif
     uint32_t mask_ = 0U, inFlight_ = 0U, nextSlot_ = 0U;
@@ -111,7 +111,7 @@ private:
     {
         const uint32_t slot = (nextSlot_ - inFlight_) & mask_;
         WaitFlag<HardEvent::MTE3_MTE2>(static_cast<TEventID>(slot));
-#ifndef DEEPEP_EP32_NATIVE
+#if !defined(DEEPEP_EP32_NATIVE) && !defined(DEEPEP_EP32_TOKEN_PIPELINE)
         // Observe completion on Scalar as well, before allowing V/Scalar to
         // overwrite stage UB. This orders through MTE2, not a global PIPE_ALL.
         SyncFuncStatic<HardEvent::MTE2_S, EVENT_ID0>();

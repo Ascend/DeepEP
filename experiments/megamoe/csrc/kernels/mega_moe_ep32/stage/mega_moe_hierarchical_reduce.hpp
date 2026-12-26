@@ -381,7 +381,15 @@ __aicore__ inline void ReduceAndPostHierarchicalToken(const MoeStageCommonConfig
     DataSyncBarrier<MemDsbT::DDR>();
     bytes += sizeof(uint32_t);
 #endif
-#ifndef DEEPEP_EP32_PACK_GROUP
+#ifdef DEEPEP_EP32_TOKEN_EPOCH
+    // The last of eight replicated scales is spare. Put the full sequence
+    // in that word, then issue one aligned Write per token (including its epoch).
+    WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(
+        params.peermemInfo.combinePartialSendPtr + offset + RETURN_BYTES - sizeof(uint32_t)),
+        static_cast<int32_t>(params.tilingData->hierarchicalSequence));
+    DataSyncBarrier<MemDsbT::DDR>();
+#endif
+#if !defined(DEEPEP_EP32_PACK_GROUP) || defined(DEEPEP_EP32_TOKEN_EPOCH)
     RocePutBytes(params.peermemInfo.combinePartialRecvPtr + target, params.peermemInfo.combinePartialSendPtr + offset,
                  bytes, HierarchicalGateway(common.rankId), roceScratch, lane + 1U);
 #endif
@@ -456,7 +464,7 @@ __aicore__ inline ReturnProgress TryProgressHierarchicalReducedCombine(const Moe
     if (!progress.initialized || progress.sentRows == progress.expectedRows) {
         return ReturnIdle;
     }
-#ifdef DEEPEP_EP32_READY_RETURN
+#if defined(DEEPEP_EP32_READY_RETURN) && !defined(DEEPEP_EP32_TOKEN_EPOCH)
     ReadyReturns batch;
 #endif
     uint32_t cursor = progress.nextRow;
@@ -493,9 +501,13 @@ __aicore__ inline ReturnProgress TryProgressHierarchicalReducedCombine(const Moe
         const uint32_t observed = GatewayCombinePacketReadyMask(params, token, mask);
 
         if (mask && observed == mask) {
-#ifdef DEEPEP_EP32_NATIVE
+#if defined(DEEPEP_EP32_NATIVE) || defined(DEEPEP_EP32_TOKEN_PIPELINE)
             if (activation && ReadGmByPassDCache(activation) > sequence) {
+#ifdef DEEPEP_EP32_TOKEN_PIPELINE
+                progress.nextRow = cursor ? cursor - 1U : progress.owned - 1U;
+#else
                 progress.nextRow = candidate;
+#endif
 #ifdef DEEPEP_EP32_DIRECT96
                 // Hold the ready candidate, but count a turn without a post toward the next CQ poll.
                 if (posts) return ReturnPosted;
@@ -515,7 +527,9 @@ __aicore__ inline ReturnProgress TryProgressHierarchicalReducedCombine(const Moe
             progress.missed = 0U;
 #endif
             pending = 0U;
-#ifdef DEEPEP_EP32_READY_RETURN
+#ifdef DEEPEP_EP32_TOKEN_EPOCH
+            // The final fragment already carries the completion word.
+#elif defined(DEEPEP_EP32_READY_RETURN)
             batch.Add(token);
             if (batch.used == 4U) batch.Flush(params, lane, HierarchicalGateway(common.rankId), roceScratch);
 #elif defined(DEEPEP_EP32_PACK_GROUP)
@@ -532,7 +546,7 @@ __aicore__ inline ReturnProgress TryProgressHierarchicalReducedCombine(const Moe
 #ifdef DEEPEP_EP32_NATIVE
     if (!posts && progress.missed < progress.owned) ++progress.missed;
 #endif
-#ifdef DEEPEP_EP32_READY_RETURN
+#if defined(DEEPEP_EP32_READY_RETURN) && !defined(DEEPEP_EP32_TOKEN_EPOCH)
     if (batch.used) batch.Flush(params, lane, HierarchicalGateway(common.rankId), roceScratch);
 #endif
     progress.nextRow = cursor;

@@ -562,11 +562,20 @@ __aicore__ inline bool ProgressHostClosure(const Params& params, uint32_t rank, 
 #endif
 #endif
 #ifndef DEEPEP_EP32_DIRECT96
+#ifdef DEEPEP_EP32_TOKEN_EPOCH
+    // All 56 jobs may write Combine rows. Reader and producer lifetimes
+    // both end at this announcement, before the gateway starts its drain.
+    while (cursor.core < params.tilingData->blockAivNum) {
+        if (static_cast<uint32_t>(ReadGmByPassDCache(ClosureSlot(params, cursor.core))) != seq) return false;
+        ++cursor.core;
+    }
+#else
     while (cursor.core < params.tilingData->aicNum) {
         if (static_cast<uint32_t>(ReadGmByPassDCache(ClosureSlot(params, cursor.core + (producers ? 32U : 0U)))) != seq)
             return false;
         ++cursor.core;
     }
+#endif
 #endif
     const uint32_t host = HierarchicalHost(rank) * 16U;
     const uint32_t first = producers ? 80U : 64U;

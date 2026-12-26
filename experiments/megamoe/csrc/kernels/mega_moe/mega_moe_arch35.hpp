@@ -1717,6 +1717,14 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
     }
     if constexpr (g_coreType == AIV) {
 #ifdef DEEPEP_MEGAMOE_ROCE
+#ifdef DEEPEP_EP32_TOKEN_EPOCH
+        // Producers release their own local stripes before blocking on any
+        // returned token. The last AIV0 closes the host while AIV1 drains.
+        constexpr bool early = true;
+        PublishCoreClosure(params_, aivJob_.jobIndex, false);
+        if (aivJob_.jobIndex + 2U == aivJob_.totalJobs)
+            CloseHost(params_, rankId_, true, hostClosure_);
+#else
         const bool early = UseInputEarlyClosure(params_.tilingData, params_.inputScaleGmAddr != nullptr);
         if (early) {
 #ifndef DEEPEP_EP32_DIRECT96
@@ -1746,6 +1754,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
 #endif
             }
         }
+#endif
         if (IsHierarchicalCombineOwner(params_.tilingData, aivJob_.jobIndex)) {
             // Routed and shared producers have released their local L1/UB resources.
             // Finish this QP's reductions before export, including on BF16 AIV1 owners.
@@ -1768,7 +1777,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
                 RoceFinishOutstanding((1U - rankId_ / 16U) * 16U + blockIdx_,
                                       HierarchicalRoceScratch(params_), blockIdx_ + 1U);
 #endif
-#ifndef DEEPEP_EP32_NATIVE
+#if !defined(DEEPEP_EP32_NATIVE) && !defined(DEEPEP_EP32_TOKEN_EPOCH)
             if (early) {
                 const uint32_t lane = HierarchicalCombineLane(params_.tilingData, aivJob_.jobIndex);
                 WaitUntilGmFlagEquals(ClosureSlot(params_, 96U), params_.tilingData->hierarchicalSequence);
@@ -1806,6 +1815,24 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
             // including ranks with no rows for this gateway. The reciprocal
             // commits then close the two-host buffer lifetime before reuse.
             const bool owner = IsHierarchicalCombineOwner(params_.tilingData, aivJob_.jobIndex);
+#ifdef DEEPEP_EP32_TOKEN_EPOCH
+            // QP1 alone closes the cross-host Dispatch reader lifetime. Other
+            // queues complete independently, including lanes with no local rows.
+            AdvanceInputEpochLocally(params_.peermemInfo.rankSyncInWorldPtr, aivJob_);
+            if (!owner || aivJob_.jobIndex == 1U) {
+                WaitUntilGmFlagEquals(ClosureSlot(params_, 97U), params_.tilingData->hierarchicalSequence);
+                DataSyncBarrier<MemDsbT::DDR>();
+            }
+            if (aivJob_.jobIndex == 1U) {
+                auto* scratch = HierarchicalRoceScratch(params_);
+                auto* commit = params_.peermemInfo.combineReduceCommitPtr;
+                RocePublishCommit(commit, reinterpret_cast<GM_ADDR>(
+                    HierarchicalSignalAddress(params_.peermemInfo, HierarchicalSignal::Sequence)),
+                    HierarchicalGateway(rankId_), scratch, 1U);
+                RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(commit),
+                               params_.tilingData->hierarchicalSequence, HierarchicalGateway(rankId_), scratch, 1U);
+            }
+#else
             if (UseInputEarlyClosure(params_.tilingData, params_.inputScaleGmAddr != nullptr)) {
 #ifndef DEEPEP_EP32_NATIVE
                 if (!owner)
@@ -1837,6 +1864,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
             PipeBarrier<PIPE_ALL>();
             if (!(UseInputEarlyClosure(params_.tilingData, params_.inputScaleGmAddr != nullptr) && params_.tilingData->aicNum == 28))
                 SyncAll<true>();
+#endif
         } else {
             CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
         }

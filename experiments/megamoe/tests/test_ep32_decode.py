@@ -10,7 +10,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_ep32_bs512_arena(tmp_path):
+@pytest.mark.parametrize("token_epoch", [False, True])
+def test_ep32_bs512_arena(tmp_path, token_epoch):
     """Check real control/payload offsets and the last token's Combine storage."""
     compiler = shutil.which("g++")
     if not compiler:
@@ -83,8 +84,22 @@ int main() {
             t.topK = topk;
             t.moeExpertPerRank = experts;
             auto owners = HierarchicalCombineOwnerCount(&t);
+#ifdef DEEPEP_EP32_TOKEN_EPOCH
+            if (h != 4096 || topk != 8 || experts != 20 || tokens < 448) continue;
+            assert(owners == 28 && UnpermuteJobCount(&t) == 28);
+            assert(PLAN_FLAG_SLOTS >= 98);
+            assert(out.commit + 512 <= out.compact);
+            const auto stride = PartialStride(h) * sizeof(float);
+            assert(stride % 512 == 0 && stride >= h + 32);
+            assert((tokens - 1) * stride + h + 32 <= tokens * h * 4);
+            for (unsigned j=0; j<28; ++j) {
+                assert(HierarchicalCombineLane(&t, 2*j+1)==j);
+                assert(!IsHierarchicalCombineOwner(&t, 2*j));
+            }
+#else
             assert(owners == (tokens > 256 && h == 4096 && topk == 8 && experts == 20 ?
                               HIERARCHICAL_COMBINE_QPS : 16U));
+#endif
             unsigned jobs = 0;
             for (unsigned j = 0; j < 56; ++j) {
                 if (!IsHierarchicalCombineOwner(&t, j)) assert(UnpermuteJobIndex(&t, j) == jobs++);
@@ -103,6 +118,8 @@ int main() {
     }
 }
 """
+    if token_epoch:
+        source = "#define DEEPEP_EP32_TOKEN_EPOCH 1\n#define DEEPEP_EP32_PACK_GROUP 1\n" + source
     exe = tmp_path / "arena"
     subprocess.run([compiler, "-std=c++17", "-DDEEPEP_MEGAMOE_ROCE", "-I.", "-Icsrc",
                     f"-I{tmp_path}", "-x", "c++", "-", "-o", exe],
@@ -368,3 +385,45 @@ int main() {
     exe = tmp_path/"ready"
     subprocess.run([compiler,"-std=c++17","-x","c++","-","-o",exe],input=code,text=True,check=True)
     subprocess.run([exe],check=True)
+
+
+def test_ep32_remote_first_stripes(tmp_path):
+    """Every source row must be sent once, including short and rotated tiles."""
+    compiler = shutil.which("g++")
+    if not compiler:
+        pytest.skip("requires C++17")
+    header = (ROOT / "csrc/kernels/mega_moe/mega_moe_wave_a8w4.hpp").read_text()
+    start = header.index("    template <class Job>\n    __aicore__ inline WorkRange RemoteFirst")
+    code = r"""
+#include <cassert>
+#include <cstdint>
+#define __aicore__
+struct Job { uint32_t jobIndex, totalJobs; };
+struct WorkRange { uint32_t start, count; };
+struct Owner {
+    struct { unsigned rankId; } commonConfig_;
+""" + header[start:header.index("#endif", start)] + r"""
+};
+int main() {
+    for (unsigned rank=0; rank<32; rank+=16)
+    for (unsigned rows=0; rows<=256; ++rows)
+    for (unsigned prefix=0; prefix<28; ++prefix) {
+        unsigned hits[256]{};
+        Owner owner{{rank}};
+        for (unsigned i=0; i<28; ++i) {
+            const Job job{i,28};
+            const auto range=owner.RemoteFirst(job,rows,prefix);
+            const int step=owner.RemoteStep(job);
+            for (unsigned j=0; j<range.count; ++j) {
+                const int t=int(range.start)+int(j)*step;
+                assert(t>=0 && unsigned(t)<rows && ++hits[t]==1);
+                assert((rank ? unsigned(t) : rows-1-t)/28==j);
+            }
+        }
+        for (unsigned i=0; i<rows; ++i) assert(hits[i]==1);
+    }
+}
+"""
+    exe = tmp_path / "remote_stripes"
+    subprocess.run([compiler, "-std=c++17", "-x", "c++", "-", "-o", exe], input=code, text=True, check=True)
+    subprocess.run([exe], check=True)
