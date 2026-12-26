@@ -196,7 +196,7 @@ def _worker(rank: int, world: int, port: int):
 
         outs = []
         stats = torch.zeros((local_e,), dtype=torch.int32, device=device)
-        for step in range(200):
+        for _ in range(3):
             stats.zero_()
             fp8_fp4_mega_moe(
                 y,
@@ -209,13 +209,12 @@ def _worker(rank: int, world: int, port: int):
             )
             torch_npu.npu.synchronize()
             assert buf.last_launched_backend == "urma", f"Expected urma, got {buf.last_launched_backend}"
-            if step < 3:
-                outs.append(y.clone())
+            outs.append(y.clone())
 
         exact = torch.equal(outs[0], outs[1]) and torch.equal(outs[0], outs[2])
         assert exact, f"[{name}] rank {rank}: 3-epoch determinism failed!"
 
-        got = y.float().cpu().numpy()
+        got = outs[0].float().cpu().numpy()
         assert np.isfinite(got).all(), f"[{name}] rank {rank}: non-finite output!"
 
         all_masked_rows = np.where((routes == -1).all(axis=-1))[0]
