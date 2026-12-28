@@ -81,7 +81,7 @@ class MixedLL:
         self._lock = self._layers[0]._lock
         sizes = tuple(view._mte_symm_bytes for view in self._layers)
         total = sum(sizes)
-        valid = all(n > 0 and n % (2 << 20) == 0 for n in sizes) and total <= 1 << 30
+        valid = all(n > 0 and n % (2 << 20) == 0 for n in sizes) and total <= 1152 << 20
         collective_check(group, "mixed partition", None if valid else f"Invalid symmetric sizes {sizes}", sizes)
         self._runtime = api._MegaRuntime(group, total, timeout)
         offset = 0
