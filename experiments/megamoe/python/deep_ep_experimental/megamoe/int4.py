@@ -57,7 +57,7 @@ class SymmBuffer:
             if any(type(value) is not int for value in shape):
                 raise TypeError("Integer MegaMoE dimensions must be integers")
             check_config(group, *shape, quant_spec, schedule)
-            self.ep16_fixpipe = os.getenv("DEEPEP_EP16_FIXPIPE", "0")
+            self.ep16_fixpipe = os.getenv("DEEPEP_EP16_FIXPIPE", "joint")
             if self.ep16_fixpipe not in ("0", "1", "joint"):
                 raise ValueError("DEEPEP_EP16_FIXPIPE must be 0, 1 or joint")
         except (TypeError, ValueError, RuntimeError) as failure:

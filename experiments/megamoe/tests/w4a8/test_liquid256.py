@@ -271,3 +271,27 @@ def test_integer_buffer_and_mask_contract():
     with pytest.raises(ValueError, match="zero weight"):
         check_integer_routing(ids, [[1.0, 0.5, 0.0]], 384, 3)
     check_routing(ids, [[1.0, 0.5, 0.0]], 384, 3, allow_mask=True)
+
+
+@pytest.mark.parametrize("setting, expected", [(None, "joint"), ("0", "0"), ("1", "1"), ("joint", "joint")])
+def test_fixpipe_buffer_default_and_overrides(monkeypatch, setting, expected):
+    """用实际缓冲区入口验证默认联合模式和显式回退，设备分配在 CPU 上模拟。"""
+    from deep_ep_experimental.megamoe import int4
+
+    if setting is None:
+        monkeypatch.delenv("DEEPEP_EP16_FIXPIPE", raising=False)
+    else:
+        monkeypatch.setenv("DEEPEP_EP16_FIXPIPE", setting)
+    group = Mock(spec=torch.distributed.ProcessGroup)
+    group.size.return_value = 16
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda group: "hccl")
+    monkeypatch.setattr(int4, "collective_check", Mock())
+    monkeypatch.setattr(int4, "npu_api", Mock())
+    monkeypatch.setattr(int4, "_MegaRuntime", Mock())
+    monkeypatch.setattr(int4, "UrmaKernels", Mock())
+    monkeypatch.setattr(torch, "device", Mock(return_value=torch.device("cpu")))
+    spec = (IntWeightSpec.liquid64(0, "in"), IntWeightSpec.liquid64(0, "out"))
+    buf = int4.SymmBuffer(group, 384, 512, 8, 3840, 1280, quant_spec=spec)
+    assert buf.ep16_fixpipe == expected
+    assert expected in int4.collective_check.call_args_list[0].args[3]
+    assert int4._MegaRuntime.call_args.args[1] == int4.symmetric_bytes(512, 3840, 384, expected == "joint")

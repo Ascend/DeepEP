@@ -123,13 +123,15 @@ Cube 的 [`LoadActivation()`](../csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm
 
 [`WaveEnd()`](../csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp#L58) 根据真实 expert ends 计算 row-aligned 计算分界。普通路径按接收行数均分并对齐 M tile。特定负载形态会使用单独边界。[`RunGmm()`](../csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp#L931) 只负责当前 wave 的 expert/row 范围，wave 完成后就能通知激活和 return epilogue。[`StreamGmm()`](../csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp#L768) 是可用时的逐专家流式调度，会在推进 FC1 的同时安排已经 ready 的 FC2 工作。
 
+在 [`SymmBuffer.__init__()`](../python/deep_ep_experimental/megamoe/int4.py#L60) 中，`DEEPEP_EP16_FIXPIPE` 默认取 `joint`。case3 每卡至少 60 个 token、专用队列、直接输入 INT8 和 G64 权重同时满足时启用联合优化。设为 `1` 只开启两层 Fixpipe，设为 `0` 恢复原计算顺序。
+
 **启用 Fixpipe 时，矩阵乘的结果如何写回？** 两层矩阵乘都用 INT32 累加。[`UrmaPlan.prepare_fixpipe()`](../python/deep_ep_experimental/megamoe/int4_urma.py#L120) 在预热时通过 [`Int4Projection.fixpipe_scales`](../python/deep_ep_experimental/megamoe/int4_weights.py#L85) 把每列比例打包成设备需要的 64 位格式，所有批量复用。[`IssueColumn()`](../csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp#L625) 在矩阵核写回结果时通过 VDEQF16 乘列比例，按 FP16 存放。行起点沿用原地址，每行有效读写字节数减半。向量核再把该值转为 FP32 并乘行比例。INT4 权重仍由向量核按 G64 解码，额外一次 FP16 舍入会影响数值。
 
 ### 7. SwiGLU、FC2 和 return quant 可以按 wave 接续
 
 **源码文件** SwiGLU 和逐行量化原语在 [`liquid.hpp`](../csrc/kernels/mega_moe_urma/int8_int4/liquid.hpp)，wave 协调、Return send 和进度发布在 [`exchange.hpp`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp)。
 
-默认配置下，FC1 INT32 dot 完成后，AIV 通过 [`ActivateStripe()`](../csrc/kernels/mega_moe_urma/int8_int4/liquid.hpp#L587) 读取 gate/up 通道比例，按 kernel 约定还原并执行 SwiGLU，再对中间激活量化为 INT8 供 FC2 使用。FC2 使用第二层 packed INT4 权重和分组参数，输出仍保留量化所需的 dot、scale 等信息。
+关闭 Fixpipe 时，FC1 INT32 dot 完成后，AIV 通过 [`ActivateStripe()`](../csrc/kernels/mega_moe_urma/int8_int4/liquid.hpp#L587) 读取 gate/up 通道比例，按 kernel 约定还原并执行 SwiGLU，再对中间激活量化为 INT8 供 FC2 使用。FC2 使用第二层 packed INT4 权重和分组参数，输出仍保留量化所需的 dot、scale 等信息。
 
 在非 `ExpertStream` 分支中，主 kernel 用 [`WaveEnd()`](../csrc/kernels/mega_moe_urma/int8_int4/liquid_gmm.hpp#L58) 生成四段边界。Cube 和 AIV 以 wave event 通知数据可用。Return quant 对已经完成的 FC2 wave 逐行处理，由 [`ReturnRowsPipelined()`](../csrc/kernels/mega_moe_urma/int8_int4/liquid.hpp#L449) 用多 bank 在搬入 dot、执行投影缩放与量化、写出 INT8 及 scale 之间交错。15 个远端 owner 负责相应 peer 方向的 Return send，其他核仍可做量化或协助工作。
 
