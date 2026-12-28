@@ -214,6 +214,7 @@ class SymmBuffer:
         urma_clos = False
         session_backend = "mte"
         use_ll = False
+        ll_cores = 0
         fallback_bytes = 0
         # Keep user requirements separate from defaults that may adapt to
         # an old weight layout. All ranks must agree on fallback permission.
@@ -284,6 +285,8 @@ class SymmBuffer:
                     need_grad,
                 ) and (size <= 8 or _matching_hccl(dist, group) is not None)
                 if use_ll:
+                    # The short directory threshold depends on the number of AIVs. All ranks must agree.
+                    ll_cores = _extension()._ll_aic_count()
                     ranks_per_node = local
             if bf16:
                 if hidden % 256 or intermediate_hidden % 256:
@@ -371,7 +374,7 @@ class SymmBuffer:
             variable_token_counts,
             self._allow_legacy,
             session_backend,
-            use_ll,
+            ll_cores,
             urma_clos,
         )
         if self._ll_view:
@@ -598,7 +601,7 @@ class SymmBuffer:
             # incompatible with LL until the window is rebound.
 
     def _bind_window(self, *, other=None):
-        """Publish the LL view only after every rank can use both planes."""
+        """Publish the LL view only after every rank agrees on the transport."""
         if not self._use_ll:
             return
         import torch
@@ -617,14 +620,24 @@ class SymmBuffer:
             collective_check(self.group, f"LL {name}", error, (name, *signature))
             return result
 
+        def gather(value, label):
+            if isinstance(self.group, StoreGroup):
+                return self.group.all_gather(value, label)
+            records = [None] * self.group.size()
+            dist.all_gather_object(records, value, group=self.group)
+            return records
+
+        def communicator():
+            pg = _matching_hccl(dist, self.group)
+            if pg is None:
+                raise RuntimeError("Multi-host LL needs an HCCL group with matching rank order and size")
+            name = pg._get_backend(torch.device("npu")).get_hccl_comm_name(pg.rank())
+            if not name:
+                raise RuntimeError("Missing HCCL communicator name")
+            return name
+
         def register():
             nonlocal lane
-            comm_name = ""
-            if self.group.size() > 8:
-                pg = _matching_hccl(dist, self.group)
-                if pg is None:
-                    raise RuntimeError("Multi-host LL needs an HCCL group with matching rank order and size")
-                comm_name = pg._get_backend(torch.device("npu")).get_hccl_comm_name(pg.rank())
             raw = require_native("MegaMoE").megamoe_workspace_address(self._runtime.native)
             lane = _extension()._WaveWindow(
                 raw + self._ll_heap_offset, self._mte_symm_bytes, packed, comm_name, self.hidden, self.num_topk
@@ -634,11 +647,7 @@ class SymmBuffer:
         def post():
             # StoreGroup accepts JSON control data only. No peer SHMEM read
             # or device barrier is needed to exchange EIDs and listen ports.
-            if isinstance(self.group, StoreGroup):
-                records = self.group.all_gather(target, "LL endpoints")
-            else:
-                records = [None] * self.group.size()
-                dist.all_gather_object(records, target, group=self.group)
+            records = gather(target, "LL endpoints")
             lane.post(bytes.fromhex("".join(records)), other)
 
         def finish():
@@ -649,6 +658,18 @@ class SymmBuffer:
 
         try:
             try:
+                comm_name = ""
+                if self.group.size() > 8:
+                    comm_name = phase("communicator", communicator)
+                    probe = getattr(_extension(), "_ll_direct_layers", None)
+                    try:
+                        layers = probe(comm_name, self.group.rank(), self.group.size()) if probe else []
+                    except RuntimeError:
+                        # A local probe failure must not strand other ranks in the layer exchange.
+                        layers = []
+                    # Only a common direct layer lets every rank skip CLOS registration.
+                    if set.intersection(*(set(ids) for ids in gather(layers, "LL direct layers"))):
+                        comm_name = ""
                 target = phase("register", register)
             except ValueError as exc:
                 # Registration is still local. All ranks saw the same failure
@@ -974,8 +995,8 @@ class SymmBuffer:
         maximum, equal, keep_ll = self._prepare_gather(error, bs, reuse_ll)
         bound = maximum
         if not equal:
-            # A power-of-two receive bound preserves the LL (64) and
-            # Wave (256) cutoffs. The actual token rows are untouched.
+            # All ranks select the directory format from this common bound.
+            # Only the receive capacity is rounded, never the local token count.
             bound = min(self.num_max_tokens_per_rank, 1 << (maximum - 1).bit_length())
         return _PreparedProtocol(bs, bound, equal, maximum), keep_ll
 
