@@ -50,6 +50,9 @@ def reference(group, model, mode, seed):
         expected = {b: run(view, mode, batch, weights, preflight=True) for b, batch in batches.items()}
     finally:
         view.destroy()
+    # The next independent reference reuses this SHMEM bootstrap endpoint.
+    # Wait for all ranks to finish teardown, outside the model-switch loop.
+    group.barrier(f"standalone {mode} released")
     return SimpleNamespace(batches=batches, weights=weights, expected=expected)
 
 
