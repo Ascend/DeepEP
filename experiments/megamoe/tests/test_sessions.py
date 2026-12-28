@@ -112,3 +112,24 @@ def test_raw_nd_weights_are_converted_once_for_ll(monkeypatch):
     assert first == second == ("prepared-l1", "prepared-l2")
     assert len(calls) == 1
     assert calls[0][2]["layout"] == "tiled"
+
+
+def test_tiled_transform_writes_preallocated_output(monkeypatch):
+    import torch
+
+    api = sessions.api
+    monkeypatch.setattr(api, "_cast_fp4_nz", lambda value: value)
+    monkeypatch.setattr(api, "_tilepack_fp4_for_nz_cast", lambda value: value)
+    monkeypatch.setattr(api, "_pack_weight_scale_blocks", lambda value: value)
+    monkeypatch.setattr(api, "_check_fp4_weight_format", lambda *args: None)
+
+    def fail_cat(*args, **kwargs):
+        raise AssertionError("chunked transform must not concatenate full tensors")
+
+    monkeypatch.setattr(torch, "cat", fail_cat)
+    weight = torch.zeros((16, 256, 32), dtype=torch.uint8)
+    scale = torch.zeros((16, 256, 1, 2), dtype=torch.float8_e4m3fn)
+    prepared = api._transform_tiled_fp4_chunks(weight, scale, is_gmm1=False, fused=True)
+
+    assert prepared[0].shape == weight.shape
+    assert prepared[1].shape == scale.shape

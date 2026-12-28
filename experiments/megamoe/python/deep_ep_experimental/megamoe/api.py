@@ -1765,8 +1765,13 @@ def _transform_tiled_fp4_chunks(weight, scale, *, is_gmm1, fused):
     """
     import torch
 
-    weights = []
-    scales = []
+    # Allocate the final tensors once.  Keeping converted chunks in a Python
+    # list and calling torch.cat would retain the complete chunk list while a
+    # second full-size destination is allocated by cat.
+    raw_output = torch.empty(weight.shape, dtype=weight.dtype, device=weight.device)
+    result_weight = _cast_fp4_nz(raw_output)
+    del raw_output
+    result_scale = torch.empty_like(scale)
     for begin in range(0, weight.shape[0], _TRANSFORM_EXPERT_CHUNK):
         end = min(begin + _TRANSFORM_EXPERT_CHUNK, weight.shape[0])
         chunk_weight = weight[begin:end]
@@ -1777,12 +1782,10 @@ def _transform_tiled_fp4_chunks(weight, scale, *, is_gmm1, fused):
         chunk_scale = _pack_weight_scale_blocks(chunk_scale)
         chunk_weight = _cast_fp4_nz(_tilepack_fp4_for_nz_cast(chunk_weight))
         _check_fp4_weight_format(chunk_weight, "routed FP4 chunk")
-        weights.append(chunk_weight)
-        scales.append(chunk_scale)
+        result_weight[begin:end].copy_(chunk_weight)
+        result_scale[begin:end].copy_(chunk_scale)
         del chunk_weight, chunk_scale
-    result_weight = torch.cat(weights, dim=0)
-    result_scale = torch.cat(scales, dim=0)
-    del weights, scales
+    _check_fp4_weight_format(result_weight, "routed FP4 result")
     return _RoutedWeightPair(
         (result_weight, result_scale),
         tiled=True,
