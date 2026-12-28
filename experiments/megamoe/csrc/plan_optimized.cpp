@@ -113,8 +113,9 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
         // scale and route-weight streams. Do not budget legacy metadata or
         // apply the ordinary Wave's packed-prefix and UB constraints here.
         using MegaMoePanel::Window;
-        TORCH_CHECK(platform.aic == 32 && platform.aiv == 64 && platform.block_dim == 32,
-                    "LL requires 32 AIC and 64 AIV");
+        TORCH_CHECK((platform.aic == 28 || platform.aic == 32) && platform.aiv == 2 * platform.aic &&
+                        platform.block_dim == platform.aic,
+                    "LL build and device core counts differ");
         TORCH_CHECK(platform.ub >= MegaMoePanel::PanelUbBytes, "Panel pipeline requires ", MegaMoePanel::PanelUbBytes,
                     " bytes of UB per AIV");
         const uint32_t inner = hidden_dim / 2U;
@@ -136,10 +137,32 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
         return {std::move(tiling), routed_base + panels * 256 * row};
     }
     t.mGroupsPerWave = optimized::CalcWaveMGroupsPerWave(is_a8w4 && !is_a4w4, bs, hidden_dim, h, platform.aic);
-    // Row combine consumes FIX completions on the second vector lane.
-    // The kernel additionally checks the row ring fits before splitting GMM1.
+    // AIV0 consumes the full FP4 gate/up tile. AIV1 owns Dispatch and row Combine.
     const bool paired = platform.block_dim == t.aicNum && t.blockAivNum == 2U * t.aicNum;
-    t.a4Schedule = is_a4w4 && paired ? 15U : 0U;
+    // ASYNC_DOWN | WHOLE_ROWS | OVERLAP_SHARED in MegaMoeA4W4Policy.
+    t.a4Schedule = is_a4w4 && paired ? 7U : 0U;
+    if (is_a4w4 && paired && local_experts > 0) {
+        // Align the wave boundary with the expected rows per expert when this
+        // takes only one extra M group. Actual routing counts still define each slice.
+        const uint64_t rows = static_cast<uint64_t>(bs) * topk;
+        const uint64_t per_group = static_cast<uint64_t>(local_experts) * optimized::L1_TILE_M_256;
+        const uint64_t groups = rows / per_group;
+        const uint32_t wave = t.mGroupsPerWave;
+        if (rows % per_group == 0 && groups && wave && wave % groups && groups % wave &&
+            ((wave + 1U) % groups == 0 || groups % (wave + 1U) == 0)) {
+            ++t.mGroupsPerWave;
+        }
+        // For short whole experts, an extra pair of GMM1 rounds can fill the tail of
+        // the wave. Only extend it by complete experts. Slice lengths stay dynamic.
+        if (bs > optimized::W4A8_WAVE_MAX_TOKENS && groups && rows % per_group == 0) {
+            const uint64_t columns = (hidden_dim + optimized::L1_TILE_N - 1U) / optimized::L1_TILE_N;
+            const uint64_t budget = (uint64_t{platform.aic} * 6U + columns - 1U) / columns;
+            const uint64_t aligned = budget / groups * groups;
+            if (aligned > t.mGroupsPerWave && aligned <= t.mGroupsPerWave * 2U) {
+                t.mGroupsPerWave = static_cast<uint32_t>(aligned);
+            }
+        }
+    }
     t.numMaxTokensPerRank = max_tokens;
     t.dispatchBufferConfig = quantized_buffers::DispatchConfig<MegaMoeOptimized::MegaMoeDispatchBufferConfig>(
         t, DispatchCopyBytes(t), platform.ub);
@@ -154,16 +177,12 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
         // DispatchNextWave drains the previous Combine ring, but the AIC can
         // already be writing GMM1 rows at A4DispatchLimit. Split only the
         // index batch, keeping the global receive capacity and copy slots.
-        constexpr uint32_t step = 256U;
+        constexpr uint32_t step = Layout::RouteStep;
         const uint32_t fixed = DispatchFixedBytes(t);
         TORCH_CHECK(fixed + step * sizeof(int32_t) <= Layout::A4DispatchLimit,
                     "A4W4 dispatch cannot fit an aligned route batch below the GMM1 tile");
-        auto& c = t.dispatchBufferConfig;
-        const uint32_t limit = (Layout::A4DispatchLimit - fixed) / (step * sizeof(int32_t)) * step;
-        if (static_cast<uint32_t>(c.routeItemsPerBatch) > limit) {
-            c.routeItemsPerBatch = static_cast<int32_t>(limit);
-            c.routeBatchCount = static_cast<int32_t>(CeilDiv(max_tokens, limit));
-        }
+        optimized::LimitRouteBatch(t.dispatchBufferConfig,
+                                   optimized::RouteBatchCapacity(Layout::A4DispatchLimit - fixed), max_tokens);
     } else if (is_a8w4) {
         optimized::FitAiv1Dispatch(t, platform.ub, MegaMoeOptimized::MIN_DISPATCH_BUFFER_COUNT,
                                    optimized::Aiv1AsyncEvents::CombineSlots);
@@ -191,14 +210,16 @@ std::map<std::string, int64_t> Plan::flash_schedule() const
     using MegaMoePanel::PullLayout;
     const auto dispatch = t.panelPipeline ? PullLayout::endOffset(is_a4w4_) - PullLayout::Bases + 32U
                                           : DispatchFixedBytes(t) + c.routeItemsPerBatch * 4U;
-    const auto remote = t.panelPipeline && t.epWorldSize > 8U ? t.epWorldSize - 8U : 0U;
+    const auto remote = t.panelPipeline && t.peerChannels != 1U && t.epWorldSize > 8U ? t.epWorldSize - 8U : 0U;
+    const uint32_t narrow = t.aicNum / 4U;
     return {{"uses_ll", t.panelPipeline},
+            {"aic_num", t.aicNum},
             {"ctp_planes", remote ? 2 : 0},
             {"variable_token_counts", t.variableTokenCounts},
             {"all_equal", t.allEqual},
             {"protocol_bs", t.protocolBs},
-            {"ll_short", t.panelPipeline && MegaMoePanel::Window::singleOwner(t.protocolBs)},
-            {"ctp_owners", std::min(remote, 24U) + std::min(remote, 8U)},
+            {"ll_short", t.panelPipeline && t.protocolBs <= 2U * t.aicNum},
+            {"ctp_owners", std::min(remote, t.aicNum - narrow) + std::min(remote, narrow)},
             {"a4_mte_schedule", t.a4Schedule},
             {"wave_groups", t.mGroupsPerWave},
             {"dispatch_slots", c.bufferCount},

@@ -330,12 +330,25 @@ __aicore__ inline void PublishSharedExpertTileCompletion(uint32_t rowTileOffset,
     AscendC::AtomicAdd(GetCombineSyncCounterAddress(sharedExpertCounterBase, tokenGroupIndex), int32_t(1));
 }
 
-__aicore__ inline void NotifySharedExpertTileCompletion(uint32_t rowTileOffset, __gm__ int32_t* sharedExpertCounterBase)
-{
-    AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
-    AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
-    PublishSharedExpertTileCompletion(rowTileOffset, sharedExpertCounterBase);
-}
+// A deferred FIX publishes the preceding tile on the next iteration.
+// Each core must drain its last tile before leaving the shared projection.
+struct SharedTileCompletion {
+    uint32_t pendingRow = 0;
+
+    __aicore__ inline void Drain(__gm__ int32_t* counter) const
+    {
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+        PublishSharedExpertTileCompletion(pendingRow, counter);
+    }
+
+    __aicore__ inline void Record(uint32_t row, __gm__ int32_t* counter, bool defer, bool first)
+    {
+        if (defer && !first) Drain(counter);
+        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
+        pendingRow = row;
+        if (!defer) Drain(counter);
+    }
+};
 
 namespace GmmKernel {
 
@@ -400,6 +413,8 @@ __aicore__ inline void Gmm2AicMmadA8W4(BlockMmad& blockMmad, Scheduler& schedule
                                        uint32_t expertTokenCount, uint32_t rowOffsetInExpert,
                                        int32_t* gmTileSequence = nullptr)
 {
+    const bool deferShared = IsShared && !AivWriteback && config.m > W4A8_WAVE_MAX_TOKENS;
+    SharedTileCompletion completion;
     uint32_t lastWaveWaited = static_cast<uint32_t>(-1);
     GroupSyncSlotLayout groupSyncSlotLayout{};
     for (uint32_t loopIdx = startLoopIdx; loopIdx < tileNum; loopIdx += config.blockNum) {
@@ -438,7 +453,12 @@ __aicore__ inline void Gmm2AicMmadA8W4(BlockMmad& blockMmad, Scheduler& schedule
             AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
             AscendC::WriteGmByPassDCache(gmmAddrInfo.gmmToEpilogueFlag, ++(*gmTileSequence));
         } else if constexpr (IsShared) {
-            NotifySharedExpertTileCompletion(mLoc, gmmAddrInfo.sharedExpertGmm2TileCounter);
+            completion.Record(mLoc, gmmAddrInfo.sharedExpertGmm2TileCounter, deferShared, loopIdx == startLoopIdx);
+        }
+    }
+    if constexpr (IsShared && !AivWriteback) {
+        if (deferShared && startLoopIdx < tileNum) {
+            completion.Drain(gmmAddrInfo.sharedExpertGmm2TileCounter);
         }
     }
 }
@@ -571,9 +591,11 @@ __aicore__ inline void RunGmm2A8W4(const AscendC::Shape<int64_t, int64_t, int64_
                                         IsShared, false, IsWaveFlagGrained, SourceGmm1Fused>;
     auto config = GmmConfig::BuildGmm2ProblemConfig(problemShape, blockJob, Gmm1TileM);
 
-    GmmKernel::BlockScheduler scheduler({config.m, config.outputN, config.k},
-                                        GmmKernel::BlockScheduler::Params{Te::MakeCoord(
-                                            static_cast<int64_t>(config.tileM), static_cast<int64_t>(config.tileN))});
+    GmmKernel::WeightLocalScheduler<TokenCombine && SourceGmm1Fused> scheduler(
+        {config.m, config.outputN, config.k},
+        GmmKernel::BlockScheduler::Params{
+            Te::MakeCoord(static_cast<int64_t>(config.tileM), static_cast<int64_t>(config.tileN))},
+        config.blockNum);
     uint32_t tileNum = scheduler.GetTileNum();
     uint32_t startLoopIdx = GetGmmFirstOwnedTile(config.blockIdx, config.blockNum, startBlockIdx, reverseBlocks);
     if (startLoopIdx >= tileNum) {
@@ -586,10 +608,9 @@ __aicore__ inline void RunGmm2A8W4(const AscendC::Shape<int64_t, int64_t, int64_
                   "GMM2 pipeline/config types must match");
     Kernel* kernel = nullptr;
     if constexpr (!std::is_same_v<WaveKernel, std::nullptr_t>) kernel = waveContext;
-    GmmKernel::Gmm2ExecA8W4<ElementC, IsShared, NotifyCombineTileReady, TokenCombine, AivWriteback,
-                            GmmKernel::BlockScheduler, decltype(config)>(scheduler, gmmAddrInfo, config, startLoopIdx,
-                                                                         tileNum, expertTokenCount, rowOffsetInExpert,
-                                                                         params, gmTileSequence, kernel);
+    GmmKernel::Gmm2ExecA8W4<ElementC, IsShared, NotifyCombineTileReady, TokenCombine, AivWriteback, decltype(scheduler),
+                            decltype(config)>(scheduler, gmmAddrInfo, config, startLoopIdx, tileNum, expertTokenCount,
+                                              rowOffsetInExpert, params, gmTileSequence, kernel);
 
     startBlockIdx = (startBlockIdx + tileNum) % config.blockNum;
 }

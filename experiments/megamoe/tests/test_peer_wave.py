@@ -196,6 +196,24 @@ def test_extended_shapes_support_registered_ll(peer, mma, h, inner, k, experts, 
 @pytest.mark.parametrize("variable", [False, True])
 @pytest.mark.parametrize("pre", [False, True])
 def test_ll_window_geometry(peer, backend, monkeypatch, mma, world, experts, h, inner, k, shared, variable, pre):
+    check_window(backend, monkeypatch, mma, world, experts, h, inner, k, shared, variable, pre)
+
+
+@pytest.mark.parametrize("peer_layers,direct", [([1, 2], True), ([3], False), ([], False), (None, False)])
+def test_ll_direct_requires_common_layer(backend, monkeypatch, peer_layers, direct):
+    def layers(name, rank, size):
+        assert (name, rank, size) == ("ep64", 0, 16)
+        if peer_layers is None:
+            raise RuntimeError("topology unavailable")
+        return [1]
+
+    backend.ext._ll_direct_layers = layers
+    check_window(backend, monkeypatch, "fp4xfp4", 16, 384, 5120, 2304, 6, 1, False, False, peer_layers, direct)
+
+
+def check_window(
+    backend, monkeypatch, mma, world, experts, h, inner, k, shared, variable, pre, peer_layers=None, direct=False
+):
     # Exercise the public constructor, including the native registration ABI.
     dist, ext = backend.dist, backend.ext
     ext.ll_device_supported = lambda: True
@@ -205,7 +223,14 @@ def test_ll_window_geometry(peer, backend, monkeypatch, mma, world, experts, h, 
     dist.get_world_size = lambda group: group.size()
     dist.is_initialized = lambda: world > 8
     dist.get_backend = lambda group: "hccl"
-    dist.all_gather_object = lambda rows, value, **kw: rows.__setitem__(slice(None), [value] * len(rows))
+
+    def all_gather(rows, value, **kw):
+        rows[:] = [value] * len(rows)
+        if value == [1] and peer_layers is not None:
+            rows[-1] = peer_layers
+
+    dist.all_gather_object = all_gather
+    clos = world > 8 and not direct
     backend.buffer._runtime.stream.synchronize = lambda: None
     ext.buffer_size = lambda *args, **kwargs: 2 << 20
     packed = mma == "fp4xfp4"
@@ -214,8 +239,8 @@ def test_ll_window_geometry(peer, backend, monkeypatch, mma, world, experts, h, 
     def window(*args):
         calls.append(args)
         return SimpleNamespace(
-            channels=42 if world > 8 else 1,
-            target=lambda: b"1" if world > 8 else b"",
+            channels=42 if clos else 1,
+            target=lambda: b"1" if clos else b"",
             post=lambda *args: None,
             finish=lambda: None,
             input=lambda data, scale: data,
@@ -238,8 +263,8 @@ def test_ll_window_geometry(peer, backend, monkeypatch, mma, world, experts, h, 
         variable_token_counts=variable,
     )
     try:
-        assert calls == [(4096, 2 << 20, packed, "ep64" if world > 8 else "", h, k)]
-        assert buf._session_backend == "mte" and buf.uses_ll and buf._ll_channels == (42 if world > 8 else 1)
+        assert calls == [(4096, 2 << 20, packed, "ep64" if clos else "", h, k)]
+        assert buf._session_backend == "mte" and buf.uses_ll and buf._ll_channels == (42 if clos else 1)
         assert buf.topk_idx.shape == (32, k)
         assert (buf.x_fp4_sf if packed else buf.x_sf).shape == (32, h // 32)
     finally:

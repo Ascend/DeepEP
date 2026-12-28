@@ -377,14 +377,13 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
 
 // 原型：MegaMoe::Unpermute。执行当前 token 分区的完整 Unpermute 流水。
 template <uint8_t CombineMode, typename TopkWeightsType, bool Preweight, uint32_t Gmm1TileM>
-__aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, const MoeStageCommonConfig& common,
-                                       const Params& params, TokenUnpermuteScratch& scratch,
-                                       const MegaMoeUnpermuteBufferConfig& bufferConfig)
+__aicore__ inline void UnpermuteRange(const TokenUnpermuteConfig& context, const MoeStageCommonConfig& common,
+                                      const Params& params, TokenUnpermuteScratch& scratch,
+                                      const MegaMoeUnpermuteBufferConfig& bufferConfig, WorkRange tokenRange)
 {
     if constexpr (g_coreType == AIC) {
         return;
     }
-    WorkRange tokenRange = TilingByJobContext(common.tokenNum, context.job.jobIndex, context.job.totalJobs, 1U);
     if (tokenRange.count == 0U) {
         return;
     }
@@ -423,6 +422,34 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
             batchTokenCount, outputBufferEvent);
     }
     WaitFlag<HardEvent::MTE3_V>(outputBufferEvent);
+}
+
+template <uint8_t CombineMode, typename TopkWeightsType, bool Preweight, uint32_t Gmm1TileM>
+__aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, const MoeStageCommonConfig& common,
+                                       const Params& params, TokenUnpermuteScratch& scratch,
+                                       const MegaMoeUnpermuteBufferConfig& bufferConfig)
+{
+    if constexpr (g_coreType == AIC) return;
+    // Distribute each ready shared-expert tile across the AIVs. With contiguous
+    // ownership, the last lanes process their entire range after the last tile.
+    const auto job = context.job;
+    constexpr uint32_t stripe = 4U;
+    const auto mode = params.tilingData->groupedMatmulMode;
+    const bool striped = mode == GROUPED_MATMUL_MODE_A4W4 ||
+                         (mode == GROUPED_MATMUL_MODE_A8W4 && common.tokenNum > W4A8_WAVE_MAX_TOKENS);
+    if (striped && common.sharedExpertNum == 1U && !params.tilingData->rmsWeight &&
+        common.tokenNum >= job.totalJobs * stripe * 4U) {
+        for (uint32_t row = job.jobIndex * stripe; row < common.tokenNum; row += job.totalJobs * stripe) {
+            const uint32_t rem = common.tokenNum - row;
+            WorkRange part{.start = row, .count = rem < stripe ? rem : stripe};
+            UnpermuteRange<CombineMode, TopkWeightsType, Preweight, Gmm1TileM>(context, common, params, scratch,
+                                                                               bufferConfig, part);
+        }
+        return;
+    }
+    UnpermuteRange<CombineMode, TopkWeightsType, Preweight, Gmm1TileM>(
+        context, common, params, scratch, bufferConfig,
+        TilingByJobContext(common.tokenNum, job.jobIndex, job.totalJobs, 1U));
 }
 
 }  // namespace MegaMoeOptimizedImpl

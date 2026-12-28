@@ -180,7 +180,7 @@ def _needs_hccl(policy, world, per_host, capacity):
     )
 
 
-def expected_ctp_rows(incoming, rank):
+def expected_ctp_rows(incoming, rank, cores=32):
     """Predict this expert rank's CTP writes from source-by-local-expert counts."""
     import numpy as np
 
@@ -189,8 +189,8 @@ def expected_ctp_rows(incoming, rank):
         return 0
     incoming = np.asarray(incoming)
     peers = np.arange(world)
-    # At 24 or more remote ranks all 32 senders have an SQ on their plane.
-    if world >= 32:
+    # The larger plane owns three of every four lanes.
+    if world - 8 >= cores - cores // 4:
         return int(incoming[peers // 8 != rank // 8].sum())
 
     # At EP16/24 the remaining senders use MTE even for some remote rows.
@@ -217,7 +217,7 @@ def expected_ctp_rows(incoming, rank):
             pos = (first + row) * stride % rows
             remote = (pos < local_begin) | (pos >= local_end)
             # Invert the return stripe to identify each row's SQ owner.
-            lanes = (row - 7 * block + phase + rank // 8) % 32
+            lanes = (row - 7 * block + phase + rank // 8) % cores
             slots = np.where(lanes % 4 == 3, lanes // 4, lanes // 4 * 3 + lanes % 4)
             sent += int(np.count_nonzero(remote & (slots < world - 8)))
             first, block = end, block + 1
@@ -561,7 +561,10 @@ def run(args, config, group):
 
                 hist = np.bincount(ids.ravel(), minlength=model["num_experts"])
                 counts = np.asarray(group.all_gather(hist.tolist(), f"routes BS={bs}")).reshape(world, world, -1)
-                expected = expected_ctp_rows(counts[:, rank, :], rank)
+                schedule = buffer.flash_schedule
+                expected = (
+                    expected_ctp_rows(counts[:, rank, :], rank, schedule["aic_num"]) if schedule["ctp_planes"] else 0
+                )
                 sent = group.all_gather((buffer.ctp_rows, expected), f"CTP rows BS={bs}")
                 for row in reports:
                     row["ctp_rows"], row["expected_ctp_rows"] = sent[row["rank"]]

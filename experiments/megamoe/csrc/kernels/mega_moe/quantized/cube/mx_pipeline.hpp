@@ -50,7 +50,7 @@ struct Engine {
         const auto event = t.up ? WaitG1 : WaitG2;
         clock.start(event, t.block, t.column);
         if (t.up) {
-            f.wait(Pulled, t.block, t.rows < 32U ? t.rows : 32U);
+            f.wait(Pulled, t.block, t.rows < Window::MatrixCores ? t.rows : Window::MatrixCores);
         } else {
             f.wait(t.shared ? SharedUp : Up, t.block, f.upCols());
             if (Packed && t.rows > 128) f.wait(t.shared ? SharedUpper : Upper, t.block, f.upCols());

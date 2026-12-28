@@ -808,6 +808,7 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessMoeExpertStag
     GmmRuntimeState gmm1RuntimeState{startBlockIdx_, vecSetSyncCom, gmm1PingPongIdx_};
 
     ExpertTokenPosition waveBeginPosition{};
+    uint64_t ahead = 0;
     ExpertTokenPosition dispatchPosition{};
     ExpertTokenPosition gmm1Cursor{};
     ExpertTokenPosition gmm2Cursor{};
@@ -824,12 +825,35 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessMoeExpertStag
         timer_.SetWave(static_cast<int64_t>(wave));
         if constexpr (g_coreType == AIV) {
             if (GetSubBlockIdx() == 1U) {
-                if (wave == 0U) DispatchNextWave(dispatchPosition);
-                waveEndPosition = dispatchPosition;
-                if (waveEndPosition.expertIdx < moeExpertPerRank_) {
-                    timer_.SetWave(static_cast<int64_t>(wave + 1U));
-                    DispatchNextWave(dispatchPosition);
+                if (A4W4 && rowCombine_ && !splitRows_) {
+                    // The dispatch cursor can lead the compute cursor. The latter determines
+                    // which expert slices are eligible for Combine in the current wave.
+                    while (dispatchPosition.expertIdx < moeExpertPerRank_) {
+                        if (ahead >= wave + 2U) {
+                            if (wave || !Enabled(A4W4Policy::OVERLAP_SHARED) || !sharedExpertNum_) break;
+                            auto* done =
+                                reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.flagSharedActivationDonePtr);
+                            if (!done || ReadGmByPassDCache(done + blockIdx_ * INT_CACHELINE)) break;
+                        }
+                        timer_.SetWave(static_cast<int64_t>(ahead++));
+                        DispatchNextWave(dispatchPosition);
+                    }
+                    uint32_t groups = 0;
+                    while (waveEndPosition.expertIdx < moeExpertPerRank_ && groups < mGroupsPerWave_) {
+                        waveEndPosition = PlanNextExpertTokenRangeInWave<WAVE_ROWS>(
+                                              params_.workspaceInfo.expertRevTokenNumsPtr, countWorkspace_,
+                                              moeExpertPerRank_, mGroupsPerWave_, groups, waveEndPosition)
+                                              .end;
+                    }
                     timer_.SetWave(static_cast<int64_t>(wave));
+                } else {
+                    if (wave == 0U) DispatchNextWave(dispatchPosition);
+                    waveEndPosition = dispatchPosition;
+                    if (waveEndPosition.expertIdx < moeExpertPerRank_) {
+                        timer_.SetWave(static_cast<int64_t>(wave + 1U));
+                        DispatchNextWave(dispatchPosition);
+                        timer_.SetWave(static_cast<int64_t>(wave));
+                    }
                 }
                 if (!splitRows_) AdvanceStartBlockIdxForSkippedGmm1(waveBeginPosition, waveEndPosition);
             }
@@ -876,10 +900,20 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessGmmPipeline()
     const bool overlap = Enabled(A4W4Policy::OVERLAP_SHARED) && sharedExpertNum_ != 0U &&
                          params_.workspaceInfo.flagSharedActivationDonePtr != nullptr;
     if (overlap) {
-        // The MTE count table uses a world handshake. Complete it before
-        // separating AIV0 for shared FP8 and AIV1 for Dispatch.
-        exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::CROSS_RANK_SYNC_INPUT);
-        CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
+        if constexpr (g_coreType == AIV) {
+            if (GetSubBlockIdx() == 1U) {
+                exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::CROSS_RANK_SYNC_INPUT);
+                const AivJobContext routeJob{.jobIndex = blockIdx_, .totalJobs = blockNum_};
+                // The first word of each reset line signals shared activation completion.
+                // The second half is reserved here for the dispatch-lane handshake.
+                static_assert(INT_CACHELINE == 16);
+                GM_ADDR sync = params_.workspaceInfo.flagSharedActivationDonePtr + 8U * sizeof(int32_t);
+                timer_.Start(OptimizedAscendTimer::AIV_INPUT_CROSS_RANK_SYNC);
+                CrossRankSyncInWorldSize<true>(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, routeJob,
+                                               aivCoreIdx_ - GetSubBlockIdx(), sync);
+                timer_.End(OptimizedAscendTimer::AIV_INPUT_CROSS_RANK_SYNC);
+            }
+        }
     }
     // AIC and AIV0 own shared FP8. AIV1 can collect counts and feed the first routed tile.
     if (sharedExpertNum_ && (!overlap || g_coreType == AIC || GetSubBlockIdx() == 0U)) {

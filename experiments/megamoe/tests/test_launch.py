@@ -136,8 +136,8 @@ def test_ctp_rows_follow_available_sender_queues(world, expected):
     assert expected_ctp_rows(counts, rank=0) == expected
 
 
-@pytest.mark.parametrize("world,experts,topk,expected", [(16, 352, 8, 2045), (24, 384, 6, 3074)])
-def test_partial_ctp_planes_follow_multi_panel_order(world, experts, topk, expected):
+@pytest.mark.parametrize("world,experts,topk,expected,expected28", [(16, 352, 8, 2045, 2208), (24, 384, 6, 3074, 3352)])
+def test_partial_ctp_planes_follow_multi_panel_order(world, experts, topk, expected, expected28):
     import numpy as np
     from deep_ep_experimental.megamoe.benchmark import expected_ctp_rows
 
@@ -148,6 +148,7 @@ def test_partial_ctp_planes_follow_multi_panel_order(world, experts, topk, expec
     local = experts // world
     counts = np.array([np.bincount(r[r % world == 0] // world % local, minlength=local) for r in routes])
     assert expected_ctp_rows(counts, 0) == expected
+    assert expected_ctp_rows(counts, 0, 28) == expected28
 
 
 @pytest.mark.parametrize("world", [4, 8, 16, 32, 64])

@@ -47,7 +47,7 @@ def urma_min_bs(world: int, intermediate: int, topk: int, num_shared_experts: in
       - EP8: 4.0 * I_eff * max(1.0, I_eff / 1792.0) ** 3
 
     Returns None for EP sizes without a calibrated performance crossover (e.g. EP16),
-    which stay on MTE unless MTE cannot support the shape or exceeds its 1 GiB SHMEM limit.
+    which stay on MTE unless MTE cannot support the shape or exceeds its MTE SHMEM limit.
     """
     if world not in (4, 8) or intermediate <= 0 or topk <= 0 or num_shared_experts < 0:
         return None
@@ -140,7 +140,7 @@ def select_session_backend(
     min_bs = urma_min_bs(world, intermediate, topk, num_shared_experts)
     if min_bs is not None and min_bs <= URMA_MAX_BS and max_tokens >= min_bs:
         return "urma"
-    # If MTE cannot run this shape (e.g. intermediate > 4096, hidden < 1024, or >1GiB SHMEM) while URMA can, use URMA.
+    # If MTE cannot run this shape (e.g. intermediate > 4096, hidden < 1024, or insufficient SHMEM) while URMA can, use URMA.
     if not mte_config_supported(
         world, num_experts, max_tokens, topk, hidden, intermediate, mma_type, num_shared_experts
     ):
