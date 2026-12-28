@@ -452,37 +452,6 @@ python -m pip install -r experiments/megamoe/tests/requirements.txt
 python -m pytest experiments/megamoe/tests -q
 ```
 
-### MTE 量化入口回归
-
-设备代码按功能组织在 `csrc/kernels/mega_moe/`。Legacy 和 Optimized 各自保留原有的 Wave 调度流程。
-对于原来两套实现中的同名文件，Legacy 保留原名，Optimized 在扩展名前追加 `_quant`。
-两个编译单元直接包含各自的头文件，链接到同一个动态库。
-Legacy 和 Optimized 的通信记录分别使用权重槽 3 和 7。
-
-| 设备入口 | A8W4 | A8W8 | A4W4 |
-|---|---|---|---|
-| `mega_moe.cpp` | `mega_moe_wave_a8w4.hpp` | `mega_moe_wave_a8w8.hpp` | 不支持 |
-| `mega_moe_quant.cpp` | `mega_moe_wave_a8w4_quant.hpp` | `mega_moe_wave_a8w8_quant.hpp` | `mega_moe_quant_wave_a4w4.hpp` |
-
-`Plan::forward` 根据 `use_optimized` 直接调用两个 C 入口之一。
-Legacy 调用 `mega_moe_kernel_do`，传入 224 字节的 Tiling 和共享权重是否为 FP8 的标志。
-Optimized 调用 `mega_moe_optimized_kernel_do`，传入 256 字节的 Tiling、计算重放标志及可选的 FP4 输入指针。
-Optimized 入口按 `panelPipeline` 决定是否进入 Panel。
-A8W4 的两套基类分别为 `mega_moe_arch35.hpp` 和 `mega_moe_arch35_quant.hpp`。
-Optimized A8W8 和 A4W4 复用 `mega_moe_wave_mx.hpp`。
-
-在安装了被测 wheel 的单机上运行以下测试。使用相同的卡数和输入对比重构前后的输出摘要，并确认各自通过 CPU 参考误差和逐专家计数检查。
-
-```bash
-OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 DEEPEP_SHMEM_ENDPOINT=tcp://127.0.0.1:29631 \
-  python -m torch.distributed.run --standalone --nproc-per-node=4 \
-  experiments/megamoe/tests/mte_quantized_accuracy.py
-```
-
-L1/L2 使用 FP8 共享权重，L3/L4 使用 FP4 共享权重，两组分别覆盖 BS 256 和 257。
-L5 通过原生 `Plan.forward(use_optimized=False)` 检查 Legacy A8W8。O1/O2 通过公开接口检查 Optimized A8W4 和 A8W8。
-该组测试只覆盖普通 MTE Wave。LL Panel、A4W4、变长输入和计算重放需单独运行相应用例。
-
 | 设备验证路径 | 精度对照 | 性能和打点 |
 | --- | --- | --- |
 | W4A8 推理 | 同输入的 CPU Golden，对比全量输出和专家计数，包含配置的共享专家 | profiler 统计前向 kernel 耗时；Timer 单独采集 |
