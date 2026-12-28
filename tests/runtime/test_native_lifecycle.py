@@ -65,6 +65,7 @@ def _build_lifecycle(tmp_path_factory, *options):
         "multi-buffer",
         "multi-config",
         "multi-init-fault",
+        "multi-init-rollback",
         "instance-limit",
         "udma",
         "qp-masks",

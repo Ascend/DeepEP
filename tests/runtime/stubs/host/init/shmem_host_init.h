@@ -5,6 +5,8 @@
 #include <cstdint>
 constexpr int ACLSHMEM_MAX_IP_PORT_LEN = 64;
 constexpr int ACLSHMEM_STATUS_NOT_INITIALIZED = 0;
+constexpr int ACLSHMEM_STATUS_SHM_CREATED = 1;
+constexpr int ACLSHMEM_INNER_ERROR = -4;
 constexpr int ACLSHMEM_DATA_OP_MTE = 1;
 constexpr int ACLSHMEM_DATA_OP_UDMA = 8;
 using data_op_engine_type_t = int;

@@ -103,6 +103,12 @@ def _worker(rank, store):
                     buffer._prepare_shmem_bootstrap(
                         dist.group.WORLD, None, rank, 2, 1 << 21, options[0], False, None, udma_schedule=options[1]
                     )
+            # Peers must agree on when they will enter the UID collective.
+            with pytest.raises(ValueError, match="same workspace/transport"):
+                recovery = dict(enable_fast_recovery=True, defer_uid=bool(rank))
+                buffer._prepare_shmem_bootstrap(
+                    dist.group.WORLD, None, rank, 2, 1 << 21, "udma", False, None, **recovery
+                )
             assert not any(calls.values())
             patch.setattr(_jit, "prepare", lambda *args: None)
             instance = construct()

@@ -14,6 +14,7 @@
 #include "common/check.h"
 #include "common/dispatch_output.h"
 #include "common/platform.h"
+#include "common/types.h"
 #ifndef DEEPEP_DISPATCH_AOT
 #include "jit/runtime.hpp"
 #endif
@@ -22,6 +23,7 @@
 #include "ops/combine.h"
 #include "ops/dispatch.h"
 #include "ops/permute.h"
+#include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "shmem.h"
 #include "tiling/platform/platform_ascendc.h"
 
@@ -134,7 +136,7 @@ BufferRuntime::BufferRuntime(int64_t rank, int64_t num_ranks, int64_t num_bytes,
                              int64_t udma_ranks_per_group, int64_t udma_peers_per_group_per_worker,
                              int64_t udma_workers_per_peer, int64_t udma_qps_per_worker, bool auto_resources,
                              std::string auto_qp_plans, bool combine_notify, bool fused_layout_notify,
-                             int64_t shmem_init_timeout_secs)
+                             int64_t shmem_init_timeout_secs, bool defer_for_rebuild)
     : rank_(rank),
       num_ranks_(num_ranks),
       num_bytes_(num_bytes),
@@ -147,7 +149,7 @@ BufferRuntime::BufferRuntime(int64_t rank, int64_t num_ranks, int64_t num_bytes,
           rank, num_ranks, ip_port, data_op_engine_type_, use_1g_huge_pages, unique_id, bootstrap_key, shared_jetty,
           token_schedule, udma_dispatch_peer_order, udma_combine_peer_order, udma_ranks_per_group,
           udma_peers_per_group_per_worker, udma_workers_per_peer, udma_qps_per_worker, auto_resources, auto_qp_plans,
-          combine_notify, fused_layout_notify, shmem_init_timeout_secs)),
+          combine_notify, fused_layout_notify, shmem_init_timeout_secs, defer_for_rebuild)),
       notify_host_wait_(shmem_->HostWaitControl())
 {
 #ifdef DEEPEP_DISPATCH_AOT
@@ -165,6 +167,9 @@ BufferRuntime::BufferRuntime(int64_t rank, int64_t num_ranks, int64_t num_bytes,
 #endif
     ValidateHugePageMode(use_1g_huge_pages_, num_bytes_, data_op_engine_type_);
     num_device_aiv_ = GetDeviceNumAiv();
+    if (defer_for_rebuild) {
+        TORCH_CHECK(transport_ == "udma" && !token_schedule, "rebuild requires peer UDMA");
+    }
     try {
         if (use_1g_huge_pages_) {
             // The fixed prefix owns the workspace; the tail owns comm metadata
@@ -180,9 +185,11 @@ BufferRuntime::BufferRuntime(int64_t rank, int64_t num_ranks, int64_t num_bytes,
         DestroyNoThrow();
         throw std::runtime_error("failed to initialize CANN SHMEM transport '" + transport_ + "': " + error.what());
     }
+    if (defer_for_rebuild) return;
     initialized_ = true;
     try {
         AllocateCommMeta();
+        AllocateOutputControl();
         AllocateWorkspace();
         if (transport_ == "udma") kernel_trace_ = trace::KernelTrace::Open();
     } catch (...) {
@@ -212,6 +219,13 @@ void BufferRuntime::Barrier()
 {
     if (!IsInitialized()) {
         throw std::runtime_error("Buffer runtime is not initialized");
+    }
+    if (shmem_->Recovery()) {
+        // V1's public barrier is host blocking. Order its tracked kernel on
+        // the same stream as the other phases instead of a transient stream.
+        ElasticBarrier(1);
+        ASCEND_DEEPEP_CHECK_ACL(aclrtSynchronizeStream(c10_npu::getCurrentNPUStream().stream()));
+        return;
     }
     shmem_->Barrier();
 }
@@ -245,6 +259,76 @@ void BufferRuntime::AbortHostWait()
     notify_host_wait_->Abort();
 }
 
+void BufferRuntime::EnableFastRecovery(int64_t generation)
+{
+    TORCH_CHECK(!symmetric_workspace_active_, "enable fast recovery at construction only");
+    RequireShmem().EnableFastRecovery(generation);
+}
+
+// Execute one operation per call. Python coordinates rank readiness between
+// operations, including the symmetric allocations with their own SHMEM barriers.
+void BufferRuntime::RebuildStep(std::string stage, std::vector<int64_t> unique_id)
+{
+    TORCH_CHECK(shmem_ && shmem_->Rebuilding(), "no SHMEM rebuild in progress");
+    TORCH_CHECK(unique_id.empty() || stage == "connect", "only connect accepts a SHMEM unique ID");
+    if (stage == "prepare") {
+        shmem_->Init();
+    } else if (stage == "connect") {
+        shmem_->ConnectForRebuild(std::move(unique_id));
+    } else if (stage == "instance_submit") {
+        shmem_->SubmitInstanceBarrier();
+    } else if (stage == "instance_wait") {
+        shmem_->FinishInstanceBarrier();
+    } else if (stage == "metadata") {
+        TORCH_CHECK(shmem_->Initialized() && !comm_meta_ptr_, "invalid rebuild metadata stage");
+        AllocateCommMeta();
+    } else if (stage == "control") {
+        TORCH_CHECK(comm_meta_ptr_ && !dispatch_output_control_, "invalid rebuild control stage");
+        AllocateOutputControl();
+    } else if (stage == "workspace") {
+        TORCH_CHECK(dispatch_output_control_ && !initialized_, "invalid rebuild workspace stage");
+        AllocateWorkspace();
+        kernel_trace_ = trace::KernelTrace::Open();
+        initialized_ = true;
+    } else if (stage == "stream_wait") {
+        // V2 waits once for the compute dependency and again after the submission vote.
+        auto& shmem = RequireShmem();
+        TORCH_CHECK(shmem.Recovery(), "fast recovery is disabled");
+        shmem.WaitRebuildStream(c10_npu::getCurrentNPUStream().stream());
+    } else if (stage == "stream_submit") {
+        TORCH_CHECK(RequireShmem().Recovery(), "fast recovery is disabled");
+        // Report only this launch's status. Peers must agree before any rank waits.
+        (void)aclrtGetLastError(ACL_RT_THREAD_LEVEL);
+        ElasticBarrier(1);
+        ASCEND_DEEPEP_CHECK_ACL(aclrtGetLastError(ACL_RT_THREAD_LEVEL));
+    } else if (stage == "commit") {
+        RequireShmem().CommitRebuild();
+    } else {
+        TORCH_CHECK(false, "unknown SHMEM rebuild stage: ", stage);
+    }
+}
+
+void BufferRuntime::Freeze()
+{
+    auto* recovery = RequireShmem().Recovery();
+    TORCH_CHECK(recovery, "fast recovery is disabled");
+    recovery->Freeze();
+    AbortHostWait();
+}
+
+std::vector<int64_t> BufferRuntime::PrepareResume(int64_t generation)
+{
+    return RequireShmem().PrepareResume(generation);
+}
+
+void BufferRuntime::CommitResume()
+{
+    RequireShmem().CommitResume();
+    // The next fresh notify must retain its entry barrier even when the
+    // previous call threw before the normal workspace update.
+    symmetric_workspace_active_ = true;
+}
+
 void BufferRuntime::AbortInitialization()
 {
     ReleaseResources(false);
@@ -274,7 +358,9 @@ std::vector<std::string> BufferRuntime::MteMappingErrors() const
 void BufferRuntime::ReleaseResources(bool synchronize)
 {
     if (shmem_ == nullptr) return;
+    TORCH_CHECK(!shmem_->Rebuilding(), "cannot collectively release an uncommitted Buffer");
     TORCH_CHECK(!shmem_->LocalAbortStarted(), "cannot collectively release a locally aborted Buffer");
+    TORCH_CHECK(!shmem_->Recovery() || !shmem_->Recovery()->Frozen(), "cannot collectively release a frozen Buffer");
     if (initialized_) {
         if (synchronize) shmem_->Barrier();
         kernel_trace_.reset();
@@ -614,7 +700,8 @@ void BufferRuntime::ElasticBarrier(int64_t num_aiv)
     // It is also valid for the shared-Jetty backend of ElasticBuffer.
     TORCH_CHECK(num_aiv > 0 && num_aiv <= num_device_aiv_, "elastic barrier num_aiv must be in (0, ", num_device_aiv_,
                 "]");
-    LaunchElasticBarrierKernel(num_aiv, RequireShmem().FftsAddr(), RequireShmem().InstanceId());
+    auto& shmem = RequireShmem();
+    LaunchElasticBarrierKernel(num_aiv, shmem.FftsAddr(), shmem.InstanceId(), shmem.Recovery());
 }
 
 void BufferRuntime::AllocateCommMeta()
@@ -626,12 +713,17 @@ void BufferRuntime::AllocateCommMeta()
         throw std::runtime_error("aclshmem_malloc failed for the 2 MiB communication metadata slot");
     }
     ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(comm_meta_ptr_, kCommMetaBytes, 0, kCommMetaBytes));
-    if (transport_ == "udma") {
-        const auto bytes = ascend_deepep::udma::OutputControlBytes(static_cast<uint32_t>(num_ranks_));
-        dispatch_output_control_ = aclshmem_malloc(bytes);
-        TORCH_CHECK(dispatch_output_control_ != nullptr, "aclshmem_malloc failed for dispatch output addresses");
-        ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(dispatch_output_control_, bytes, 0, bytes));
-    }
+}
+
+void BufferRuntime::AllocateOutputControl()
+{
+    if (transport_ != "udma") return;
+    deepep::InstanceLock lock(deepep::instance_mutex());
+    deepep::select_instance(shmem_->InstanceId());
+    const auto bytes = ascend_deepep::udma::OutputControlBytes(static_cast<uint32_t>(num_ranks_));
+    dispatch_output_control_ = aclshmem_malloc(bytes);
+    TORCH_CHECK(dispatch_output_control_ != nullptr, "aclshmem_malloc failed for dispatch output addresses");
+    ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(dispatch_output_control_, bytes, 0, bytes));
 }
 
 void BufferRuntime::AllocateWorkspace()
@@ -674,6 +766,7 @@ void BufferRuntime::FreeResources()
 
 void BufferRuntime::DestroyNoThrow() noexcept
 {
+    if (shmem_ && shmem_->Rebuilding()) return;
     try {
         ReleaseResources(false);
     } catch (...) {

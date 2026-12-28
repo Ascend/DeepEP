@@ -861,6 +861,11 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(finalize["needs"], ["prepare", "a5"])
         self.assertEqual(finalize["if"], "always() && needs.prepare.result == 'success'")
         self.assertEqual(finalize["runs-on"], "ubuntu-24.04")
+        self.assertEqual(
+            finalize["permissions"],
+            {"actions": "read", "contents": "read", "pull-requests": "write", "statuses": "write"},
+        )
+        self.assertEqual(jobs["prepare"]["permissions"]["pull-requests"], "read")
         download, publish = finalize["steps"][1:]
         self.assertEqual(download["with"], {"name": upload["with"]["name"], "path": "reports"})
         self.assertEqual(download["id"], "reports")
@@ -877,8 +882,18 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
                     if step is not source:
                         self.assertEqual(step["with"]["ref"], "${{ github.workflow_sha }}")
         pending = read("npu-status.yml")
-        self.assertIn("pull_request_target", pending["on"])
-        self.assertIn("default_branch", pending["jobs"]["pending"]["if"])
+        contract = read("ci-contract.yml")
+        self.assertEqual(
+            set(contract["on"]["pull_request"]["types"]),
+            {"opened", "synchronize", "reopened", "ready_for_review", "edited"},
+        )
+        self.assertEqual(pending["on"], {"workflow_run": {"workflows": [contract["name"]], "types": ["requested"]}})
+        self.assertEqual(pending["permissions"], {"contents": "read", "pull-requests": "read", "statuses": "write"})
+        job = pending["jobs"]["pending"]
+        self.assertIn("github.event.workflow_run.event == 'pull_request'", job["if"])
+        self.assertIn("github.event.workflow.path == '.github/workflows/ci-contract.yml'", job["if"])
+        self.assertEqual([step["uses"] for step in job["steps"]], ["actions/checkout@v6", "actions/github-script@v8"])
+        self.assertIn("require('./ci/github.cjs').markPending(", job["steps"][1]["with"]["script"])
         comments = read("npu-comment.yml")
         self.assertEqual(set(comments["on"]), {"issue_comment"})
         self.assertIn("issue.pull_request", comments["jobs"]["dispatch"]["if"])
@@ -984,10 +999,9 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
 
     def test_daily_workflow_runs_default_suite_without_a_pod_runner(self):
         workflow = ROOT / ".github/workflows/Nightly-CI-v1.0.0_dev-pipeline_deepep.yml"
-        daily = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)
+        daily = yaml.load(workflow.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
         self.assertEqual(daily["name"], "DeepEP Nightly CI")
-        self.assertEqual(set(daily["on"]), {"schedule", "workflow_dispatch"})
-        self.assertEqual(daily["on"]["schedule"], [{"cron": "5 22 * * *"}])
+        self.assertEqual(set(daily["on"]), {"workflow_dispatch"})
         self.assertEqual(
             daily["concurrency"], {"group": "deepep-daily-default", "queue": "max", "cancel-in-progress": "false"}
         )
@@ -997,6 +1011,8 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(inputs["daily_cann"]["type"], "boolean")
         self.assertEqual(inputs["daily_cann"]["default"], "false")
         self.assertIn("9.3.0", inputs["daily_cann"]["description"])
+        for name in ("daily_cann", "retry_run_id"):
+            self.assertRegex(inputs[name]["description"], r"[a-zA-Z].*[\u4e00-\u9fff]")
         self.assertEqual(daily["env"]["CI_MODE"], "default")
         self.assertEqual(daily["env"]["CI_PR"], "")
         self.assertEqual(daily["env"]["CI_HEAD_SHA"], "${{ github.sha }}")
@@ -1004,7 +1020,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(daily["env"]["CI_TRUSTED_SHA"], "${{ github.workflow_sha }}")
         self.assertEqual(daily["permissions"], {"contents": "read"})
         jobs = daily["jobs"]
-        self.assertIn("github.repository == 'Ascend/DeepEP'", jobs["prepare"]["if"])
+        self.assertNotIn("if", jobs["prepare"])
         self.assertIn("require('./ci/github.cjs').prepareDaily(", jobs["prepare"]["steps"][1]["with"]["script"])
         self.assertEqual(set(jobs), {"prepare", "a5", "summarize"})
         a5 = jobs["a5"]
@@ -1028,10 +1044,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(a5["outputs"]["build"], "${{ steps.diagnostic.outputs.build }}")
         self.assertEqual(build["env"]["DEEPEP_CI_NIGHTLY_BUILD"], stamp)
         self.assertEqual(build["run"], "bash trusted-ci/ci/run_a5_container.sh")
-        self.assertEqual(
-            build["env"]["DEEPEP_CI_DAILY_CANN"],
-            "${{ github.event_name == 'schedule' || inputs.daily_cann }}",
-        )
+        self.assertEqual(build["env"]["DEEPEP_CI_DAILY_CANN"], "${{ inputs.daily_cann }}")
         report = "deepep-${{ github.run_id }}-${{ github.run_attempt }}-default-"
         self.assertEqual(upload["with"]["name"], report + a5["outputs"]["build"])
         self.assertEqual(upload["if"], "always()")
@@ -1063,10 +1076,10 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(archive["with"]["if-no-files-found"], "error")
         self.assertEqual(archive["with"]["name"], "ascend-deepep-wheel-${{ github.run_id }}-${{ github.run_attempt }}")
         self.assertEqual(obs["id"], "obs")
-        self.assertIn("github.repository == 'Ascend/DeepEP'", obs["if"])
-        self.assertIn("github.event_name == 'schedule' || inputs.daily_cann", obs["if"])
+        self.assertEqual(
+            obs["if"], "github.repository == 'Ascend/DeepEP' && (inputs.daily_cann || inputs.retry_run_id)"
+        )
         self.assertEqual(publish["if"], "steps.obs.outputs.enabled == 'true'")
-        self.assertIn("inputs.retry_run_id", obs["if"])
         self.assertEqual(obs["env"]["RETRY_RUN_ID"], "${{ inputs.retry_run_id }}")
         self.assertEqual(publish["run"], '"$RUNNER_TEMP/obs/bin/python" -I -u ci/publish_wheel.py')
         for flag, prefix in (("STAGING", "CI_ARTIFACTS_STAGING"), ("NIGHTLY", "CI_ARTIFACTS_PACKAGES")):
@@ -1094,7 +1107,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
 
     def test_nightly_counts_only_wheels_from_this_attempt(self):
         workflow = ROOT / ".github/workflows/Nightly-CI-v1.0.0_dev-pipeline_deepep.yml"
-        steps = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)["jobs"]["a5"]["steps"]
+        steps = yaml.load(workflow.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)["jobs"]["a5"]["steps"]
         script = next(step for step in steps if step.get("id") == "diagnostic")["run"]
         with tempfile.TemporaryDirectory() as location:
             output = Path(location) / "outputs"
@@ -1110,7 +1123,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
 
     def test_nightly_obs_skips_only_when_all_four_secrets_are_absent(self):
         workflow = ROOT / ".github/workflows/Nightly-CI-v1.0.0_dev-pipeline_deepep.yml"
-        steps = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)["jobs"]["summarize"]["steps"]
+        steps = yaml.load(workflow.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)["jobs"]["summarize"]["steps"]
         prepare = next(step for step in steps if step.get("id") == "obs")
         scenarios = [(flags, "1", "current", "") for flags in product(("false", "true"), repeat=4)]
         scenarios.extend((("true",) * 4, "2", sha, retry) for sha, retry in product(("current", "older"), ("", "42")))

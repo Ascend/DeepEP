@@ -13,6 +13,7 @@ def remember_init(method):
     def wrapped(self, *args, **kwargs):
         self._lifecycle_lock = RLock()
         self._host_wait_aborted = False
+        self._recovery = None
         method(self, *args, **kwargs)
         self._reinitialize_args = args
         self._reinitialize_kwargs = kwargs.copy()
@@ -40,7 +41,7 @@ def exclusive(method):
 
 
 def raise_if_notify_aborted(buffer, error):
-    """Translate only cancellation; called from native dispatch exception exits."""
+    """Translate native notify cancellation and frozen communication submissions."""
     # TorchScript can wrap native exceptions in torch.jit.Error.
     if "[DEEPEP_NOTIFY_WAIT_ABORTED]" in str(error):
         buffer._host_wait_aborted = True
@@ -48,15 +49,81 @@ def raise_if_notify_aborted(buffer, error):
 
 
 class BufferLifecycle:
+    # V2 has a communication-stream barrier in addition to the shared instance barrier.
+    _prepare_rebuild_barrier = None
+
+    @property
+    def enable_fast_recovery(self) -> bool:
+        """Whether this Buffer tracks communication completion in kernels (default False)."""
+        return getattr(self, "_recovery", None) is not None
+
+    def _enable_recovery(self):
+        from ._recovery import Recovery
+
+        self._recovery = Recovery.enable_at_construction(self)
+        self._handle_token = object()
+
+    def _require_recovery(self):
+        if self._destroyed or self._native is None:
+            raise RuntimeError("Buffer is destroyed")
+        if not self.enable_fast_recovery:
+            raise RuntimeError("construct the Buffer with enable_fast_recovery=True")
+        return self._recovery
+
+    def _retain_failed_event(self, owners, *, wait_event=None):
+        # Pin resources until a fenced resume commits or the old instance is released.
+        # Only a failed wait on an already recorded event can use the progress vote.
+        if self.enable_fast_recovery:
+            self._recovery.wait_failed = wait_event is not None
+            if wait_event is not None:
+                owners = (wait_event, *owners)
+        self._failed_event_tensors = owners
+
+    @exclusive
+    def _abort_for_recovery(self) -> None:
+        self._require_recovery().stop(self)
+
+    @exclusive
+    def resume(self, control_group=None) -> bool:
+        """Resume this Buffer in place, rebuilding interrupted communication if needed.
+
+        Omit control_group to reuse an idle Gloo EP group. For HCCL and
+        other EP backends, pass an explicit group supporting CPU int64
+        all_gather. All ranks must select the same group in EP rank order.
+        The original EP group must also be operational for a new bootstrap.
+
+        Matching completed boundaries reuse the runtime after one vote. A gap
+        or divergent progress triggers local teardown and collective construction
+        of a new runtime in the same Python object. Both paths return True and
+        invalidate old handles. Unsafe votes or rebuild failures raise and
+        leave the Buffer closed. Discard old device pointers, events and graphs.
+
+        Every rank must first call abort_host_wait(), even if idle.
+        All ranks must agree to enter before calling. Join old host calls and use
+        only a recovery mode that fences old accesses and preserves the original
+        device and transport resources. Resume checks communication progress.
+        It cannot fence remote DMA or verify link health. If the prerequisites
+        are uncertain, skip this call on every rank. Keep submissions closed
+        until all ranks have returned True.
+        """
+        return self._require_recovery().resume(self, control_group)
+
     def abort_host_wait(self) -> None:
         """Cancel mapped notify-count polling from another host thread.
 
-        This is local and sticky until replacement. It does not stop device
+        Stop producers first. With fast recovery enabled this also freezes
+        communication submission and starts one local recovery round. Repeated
+        calls before a successful resume do not advance the round.
+
+        This is sticky until successful coordinated resume or replacement. It does not stop device
         kernels, abort transfers, or interrupt SDK calls such as a blocking
         count readback. It takes no operation/bootstrap lock.
         Returning from the host wait does not establish device completion or
         guarantee that collective teardown can finish on every rank.
         """
+        if self.enable_fast_recovery:
+            self._abort_for_recovery()
+            return
         native = getattr(self, "_native", None)
         if getattr(self, "_destroyed", True) or native is None:
             raise RuntimeError("Buffer is destroyed")
@@ -70,8 +137,8 @@ class BufferLifecycle:
     def abort_local(self) -> None:
         """Release this rank's Global Clos Buffer without rendezvous with the old peers.
 
-        The recovery framework must first join host calls and guarantee that neither
-        local kernels nor remote transfers can access the old heap. Call outside graph
+        First join all host calls and ensure that neither local kernels nor
+        remote transfers can access the old heap. Call outside graph
         capture, in the original device context. Construct a new Buffer collectively on
         the recovered process group. Never reuse handles or graphs from this Buffer.
         """
@@ -120,6 +187,8 @@ class BufferLifecycle:
             raise RuntimeError("reinitialize Buffer outside NPU graph capture")
         if getattr(self, "_locally_aborted", False):
             raise RuntimeError("After local abort, construct a new Buffer on the recovered group")
+        if self.enable_fast_recovery and self._recovery.frozen:
+            raise RuntimeError("cannot collectively reinitialize a frozen Buffer")
         if getattr(self, "_replacement_created", False):
             raise RuntimeError("Buffer was already replaced; use the returned Buffer")
         with _BOOTSTRAP_LOCK:

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include "common/recovery.h"
 
 #if defined(__GNUC__)
 #define ASCEND_DEEPEP_EXPORT __attribute__((visibility("default")))
@@ -20,7 +21,8 @@
 
 extern "C" {
 ASCEND_DEEPEP_EXPORT void cached_notify_combine_trace_kernel_do(
-    uint32_t block_dim, void* stream, uint64_t ffts_addr, uint32_t instance_id, uint64_t slot, uint64_t sequence);
+    uint32_t block_dim, void* stream, uint64_t ffts_addr, uint32_t instance_id, uint64_t slot, uint64_t sequence,
+    ascend_deepep::RecoveryTicket recovery);
 
 ASCEND_DEEPEP_EXPORT void kernel_trace_clock_do(void* stream, uint8_t* mapped);
 

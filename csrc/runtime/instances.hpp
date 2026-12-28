@@ -22,6 +22,7 @@ inline std::recursive_mutex& instance_mutex()
 // Call under InstanceLock. Host malloc/free/ptr operate on the selected SDK
 // context. Device launches instead carry an immutable instance ID.
 void select_instance(uint32_t id);
+void finish_failed_init(uint32_t id);
 }  // namespace deepep
 
 extern "C" void deepep_instance_sync_do(void* stream, uint32_t instance_id, uint64_t ffts, bool wait_handle);

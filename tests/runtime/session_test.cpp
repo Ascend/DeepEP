@@ -244,6 +244,7 @@ void aclshmem_barrier_all()
 int aclshmemx_instance_ctx_set(uint64_t id)
 {
     assert(id < states.size());
+    if (id == 1 && fault == "removed") return ACLSHMEM_INNER_ERROR;
     states[current_id] = initialized;
     current_id = static_cast<uint32_t>(id);
     initialized = states[current_id];
@@ -466,6 +467,23 @@ int main(int argc, char** argv)
             fails(create);
             init_status = 0;
             assert(deepep_next_instance() == 1 && a.workspace() == original && finalized == 0);
+            a.barrier();
+        } else if (mode == "multi-init-rollback") {
+            deepep::InstanceLock lock(deepep::instance_mutex());
+            fault = "removed";
+            deepep::finish_failed_init(1);
+            fault.clear();
+            assert(current_id == 0 && initialized == 2 && finalized == 0);
+            fails([] { deepep::finish_failed_init(0); });  // Never finalize a live instance.
+            assert(finalized == 0);
+            states[1] = ACLSHMEM_STATUS_SHM_CREATED;
+            finalize_status = -1;
+            fails([] { deepep::finish_failed_init(1); });
+            assert(initialized == ACLSHMEM_STATUS_SHM_CREATED && finalized == 1);
+            deepep::select_instance(0);
+            finalize_status = 0;
+            deepep::finish_failed_init(1);
+            assert(finalized == 2 && states[1] == 0 && current_id == 0 && initialized == 2);
             a.barrier();
         } else if (mode == "instance-limit") {
             std::vector<std::unique_ptr<deepep::Session>> sessions;

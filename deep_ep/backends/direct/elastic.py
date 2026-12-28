@@ -14,6 +14,7 @@ from ._native import get_native_class, load_native_module
 from ._lifecycle import BufferLifecycle, exclusive, raise_if_notify_aborted, remember_init
 from .buffer import (
     _BOOTSTRAP_LOCK,
+    _ORPHANED_NATIVE_RESOURCES,
     _bootstrap_all_gather,
     _compact_extra_tensors,
     get_global_comm_stream,
@@ -108,7 +109,11 @@ class ElasticBuffer(BufferLifecycle):
     uses the same shared-Jetty scheduler as V1; MTE retains its own transport.
     ``use_1g_huge_pages`` optionally backs the symmetric workspace with 1 GiB
     HBM pages through CANN SHMEM's user-buffer initialization path.
+    Set ``enable_fast_recovery=True`` at construction to record kernel
+    communication progress for resume. Tracking is off by default.
     """
+
+    _failed_event_tensors = None
 
     @property
     def shmem_init_timeout_secs(self) -> int:
@@ -161,7 +166,10 @@ class ElasticBuffer(BufferLifecycle):
         shmem_init_timeout_secs: int = 600,
         combine_notify: bool = False,
         fused_layout_notify: bool = False,
+        enable_fast_recovery: bool = False,
     ) -> None:
+        if type(enable_fast_recovery) is not bool:
+            raise TypeError("enable_fast_recovery must be a bool")
         _validate_shmem_init_timeout(shmem_init_timeout_secs)
         self._shmem_init_timeout_secs = shmem_init_timeout_secs
         if type(combine_notify) is not bool:
@@ -206,6 +214,8 @@ class ElasticBuffer(BufferLifecycle):
         udma_schedule = "peer" if udma_schedule is None else udma_schedule
         udma_dispatch_peer_order = "rank" if udma_dispatch_peer_order is None else udma_dispatch_peer_order
         udma_combine_peer_order = "rank" if udma_combine_peer_order is None else udma_combine_peer_order
+        if enable_fast_recovery and (transport != "udma" or udma_schedule != "peer"):
+            raise ValueError("fast recovery requires a Global Clos rank UDMA process group")
         if fused_layout_notify and transport != "udma":
             raise ValueError("fused_layout_notify requires UDMA transport")
         if udma_schedule not in ("peer", "token"):
@@ -322,10 +332,13 @@ class ElasticBuffer(BufferLifecycle):
         self._unpermute_pipeline_chunk_tokens = 0
         _validate_group_consensus(resolved_group, "udma_peers_per_worker", udma_peers_per_worker)
         _validate_group_consensus(resolved_group, "udma_wqes_per_visit", udma_wqes_per_visit)
-        from ...utils.kernel_trace import _recorder_enabled, attach_trace_session
+        from ...utils.kernel_trace import _recorder_enabled
 
         trace_enabled = transport == "udma" and _recorder_enabled()
-        with _BOOTSTRAP_LOCK:
+        auto_policy = self._udma_auto_policy
+
+        # Capture the resolved configuration, never the old SHMEM UID or runtime.
+        def create_native(*, rebuild=False):
             unique_id, bootstrap_key = _prepare_shmem_bootstrap(
                 resolved_group,
                 None,
@@ -342,14 +355,12 @@ class ElasticBuffer(BufferLifecycle):
                 shmem_init_timeout_secs=shmem_init_timeout_secs,
                 fused_layout_notify=fused_layout_notify,
                 trace_enabled=trace_enabled,
-                **(
-                    {"udma_auto_options": self._udma_auto_policy.signature()}
-                    if self._udma_auto_policy is not None
-                    else {}
-                ),
+                enable_fast_recovery=enable_fast_recovery,
+                defer_uid=rebuild,
+                **({"udma_auto_options": auto_policy.signature()} if auto_policy is not None else {}),
             )
             native_type = get_native_class("BufferRuntime")
-            self._native = native_type(
+            return native_type(
                 rank,
                 num_ranks,
                 num_bytes,
@@ -363,29 +374,55 @@ class ElasticBuffer(BufferLifecycle):
                 udma_schedule == "token",
                 # Keep the appended flag after all six native peer fields.
                 *(peer_options + (0, 0, 0, 0, 1, 1)[len(peer_options) :]),
-                self._udma_auto_policy is not None,
-                self._udma_auto_policy.reservation_spec() if self._udma_auto_policy is not None else "",
+                auto_policy is not None,
+                auto_policy.reservation_spec() if auto_policy is not None else "",
                 combine_notify,
                 fused_layout_notify,
                 shmem_init_timeout_secs,
+                *((True,) if rebuild else ()),
             )
+
+        with _BOOTSTRAP_LOCK:
+            self._native = create_native()
+            if enable_fast_recovery:
+                self._runtime_factory = create_native
+                self._rebuild_with_uid = shmem_ip_port is None
+                self._trace_enabled = trace_enabled
+                self._enable_recovery()
             mapping_check = getattr(self, "_validate_native_mappings", None)
             if mapping_check is not None:
                 mapping_check(resolved_group)
+        self._bind_runtime()
+
+        # Match the V2 initialization visibility contract on the communication
+        # stream. The native barrier kernel is shared by the direct resource layer.
+        self.barrier(use_comm_stream=True, with_cpu_sync=True)
+        if trace_enabled:
+            self._attach_runtime_trace()
+        initialize_api_statistics()
+
+    def _bind_runtime(self):
         self.num_device_aiv = int(self._native.num_device_aiv())
         if self.num_device_aiv < 2:
             raise RuntimeError("V2 elastic communication requires at least 2 AIVs")
         self.runtime = self._native
         self._communication_stream = get_global_comm_stream()
 
-        # Match the V2 initialization visibility contract on the communication
-        # stream. The native barrier kernel is shared by the direct resource layer.
-        self.barrier(use_comm_stream=True, with_cpu_sync=True)
-        if trace_enabled:
-            self._kernel_trace, self._trace_session = attach_trace_session(
-                load_native_module(), resolved_group, rank, num_ranks, _bootstrap_all_gather
-            )
-        initialize_api_statistics()
+    def _prepare_rebuild_barrier(self):
+        # Complete the local dependency before voting on setup. After launch,
+        # all ranks wait for stream completion before reopening the Buffer.
+        compute_stream = _current_npu_stream()
+        with _use_comm_stream(self._communication_stream):
+            compute_ready = EventHandle(compute_stream)
+            compute_ready.current_stream_wait()
+            self._native._rebuild_step("stream_wait")
+
+    def _attach_runtime_trace(self):
+        from ...utils.kernel_trace import attach_trace_session
+
+        self._kernel_trace, self._trace_session = attach_trace_session(
+            load_native_module(), self.group, self.rank, self.num_ranks, _bootstrap_all_gather
+        )
 
     @property
     def udma_auto_policy(self):
@@ -471,6 +508,7 @@ class ElasticBuffer(BufferLifecycle):
         )
 
     def _release_local_references(self) -> None:
+        self._failed_event_tensors = None
         self.runtime = None
 
     def _destroy_for_reinitialize(self) -> None:
@@ -524,10 +562,14 @@ class ElasticBuffer(BufferLifecycle):
 
         self._ensure_alive(allow_aborted=True)
         _validate_bool("use_comm_stream", use_comm_stream)
+        if not use_comm_stream and self.enable_fast_recovery:
+            raise ValueError("fast recovery requires barrier(use_comm_stream=True)")
         _validate_bool("with_cpu_sync", with_cpu_sync)
         _validate_bool("sequential", sequential)
         del sequential  # There is only one intra-node scale-up domain.
+        self._barrier_impl(use_comm_stream, with_cpu_sync)
 
+    def _barrier_impl(self, use_comm_stream, with_cpu_sync):
         compute_stream = _current_npu_stream()
         stream = self._communication_stream if use_comm_stream else compute_stream
         barrier_complete = None
@@ -541,15 +583,24 @@ class ElasticBuffer(BufferLifecycle):
                 _synchronize_npu_device()
             # One representative AIV per rank invokes a barrier whose scope is
             # all SHMEM PEs/ranks; this is not a one-core-only synchronization.
-            self._native.elastic_barrier(1)
+            try:
+                self._native.elastic_barrier(1)
+            except Exception as exc:
+                raise_if_notify_aborted(self, exc)
+                raise
             if use_comm_stream:
-                barrier_complete = EventHandle(stream)
+                try:
+                    barrier_complete = EventHandle(stream)
+                except Exception:
+                    if self.enable_fast_recovery:
+                        self._retain_failed_event(())
+                    raise
         if with_cpu_sync:
             _synchronize_npu_device()
         if barrier_complete is not None:
             # DeepEP: stream_wait(compute_stream, comm_stream).
             with _use_comm_stream(compute_stream):
-                barrier_complete.current_stream_wait()
+                self._wait_after_submit(barrier_complete)
 
     @staticmethod
     def capture() -> EventHandle:
@@ -1109,7 +1160,7 @@ class ElasticBuffer(BufferLifecycle):
                     )
                 num_recv_tokens = int(recv_x.size(0))
                 if previous_event_before_epilogue is not None:
-                    previous_event_before_epilogue.current_stream_wait()
+                    self._wait_after_submit(previous_event_before_epilogue, result, handle, x, topk_weights)
                 if do_expand:
                     if cached_mode:
                         offsets, actual_counts, mapping, aligned_counts = handle._permute_layout
@@ -1363,34 +1414,40 @@ class ElasticBuffer(BufferLifecycle):
                     None,
                     None,
                 )
-            epilogue = record_native(
-                "intranode_combine",
-                self._native._intranode_combine_begin,
-                combine_x,
-                combine_topk_weights,
-                bias_0,
-                bias_1,
-                recv_src_idx,
-                rank_prefix_matrix,
-                recv_channel_prefix_matrix,
-                send_head,
-                config.num_aiv,
-                config.num_max_nvl_chunked_send_tokens,
-                config.num_max_nvl_chunked_recv_tokens,
-                allocation_stream_id,
-                handle.num_max_tokens_per_rank,
-                config.udma_peers_per_worker,
-                config.udma_wqes_per_visit,
-                None,
-                None,
-                None,
-                0,
-                reduce_sms,
-                policy.native_plan() if policy else [],
-                send_channel_prefix_matrix,
-            )
+            try:
+                epilogue = record_native(
+                    "intranode_combine",
+                    self._native._intranode_combine_begin,
+                    combine_x,
+                    combine_topk_weights,
+                    bias_0,
+                    bias_1,
+                    recv_src_idx,
+                    rank_prefix_matrix,
+                    recv_channel_prefix_matrix,
+                    send_head,
+                    config.num_aiv,
+                    config.num_max_nvl_chunked_send_tokens,
+                    config.num_max_nvl_chunked_recv_tokens,
+                    allocation_stream_id,
+                    handle.num_max_tokens_per_rank,
+                    config.udma_peers_per_worker,
+                    config.udma_wqes_per_visit,
+                    None,
+                    None,
+                    None,
+                    0,
+                    reduce_sms,
+                    policy.native_plan() if policy else [],
+                    send_channel_prefix_matrix,
+                )
+            except Exception as exc:
+                raise_if_notify_aborted(self, exc)
+                raise
             if previous_event_before_epilogue is not None:
-                previous_event_before_epilogue.current_stream_wait()
+                self._wait_after_submit(
+                    previous_event_before_epilogue, epilogue, combine_x, combine_topk_weights, handle
+                )
             combined_x, combined_topk_weights = epilogue.run()
 
         _record_recv_outputs_on_current_stream(combined_x, combined_topk_weights)
@@ -1410,6 +1467,14 @@ class ElasticBuffer(BufferLifecycle):
         )
         return combined_x, combined_topk_weights, event
 
+    def _wait_after_submit(self, event, *owners):
+        try:
+            event.current_stream_wait()
+        except Exception:
+            if self.enable_fast_recovery:
+                self._retain_failed_event(owners, wait_event=event)
+            raise
+
     def _finish_comm_event(
         self,
         async_with_compute_stream: bool,
@@ -1419,16 +1484,22 @@ class ElasticBuffer(BufferLifecycle):
         producer_tensors: Optional[Tuple[Any, ...]] = None,
         consumer_streams: Optional[Tuple[Any, ...]] = None,
     ) -> EventOverlap:
-        event = _try_record_event(self._communication_stream)
-        if async_with_compute_stream:
-            return EventOverlap._from_resources(
-                event,
-                _compact_extra_tensors(extra_tensors),
-                consumer_tensors=consumer_tensors,
-                producer_tensors=producer_tensors,
-                consumer_streams=consumer_streams,
-            )
-        event.current_stream_wait()
+        event = None
+        try:
+            event = _try_record_event(self._communication_stream)
+            if async_with_compute_stream:
+                return EventOverlap._from_resources(
+                    event,
+                    _compact_extra_tensors(extra_tensors),
+                    consumer_tensors=consumer_tensors,
+                    producer_tensors=producer_tensors,
+                    consumer_streams=consumer_streams,
+                )
+            event.current_stream_wait()
+        except Exception:
+            if self.enable_fast_recovery:
+                self._retain_failed_event(extra_tensors, wait_event=None if async_with_compute_stream else event)
+            raise
         return EventOverlap()
 
     def _validate_handle(self, handle: EPHandle) -> None:
@@ -1442,11 +1513,20 @@ class ElasticBuffer(BufferLifecycle):
     def _ensure_alive(self, *, allow_aborted: bool = False) -> None:
         if self._destroyed or self._native is None:
             raise RuntimeError("ElasticBuffer has been destroyed")
+        if self._failed_event_tensors is not None:
+            raise RuntimeError("ElasticBuffer has a failed completion event; coordinate recovery before reuse")
+        if getattr(self, "_recovery", None) and self._recovery.frozen:
+            raise NotifyWaitAborted("Buffer is frozen for recovery")
         if not allow_aborted and getattr(self, "_host_wait_aborted", False):
-            raise NotifyWaitAborted("Notify wait was aborted; reinitialize the Buffer before reuse")
+            raise NotifyWaitAborted("Notify wait was aborted; coordinate Buffer recovery before reuse")
 
     def __del__(self) -> None:
         try:
+            if self._failed_event_tensors is not None:
+                _ORPHANED_NATIVE_RESOURCES.append(
+                    (self._native, self._communication_stream, self._failed_event_tensors)
+                )
+                return
             if getattr(self, "_destroyed", True):
                 return
             if not getattr(self, "explicitly_destroy", True):

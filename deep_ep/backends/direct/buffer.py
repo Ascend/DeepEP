@@ -37,12 +37,20 @@ class _V1Handle(tuple):
     def __new__(cls, tensors, owner, dispatch_plan=None):
         handle = super().__new__(cls, tensors)
         handle._buffer_owner = owner
+        handle._buffer_token = getattr(owner, "_handle_token", None)
         handle._dispatch_plan = dispatch_plan
         return handle
 
 
 def _is_blackwell() -> bool:
     return False
+
+
+def _validate_v1_owner(buffer, handle):
+    if isinstance(handle, _V1Handle) and handle._buffer_owner is not buffer:
+        raise ValueError("V1 handle belongs to a different Buffer")
+    if getattr(buffer, "_recovery", None) and getattr(handle, "_buffer_token", None) is not buffer._handle_token:
+        raise ValueError("fast recovery requires this Buffer's current V1 handle")
 
 
 class Buffer(BufferLifecycle):
@@ -73,6 +81,8 @@ class Buffer(BufferLifecycle):
     ``low_latency_mode`` is retained by the native runtime for subsequent
     kernel/resource selection. The public layout, dispatch and combine
     signatures are identical for both dispatch implementations.
+    Set ``enable_fast_recovery=True`` at construction to record kernel
+    communication progress for resume. Tracking is off by default.
     """
 
     # ``num_sms`` follows the DeepEP public name for compatibility. On Ascend
@@ -119,7 +129,10 @@ class Buffer(BufferLifecycle):
         combine_notify: bool = False,
         shmem_ip_port: Optional[str] = None,
         num_max_tokens_per_rank: Optional[int] = None,
+        enable_fast_recovery: bool = False,
     ) -> None:
+        if type(enable_fast_recovery) is not bool:
+            raise TypeError("enable_fast_recovery must be a bool")
         _validate_shmem_init_timeout(shmem_init_timeout_secs)
         self._shmem_init_timeout_secs = shmem_init_timeout_secs
         if type(combine_notify) is not bool:
@@ -164,6 +177,8 @@ class Buffer(BufferLifecycle):
         udma_combine_peer_order = "rank" if udma_combine_peer_order is None else udma_combine_peer_order
         if udma_schedule not in ("peer", "token"):
             raise ValueError("udma_schedule must be 'peer' or 'token'")
+        if enable_fast_recovery and (comm is not None or resolved_transport != "udma" or udma_schedule != "peer"):
+            raise ValueError("fast recovery requires a Global Clos rank UDMA process group")
         if udma_schedule == "token" and resolved_transport != "udma":
             raise ValueError("udma_schedule='token' requires transport='udma'")
         _validate_constructor(
@@ -223,10 +238,13 @@ class Buffer(BufferLifecycle):
         self._failed_event_tensors: Optional[Tuple[Any, ...]] = None
         self._kernel_trace = None
         self._trace_session = None
-        from ...utils.kernel_trace import _recorder_enabled, attach_trace_session
+        from ...utils.kernel_trace import _recorder_enabled
 
         trace_enabled = resolved_transport == "udma" and _recorder_enabled()
-        with _BOOTSTRAP_LOCK:
+        auto_policy = self._udma_auto_policy
+
+        # Capture the resolved configuration, never the old SHMEM UID or runtime.
+        def create_native(*, rebuild=False):
             unique_id, bootstrap_key = _prepare_shmem_bootstrap(
                 resolved_group,
                 comm,
@@ -242,14 +260,12 @@ class Buffer(BufferLifecycle):
                 combine_notify=combine_notify,
                 shmem_init_timeout_secs=shmem_init_timeout_secs,
                 trace_enabled=trace_enabled,
-                **(
-                    {"udma_auto_options": self._udma_auto_policy.signature()}
-                    if self._udma_auto_policy is not None
-                    else {}
-                ),
+                enable_fast_recovery=enable_fast_recovery,
+                defer_uid=rebuild,
+                **({"udma_auto_options": auto_policy.signature()} if auto_policy is not None else {}),
             )
             native_type = get_native_class("BufferRuntime")
-            self._native = native_type(
+            return native_type(
                 rank,
                 resolved_num_ranks,
                 resolved_num_bytes,
@@ -264,24 +280,40 @@ class Buffer(BufferLifecycle):
                 # Older manual options omit trailing defaults. Fill them before
                 # appending the resource flag so it cannot become a QP count.
                 *(peer_options + (0, 0, 0, 0, 1, 1)[len(peer_options) :]),
-                self._udma_auto_policy is not None,
-                self._udma_auto_policy.reservation_spec() if self._udma_auto_policy is not None else "",
+                auto_policy is not None,
+                auto_policy.reservation_spec() if auto_policy is not None else "",
                 combine_notify,
                 False,  # V1 does not fuse layout/notify.
                 shmem_init_timeout_secs,
+                *((True,) if rebuild else ()),
             )
+
+        with _BOOTSTRAP_LOCK:
+            self._native = create_native()
+            if enable_fast_recovery:
+                self._runtime_factory = create_native
+                self._rebuild_with_uid = resolved_ip_port is None
+                self._trace_enabled = trace_enabled
+                self._enable_recovery()
             mapping_check = getattr(self, "_validate_native_mappings", None)
             if mapping_check is not None:
                 mapping_check(comm if comm is not None else resolved_group)
-            # Slot/generation tracks one layout -> dispatch -> combine session.
-            # The native runtime owns the symmetric workspace itself.
-            self._slot = Slot(0, owner=self, native_resources=self._native)
-            self._communication_stream = get_global_comm_stream()
+            self._bind_runtime()
             if trace_enabled:
-                self._kernel_trace, self._trace_session = attach_trace_session(
-                    load_native_module(), resolved_group, rank, resolved_num_ranks, _bootstrap_all_gather, comm=comm
-                )
+                self._attach_runtime_trace(comm)
         initialize_api_statistics()
+
+    def _bind_runtime(self):
+        # A new Slot must point at the original Python owner and the new heap.
+        self._slot = Slot(0, owner=self, native_resources=self._native)
+        self._communication_stream = get_global_comm_stream()
+
+    def _attach_runtime_trace(self, comm=None):
+        from ...utils.kernel_trace import attach_trace_session
+
+        self._kernel_trace, self._trace_session = attach_trace_session(
+            load_native_module(), self.group, self.rank, self.num_ranks, _bootstrap_all_gather, comm=comm
+        )
 
     @property
     def udma_auto_policy(self):
@@ -361,7 +393,12 @@ class Buffer(BufferLifecycle):
         return self.get_comm_stream()
 
     def is_available(self) -> bool:
-        return not self._destroyed and bool(self._native.is_initialized())
+        """Report local availability. A frozen Buffer stays unavailable until resume succeeds."""
+        if self._destroyed or (
+            self.enable_fast_recovery and (self._recovery.frozen or self._failed_event_tensors is not None)
+        ):
+            return False
+        return bool(self._native.is_initialized())
 
     def acquire_slot(self) -> Slot:
         with self._lock:
@@ -387,7 +424,15 @@ class Buffer(BufferLifecycle):
 
     def barrier(self) -> None:
         self._ensure_alive(allow_aborted=True)
-        self._native.barrier()
+        if self.enable_fast_recovery:
+            with _use_comm_stream(self._communication_stream):
+                try:
+                    self._native.barrier()
+                except Exception as exc:
+                    raise_if_notify_aborted(self, exc)
+                    raise
+        else:
+            self._native.barrier()
 
     def _release_local_references(self) -> None:
         self._slot._discard()
@@ -407,6 +452,8 @@ class Buffer(BufferLifecycle):
                 raise RuntimeError("Cannot collectively destroy a Buffer with incomplete local abort")
             if self._destroyed:
                 return
+            if self.enable_fast_recovery and self._recovery.frozen:
+                raise RuntimeError("cannot collectively destroy a frozen Buffer")
             if self._slot.state is not SlotState.FREE:
                 raise RuntimeError(
                     f"cannot destroy Buffer with active Slot: {self._slot.state.value}@{self._slot.generation}"
@@ -468,18 +515,14 @@ class Buffer(BufferLifecycle):
         return self._communication_stream
 
     def _finish_comm_event(self, async_finish: bool, extra_tensors: Tuple[Any, ...]) -> EventOverlap:
+        event = None
         try:
             event = _try_record_event(self._communication_stream)
             if async_finish:
                 return EventOverlap._from_resources(event, _compact_extra_tensors(extra_tensors))
             event.current_stream_wait()
         except Exception:
-            # Native work has already been submitted. Do not reuse this Buffer
-            # or let its outputs/SHMEM be reclaimed without a successful drain.
-            # Explicit destroy() waits on the communication stream before
-            # releasing these references. No synchronization is added here,
-            # including when event recording fails during graph capture.
-            self._failed_event_tensors = _compact_extra_tensors(extra_tensors)
+            self._retain_failed_event(_compact_extra_tensors(extra_tensors), wait_event=None if async_finish else event)
             raise
         return EventOverlap()
 
@@ -610,8 +653,7 @@ class Buffer(BufferLifecycle):
         trace_call = _NO_TRACE
 
         if handle is not None:
-            if isinstance(handle, _V1Handle) and handle._buffer_owner is not self:
-                raise ValueError("V1 handle belongs to a different Buffer")
+            _validate_v1_owner(self, handle)
             if topk_idx is not None or topk_weights is not None:
                 raise ValueError("cached dispatch requires topk_idx and topk_weights to be None")
             (
@@ -834,8 +876,7 @@ class Buffer(BufferLifecycle):
             if self._udma_auto_policy is not None
             else None
         )
-        if isinstance(handle, _V1Handle) and handle._buffer_owner is not self:
-            raise ValueError("V1 handle belongs to a different Buffer")
+        _validate_v1_owner(self, handle)
         (
             rank_prefix_matrix,
             _send_channel_prefix_matrix,
@@ -864,26 +905,30 @@ class Buffer(BufferLifecycle):
                 capacity=self.num_max_tokens_per_rank or num_tokens,
             )
         with _use_comm_stream_after_dependency(self._communication_stream, previous_event), trace_call:
-            recv_x, recv_topk_weights = record_native(
-                "intranode_combine",
-                self._native.intranode_combine,
-                x,
-                topk_weights,
-                bias_0,
-                bias_1,
-                src_idx,
-                rank_prefix_matrix,
-                channel_prefix_matrix,
-                send_head,
-                num_aiv,
-                nvl_send,
-                nvl_recv,
-                allocation_stream_id,
-                self.num_max_tokens_per_rank,
-                config.udma_peers_per_worker,
-                config.udma_wqes_per_visit,
-                launch_policy.native_plan() if launch_policy else [],
-            )
+            try:
+                recv_x, recv_topk_weights = record_native(
+                    "intranode_combine",
+                    self._native.intranode_combine,
+                    x,
+                    topk_weights,
+                    bias_0,
+                    bias_1,
+                    src_idx,
+                    rank_prefix_matrix,
+                    channel_prefix_matrix,
+                    send_head,
+                    num_aiv,
+                    nvl_send,
+                    nvl_recv,
+                    allocation_stream_id,
+                    self.num_max_tokens_per_rank,
+                    config.udma_peers_per_worker,
+                    config.udma_wqes_per_visit,
+                    launch_policy.native_plan() if launch_policy else [],
+                )
+            except Exception as exc:
+                raise_if_notify_aborted(self, exc)
+                raise
         _record_recv_outputs_on_current_stream(recv_x, recv_topk_weights)
         event = self._finish_comm_event(async_finish, (recv_x, recv_topk_weights))
         return recv_x, recv_topk_weights, event
@@ -1100,9 +1145,13 @@ class Buffer(BufferLifecycle):
         if self._destroyed:
             raise RuntimeError("Buffer has been destroyed")
         if self._failed_event_tensors is not None:
+            if self.enable_fast_recovery:
+                raise RuntimeError("Buffer has a failed completion event; coordinate recovery before reuse")
             raise RuntimeError("Buffer has a failed completion event; call destroy() before replacing it")
+        if getattr(self, "_recovery", None) and self._recovery.frozen:
+            raise NotifyWaitAborted("Buffer is frozen for recovery")
         if not allow_aborted and getattr(self, "_host_wait_aborted", False):
-            raise NotifyWaitAborted("Notify wait was aborted; reinitialize the Buffer before reuse")
+            raise NotifyWaitAborted("Notify wait was aborted; coordinate Buffer recovery before reuse")
 
     def __del__(self) -> None:
         try:
@@ -1460,6 +1509,8 @@ def _prepare_shmem_bootstrap(
     fused_layout_notify=False,
     shmem_init_timeout_secs=600,
     trace_enabled=False,
+    enable_fast_recovery=False,
+    defer_uid=False,
 ):
     def gather(value):
         return _bootstrap_all_gather(group, comm, size, value)
@@ -1495,6 +1546,11 @@ def _prepare_shmem_bootstrap(
         fused_layout_notify,
         shmem_init_timeout_secs,
     )
+    if enable_fast_recovery:
+        options += ("fast-recovery-v1",)
+    if defer_uid and ip_port is None:
+        # Reject ranks expecting the UID exchange before the preparation vote.
+        options += ("deferred-uid",)
     if udma_auto_options is not None:
         options += (udma_auto_options,)
     peers = gather((options, state, uid, error))
@@ -1521,21 +1577,24 @@ def _prepare_shmem_bootstrap(
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
         check_errors("JIT preparation", gather(error))
-    if ip_port is not None:
+    if ip_port is not None or defer_uid:
         return [], key
+    return _share_shmem_uid(group, comm, rank, size), key
 
+
+def _share_shmem_uid(group, comm, rank, size):
     # Only EP rank 0 reserves an endpoint. Other ranks receive its opaque UID,
     # never create their own endpoint or interpret a peer's socket descriptor.
     result = None
     if rank == 0:
         try:
-            result = (native.get_shmem_unique_id(), None)
+            result = (load_native_module().get_shmem_unique_id(), None)
         except Exception as exc:
             result = (None, str(exc))
-    result = gather(result)[0]
+    result = _bootstrap_all_gather(group, comm, size, result)[0]
     if result[1] is not None:
         raise RuntimeError(f"EP rank 0 failed to create a SHMEM unique ID: {result[1]}")
-    return result[0], key
+    return result[0]
 
 
 def _resolve_workspace_bytes(num_nvl_bytes: int, num_bytes: Optional[int]) -> Tuple[int, int]:

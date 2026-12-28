@@ -45,7 +45,7 @@ class DailyCannTests(unittest.TestCase):
         self.sleep = stack.enter_context(mock.patch("time.sleep"))
         stack.enter_context(mock.patch("platform.machine", return_value="x86_64"))
         stack.enter_context(mock.patch("os.geteuid", create=True, return_value=0))
-        stack.enter_context(mock.patch.dict("os.environ", GITHUB_ACTIONS="true", GITHUB_EVENT_NAME="schedule"))
+        stack.enter_context(mock.patch.dict("os.environ", GITHUB_ACTIONS="true", GITHUB_EVENT_NAME="workflow_dispatch"))
 
     def test_downloads_and_installs_only_the_matching_pair_in_order(self):
         self.assertEqual(prefix, "version_combo_snapshot/9.3.0/latest/run/x86_64-linux/")
@@ -188,8 +188,9 @@ class DailyCannTests(unittest.TestCase):
     def test_guards_before_any_download(self):
         with mock.patch("platform.machine", return_value="aarch64"), self.assertRaises(RuntimeError):
             install(self.root)
-        with mock.patch.dict("os.environ", GITHUB_EVENT_NAME="pull_request"), self.assertRaises(RuntimeError):
-            install(self.root)
+        for event in ("pull_request", "schedule"):
+            with mock.patch.dict("os.environ", GITHUB_EVENT_NAME=event), self.assertRaises(RuntimeError):
+                install(self.root)
         with self.assertRaises(ValueError):
             install(Path("relative"))
         with self.assertRaises(FileExistsError):
