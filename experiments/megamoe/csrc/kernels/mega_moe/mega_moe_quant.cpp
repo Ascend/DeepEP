@@ -8,7 +8,6 @@
 #include "basic_api/kernel_basic_intf.h"
 #include "kernel_launch.hpp"
 #include "mega_moe_optimized_tiling.hpp"
-#include "quantized_tiling_abi.hpp"
 #include "common/mega_moe_constants_quant.hpp"
 #include "common/mega_moe_window_layout.hpp"
 #include "common/mega_moe_aiv1_ub_layout.hpp"

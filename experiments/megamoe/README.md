@@ -454,10 +454,6 @@ python -m pytest experiments/megamoe/tests -q
 
 ### MTE 量化入口回归
 
-`csrc/forward.cpp` 通过 `quantized_launch.hpp` 的两个重载绑定 Tiling 和启动选项。
-Legacy 使用 224 字节的 Tiling 和共享专家格式，Optimized 使用 256 字节的 Tiling、计算重放模式及可选的 FP4 输入指针。
-两个 C 符号仍由不同的编译单元导出。`tests/test_quantized_launch.py` 用 C++17 编译记录参数的测试桩，检查类型、字段偏移和传参顺序。
-
 设备代码按功能组织在 `csrc/kernels/mega_moe/`。Legacy 和 Optimized 各自保留原有的 Wave 调度流程。
 对于原来两套实现中的同名文件，Legacy 保留原名，Optimized 在扩展名前追加 `_quant`。
 两个编译单元直接包含各自的头文件，链接到同一个动态库。
@@ -468,8 +464,10 @@ Legacy 和 Optimized 的通信记录分别使用权重槽 3 和 7。
 | `mega_moe.cpp` | `mega_moe_wave_a8w4.hpp` | `mega_moe_wave_a8w8.hpp` | 不支持 |
 | `mega_moe_quant.cpp` | `mega_moe_wave_a8w4_quant.hpp` | `mega_moe_wave_a8w8_quant.hpp` | `mega_moe_quant_wave_a4w4.hpp` |
 
-`Plan::forward` 根据 `use_optimized` 选择启动入口。Legacy 传入共享专家权重是否为 FP8，
-Optimized 传入是否重放计算，并按 `panelPipeline` 决定是否进入 Panel。
+`Plan::forward` 根据 `use_optimized` 直接调用两个 C 入口之一。
+Legacy 调用 `mega_moe_kernel_do`，传入 224 字节的 Tiling 和共享权重是否为 FP8 的标志。
+Optimized 调用 `mega_moe_optimized_kernel_do`，传入 256 字节的 Tiling、计算重放标志及可选的 FP4 输入指针。
+Optimized 入口按 `panelPipeline` 决定是否进入 Panel。
 A8W4 的两套基类分别为 `mega_moe_arch35.hpp` 和 `mega_moe_arch35_quant.hpp`。
 Optimized A8W8 和 A4W4 复用 `mega_moe_wave_mx.hpp`。
 

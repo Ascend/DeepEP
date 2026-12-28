@@ -4,7 +4,6 @@
 #endif
 #include "basic_api/kernel_basic_intf.h"
 #include "mega_moe_optimized_tiling.hpp"
-#include "quantized_tiling_abi.hpp"
 #include "common/mega_moe_window_layout.hpp"
 #if defined(__NPU_DEVICE__)
 #include "mega_moe_panel_pipeline.hpp"
