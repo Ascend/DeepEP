@@ -2,7 +2,7 @@
 // Modified by SimpleBright_Man 2026
 
 /*!
- * \file mega_moe_wave_a8w4.h
+ * \file mega_moe_quant_wave_a8w4.hpp
  * \brief MegaMoe A8W4 动态 Wave 调度
  */
 
@@ -12,7 +12,7 @@
 #include "common/mega_moe_utils.hpp"
 #include "common/mega_moe_schedule_policy.hpp"
 #include "common/gmm2_async_channels.hpp"
-#include "mega_moe_a8w4_async_pipeline.hpp"
+#include "quantized/mega_moe_quant_arch35.hpp"
 
 namespace MegaMoeOptimizedImpl {
 

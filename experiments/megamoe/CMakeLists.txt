@@ -104,7 +104,7 @@ add_custom_command(OUTPUT "${object}"
     DEPENDS "${entry_source}" ${megamoe_headers} VERBATIM)
 list(APPEND megamoe_objects "${object}")
 
-set(optimized_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/mega_moe_optimized.cpp")
+set(optimized_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/mega_moe_quant_optimized.cpp")
 set(optimized_object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_quantized.o")
 add_custom_command(OUTPUT "${optimized_object}"
     COMMAND "${BISHENG}" ${megamoe_device_flags}

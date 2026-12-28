@@ -17,9 +17,9 @@
 #include <string>
 #include <type_traits>
 #if defined(__NPU_DEVICE__)
-#include "mega_moe_wave_a4w4.hpp"
+#include "mega_moe_quant__wave_a4w4.hpp"
 #include "mega_moe_wave_a8w8.hpp"
-#include "mega_moe_a8w4_async.hpp"
+#include "mega_moe_quant_wave_a8w4.hpp"
 #endif
 
 using namespace AscendC;

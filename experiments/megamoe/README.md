@@ -462,6 +462,11 @@ Legacy 使用 224 字节的 Tiling 和共享专家格式，Optimized 使用 256 
 由具体策略提供权重布局、分发、跨核事件和工作区操作。`DEEPEP_MEGAMOE_OPTIMIZED_WAVE` 仅用于 Optimized 和 Panel 编译单元。
 Legacy 和 Optimized 的通信记录分别使用权重槽 3 和 7。修改共享 Stage 时需要同时编译两个入口并回归 BF16。
 
+Optimized 量化入口和专用 Wave 文件以 `mega_moe_quant_` 开头，精度按激活位宽在前、权重位宽在后的顺序命名。
+`mega_moe_quant_optimized.cpp` 按模式选择 Wave。A4W4 的入口是 `mega_moe_quant__wave_a4w4.hpp`（双下划线），
+A8W4 的入口是 `mega_moe_quant_wave_a8w4.hpp`，其基类位于 `quantized/mega_moe_quant_arch35.hpp`。
+A8W8 继续使用 `mega_moe_wave_a8w8.hpp`，与 A4W4 共用 `mega_moe_wave_mx.hpp` 的 Optimized 实现。
+
 在安装了被测 wheel 的单机上运行以下测试。使用相同的卡数和输入对比重构前后的输出摘要，并确认各自通过 CPU 参考误差和逐专家计数检查。
 
 ```bash
