@@ -2,6 +2,8 @@ name: DeepEP CI Contract
 
 on:
   pull_request:
+    # NPU pending also follows draft-to-ready transitions and changes to the base branch.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
   push:
     branches: [main]
   workflow_dispatch:
