@@ -351,7 +351,7 @@ struct Arguments {
     uint32_t scaleMultiSge;         // Send scales via multi-SGE when no routing weights need packing.
     uint32_t zeroReorderMode;       // 0=mainline Reorder, 1=Zero-Reorder when receiveRows <= gmm2CapacityRows
     uint32_t gmm2CapacityRows;      // Linear row capacity of gmm2Output for runtime Zero-Reorder guard
-    uint32_t zeroPackFlags;   // bit0=relaxHead,1=dualQP,2=wave12,3=asymForce128,4=contigWave,5..7=wMode,8..10=asymMode
+    uint32_t zeroPackFlags;  // bit0=relaxHead,1=reserved,2=wave12,3=asymForce128,4=contigWave,5..7=wMode,8..10=asymMode
     uint32_t asymSchedFlags;  // Periodic AIV1 dequant/comm duty-cycle + early startup control flags
 };
 #if defined(__NPU_DEVICE__)
@@ -360,7 +360,6 @@ struct Arguments {
 #define MEGAMOE_URMA_MODE_INLINE inline
 #endif
 constexpr uint32_t kZeroPackFlagRelaxSharedHead = 1U << 0;
-constexpr uint32_t kZeroPackFlagSmallBsDualQp = 1U << 1;
 constexpr uint32_t kZeroPackFlagWave12 = 1U << 2;
 constexpr uint32_t kZeroPackFlagAsymForce128 = 1U << 3;
 constexpr uint32_t kZeroPackFlagContiguousWave = 1U << 4;
@@ -509,16 +508,6 @@ MEGAMOE_URMA_MODE_INLINE uint32_t ResolveAsymDequantMode(const Arguments& a, uin
     return rawMode <= 5U ? rawMode : 0U;
 }
 
-// Comm cores join Asymmetric AIV0:AIV1 at step 0 immediately after Dispatch completes,
-// eliminating Wave-0 Single-AIV0 HBM starvation and Wave-0->1 transition stalls.
-template <class S>
-MEGAMOE_URMA_MODE_INLINE uint32_t CommAsymJoinStep(const Arguments& a, uint32_t activeComm)
-{
-    (void)a;
-    (void)activeComm;
-    return 0U;
-}
-
 template <class S>
 MEGAMOE_URMA_MODE_INLINE bool StreamingDualAivActive(const Arguments& a, uint32_t activeComm = S::kEp - 1U)
 {
@@ -610,11 +599,6 @@ MEGAMOE_URMA_MODE_INLINE bool AsymNoStep0PreGather(const Arguments& a)
 MEGAMOE_URMA_MODE_INLINE bool AsymEarlyStartup(const Arguments& a)
 {
     return (a.asymSchedFlags & kAsymSchedFlagEarlyStartup) != 0U;
-}
-
-MEGAMOE_URMA_MODE_INLINE bool AsymEarlyCv0(const Arguments& a)
-{
-    return (a.asymSchedFlags & kAsymSchedFlagEarlyCv0) != 0U;
 }
 
 MEGAMOE_URMA_MODE_INLINE bool AsymHelperGmm2Gather(const Arguments& a)

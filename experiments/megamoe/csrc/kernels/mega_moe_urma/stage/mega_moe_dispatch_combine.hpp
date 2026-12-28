@@ -133,8 +133,6 @@ __aicore__ inline TraceMeta CooperativeChunkMeta(const Chunk& c, uint32_t offset
     return m;
 }
 
-// Ep4DirectQpsPerPeer / UseMultiQp / ActiveCommWorkers live in mega_moe_transport.hpp.
-
 // One QP owner advances at most one Dispatch CV or one remote/self reorder CV
 // per turn. No blocking PeerStart/PackReady wait and no per-CV quiet.
 template <class S>
@@ -250,10 +248,6 @@ public:
     __aicore__ inline uint32_t DispatchSteps() const
     {
         return dispatchSteps_;
-    }
-    __aicore__ inline uint32_t RemainingDispatchCvs() const
-    {
-        return (nextDispatch_ < dispatchCount_) ? (dispatchCount_ - nextDispatch_) : 0U;
     }
     __aicore__ inline void FlushPendingDispatchDb()
     {
@@ -553,13 +547,11 @@ public:
         auto start = timer_.TraceBegin();
 
         uint32_t xBbs = 0U;
-        uint32_t lastXUbOff = 0U;
         if (multiSgeToken_) {
             xBbs = BuildCoalescedMultiSgeFromFlats(
                 wqeUb, flatUbPtr, n, baseHead, lane_.sqDepth, tpTokenNoSge, lane_.eid0, lane_.eid1, lane_.tokenValue,
                 lane_.remoteBase + a_.config.receiveXOffset + batchRemoteXBegin * S::kHidden, a_.x, S::kHidden,
                 S::kTopK, false);
-            lastXUbOff = (xBbs > 0U) ? ((xBbs - 1U) * 8U) : 0U;
         } else {
             AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
@@ -576,12 +568,12 @@ public:
                     reinterpret_cast<const __ubuf__ uint64_t*>(cachedUb.GetPhyAddr()), flatUbPtr, n, wireScales / 8U,
                     baseHead, lane_.sqDepth, lane_.tpToken, lane_.eid0, lane_.eid1, lane_.tokenValue,
                     lane_.remoteBase + a_.config.receiveXOffset + batchRemoteXBegin * S::kHidden, a_.x, S::kHidden,
-                    S::kTopK, UINT32_MAX);
+                    S::kTopK);
             } else {
                 asc_vf_call<BuildZeroPackXWqeSimt>(
                     dim3(64U), wqeUb, flatUbPtr, n, baseHead, lane_.sqDepth, lane_.tpToken, lane_.eid0, lane_.eid1,
                     lane_.tokenValue, lane_.remoteBase + a_.config.receiveXOffset + batchRemoteXBegin * S::kHidden,
-                    a_.x, S::kHidden, S::kTopK, UINT32_MAX);
+                    a_.x, S::kHidden, S::kTopK);
             }
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
@@ -606,7 +598,6 @@ public:
                 AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
             }
             xBbs = n;
-            lastXUbOff = (n - 1U) * 8U;
         }
         timer_.TraceEnd(TraceEvent::DispatchPutX, start, m);
 
@@ -626,18 +617,16 @@ public:
         } else if (directMteScale) {
             // Drain overlapped remote MTE3 xScale store BEFORE publishing URMA SO ready flag!
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID1);
-            scaleBbs = 0U;
             needMidCqe = !appendPublish && (lane_.sinceCqe + xBbs >= lane_.CqeInterval());
             if (needMidCqe) {
                 if (multiSgeToken_) {
-                    // Re-stamp CQE cleanly on the last Multi-SGE X WQE by scanning headers? No — pass cqeOnLast below
-                    // or simply emit a 1-WQE CQE only on non-MultiSGE; for Multi-SGE xBbs <= 20, stamp at rebuild:
+                    // Rebuild to stamp the last variable-length WQE after its actual BB count is known.
                     BuildCoalescedMultiSgeFromFlats(
                         wqeUb, flatUbPtr, n, baseHead, lane_.sqDepth, tpTokenNoSge, lane_.eid0, lane_.eid1,
                         lane_.tokenValue, lane_.remoteBase + a_.config.receiveXOffset + batchRemoteXBegin * S::kHidden,
                         a_.x, S::kHidden, S::kTopK, true);
                 } else {
-                    wqeUb[lastXUbOff] |= DirectUrmaLane::kFlagCqe;
+                    wqeUb[(n - 1U) * 8U] |= DirectUrmaLane::kFlagCqe;
                 }
             }
         } else {
@@ -721,13 +710,13 @@ public:
         }
     }
 
-    __aicore__ inline bool TryCombine(bool packDone, bool useLowUb = false)
+    __aicore__ inline bool TryCombine(bool useLowUb = false)
     {
         // Even an empty outgoing Dispatch edge must observe the receiver's
         // reset/start before sending Combine or the empty finished marker.
         if (!active_) return false;
         PollSlotCompletions();
-        if (!packDone || !DispatchDone() || !TryStart()) return false;
+        if (!DispatchDone() || !TryStart()) return false;
         if (!initialized_) InitReceive();
         bool progress = zeroReorder_ ? TryRemoteZeroReorder(useLowUb) : TryRemote();
         if (!zeroReorder_) progress = TrySelf() || progress;
@@ -1203,7 +1192,6 @@ private:
                     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
                 }
-                lastDataWqeUbOff = (spanCount - 1U) * 8U;
                 totalBbs = spanCount;
             }
             if (totalBbs == 0U) continue;
@@ -1462,7 +1450,6 @@ private:
     bool xScaleLoadPending_ = false;
     uint32_t xScaleCacheUbOff_ = 0U;
     uint32_t dispInCvSent_ = 0U;
-    uint32_t dispExpert_ = 0U;
     uint64_t epochSlot_ = 0U;
     DirectUrmaLane lane_{};
     uint32_t slotPendingMask_ = 0U;
@@ -1472,8 +1459,7 @@ private:
     uint16_t cvLastGroup_[kFastCvLastGroupCap]{};
 };
 
-// Single unified wave-boundary & per-tile detour hook shared by Helper (combine=false, helperGather=true)
-// and Comm (combine=true, helperGather=false) AIV1 callers of RunCubeAndPrologue (zero template bloat).
+// Helpers gather scales; communication workers advance the peer's Dispatch and Combine.
 template <class S>
 struct CommWaveHook {
     bool active = false;
@@ -1481,19 +1467,10 @@ struct CommWaveHook {
     CooperativePeer<S>* peer = nullptr;
     SharedIncoming<S>* incoming = nullptr;
     Timer* timer = nullptr;
-    bool helperGather = false;
     uint32_t helpers = 1U;
-    uint32_t helperIdx = 0U;
     uint32_t* nextGatherPtr = nullptr;
     PackBatch<S>* pack = nullptr;
-    uint32_t* nextPackPtr = nullptr;
-    bool* packDonePtr = nullptr;
-    SharedActivationState<S>* shared = nullptr;
 
-    __aicore__ inline bool Active() const
-    {
-        return false;
-    }
     __aicore__ inline bool IsCombineActive() const
     {
         return active;
@@ -1502,14 +1479,13 @@ struct CommWaveHook {
     {
         return active && (AsymDispDetourPeriod(*args) > 0U);
     }
-    __aicore__ inline void operator()() const {}
 
     template <class FixConsumer>
     __attribute__((noinline)) __aicore__ void BeforeGmm1Wave(uint32_t step, uint32_t begin, uint32_t end,
                                                              FixConsumer& fixConsumer) const
     {
         (void)begin;
-        if (!helperGather || nextGatherPtr == nullptr) return;
+        if (nextGatherPtr == nullptr) return;
         // Under Clean Late-Join (dInit > 0), AIC runs Wave-0 Tile #0 solo and may write FIX #0
         // to Low UB [0..128 KiB) concurrently, so never touch Low UB at step == 0 (Wave-0 Gather
         // and non-blocking Wave-1 pre-gather already ran in High UB 128 KiB before entry).
@@ -1572,35 +1548,11 @@ struct CommWaveHook {
         // Low UB [0..81 KiB) + events 0..3 are completely disjoint from Prologue high UB
         // [128..240 KiB) + events 4..6: zero PausePrologueUb / PipeBarrier overhead.
         // Cap mid-GMM2 detour to 1 Combine CV without mid-wave incoming->Poll() DDR reads.
-        peer->TryCombine(true, /*useLowUb=*/true);
-    }
-
-    __attribute__((noinline)) __aicore__ void FinishHelperStartupHighUb() const
-    {
-        if (pack != nullptr && nextPackPtr != nullptr && packDonePtr != nullptr && !(*packDonePtr)) {
-            while (*nextPackPtr < args->config.packRoundCount) {
-                PackOneRoundZeroPack<S>(*args, (*nextPackPtr)++, helperIdx, helpers, *pack);
-            }
-            pack->Close();
-            MarkPackWorkerComplete(*args);
-            *packDonePtr = true;
-        }
-        if (shared != nullptr) {
-            while (!shared->Done()) {
-                CooperativeNoWait before;
-                if (!shared->TryOne(before)) {
-                    const uint64_t tick = GetSystemCycle();
-                    while (GetSystemCycle() - tick < 32U) {
-                    }
-                }
-            }
-        }
+        peer->TryCombine(/*useLowUb=*/true);
     }
 
     template <class FixConsumer, class PipelineT>
-    __attribute__((noinline)) __aicore__ void OnDetourTile(uint32_t step, uint32_t localTileIdx,
-                                                           uint32_t coreTilesInStep, bool isGmm1,
-                                                           FixConsumer& fixConsumer, PipelineT& pipeline,
+    __attribute__((noinline)) __aicore__ void OnDetourTile(bool isGmm1, FixConsumer& fixConsumer, PipelineT& pipeline,
                                                            bool& prologuePaused) const
     {
         fixConsumer.Flush();
@@ -1611,70 +1563,28 @@ struct CommWaveHook {
                     pipeline.PausePrologueUb();
                     prologuePaused = true;
                 }
-                const uint32_t dInit = (step == 0U) ? AsymInitCommDetour<S>(*args) : 0U;
-                const uint32_t dispPeriod = AsymDispDetourPeriod(*args);
-                const bool lastStartup =
-                    (step == 0U) && (localTileIdx + 1U == dInit || localTileIdx + 1U == coreTilesInStep);
-                if (lastStartup && dispPeriod == 0U) {
-                    while (!peer->DispatchDone()) {
-                        peer->TryDispatch(*pack, *packDonePtr);
+                // Only a nonzero dispatch detour period allows entry with Dispatch still pending.
+                // Local pack has finished. Stop after the first batch that advances the Dispatch cursor.
+                const uint32_t targetSteps = peer->DispatchSteps() + 1U;
+                while (!peer->DispatchDone() && peer->DispatchSteps() < targetSteps) {
+                    if (!peer->TryDispatch(*pack, true)) {
                         incoming->Poll();
-                    }
-                } else {
-                    const uint32_t remDet = (step == 0U && dInit > localTileIdx) ? (dInit - localTileIdx) : 1U;
-                    const uint32_t remCvs = peer->RemainingDispatchCvs();
-                    const uint32_t quota = (step == 0U && dispPeriod == 0U) ? ((remCvs + remDet - 1U) / remDet) : 1U;
-                    const uint32_t targetSteps = peer->DispatchSteps() + (quota > 0U ? quota : 1U);
-                    while (!peer->DispatchDone() && peer->DispatchSteps() < targetSteps) {
-                        if (!peer->TryDispatch(*pack, *packDonePtr)) {
-                            incoming->Poll();
-                            const uint64_t tick = GetSystemCycle();
-                            while (GetSystemCycle() - tick < 32U) {
-                            }
+                        const uint64_t tick = GetSystemCycle();
+                        while (GetSystemCycle() - tick < 32U) {
                         }
                     }
-                    peer->FlushPendingDispatchDb();
-                    incoming->Poll();
                 }
+                peer->FlushPendingDispatchDb();
+                incoming->Poll();
                 return;
             }
             if (!isGmm1 && !peer->Done()) {
                 // Low-UB [0..81 KiB) Combine detour: cap to 1 CV, zero incoming->Poll() mid-wave!
-                peer->TryCombine(true, /*useLowUb=*/true);
+                peer->TryCombine(/*useLowUb=*/true);
             }
             return;
         }
-        // Helper AIV1 detour tile:
-        if (isGmm1 && step == 0U) {
-            const bool needPack = (packDonePtr != nullptr && !(*packDonePtr));
-            const bool needShared = (shared != nullptr && !shared->Done());
-            if (needPack || needShared) {
-                if (!prologuePaused) {
-                    pipeline.PausePrologueUb();
-                    prologuePaused = true;
-                }
-                const uint32_t dInit = AsymInitHelperDetour<S>(*args);
-                const bool lastStartup = (localTileIdx + 1U == dInit || localTileIdx + 1U == coreTilesInStep);
-                if (lastStartup) {
-                    FinishHelperStartupHighUb();
-                } else {
-                    if (needPack) {
-                        while (*nextPackPtr < args->config.packRoundCount) {
-                            PackOneRoundZeroPack<S>(*args, (*nextPackPtr)++, helperIdx, helpers, *pack);
-                        }
-                        pack->Close();
-                        MarkPackWorkerComplete(*args);
-                        *packDonePtr = true;
-                    }
-                    if (needShared) {
-                        CooperativeNoWait before;
-                        shared->TryOne(before);
-                    }
-                }
-            }
-            return;
-        }
-        if (!isGmm1 && helperGather && nextGatherPtr != nullptr) {
+        if (!isGmm1 && nextGatherPtr != nullptr) {
             // Helper GMM2 detour tile: eagerly gather 1 ready next-wave fragment in Low UB [0..40 KiB).
             const uint32_t fragCount = args->config.fragmentCount;
             uint32_t g = *nextGatherPtr;
@@ -1693,18 +1603,15 @@ struct CommWaveHook {
                                                              PipelineT& pipeline, bool& prologuePaused) const
     {
         if (!prologuePaused) return;
+        // Only an active communication worker can pause this prologue.
         fixConsumer.Flush();
-        if (active) {
-            if (!peer->DispatchDone() && (AsymDispDetourPeriod(*args) == 0U || step >= 2U)) {
-                while (!peer->DispatchDone()) {
-                    peer->TryDispatch(*pack, *packDonePtr);
-                    incoming->Poll();
-                }
+        if (step >= 2U) {
+            while (!peer->DispatchDone()) {
+                peer->TryDispatch(*pack, true);
+                incoming->Poll();
             }
-            peer->FlushPendingDispatchDb();
-        } else {
-            FinishHelperStartupHighUb();
         }
+        peer->FlushPendingDispatchDb();
         pipeline.ResumePrologueUb();
         prologuePaused = false;
     }
@@ -1717,7 +1624,6 @@ __aicore__ inline uint32_t RunCooperativeAiv1(Arguments& a, uint32_t core, Timer
     incoming.dispatch.Init(timer);
     RoutedCompletionConsumer<S> completion(a, core);
     PackBatch<S> pack(a, timer);
-    const uint32_t comm = CommunicationWorkers<S>();
     const uint32_t activeComm = ActiveCommWorkers<S>(a);
     const uint32_t helpers = S::kCubeCores - activeComm;
     // Offload SharedActivation, Zero-Pack tiny self-Pack (1/EP), and InputScaleGather onto
@@ -1746,7 +1652,6 @@ __aicore__ inline uint32_t RunCooperativeAiv1(Arguments& a, uint32_t core, Timer
                                          : (peer.Active() ? UINT32_MAX : (core - activeComm));
     uint32_t gatherStride = shareGatherAll ? S::kCubeCores : helpers;
     bool ready = false, packDone = false, streamingDual = false, commJoinsAsym = false, fixConsumerInited = false;
-    uint32_t preGatherLimit = 0U;
     DirectReorderWork<S> directReorder{a, pack, core, activation};
     while (true) {
         bool progress = false;
@@ -1855,19 +1760,7 @@ __aicore__ inline uint32_t RunCooperativeAiv1(Arguments& a, uint32_t core, Timer
                     }
                 }
                 PipeBarrier<PIPE_ALL>();
-                CommWaveHook<S> helperWaveHook{false,
-                                               &a,
-                                               nullptr,
-                                               nullptr,
-                                               &timer,
-                                               true,
-                                               helpers,
-                                               helperIdx,
-                                               &nextWaveGather,
-                                               &pack,
-                                               &nextPack,
-                                               &packDone,
-                                               deferSharedActToTail ? nullptr : &shared};
+                CommWaveHook<S> helperWaveHook{false, &a, nullptr, nullptr, &timer, helpers, &nextWaveGather, nullptr};
 #ifdef DEEPEP_MEGAMOE_TIMER
                 if (a.coarseTrace || (!a.trace && !a.timer)) {
                     NoopTimer t;
@@ -1901,12 +1794,10 @@ __aicore__ inline uint32_t RunCooperativeAiv1(Arguments& a, uint32_t core, Timer
             if (streamingDual) {
                 // Comm AIV1 joins Asymmetric AIV0:AIV1 at step 0 immediately after Dispatch finishes:
                 // skip completion/activation init here and hand FIX channel straight to RunCubeAndPrologue.
-                const uint32_t joinStep = CommAsymJoinStep<S>(a, activeComm);
-                commJoinsAsym = (joinStep < a.config.computeTaskCount && a.config.fragmentCount > 0U);
+                commJoinsAsym = a.config.computeTaskCount > 0U && a.config.fragmentCount > 0U;
                 nextGather = a.config.fragmentCount;
                 shared.ResetWorkers(helpers, helpers);
-                preGatherLimit = a.config.fragmentCount;
-                if (commJoinsAsym && joinStep == 0U) {
+                if (commJoinsAsym) {
                     if (!peer.HasLowUbXScale()) {
                         // Dispatch uses High UB [128..220 KiB) only -> release Low UB FIX credit early!
                         RoutedFixChannel::InitConsumer();
@@ -1941,20 +1832,16 @@ __aicore__ inline uint32_t RunCooperativeAiv1(Arguments& a, uint32_t core, Timer
                 }
                 completion.SetOwnerPlan(plan);
             }
-            if (streamingDual && commJoinsAsym) {
-                completion.SetStopStep(CommAsymJoinStep<S>(a, activeComm));
-            }
             ready = true;
             progress = true;
         }
         // Drain paired AIC's single-slot FIX mailbox before Dispatch bursts once routes are ready
         // so Comm-paired AIC cores (blocks 0..activeComm-1) never stall on RoutedFixChannel::Acquire.
-        const bool bypassFixLoop = commJoinsAsym && (CommAsymJoinStep<S>(a, activeComm) == 0U);
-        if (ready && !bypassFixLoop)
+        if (ready && !commJoinsAsym)
             progress = (ConsumeIssuedReorders(completion, directReorder, timer) != 0U) || progress;
         // Prioritize fast non-blocking Dispatch WQE submission before each Pack quantum.
         if (peer.Active()) {
-            if (AsymFastCommCombine(a) && bypassFixLoop && ready && (offloadCommPack || packDone) &&
+            if (AsymFastCommCombine(a) && commJoinsAsym && ready && (offloadCommPack || packDone) &&
                 (AsymDispDetourPeriod(a) == 0U)) {
                 while (peer.TryDispatch(pack, packDone)) {
                     progress = true;
@@ -1965,8 +1852,7 @@ __aicore__ inline uint32_t RunCooperativeAiv1(Arguments& a, uint32_t core, Timer
         }
         // Prioritize InputScaleGather ahead of remaining self-Pack CV 1..end (once CV 0 self-Pack
         // has run) so Wave 0 unlocks AIC immediately on both 1:0 (950PR) and multi-QP paths.
-        const uint32_t gatherLim = commJoinsAsym ? preGatherLimit : a.config.fragmentCount;
-        if (ready && nextGather < gatherLim && (!zeroPack || nextPack >= 1U || packDone) &&
+        if (ready && nextGather < a.config.fragmentCount && (!zeroPack || nextPack >= 1U || packDone) &&
             (!streamingDual || !peer.Active() || peer.DispatchDone())) {
             const auto f = LoadFragment<S>(a, nextGather);
             if (AreGroupInputsReady<S>(a, f) && IsGatherRingSlotFree<S>(a, nextGather)) {
@@ -2014,16 +1900,16 @@ __aicore__ inline uint32_t RunCooperativeAiv1(Arguments& a, uint32_t core, Timer
             progress = true;
         }
         const bool commEarlyEnter = (AsymDispDetourPeriod(a) > 0U);
-        if (bypassFixLoop && ready && packDone &&
+        if (commJoinsAsym && ready && packDone &&
             (peer.DispatchDone() || (commEarlyEnter && peer.DispatchSteps() >= 1U))) {
             peer.FlushPendingDispatchDb();
             break;
         }
         // The single RX mailbox must be consumed in exact producer order.
         // Never wait for a later GMM1 while an earlier GMM2 owns the mailbox.
-        if (ready && !bypassFixLoop)
+        if (ready && !commJoinsAsym)
             progress = (ConsumeIssuedReorders(completion, directReorder, timer) != 0U) || progress;
-        if (ready && packDone && !bypassFixLoop) progress = peer.TryCombine(true) || progress;
+        if (ready && packDone && !commJoinsAsym) progress = peer.TryCombine() || progress;
         incoming.Poll();
         if (!progress && directReorder.hasPending) {
             directReorder.FlushPending();
@@ -2034,9 +1920,6 @@ __aicore__ inline uint32_t RunCooperativeAiv1(Arguments& a, uint32_t core, Timer
             CooperativeNoWait before;
             progress = shared.TryOne(before);
         }
-        if (commJoinsAsym && ready && packDone && peer.DispatchDone() && completion.Done() &&
-            !directReorder.hasPending && nextGather >= preGatherLimit && shared.Done())
-            break;
         if (ready && packDone && peer.Done() && completion.Done() && !directReorder.hasPending &&
             nextGather >= a.config.fragmentCount && shared.Done())
             break;
@@ -2051,28 +1934,20 @@ __aicore__ inline uint32_t RunCooperativeAiv1(Arguments& a, uint32_t core, Timer
     if (commJoinsAsym) {
         peer.InvalidateLowUbXScale();
         PipeBarrier<PIPE_ALL>();
-        if (CommAsymJoinStep<S>(a, activeComm) == 0U && !fixConsumerInited) {
-            RoutedFixChannel::InitConsumer();
-            fixConsumerInited = true;
-        }
+        if (!fixConsumerInited) RoutedFixChannel::InitConsumer();
         peer.TryInitReceive();
-        const uint32_t initFixSeq = (CommAsymJoinStep<S>(a, activeComm) == 0U) ? 0U : completion.ConsumedCount();
-        CommWaveHook<S> commWaveHook{true, &a,      &peer, &incoming, &timer,    false,  1U,
-                                     0U,   nullptr, &pack, &nextPack, &packDone, nullptr};
+        CommWaveHook<S> commWaveHook{true, &a, &peer, &incoming, &timer, 1U, nullptr, &pack};
 #ifdef DEEPEP_MEGAMOE_TIMER
         if (a.coarseTrace || (!a.trace && !a.timer)) {
             NoopTimer t;
-            RunCubeAndPrologue<S, NoopTimer, CommWaveHook<S>, true>(a, core, t, commWaveHook, nullptr, false,
-                                                                    initFixSeq);
+            RunCubeAndPrologue<S, NoopTimer, CommWaveHook<S>, true>(a, core, t, commWaveHook);
         } else {
-            RunCubeAndPrologue<S, Timer, CommWaveHook<S>, true>(a, core, timer, commWaveHook, nullptr, false,
-                                                                initFixSeq);
+            RunCubeAndPrologue<S, Timer, CommWaveHook<S>, true>(a, core, timer, commWaveHook);
         }
 #else
         {
             NoopTimer t;
-            RunCubeAndPrologue<S, NoopTimer, CommWaveHook<S>, true>(a, core, t, commWaveHook, nullptr, false,
-                                                                    initFixSeq);
+            RunCubeAndPrologue<S, NoopTimer, CommWaveHook<S>, true>(a, core, t, commWaveHook);
         }
 #endif
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID4);
@@ -2086,7 +1961,7 @@ __aicore__ inline uint32_t RunCooperativeAiv1(Arguments& a, uint32_t core, Timer
         }
         peer.FlushPendingDispatchDb();
         while (!peer.Done()) {
-            bool p = peer.TryCombine(true);
+            bool p = peer.TryCombine();
             incoming.Poll();
             if (!p) {
                 const uint64_t tick = GetSystemCycle();

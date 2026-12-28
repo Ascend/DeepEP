@@ -261,20 +261,6 @@ public:
         }
     }
 
-    __aicore__ inline void PauseForLowL1()
-    {
-        if constexpr (g_coreType == AscendC::AIC) {
-            if (active_) block_.PauseForLowL1();
-        }
-    }
-
-    __aicore__ inline void ResumeFromLowL1()
-    {
-        if constexpr (g_coreType == AscendC::AIC) {
-            if (active_) block_.ResumeFromLowL1();
-        }
-    }
-
 protected:
     __aicore__ inline void ComputeProjection(uint32_t m, uint32_t weightN, uint32_t rows, uint32_t cols,
                                              uint32_t outputN, uint64_t aCacheTag = UINT64_MAX,
@@ -299,12 +285,9 @@ protected:
         auto tileA = tla::GetTile(a, tla::MakeCoord(m, 0), tla::MakeShape(rows, config_.k));
         auto tileSA = tla::GetTile(sa, tla::MakeCoord(m, 0), tla::MakeShape(rows, config_.scaleK));
         auto tileSB = tla::GetTile(sb, tla::MakeCoord(0, weightN), tla::MakeShape(config_.scaleK, cols));
-        const bool hasNextSb = (nextWeightN != UINT32_MAX);
-        auto tileSBNext = tla::GetTile(sb, tla::MakeCoord(0, hasNextSb ? nextWeightN : weightN),
-                                       tla::MakeShape(config_.scaleK, cols));
         auto tileC = tla::GetTile(c, tla::MakeCoord(m, outputN), tla::MakeShape(rows, cols));
         block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB, config_.m < 256U,
-               Catlass::EmptyClass{}, rowIO_, m, outputN, asymMode_, aCacheTag, hasNextSb, tileSBNext);
+               Catlass::EmptyClass{}, rowIO_, m, outputN);
     }
 
     template <class MidKSubmit = typename Prologue::NoMidKHook, class MidKComplete = typename Prologue::NoMidKHook>

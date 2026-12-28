@@ -252,11 +252,6 @@ struct TileOwnerPlan {
     bool contiguousWave = false;
     bool costWeighted = false;
 
-    MEGAMOE_URMA_COMPUTE_INLINE bool IsUniform() const
-    {
-        return !contiguousWave && (wComm == wHelper || activeComm == 0U || activeComm >= cubeCores);
-    }
-
     MEGAMOE_URMA_COMPUTE_INLINE bool IsContiguousWave() const
     {
         return contiguousWave;
@@ -396,9 +391,7 @@ MEGAMOE_URMA_COMPUTE_INLINE TileOwnerPlan MakeTileOwnerPlan(const Arguments& a, 
             p.wComm = 3U;
             p.wHelper = 4U;
         } else {
-            // Default: exact 1:1 uniform partition across all 32 cores! Since Comm cores also
-            // join Asymmetric AIV0:AIV1 at step >= CommAsymJoinStep, 1:1 aligns 4 cores = 1 expert
-            // with zero expert-boundary straddling and uniform wall finish time.
+            // Communication cores join dual-AIV compute at step zero.
             p.wComm = 1U;
             p.wHelper = 1U;
         }
@@ -556,14 +549,6 @@ MEGAMOE_URMA_COMPUTE_INLINE constexpr int32_t SharedGmm2ExpectedFlags(uint32_t b
         }
     }
     return static_cast<int32_t>(g2PerGroup + extra);
-}
-
-template <class S>
-MEGAMOE_URMA_COMPUTE_INLINE constexpr bool SharedGmm2UsesLowL1(uint32_t, uint32_t)
-{
-    // SharedGmm2 runs after CompleteComputeContext releases AIV0's L1B ring (or at head before
-    // RunCubeAndPrologue emits BEmpty), so full 512 KiB L1 is always available.
-    return false;
 }
 
 template <class S>

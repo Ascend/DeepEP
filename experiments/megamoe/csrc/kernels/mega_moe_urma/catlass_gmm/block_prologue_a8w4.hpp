@@ -179,12 +179,6 @@ public:
     }
 
     CATLASS_DEVICE
-    uint32_t GlobalSlot() const
-    {
-        return gSlot_;
-    }
-
-    CATLASS_DEVICE
     void SkipSlots(uint32_t count)
     {
         gSlot_ += count;
@@ -207,10 +201,8 @@ public:
         const bool isAiv1 = (sub == 1U);
         constexpr bool kHasMidK = !std::is_same_v<std::decay_t<MidKSubmit>, NoMidKHook>;
         if (asymMode == 0U && isAiv1) {
-            // Advance gSlot_ so Comm AIV1 joining asymmetric mode at step >= commJoinStep stays
-            // bit-exact with AIC and AIV0 L1B ring indices.
-            gSlot_ += kGmLoop;
-            l1BListId = gSlot_ & (L1B_STAGES - 1U);
+            // Keep the L1B ring aligned with AIC and AIV0 across single-AIV tiles.
+            SkipSlots(kGmLoop);
             return;
         }
         const uint32_t nCols = actualBlockShape.n();

@@ -99,7 +99,7 @@ public:
         const uint32_t scales = h / 32U;
         const uint32_t wireScales = S::kDispatchScaleStride;
         GlobalTensor<uint8_t> x, xScale, expandedX, expandedScale, selfX, selfScale;
-        GlobalTensor<int32_t> routes, orderGm;
+        GlobalTensor<int32_t> orderGm;
         GlobalTensor<int64_t> inverse;
         GlobalTensor<float> routeWeights;
         routeWeights.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(args.weights));
@@ -109,18 +109,11 @@ public:
         x.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.x));
         expandedX.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.expandedX));
         selfX.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.symmetric + args.config.receiveXOffset));
-        const bool useOrder = args.order != 0U;
-        if (useOrder) {
-            orderGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(args.order));
-        } else {
-            routes.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(args.expertRoutes));
-        }
+        orderGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(args.order));
         if constexpr (WriteInverse) {
             inverse.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(args.reduceIndex));
         }
         LocalTensor<int32_t> routeIndices(TPosition::VECCALC, kPackUbBase + kPackOrderOffset, kPackMetadataRows);
-        // outgoing[0..E] is immutable and D-cache flushed before Pack runs.
-        const auto* info = reinterpret_cast<const __gm__ DeviceRouteInfo*>(args.routeInfo);
         if (!active_) {
             for (uint32_t slot = 0U; slot < kPackPipelineSlots; ++slot)
                 SetFlag<HardEvent::MTE3_MTE2>(static_cast<TEventID>(slot));
@@ -128,26 +121,9 @@ public:
             nextSlot_ = 0U;
         }
         const uint64_t retireAfter = count < kPackPipelineSlots - 1U ? count : kPackPipelineSlots - 1U;
-        uint32_t expert = 0U;
-        if (!useOrder) {
-            uint32_t low = 0U, high = S::kExperts;
-            while (low < high) {
-                const uint32_t mid = (low + high) / 2U;
-                if (info->outgoing[mid + 1U] <= begin)
-                    low = mid + 1U;
-                else
-                    high = mid;
-            }
-            expert = low;
-        }
         for (uint64_t batch = 0U; batch < count;) {
             const uint64_t first = begin + batch;
-            uint64_t remaining = count - batch;
-            if (!useOrder) {
-                while (info->outgoing[expert + 1U] <= first) ++expert;
-                const uint64_t expertRows = info->outgoing[expert + 1U] - first;
-                if (expertRows < remaining) remaining = expertRows;
-            }
+            const uint64_t remaining = count - batch;
             const uint32_t batchRows =
                 static_cast<uint32_t>(remaining < kPackMetadataRows ? remaining : kPackMetadataRows);
             const uint32_t inverseBank = nextInverseBank_;
@@ -159,14 +135,8 @@ public:
                                              kPackInverseBankBytes / sizeof(int64_t));
             SetFlag<HardEvent::S_MTE2>(EVENT_ID0);
             WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
-            if (useOrder) {
-                DataCopyPad(routeIndices, orderGm[first],
-                            {1U, static_cast<uint32_t>(batchRows * sizeof(int32_t)), 0U, 0U, 0U}, {false, 0U, 0U, 0U});
-            } else {
-                const uint64_t bucketRow = uint64_t(expert) * S::kSourceRowCapacity + first - info->outgoing[expert];
-                DataCopyPad(routeIndices, routes[bucketRow],
-                            {1U, static_cast<uint32_t>(batchRows * sizeof(int32_t)), 0U, 0U, 0U}, {false, 0U, 0U, 0U});
-            }
+            DataCopyPad(routeIndices, orderGm[first],
+                        {1U, static_cast<uint32_t>(batchRows * sizeof(int32_t)), 0U, 0U, 0U}, {false, 0U, 0U, 0U});
             if constexpr (WriteInverse) {
                 asc_vf_call<PackInverseRowsVF>(reinterpret_cast<__ubuf__ uint32_t*>(inverseRows.GetPhyAddr()),
                                                static_cast<uint32_t>(first), batchRows);

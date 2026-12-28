@@ -130,9 +130,9 @@ uint32_t ResolveZeroPackFlags()
         const uint32_t default_mte_units64k = is_950dt ? 2U : 0U;
         const uint32_t default_asym = is_950dt ? MegaMoeUrma::kZeroPackAsymAuto : 0U;
         const uint32_t default_wave = is_950dt ? MegaMoeUrma::kZeroPackWaveFat3 : 0U;
-        flags = MegaMoeUrma::kZeroPackFlagRelaxSharedHead | MegaMoeUrma::kZeroPackFlagSmallBsDualQp |
-                MegaMoeUrma::kZeroPackFlagWave12 | MegaMoeUrma::kZeroPackFlagContiguousWave |
-                MegaMoeUrma::kZeroPackFlagDeferSharedFix | (default_asym << MegaMoeUrma::kZeroPackAsymShift) |
+        flags = MegaMoeUrma::kZeroPackFlagRelaxSharedHead | MegaMoeUrma::kZeroPackFlagWave12 |
+                MegaMoeUrma::kZeroPackFlagContiguousWave | MegaMoeUrma::kZeroPackFlagDeferSharedFix |
+                (default_asym << MegaMoeUrma::kZeroPackAsymShift) |
                 (default_mte_units64k << MegaMoeUrma::kZeroPackMteMaxShift) |
                 (default_wave << MegaMoeUrma::kZeroPackWaveShift);
         // Only enable Multi-SGE + direct MTE3 xScale by default on 950DT POD 4-QP CLOS hybrid;

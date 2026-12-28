@@ -306,7 +306,7 @@ struct DirectUrmaLane {
 __simt_vf__ __aicore__ __launch_bounds__(64) inline void BuildZeroPackXWqeSimt(
     __ubuf__ uint64_t* wqes, __ubuf__ const int32_t* flats, uint32_t count, uint32_t baseHead, uint32_t sqDepth,
     uint64_t tpToken, uint64_t eid0, uint64_t eid1, uint64_t tokenValue, uint64_t remoteDstBase, uint64_t localXBase,
-    uint32_t hiddenBytes, uint32_t topk, uint32_t cqeIdx)
+    uint32_t hiddenBytes, uint32_t topk)
 {
     const uint32_t mask = sqDepth - 1U;
     for (uint32_t i = threadIdx.x; i < count; i += 64U) {
@@ -314,10 +314,8 @@ __simt_vf__ __aicore__ __launch_bounds__(64) inline void BuildZeroPackXWqeSimt(
         const uint32_t curHead = baseHead + i;
         const uint32_t slotIdx = curHead & mask;
         const uint64_t owner = static_cast<uint64_t>((curHead & sqDepth) == 0U) << 31;
-        uint64_t w0 = DirectUrmaLane::kWriteHeaderBase | DirectUrmaLane::kFlagOdrRo | owner | slotIdx;
-        if (i == cqeIdx) w0 |= DirectUrmaLane::kFlagCqe;
         auto* wqe = wqes + static_cast<uint64_t>(i) * 8U;
-        wqe[0] = w0;
+        wqe[0] = DirectUrmaLane::kWriteHeaderBase | DirectUrmaLane::kFlagOdrRo | owner | slotIdx;
         wqe[1] = tpToken;
         wqe[2] = eid0;
         wqe[3] = eid1;
@@ -335,7 +333,7 @@ __simt_vf__ __aicore__ __launch_bounds__(64) inline void BuildZeroPackXWqeAndGat
     __ubuf__ uint64_t* wqes, __ubuf__ uint64_t* dstScale, __ubuf__ const uint64_t* cachedXScale,
     __ubuf__ const int32_t* flats, uint32_t count, uint32_t scaleU64s, uint32_t baseHead, uint32_t sqDepth,
     uint64_t tpToken, uint64_t eid0, uint64_t eid1, uint64_t tokenValue, uint64_t remoteDstBase, uint64_t localXBase,
-    uint32_t hiddenBytes, uint32_t topk, uint32_t cqeIdx)
+    uint32_t hiddenBytes, uint32_t topk)
 {
     const uint32_t mask = sqDepth - 1U;
     for (uint32_t i = threadIdx.x; i < count; i += 64U) {
@@ -343,10 +341,8 @@ __simt_vf__ __aicore__ __launch_bounds__(64) inline void BuildZeroPackXWqeAndGat
         const uint32_t curHead = baseHead + i;
         const uint32_t slotIdx = curHead & mask;
         const uint64_t owner = static_cast<uint64_t>((curHead & sqDepth) == 0U) << 31;
-        uint64_t w0 = DirectUrmaLane::kWriteHeaderBase | DirectUrmaLane::kFlagOdrRo | owner | slotIdx;
-        if (i == cqeIdx) w0 |= DirectUrmaLane::kFlagCqe;
         auto* wqe = wqes + static_cast<uint64_t>(i) * 8U;
-        wqe[0] = w0;
+        wqe[0] = DirectUrmaLane::kWriteHeaderBase | DirectUrmaLane::kFlagOdrRo | owner | slotIdx;
         wqe[1] = tpToken;
         wqe[2] = eid0;
         wqe[3] = eid1;
@@ -415,76 +411,6 @@ __aicore__ inline void BuildZeroReorderCombineWqeScalar(__ubuf__ uint64_t* wqes,
     }
 }
 
-// Scalar AIV1 WQE builder fallback.
-__aicore__ inline void BuildZeroPackXWqe(__ubuf__ uint64_t* wqes, __ubuf__ const int32_t* flats, uint32_t count,
-                                         uint32_t baseHead, uint32_t sqDepth, uint64_t tpToken, uint64_t eid0,
-                                         uint64_t eid1, uint64_t tokenValue, uint64_t remoteDstBase,
-                                         uint64_t localXBase, uint32_t hiddenBytes, uint32_t topk, uint32_t cqeIdx)
-{
-    const uint32_t mask = sqDepth - 1U;
-    for (uint32_t i = 0U; i < count; ++i) {
-        const uint32_t tokenRow = static_cast<uint32_t>(flats[i]) / topk;
-        const uint32_t curHead = baseHead + i;
-        const uint32_t slotIdx = curHead & mask;
-        const uint64_t owner = static_cast<uint64_t>((curHead & sqDepth) == 0U) << 31;
-        uint64_t w0 = DirectUrmaLane::kWriteHeaderBase | DirectUrmaLane::kFlagOdrRo | owner | slotIdx;
-        if (i == cqeIdx) w0 |= DirectUrmaLane::kFlagCqe;
-        auto* wqe = wqes + static_cast<uint64_t>(i) * 8U;
-        wqe[0] = w0;
-        wqe[1] = tpToken;
-        wqe[2] = eid0;
-        wqe[3] = eid1;
-        wqe[4] = tokenValue;
-        wqe[5] = remoteDstBase + static_cast<uint64_t>(i) * hiddenBytes;
-        wqe[6] = static_cast<uint64_t>(hiddenBytes);
-        wqe[7] = localXBase + static_cast<uint64_t>(tokenRow) * hiddenBytes;
-    }
-}
-
-// Scalar AIV1 Multi-SGE builder: builds ceil(count/13) Multi-SGE WRITE WQEs (each up to 13 SGEs = 4 WQEBBs)
-// gathering discrete local xScale[flat[t]/topk] into contiguous peer receiveScale[remoteRow..+count].
-// Caller guarantees count in [1, 32] and scaleBytes > 0 (no zero-length SGE is ever emitted).
-__aicore__ inline void BuildZeroPackScaleMultiSge(__ubuf__ uint64_t* wqes, __ubuf__ const int32_t* flats,
-                                                  uint32_t count, uint32_t baseHead, uint32_t sqDepth,
-                                                  uint64_t tpTokenNoSge, uint64_t eid0, uint64_t eid1,
-                                                  uint64_t tokenValue, uint64_t remoteScaleBase,
-                                                  uint64_t localScaleBase, uint32_t scaleBytes, uint32_t topk,
-                                                  bool cqeOnLast)
-{
-    const uint32_t mask = sqDepth - 1U;
-    const uint32_t numGroups = (count + DirectUrmaLane::kMaxSgePerWrite - 1U) / DirectUrmaLane::kMaxSgePerWrite;
-    uint32_t t = 0U;
-    for (uint32_t g = 0U; g < numGroups; ++g) {
-        const uint32_t rem = count - t;
-        const uint32_t sgeNum = rem < DirectUrmaLane::kMaxSgePerWrite ? rem : DirectUrmaLane::kMaxSgePerWrite;
-        const uint32_t curHead = baseHead + g * DirectUrmaLane::kMaxSgeWriteBbs;
-        const uint32_t slotIdx = curHead & mask;
-        const uint64_t owner = static_cast<uint64_t>((curHead & sqDepth) == 0U) << 31;
-        uint64_t w0 = DirectUrmaLane::kWriteHeaderBase | DirectUrmaLane::kFlagOdrRo | owner | slotIdx;
-        if (cqeOnLast && (g + 1U == numGroups)) w0 |= DirectUrmaLane::kFlagCqe;
-        auto* wqe = wqes + static_cast<uint64_t>(g) * DirectUrmaLane::kMaxSgeWriteBbs * 8U;
-        wqe[0] = w0;
-        wqe[1] = tpTokenNoSge | (static_cast<uint64_t>(sgeNum & 0xFFU) << 24);
-        wqe[2] = eid0;
-        wqe[3] = eid1;
-        wqe[4] = tokenValue;
-        wqe[5] = remoteScaleBase + static_cast<uint64_t>(t) * scaleBytes;
-        for (uint32_t k = 0U; k < sgeNum; ++k, ++t) {
-            const uint32_t tokenRow = static_cast<uint32_t>(flats[t]) / topk;
-            wqe[6U + 2U * k] = static_cast<uint64_t>(scaleBytes);
-            wqe[7U + 2U * k] = localScaleBase + static_cast<uint64_t>(tokenRow) * scaleBytes;
-        }
-        if (g + 1U == numGroups) {
-            const uint32_t lastBbs = DirectUrmaLane::WriteBbCountForSges(sgeNum);
-            const uint32_t maxSlots = lastBbs * 4U - 3U;
-            for (uint32_t k = sgeNum; k < maxSlots; ++k) {
-                wqe[6U + 2U * k] = 0ULL;
-                wqe[7U + 2U * k] = 0ULL;
-            }
-        }
-    }
-}
-
 // Builds coalesced Multi-SGE WRITE WQEs (up to 13 SGEs / 4 WQEBBs per WQE) in UB
 // from flat route indices flats[0..count). Adjacent entries whose tokenRow (= flat/topk)
 // are consecutive merge into a single SGE (srcAddr, runRows * rowBytes).
@@ -549,12 +475,6 @@ __aicore__ inline uint32_t DirectQpsPerPeer(const Arguments& a)
         static_cast<uint32_t>(asc_load_dev(reinterpret_cast<__gm__ uint64_t*>(a.directUrmaChannels) + a.config.rank));
     if (q <= 1U) return 1U;
     return (q * CommunicationWorkers<S>() <= S::kCubeCores) ? q : 1U;
-}
-
-template <class S>
-__aicore__ inline bool UseMultiQp(const Arguments& a)
-{
-    return DirectQpsPerPeer<S>(a) > 1U;
 }
 
 template <class S>

@@ -94,14 +94,10 @@ public:
     {
         ownerPlan_ = ownerPlan;
     }
-    URMA_CURSOR_INLINE void SetStopStep(uint32_t stopStep)
-    {
-        stopStep_ = stopStep;
-    }
     URMA_CURSOR_INLINE bool Next(RoutedCompletionItem& item)
     {
         const bool contiguous = ownerPlan_.IsContiguousWave();
-        const uint32_t taskLimit = plan_.TaskCount() < stopStep_ ? plan_.TaskCount() : stopStep_;
+        const uint32_t taskLimit = plan_.TaskCount();
         while (step_ < taskLimit) {
             if (!active_) {
                 const auto task = plan_.Task(step_);
@@ -176,7 +172,7 @@ public:
 
 private:
     const Plan& plan_;
-    uint32_t core_, step_ = 0U, stopStep_ = UINT32_MAX, begin_ = 0U, end_ = 0U, group_ = 0U, tile_ = 0U, tiles_ = 0U;
+    uint32_t core_, step_ = 0U, begin_ = 0U, end_ = 0U, group_ = 0U, tile_ = 0U, tiles_ = 0U;
     uint32_t waveCursor_ = 0U, waveEnd_ = 0U;
     uint64_t base_ = 0U, cumGmm1_ = 0U, cumGmm2_ = 0U;
     bool active_ = false, gmm1_ = false, skipGmm2_ = false;
@@ -353,10 +349,6 @@ public:
     {
         sequence_.SetOwnerPlan(ownerPlan);
     }
-    __aicore__ inline void SetStopStep(uint32_t stopStep)
-    {
-        sequence_.SetStopStep(stopStep);
-    }
     __aicore__ inline bool Next(RoutedCompletionItem& item)
     {
         return sequence_.Next(item);
@@ -470,14 +462,6 @@ public:
     __aicore__ inline void SetOwnerPlan(const TileOwnerPlan& ownerPlan)
     {
         cursor_.SetOwnerPlan(ownerPlan);
-    }
-    __aicore__ inline void SetStopStep(uint32_t stopStep)
-    {
-        cursor_.SetStopStep(stopStep);
-    }
-    __aicore__ inline uint32_t ConsumedCount() const
-    {
-        return consumed_;
     }
     __aicore__ inline void Init()
     {

@@ -157,7 +157,7 @@ class SharedMxGmm {
     }
 
 public:
-    __aicore__ inline explicit SharedMxGmm(bool = false) : block_(resource_) {}
+    __aicore__ inline SharedMxGmm() : block_(resource_) {}
     template <class Problem>
     __aicore__ inline void UpdateProblem(const Problem& p, const UrmaMegaMoeImpl::GMMAddrInfo& addr)
     {
@@ -209,7 +209,6 @@ class SharedMxGmm<First, true> {
     AscendC::LocalTensor<AscendC::mx_fp8_e4m3_t> l0A_[2], l0B_[2];
     AscendC::LocalTensor<float> l0C_;
     UrmaMegaMoeImpl::GMMAddrInfo addr_{};
-    uint32_t kStep_ = 256U, kSa_ = 5120U, kSb_ = 5120U;
     uint32_t m_ = 0U, n_ = 0U, k_ = 0U, scaleK_ = 0U;
     uint32_t abSlot_ = 0U, saSlot_ = 0U, sbSlot_ = 0U, l0Id_ = 0U;
     bool active_ = false;
@@ -305,9 +304,7 @@ class SharedMxGmm<First, true> {
         Activate();
         const uint32_t alignedM = (rows + 15U) / 16U * 16U;
         const uint32_t scFull = k_ / 32U;
-        const uint32_t kStep = kStep_;
-        const uint32_t kSa = kSa_;
-        const uint32_t kSb = kSb_;
+        constexpr uint32_t kStep = 256U, kSa = 5120U, kSb = 5120U;
         const bool hasNext = (nextM != UINT32_MAX && nextN != UINT32_MAX && nextRows > 0U && nextCols > 0U);
 
         AscendC::GlobalTensor<F> gmA, gmB;
@@ -551,37 +548,16 @@ class SharedMxGmm<First, true> {
     }
 
 public:
-    __aicore__ inline explicit SharedMxGmm(bool lowL1 = false)
+    __aicore__ inline SharedMxGmm()
     {
-        if (lowL1) {
-            // Strictly disjoint from AIV0/AIV1's Half-L1 B ring [128, 384 KiB):
-            //   Stage 0 in LOW  [0, 128K)  : A0[0,64K),   B0[64,104K),  SA0[104,114K), SB0[114,128K)
-            //   Stage 1 in HIGH [384, 512K): A1[384,448K), B1[448,488K), SA1[488,498K), SB1[498,512K)
-            kStep_ = 256U;
-            kSa_ = 1280U;
-            kSb_ = 2560U;
-            for (uint32_t i = 0U; i < 2U; ++i) {
-                const uint32_t base = (i == 0U) ? 0U : (384U * 1024U);
-                l1A_[i] = resource_.l1Buf.template GetBufferByByte<F>(base + 0U);
-                l1B_[i] = resource_.l1Buf.template GetBufferByByte<F>(base + 64U * 1024U);
-                l1SA_[i] = resource_.l1Buf.template GetBufferByByte<S>(base + 104U * 1024U);
-                l1SB_[i] = resource_.l1Buf.template GetBufferByByte<S>(base + 114U * 1024U);
-                l0A_[i] = resource_.l0ABuf.template GetBufferByByte<AscendC::mx_fp8_e4m3_t>(i * 32U * 1024U);
-                l0B_[i] = resource_.l0BBuf.template GetBufferByByte<AscendC::mx_fp8_e4m3_t>(i * 32U * 1024U);
-            }
-        } else {
-            // Full-K double-buffered ScaleA (2x40KiB) & ScaleB (2x40KiB): total 416 KiB <= 512 KiB.
-            kStep_ = 256U;
-            kSa_ = 5120U;
-            kSb_ = 5120U;
-            for (uint32_t i = 0U; i < 2U; ++i) {
-                l1A_[i] = resource_.l1Buf.template GetBufferByByte<F>(i * 64U * 1024U);
-                l1B_[i] = resource_.l1Buf.template GetBufferByByte<F>(128U * 1024U + i * 64U * 1024U);
-                l1SA_[i] = resource_.l1Buf.template GetBufferByByte<S>(256U * 1024U + i * 40U * 1024U);
-                l1SB_[i] = resource_.l1Buf.template GetBufferByByte<S>(336U * 1024U + i * 40U * 1024U);
-                l0A_[i] = resource_.l0ABuf.template GetBufferByByte<AscendC::mx_fp8_e4m3_t>(i * 32U * 1024U);
-                l0B_[i] = resource_.l0BBuf.template GetBufferByByte<AscendC::mx_fp8_e4m3_t>(i * 32U * 1024U);
-            }
+        // Full-K double-buffered ScaleA (2x40KiB) & ScaleB (2x40KiB): total 416 KiB <= 512 KiB.
+        for (uint32_t i = 0U; i < 2U; ++i) {
+            l1A_[i] = resource_.l1Buf.template GetBufferByByte<F>(i * 64U * 1024U);
+            l1B_[i] = resource_.l1Buf.template GetBufferByByte<F>(128U * 1024U + i * 64U * 1024U);
+            l1SA_[i] = resource_.l1Buf.template GetBufferByByte<S>(256U * 1024U + i * 40U * 1024U);
+            l1SB_[i] = resource_.l1Buf.template GetBufferByByte<S>(336U * 1024U + i * 40U * 1024U);
+            l0A_[i] = resource_.l0ABuf.template GetBufferByByte<AscendC::mx_fp8_e4m3_t>(i * 32U * 1024U);
+            l0B_[i] = resource_.l0BBuf.template GetBufferByByte<AscendC::mx_fp8_e4m3_t>(i * 32U * 1024U);
         }
         l0C_ = resource_.l0CBuf.template GetBufferByByte<float>(0U);
     }
@@ -661,7 +637,7 @@ class SharedBf16Gmm {
     }
 
 public:
-    __aicore__ inline explicit SharedBf16Gmm(bool = false) : block_(resource_) {}
+    __aicore__ inline SharedBf16Gmm() : block_(resource_) {}
     template <class Problem>
     __aicore__ inline void UpdateProblem(const Problem& p, const UrmaMegaMoeImpl::GMMAddrInfo& addr)
     {
@@ -836,8 +812,7 @@ struct SharedOutputBackend {
 
 // Pre-launch the first owned tile of A16W16 BF16 SharedGmm1 during RoutePrepare
 // (before SyncAll #1) to overlap AIC compute with AIV input quant and routing.
-// Does NOT touch sharedGmm1Done (which ResetInvocationFlags clears concurrently);
-// RunSharedGmm<S, true> publishes sharedGmm1Done for this tile after SyncAll #2.
+// Do not publish sharedGmm1Done while the AIVs reset the completion flags.
 template <class S, class T>
 __aicore__ inline bool RunSharedGmm1PreSync(const Arguments& a, uint32_t core, uint64_t& preSyncTile, T& timer)
 {
@@ -888,8 +863,7 @@ __aicore__ inline bool RunSharedGmm(const Arguments& a, uint32_t core, T& timer,
     (void)preSyncTile;
     auto v = SharedView(a);
     using GmmType = std::conditional_t<S::kSharedBf16, SharedBf16Gmm<First>, SharedMxGmm<First, S::kSharedFp8Nz>>;
-    const bool lowL1 = !First && SharedGmm2UsesLowL1<S>(a.config.bs, a.sharedIntermediate);
-    GmmType gmm(lowL1);
+    GmmType gmm;
     SharedOutputBackend<T, First> backend{a, timer, waitAivReset ? S::kVectorCores : 0U, false};
     DeferredOutput<SharedOutputBackend<T, First>> pending(backend);
     const uint32_t stm = SharedTileM(a.config.bs);

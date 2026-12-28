@@ -14,11 +14,8 @@ struct A8W4BDeepResources {
     //   LOW  [0, 256K):   A[0] [0,64K) | SA[0] [64,96K)  | SB[0] [96,128K)  | B[0] [128,192K) | B[2] [192,256K)
     //   HIGH [256, 512K): B[1] [256,320K) | B[3] [320,384K) | A[1] [384,448K) | SA[1] [448,480K) | SB[1] [480,512K)
     // Consecutive B slots alternate LOW (0,2) <-> HIGH (1,3), eliminating AIV MTE3 write vs AIC MTE1 read collisions.
-    // Meanwhile [0, 128K) and [384, 512K) remain strictly disjoint from B[0..3] [128, 384K) for PauseForLowL1().
     static constexpr uint32_t ABase = 0U;
     static constexpr uint32_t ScaleABase = 64U * 1024U;
-    static constexpr uint32_t ScaleBBase = 96U * 1024U;
-    static constexpr uint32_t BBase = 128U * 1024U;
     static constexpr uint32_t ASlotOffsets[AStages] = {0U, 384U * 1024U};
     static constexpr uint32_t ScaleASlotOffsets[ScaleStages] = {64U * 1024U, 448U * 1024U};
     static constexpr uint32_t ScaleBSlotOffsets[ScaleStages] = {96U * 1024U, 480U * 1024U};

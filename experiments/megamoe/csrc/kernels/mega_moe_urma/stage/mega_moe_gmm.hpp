@@ -362,10 +362,9 @@ private:
 // Helper AIV1 runs Prologue in high UB [128..240 KiB) (3 in + 2 out, events 4..6 / 4..5),
 // submits previous GMM1 tile's UbRoutedActivation asynchronously on PIPE_V+PIPE_MTE3 at
 // kLoopIdx==6 (zero PIPE_MTE2 / PIPE_S stall), and retires MTE3_S(0) + AtomicAdd at kLoopIdx==14.
-template <class S, class TimerT>
+template <class S>
 struct HelperFixConsumer {
     const Arguments* args = nullptr;
-    TimerT* timer = nullptr;
     UbRoutedActivation<S::kWeightsType != 0U> activation;
     bool enabled = false;
     bool hasPending = false;
@@ -376,12 +375,10 @@ struct HelperFixConsumer {
     uint32_t inflightGroup = 0U;
     Fragment pendingFrag{};
 
-    __aicore__ inline void Init(const Arguments& a, TimerT& t, bool en, uint32_t initialFixSeq = 0U)
+    __aicore__ inline void Init(const Arguments& a, bool en)
     {
         args = &a;
-        timer = &t;
         enabled = en;
-        fixSeq = initialFixSeq;
         if (enabled) activation.template Init<S>(a);
     }
     __aicore__ inline void CompleteInflight()
@@ -427,18 +424,7 @@ struct HelperFixConsumer {
     }
 };
 
-struct EmptyFixConsumer {
-    template <class TimerT>
-    __aicore__ inline void Init(const Arguments&, TimerT&, bool, uint32_t = 0U)
-    {
-    }
-    __aicore__ inline void SubmitPending() {}
-    __aicore__ inline void CompleteInflight() {}
-    __aicore__ inline void Flush() {}
-    __aicore__ inline void FlushIfPending() {}
-    __aicore__ inline void FlushIfInRange(uint32_t, uint32_t) {}
-    __aicore__ inline void TrackGmm1(const Fragment&, uint32_t, uint32_t) {}
-};
+struct EmptyFixConsumer {};
 
 template <class FixConsumer>
 struct FixSubmitHook {
@@ -596,7 +582,7 @@ __aicore__ inline void RunComputeFragment(
             const uint64_t start = recordTrace ? timer.TraceBegin() : 0ULL;
             if constexpr (EnableHelperFix) {
                 if (isAiv1 && perTileSched && tileMode == 0U) {
-                    // Detour / Clean Late-Join tile: restore High-UB [128..240 KiB) if Full-UB
+                    // Detour tile: restore High-UB [128..240 KiB) if Full-UB
                     // GMM2 was active, advance AIV1 logical L1B ring counter via SkipTileSlots
                     // (zero template instantiation of Dequantize, zero CrossCoreWait/Set), then
                     // run detour hook only when needed (GMM2 Combine/Gather or explicit dispPeriod).
@@ -610,8 +596,7 @@ __aicore__ inline void RunComputeFragment(
                         pipeline.SkipTileSlots(rows, columns);
                     }
                     if (!gmm1 || midHook.NeedsGmm1Detour()) {
-                        midHook.OnDetourTile(step, curTileIdx, coreTilesInStep, gmm1, fixConsumer, pipeline,
-                                             prologuePaused);
+                        midHook.OnDetourTile(gmm1, fixConsumer, pipeline, prologuePaused);
                     }
                     if (gmm1) {
                         fixConsumer.FlushIfPending();
@@ -666,37 +651,7 @@ __aicore__ inline ComputeBatchTask LoadComputeTask(const Arguments& args, uint32
     return {gm->stage, gm->batchIndex};
 }
 
-struct NoMidKernelHook {
-    __aicore__ inline bool Active() const
-    {
-        return false;
-    }
-    __aicore__ inline bool IsCombineActive() const
-    {
-        return false;
-    }
-    __aicore__ inline bool NeedsGmm1Detour() const
-    {
-        return false;
-    }
-    __aicore__ inline void operator()() const {}
-    template <class FixConsumer>
-    __aicore__ inline void BeforeGmm1Wave(uint32_t, uint32_t, uint32_t, FixConsumer&) const
-    {
-    }
-    template <class FixConsumer>
-    __aicore__ inline void AfterGmm2Wave(FixConsumer&) const
-    {
-    }
-    template <class FixConsumer, class PipelineT>
-    __aicore__ inline void OnDetourTile(uint32_t, uint32_t, uint32_t, bool, FixConsumer&, PipelineT&, bool&) const
-    {
-    }
-    template <class FixConsumer, class PipelineT>
-    __aicore__ inline void BeforeHardSync(uint32_t, FixConsumer&, PipelineT&, bool&) const
-    {
-    }
-};
+struct NoMidKernelHook {};
 
 template <class S>
 struct CachedGroupRowsLookup {
@@ -733,16 +688,12 @@ template <class S, class TimerT, class MidHook = NoMidKernelHook, bool EnableHel
 __attribute__((noinline)) __aicore__ bool RunCubeAndPrologue(const Arguments& args, uint32_t block, TimerT& timer,
                                                              const MidHook& midHook = NoMidKernelHook{},
                                                              DeferredSharedGmm1Flush* deferredSharedGmm1 = nullptr,
-                                                             bool keepLayoutTransform = false,
-                                                             uint32_t initialFixSeq = 0U)
+                                                             bool keepLayoutTransform = false)
 {
     const bool zeroReorder = ZeroReorderActive(args);
     const uint32_t activeComm = ActiveCommWorkers<S>(args);
     const uint32_t fullAsymMode = ResolveAsymDequantMode<S>(args, activeComm);
-    const uint32_t commJoinStep =
-        (block < activeComm && fullAsymMode != 0U) ? CommAsymJoinStep<S>(args, activeComm) : 0U;
-    const bool coreUsesAsym =
-        (fullAsymMode != 0U) && (block >= activeComm || commJoinStep < args.config.computeTaskCount);
+    const bool coreUsesAsym = fullAsymMode != 0U && (block >= activeComm || args.config.computeTaskCount > 0U);
     const bool dualAiv = coreUsesAsym;
     const bool hasRoutedWork = (args.config.fragmentCount > 0U && args.config.computeTaskCount > 0U);
     // Emit initial AIC->AIV0 BEmpty credits BEFORE constructing UrmaContinuousGmm and
@@ -765,10 +716,10 @@ __attribute__((noinline)) __aicore__ bool RunCubeAndPrologue(const Arguments& ar
     TileOwnerPlan ownerPlan = MakeTileOwnerPlan<S>(args, block, activeComm);
     const bool contiguousWave = ownerPlan.IsContiguousWave();
     using FixConsumerT =
-        std::conditional_t<(g_coreType == AIV) && EnableHelperFix, HelperFixConsumer<S, TimerT>, EmptyFixConsumer>;
+        std::conditional_t<(g_coreType == AIV) && EnableHelperFix, HelperFixConsumer<S>, EmptyFixConsumer>;
     FixConsumerT fixConsumer;
     if constexpr (g_coreType == AIV && EnableHelperFix) {
-        fixConsumer.Init(args, timer, dualAiv && GetSubBlockIdx() == 1U, initialFixSeq);
+        fixConsumer.Init(args, dualAiv && GetSubBlockIdx() == 1U);
     }
     const bool highUb = (g_coreType == AIV) && (GetSubBlockIdx() == 1U);
     const bool layoutAlreadySet = (g_coreType == AIC) && (deferredSharedGmm1 != nullptr) && deferredSharedGmm1->pending;
@@ -809,7 +760,6 @@ __attribute__((noinline)) __aicore__ bool RunCubeAndPrologue(const Arguments& ar
     const uint32_t kGmm2TilesPerGroup = RoutedGmm2TilesPerGroup<S>(args);
     uint64_t cumGmm1 = 0U;
     uint64_t cumGmm2 = 0U;
-    bool ranMidHook = false;
     bool prologuePaused = false;
     const uint32_t tailSkipMode = AsymTailSkipMode(args);
     const uint32_t taskCount = args.config.computeTaskCount;
@@ -838,48 +788,28 @@ __attribute__((noinline)) __aicore__ bool RunCubeAndPrologue(const Arguments& ar
     for (uint32_t step = 0U; step < taskCount; ++step) {
         if (aiv1CanDetachEarly && step >= detachStep) break;
         const auto task = useCachedTasks ? cachedTasks[step] : LoadComputeTask(args, step);
-        if constexpr (g_coreType == AIC) {
-            // Execute low-L1 [0, 256 KiB) SharedGmm2 right after all Gmm1 waves complete (before the final
-            // two Gmm2 waves) so SharedGmm2 runs with zero 57-AIV Reduce HBM contention and single-pass Reduce.
-            if (!ranMidHook && midHook.Active() && args.config.computeTaskCount >= 4U &&
-                step + 2U == args.config.computeTaskCount && task.stage == ComputeBatchStage::Gmm2 &&
-                LoadComputeTask(args, step + 1U).stage == ComputeBatchStage::Gmm2) {
-                deferredGmm2.Flush();
-                pipeline.PauseForLowL1();
-                midHook();
-                pipeline.ResumeFromLowL1();
-                ranMidHook = true;
-            }
-        }
         const auto range = LoadComputeBatch(args, task.batchIndex);
         if (range.begin == range.end) continue;
         const bool isGmm1 = task.stage == ComputeBatchStage::Gmm1;
-        const uint32_t stepAsym = (coreUsesAsym && step >= commJoinStep && step < detachStep) ? fullAsymMode : 0U;
-        if (commJoinStep != 0U || detachStep < args.config.computeTaskCount) pipeline.SetAsymMode(stepAsym, 0U);
+        const uint32_t stepAsym = coreUsesAsym && step < detachStep ? fullAsymMode : 0U;
+        if (detachStep < args.config.computeTaskCount) pipeline.SetAsymMode(stepAsym, 0U);
         if constexpr (g_coreType == AIC) {
             if (!isGmm1 && deferredSharedGmm1 != nullptr && deferredSharedGmm1->pending) {
                 deferredSharedGmm1->Flush(args, timer);
             }
         }
-        if constexpr (g_coreType == AIV) {
+        if constexpr (g_coreType == AIV && EnableHelperFix) {
             // Overlap prior-wave's final GMM1 activation into an independent GMM2 wave's first tile;
             // flush strictly before any GMM2 wave whose range consumes the pending/inflight group
             // (or unconditionally before switching AIV1 to Full-UB [0..240 KiB) during GMM2).
             if (!isGmm1) {
-                if constexpr (EnableHelperFix) {
-                    if (stepAsym != 0U && AsymGmm2FullUb(args)) {
-                        fixConsumer.Flush();
-                    } else {
-                        fixConsumer.FlushIfInRange(range.begin, range.end);
-                    }
+                if (stepAsym != 0U && AsymGmm2FullUb(args)) {
+                    fixConsumer.Flush();
                 } else {
                     fixConsumer.FlushIfInRange(range.begin, range.end);
                 }
-            }
-            if constexpr (EnableHelperFix) {
-                if (stepAsym != 0U && isGmm1 && !midHook.IsCombineActive()) {
-                    midHook.BeforeGmm1Wave(step, range.begin, range.end, fixConsumer);
-                }
+            } else if (stepAsym != 0U && !midHook.IsCombineActive()) {
+                midHook.BeforeGmm1Wave(step, range.begin, range.end, fixConsumer);
             }
         }
         const uint32_t tilesPerGroup = isGmm1 ? kGmm1TilesPerGroup : kGmm2TilesPerGroup;
@@ -987,15 +917,10 @@ __attribute__((noinline)) __aicore__ bool RunCubeAndPrologue(const Arguments& ar
             }
         }
     }
-    if constexpr (g_coreType == AIV) {
-        if constexpr (EnableHelperFix) {
-            if (AsymGmm2FullUb(args)) pipeline.SwitchPrologueUb(true);
-        }
+    if constexpr (g_coreType == AIV && EnableHelperFix) {
+        if (AsymGmm2FullUb(args)) pipeline.SwitchPrologueUb(true);
         fixConsumer.Flush();
-        if (prologuePaused) {
-            pipeline.ResumePrologueUb();
-            prologuePaused = false;
-        }
+        if (prologuePaused) pipeline.ResumePrologueUb();
     }
     if constexpr (g_coreType == AIC) {
         if (deferredSharedGmm1 != nullptr && deferredSharedGmm1->pending) {

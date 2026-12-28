@@ -124,9 +124,7 @@ public:
     using Pipeline::Begin;
     using Pipeline::End;
     using Pipeline::MutableRowIO;
-    using Pipeline::PauseForLowL1;
     using Pipeline::PausePrologueUb;
-    using Pipeline::ResumeFromLowL1;
     using Pipeline::ResumePrologueUb;
     using Pipeline::SetAsymMode;
     using Pipeline::SetBypassWeightL2;
