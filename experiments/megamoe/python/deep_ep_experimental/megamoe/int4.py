@@ -41,6 +41,8 @@ class SymmBuffer:
         import torch
         import torch.distributed as dist
 
+        # 1. 先在本卡检查维度、量化规格和调度方式，再由 collective_check 汇总错误并比对各卡配置。
+        # 各卡按同一套参数计算通信地址，专家数或容量不一致会让收发双方算出不同的偏移。
         if not isinstance(group, dist.ProcessGroup):
             raise TypeError("INT8xINT4 requires an HCCL ProcessGroup")
         shape = (num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden)
@@ -68,11 +70,12 @@ class SymmBuffer:
         self._plan = self._plan_bs = None
         self._plans_by_bs = {}
         self._last_integer_backend = ""
-        # Keep the original MegaMoE runtime/profile untouched. Only integer
-        # URMA schedules request the dedicated ``urma_int4`` session.
+        # static 和 urma 使用下方的 SHMEM 初始化流程，其余调度通过 HCCL 交换数据。
         self._session_backend = "urma" if schedule in ("urma", "static") else "hccl"
         try:
             self._device = torch.device(f"npu:{npu_api().current_device()}")
+            # 2. 按单卡最大 token 数预分配本地输入，前向只读取当前 BS 对应的行。
+            # x 和 x_sf 分别保存 INT8 激活和逐行缩放系数，两个 TopK 张量保存专家编号和路由权重。
             rows = num_max_tokens_per_rank
             self.x = torch.empty((rows, hidden), dtype=torch.int8, device=self._device)
             self.x_sf = torch.empty((rows,), dtype=torch.float32, device=self._device)
@@ -80,14 +83,21 @@ class SymmBuffer:
             self.topk_weights = torch.empty_like(self.topk_idx, dtype=torch.float32)
             group_k = quant_spec[0].group_k
             if self._session_backend == "urma":
+                # 3. 按权重分组大小编译或加载设备库，绑定 Python 调用的 C 函数入口。
+                # static 使用融合内核，urma 使用分步执行的内核。
                 kernels = UrmaKernels(fused=schedule == "static", group_k=group_k)
+                # 4. 按最大批量计算对称窗口的字节数，覆盖握手信号、专家前缀表、分发区和回传区。
+                # 不同 BS 共用同一窗口，切换批量时仍能按固定边界找到回传区。
                 capacity = symmetric_bytes(rows, hidden, num_experts)
             else:
                 runtime = EagerRuntime(npu_api().current_stream(self._device), schedule, group_k)
         except Exception as failure:
             error = str(failure)
+        # 任一卡分配输入或加载内核失败时，各卡一起退出，避免其余卡进入建链流程后一直等待。
         collective_check(group, "integer kernel preparation", error)
         if self._session_backend == "urma":
+            # 5. 由 _MegaRuntime 按上面的容量建立 SHMEM 对称窗口，供各个 BS 的执行计划复用。
+            # 默认专用队列模式下，urma_int4 为每个对端申请三条 UDMA 队列，分开处理回传和输入预取。
             runtime = _MegaRuntime(group, capacity, timeout, backend="urma_int4")
             runtime.kernels = kernels
             runtime.trace_kernels = None
