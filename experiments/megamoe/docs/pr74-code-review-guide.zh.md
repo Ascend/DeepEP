@@ -113,15 +113,17 @@ PR 中的初始实现和性能报告共 19 个文件。以下按功能分组逐�
 
 ### Python API、权重和调度
 
+这一组文件把“调用接口、数据格式、执行计划和设备 kernel”分开。这样做的原因是前向热路径只需要提交已经检查好的 plan 和指针，不需要在每次调用时重新判断权重格式、重新创建通信区或由 Python 拆分专家任务。配置错误在初始化阶段由所有 rank 一起发现，设备阶段只处理确定的布局和同步协议。
+
 | 文件 | 作用和评审关注点 |
 |---|---|
-| [`int4.py`](../python/deep_ep_experimental/megamoe/int4.py) | 整数 API 导出、SymmBuffer 生命周期、shape/config collective check、按 BS 缓存 `UrmaPlan`、timer 分配和 destroy。 |
-| [`int4_weights.py`](../python/deep_ep_experimental/megamoe/int4_weights.py) | `IntWeightSpec`、`Int4Projection`、G64/G256 pack/unpack、metadata 检查、smooth 绑定和物理 tile 转换。 |
-| [`int4_runtime.py`](../python/deep_ep_experimental/megamoe/int4_runtime.py) | shape/schedule 校验、eager HCCL 诊断路径、输入预检、route/exchange 辅助逻辑以及公共 `int8_int4_mega_moe()` 分派。 |
-| [`int4_urma.py`](../python/deep_ep_experimental/megamoe/int4_urma.py) | 计算 symmetric workspace 容量、绑定 C++ ABI、建立 URMA plan、选择 short-packet 与 fused large path、提交 RoutePack/GMM/Return/Combine kernel。 |
-| [`int4_native.py`](../python/deep_ep_experimental/megamoe/int4_native.py) | 以 source hash、编译器版本和选项构造 JIT cache key，编译 Bisheng 设备库，并封装量化、GMM、epilogue、grouped 和 reduce launch。 |
-| [`int4_compute.py`](../python/deep_ep_experimental/megamoe/int4_compute.py) | CPU/NPU tensor eager 实现，逐专家解码、整数 matmul、SwiGLU、量化和 TopK reduce。便于逻辑 bring-up 和单测，不是静态 URMA 性能热路径。 |
-| [`int4_reference.py`](../python/deep_ep_experimental/megamoe/int4_reference.py) | 独立 CPU golden。使用逻辑权重与 wide integer 解码，按原 TopK slot 计算，避免直接复用设备解码器。 |
+| [`int4.py`](../python/deep_ep_experimental/megamoe/int4.py) | 对外提供整数路径的 `SymmBuffer`。它一次性分配 INT8 输入、scale、TopK 路由和对称通信区，并保存通信 runtime。创建时做 shape/config 的 collective check，是为了防止不同 rank 使用不同专家数、TopK 或容量而在设备通信阶段死锁。`prepare(bs)` 按 batch size 缓存 `UrmaPlan`，后续重复执行只复用计划，不在每次前向重新分配资源。 |
+| [`int4_weights.py`](../python/deep_ep_experimental/megamoe/int4_weights.py) | 描述调用方提供的 INT4 权重格式，并检查 packed weight、scale、step、offset、smooth 的 shape、dtype 和范围。`_pack()` 把逻辑的 `[E, 2I, H]`/`[E, H, I]` 权重转换为 G64/G256 kernel 需要的 tile 顺序，避免设备侧再做昂贵的布局重排。这里不是重新生成 INT4 权重，而是把已有 checkpoint 格式转换成可直接被 Cube/AIV 读取的物理布局。 |
+| [`int4_runtime.py`](../python/deep_ep_experimental/megamoe/int4_runtime.py) | 统一检查输入 dtype、shape、TopK ID、TopK 权重、输出和权重规格，然后由 `int8_int4_mega_moe()` 选择 URMA 或 eager 路径。这样可以在启动通信前尽早报告错误，避免某一张卡已经发送而另一张卡仍在 Python 校验。它还区分 BF16 输入和预量化 INT8 输入，保证设备 kernel 收到的指针和 scale 含义固定。 |
+| [`int4_urma.py`](../python/deep_ep_experimental/megamoe/int4_urma.py) | 负责静态 URMA 路径的执行计划。它计算 symmetric workspace 布局，绑定 C++ kernel ABI，并根据 BS、槽位数和 G64 配置选择短包或大批量融合路径。短 BS 使用 short-packet 以减少建表和通信协议开销，大 BS 使用 RoutePack、GET、GMM、Return、Combine 融合流水，避免 Python 按专家拆分任务破坏设备侧重叠。 |
+| [`int4_native.py`](../python/deep_ep_experimental/megamoe/int4_native.py) | 负责把 AscendC 源码编译成可调用的设备库，并通过 source hash、编译器版本和编译选项生成 JIT cache key。这样源码没有变化时可以复用已编译库，避免每次启动都重新编译。文件还封装了量化、GMM、epilogue、grouped 和 reduce 的函数指针，Python 调度层不需要直接处理 ctypes/ABI 细节。 |
+| [`int4_compute.py`](../python/deep_ep_experimental/megamoe/int4_compute.py) | 提供 eager 模式的逐专家实现，包括 INT4 解码、整数矩阵乘、SwiGLU、量化和 TopK 规约。它保留这条路径是为了在没有完整静态 URMA 环境时验证接口和中间张量语义，也方便单步调试。它不承担最终静态 URMA 的性能目标，因为逐专家 Python/张量调度会产生额外 launch 和同步开销。 |
+| [`int4_reference.py`](../python/deep_ep_experimental/megamoe/int4_reference.py) | 提供独立 CPU golden，使用逻辑权重和宽整数解码，按原始 TopK slot 顺序完成两层计算和规约。它不复用设备端解码函数，是为了避免同一错误同时出现在 kernel 和 golden 中。设备结果必须先通过这个独立参考，再进行性能比较。 |
 
 ### AscendC kernel
 
