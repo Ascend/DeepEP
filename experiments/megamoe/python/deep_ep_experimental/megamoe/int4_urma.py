@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import sys
 
 from .int4_native import LiquidKernels
 from .int4_runtime import SMALL_BATCHES
@@ -103,6 +104,8 @@ class UrmaPlan:
         self.local = buf.num_experts // 16
         # Active strides within the two regions, fixed boundary across graph replays.
         self.wire = (buf.group.rank(), bs * 8, buf.hidden, self.local, buf.num_max_tokens_per_rank * 8)
+        log_rank = os.getenv("DEEPEP_MEGAMOE_LOG_RANK")
+        self._log_enabled = os.getenv("DEEPEP_MEGAMOE_RUN_LOG") == "1" and log_rank in (None, str(self.wire[0]))
         self.kernels = buf._runtime.kernels
         # The grouped GETs need a dedicated send queue per peer.
         # Fifteen peer headers (32 words each) share the sixteenth scale stripe.
@@ -124,14 +127,22 @@ class UrmaPlan:
         self.warm_inputs = None
         self.graph_inputs = []
 
+    def _log(self, message, *args):
+        """记录主机侧调度。只使用已有的元数据，避免回读设备张量或等待 NPU 完成。"""
+        if self._log_enabled:
+            prefix = f"[UrmaPlan.run rank={self.wire[0]} BS={self.bs}]"
+            print(prefix, message % args, file=sys.stderr, flush=True)
+
     # 将短批输入和路由交给融合内核，由接收卡合并本卡命中后再按卡序归并。
     def _short_packets(self, buf, kernels, weights, x, y, stats, trace_args):
         import torch
 
         rank, slots, width, local, capacity = self.wire
         if x is None:
+            self._log("短包输入 复用 INT8 激活和逐 token FP32 比例")
             data, scale = buf.x[: self.bs], buf.x_sf[: self.bs]
         else:
+            self._log("短包输入 通过 kernels.quantize 提交 liquid_short_input_quant，将 BF16 平滑量化为 INT8")
             data, scale = kernels.quantize(x, weights.w1.smooth, trace_args=trace_args, g64_dispatch=True)
         ids = buf.topk_idx[: self.bs]
         rows = 16 * slots
@@ -146,6 +157,7 @@ class UrmaPlan:
         activation = data.new_empty((rows, buf.intermediate_hidden))
         ratios = scale.new_empty(rows)
         dot = index.new_empty((rows, width))
+        self._log("提交 liquid_short_forward，融合分发、两层投影、卡内加权和跨卡规约，映射表长度=%d", map_words)
         stream = torch.npu.current_stream(self.device).npu_stream
         kernels.lib.liquid_short_forward(
             stream,
@@ -178,17 +190,39 @@ class UrmaPlan:
             ids.element_size(),
             *trace_args,
         )
+        self._log("短包前向已提交，输出 BF16")
 
     # 编排路由、分发、两层投影、回传和规约。
     # 融合路径直接使用对称窗口，分步路径显式传递重排后的张量。
     def run(self, buf, weights, x, y, stats, *, timer=None):
         import torch
 
-        rank, slots, width, local, _ = self.wire
+        rank, slots, width, local, capacity = self.wire
         rows = 16 * slots
         kernels = self.kernels if timer is None else buf._runtime.trace_kernels
         trace_args = () if timer is None else (timer.data_ptr(),)
+        if self._log_enabled:
+            self._log(
+                "开始调度 schedule=%s 输入=%s TopK编号=%s H=%d I=%d 本卡专家=%d G%d "
+                "路由槽位=%d 最大槽位=%d 接收行上限=%d fused=%s hybrid=%s small=%s 打点=%s 专家统计=%s",
+                buf.schedule,
+                "INT8" if x is None else "BF16",
+                buf.topk_idx.dtype,
+                width,
+                buf.intermediate_hidden,
+                local,
+                weights.w1.spec.group_k,
+                slots,
+                capacity,
+                rows,
+                kernels.fused,
+                self.hybrid,
+                self.small,
+                timer is not None,
+                stats is not None,
+            )
         if kernels.fused and local == 24 and self.bs in kernels.packet_batch_sizes and weights.w1.spec.group_k == 64:
+            self._log("选择 _short_packets，命中每卡 24 专家、G64、短包批量范围")
             return self._short_packets(buf, kernels, weights, x, y, stats, trace_args)
         lib = kernels.lib
 
@@ -209,11 +243,21 @@ class UrmaPlan:
         send_in_pack = self.hybrid and not fuse_smooth
         if send_in_pack:
             ids = ids.int()
-        route_pack = kernels.fused and ids.element_size() == 4
+        index_bytes = ids.element_size()
+        route_pack = kernels.fused and index_bytes == 4
+        self._log(
+            "路由决策 experts=%d 索引字节数=%d route_pack=%s fuse_smooth=%s send_in_pack=%s",
+            experts,
+            index_bytes,
+            route_pack,
+            fuse_smooth,
+            send_in_pack,
+        )
         if kernels.fused:
             inverse = torch.empty(slots, dtype=torch.int32, device=self.device)
             ends = inverse.new_empty(experts)
             if not route_pack:
+                self._log("提交 liquid_route，生成原始槽位到打包行的映射 inverse 和专家累计行数 ends")
                 lib.liquid_route(
                     torch.npu.current_stream(self.device).npu_stream,
                     ids.data_ptr(),
@@ -221,10 +265,11 @@ class UrmaPlan:
                     ends.data_ptr(),
                     experts,
                     slots,
-                    ids.element_size(),
+                    index_bytes,
                     *trace_args,
                 )
         else:
+            self._log("分步路由 按专家编号和原始槽位排序，统计命中数并计算专家前缀和")
             dest = torch.where((ids >= 0) & (ids < experts), ids, experts).int()
             # Unique FP32-exact keys order equal experts by token and original slot.
             permutation = (dest * slots + self.row_ids).float().argsort().int()
@@ -234,10 +279,13 @@ class UrmaPlan:
         # The fused packer takes BF16 and channel multipliers. The other
         # paths take already quantized INT8 and one FP32 scale per token.
         if fuse_smooth:
+            self._log("输入处理 将 BF16 平滑量化合入打包")
             data, scales = x, weights.w1.smooth
         elif x is None:
+            self._log("输入处理 复用缓冲区中的 INT8 激活和逐 token FP32 比例")
             data, scales = buf.x[: self.bs], buf.x_sf[: self.bs]
         else:
+            self._log("输入处理 调用 kernels.quantize 将 BF16 平滑量化为 INT8")
             data, scales = kernels.quantize(x, weights.w1.smooth, trace_args=trace_args)
         if kernels.fused:
             # Own stripe in the symmetric inbox doubles as the GET source.
@@ -251,6 +299,8 @@ class UrmaPlan:
             if route_pack:
                 pack = lib.liquid_route_pack if fuse_smooth else lib.liquid_route_pack_int8
                 peer_args = () if fuse_smooth else (self.base if send_in_pack else None, rank)
+                if self._log_enabled:
+                    self._log("提交 %s，融合路由建表和打包，内核负责首批分发=%s", pack.__name__, send_in_pack)
                 pack(
                     torch.npu.current_stream(self.device).npu_stream,
                     ids.data_ptr(),
@@ -268,6 +318,8 @@ class UrmaPlan:
                 )
             else:
                 pack = lib.liquid_smooth_dispatch if fuse_smooth else lib.liquid_pack_dispatch
+                if self._log_enabled:
+                    self._log("提交 %s，按 inverse 重排激活及比例", pack.__name__)
                 pack(
                     torch.npu.current_stream(self.device).npu_stream,
                     data.data_ptr(),
@@ -282,16 +334,20 @@ class UrmaPlan:
                     *trace_args,
                 )
         else:
+            self._log("分步打包 按路由排列索引同步重排激活和比例")
             tokens = (permutation // 8).long()
             packed = data.index_select(0, tokens), scales.index_select(0, tokens)
             dispatch_q = packed[0].data_ptr()
 
         # 按分发或回传方向将整组量化值和比例发送到对应卡。
         def send(pair, returning):
+            direction = "Return" if returning else "Dispatch"
+            self._log("提交 liquid_send，方向=%s", direction)
             lib.liquid_send(
                 *context(), ends.data_ptr(), pair[0].data_ptr(), pair[1].data_ptr(), *self.wire, returning, *trace_args
             )
             if not kernels.fused:
+                self._log("提交 liquid_barrier，协调各卡完成 %s", direction)
                 lib.liquid_barrier(*context(), rank)
 
         # 同步重排量化行和比例，返回目标阶段使用的两个张量。
@@ -302,6 +358,9 @@ class UrmaPlan:
             allocate = torch.zeros if phase == 2 else torch.empty
             data = allocate((size, width), device=self.device, dtype=torch.int8)
             scales = allocate(size, device=self.device, dtype=torch.float32)
+            self._log(
+                "提交 liquid_move，phase=%d (%s) 目标行容量=%d", phase, ("Gather", "Scatter", "Unpack")[phase], size
+            )
             lib.liquid_move(
                 *context(),
                 pair[0].data_ptr(),
@@ -319,6 +378,7 @@ class UrmaPlan:
 
         # Retain the packed tensors through the last peer Quiet in the fused kernel.
         if not kernels.fused:
+            self._log("提交 liquid_barrier，分发前协调各卡复用对称窗口")
             lib.liquid_barrier(*context(), rank)
         # In hybrid INT8 mode, route_pack_int8 owns publication of the first
         # packet. Other paths send their packed tensor through LiquidSend.
@@ -334,6 +394,13 @@ class UrmaPlan:
         gather_in_map = kernels.fused and self.bs <= 8
         outputs = (None, None)
         gather_in_mix = kernels.fused and not self.small
+        self._log(
+            "接收决策 Map=%s gather_in_map=%s gather_in_mix=%s 专家边界表长度=%d",
+            "融合到 MIX" if send_in_pack else "独立提交",
+            gather_in_map,
+            gather_in_mix,
+            group_count,
+        )
         if gather_in_map or gather_in_mix:
             # Only the short MIX needs a GM counter for activation readiness.
             completion = index.new_empty((1, 32)) if gather_in_map else None
@@ -345,6 +412,7 @@ class UrmaPlan:
         # ``send_in_pack`` means the fused MIX kernel consumes the published
         # metadata directly. Separate Map/Gather launches serve other plans.
         if not send_in_pack:
+            self._log("提交 liquid_map，建立接收行到本地专家和回传位置的映射")
             lib.liquid_map(
                 *context(),
                 ends.data_ptr(),
@@ -370,6 +438,7 @@ class UrmaPlan:
             sa = torch.empty_like(rx_s)
             # Both shapes have H >= 2I. FC2 reuses FC1 rows after SwiGLU reads them.
             dot = index.new_empty((rows, width))
+            self._log("提交 liquid_gmm_activation，FC1 → SwiGLU → FC2，融合 Map 和分段 GET=%s", send_in_pack)
             lib.liquid_gmm_activation(
                 torch.npu.current_stream(self.device).npu_stream,
                 rx_q.data_ptr(),
@@ -405,6 +474,7 @@ class UrmaPlan:
                 # The large hybrid path quantizes and returns rows by wave.
                 # Its return sender and deterministic TopK combine share one
                 # kernel so completed prefixes can be reduced immediately.
+                self._log("提交 liquid_combine_return，衔接分波回传并按 TopK 槽位顺序规约")
                 lib.liquid_combine_return(
                     *context(),
                     dot.data_ptr(),
@@ -424,8 +494,10 @@ class UrmaPlan:
                     send_in_pack,
                     *trace_args,
                 )
+                self._log("融合前向已提交，输出 BF16")
                 return
             else:
+                self._log("提交 liquid_return，逐行量化并回传 FC2 结果")
                 lib.liquid_return(
                     *context(),
                     dot.data_ptr(),
@@ -443,6 +515,9 @@ class UrmaPlan:
         else:
             # The short static path uses vector epilogues and one send.
             # Only the grouped backend needs sparse decoding for small BS.
+            self._log(
+                "调用 kernels.grouped，分步执行 FC1、SwiGLU、FC2，稀疏解码=%s", self.small and not kernels.fused
+            )
             output = kernels.grouped(
                 rx_q,
                 rx_s,
@@ -456,6 +531,7 @@ class UrmaPlan:
             tx = output if kernels.fused else move(output, index, 1)
             send(tx, True)
         if kernels.fused:
+            self._log("提交 liquid_combine，按原始 TopK 位置加权规约")
             lib.liquid_combine(
                 *context(),
                 tx[0].data_ptr(),
@@ -469,7 +545,9 @@ class UrmaPlan:
             )
         else:
             ordered = move(tx, permutation, 2)
+            self._log("调用 kernels.reduce，按还原后的 TopK 顺序加权规约")
             kernels.reduce(*ordered, buf.topk_weights[: self.bs], y)
+        self._log("前向已提交，输出 BF16")
 
 
 # 选择当前批次已准备的 URMA 执行计划，管理捕获期间需要保留的资源。
