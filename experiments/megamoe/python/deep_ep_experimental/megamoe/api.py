@@ -29,6 +29,24 @@ if TYPE_CHECKING:
 # Bound ordinary dynamic plans. Graphs and explicit retains own their lifetimes.
 _PLAN_CACHE_LIMIT = 128
 _TRANSFORM_EXPERT_CHUNK = 8
+_MAX_SHARED_SYMM_BYTES = 1152 << 20
+
+
+def _align(value, alignment=2 << 20):
+    return (int(value) + alignment - 1) // alignment * alignment
+
+
+def _tensor_version(tensor):
+    """Read a version counter without touching inference tensors unsafely."""
+    try:
+        if tensor.is_inference():
+            return None
+    except (AttributeError, RuntimeError):
+        return None
+    try:
+        return tensor._version
+    except RuntimeError:
+        return None
 
 
 class _PreparedProtocol(NamedTuple):
@@ -219,12 +237,20 @@ class SymmBuffer:
         save_dispatched_x: bool = True,
         route_weight_before_quant: bool | None = None,
         variable_token_counts: bool | None = None,
+        base=None,
     ):
         import torch
         import torch.distributed as dist
 
         if not isinstance(group, (StoreGroup, dist.ProcessGroup)):
             raise TypeError("Pass a StoreGroup or an initialized ProcessGroup explicitly")
+        if base is not None:
+            if not isinstance(base, SymmBuffer):
+                raise TypeError("base must be another SymmBuffer")
+            if base.group is not group:
+                raise ValueError("base must use the same process group")
+            if getattr(base, "_runtime", None) is None or base._runtime.closed:
+                raise ValueError("base SymmBuffer is closed")
         size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
         bf16 = mma_type == "bf16xbf16"
         mte_capable = True
@@ -517,6 +543,10 @@ class SymmBuffer:
         # tensor identity before an LL launch.  Keep the converted pair alive
         # for subsequent forwards and graph warmups.
         self._ll_nd_weight_cache = {}
+        self._base_buffer = base
+        self._owns_runtime = base is None
+        self._session_offset = 0
+        self._session_span = _align(max(capacity, 1)) if 'capacity' in locals() else 0
         self.x = self.x_sf = self.topk_idx = self.topk_weights = None
         error = None
         try:
@@ -553,7 +583,17 @@ class SymmBuffer:
         if self._ll_view:
             # The owner will partition the symmetric window after collective sizing.
             return
-        self._runtime = _MegaRuntime(group, capacity, timeout, **runtime_kwargs)
+        if base is not None:
+            self._runtime = base._runtime
+            self._session_offset = _align(getattr(base, "_session_span", base._runtime.native.capacity))
+            self._session_span = _align(max(capacity, 1))
+            if self._session_offset + self._session_span > self._runtime.native.capacity:
+                raise ValueError(
+                    "base SymmBuffer has insufficient shared memory for the requested session"
+                )
+        else:
+            runtime_capacity = max(capacity, _MAX_SHARED_SYMM_BYTES)
+            self._runtime = _MegaRuntime(group, runtime_capacity, timeout, **runtime_kwargs)
         if use_ll:
             try:
                 self._bind_window()
@@ -1356,7 +1396,7 @@ class SymmBuffer:
         if hasattr(self, "_graph_plans"):
             self._graph_plans.clear()
         self._unbind_window()
-        if not self._ll_view:
+        if self._owns_runtime and not self._ll_view:
             self._runtime.close()
         self._shared_workspace = None
         self._fallback_workspace = None
@@ -1392,7 +1432,7 @@ class _RoutedWeightPair(tuple):
         value._planar = planar
         value.tiled = tiled
         value.fused = fused
-        value._versions = tuple(t._version for t in value.tensors())
+        value._versions = tuple(_tensor_version(t) for t in value.tensors())
         value._allow_legacy_fallback = allow_legacy_fallback
         value._legacy_layouts = None
         return value
@@ -1401,7 +1441,7 @@ class _RoutedWeightPair(tuple):
         return (*self, *(self._planar or ()))
 
     def select(self, fused):
-        if tuple(t._version for t in self.tensors()) != self._versions:
+        if tuple(_tensor_version(t) for t in self.tensors()) != self._versions:
             raise ValueError("Prepared routed weights/scales were modified in-place; transform raw ND weights again")
         if self.fused is None or fused == self.fused:
             return tuple(self)
@@ -1764,13 +1804,17 @@ def _transform_tiled_fp4_chunks(weight, scale, *, is_gmm1, fused):
     several full-layer copies during model loading.
     """
     import torch
+    import torch_npu
 
     # Allocate the final tensors once.  Keeping converted chunks in a Python
     # list and calling torch.cat would retain the complete chunk list while a
     # second full-size destination is allocated by cat.
-    raw_output = torch.empty(weight.shape, dtype=weight.dtype, device=weight.device)
-    result_weight = _cast_fp4_nz(raw_output)
-    del raw_output
+    # An NZ tensor cannot be sliced as a writable destination on Ascend 950.
+    # Fill a contiguous ND staging tensor chunk by chunk, then perform one
+    # whole-tensor format cast.  This keeps the temporary conversion bounded
+    # and avoids the unsupported NZ-view copy.
+    result_nd = torch.empty(weight.shape, dtype=weight.dtype, device=weight.device)
+    fallback_chunks = None
     result_scale = torch.empty_like(scale)
     for begin in range(0, weight.shape[0], _TRANSFORM_EXPERT_CHUNK):
         end = min(begin + _TRANSFORM_EXPERT_CHUNK, weight.shape[0])
@@ -1782,9 +1826,31 @@ def _transform_tiled_fp4_chunks(weight, scale, *, is_gmm1, fused):
         chunk_scale = _pack_weight_scale_blocks(chunk_scale)
         chunk_weight = _cast_fp4_nz(_tilepack_fp4_for_nz_cast(chunk_weight))
         _check_fp4_weight_format(chunk_weight, "routed FP4 chunk")
-        result_weight[begin:end].copy_(chunk_weight)
+        chunk_weight_nd = (
+            torch_npu.npu_format_cast(chunk_weight, 2)
+            if weight.device.type == "npu"
+            else chunk_weight.contiguous()
+        )
+        try:
+            result_nd[begin:end].copy_(chunk_weight_nd)
+        except RuntimeError as exc:
+            if "internal format" not in str(exc):
+                raise
+            # Some Ascend950 CANN revisions reject non-zero-offset writes to
+            # internal-format tensors. Keep a bounded fallback for those
+            # revisions while newer runtimes use the preallocated path.
+            if fallback_chunks is None:
+                fallback_chunks = []
+            fallback_chunks.append(chunk_weight)
         result_scale[begin:end].copy_(chunk_scale)
-        del chunk_weight, chunk_scale
+        del chunk_weight, chunk_weight_nd, chunk_scale
+    if fallback_chunks is not None:
+        del result_nd
+        result_weight = torch.cat(fallback_chunks, dim=0)
+        del fallback_chunks
+    else:
+        result_weight = _cast_fp4_nz(result_nd)
+        del result_nd
     _check_fp4_weight_format(result_weight, "routed FP4 result")
     return _RoutedWeightPair(
         (result_weight, result_scale),
@@ -1874,7 +1940,7 @@ def _prepare_raw_nd_for_ll(buffer, l1_weights, l2_weights, native_a4):
         return l1_weights, l2_weights
 
     key = tuple(
-        (id(tensor), getattr(tensor, "_version", None)) for tensor in (w1, s1, w2, s2)
+        (id(tensor), _tensor_version(tensor)) for tensor in (w1, s1, w2, s2)
     ) + (native_a4,)
     cache = getattr(buffer, "_ll_nd_weight_cache", None)
     if cache is None:

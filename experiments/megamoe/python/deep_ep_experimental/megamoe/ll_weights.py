@@ -48,7 +48,9 @@ def streams(owner, routed, shared, packed, capturing):
 
     has_shared = bool(owner.num_shared_experts)
     inputs = (*routed, *shared) if has_shared else routed
-    versions = tuple(None if x.is_inference() else x._version for x in inputs)
+    from .api import _tensor_version
+
+    versions = tuple(_tensor_version(x) for x in inputs)
     cache = getattr(owner, "_ll_panels", None)
     key = (packed, *map(id, inputs))
     cached = cache.get(key) if cache is not None else None

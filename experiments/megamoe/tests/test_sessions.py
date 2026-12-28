@@ -133,3 +133,15 @@ def test_tiled_transform_writes_preallocated_output(monkeypatch):
 
     assert prepared[0].shape == weight.shape
     assert prepared[1].shape == scale.shape
+
+
+def test_inference_tensor_version_probe_is_safe(monkeypatch):
+    class InferenceTensor:
+        def is_inference(self):
+            return True
+
+        @property
+        def _version(self):
+            raise RuntimeError("Inference tensors do not track version counter")
+
+    assert sessions.api._tensor_version(InferenceTensor()) is None
