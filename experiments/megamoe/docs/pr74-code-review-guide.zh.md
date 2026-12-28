@@ -185,6 +185,7 @@ FC1 INT32 dot 完成后，AIV 通过 [`ActivateStripe()`](../csrc/kernels/mega_m
 | [`test_liquid256.py`](../tests/w4a8/test_liquid256.py) | 检查 weight tile 往返、G64/G256 逻辑、nibble 顺序、分组参数溢出、reference 前向、mask 路由和 BS 合法范围。 |
 | [`case3-ep16-regression-20261226.md`](../performance/case3-ep16-regression-20261226.md) | 记录 11 个 BS × balanced/P99 的 case3 A/B 回归数据、采样口径、golden 和 1% P50 判定。 |
 | [`case3-ep16-cleanup-20261228.md`](../performance/case3-ep16-cleanup-20261228.md) | 对比清理旧路由逻辑前后的耗时和精度，BS=1 只记录数据。 |
+| [case3-ep16-static-20261228.md](../performance/case3-ep16-static-20261228.md) | 对比仅保留 static 调度前后的耗时和精度，覆盖普通调用和图回放。 |
 | [`pr74-code-review-guide.zh.md`](pr74-code-review-guide.zh.md) | 本讲稿，按入口和设备流水串联全部 PR 文件，并提供评审问答与代码注释导航。 |
 
 ## 特殊路径选择原因
