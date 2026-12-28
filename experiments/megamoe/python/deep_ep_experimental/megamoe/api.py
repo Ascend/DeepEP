@@ -180,6 +180,23 @@ class SymmBuffer:
             modes,
         )
 
+    @staticmethod
+    def sessions(group, sessions, *, timeout=120, ranks_per_node=None):
+        """Create heterogeneous model views on one SHMEM runtime.
+
+        ``sessions`` is a sequence of dictionaries. Each dictionary has a
+        unique ``name`` and the normal ``SymmBuffer`` constructor arguments.
+        The views may use different expert counts, TopK, capacities, hidden
+        sizes, intermediate widths and W4 dtypes. They share only the SHMEM
+        runtime and are independently prepared and executed.
+
+        The owner must be destroyed collectively. Session calls are serialized
+        by the owner because the views share one runtime stream.
+        """
+        from .sessions import MegaMoESessions
+
+        return MegaMoESessions(group, sessions, timeout=timeout, ranks_per_node=ranks_per_node)
+
     def __init__(
         self,
         group: ProcessGroup | StoreGroup,
@@ -584,13 +601,29 @@ class SymmBuffer:
         return panels
 
     def invalidate_ll_weights(self):
-        """Drop cached LL weight panels after an in-place weight or scale update.
+        """Invalidate LL weights and graph plans after a weight update.
 
         Inference-mode tensors do not expose a useful version counter. Call this
         method on every rank, in the same order, before the next warmup when any
-        routed or shared weight/scale tensor was modified in place.
+        routed or shared weight/scale tensor was modified in place. The call
+        synchronizes the MegaMoE stream and drops every graph plan that may
+        retain the old private panel addresses. A subsequent forward must run
+        a new collective prepare and LL warmup before graph capture or replay.
         """
         with self._lock:
+            self._runtime.ensure_alive()
+            self._runtime.stream.synchronize()
+            for plan in tuple(self._graph_plans.values()):
+                disable = getattr(plan, "disable_compute_replay", None)
+                if disable is not None:
+                    disable()
+            self._graph_plans.clear()
+            self._ll_graph_panels.clear()
+            self._plans_by_key.clear()
+            self._retained_plan_keys.clear()
+            self._plan = self._plan_bs = self._plan_key = None
+            self._prepared_protocol = None
+            self._mte_context = None
             self._ll_panels = None
             self._agreed_ll = None
             # Keep _wire_pair: the registered input tensors are unchanged by a
@@ -886,7 +919,22 @@ class SymmBuffer:
                 workspace_hint = previous.workspace_tensor
             runtime = self._runtime
             base_address = require_native("MegaMoE").megamoe_workspace_address(runtime.native)
-            if fallback:
+            if getattr(self, "_session_owner", None) is not None:
+                # Heterogeneous sessions share one MTE runtime. Their whole
+                # address ranges are disjoint, including the ordinary-MTE
+                # fallback region.
+                session_base = base_address + self._session_offset
+                if fallback:
+                    symm_addr = session_base + self._mte_symm_bytes
+                    symm_bytes = self._fallback_bytes
+                    plan_max_tokens = self.num_max_tokens_per_rank
+                else:
+                    symm_addr = session_base
+                    symm_bytes = self._mte_symm_bytes
+                    plan_max_tokens = min(
+                        self.num_max_tokens_per_rank, getattr(self, "_mte_max_tokens", self.num_max_tokens_per_rank)
+                    )
+            elif fallback:
                 symm_addr = base_address + self._mte_symm_bytes
                 symm_bytes = self._fallback_bytes
                 plan_max_tokens = self.num_max_tokens_per_rank

@@ -6,6 +6,7 @@
 from .api import SymmBuffer, bf16_mega_moe, fp4_fp4_mega_moe, fp8_fp4_mega_moe, mega_moe, transform_weights_for_mega_moe
 from .mhc import mega_mhc, mhc_outputs, quantize_mhc_input
 from .weights import prepare_weights_for_mega_moe
+from .sessions import MegaMoESessions
 from deep_ep._store import StoreGroup
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     "fp8_fp4_mega_moe",
     "transform_weights_for_mega_moe",
     "prepare_weights_for_mega_moe",
+    "MegaMoESessions",
 ]

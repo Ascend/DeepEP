@@ -150,6 +150,35 @@ finally:
 
 仅更改 BS 或路由值时，普通变长 W4 buffer 可使用 `prepare(B, reuse_ll=True)`。只有所有 rank 都请求复用且此前均已选中 LL 才跳过下一次 LL 能力确认。更换输入存储、权重布局或融合操作时使用默认的 `prepare(B)` 并重新预热。原地更新权重仍须按上文调用 `invalidate_ll_weights()`。
 
+#### 同进程主模型和草稿模型
+
+主模型和草稿模型可以使用 `MegaMoESessions` 共用一个 SHMEM runtime，同时保留独立的专家数、TopK、容量、隐藏宽度和 W4 dtype。每个 session 独立调用 `prepare()` 和前向，调用顺序由应用保证。共享 runtime 的 session 使用同一 MTE 引擎和一条运行时流，调用会串行化，LL 或普通 MTE 由每个 session 按自己的容量和输入选择。
+
+```python
+from deep_ep_experimental.megamoe import MegaMoESessions
+
+owner = MegaMoESessions(group, [
+    dict(name="main", num_experts=384, num_max_tokens_per_rank=1024,
+         num_topk=6, hidden=5120, intermediate_hidden=2304,
+         num_shared_experts=1, mma_type="fp8xfp4"),
+    dict(name="draft", num_experts=128, num_max_tokens_per_rank=4096,
+         num_topk=4, hidden=5120, intermediate_hidden=2304,
+         num_shared_experts=1, mma_type="fp4xfp4"),
+])
+main = owner["main"]
+draft = owner["draft"]
+try:
+    main.prepare(main_bs)
+    draft.prepare(draft_bs)
+    # Call each session with its own transformed weights and routing tensors.
+finally:
+    owner.destroy()
+```
+
+两个 session 必须属于同一个 EP 进程组。专家数、TopK、容量和 dtype 可以不同，EP world size 和 rank 集合必须一致。当前接口共享 runtime 内存，不共享权重 panel、路由计数和执行计划。
+
+权重或 scale 原地更新后，所有 rank 必须按同一顺序调用 `session.invalidate_ll_weights()`，再调用 `prepare()` 并重新预热。该调用会同步运行时流、清理 LL panel 和已经捕获的 graph plan，避免 ACLGraph 继续读取旧的私有 LL 权重地址。
+
 普通 MTE Wave 的融合归并会一次搬入同一 token 的多条专家结果并在向量核内累加。允许屏蔽路由时，每个向量核检查自己负责的本地 ID。只要该分区有负编号，便使用能跳过无效槽的逐路由实现。显式固定模式跳过检查。
 
 例如，以下命令在单机四卡上执行动态 W4 内核。预先设置 `DEEPEP_SHMEM_ENDPOINT` 为所有参与 rank 可达的空闲 TCP 端口。
