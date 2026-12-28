@@ -155,6 +155,33 @@ finally:
 
 显式调用 `prepare(B, reuse_ll=True)` 仍是集体操作。它适合为不变的权重和输入布局集中预热计划。只有所有 rank 都请求复用且此前均已选中 LL 才能跳过下一次能力确认。原地更新权重仍须按上文调用 `invalidate_ll_weights()`。
 
+**在一个 MixedLL 中交替执行主模型和草稿模型**
+
+推测解码时，两个模型可以使用不同的隐藏维度、路由专家总数和每个 token 的路由数。把主模型参数传给 `mixed_ll`，在 `draft` 字典中只填写草稿模型需要覆盖的参数。各卡共用一套通信会话和执行流，每个模型的每种精度单独保存注册输入、路由、工作区、权重缓存和执行计划。两个模型可以使用相同精度。
+
+```python
+owner = SymmBuffer.mixed_ll(
+    group, num_experts=384, num_max_tokens_per_rank=512, num_topk=6,
+    hidden=5120, intermediate_hidden=2304, num_shared_experts=1,
+    modes=("a8w4", "a4w4"),
+    draft=dict(hidden=4096, num_experts=256, num_topk=4, modes=("a8w4",)),
+)
+try:
+    main = owner.main.a8w4       # 也可以使用原有的 owner.a8w4
+    draft = owner.draft.a8w4
+    owner.main.prepare(main_bs)
+    owner.draft.prepare(draft_bs)
+    # 分别填入 main 和 draft 的输入，使用各自的权重、输出张量预热并执行前向。
+    # 对已预热的变长 W4 LL，同序切换模型或更改本地 BS 可直接调用前向。
+finally:
+    owner.destroy()
+```
+
+- `draft` 可覆盖 `hidden`、`num_experts`、`num_topk`、`intermediate_hidden`、`num_shared_experts` 和 `modes`。省略的字段继承主模型值。省略 `draft` 时只创建主模型，`owner.draft` 为 `None`。两边共用容量、进程组和 W4 的变长与乘权设置。各自的专家数都要能被 EP 整除。
+- 批量相同时可一次调用 `owner.prepare(bs)` 准备全部视图。单独准备某一模型不会替换另一模型的计划。显式准备不等长批量时，本次范围内的等长视图（A8W8 或仅支持等长的旧版 A8W4）会暂停使用，直至各卡以相同批量重新准备。所有卡必须按同一顺序准备和执行相同模型、相同精度。不同模型的视图不可并发使用。
+- 每个视图使用独立的对称空间分区。全部分区合计不能超过 1 GiB，请通过两边的 `modes` 只选择实际需要的精度。由 `owner.destroy()` 统一释放。通信窗口绑定接口已升级，所有卡需要配套更新 Python 包和原生扩展。
+- 实机回归脚本为 `tests/w4a4/ll_draft_smoke.py`。默认分别改变以上三个维度，再同时改变三项。追加 `--case combined --large` 可验证示例中的两种形状，两个模型都开启两种 W4 精度。启动方式与 `ll_dynamic_bs_smoke.py` 一致。
+
 普通 MTE Wave 的融合归并会一次搬入同一 token 的多条专家结果并在向量核内累加。允许屏蔽路由时，每个向量核检查自己负责的本地 ID。只要该分区有负编号，便使用能跳过无效槽的逐路由实现。显式固定模式跳过检查。
 
 例如，以下命令在单机四卡上执行动态 W4 内核。预先设置 `DEEPEP_SHMEM_ENDPOINT` 为所有参与 rank 可达的空闲 TCP 端口。

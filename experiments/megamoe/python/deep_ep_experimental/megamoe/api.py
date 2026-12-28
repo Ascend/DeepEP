@@ -46,7 +46,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 18:
+    if getattr(extension, "api_protocol", None) != 19:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     if getattr(extension, "jit_enabled", False):
         import os
@@ -137,6 +137,7 @@ class SymmBuffer:
     """
 
     _ll_view = False
+    _ll_draft = False
     _ll_heap_offset = 0
 
     @staticmethod
@@ -154,9 +155,16 @@ class SymmBuffer:
         variable_token_counts: bool | None = None,
         route_weight_before_quant: bool = True,
         modes: tuple[str, ...] = ("a8w4", "a4w4", "a8w8"),
+        draft: dict | None = None,
     ):
         """Share one MTE session across .a4w4/.a8w4 (S0/S1) and .a8w8 (S0).
 
+        Pass draft as a dict to add a second model. Override hidden, num_experts,
+        num_topk, intermediate_hidden, num_shared_experts or modes there. Omitted
+        fields inherit the main model's settings. Both use the same token capacity.
+        owner.main.a8w4 (also owner.a8w4) and owner.draft.a8w4 are independent
+        views running on the same stream. owner.prepare(bs) prepares both models.
+        Use owner.main.prepare(bs) and owner.draft.prepare(bs) for different sizes.
         Only selected views are allocated. The other attributes are None.
         Weighting and variable counts apply to W4 only. W4 counts may vary by default
         at every capacity. Warmed variable W4 LL views accept new local sizes
@@ -182,6 +190,7 @@ class SymmBuffer:
             variable_token_counts,
             route_weight_before_quant,
             modes,
+            draft=draft,
         )
 
     def __init__(
@@ -574,6 +583,10 @@ class SymmBuffer:
         elif not self._fallback_bytes:
             error = "LL requires registered inputs, contiguous W4 weights, SwiGLU and no replay or RMSNorm"
         local = (panels is not None, error, legacy)
+        if self._ll_view:
+            # Check model and precision in the existing warmup exchange. There
+            # is no exchange when alternating already warmed LL views.
+            local += (self._ll_heap_offset,)
         if isinstance(self.group, StoreGroup):
             choices = self.group.all_gather(local, "LL forward capabilities")
         else:
@@ -581,12 +594,14 @@ class SymmBuffer:
 
             choices = [None] * self.group.size()
             dist.all_gather_object(choices, local, group=self.group)
-        failures = [f"rank={rank}: {reason}" for rank, (_, reason, _) in enumerate(choices) if reason]
+        if self._ll_view and any(value[3:] != choices[0][3:] for value in choices):
+            raise ValueError("LL warmup: ranks disagree on the mixed model or precision")
+        failures = [f"rank={rank}: {value[1]}" for rank, value in enumerate(choices) if value[1]]
         if failures:
             raise ValueError("LL warmup failed: " + "; ".join(failures))
-        if any(needs_legacy != legacy for _, _, needs_legacy in choices):
+        if any(value[2] != legacy for value in choices):
             raise ValueError("All ranks must agree on the A8W4 legacy layout before LL fallback")
-        self._agreed_ll = all(ready for ready, _, _ in choices)
+        self._agreed_ll = all(value[0] for value in choices)
         if not self._agreed_ll:
             return None
         return panels
@@ -605,7 +620,7 @@ class SymmBuffer:
             # weight update, and clearing it would make every later forward
             # incompatible with LL until the window is rebound.
 
-    def _bind_window(self, *, other=None):
+    def _bind_window(self, *, bound=()):
         """Publish the LL view only after every rank can use both planes."""
         if not self._use_ll:
             return
@@ -613,7 +628,7 @@ class SymmBuffer:
         import torch.distributed as dist
 
         packed = self.mma_type == "fp4xfp4"
-        signature = (self.mma_type, self._ll_heap_offset, self._mte_symm_bytes)
+        signature = (self.mma_type, self._ll_heap_offset, self._mte_symm_bytes, self._ll_draft)
         lane = None
 
         def phase(name, operation):
@@ -635,7 +650,13 @@ class SymmBuffer:
                 comm_name = pg._get_backend(torch.device("npu")).get_hccl_comm_name(pg.rank())
             raw = require_native("MegaMoE").megamoe_workspace_address(self._runtime.native)
             lane = _extension()._WaveWindow(
-                raw + self._ll_heap_offset, self._mte_symm_bytes, packed, comm_name, self.hidden, self.num_topk
+                raw + self._ll_heap_offset,
+                self._mte_symm_bytes,
+                packed,
+                comm_name,
+                self.hidden,
+                self.num_topk,
+                self._ll_draft,
             )
             return lane.target().hex()
 
@@ -647,7 +668,7 @@ class SymmBuffer:
             else:
                 records = [None] * self.group.size()
                 dist.all_gather_object(records, target, group=self.group)
-            lane.post(bytes.fromhex("".join(records)), other)
+            lane.post(bytes.fromhex("".join(records)), [view._registered for view in bound])
 
         def finish():
             lane.finish()
@@ -804,8 +825,8 @@ class SymmBuffer:
         protocol = None
         if not collective:
             prepared = self._prepared_protocol
-        if self._ll_view and prepared is not None and not prepared.all_equal and self.mma_type == "fp8xfp8":
-            raise ValueError("Mixed A8W8 requires equal BS. Call owner.prepare on all ranks with the same BS")
+        if self._ll_view and not self.variable_token_counts and prepared is not None and not prepared.all_equal:
+            raise ValueError("This mixed view requires equal BS. Call owner.prepare on all ranks with the same BS")
         if self.uses_ll and self.variable_token_counts and not fallback and not legacy:
             # A peer can change its local BS even if this rank reuses a cached
             # plan. Size every LL receiver for the common registration bound.
@@ -957,14 +978,19 @@ class SymmBuffer:
         if capturing:
             self._graph_plans[id(self._plan)] = self._plan
 
-    def _prepare_gather(self, error, bs: int, reuse_ll: bool) -> tuple[int, bool, bool]:
+    def _prepare_gather(self, error, bs: int, reuse_ll: bool, scope=None) -> tuple[int, bool, bool]:
         """Collect errors, Wave sizing and LL reuse consent in one explicit prepare.
 
         Negotiated counts also guard equal-size-only layouts. The LL receiver
         always uses registration capacity when variable counts are enabled.
         """
         # An invalid local BS must still participate in the collective.
-        payload = (error, 0 if error else int(bs), reuse_ll is True and self._agreed_ll is True)
+        # MixedLL already checked every LL view in scope. The view gathering
+        # the counts can itself be a Wave-only model with no LL agreement.
+        keep_ll = reuse_ll is True and (self._ll_view or self._agreed_ll is True)
+        payload = (error, 0 if error else int(bs), keep_ll)
+        if scope is not None:
+            payload += (scope,)
         if isinstance(self.group, StoreGroup):
             peers = self.group.all_gather(payload, "check:prepare")
         else:
@@ -975,13 +1001,15 @@ class SymmBuffer:
         failures = [f"rank={rank}: {value[0]}" for rank, value in enumerate(peers) if value[0]]
         if failures:
             raise ValueError("MegaMoE prepare failed: " + "; ".join(failures))
+        if scope is not None and any(len(value) != 4 or value[3] != scope for value in peers):
+            raise ValueError("Mixed prepare: ranks disagree on the model")
         sizes = [int(value[1]) for value in peers]
         maximum = max(sizes)
         equal = min(sizes) == maximum
         return maximum, equal, all(value[2] for value in peers)
 
-    def _negotiate_protocol(self, error, bs, reuse_ll=False):
-        maximum, equal, keep_ll = self._prepare_gather(error, bs, reuse_ll)
+    def _negotiate_protocol(self, error, bs, reuse_ll=False, *, scope=None):
+        maximum, equal, keep_ll = self._prepare_gather(error, bs, reuse_ll, scope)
         bound = maximum
         if not equal:
             # Round the Wave receive bound without padding actual token rows.
@@ -1010,12 +1038,14 @@ class SymmBuffer:
         with self._lock:
             try:
                 self._runtime.ensure_alive()
+                if self._ll_view and self._prepared_protocol is not None and not self._prepared_protocol.all_equal:
+                    raise ValueError("Use owner.prepare on all ranks to change a variable-size mixed session")
                 integer("BS", bs, 1, self.num_max_tokens_per_rank)
                 if type(reuse_ll) is not bool:
                     raise TypeError("reuse_ll must be bool")
             except Exception as failure:
                 error = str(failure)
-            signature = (self.mma_type, bs) if self._ll_view else bs
+            signature = (self.mma_type, self._ll_heap_offset, bs) if self._ll_view else bs
             prepared = None
             keep_ll = False
             if self.variable_token_counts and not self._ll_view and self.mma_type in ("fp8xfp4", "fp4xfp4"):
