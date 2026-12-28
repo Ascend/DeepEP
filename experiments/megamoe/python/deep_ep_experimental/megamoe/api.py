@@ -512,6 +512,10 @@ class SymmBuffer:
         self._graph_plans = {}
         self._ll_panels = None
         self._ll_graph_panels = {}
+        # Raw ND routed weights supplied by model code are converted once per
+        # tensor identity before an LL launch.  Keep the converted pair alive
+        # for subsequent forwards and graph warmups.
+        self._ll_nd_weight_cache = {}
         self.x = self.x_sf = self.topk_idx = self.topk_weights = None
         error = None
         try:
@@ -625,6 +629,7 @@ class SymmBuffer:
             self._prepared_protocol = None
             self._mte_context = None
             self._ll_panels = None
+            self._ll_nd_weight_cache.clear()
             self._agreed_ll = None
             # Keep _wire_pair: the registered input tensors are unchanged by a
             # weight update, and clearing it would make every later forward
@@ -1357,6 +1362,8 @@ class SymmBuffer:
         self._mte_context = None
         self._ll_panels = None
         self._ll_graph_panels = {}
+        if hasattr(self, "_ll_nd_weight_cache"):
+            self._ll_nd_weight_cache.clear()
         self.x = self.x_sf = self.x_fp4 = self.x_fp4_sf = self.topk_idx = self.topk_weights = None
 
     def __del__(self):
@@ -1778,6 +1785,64 @@ def mega_moe(
     )
 
 
+def _prepare_raw_nd_for_ll(buffer, l1_weights, l2_weights, native_a4):
+    """Convert direct model-side ND routed weights for an LL launch.
+
+    The public forward APIs historically required callers to invoke
+    ``transform_weights_for_mega_moe`` first.  Model integrations commonly
+    retain only the native ND tensors, so perform that conversion lazily when
+    the buffer has an LL window.  The converted pair is cached by tensor
+    identity and version, keeping the source ND tensors as the ownership
+    boundary while avoiding a conversion on every token batch.
+    """
+    from .weights import WeightHandle
+
+    if isinstance(l1_weights, WeightHandle) or isinstance(l2_weights, WeightHandle):
+        return l1_weights, l2_weights
+    if native_a4 and isinstance(l1_weights, _NativeGateUpPair) and isinstance(l2_weights, _NativeNDPair):
+        return l1_weights, l2_weights
+    if not native_a4 and isinstance(l1_weights, _RoutedWeightPair) and isinstance(l2_weights, _RoutedWeightPair):
+        return l1_weights, l2_weights
+
+    import torch
+    import torch_npu
+
+    try:
+        w1, s1 = _pair(l1_weights, "l1_weights")
+        w2, s2 = _pair(l2_weights, "l2_weights")
+    except (TypeError, ValueError):
+        return l1_weights, l2_weights
+    if not all(isinstance(value, torch.Tensor) for value in (w1, s1, w2, s2)):
+        return l1_weights, l2_weights
+    if w1.ndim != 3 or w2.ndim != 3 or s1 is None or s2 is None:
+        return l1_weights, l2_weights
+    if w1.device != w2.device or s1.device != w1.device or s2.device != w1.device:
+        return l1_weights, l2_weights
+    if w1.dtype not in (torch.uint8, torch.int8) or w2.dtype not in (torch.uint8, torch.int8):
+        return l1_weights, l2_weights
+    # Native A4W4 and LL A8W4 both take raw ND format 2 as their input.
+    if torch_npu.get_npu_format(w1) != 2 or torch_npu.get_npu_format(w2) != 2:
+        return l1_weights, l2_weights
+
+    key = tuple(
+        (id(tensor), getattr(tensor, "_version", None)) for tensor in (w1, s1, w2, s2)
+    ) + (native_a4,)
+    cache = getattr(buffer, "_ll_nd_weight_cache", None)
+    if cache is None:
+        cache = buffer._ll_nd_weight_cache = {}
+    converted = cache.get(key)
+    if converted is None:
+        converted = transform_weights_for_mega_moe(
+            (w1, s1),
+            (w2, s2),
+            shared=False,
+            keep_planar=False,
+            layout="a4w4_nd" if native_a4 else "tiled",
+        )
+        cache[key] = converted
+    return converted
+
+
 def _run(
     x,
     topk_idx,
@@ -1816,6 +1881,8 @@ def _run(
 
     b = sym_buffer
     ll = getattr(b, "uses_ll", False)
+    if ll:
+        l1_weights, l2_weights = _prepare_raw_nd_for_ll(b, l1_weights, l2_weights, native_a4)
     if soft_clamp and (activation_clamp is None or native_a4):
         raise ValueError("Soft SwiGLU needs an A8W4 plan and a positive limit")
     if rms_weight is not None:

@@ -86,3 +86,29 @@ def test_session_names_must_be_unique(monkeypatch):
                      hidden=5120, intermediate_hidden=2304, mma_type="fp4xfp4"),
             ],
         )
+
+
+def test_raw_nd_weights_are_converted_once_for_ll(monkeypatch):
+    import sys
+    import types
+    import torch
+
+    fake_torch_npu = types.SimpleNamespace(get_npu_format=lambda tensor: 2)
+    monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+    calls = []
+
+    def convert(l1, l2, **kwargs):
+        calls.append((l1, l2, kwargs))
+        return ("prepared-l1", "prepared-l2")
+
+    monkeypatch.setattr(sessions.api, "transform_weights_for_mega_moe", convert)
+    buffer = types.SimpleNamespace(_ll_nd_weight_cache={})
+    weights = (
+        (torch.zeros((2, 512, 32), dtype=torch.uint8), torch.zeros((2, 512, 1), dtype=torch.float32)),
+        (torch.zeros((2, 256, 32), dtype=torch.uint8), torch.zeros((2, 256, 1), dtype=torch.float32)),
+    )
+    first = sessions.api._prepare_raw_nd_for_ll(buffer, *weights, native_a4=False)
+    second = sessions.api._prepare_raw_nd_for_ll(buffer, *weights, native_a4=False)
+    assert first == second == ("prepared-l1", "prepared-l2")
+    assert len(calls) == 1
+    assert calls[0][2]["layout"] == "tiled"
