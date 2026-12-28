@@ -10,9 +10,9 @@
  * 保留 Prefill 的规则配额快路径；本累计版索引由Scalar直读GM，token环跨peer/任务复用。
  */
 
-#include "../common/mega_moe_utils.hpp"
+#include "../common/mega_moe_utils_quant.hpp"
 #include "../common/mega_moe_peer_rows.hpp"
-#include "mega_moe_token_quant_optimized.hpp"
+#include "mega_moe_token_quant_quant.hpp"
 #include "mega_moe_count_arrival.hpp"
 #include "../common/aiv1_async_events.hpp"
 #include "../common/strided_row_owner.hpp"

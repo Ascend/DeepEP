@@ -7,7 +7,7 @@
 #include "../common/mega_moe_mxfp8_utils.hpp"
 #include "../mc2_common/quantize_functions.hpp"
 #include "../common/mega_moe_dispatch_record.hpp"
-#include "../common/mega_moe_utils.hpp"
+#include "../common/mega_moe_utils_quant.hpp"
 
 namespace MegaMoeOptimizedImpl {
 

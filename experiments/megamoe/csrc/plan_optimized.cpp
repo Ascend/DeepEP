@@ -15,9 +15,9 @@
 #include "kernels/mega_moe/common/aiv1_async_events.hpp"
 #include "kernels/mega_moe/common/mega_moe_panel_buffers.hpp"
 #include "kernels/mega_moe/common/mega_moe_aiv1_ub_layout.hpp"
-#include "kernels/mega_moe/common/mega_moe_constants.hpp"
+#include "kernels/mega_moe/common/mega_moe_constants_quant.hpp"
 #include "kernels/mega_moe/common/mega_moe_schedule_policy.hpp"
-#include "kernels/mega_moe/common/mega_moe_workspace_optimized.hpp"
+#include "kernels/mega_moe/common/mega_moe_workspace_quant.hpp"
 #include "plan_quantized_buffers.hpp"
 
 namespace deepep::megamoe {

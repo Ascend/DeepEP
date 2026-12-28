@@ -1,5 +1,5 @@
 #pragma once
-#include "../common/mega_moe_utils.hpp"
+#include "../common/mega_moe_utils_quant.hpp"
 
 namespace MegaMoeOptimizedImpl {
 using namespace AscendC;

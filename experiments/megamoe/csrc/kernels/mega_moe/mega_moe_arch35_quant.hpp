@@ -2,7 +2,7 @@
 // Modified by SimpleBright_Man 2026
 
 /*!
- * \file mega_moe_quant_arch35.hpp
+ * \file mega_moe_arch35_quant.hpp
  * \brief MegaMoE 公共流水：输入准备 → 共享/路由专家计算 → 输出聚合。
  */
 
@@ -13,21 +13,21 @@
 #include "common/mega_moe_wave_driver.hpp"
 #include "kernel_tiling/kernel_tiling.h"
 #include "kernel_operator_list_tensor_intf.h"
-#include "common/mega_moe_types_optimized.hpp"
+#include "common/mega_moe_types_quant.hpp"
 #include "common/mega_moe_aiv1_ub_layout.hpp"
-#include "common/mega_moe_workspace_optimized.hpp"
-#include "common/mega_moe_utils.hpp"
-#include "common/mega_moe_wave_timer.hpp"
-#include "common/mega_moe_exception_dump_policy.hpp"
-#include "epilogue/block_epilogue_activation_mx_quant.hpp"
-#include "stage/mega_moe_token_quant_optimized.hpp"
-#include "stage/mega_moe_send_mask.hpp"
-#include "stage/mega_moe_workspace_reset.hpp"
-#include "stage/mega_moe_shared_expert_input.hpp"
-#include "stage/mega_moe_async_dispatch.hpp"
-#include "stage/mega_moe_gmm1_async.hpp"
-#include "stage/mega_moe_gmm2_async.hpp"
-#include "stage/mega_moe_unpermute_mx.hpp"
+#include "common/mega_moe_workspace_quant.hpp"
+#include "common/mega_moe_utils_quant.hpp"
+#include "common/ascend_timer_v2_device_quant.hpp"
+#include "common/mega_moe_exception_dump_policy_quant.hpp"
+#include "epilogue/block_epilogue_activation_mx_quant_quant.hpp"
+#include "stage/mega_moe_token_quant_quant.hpp"
+#include "stage/mega_moe_send_mask_quant.hpp"
+#include "stage/mega_moe_workspace_reset_quant.hpp"
+#include "stage/mega_moe_shared_expert_input_quant.hpp"
+#include "stage/mega_moe_token_dispatch_quant.hpp"
+#include "stage/mega_moe_gmm1_activation_quant.hpp"
+#include "stage/mega_moe_gmm2_combine_quant.hpp"
+#include "stage/mega_moe_unpermute_quant.hpp"
 #include "stage/mega_moe_wave_rms.hpp"
 #include "mc2_common/quantize_functions.hpp"
 

@@ -3,13 +3,13 @@
 #ifndef DEEPEP_OPTIMIZED_MEGA_MOE_CATLASS_GROUPED_MATMUL_H
 #define DEEPEP_OPTIMIZED_MEGA_MOE_CATLASS_GROUPED_MATMUL_H
 
-#include "../common/mega_moe_types_optimized.hpp"
-#include "../common/mega_moe_wave_timer.hpp"
+#include "../common/mega_moe_types_quant.hpp"
+#include "../common/ascend_timer_v2_device_quant.hpp"
 #include "catlass/gemm/block/block_mmad.hpp"
 #include "catlass/gemm/gemm_type.hpp"
 #include "catlass/gemm/tile/ascend950/copy_l0c_to_ub.hpp"
-#include "block_mmad_a8w4.hpp"
-#include "block_prologue_a8w4_packed.hpp"
+#include "block_mmad_a8w4_quant.hpp"
+#include "block_prologue_a8w4_quant.hpp"
 #include <c_api/asc_simd.h>
 
 namespace MegaMoeOptimizedImpl::GmmKernel {

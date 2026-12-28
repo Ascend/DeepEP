@@ -5,17 +5,10 @@
 #define MEGA_MOE_ARCH35_EXCEPTION_DUMP_POLICY_H
 
 #include "../mc2_common/mc2_exception_dump.hpp"
-#if defined(DEEPEP_MEGAMOE_OPTIMIZED_WAVE)
-#include "mega_moe_workspace_optimized.hpp"
-#include "mega_moe_optimized_tiling.hpp"
-namespace MegaMoeOptimizedImpl {
-using DumpTiling = MegaMoeOptimizedTilingData;
-#else
 #include "mega_moe_workspace.hpp"
 #include "mega_moe_quantized_tiling.hpp"
+
 namespace MegaMoeImpl {
-using DumpTiling = MegaMoeTilingData;
-#endif
 
 enum class Stage : uint32_t {
     INIT = 0,
@@ -48,7 +41,7 @@ constexpr size_t GMM_LOOP_COUNT_REGION_OFFSET =
 constexpr size_t MAX_AIV_CORE_NUM = 72U;
 
 struct MegaMoeExceptionDumpPolicy {
-    using TilingDataT = DumpTiling;
+    using TilingDataT = MegaMoeTilingData;
     using StageEnumT = Stage;
     static constexpr MC2ExceptionDump::OpType OP_TYPE = MC2ExceptionDump::OpType::OP_TYPE_MEGA_MOE;
 };
@@ -56,8 +49,9 @@ struct MegaMoeExceptionDumpPolicy {
 using ExceptionDumpEngine = MC2ExceptionDump::ExceptionDump<MegaMoeExceptionDumpPolicy>;
 
 __aicore__ inline __gm__ GmmLoopCount* RegisterMegaMoeExceptionDump(ExceptionDumpEngine& engine, GM_ADDR dumpBase,
-                                                                    GM_ADDR tilingGM, const DumpTiling* tilingData,
-                                                                    const PeermemInfo& peermemInfo,
+                                                                    GM_ADDR tilingGM,
+                                                                    const MegaMoeTilingData* tilingData,
+                                                                    const MegaMoeImpl::PeermemInfo& peermemInfo,
                                                                     GM_ADDR epRankIdAddr)
 {
     engine.Init(dumpBase, tilingGM);
@@ -66,7 +60,7 @@ __aicore__ inline __gm__ GmmLoopCount* RegisterMegaMoeExceptionDump(ExceptionDum
     size_t routeRecvSize = static_cast<size_t>(CalcRouteIndexRecvSize(
         CalcDispatchRouteIndexAlignSize(tilingData), static_cast<int64_t>(tilingData->moeExpertPerRank),
         static_cast<int64_t>(tilingData->epWorldSize)));
-    engine.Dump(peermemInfo.rankSyncInWorldPtr, static_cast<size_t>(PEERMEM_DATA_OFFSET));
+    engine.Dump(peermemInfo.rankSyncInWorldPtr, static_cast<size_t>(MegaMoeImpl::PEERMEM_DATA_OFFSET));
     engine.Dump(peermemInfo.maskRecvPtr, routeRecvSize);
     GM_ADDR loopCountBase = dumpBase + GMM_LOOP_COUNT_REGION_OFFSET;
     engine.Dump(loopCountBase, tilingData->blockAivNum, GMM_LOOP_COUNT_DATA_SIZE, sizeof(GmmLoopCount));
@@ -101,6 +95,6 @@ __aicore__ inline void UpdateGmmLoopCount(__gm__ GmmLoopCount* loopCount, LoopCo
     DataCacheCleanAndInvalid<uint8_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(countGlobal);
 }
 
-}  // namespace
+}  // namespace MegaMoeImpl
 
 #endif  // MEGA_MOE_ARCH35_EXCEPTION_DUMP_POLICY_H

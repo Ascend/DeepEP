@@ -7,10 +7,10 @@
 #include "lib/std/tuple.h"
 #include "tensor_api/tensor.h"
 #include "mega_moe_optimized_tiling.hpp"
-#include "mega_moe_constants.hpp"
-#include "mega_moe_workspace_optimized.hpp"
+#include "mega_moe_constants_quant.hpp"
+#include "mega_moe_workspace_quant.hpp"
 #include "mega_moe_wave_schedule.hpp"
-#include "../mc2_common/mc2_moe_context.hpp"
+#include "../mc2_common/mc2_moe_context_quant.hpp"
 
 class OptimizedAscendTimerDevice;
 

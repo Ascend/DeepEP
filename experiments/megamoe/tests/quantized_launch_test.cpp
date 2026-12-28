@@ -6,6 +6,7 @@
 
 #include "quantized_launch.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
+#include "kernels/mega_moe/common/mega_moe_constants_quant.hpp"
 
 using namespace deepep::megamoe;
 

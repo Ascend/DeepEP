@@ -2,7 +2,7 @@
 // Modified by SimpleBright_Man 2026
 
 /*!
- * \file mega_moe_peermem.h
+ * \file mega_moe_peermem_quant.hpp
  * \brief peermem 跨卡对称窗口的布局与尺寸计算。
  *        窗口各区容量按全卡统一的 numMaxTokensPerRank 上界推导。等长调用沿用原有快路径，
  *        variableTokenCounts 模式允许各 rank 使用不同的本地 BS；协议选择仍必须一致，跨卡读写共用逐字节一致的偏移。
@@ -24,7 +24,7 @@
 #include "op_common/op_host/util/math_util.h"
 #endif
 #include "mega_moe_optimized_tiling.hpp"
-#include "mega_moe_constants.hpp"
+#include "mega_moe_constants_quant.hpp"
 #include "mega_moe_dispatch_record.hpp"
 
 namespace MegaMoeOptimizedImpl {

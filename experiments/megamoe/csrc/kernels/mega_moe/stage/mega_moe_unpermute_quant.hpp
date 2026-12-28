@@ -5,7 +5,7 @@
 #define DEEPEP_OPTIMIZED_MEGA_MOE_UNPERMUTE_H
 
 #include "../common/mega_moe_mxfp8_utils.hpp"
-#include "../common/mega_moe_utils.hpp"
+#include "../common/mega_moe_utils_quant.hpp"
 #include "mega_moe_unpermute_fused.hpp"
 
 namespace MegaMoeOptimizedImpl {

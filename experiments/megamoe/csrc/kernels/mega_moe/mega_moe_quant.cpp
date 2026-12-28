@@ -9,7 +9,7 @@
 #include "kernel_launch.hpp"
 #include "mega_moe_optimized_tiling.hpp"
 #include "quantized_tiling_abi.hpp"
-#include "common/mega_moe_constants.hpp"
+#include "common/mega_moe_constants_quant.hpp"
 #include "common/mega_moe_window_layout.hpp"
 #include "common/mega_moe_aiv1_ub_layout.hpp"
 #include "common/aiv1_async_events.hpp"
@@ -18,8 +18,8 @@
 #include <type_traits>
 #if defined(__NPU_DEVICE__)
 #include "mega_moe_quant_wave_a4w4.hpp"
-#include "mega_moe_wave_a8w8.hpp"
-#include "mega_moe_quant_wave_a8w4.hpp"
+#include "mega_moe_wave_a8w8_quant.hpp"
+#include "mega_moe_wave_a8w4_quant.hpp"
 #endif
 
 using namespace AscendC;

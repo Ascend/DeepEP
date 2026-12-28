@@ -2,7 +2,7 @@
 // Modified by SimpleBright_Man 2026
 
 /*!
- * \file mega_moe_workspace.h
+ * \file mega_moe_workspace_quant.hpp
  * \brief
  */
 
@@ -10,7 +10,7 @@
 #define DEEPEP_OPTIMIZED_MEGA_MOE_WORKSPACE_H
 
 // peermem 窗口的布局与尺寸（含 HOST_DEVICE / GM_ADDR 宏与基础 include）。
-#include "mega_moe_peermem_optimized.hpp"
+#include "mega_moe_peermem_quant.hpp"
 
 namespace MegaMoeOptimizedImpl {
 

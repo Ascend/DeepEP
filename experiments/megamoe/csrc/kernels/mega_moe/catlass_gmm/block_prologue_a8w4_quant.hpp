@@ -5,7 +5,7 @@
 #define DEEPEP_OPTIMIZED_MEGA_MOE_CATLASS_BLOCK_PROLOGUE_A8W4_HPP
 
 #include "resource.hpp"
-#include "a8w4_k_plan.hpp"
+#include "a8w4_k_plan_quant.hpp"
 #include "packed_weight_tiles.hpp"
 #include "weight_copy_plan.hpp"
 #include "catlass/catlass.hpp"

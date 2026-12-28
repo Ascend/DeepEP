@@ -1,6 +1,6 @@
 // Copyright (c) 2026, Lu Lu
 #pragma once
-#include "mega_moe_constants.hpp"
+#include "mega_moe_constants_quant.hpp"
 
 #if defined(__CCE_AICORE__) || defined(__NPU_DEVICE__)
 #define MEGAMOE_SCHEDULE_INLINE __host__ __aicore__ constexpr inline

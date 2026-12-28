@@ -2,7 +2,7 @@
 #ifndef DEEPEP_OPTIMIZED_MEGA_MOE_GMM2_AIV_COMPLETION_HPP
 #define DEEPEP_OPTIMIZED_MEGA_MOE_GMM2_AIV_COMPLETION_HPP
 #include "kernel_operator.h"
-#include "../catlass_gmm/a8w4_k_plan.hpp"
+#include "../catlass_gmm/a8w4_k_plan_quant.hpp"
 
 namespace MegaMoeOptimizedImpl {
 // 0/1 用于 routed GMM2，2/3 用于 shared 写回；权重和 GMM1 分别使用 4..11、12..15。

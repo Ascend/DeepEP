@@ -7,14 +7,14 @@
 #include <type_traits>
 
 #include "kernel_operator.h"
-#include "../common/mega_moe_wave_timer.hpp"
+#include "../common/ascend_timer_v2_device_quant.hpp"
 #include "../common/gmm1_async_completion.hpp"
 #include "kernel_tiling/kernel_tiling.h"
 #include "kernel_operator_list_tensor_intf.h"
 #include "lib/matmul_intf.h"
 #include "tensor_api/tensor.h"
-#include "../epilogue/block_epilogue_activation_mx_quant.hpp"
-#include "../common/mega_moe_gmm_common.hpp"
+#include "../epilogue/block_epilogue_activation_mx_quant_quant.hpp"
+#include "../common/mega_moe_gmm_common_quant.hpp"
 
 namespace MegaMoeOptimizedImpl {
 

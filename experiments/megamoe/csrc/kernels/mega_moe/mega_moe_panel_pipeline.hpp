@@ -1,7 +1,7 @@
 // Schedule registered W4 panels. Keep the communication loop
 // independent of the cube task iterator and pay for tracing only on request.
 #pragma once
-#include "common/mega_moe_constants.hpp"
+#include "common/mega_moe_constants_quant.hpp"
 #include "epilogue/quant/deepinfer_swiglu_quant.hpp"
 #include "common/mega_moe_panel_schedule.hpp"
 #include "cube/mx_pipeline.hpp"

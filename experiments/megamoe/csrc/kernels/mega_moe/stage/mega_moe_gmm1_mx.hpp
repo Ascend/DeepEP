@@ -2,7 +2,7 @@
 // Modified by SimpleBright_Man 2026
 
 #pragma once
-#include "mega_moe_gmm1_async.hpp"
+#include "mega_moe_gmm1_activation_quant.hpp"
 
 // MX projections use FP8 weights or packed ND FP4 weights.
 namespace MegaMoeOptimizedImpl {

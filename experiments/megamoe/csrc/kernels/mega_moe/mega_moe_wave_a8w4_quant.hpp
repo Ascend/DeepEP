@@ -2,17 +2,17 @@
 // Modified by SimpleBright_Man 2026
 
 /*!
- * \file mega_moe_quant_wave_a8w4.hpp
+ * \file mega_moe_wave_a8w4_quant.hpp
  * \brief MegaMoe A8W4 动态 Wave 调度
  */
 
 #ifndef DEEPEP_OPTIMIZED_MEGA_MOE_WAVE_A8W4_H
 #define DEEPEP_OPTIMIZED_MEGA_MOE_WAVE_A8W4_H
 
-#include "common/mega_moe_utils.hpp"
+#include "common/mega_moe_utils_quant.hpp"
 #include "common/mega_moe_schedule_policy.hpp"
-#include "common/gmm2_async_channels.hpp"
-#include "mega_moe_quant_arch35.hpp"
+#include "common/gmm2_aiv_completion_quant.hpp"
+#include "mega_moe_arch35_quant.hpp"
 
 namespace MegaMoeOptimizedImpl {
 

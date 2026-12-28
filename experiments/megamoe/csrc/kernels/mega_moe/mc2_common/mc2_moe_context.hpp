@@ -37,6 +37,4 @@ struct MoeCommContext {
 };
 }  // namespace Mc2Aclnn
 
-namespace MegaMoeOptimizedComm = Mc2Aclnn;
-
 #endif  // MC2_MOE_CONTEXT_H
