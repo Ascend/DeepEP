@@ -397,21 +397,60 @@ function writeArtifacts(workspace, result, wheelName = 'test.whl') {
     }
   }
   if (auto) return;
+  writeMegaMoE(directory, result, 'auto', 'mte_optimized');
+}
+
+function writeMegaMoE(directory, result, communication, backend) {
   const accuracy = Array.from({ length: result.world }, (_, rank) => ({
-    rank, total_tokens: 32, checked_token_count: 32, passed: true, counts_equal: true, cumulative_counts_equal: true,
+    rank, backend, total_tokens: 32, checked_token_count: 32, passed: true,
+    counts_equal: true, cumulative_counts_equal: true,
   }));
   for (let rank = 0; rank < result.world; rank++) {
     const directoryForRank = path.join(directory, 'megamoe', `rank_${rank}`);
     fs.mkdirSync(path.join(directoryForRank, 'bs_32'), { recursive: true });
     fs.writeFileSync(path.join(directoryForRank, 'manifest.json'), JSON.stringify({
       rank, ep_size: result.world, mode: 'accuracy', input: 'bf16', routing: 'balanced',
-      api: 'fp8_fp4_mega_moe', device_communication: 'shmem_mte',
+      api: 'fp8_fp4_mega_moe', device_communication: communication,
       build: { source_sha256: result.source_sha256, megamoe: { enabled: true } },
       config: { model: { hidden: 1024, intermediate_hidden: 256, num_experts: 8, num_topk: 2, num_shared_experts: 0 } },
     }));
     fs.writeFileSync(path.join(directoryForRank, 'bs_32', 'accuracy.json'), JSON.stringify(accuracy));
   }
 }
+
+test('MegaMoE auto requires a consistent MTE backend in every rank report', async t => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-megamoe-'));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const result = report();
+  const directory = path.join(workspace, 'reports');
+  writeArtifacts(workspace, result);
+  const m = mocks();
+  m.env = { ...env, GITHUB_WORKSPACE: workspace };
+  for (const backend of ['mte_optimized', 'mte_legacy']) {
+    writeMegaMoE(directory, result, 'auto', backend);
+    await finalize(m);
+    assert.equal(m.statuses.at(-1).state, 'success');
+  }
+  for (const [communication, backend] of [
+    ['auto', undefined], ['auto', 'urma'], ['auto', 'unknown'], ['shmem_mte', 'urma'], ['unknown', 'mte_optimized'],
+  ]) {
+    writeMegaMoE(directory, result, communication, backend);
+    await finalize(m);
+    assert.equal(m.statuses.at(-1).state, 'failure');
+    assert.match(m.failures.at(-1), /Invalid MegaMoE/);
+  }
+  writeMegaMoE(directory, result, 'auto', 'mte_optimized');
+  const file = path.join(directory, 'megamoe/rank_1/bs_32/accuracy.json');
+  const rows = JSON.parse(fs.readFileSync(file, 'utf8'));
+  // First disagree within one file, then make that whole file disagree with rank 0.
+  for (const row of rows) {
+    row.backend = 'mte_legacy';
+    fs.writeFileSync(file, JSON.stringify(rows));
+    await finalize(m);
+    assert.equal(m.statuses.at(-1).state, 'failure');
+    assert.match(m.failures.at(-1), /MegaMoE backend.*rank 1/);
+  }
+});
 
 test('only Nightly points to the archived CANN log when the test report is missing', async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-daily-log-'));
@@ -551,6 +590,8 @@ test('OBS retry binds the verified wheel to the requested Nightly attempt, even 
   assert.match(m.failures.pop(), /Missing original Nightly reports/);
   const result = { ...report(), pr: '', base_sha: run.head_sha, trusted_sha: run.head_sha };
   writeArtifacts(workspace, result);
+  // Older Nightly archives only identified MTE in the manifest.
+  writeMegaMoE(path.join(workspace, 'reports'), result, 'shmem_mte');
   let heading;
   m.core.summary.addHeading = function (text) { heading = text; return this; };
   await finalizeDaily(m);
