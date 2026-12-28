@@ -69,8 +69,11 @@ def main():
         main_buffer.x_sf[:main_bs].view(torch.uint8).fill_(127)
         draft_buffer.x_fp4[:draft_bs].random_(0, 256)
         draft_buffer.x_fp4_sf[:draft_bs].view(torch.uint8).fill_(127)
-        main_w1, main_w2 = raw_weights(world * 3, 5120, 2304, 1000 + group.rank())
-        draft_w1, draft_w2 = raw_weights(world * 2, 5120, 2304, 2000 + group.rank())
+        # Weight tensors are local expert shards.  The first dimension must
+        # match the buffer's experts-per-rank contract, rather than the global
+        # expert count or an arbitrary multiple of the world size.
+        main_w1, main_w2 = raw_weights(main_buffer.num_experts // world, 5120, 2304, 1000 + group.rank())
+        draft_w1, draft_w2 = raw_weights(draft_buffer.num_experts // world, 5120, 2304, 2000 + group.rank())
         main_y = torch.empty((main_bs, 5120), dtype=torch.bfloat16, device="npu")
         draft_y = torch.empty((draft_bs, 5120), dtype=torch.bfloat16, device="npu")
         fp8_fp4_mega_moe(main_y, main_w1, main_w2, main_buffer)
