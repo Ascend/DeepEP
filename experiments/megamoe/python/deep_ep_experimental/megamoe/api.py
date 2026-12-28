@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
 # Bound ordinary dynamic plans. Graphs and explicit retains own their lifetimes.
 _PLAN_CACHE_LIMIT = 128
+_TRANSFORM_EXPERT_CHUNK = 8
 
 
 class _PreparedProtocol(NamedTuple):
@@ -1682,6 +1683,16 @@ def transform_weights_for_mega_moe(
                 fused = tiled or legacy_fused
                 if is_gmm1 and weight.shape[1] % 256:
                     raise ValueError("Routed FP4 GMM1 requires gate/up widths divisible by 128")
+                if tiled and layout == "tiled" and not keep_planar and weight.shape[0] > _TRANSFORM_EXPERT_CHUNK:
+                    transformed.append(
+                        _transform_tiled_fp4_chunks(
+                            weight,
+                            scale,
+                            is_gmm1=is_gmm1,
+                            fused=fused,
+                        )
+                    )
+                    continue
                 with torch.inference_mode(False):
                     alternate = None
                     raw_nd_weight = weight
@@ -1742,6 +1753,41 @@ def transform_weights_for_mega_moe(
         # Preserve 3D [1, N, K] NZ storage so both 2D and 3D shared callers work zero-copy.
         return tuple(transformed)
     return tuple(transformed)
+
+
+def _transform_tiled_fp4_chunks(weight, scale, *, is_gmm1, fused):
+    """Convert tiled routed FP4 weights in bounded expert chunks.
+
+    The final tensors still have the same layout and shape as the one-shot
+    path. Only the temporary interleave, tile-pack and NZ-cast buffers are
+    bounded by ``_TRANSFORM_EXPERT_CHUNK`` experts, which avoids retaining
+    several full-layer copies during model loading.
+    """
+    import torch
+
+    weights = []
+    scales = []
+    for begin in range(0, weight.shape[0], _TRANSFORM_EXPERT_CHUNK):
+        end = min(begin + _TRANSFORM_EXPERT_CHUNK, weight.shape[0])
+        chunk_weight = weight[begin:end]
+        chunk_scale = scale[begin:end]
+        if is_gmm1 and fused:
+            chunk_weight = _interleave_gate_up_128(chunk_weight)
+            chunk_scale = _interleave_gate_up_128(chunk_scale.view(torch.uint8)).view(scale.dtype)
+        chunk_scale = _pack_weight_scale_blocks(chunk_scale)
+        chunk_weight = _cast_fp4_nz(_tilepack_fp4_for_nz_cast(chunk_weight))
+        _check_fp4_weight_format(chunk_weight, "routed FP4 chunk")
+        weights.append(chunk_weight)
+        scales.append(chunk_scale)
+        del chunk_weight, chunk_scale
+    result_weight = torch.cat(weights, dim=0)
+    result_scale = torch.cat(scales, dim=0)
+    del weights, scales
+    return _RoutedWeightPair(
+        (result_weight, result_scale),
+        tiled=True,
+        fused=fused if is_gmm1 else None,
+    )
 
 
 def mega_moe(
