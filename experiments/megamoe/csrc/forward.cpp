@@ -213,54 +213,53 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     const auto stream = c10_npu::getCurrentNPUStream();
     auto ptr = [](const torch::Tensor& tensor) { return static_cast<uint8_t*>(tensor.data_ptr()); };
     auto opt = [&](const c10::optional<torch::Tensor>& tensor) { return tensor ? ptr(*tensor) : nullptr; };
-    const WeightAddresses routed =
-        routed_table ? WeightAddresses::FromTable(routed_table->data_ptr<int64_t>(), experts)
-                     : WeightAddresses{ptr(weight1), ptr(weight2), ptr(weight_scales1), ptr(weight_scales2)};
-    const WeightAddresses shared = shared_table
-                                       ? WeightAddresses::FromTable(shared_table->data_ptr<int64_t>(), shared_experts)
-                                       : WeightAddresses{opt(shared_weight1), opt(shared_weight2),
-                                                         opt(shared_weight_scales1), opt(shared_weight_scales2)};
+    last_launched_backend_ = use_optimized ? "mte_optimized" : "mte_legacy";
+    // Apply per-call overrides to local copies before resolving any weight pointers.
+    const auto* legacy_tiling = &tiling_;
+    const auto* optimized_tiling = optimized_tiling_.get();
+    MegaMoeTilingData local_legacy_tiling;
+    MegaMoeOptimizedTilingData local_opt_tiling;
+    if (use_optimized && (activation_clamp || routed_table || shared_table || rms_weight)) {
+        local_opt_tiling = *optimized_tiling_;
+        local_opt_tiling.softClamp = soft_clamp;
+        if (activation_clamp) {
+            const float bound = static_cast<float>(*activation_clamp);
+            TORCH_CHECK(bound > 0 && (!soft_clamp || std::isfinite(2.0F / bound)), "Unrepresentable activation limit");
+            local_opt_tiling.clampLimit = soft_clamp ? -bound : bound;
+        }
+        if (rms_weight) {
+            local_opt_tiling.rmsWeight = reinterpret_cast<uint64_t>(rms_weight->data_ptr());
+            local_opt_tiling.rmsEps = static_cast<float>(rms_eps);
+        }
+        local_opt_tiling.isPerExpertWeightTensor = routed_table.has_value();
+        local_opt_tiling.sharedWeightList = shared_table.has_value();
+        optimized_tiling = &local_opt_tiling;
+    } else if (!use_optimized && (routed_table || shared_table)) {
+        local_legacy_tiling = tiling_;
+        local_legacy_tiling.isPerExpertWeightTensor = routed_table.has_value();
+        local_legacy_tiling.sharedWeightList = shared_table.has_value();
+        legacy_tiling = &local_legacy_tiling;
+    }
+
+    WeightAddresses routed{ptr(weight1), ptr(weight2), ptr(weight_scales1), ptr(weight_scales2)};
+    if (routed_table) {
+        routed = WeightAddresses::FromTable(routed_table->data_ptr<int64_t>(), experts);
+    }
+    WeightAddresses shared{opt(shared_weight1), opt(shared_weight2), opt(shared_weight_scales1),
+                           opt(shared_weight_scales2)};
+    if (shared_table) {
+        shared = WeightAddresses::FromTable(shared_table->data_ptr<int64_t>(), shared_experts);
+    }
     const QuantizedInputs inputs{platform_.block_dim, platform_.ub,    stream.stream(), is_a8w4,
                                  ptr(context_),       ptr(x),          opt(x_scales),   ptr(topk_ids),
                                  ptr(topk_weights),   routed,          shared,          ptr(y),
                                  ptr(expert_tokens),  ptr(workspace_), opt(timer),      ffts_};
 
-    // Only this invocation sees the optional overrides. Keep cached plans immutable,
-    // including when another stream reuses a prepared plan for graph replay.
     if (use_optimized) {
-        last_launched_backend_ = "mte_optimized";
-        const auto* tiling = optimized_tiling_.get();
-        MegaMoeOptimizedTilingData local;
-        if (activation_clamp || routed_table || shared_table || rms_weight) {
-            local = *tiling;
-            local.softClamp = soft_clamp;
-            if (activation_clamp) {
-                const float bound = static_cast<float>(*activation_clamp);
-                TORCH_CHECK(bound > 0 && (!soft_clamp || std::isfinite(2.0F / bound)),
-                            "Unrepresentable activation limit");
-                local.clampLimit = soft_clamp ? -bound : bound;
-            }
-            if (rms_weight) {
-                local.rmsWeight = reinterpret_cast<uint64_t>(rms_weight->data_ptr());
-                local.rmsEps = static_cast<float>(rms_eps);
-            }
-            local.isPerExpertWeightTensor = routed_table.has_value();
-            local.sharedWeightList = shared_table.has_value();
-            tiling = &local;
-        }
         const auto mode = compute_replay_ ? ComputeMode::Replay : ComputeMode::Normal;
-        LaunchQuantized(inputs, OptimizedLaunch{*tiling, mode, opt(x_fp4), opt(x_fp4_sf)});
+        LaunchQuantized(inputs, OptimizedLaunch{*optimized_tiling, mode, opt(x_fp4), opt(x_fp4_sf)});
     } else {
-        last_launched_backend_ = "mte_legacy";
-        const auto* tiling = &tiling_;
-        MegaMoeTilingData local;
-        if (routed_table || shared_table) {
-            local = *tiling;
-            local.isPerExpertWeightTensor = routed_table.has_value();
-            local.sharedWeightList = shared_table.has_value();
-            tiling = &local;
-        }
-        LaunchQuantized(inputs, LegacyLaunch{*tiling, shared_type});
+        LaunchQuantized(inputs, LegacyLaunch{*legacy_tiling, shared_type});
     }
     // The direct kernel launch bypasses the PyTorch dispatcher; record that
     // every argument remains live until the current NPU stream reaches it.

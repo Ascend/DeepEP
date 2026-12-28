@@ -458,9 +458,9 @@ python -m pytest experiments/megamoe/tests -q
 Legacy 使用 224 字节的 Tiling 和共享专家格式，Optimized 使用 256 字节的 Tiling、计算重放模式及可选的 FP4 输入指针。
 两个 C 符号仍由不同的编译单元导出。`tests/test_quantized_launch.py` 用 C++17 编译记录参数的测试桩，检查类型、字段偏移和传参顺序。
 
-设备代码按功能组织在 `csrc/kernels/mega_moe/`。`common/mega_moe_wave_driver.hpp` 统一 A8W4 和 MX 的阶段推进，
-由具体策略提供权重布局、分发、跨核事件和工作区操作。原来两套实现中的同名文件按路径区分，
-Legacy 保留原名，Optimized 在扩展名前追加 `_quant`。两个编译单元直接包含各自的头文件，链接到同一个动态库。
+设备代码按功能组织在 `csrc/kernels/mega_moe/`。Legacy 和 Optimized 各自保留原有的 Wave 调度流程。
+对于原来两套实现中的同名文件，Legacy 保留原名，Optimized 在扩展名前追加 `_quant`。
+两个编译单元直接包含各自的头文件，链接到同一个动态库。
 Legacy 和 Optimized 的通信记录分别使用权重槽 3 和 7。
 
 | 设备入口 | A8W4 | A8W8 | A4W4 |

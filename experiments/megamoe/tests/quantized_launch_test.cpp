@@ -12,7 +12,7 @@ using namespace deepep::megamoe;
 
 namespace {
 
-// A common driver must not change the dispatch metadata or the decode handshake.
+// Check the dispatch metadata and decode handshake for both launch paths.
 static_assert(MegaMoeImpl::WEIGHT_INDEX == 3);
 static_assert(MegaMoeOptimizedImpl::WEIGHT_INDEX == 7);
 static_assert(MegaMoeImpl::SelectSharedExpertPolicy(true, 1, 256).decode);

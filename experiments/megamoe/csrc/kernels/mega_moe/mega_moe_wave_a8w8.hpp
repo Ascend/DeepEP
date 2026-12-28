@@ -10,7 +10,6 @@
 #define MEGA_MOE_WAVE_A8W8_H
 
 #include "kernel_operator.h"
-#include "common/mega_moe_wave_driver.hpp"
 #include "kernel_tiling/kernel_tiling.h"
 #include "shmem.h"
 #include "mc2_common/mc2_kernel_utils.hpp"
@@ -69,7 +68,6 @@ public:
     __aicore__ inline void Process();
 
 private:
-    friend struct MegaMoeWave::Driver;
     using SendMaskBufferConfig = MegaMoeSendMaskBufferConfig;
     using DispatchBufferConfig = MegaMoeDispatchBufferConfig;
     using CombineBufferConfig = WaveCombineBufferConfig;
@@ -84,8 +82,6 @@ private:
     __aicore__ inline void ProcessMoeExpertStages();
     __aicore__ inline void ProcessSharedExpertGmm2();
     __aicore__ inline void ProcessGmmPipeline();
-    __aicore__ inline void ProcessInputPreparationStage();
-    __aicore__ inline void UnpermuteOutput(UnpermuteBufferConfig& buffers);
     __aicore__ inline bool IsSameExpertTokenPosition(const ExpertTokenPosition& currentPosition,
                                                      const ExpertTokenPosition& targetPosition) const;
     __aicore__ inline ExpertTokenPosition DispatchNextWave(ExpertTokenPosition& dispatchPosition);
@@ -821,6 +817,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 {
     // GMM1/GMM2 交错流水只记录一次阶段入口，各 Wave 完成轮次由独立计数记录。
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::MOE_GMM1_ACTIVATION);
+    uint64_t gmm1Count = 0U;
+    uint64_t gmm2Count = 0U;
     tokenDispatchScratch_.expertRevNumsGlobalTensor.SetGlobalBuffer(
         reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.expertRevTokenNumsPtr));
     DispatchBuffInit();
@@ -841,8 +839,12 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     int32_t gmm2TileSequence = 0;
     GmmRuntimeState gmm1RuntimeState{startBlockIdx_, vecSetSyncCom, gmm1PingPongIdx_};
 
+    ExpertTokenPosition waveBeginPosition{};
+    ExpertTokenPosition dispatchPosition{};
     ExpertTokenPosition gmm1Position{};
     ExpertTokenPosition gmm2Position{};
+    ExpertTokenPosition preparedWaveEndPosition{};
+    bool hasPreparedWave = false;
     uint32_t combineBeginExpertIndex = 0U;
     uint32_t allCoreCombineExpertIndex = moeExpertPerRank_;
 
@@ -865,24 +867,47 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         }
     }
 
-    auto gateUp = [&]() __aicore__ {
-        return ProcessGmm1Wave(gmm1Position, gmm1ExpertState, gmm1AddrInfo, gmm1RuntimeState);
-    };
-    auto down = [&](const ExpertTokenPosition& waveEndPosition) __aicore__ {
+    while (waveBeginPosition.expertIdx < moeExpertPerRank_) {
+        const uint32_t waveStartBlockIndex = startBlockIdx_;
+        ExpertTokenPosition waveEndPosition =
+            ProcessGmm1Wave(gmm1Position, gmm1ExpertState, gmm1AddrInfo, gmm1RuntimeState);
+        if constexpr (g_coreType == AIV) {
+            if (GetSubBlockIdx() == 1U) {
+                waveEndPosition = hasPreparedWave ? preparedWaveEndPosition : DispatchNextWave(dispatchPosition);
+                if (waveEndPosition.expertIdx < moeExpertPerRank_) {
+                    preparedWaveEndPosition = DispatchNextWave(dispatchPosition);
+                    hasPreparedWave = true;
+                } else {
+                    hasPreparedWave = false;
+                }
+                if constexpr (CombineQuantMode == COMBINE_NO_QUANT) {
+                    AdvanceStartBlockIdxForSkippedGmm1(waveBeginPosition, waveEndPosition);
+                }
+            }
+        }
+        UpdateGmmLoopCount(gmmLoopCount_, LoopCountIndex::GMM1, ++gmm1Count);
+        const uint32_t gmm1EndBlockIndex = startBlockIdx_;
+
         GmmRuntimeState gmm2RuntimeState{startBlockIdx_, vecSetSyncCom, gmm2PingPongIdx_};
         ProcessGmm2Wave(gmm2Position, waveEndPosition, gmm2ExpertState, gmm2AddrInfo, gmm2RuntimeState,
                         gmm2TileSequence, allCoreCombineExpertIndex, allCoreCombineExpertState);
-    };
-    auto combine = [&](const ExpertTokenPosition& waveEndPosition) __aicore__ {
+        UpdateGmmLoopCount(gmmLoopCount_, LoopCountIndex::GMM2, ++gmm2Count);
         if constexpr (CombineQuantMode != COMBINE_NO_QUANT) {
             uint32_t combineEndExpertIndex = waveEndPosition.expertIdx;
             ProcessCombineExperts(combineBeginExpertIndex, combineEndExpertIndex, combineExpertState, combineAddrInfo,
                                   combineBufferConfig, allCoreCombineExpertIndex, allCoreCombineExpertState);
             combineBeginExpertIndex = combineEndExpertIndex;
         }
-    };
-    MegaMoeWave::Driver::RunMxWaves<ExpertTokenPosition, LoopCountIndex, false>(
-        *this, false, CombineQuantMode == COMBINE_NO_QUANT, gateUp, down, combine);
+
+        const bool hasNextWave = waveEndPosition.expertIdx < moeExpertPerRank_;
+        const bool fixedRoleResonance =
+            startBlockIdx_ == waveStartBlockIndex && gmm1EndBlockIndex != waveStartBlockIndex;
+        if (hasNextWave && fixedRoleResonance) {
+            startBlockIdx_ = gmm1EndBlockIndex;
+        }
+
+        waveBeginPosition = waveEndPosition;
+    }
 
     if constexpr (!TopkWeightsPrefetch) {
         EndSync<GMM1_INTERLEAVED>(vecSetSyncCom, gmm1PingPongIdx_);
@@ -918,8 +943,15 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 }
 
 template <TemplateMegaMoeA8W8WaveTypeClass>
-__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ProcessInputPreparationStage()
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process()
 {
+    // 保存入口时的溢出模式，并初始化输入准备阶段使用的 UB。
+    int64_t oriOverflowMode = GetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>();
+    SetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>(0);
+    SendAndQuantBuffInit();
+
+    // 阶段 1：AIV 完成本卡输入量化、路由 mask 推送和 flag 清零。
+    exceptionDump_.UpdateStage(MegaMoeImpl::Stage::INPUT_PREPARE);
     QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, TopkWeightsPrefetch>(
         aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_);
     GatherAndSendExpertCompactRoutes(aivJob_, commonConfig_, params_, g_winRankAddr_, sendMaskConfig_,
@@ -934,19 +966,22 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             PipeBarrier<PIPE_ALL>();
         }
     }
-}
+    SyncAll<false>();  // AIC 等待 AIV 完成输入准备与 flag 清零后再进入计算
 
-template <TemplateMegaMoeA8W8WaveTypeClass>
-__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::UnpermuteOutput(UnpermuteBufferConfig& buffers)
-{
-    UnpermuteTokens<CombineQuantMode, TopkWeightsType, TopkWeightsPrefetch, GMM1_TILE_M>(
-        tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, buffers);
-}
+    ProcessGmmPipeline();
 
-template <TemplateMegaMoeA8W8WaveTypeClass>
-__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process()
-{
-    MegaMoeWave::Driver::RunMx<Stage, false>(*this);
+    // 阶段 3：等待所有 rank 的 Combine 发送完成，再执行本卡 Unpermute。
+    if constexpr (g_coreType == AIV) {
+        exceptionDump_.UpdateStage(MegaMoeImpl::Stage::CROSS_RANK_SYNC_OUTPUT);
+        CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
+        exceptionDump_.UpdateStage(MegaMoeImpl::Stage::UNPERMUTE);
+        UnpermuteBufferConfig unpermuteBufferConfig = InitTokenUnpermuteBuffers();
+        UnpermuteTokens<CombineQuantMode, TopkWeightsType, TopkWeightsPrefetch, GMM1_TILE_M>(
+            tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig);
+    }
+    // 恢复入口时保存的溢出模式。
+    SetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>(oriOverflowMode);
+    exceptionDump_.UpdateStage(MegaMoeImpl::Stage::COMPLETE);
 }
 
 #undef TemplateMegaMoeA8W8WaveTypeClass
