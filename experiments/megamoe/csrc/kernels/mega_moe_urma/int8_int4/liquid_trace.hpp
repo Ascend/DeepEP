@@ -1,16 +1,16 @@
 #pragma once
 
-// Optional instrumentation shared by the LiquidQuant and exchange kernels.
-// In the normal build every trace macro expands to nothing, preserving the
-// production launch ABI and avoiding device clock reads.
+// LiquidQuant 和交换内核共享的可选检测工具。
+// 在正常构建中，每个跟踪宏都不会展开，从而保留生产发布
+// ABI 并避免设备时钟读取。
 namespace liquid256 {
-// Twelve activation lanes can each retain 15 rows and both channel
-// vectors in UB. Larger or empty experts use the multi-tile schedule.
+// 十二个激活通道中的每个通道都可以保留 15 行以及 UB
+// 中的两个通道向量。较大的或空的专家使用多瓦片调度。
 constexpr int streamMaxRows = 12 * 15;
 }  // namespace liquid256
 
-// The normal JIT has neither an extra launch argument nor any clock reads.
-// A trace stores the last replay only. One writer per (stage, logical lane).
+// 正常的 JIT 既没有额外的启动参数，也没有任何时钟读取。跟踪仅存储最后一次重放。
+// 每个（阶段、逻辑通道）一个写入器。
 #ifdef DEEPEP_LIQUID_TRACE
 #include <c_api/asc_simd.h>
 
@@ -20,7 +20,7 @@ constexpr int streamMaxRows = 12 * 15;
 #define LIQUID_TRACE_SCOPE(stage, lane) liquid256::TraceSpan timer(trace, stage, lane)
 #define LIQUID_TRACE_MARK(index) timer.mark(index)
 
-// Extra storage is only present in the extended trace ABI.
+// 额外存储仅存在于扩展跟踪 ABI 中。
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
 #define LIQUID_SAMPLE_PARAM , __gm__ int64_t* sample = nullptr
 #define LIQUID_PROBE_PARAM , bool probe = false
@@ -48,11 +48,11 @@ enum class TraceStage {
 };
 
 #if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
-// Keep in sync with int4_urma.py. The AIC task count is bounded by
-// ceil((65536 / 256 + 40) * 16 / 28) for the two supported EP16 shapes.
+// 与 int4_urma.py 保持同步。对于两种受支持的 EP16 形状，AIC 任务计数受
+// ceil((65536 / 256 + 40) * 16 / 28) 的限制。
 #if defined(DEEPEP_LIQUID_TRACE_DETAIL) && defined(__DAV_C310_VEC__)
-// Per block: AIV0 issues at most 390 K128 halves. AIV1 processes
-// at most 15 activation rows and 180 return rows for each of 24 experts.
+// 每个块：AIV0 最多发出 390 个 K128 半字。对于 24 个专家中的每个专家，
+// AIV1 最多处理 15 行激活行和 180 行返回行。
 constexpr int detailStride = 5824;
 constexpr int activationOffset = 512;
 constexpr int activationWords = 24;
@@ -80,8 +80,8 @@ __aicore__ inline void Tick(__gm__ int64_t* address)
     asc_store_dev(address, asc_get_system_cycle());
 }
 
-// The enclosing span supplies the high bits. Store both VF issue
-// timestamps in a single GM write, including a possible 32-bit wrap.
+// 封闭的跨度提供高位。存储两个 VF 问题
+// 单个 GM 写操作中的时间戳，包括可能存在的 32 位溢出。
 // 将一次向量指令提交的起止时钟低位合并写出，减少打点对流水的扰动。
 __aicore__ inline void RecordIssue(__gm__ int64_t* address, int64_t begin)
 {
@@ -89,8 +89,8 @@ __aicore__ inline void RecordIssue(__gm__ int64_t* address, int64_t begin)
     asc_store_dev(address, static_cast<int64_t>((end << 32) | static_cast<uint32_t>(begin)));
 }
 
-// Use a single producer per expert for a fenced observation. The other
-// lanes retain their ordinary asynchronous dependencies.
+// 对于受限观察，每位专家只使用一位评分者。其他
+// 通道保留其普通的异步依赖关系。
 // 在采样核上等待向量指令完成，使结束时间包含实际执行而非仅提交。
 __aicore__ inline void FinishVector()
 {

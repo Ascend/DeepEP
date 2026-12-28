@@ -10,18 +10,18 @@
 #include "host/init/shmem_host_init.h"
 #endif
 
-// EP16 integer communication and fused-forward support.
+// EP16整数通信和融合转发支持。  以下各节的顺序为：协议助手、
+// 源端路由/打包/发送、接收端映射和GET，
+// 然后是返回/合并。静态大批次协议发布一个有界的分发前缀，
+// 并让接收方稍后GET专家范围。就绪纪元标识哪些范围可以安全地消费。
+// 短数据包的实现保存在short_packets.hpp中。
 //
-// Sections below are ordered as protocol helpers, source-side route/pack/send,
-// receiver-side map and GET, then return/combine. The static large-batch
-// protocol publishes a bounded dispatch prefix and lets receivers GET later
-// expert ranges. Ready epochs identify which ranges are safe to consume.
-// The short-packet implementation is kept in ``short_packets.hpp``.
+//
 namespace liquid256 {
 constexpr int shortSlots = 16 * 8;
 
-// The warp scan and the two-producer GMM have different crossover points.
-// Only the static path switches to the four-wave protocol.
+// Warp 扫描和双生产者 GMM 的适用分界不同。
+// 只有静态路径会切换到四波协议。
 // 按每卡专家数和权重分组大小确定独立算子的路由槽位上限，供主机和设备选择同一条流水。
 __host__ __aicore__ constexpr inline int StandaloneSlots(int local)
 {
@@ -35,34 +35,33 @@ extern "C" int liquid_standalone_slots(int local)
     return StandaloneSlots(local);
 }
 
-// Metadata is a matrix of exclusive expert ends, indexed [source, global expert].
-// Static senders transmit only the part needed by each destination.
-// Push a short prefix and GET the remainder directly into FC1 order.
-// The local prologue can still compute E2 even when peers pull it.
-// Three experts provide a bounded early prefix. FC1 can start from that
-// prefix while later expert ranges are still being published or fetched.
+// 元数据是按 [源卡、全局专家] 索引的专家结束位置矩阵。
+// 静态发送方仅传输每个目的地所需的部分。推送一个短前缀，
+// 并将余下部分直接GET到FC1顺序中。即使对等方拉取E2，
+// 即使对端正在拉取 E2，本地前导阶段仍可计算 E2。前三个专家提供有界前缀。
+// FC1可以从该前缀开始，而后面的专家范围仍在发布或获取中。
+//
 constexpr int launchExperts = 3;
-// Avoid fragmenting small packets when a source exceeds twice its
-// proportional share of the first three experts.
+// 当某个来源的前三个专家命中行数超过其均分的两倍时，避免把小数据包继续分片。
 constexpr int minHeadRows = 32;
 constexpr int pushedExperts = firstReadExpert;
 constexpr int skewPush = launchExperts;
 constexpr int hotPush = 2;
 constexpr int pullBit = 1 << 30;
 constexpr int readGroups = 5;
-// Group 0 uses the second push and the same input event as a read group.
+// 组 0 使用第二次推送和与读取组相同的输入事件。
 constexpr int readCuts[readGroups + 1] = {launchExperts, pushedExperts, 11, 16, 21, 24};
 
 #ifdef DEEPEP_LIQUID_STATIC
-// The expected row count is the equal share of E0..2 on one edge.
-// Both the SIMT map and the scalar QP owner must infer the same cut.
+// 预期的行数为 E0..2 在一条边上的等分。
+// SIMT 建表和标量 QP owner 必须计算出相同的切分位置。
 // 依据首专家和前三个专家的命中行数，确定这条链路从哪个专家开始由接收端 GET。
 // 发送侧和建表侧必须使用同一个分界。
 __aicore__ constexpr inline int ReadBegin(int stripe, int e0, int slots)
 {
     const int expected = slots / (16 * gmm::headDivisor);
-    // A large E0 guarantees TrimFirstPacket. Its independent completion
-    // lets the receiver overlap E2 reads with the first FC1 tiles.
+    // 较大的 E0 可保证 TrimFirstPacket。其独立完成使接收方能够将
+    // E2 读取与第一个 FC1 切片重叠。
     if (e0 > slots / gmm::headLoadDivisor && e0 > minHeadRows) return hotPush;
     const bool skewed = e0 * 6 < expected || e0 * 3 > expected * 2 || stripe > expected * 2;
     return skewed ? skewPush : pushedExperts;
@@ -75,8 +74,8 @@ struct Wire {
     int width;
     int local;
     int capacitySlots;
-    // Fifteen remote senders each own one prefix + scale packet. Local rows
-    // stay in the local pack, so this fits the original sixteen scale stripes.
+    // 十五个远程发送方各自拥有一个前缀 + 比例数据包。本地行保留在本地数据包中，
+    // 因此这符合最初的十六个分片条带。
     int merged = 0;
     bool splitReads = false;
     // 跳过接收卡自身，定位指定源卡的专家前缀和量化比例在收件区中的字节偏移。
@@ -96,8 +95,8 @@ struct Wire {
     {
         return 4096 + 16 * Experts() * 4;
     }
-    // Combine may still be reading the previous return while a faster peer
-    // starts Dispatch with a different batch size. Keep the two ranges disjoint.
+    // Combine 可能仍在读取上一个返回值，而速度更快的对等体
+    // 以不同的批次大小启动分派。使两个范围互不相交。
     // 用最大容量划定回传区起点，避免下一批改变 BS 后覆盖尚在归并的结果。
     __aicore__ inline int Return() const
     {
@@ -122,9 +121,9 @@ extern "C" __global__ __aicore__ void LiquidBarrier(__gm__ uint8_t* base, int ra
 }
 
 #if defined(DEEPEP_LIQUID_STATIC) && defined(__DAV_C310_VEC__)
-// One AIV owns both directions of a peer edge. The first 2 KiB hold
-// incoming epochs, the next 2 KiB hold local counters, one cache line per
-// peer. They outlive all graphs and batch sizes sharing this workspace.
+// 一个 AIV 负责一条对端链路的两个方向。前 2 KiB 保存接收 epoch，
+// 后 2 KiB 保存本地计数器，每个对端占用一个 cache line。
+// 这些状态在共享该工作区的所有图和 batch 之间持续复用。
 // 对指定对端递增并交换本轮序号，避免将上一次图回放的完成信号当成本次数据。
 __aicore__ inline void PeerHandshake(__gm__ uint8_t* base, int rank, int peer, AscendC::LocalTensor<uint64_t> signal)
 {
@@ -137,10 +136,10 @@ __aicore__ inline void PeerHandshake(__gm__ uint8_t* base, int rank, int peer, A
     MegaMoeUrma::WaitStartAtLeast(base + peer * stride, sequence);
 }
 
-// The previous Return handshake already retired every reader of this peer's
-// dispatch rows and prefix. Its Combine reads only the fixed return region.
-// Short batches use the first 32 bytes for MTE. Large batches use one
-// immutable local sequence and six independent incoming QP0 signals.
+// 之前的返回握手已经使该对等体的调度行和前缀的每个读取器都退役。
+// 其Combine仅读取固定的返回区域。短批次使用前
+// 32 个字节用于 MTE。大批次使用一个不可变的本地序列和六个独立的传入
+// QP0 信号。
 constexpr int signalStride = MegaMoeUrma::kSignalSlotBytes;
 constexpr int rowsReady = 48;
 constexpr uint32_t rowsProgressBits = 16;
@@ -166,8 +165,8 @@ __aicore__ inline __gm__ uint64_t* LocalEpoch(__gm__ uint8_t* base, int peer)
     return reinterpret_cast<__gm__ uint64_t*>(base + (16 + peer) * signalStride + headSignal);
 }
 
-// Match the data path's QP and write opcode. SO orders the flag after the
-// preceding RO payloads. The source stays live until the final Return Quiet.
+// 使用与数据路径匹配的 QP 和写操作码。SO 保证标志位排在前面的 RO
+// payload 之后。发送源必须保持有效，直到最后一次 Return Quiet 完成。
 // 在同一 QP 上用有序写发布本轮序号，让对端据此消费之前提交的数据。
 __aicore__ inline void PublishEpoch(__gm__ uint8_t* base, int rank, int peer, int offset)
 {
@@ -176,8 +175,8 @@ __aicore__ inline void PublishEpoch(__gm__ uint8_t* base, int rank, int peer, in
         sizeof(uint64_t), peer, MegaMoeUrma::kCommunicationQp, 0U);
 }
 
-// WRITE_WITH_NOTIFY ties the signal to these bytes. Empty intervals
-// still need an epoch, as a receiver may check a source with no rows.
+// WRITE_WITH_NOTIFY 将通知信号绑定到这段数据。即使区间为空也必须发布
+// epoch，因为接收方可能检查一个没有行数据的源卡。
 // 把数据和就绪序号一起发给对端。
 // 空区间仍要发布序号，否则接收方会一直等待。
 template <const aclshmemx_udma_op_config_t& config>
@@ -207,8 +206,8 @@ __aicore__ inline int RequiredSignal(Wire w, int peer, int signal)
     return signal == headSignal ? headSignal : middleSignal;
 }
 
-// Keep lightly loaded packets contiguous. A heavy expert in the
-// launch group releases the bounded E0 head before the rest is posted.
+// 让轻载数据包保持连续。若首批专家中存在热点专家，先释放有界的 E0
+// 头部，再提交其余数据。
 // 判断首批是否过重，决定能否先发送专家 0 的一部分让 FC1 启动。
 __aicore__ inline bool TrimFirstPacket(int stripe, int e0, int e1, int e2, int slots)
 {
@@ -217,8 +216,8 @@ __aicore__ inline bool TrimFirstPacket(int stripe, int e0, int e1, int e2, int s
            (e0 > firstRowsPerSource || e0 > limit || e1 > limit || e2 > limit);
 }
 
-// A merged prefix is published only after all SIMT writers have retired.
-// Packing the INT8 rows on MTE3 can continue while the metadata is sent.
+// 合并前缀仅在所有 SIMT 写入器都已退出后才会发布。
+// 在发送元数据的同时，可以继续在 MTE3 上打包 INT8 行。
 // 专家前缀生成后立即发送建表所需的元数据，允许 INT8 行打包继续执行。
 __aicore__ inline uint64_t PostPrefix(__gm__ uint8_t* base, __gm__ int32_t* ends, __gm__ uint8_t* scales, Wire w,
                                       int peer, int first, int rows)
@@ -278,16 +277,16 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends, 
     PublishEpoch(base, w.rank, peer, headSignal);
     LIQUID_TRACE_MARK(13);
     if (pull && hot) {
-        // Publish E0's suffix independently of the remaining push range.
-        // A receiver may already be reading the next expert over its QP.
+        // 独立于剩余的推送范围发布 E0 的后缀。接收方可能已经在通过其
+        // QP 读取下一个专家。
         if (e0 > head) {
             PutWithEpoch<ACLSHMEMX_UDMA_OP_CONFIG_SO>(base, w, peer, expertZeroReady, sequence, target + head * w.width,
                                                       codes + (first + head) * w.width, (e0 - head) * w.width);
         }
         const int readBegin = ReadBegin(stripe, e0, w.slots);
         const int stop = ReadGmBypassDCache(ends + begin + readBegin - 1) - first;
-        // Order the middle packet behind a separate E0 suffix. A peer
-        // with little E0 traffic can retain the original relaxed posting.
+        // 将中间数据包排列在单独的 E0 后缀之后。E0
+        // 流量很少的对等体可以保留原先的宽松发布。
         if (e0 > head || e0 > w.slots / gmm::headLoadDivisor) {
             PutWithEpoch<ACLSHMEMX_UDMA_OP_CONFIG_SO>(base, w, peer, middleSignal, sequence, target + e0 * w.width,
                                                       codes + (first + e0) * w.width, (stop - e0) * w.width);
@@ -317,18 +316,18 @@ __aicore__ inline void PostDispatch(__gm__ uint8_t* base, __gm__ int32_t* ends, 
     asc_store_dev(timer.record + 33, static_cast<int64_t>(pull ? ReadBegin(stripe, e0, w.slots) : 0));
 #endif
     LIQUID_TRACE_MARK(3);
-    // In merged mode the MIX prefix owners acquire this header while
-    // AIV0 feeds the first five L1 slots. Standalone Map still needs it.
+    // 在合并模式下，MIX 前缀所有者获取此报头，而 AIV0
+    // 则填充前五个 L1 插槽。独立地图仍然需要它。
     if (!packing) MegaMoeUrma::WaitStartAtLeast(base + peer * signalStride + prefixSignal, sequence);
     LIQUID_TRACE_MARK(4);
 #ifdef DEEPEP_LIQUID_TRACE
-    asc_store_dev(timer.record + 29, static_cast<int64_t>(1));  // per-source gather
+    asc_store_dev(timer.record + 29, static_cast<int64_t>(1));  // 按源卡执行 Gather
     asc_store_dev(timer.record + 15, static_cast<int64_t>(head));
     asc_store_dev(timer.record + 16, static_cast<int64_t>(rows - head));
 #endif
 }
 
-// Check all dependencies once. A successful probe still needs an S to MTE2 fence.
+// 检查所有依赖项一次。成功的探查仍需要一个 S 到 MTE2 的屏障。
 // 非阻塞检查源卡所需的就绪序号，供当前核选择先搬哪一段。
 __aicore__ inline bool SourceReady(__gm__ uint8_t* base, int peer, int signal)
 {
@@ -341,10 +340,10 @@ __aicore__ inline bool SourceReady(__gm__ uint8_t* base, int peer, int signal)
             ReadGmBypassDCache(reinterpret_cast<__gm__ uint64_t*>(incoming + middleSignal)) >= epoch);
 }
 
-// Each worker acquires a source only when one of its input runs needs it.
-// The head signal also covers scales. Middle and second can arrive out
-// of order, so a cumulative cut must acquire the preceding ranges too.
-// The final SO signal covers the whole queue, including empty ranges.
+// 只有当某个输入运行需要源时，每个工作线程才会获取源。
+// 头信号也涵盖音阶。中音和次音可以发出
+// 顺序，因此累积削减也必须获得前面的范围。
+// 最终SO信号覆盖整个队列，包括空范围。
 // 等到依赖的源卡数据全部可读，再让搬运流水读取对应行段。
 __aicore__ inline void WaitSource(__gm__ uint8_t* base, int peer, int offset)
 {
@@ -359,8 +358,8 @@ __aicore__ inline void WaitSource(__gm__ uint8_t* base, int peer, int offset)
     WaitFlag<HardEvent::S_MTE2>(0);
 }
 
-// The source buffers live through this MIX launch. Only incoming signals
-// gate Gather. Retire the outgoing queue while Cube is processing FC2.
+// 源缓冲器将通过此次MIX发布保留。仅传入信号
+// gate Gather。在 Cube 处理 FC2 时，撤销出站队列。
 // 回收当前核负责的 Dispatch 请求，确保发送缓冲区可以安全复用。
 __aicore__ inline void DrainDispatch(Wire w, int owner LIQUID_TRACE_PARAM)
 {
@@ -374,8 +373,8 @@ __aicore__ inline void DrainDispatch(Wire w, int owner LIQUID_TRACE_PARAM)
 #endif
 }
 
-// Stage one small peer packet in disjoint UB ranges. Scales can begin
-// anywhere within a cache line shared with another sender.
+// 在不相交的 UB 范围内调度一个小型对等数据包。缩放
+// 可以在与另一个发送方共享的缓存行内的任何位置开始。
 constexpr int shortPacketRows = 8;
 constexpr int prefixBytes = (40 + 8) * sizeof(int32_t);
 constexpr int packetBytes = prefixBytes + shortPacketRows * (4096 + sizeof(float));
@@ -416,8 +415,8 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
     AscendC::TBuf<AscendC::TPosition::VECCALC> storage;
     pipe.InitBuffer(storage, MegaMoeUrma::kSignalCopyBytes + packetBytes);
     auto signal = storage.Get<uint64_t>();
-    // Return retires all dispatch readers on this edge. The next return
-    // cannot overwrite an active Combine until both peers dispatch again.
+    // Return 阶段会结束这条链路上的所有 Dispatch 读取。下一次 Return 必须等两端再次完成 Dispatch，
+    // 下一个返回无法覆盖活动的 Combine。
     LIQUID_TRACE_MARK(2);
 #endif
     if (returning) {
@@ -459,8 +458,8 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
 #endif
     if (!returning) {
 #ifdef DEEPEP_LIQUID_STATIC
-        // BuildMap and the return sender need only the peer's expert ends
-        // and the preceding end. Round the start down to a 32-byte boundary.
+        // BuildMap 和返回发送方仅需要对端的专家端和前一个端。
+        // 将起始位置向下舍入到 32 字节边界。
         const int start = begin ? (begin - 1) / 8 * 8 : 0;
         MegaMoeUrma::Put(base, 4096 + (w.rank * w.Experts() + start) * 4,
                          reinterpret_cast<__gm__ uint8_t*>(ends + start), (begin + w.local - start) * 4, peer);
@@ -478,8 +477,8 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
     if (!returning || count) MegaMoeUrma::Quiet(peer);
     LIQUID_TRACE_MARK(4);
 #ifdef DEEPEP_LIQUID_STATIC
-    // Publish only after the payload is visible. Even empty edges advance
-    // both epochs. Kernel completion joins the 15 incoming edges.
+    // 仅在有效载荷可见后发布。即使是空边也会推进两个纪元。
+    // 内核完成时需要汇合 15 条入方向链路。
     PeerHandshake(base, w.rank, peer, signal);
 #endif
 #endif
@@ -502,7 +501,7 @@ extern "C" void liquid_send(void* stream, uint8_t* base, int32_t* ends, uint8_t*
 
 namespace liquid256 {
 #ifdef DEEPEP_LIQUID_STATIC
-// One warp scans the input for each packed position or expert prefix.
+// 一个 Warp 对每个打包位置或专家前缀的输入进行扫描。
 // 用 SIMT 线程为小批量 TopK 计算专家分段和每个槽位的打包位置。
 template <typename Index, bool saveRows = false>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteSmall(__gm__ const Index* ids, __gm__ int32_t* inverse,
@@ -535,9 +534,9 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteSmall(__gm__ const
     }
 }
 
-// Each block owns a contiguous stripe of slots. Count all routes (low 16
-// bits) and earlier stripes (high 16 bits) together. At most 4096 slots
-// can contribute, so neither half overflows even for a fully masked batch.
+// 每个区块都拥有一条连续的插槽条带。将所有路由（低 16 位）和较早的分条（高
+// 16 位）一起计数。最多可有 4096 个插槽做出贡献，
+// 因此即使对于完全屏蔽的批次，两半都不会溢出。
 constexpr int routeStripe = 80;
 constexpr int maxSlots = 512 * 8;
 static_assert(maxSlots < (pullBit >> routeBits));
@@ -548,8 +547,8 @@ static_assert(blocks * routeStripe >= maxSlots && maxSlots % threads == 0);
 static_assert(maxSlots < stripeUnit / 2);
 static_assert(16 * maxSlots <= (1U << routeBits));
 
-// The SIMT prefix scan occupies the first 4 KiB. Keep the VF snapshots
-// and the incoming IDs disjoint until all inverse indices are written.
+// SIMT 前缀扫描占用前 4 KiB。在所有反向索引都写入之前，
+// 使 VF 快照和传入 ID 保持分离。
 constexpr int countsOffset = 4096;
 constexpr int stripeIdsOffset = countsOffset + 2 * maxExperts * sizeof(uint16_t);
 constexpr int routeIdsOffset = 8192;
@@ -558,8 +557,8 @@ static_assert((maxExperts + 1 + routeStripe + maxExperts / 32) * sizeof(int32_t)
 static_assert(stripeIdsOffset + routeStripe * sizeof(uint32_t) <= routeIdsOffset);
 
 #ifdef __DAV_C310_VEC__
-// Each match mask selects just the low byte of matching INT32 IDs. Group
-// by the upper bits before narrowing so masked IDs never alias valid bins.
+// 每个匹配掩码仅选择匹配的 INT32 ID 的低字节。组
+// 通过高位进行，以避免掩码后的 ID 别名与有效区间重叠。
 // 从一组向量寄存器中提取当前专家区间的计数，累加到局部直方图。
 __simd_callee__ inline void CountBank(Reg::RegTensor<uint16_t>& counts, Reg::RegTensor<uint32_t>& bank,
                                       Reg::RegTensor<uint32_t>& keys, uint32_t index, Reg::MaskReg& words)
@@ -571,8 +570,8 @@ __simd_callee__ inline void CountBank(Reg::RegTensor<uint16_t>& counts, Reg::Reg
         counts, reinterpret_cast<RegTensor<uint8_t>&>(keys), selected);
 }
 
-// Count both sides of the stripe separately. The boundary is always
-// 32-byte aligned, but either side can end part-way through a vector.
+// 将条纹的两侧分别计数。边界始终是
+// 32 字节对齐，但任一侧都可能在向量中间结束。
 // 对融合打包路径的专家编号分组计数，供同一批线程扫描路由位置。
 __simd_vf__ inline void MergedRouteCounts(__ubuf__ uint32_t* ids, __ubuf__ uint16_t* counts, uint32_t first,
                                           uint32_t slots)
@@ -643,7 +642,7 @@ __simd_vf__ inline void RouteCounts(__ubuf__ uint32_t* ids, __ubuf__ uint16_t* c
             CountBank(bank3, bank, keys, 3, words);
             CountBank(bank4, bank, keys, 4, words);
         }
-        // Snapshot the counts just before the stripe's first vector.
+        // 在条带的第一个向量之前截取计数快照。
         if (start + 64 == first) {
             StoreAlign(counts + maxExperts, bank0, bins);
             StoreAlign(counts + maxExperts + 128, bank1, bins);
@@ -672,8 +671,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(384) inline void ScanMergedStripe(__gm__ int
     const int warp = tid / 32;
     const int block = Simt::GetBlockIdx();
     const int first = block * stripe;
-    // The starts table, twelve totals, twelve valid counts and stripe keys
-    // must fit before the per-block destinations in the first 8 KiB of UB.
+    // 起始表、十二个总数、十二个有效计数和条带键必须在
+    // UB 前 8 KiB 中位于每块目标之前。
     static_assert((384 + 12 + 12 + routeStripe) * sizeof(int32_t) <= mapOffset);
     auto* bins = starts + 384;
     auto* valid = bins + 12;
@@ -708,8 +707,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(384) inline void ScanMergedStripe(__gm__ int
         const int earlier = Simt::WarpShflSync(before, warp ? warp - 1 : 0);
         const int end = (warp ? earlier : 0) + prefix;
         ends[tid] = end;
-        // starts[] includes each stripe's previous hits. Subtract them to
-        // recover the same global packet origin in both contributing warps.
+        // starts[] 包含每个条带的先前命中。将它们相减，
+        // 以在两个贡献 Warp 中恢复相同的全局数据包源。
         const int peer = tid / 24;
         const int base = peer * 24;
         const int chunk = base / 32;
@@ -721,8 +720,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(384) inline void ScanMergedStripe(__gm__ int
         header[column + 8] = end;
     }
     if (tid >= stripe * 4) return;
-    // Four lanes count equal keys before i. Preserve the input order
-    // even for repeated experts and move masked slots behind valid rows.
+    // 四条车道统计 i 之前的相等键。即使对于重复的专家，
+    // 也保留输入顺序，并将已屏蔽的槽位移至有效行之后。
     const int i = tid / 4;
     const int key = keys[i];
     const int sublane = tid % 4;
@@ -763,12 +762,12 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteLarge(__gm__ const
             histogram[e] = counts[e] + earlier * stripeUnit;
             earlierValid += earlier;
         }
-        // Masked slots follow all valid keys in their original order.
+        // 掩码槽遵循所有有效键的原始顺序。
         if (!tid) histogram[experts] = first < slots ? aligned * stripeUnit : 0;
         Simt::ThreadBarrier();
         const int validInWarp = Simt::WarpReduceAddSync(earlierValid);
         if (!lane && validInWarp) Simt::AtomicAdd(histogram + experts, -validInWarp * stripeUnit);
-        // Complete the partial vector preceding this stripe.
+        // 完成此条带前面的部分向量。
         const int j = aligned + tid;
         if (j < slots && j < first + stripe) {
             const Index id = ids[j];
@@ -781,7 +780,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteLarge(__gm__ const
     } else {
         for (int e = tid; e <= experts; e += threads) histogram[e] = 0;
         Simt::ThreadBarrier();
-        // Issue independent GM reads before the histogram's serial UB atomics.
+        // 在直方图的串行 UB 原子操作之前发出独立的 GM 读取。
         Index batch[maxSlots / threads];
 #pragma unroll
         for (int i = 0; i < maxSlots / threads; ++i) {
@@ -799,8 +798,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteLarge(__gm__ const
         }
     }
     Simt::ThreadBarrier();
-    // Each warp scans a 32-expert bin. Keep the earlier-stripe count in
-    // the upper half while replacing the lower half with an inclusive sum.
+    // 每个线程束扫描一个 32 个专家的数据仓。将较早条带的计数保留在上半部分，
+    // 同时将下半部分替换为累加和。
     constexpr int warps = threads / 32;
     auto* bins = keys + stripe;
     const int binCount = experts / 32;
@@ -889,8 +888,8 @@ extern "C" void liquid_route(void* stream, int32_t* ids, int32_t* inverse, int32
     }
 }
 
-// Both hidden widths fit four 256-word stripes. Issue the row loads before
-// stores, including the partial fourth stripe for H=3840.
+// 两个隐藏宽度均可容纳四个 256 字条带。在……之前发出行加载
+// 存储，包括 H=3840 的部分第四条带。
 // 在线程间分摊一行量化激活的复制，避免逐字节搬运。
 __simt_callee__ inline void CopyToken(__gm__ const uint32_t* src, __gm__ uint32_t* dst, int words)
 {
@@ -908,7 +907,7 @@ __simt_callee__ inline void CopyToken(__gm__ const uint32_t* src, __gm__ uint32_
     }
 }
 
-// Both ends of the exchange use the same original-slot to packed-row map.
+// 交换的两端使用相同的原始槽位到打包行映射。
 // 根据路由槽位的目标行号同步排列 INT8 激活与 FP32 比例。
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void PackDispatch(
     __gm__ const uint32_t* q, __gm__ const float* scale, __gm__ const int32_t* inverse, __gm__ const int32_t* ends,
@@ -918,7 +917,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void PackDispatch(
     const int tid = Simt::GetThreadIdx<0>();
     const int valid = ends[experts - 1];
     if (slots <= shortSlots) {
-        // Split short batches across columns for more concurrent loads.
+        // 将小批次拆分到多列中，以实现更多并发加载。
         for (int tile = block; tile < slots * 4; tile += blocks) {
             const int row = inverse[tile / 4];
             if (row >= valid) continue;
@@ -985,8 +984,8 @@ __simd_vf__ inline void SmoothRow(__ubuf__ bfloat16_t* x, __ubuf__ float* smooth
 }
 #endif
 
-// Each AIV computes the inverse for a whole number of tokens and retains
-// the destinations in its own UB. The packer only reads this local stripe.
+// 每个 AIV 计算整数个代币的逆元，并保留
+// 其自身 UB 中的目标。打包器只读取这个本地条带。
 // 在分片内完成路由计数、前缀扫描和激活打包。
 // 已有 INT8 输入时直接复用行比例，融合发送时允许先发布表头。
 template <typename Input>
@@ -999,7 +998,7 @@ __schedmode__(1) __global__ __aicore__
 #ifdef __DAV_C310_VEC__
     InitSocState();
     const int block = get_block_idx();
-    // The merged path has at least 15 active stripes, covering all 12 header writers.
+    // 合并后的路径至少有 15 个活动条带，覆盖所有 12 个标头写入器。
     const bool shortRoute = slots <= blocks * 8;
     const int longStripe = slots <= blocks * 64 ? 64 : routeStripe;
     const int stripe = shortRoute ? 8 : (slots <= blocks * 32 ? 32 : longStripe);
@@ -1029,24 +1028,24 @@ __schedmode__(1) __global__ __aicore__
     const int stop = first + stripe < slots ? first + stripe : slots;
     const int tokens = first < stop ? (stop - first) / 8 : 0;
     constexpr bool prequantized = sizeof(Input) == 1;
-    // The SIMT scan also writes the FP32 scale bits. All SIMT accesses
-    // must stay in the low 8 KiB of UB, below the original input IDs.
+    // SIMT 扫描还会写入 FP32 缩放位。所有 SIMT 访问都必须位于
+    // UB 的低 8 KiB 中，位于原始输入 ID 之下。
     constexpr int scaleOffset = 3584;
     static_assert(mapOffset + routeStripe * sizeof(int32_t) <= scaleOffset);
     static_assert(scaleOffset + routeStripe * sizeof(int32_t) <= countsOffset);
     static_assert(scaleOffset + routeStripe * sizeof(float) <= 248 * 1024);
     if constexpr (prequantized) {
-        // All rows in this stripe fit in UB. Load each token once while routing.
+        // 此条带中的所有行都适合 UB。在路由过程中，每个令牌只加载一次。
         if (tokens) {
             LocalTensor<int8_t> rows(TPosition::VECCALC, inputOffset, tokens * width);
             LocalTensor<float> rowScales(TPosition::VECCALC, scaleOffset, routeStripe);
             DataCopyPad(rowScales, multipliers[first / 8], {static_cast<uint16_t>(tokens), 4U, 0U, 0U, 0U},
                         {false, 0U, 0U, 0.0f});
             if (base) {
-                // Route needs the scale and IDs only. Start its histogram
-                // while MTE2 is still loading the INT8 rows for Pack.
-                // Route counting uses the vector pipe while MTE2 loads the
-                // activation stripe, overlapping metadata work with input IO.
+                // 路由仅需要scale和ID。在 MTE2 仍在为
+                // Pack 加载 INT8 行时，启动其直方图。
+                // 路由计数使用向量管道，而 MTE2 加载激活条带，
+                // 元数据工作与输入 IO 重叠。
                 LocalTensor<uint32_t> inputKeys(TPosition::VECCALC, stripeIdsOffset, routeStripe);
                 DataCopy(inputKeys, source[first], tokens * 8);
                 DataCopy(data, source, slots);
@@ -1063,8 +1062,8 @@ __schedmode__(1) __global__ __aicore__
         asc_store_dev(timer.record + 3, static_cast<int64_t>(stripe));
 #endif
         if (shortRoute) {
-            // Eight warps compute one token's packed positions. Other
-            // blocks build the expert ends while this block packs the row.
+            // 八个Warp计算一个token的打包位置。
+            // 其他块构建专家端，而此块则打包行。
             static_assert(threads / 32 == 8);
             if constexpr (!prequantized) {
                 if (tokens) {
@@ -1083,8 +1082,8 @@ __schedmode__(1) __global__ __aicore__
                 DataCopy(data, source, slots);
                 SetFlag<HardEvent::MTE2_V>(0);
             }
-            // MTE2 loads the shared coefficients and first two BF16 rows
-            // while the vector pipe counts routes and assigns destinations.
+            // MTE2 加载共享系数和前两行 BF16，
+            // 而向量管道则计算路由并分配目的地。
             if constexpr (!prequantized) {
                 DataCopy(factors, multipliers, width);
                 for (int i = 0; i < 2 && i < tokens; ++i) {
@@ -1121,7 +1120,7 @@ __schedmode__(1) __global__ __aicore__
             WaitFlag<HardEvent::V_S>(0);
         }
     }
-    // Even an empty stripe owns its synchronization events and possibly a peer QP.
+    // 即使是空条带也有其同步事件，还可能有一个对等 QP。
     if (!tokens && !base) {
         LIQUID_TRACE_SCOPE(TraceStage::Pack, block);
         return;
@@ -1146,9 +1145,9 @@ __schedmode__(1) __global__ __aicore__
         if (base) {
             asc_sync_inter_arrive(PIPE_MTE3, 1);
             asc_sync_inter_wait(PIPE_S, 0);
-            // Each active AIV owns one peer edge. PostDispatch publishes the
-            // bounded prefix and its ready epoch. The receiver can GET later
-            // ranges only after the matching epoch says those bytes are live.
+            // 每个活动 AIV 都负责一条对端链路。PostDispatch
+            // 发布有界前缀及其就绪纪元。只有在匹配的纪元表明这些字节处于活动状态后，
+            // 接收方才能获取后面的范围。
             const int owner = (block + 1) % blocks;
             if (owner < 15) {
                 const Wire wire{rank, slots, width, experts / 16, slots, 1};
@@ -1193,8 +1192,8 @@ __schedmode__(1) __global__ __aicore__
 #endif
 }
 
-// BF16 input is smoothed, quantized, routed, and packed in one device task.
-// The INT8 entry below skips input quantization and accepts caller scales.
+// BF16 输入在一个设备任务中进行平滑、量化、路由和打包。
+// 下面的 INT8 条目跳过输入量化，并接受调用方标度。
 extern "C" void liquid_route_pack(void* stream, int32_t* ids, int32_t* inverse, int32_t* ends, bfloat16_t* x,
                                   float* smooth, int8_t* packed, float* packedScale, int experts, int slots,
                                   int width LIQUID_TRACE_HOST_PARAM)
@@ -1204,8 +1203,8 @@ extern "C" void liquid_route_pack(void* stream, int32_t* ids, int32_t* inverse, 
 }
 
 // 将调用方已量化的 INT8 激活及逐 token 比例接入融合路由流程。
-// With a symmetric base address, this task also publishes the route metadata
-// and first dispatch data consumed by the receiver's staged GET pipeline.
+// 使用对称基址，此任务还会发布路由元数据
+// 以及接收方分阶段 GET 管道所消耗的首次调度数据。
 extern "C" void liquid_route_pack_int8(void* stream, int32_t* ids, int32_t* inverse, int32_t* ends, int8_t* x,
                                        float* scales, int8_t* packed, float* packedScale, int experts, int slots,
                                        int width, uint8_t* base, int rank LIQUID_TRACE_HOST_PARAM)
@@ -1214,8 +1213,8 @@ extern "C" void liquid_route_pack_int8(void* stream, int32_t* ids, int32_t* inve
                                                          slots, width, base, rank LIQUID_TRACE_ARG);
 }
 
-// The layer shares one Smooth vector. Quantize once per token and fan out
-// the same UB row and FP32 scale directly into all valid expert segments.
+// 该层共享一个平滑向量。每个 token 量化一次并分发
+// 相同的 UB 行和 FP32 直接扩展到所有有效的专家段。
 // 每个 token 只做一次平滑量化，再按路由把结果写入各命中专家的发送区。
 extern "C" __global__ __aicore__ void LiquidSmoothDispatch(__gm__ bfloat16_t* x, __gm__ float* smooth,
                                                            __gm__ int32_t* inverse, __gm__ int32_t* ends,
@@ -1285,8 +1284,8 @@ extern "C" void liquid_smooth_dispatch(void* stream, bfloat16_t* x, float* smoot
 }
 #endif
 
-// For each (expert, source), assign the intersection of its source-major
-// wire interval and its expert-major GMM interval. Only valid rows get a map.
+// 对于每个（专家、来源），分配其来源-专业交集
+// 线框间隔及其专家主要 GMM 间隔。只有有效行才会获得映射。
 // 根据各源卡的专家前缀构造本地 GMM 行号和回传地址，标记由 GET 直接填充的行。
 template <bool gather, int writers = blocks>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
@@ -1300,10 +1299,10 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
     const int base = rank * local;
     const int stride = merged ? slots + 32 : experts;
     for (int pair = writer * 8 + Simt::GetThreadIdx<0>() / 32; pair < local * 16; pair += writers * 8) {
-        // Distribute the sixteen sources of a hot expert across blocks.
+        // 将热门专家的十六个来源分配到各个区块。
         const int e = gather ? pair % local : pair / 16;
-        // Place each local prefix first so FIX can write it directly.
-        // Both E0 head and tail use the same source permutation.
+        // 先放置每个本地前缀，以便 FIX 可以直接写入。
+        // E0头部和尾部都使用相同的源排列。
         const int slot = gather ? pair / local : pair % 16;
         const bool localFirst = merged && (e < launchExperts || e == extraExpert);
         const int src = localFirst ? (slot == 0 ? rank : slot - (slot <= rank)) : slot;
@@ -1317,8 +1316,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
         }
         const int row = Simt::WarpReduceAddSync(part);
 #ifdef DEEPEP_LIQUID_STATIC
-        // At slot == 0, part spans [0, e) on each source. If any remote
-        // sender shortened its stripe, only expert 0 is safe to gather.
+        // 在插槽 == 0 时，部分跨越每个源上的 [0, e)。如果任何远程发送方缩短了其条带，
+        // 则只有专家 0 可以安全地进行收集。
         if (slots > StandaloneSlots(local) && slot == 0 && e == local / gmm::headDivisor) {
             const bool wasTrimmed = part > slots / gmm::headLoadDivisor && (merged ? part > minHeadRows : lane != rank);
             int e0 = 0, e1 = 0;
@@ -1337,8 +1336,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
             const int ready = anyTrimmed ? Simt::WarpReduceAddSync(firstExpert) : row;
             if (lane == 0) {
                 const int head = hasLocalPrologue ? ready | gmm::singleExpertStreamDisabled : ready;
-                // The epilogue needs the same local-first permutation at
-                // an intra-expert cut. Zero in the high word means no change.
+                // 在专家内部剪辑时，尾声需要相同的“本地优先”排列。
+                // 高位字中的零表示没有变化。
                 groupEnds[local] = (static_cast<int64_t>(extraExpert + 1) << 32) | head;
             }
         }
@@ -1348,18 +1347,18 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
         const int count = ends[base + e] - first;
         const int sendBase = base ? ends[base - 1] : 0;
 #ifdef DEEPEP_LIQUID_STATIC
-        // Merged remote prefixes live in the scale packet. The vacated
-        // prefix area stores 16 exclusive source-row ends per expert.
+        // 合并的远程前缀位于比例数据包中。空出的前缀区域为每个专家存储
+        // 16 个独占的源行末端。
         if (merged && lane == 0) {
             auto* rowEnds = reinterpret_cast<__gm__ int32_t*>(wireQ) - 16 * experts;
-            // For the first three experts, preserve local-first order for
-            // Return and GET. Later experts always use the physical slot.
+            // 对于前三位专家，请保留 Return 和 GET
+            // 的“本地优先”顺序。后面的专家始终使用物理插槽。
             rowEnds[16 * e + (e == extraExpert ? src : slot)] = row + count;
         }
 #endif
         if (slot == 15) {
             if (lane == 0) groupEnds[e] = row + count;
-            // One warp per expert already sees all 16 source prefixes.
+            // 每个专家一个 Warp 已经可以看到所有 16 个源前缀。
             if (stats != nullptr) {
                 int received = 0;
                 if (lane < 16) {
@@ -1375,8 +1374,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
 #ifdef DEEPEP_LIQUID_STATIC
         const bool splitHead = e == 0 && slots > StandaloneSlots(local);
         if (splitHead) {
-            // Keep each source in wire order but group the initial rows of
-            // every source together, so Cube can start before the hot tail.
+            // 保持每个源的线序，但将每个源的初始行分组在一起，
+            // 以便Cube可以在热尾之前启动。
             int n = 0;
             if (lane < 16) {
                 auto* source = lane == rank ? selfEnds : summaries + (lane - (merged && lane > rank)) * stride;
@@ -1395,8 +1394,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
             const int target = (i < firstRowsPerSource ? headRow : tailRow) + i;
             int route = src * slots + first - sendBase + i;
 #ifdef DEEPEP_LIQUID_STATIC
-            // Bits 16..29 count consecutive source rows. Bit 30 selects
-            // the direct GET path. Expert zero may have two disjoint runs.
+            // 位 16..29 计数连续的源行。位 30 选择直接
+            // GET 路径。专家零可能具有两个不相交的运行。
             if (!gather && slots > StandaloneSlots(local)) {
                 const bool split = splitHead && i < firstRowsPerSource && count > firstRowsPerSource;
                 const int remaining = (split ? firstRowsPerSource : count) - i;
@@ -1414,8 +1413,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
             expertId[target] = e;
         }
         if constexpr (gather) {
-            // The warp already knows both offsets. Read directly from the
-            // source stripe without waiting for the other map writers.
+            // Warp 已经知道两个偏移量。直接从源条带读取，
+            // 无需等待其他映射写入器。
             const int from = src == rank ? first : src * slots + first - sendBase;
             auto* scale = src == rank ? localS : wireS;
             for (int i = lane; i < count; i += 32) dstS[row + i] = scale[from + i];
@@ -1439,8 +1438,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
     }
 }
 
-// Standalone Map entry. The fused large-batch path performs equivalent map
-// work inside the MIX kernel, so this launch is used only by other branches.
+// 独立映射条目。融合的大批量路径执行等效映射
+// 在 MIX 内核中工作，因此此启动仅供其他分支使用。
 // 分配建表工作并生成专家分组边界，供投影内核按本卡接收量调度。
 extern "C" __global__ __aicore__ void LiquidMap(__gm__ uint8_t* base, __gm__ int32_t* ends, __gm__ int64_t* groups,
                                                 __gm__ int32_t* index, __gm__ int32_t* expert, __gm__ int32_t* stats,
@@ -1454,7 +1453,7 @@ extern "C" __global__ __aicore__ void LiquidMap(__gm__ uint8_t* base, __gm__ int
     auto* q = reinterpret_cast<__gm__ uint32_t*>(base + w.Inbox());
     auto* scale = reinterpret_cast<__gm__ float*>(base + w.Inbox() + 16 * w.slots * w.width);
     if (w.merged) {
-        // Columns [7,31] hold the preceding end and the 24 local ends.
+        // 列 [7,31] 包含前一个端点和 24 个本地端点。
         summaries = reinterpret_cast<__gm__ int32_t*>(scale) + 8 - w.rank * w.local;
         scale += 32;
     }
@@ -1473,12 +1472,12 @@ extern "C" __global__ __aicore__ void LiquidMap(__gm__ uint8_t* base, __gm__ int
 #endif
 }
 
-// Gather into GMM order, scatter back to the original source segments, then
-// restore the local TopK slot order. Q and scale always share the same index.
+// 聚集到 GMM 顺序，分散回原始源句段，然后恢复本地
+// TopK 槽位顺序。Q 和尺度始终共用同一个索引。
 enum Move { Gather, Scatter, Unpack };
 #if defined(DEEPEP_LIQUID_STATIC) && defined(__DAV_C310_VEC__)
-// The map is expert-major, with consecutive rows from the same source.
-// Coalesce runs inside an eight-row stripe without crossing a source boundary.
+// 该图以专家为主，同一来源的行连续排列。
+// Coalesce 在八行条带内运行，不会跨越源边界。
 // 合并同一源卡的连续行，先搬运已经就绪的区间，并跳过直接拉到目标位置的行。
 __aicore__ inline void GatherRuns(__gm__ uint32_t* wireQ, __gm__ float* wireS, __gm__ uint32_t* localQ,
                                   __gm__ float* localS, __gm__ uint32_t* dstQ, __gm__ float* dstS, __gm__ int32_t* ends,
@@ -1486,7 +1485,7 @@ __aicore__ inline void GatherRuns(__gm__ uint32_t* wireQ, __gm__ float* wireS, _
                                   __gm__ uint8_t* base, int signal, int segment LIQUID_TRACE_PARAM)
 {
 #ifdef DEEPEP_LIQUID_TRACE
-    // Gather words 8..191 hold four counts and 15 (peer, begin, end) triples per segment.
+    // 收集单词 8..191，每个片段包含四个计数和 15 个（对等、开始、结束）三元组。
     auto* waits = trace + (static_cast<int>(TraceStage::Gather) * TraceSpan::lanes + worker) * TraceSpan::words + 8 +
                   segment * 46;
     int acquired = 0;
@@ -1496,7 +1495,7 @@ __aicore__ inline void GatherRuns(__gm__ uint32_t* wireQ, __gm__ float* wireS, _
     constexpr int bankBytes = rowsPerStripe * (4096 + sizeof(float));
     static_assert(banks * bankBytes <= 248 * 1024);
     InitSocState();
-    // One MTE2 burst for the route interval, including runs from multiple sources.
+    // 一条线路区间的单次 MTE2 突发，包括来自多个来源的运行。
     constexpr int planBytes = 248 * 1024 - banks * bankBytes;
     const int entries = rows - firstRow;
     const bool cachedPlan = entries > 0 && entries <= planBytes / sizeof(int32_t);
@@ -1518,10 +1517,10 @@ __aicore__ inline void GatherRuns(__gm__ uint32_t* wireQ, __gm__ float* wireS, _
     for (int bank = 0; bank < banks; ++bank) SetFlag<HardEvent::MTE3_MTE2>(bank);
     if (cachedPlan) WaitFlag<HardEvent::MTE2_S>(1);
     int bank = 0;
-    // Keep ownership stable, moving an unready source to the next turn.
-    // Probe every source without blocking first so ready peers can fill the
-    // four MTE banks. A hard wait is used only on the final pass, when no
-    // other source can make progress.
+    // 保持所有权稳定，将未就绪的源移至下一轮。先探测每个源而不进行阻塞，
+    // 以便就绪的对等体可以填充四个 MTE
+    // 存储区。硬等待仅在最后一轮中使用，
+    // 即当没有其他源可以取得进展时。
     uint32_t active = 0xffffU;
     while (active) {
         uint32_t pending = 0;
@@ -1544,17 +1543,17 @@ __aicore__ inline void GatherRuns(__gm__ uint32_t* wireQ, __gm__ float* wireS, _
                 if (!(ready & bit)) {
                     int required = RequiredSignal(w, peer, signal);
                     if (signal == expertZeroReady) {
-                        // A source exceeding the cap always posted the extra
-                        // E0 epoch. Smaller sources fit entirely in the head.
+                        // 超过上限的源始终会发布额外的 E0
+                        // 时期。较小的源完全适合头部。
                         static_assert(firstRowsPerSource >= maxSlots / gmm::headLoadDivisor);
                         auto* table = reinterpret_cast<__gm__ int32_t*>(base + w.MetaOffset(peer, w.rank)) + 8;
                         const int before = w.rank ? ReadGmBypassDCache(table - 1) : 0;
                         const int rowsE0 = ReadGmBypassDCache(table) - before;
                         required = rowsE0 > firstRowsPerSource ? expertZeroReady : headSignal;
                     }
-                    // Defer this peer while other peers have ready rows.
-                    // SourceReady is only a probe; WaitSource is the blocking
-                    // acquire that also fences remote writes before MTE2.
+                    // 当其他对等体有就绪行时，延迟此对等体。SourceReady
+                    // 仅为探测；WaitSource 是阻塞式获取，它还在
+                    // MTE2 之前对远程写入进行栅栏操作。
                     if (!finalPass && !SourceReady(base, peer, required)) {
                         pending |= bit;
                         row += count;
@@ -1696,9 +1695,9 @@ extern "C" void liquid_move(void* stream, uint8_t* base, uint32_t* srcQ, float* 
 #ifdef DEEPEP_LIQUID_STATIC
 namespace liquid256 {
 #ifdef __DAV_C310_VEC__
-// BuildMap orders rows by (expert, source, slot). At an arbitrary cut,
-// earlier sources have finished this expert, later ones have not started
-// it, and the source at the boundary has an exact packed offset.
+// BuildMap 按（专家、来源、槽位）对行进行排序。在任意截断处，
+// 较早的来源已完成此专家，较晚的来源尚未开始
+// 它以及边界处的源具有精确的打包偏移量。
 // 将 FC2 已完成的行边界换算成该对端可连续发送的行数，处理切点落在专家内部的情况。
 __aicore__ inline int ReturnPrefix(__gm__ int32_t* prefix, __gm__ int32_t* expertIds, __gm__ int32_t* destinations,
                                    int first, int begin, int peer, int slots, int end, bool merged,
@@ -1709,8 +1708,8 @@ __aicore__ inline int ReturnPrefix(__gm__ int32_t* prefix, __gm__ int32_t* exper
     const int source = last / slots;
     if (peer == source) return last % slots + 1;
     const int expert = expertIds[end - 1];
-    // In the merged path only remote peers are sent. A cut inside
-    // the local prefix has not completed any of this expert's peer rows.
+    // 在合并路径中，仅发送远程对等项。本地前缀内的切割尚未完成此专家的任何对等行。
+    //
     const bool localFirst = merged && (expert < launchExperts || expert == extraExpert) && source == begin / 24;
     const bool afterPeer = !localFirst && peer < source;
     if (expert == 0) {
@@ -1723,8 +1722,8 @@ __aicore__ inline int ReturnPrefix(__gm__ int32_t* prefix, __gm__ int32_t* exper
     return cut ? ReadGmBypassDCache(prefix + cut - 1) - first : 0;
 }
 
-// One owner per peer submits the payload and scale ranges on QP0.
-// An ordered scale write publishes the epoch after the preceding code rows.
+// 每个对等方的一个所有者在 QP0 上提交负载和比例范围。
+// 有序的比例写入会在前面的代码行之后发布纪元。
 struct ReturnPeer {
     int peer;
     int begin;
@@ -1779,8 +1778,8 @@ struct ReturnPeer {
     }
 };
 
-// The last FC2 stripe is produced by all AIVs. Read the peer's packet
-// header before the barrier: a later dispatch may use a different stride.
+// 最后一个 FC2 条带由所有 AIV 生成。读取对等方的数据包
+// 屏障前的标头：之后的调度可能使用不同的步长。
 // 确定尾部尚未发送的行，组织各核量化并同步。
 // 逐专家流水已在计算阶段完成回传。
 __aicore__ inline int PrepareLastReturn(ReturnPeer& sender, Wire w, int owner, __gm__ uint8_t* base,
@@ -1819,9 +1818,9 @@ __aicore__ inline int PrepareLastReturn(ReturnPeer& sender, Wire w, int owner, _
 }
 #endif
 
-// Standalone Return entry. The fused path performs the same row quantization
-// and progress publication from MIX wave epilogues, then continues in
-// LiquidCombineReturn.
+// 独立返回条目。融合路径执行相同的行量化
+// 并从MIX波次尾声开始发布进度，然后继续在
+// LiquidCombineReturn 内部负责回传结果接收、路由规约和最终输出。
 // 收尾独立回传路径，发送剩余行和比例并等待双方完成本轮数据交换。
 extern "C" __schedmode__(1) __global__ __aicore__
     void LiquidReturn(__gm__ uint8_t* base, __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
@@ -1838,8 +1837,8 @@ extern "C" __schedmode__(1) __global__ __aicore__
     if (owner < 15) {
         LIQUID_TRACE_SCOPE(TraceStage::Return, owner);
         const uint64_t sequence = ReadGmBypassDCache(LocalEpoch(base, sender.peer));
-        // The final SO completion releases all contributions on this peer.
-        // Defer the small transfers so the earlier waves post just codes.
+        // 最终的SO完成将释放此对等体上的所有贡献。
+        // 延迟小额转账，以便较早的批次仅过账代码。
         sender.Post(base, w, codes, total);
         sender.PublishScales(base, w, scales, total, returnSignal, sequence);
         LIQUID_TRACE_MARK(2);
@@ -1861,8 +1860,8 @@ extern "C" void liquid_return(void* stream, uint8_t* base, int32_t* dot, float* 
                                               scales, w LIQUID_TRACE_ARG);
 }
 
-// Read the return inbox directly. One queue entry holds a token's valid
-// contributions in original TopK order; local experts bypass the wire.
+// 直接读取返回收件箱。一个队列条目按原始 TopK 顺序保存一个
+// token 的有效贡献；本地专家绕过线路。
 struct ReturnRows {
     __gm__ int8_t* remoteQ;
     __gm__ float* remoteScale;
@@ -1879,8 +1878,8 @@ struct ReturnRows {
     int length;
 };
 
-// A queue entry holds eight Q rows, eight independently fetched FP32
-// scales (one 32-byte block each) and a contiguous row of TopK weights.
+// 一个队列条目包含八个 Q 行、八个独立提取的 FP32 缩放（每个
+// 32 字节块）和一个连续的 TopK 权重行。
 constexpr int metaBytes = 9 * 32;
 
 // 按原 TopK 槽位收集指定区间的量化行和比例，本卡专家直接读取本地结果。
@@ -1901,7 +1900,7 @@ __aicore__ inline int FetchContributions(const ReturnRows& src, int token, Local
         GlobalTensor<float> scale;
         data.SetGlobalBuffer((local ? src.localQ : src.remoteQ) + row * src.width + src.column);
         scale.SetGlobalBuffer((local ? src.localScale : src.remoteScale) + row);
-        // Packed return codes are consumed once per slot.
+        // 打包返回代码每个插槽使用一次。
         if (rows) data.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopy(codes[s * src.length], data, src.length);
         DataCopyPad(meta[s * 8], scale, {1U, 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0.0f});
@@ -1920,8 +1919,8 @@ __aicore__ inline int LoadContributions(const ReturnRows& src, int token, TQue<Q
 }
 
 #ifdef __DAV_C310_VEC__
-// Load each slot's scale and weight once for all channel vectors. BF16
-// rounding precedes weighting, so these two multipliers stay separate.
+// 为所有通道向量一次性加载每个插槽的缩放和权重。BF16
+// 四舍五入在加权之前进行，因此这两个乘数保持分开。
 // 对每个有效槽位先反量化并按 BF16 舍入，再乘路由权重，按槽位顺序累加到 FP32。
 template <bool masked, int first = 0, int last = 8>
 __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* dst, int active, int width,
@@ -1937,8 +1936,8 @@ __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* 
         LoadAlign<float, LoadDist::DIST_BRC_B32>(scales[s], meta + s * 8);
         LoadAlign<float, LoadDist::DIST_BRC_B32>(weights[s], meta + 64 + s);
     }
-    // Flip the sign bit in each zero-extended byte. The FP32 mantissa
-    // then represents 2^23 + 128 + signed_code exactly.
+    // 翻转每个零扩展字节中的符号位。然后，FP32 尾数精确地表示
+    // 边界公式为 2^23 + 128 + signed_code。
     RegTensor<uint32_t> exponent;
     Duplicate(exponent, 0x4b000080U);
     for (uint16_t v = 0; v < width / 64; ++v) {
@@ -1972,9 +1971,9 @@ __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* 
 }
 #endif
 
-// A prefix notification covers the first notifyEnd local experts. Reduce
-// an available leading run of TopK entries in original order, keeping its
-// FP32 sum in UB. Rows without a complete prefix use the one-pass path.
+// 前缀通知涵盖前 notifyEnd 名本地专家。减少
+// TopK 条目的可用领先运行，按原始顺序排列，保持其
+// UB 中的 FP32 求和。没有完整前缀的行使用单次路径。
 // 在回传尾部并行处理已就绪的 token。
 // 先保留连续 TopK 前缀的 FP32 部分和，等剩余行到齐再顺序累加。
 extern "C" __schedmode__(1) __global__ __aicore__
@@ -1994,8 +1993,8 @@ extern "C" __schedmode__(1) __global__ __aicore__
     if (owner < 15) {
         LIQUID_TRACE_SCOPE(TraceStage::Return, owner);
         if (!gmm::ExpertStream(groups, w.local, w.merged)) {
-            // If the third wave stopped inside an earlier expert, release
-            // both notifications here, after the remaining scale writes.
+            // 如果第三波在较早的专家内部停止，请在剩余的刻度写入后在此处发布两项通知。
+            //
             const bool early = gmm::WaveEnd(groups, w.local, gmm::parts - 2).row >= groups[notifyEnd - 1];
             sender.scalesSent = w.merged || early ? sender.sent : 0;
             sender.Post(base, w, codes, total);
@@ -2007,7 +2006,7 @@ extern "C" __schedmode__(1) __global__ __aicore__
     }
     LIQUID_TRACE_SCOPE(TraceStage::Combine, owner);
 #ifdef DEEPEP_LIQUID_TRACE
-    // Graph replays may select a different path after routing changes.
+    // 在路由发生变化后，图形重播可能会选择不同的路径。
     asc_store_dev(timer.record + 12, static_cast<int64_t>(0));
 #endif
     PipeBarrier<PIPE_ALL>();
@@ -2027,8 +2026,8 @@ extern "C" __schedmode__(1) __global__ __aicore__
                    width,
                    0,
                    width};
-    // AIVs take strided tokens, including a partial last round. Keep
-    // TopK at eight independently of the number of tokens per AIV.
+    // AIV 采用跨步式（strided）token，包括部分最后一轮。无论每个
+    // AIV 的token数是多少，都将 TopK 保持在 8。
     constexpr int maxTokens = (maxSlots / 8 + blocks - 1) / blocks;
     const int tokens = (w.slots / 8 + blocks - 1 - owner) / blocks;
     constexpr int mapBytes = maxTokens * 8 * sizeof(int32_t);
@@ -2044,8 +2043,8 @@ extern "C" __schedmode__(1) __global__ __aicore__
     LocalTensor<int32_t> positions(TPosition::VECCALC, mapBytes, maxTokens * 8);
     const int laneBegin = owner;
     constexpr int laneStride = blocks;
-    // Each source owns one 128-byte signal slot. Cache the 32-byte
-    // block containing its immutable local epoch alongside the row map.
+    // 每个源拥有一个 128 字节的信号槽。将包含其不可变本地纪元的
+    // 32 字节块与行映射一起缓存。
     static_assert(signalStride == 128 && headSignal % 32 == 0);
     constexpr int epochStride = 32 / sizeof(uint64_t);
     LocalTensor<uint64_t> epochs(TPosition::VECCALC, 2 * mapBytes, 16 * epochStride);
@@ -2054,10 +2053,10 @@ extern "C" __schedmode__(1) __global__ __aicore__
     DataCopy(epochs, sequenceData, DataCopyParams{16, 1, signalStride / 32 - 1, 0});
     int cuts[maxTokens];
     uint32_t pending[maxTokens];
-    // The progress path keeps its own ready mask and never reads cuts or pending.
-    // Large merged batches can publish monotonically increasing return-row
-    // frontiers. That lets each token consume arrived TopK slots before the
-    // final peer signal. Other schedules use the expert-prefix notification.
+    // 进度路径保留自己的就绪掩码，绝不读取已切分或待处理的数据。
+    // 大型合并批次可以发布单调递增的返回行边界。这
+    // 使得每个令牌在最终的对等信号之前消耗已到达的
+    // TopK 插槽。其他调度使用专家前缀通知。
     const bool rowFrontier = w.merged && !gmm::ExpertStream(groups, w.local, w.merged);
     {
         GlobalTensor<int32_t> experts, packed;
@@ -2098,10 +2097,10 @@ extern "C" __schedmode__(1) __global__ __aicore__
 #endif
     LIQUID_TRACE_MARK(2);
     if (rowFrontier) {
-        // Dynamic frontier path. Poll only peers referenced by still-active
-        // tokens, combine complete tokens as soon as their rows are visible,
-        // and optionally retain the first TopK prefix in FP32 until the tail
-        // contributions arrive.
+        // 动态前沿路径。仅轮询仍处于活动状态的令牌所引用的对等体，
+        // 一旦其行可见，即合并完整的令牌，并可选择在尾部贡献到达之前保留
+        // FP32 中的第一个
+        // TopK 前缀。
         uint32_t pendingPeers[maxTokens] = {};
         int startAt[16], readyUntil[16];
         for (int p = 0; p < 16; ++p) {
@@ -2167,8 +2166,8 @@ extern "C" __schedmode__(1) __global__ __aicore__
                 for (uint32_t candidates = active; candidates; candidates &= candidates - 1) {
                     const int i = GetBitCount<1>((candidates & -candidates) - 1);
                     const uint32_t contenders = pendingPeers[i] & ~finalPeers;
-                    // Final notifications cover all eight slots. Skip the
-                    // per-slot checks once every producer has retired.
+                    // 最终通知涵盖所有八个插槽。所有生产者都已退出后，
+                    // 跳过每个插槽的检查。
                     if (!contenders) {
                         ready |= 1U << i;
                         continue;
@@ -2273,10 +2272,10 @@ extern "C" __schedmode__(1) __global__ __aicore__
     SetFlag<HardEvent::S_MTE2>(7);
     WaitFlag<HardEvent::S_MTE2>(7);
     LIQUID_TRACE_MARK(3);
-    // Keep the original TopK arithmetic order. Complete rows covered by
-    // the prefix before waiting for the other rows' actual remote writers.
-    // Processing tokens in different orders is safe because each token's
-    // eight slot contributions are still accumulated in their original order.
+    // 保留原始的 TopK 算术顺序。先完成前缀覆盖的行，
+    // 然后再等待其他行的实际远程写入器。以不同顺序处理令牌是安全的，
+    // 因为每个令牌的八个槽位的贡献仍然按其原始顺序累积。
+    //
     uint32_t checked = 0;
     uint32_t remaining = 0;
 #ifdef DEEPEP_LIQUID_TRACE
@@ -2294,8 +2293,8 @@ extern "C" __schedmode__(1) __global__ __aicore__
             }
             if (pass == 2) {
                 if (!remaining) break;
-                // Reuse each acquired peer immediately. The lowest token
-                // index wins ties. Arithmetic within a token never moves.
+                // 立即重用每个已获取的对等体。在平局时，代币索引最低者获胜。
+                // 代币内的算术永远不会移动。
                 int best = 9;
                 uint32_t options = remaining;
                 while (options) {
@@ -2369,11 +2368,11 @@ extern "C" __schedmode__(1) __global__ __aicore__
         WaitFlag<HardEvent::MTE3_V>(b);
     }
     LIQUID_TRACE_MARK(7);
-    // A peer with zero late rows must still retire its epoch before the
-    // next graph replay can reuse the shared window.
+    // 即使某个对等节点没有延迟行，也仍必须在下
+    // 一次图重放可以重用共享窗口之前撤销其纪元。
     if (owner < 15 && !(checked & (1U << sender.peer))) WaitSource(base, sender.peer, returnSignal);
 #ifdef DEEPEP_LIQUID_TRACE
-    // A new routing pattern may have fewer waits than the previous replay.
+    // 与之前的重播相比，新的路线模式可能等待时间更少。
     asc_store_dev(timer.record + 16 + 3 * waits, static_cast<int64_t>(0));
 #endif
     LIQUID_TRACE_MARK(11);
@@ -2405,10 +2404,10 @@ extern "C" __global__ __aicore__ void LiquidCombine(__gm__ uint8_t* base, __gm__
     LIQUID_TRACE_SCOPE(TraceStage::Combine, GetBlockIdx());
     InitSocState();
     const int tokens = w.slots / 8;
-    // For short batches, partition 64-channel vectors across AIVs. Each
-    // shard owns a disjoint output interval and walks all eight slots.
-    // Beyond eight shards the duplicated scale and weight loads dominate
-    // the small column slices, especially for one or two tokens.
+    // 对于短批次，将 64 通道向量划分为多个 AIV。
+    // 每个分片都拥有一个不相交的输出区间，并遍历所有八个槽。
+    // 超过八个分片后，重复的尺度和权重负载将主导小列切片，
+    // 对于一个或两个令牌尤其如此。
     const int shards = tokens < blocks / 8 ? 8 : (tokens < blocks ? blocks / tokens : 1);
     const int shard = GetBlockIdx() % shards;
     const int first = GetBlockIdx() / shards;
@@ -2474,9 +2473,9 @@ extern "C" void liquid_combine(void* stream, uint8_t* base, int8_t* localQ, floa
 
 #ifdef DEEPEP_LIQUID_STATIC
 namespace liquid256::gmm {
-// Short batches already have expert-ordered activations from BuildMap.
-// Both vector lanes expand each weight tile. Between projections AIV1
-// quantizes the activation while AIV0 primes its half of the FC2 ring.
+// 小批次已有 BuildMap 的专家排序激活。
+// 两个向量通道都扩展每个权重块。在投影 AIV1 之间
+// 对激活进行量化，而AIV0则对其在FC2环中占的一半进行预激。
 // 协调短批次的两层矩阵乘、门控激活及量化，让配对的 AIC 与 AIV 交接中间结果。
 template <uint32_t width, uint32_t hidden, uint32_t banks, bool packets = false>
 __aicore__ inline void ShortBody(__gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int64_t* ends,
@@ -2557,8 +2556,8 @@ __schedmode__(1) __global__ __aicore__
 }
 
 #ifdef __DAV_C310_VEC__
-// All AIV1 writers contribute rows to each AIC input. Fence the writes
-// on MTE3 before releasing the paired Cube's MTE2.
+// 所有 AIV1 写操作都会向每个 AIC 输入贡献行。对写操作进行隔离
+// 在释放已配对的Cube的MTE2之前，先释放MTE3。
 // 在搬运结束后汇合各向量核，通知 Cube 可以读取本段 FC1 输入。
 __aicore__ inline void PublishInput(int flag)
 {
@@ -2567,8 +2566,8 @@ __aicore__ inline void PublishInput(int flag)
     asc_sync_intra_arrive(PIPE_MTE3, flag);
 }
 
-// Projection epilogues read the scales on the scalar pipe and the dot
-// products on MTE2. Both must follow the matching Cube completion.
+// 投影尾声读取标量管道上的刻度和点
+// MTE2上的产品。两者都必须遵循匹配的Cube完成情况。
 // 等待对应投影结果写回，避免向量核提前读取仍在计算的列。
 template <bool ahead = false>
 __aicore__ inline void WaitProjection(int flag)
@@ -2578,8 +2577,8 @@ __aicore__ inline void WaitProjection(int flag)
     if constexpr (!ahead) AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(7);
 }
 
-// The source's own contribution has no WQE. Move it while the remote
-// reads are in flight. Stream dispatch guarantees one M tile per expert.
+// 来源方自己的贡献没有 WQE。在远程端移动它
+// 读取正在进行中。流分发保证每个专家一个 M 瓦片。
 // 将本卡后续专家的激活补到 GMM 输入区，与远端 GET 分工。
 __aicore__ inline void CopyLocalTail(__gm__ uint8_t* base, Wire w, __gm__ int32_t* prefix, __gm__ uint32_t* localQ,
                                      __gm__ int8_t* x, int worker)
@@ -2608,15 +2607,15 @@ __aicore__ inline void CopyLocalTail(__gm__ uint8_t* base, Wire w, __gm__ int32_
     }
 }
 
-// BuildMap places the local contribution at slot zero for E0..E2.
+// BuildMap 将局部贡献置于 E0..E2 的插槽零。
 // 把源卡编号映射到建表时的行段序号，首批专家需给本卡前缀留出位置。
 __aicore__ inline int PeerRowSlot(int expert, int rank, int peer)
 {
     return expert < launchExperts ? peer + (peer < rank) : peer;
 }
 
-// The stream has at most two outstanding GET groups. A QP can be
-// reused only after ReleaseReadGroup has fenced its previous owner.
+// 流最多有两个未完成的 GET 组。QP 可以是
+// 仅在 ReleaseReadGroup 对其前所有者进行隔离后方可重复使用。
 // 为相邻预取组选择不同的 GET 队列，使本组 Quiet 不会等到下一组。
 // 单队列运行时使用 QP0。
 __aicore__ inline uint32_t ReadQp(int group, bool split)
@@ -2624,9 +2623,9 @@ __aicore__ inline uint32_t ReadQp(int group, bool split)
     return split ? 1 + ((group - 1) & 1) : MegaMoeUrma::kCommunicationQp;
 }
 
-// Map publishes each (expert, source) row bound, so later groups need
-// neither another SIMT launch nor shared staging space in the epilogue UB.
-// The peer owner issues both the GET and its matching Quiet.
+// Map 发布每个（专家、来源）行绑定，因此后面的组需要
+// 在尾声 UB 中既没有另一个 SIMT 启动，也没有共享暂存空间。
+// 对等方所有者同时发布GET及其匹配的Quiet。
 // 依据专家前缀和源卡行尾，将一组远端激活直接拉入 FC1 对应行，跳过零命中的专家。
 __aicore__ inline void PrefetchGroup(__gm__ uint8_t* base, Wire w, int peer, __gm__ int8_t* x, int group, int worker,
                                      bool stream LIQUID_TRACE_PARAM)
@@ -2649,8 +2648,8 @@ __aicore__ inline void PrefetchGroup(__gm__ uint8_t* base, Wire w, int peer, __g
             trace + (static_cast<int>(TraceStage::Map) * TraceSpan::lanes + 2 * worker + 1) * TraceSpan::words;
         asc_store_dev(owner + 92, static_cast<int64_t>(begin));
     }
-    // All Gather slots can be filled by peer waits on skewed routes.
-    // Store queue submission times on the owning AIV1's Map track.
+    // 所有聚集槽位都可以通过在偏斜路径上的对等等待来填满。将队列提交时间存储在所属
+    // AIV1 的映射轨道上。
     auto* marks = trace + (static_cast<int>(TraceStage::Map) * TraceSpan::lanes + 2 * worker + 1) * TraceSpan::words +
                   80 + 2 * group;
     asc_store_dev(marks, asc_get_system_cycle());
@@ -2674,8 +2673,8 @@ __aicore__ inline void PrefetchGroup(__gm__ uint8_t* base, Wire w, int peer, __g
 #endif
 }
 
-// Pull only the rows of the next FC1 wave. The map's row ends and
-// source packet prefix locate the intersection without scanning token IDs.
+// 仅提取下一波FC1的行。地图的行结束，并且
+// 源数据包前缀定位交集，无需扫描令牌 ID。
 // 对当前波次的行区间与各源卡的专家行段求交，只拉取 FC1 即将消费的部分。
 __aicore__ inline void PrefetchRows(__gm__ uint8_t* base, Wire w, int peer, __gm__ int8_t* x, __gm__ int64_t* ends,
                                     int begin, int end, int slot, int worker LIQUID_TRACE_PARAM)
@@ -2719,8 +2718,8 @@ __aicore__ inline void PrefetchRows(__gm__ uint8_t* base, Wire w, int peer, __gm
 #endif
 }
 
-// Quiet covers all GETs already submitted by this peer owner. Publish the
-// input event only after the destination is ready on every participating PE lane.
+// Quiet 会覆盖此对等所有者已提交的所有 GET。发布
+// 仅在每个参与的PE车道上的目的地就绪后才输入事件。
 // 等待当前 GET 组所在队列完成，经过跨核同步后向 Cube 发布该组输入就绪事件。
 __aicore__ inline void ReleaseReadGroup(int peer, int worker, int group, bool split LIQUID_TRACE_PARAM)
 {
@@ -2743,8 +2742,8 @@ __aicore__ inline void ReleaseReadGroup(int peer, int worker, int group, bool sp
 #endif
 }
 
-// Dispatch has retired inter-core slot 14 by the time the stream starts.
-// The final pair uses all 28 finished weight lanes and 12 activation lanes.
+// 在流开始时，调度已停用核间插槽 14。最后一对使用所有
+// 28 条已完成的权重通道和 12 条激活通道。
 constexpr int tailReady = 14;
 constexpr int peerOwners = 16;
 static_assert(tailLanes <= 28);
@@ -2759,7 +2758,7 @@ __aicore__ inline void QuantizeTail(__gm__ int64_t* ends, __gm__ int32_t* dot, _
     const int lane = activationLane ? get_block_num() + block - peerOwners : TailOrder(block);
     const int expert = lane < tailLanes ? last - 1 : last;
 #ifdef DEEPEP_LIQUID_TRACE
-    // AIV0 and AIV1 have disjoint words within the block's return record.
+    // AIV0 和 AIV1 在区块的返回记录中包含不相交的单词。
     auto* markers = trace +
                     (static_cast<int>(TraceStage::ReturnQuant) * TraceSpan::lanes + blocks + block) * TraceSpan::words +
                     (activationLane ? 104 : 100);
@@ -2770,7 +2769,7 @@ __aicore__ inline void QuantizeTail(__gm__ int64_t* ends, __gm__ int32_t* dot, _
     asc_store_dev(markers + 1, asc_get_system_cycle());
 #endif
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
-    // The activation lanes have no E22 quantization of their own.
+    // 激活通道本身没有 E22 量化。
     auto* detail = Detail(trace, block) + returnOffset + (last - activationLane) * returnWords;
 #endif
     row_quant::ReturnRowsPipelined<false, true>(dot, channels, scales, expertIds, txQ, txS, index, ends[expert - 1],
@@ -2787,8 +2786,8 @@ __aicore__ inline void QuantizeTail(__gm__ int64_t* ends, __gm__ int32_t* dot, _
 #endif
 }
 
-// Peer owners publish through E21 before waiting on the two writer groups.
-// Their next write covers both E22 and E23 in packed order.
+// 同行所有者通过 E21 发布，然后等待两个撰写者组。
+// 他们的下一篇报道将按顺序介绍 E22 和 E23。
 // 按专家交错推进 GET、SwiGLU、回传量化和发送。
 // 通信核在对应 FC1 消费前放行输入，按前缀和尾部两次通知规约。
 __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t* base, __gm__ int8_t* x,
@@ -2811,9 +2810,9 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
     asc_store_dev(act.record + 2, static_cast<int64_t>(streamExperts));
     asc_store_dev(act.record + 191, static_cast<int64_t>(12));
 #endif
-    // Group 1 is already in flight. Release groups 1 and 2 at steps
-    // 2 and 6 before groups 3 and 4 reuse their respective QPs at 4 and 8.
-    // Older runtimes can only submit the next group after the QP0 Quiet.
+    // 第 1 组已在运行中。在第 2 步和第 6 步释放组 1 和组
+    // 2，然后再让组 3 和组 4 在第 4 步和第 8 步重复使用各自的
+    // QP。较旧的 runtime 只能在 QP0 Quiet 完成后提交下一组。
     if (worker < peerOwners) asc_sync_inter_arrive(PIPE_MTE3, tailReady);
     int nextRead = 1;
     int nextSubmit = 2;
@@ -2831,8 +2830,8 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
             if (!w.splitReads && worker < 15 && nextRead < readGroups)
                 PrefetchGroup(base, w, peer, x, nextRead, worker, true LIQUID_TRACE_ARG);
         }
-        // Once activations are assigned to the other 12 lanes, a peer
-        // owner can publish its empty arrival ahead of return processing.
+        // 将激活分配给其他12条线路后，对等方负责人可以在返程处理之前发布其空车抵达。
+        //
         const int upcoming = step + 3;
         if (worker < peerOwners && upcoming >= streamLead && upcoming < streamExperts)
             asc_sync_inter_arrive(PIPE_MTE3, rowFlag + upcoming % rowDepth);
@@ -2848,8 +2847,8 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
 #ifdef DEEPEP_LIQUID_TRACE
             ret.mark(mark + 1);
 #endif
-            // Coalesce contiguous code rows to limit public PUT completions.
-            // Always flush before releasing the prefix or the final epoch.
+            // 合并连续的代码行，以限制公共 PUT 完成。在释放前缀或最终纪元之前，
+            // 始终要进行刷新。
             const bool flush = e % 4 == 0 || e + 1 == notifyEnd || e >= streamExperts - 3;
             if (final) {
                 asc_sync_inter_wait(PIPE_S, tailReady);
@@ -2890,8 +2889,8 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
 #ifdef DEEPEP_LIQUID_TRACE
             if (step < streamLead || worker >= 16) act.mark(mark);
 #endif
-            // The 15 remote owners plus the local return owner can advance
-            // their QPs as soon as the matching FC2 expert has finished.
+            // 15位远程负责人加上本地返程负责人可以在匹配
+            // 的FC2专家完成工作后立即推进他们的QP。
             const int firstWorker = step < streamLead ? 0 : 16;
             if (worker >= firstWorker) {
 #ifdef DEEPEP_LIQUID_TRACE
@@ -2939,19 +2938,19 @@ __schedmode__(1) __global__ __aicore__
     const int k = w.width;
     const int worker = get_block_idx();
     const int workers = get_block_num();
-    // In merged mode RoutePack already placed the local prefix and published
-    // peer headers. AIV0 primes the first W4A8 weight tiles while AIV1
-    // builds/consumes dispatch ranges and advances GET. Cube starts after its
-    // first activation and weight tiles cross their producer events.
-    // In the merged path the preceding RoutePack kernel has published the
-    // complete INT8 stripe and the source headers. Overlap dispatch and the
-    // first five L1 weight tiles in parallel on the two vector subblocks.
+    // 在合并模式下，RoutePack已经放置了本地前缀并发布了对等端标头。
+    // AIV0 预置第一个 W4A8 权重块，而 AIV1
+    // 则构建/消耗调度范围并推进 GET。Cube在其第一次激活后启动，
+    // 权重块跨越其生产者事件。在合并路径中，前面的
+    // RoutePack 内核已发布完整的 INT8
+    // 条带和源标头。在两个向量子块上并行重叠分派和前五个
+    // L1 权重块。
     const bool fusedDispatch = w.merged;
     constexpr int prefixDone = 14;
 #ifdef __DAV_C310_VEC__
     const bool projectionLane = get_subblockid() == 0;
     if (fusedDispatch && projectionLane) {
-        // Post the unused subblock's tickets before touching the L1 ring.
+        // 在触碰L1环之前，先张贴未使用的子区块的门票。
         asc_sync_inter_arrive(PIPE_MTE3, prefixDone);
         asc_sync_inter_arrive(PIPE_MTE3, headFlag);
         asc_sync_inter_arrive(PIPE_MTE3, mapDone);
@@ -2959,9 +2958,9 @@ __schedmode__(1) __global__ __aicore__
 #else
     constexpr bool projectionLane = true;
 #endif
-    // A trimmed E0..2 stripe sets the first input boundary at most
-    // to the E0 end. With E1/E2 nonempty it cannot be a single-expert
-    // stream. Empty experts also force the multi-tile schedule.
+    // 修剪后的 E0..2 条带最多将第一个输入边界设置为
+    // E0 端。如果 E1/E2 非空，则不能是单专家流。
+    // 空专家也会强制执行多区块调度。
     constexpr int upColumns = 2560 / tile;
     static_assert(launchExperts * upColumns >= 28);
     const int localColumn = (worker + rotation) % 28;
@@ -2971,9 +2970,9 @@ __schedmode__(1) __global__ __aicore__
     const int localStripe = fusedDispatch ? prefix[localBase + launchExperts - 1] - localFirst : 0;
     const bool localWork = localStripe > minHeadRows && localStripe > w.slots / headLoadDivisor;
     const bool prime = fusedDispatch && !localWork;
-    // A tiny local E0 cannot fill the first 10 Cube columns. Give them
-    // to the busiest later local expert. Preserve the original E0 order
-    // for the ordinary FC1 loop and record the replacement in the map.
+    // 很小的本地 E0 无法填满前 10 列 Cube。
+    // 将它们分配给稍后最忙碌的本地专家。保留普通 FC1
+    // 循环的原始 E0 顺序，并在映射中记录替换。
     int extraExpert = -1;
     if (localWork && experts == 24 && prefix[localBase] - localFirst <= 4) {
         int prior = prefix[localBase + launchExperts - 1];
@@ -2997,8 +2996,8 @@ __schedmode__(1) __global__ __aicore__
         if (localWork) {
             const int count = prefix[localBase] - localFirst;
             if (extraExpert < 0) localHead = count < firstRowsPerSource ? count : firstRowsPerSource;
-            // The first two experts own ten columns each. E2 keeps its
-            // last two columns for the regular FC1 loop.
+            // 前两位专家各拥有十列。E2 保留其最后两列，
+            // 用于常规 FC1 循环。
             const int id = localBase + localExpert;
             const int start = localExpert ? prefix[id - 1] : localFirst;
             const int rows = prefix[id] - start;
@@ -3048,8 +3047,8 @@ __schedmode__(1) __global__ __aicore__
             AscendC::InitSocState();
             if (worker < 15) {
                 const int peer = MegaMoeUrma::PeerForOwner(w.rank, worker);
-                // Pack has submitted the header and the head. Cover the
-                // remaining network wait with the first AIV0 weight loads.
+                // Pack 已提交标头和头部。用第一个 AIV0
+                // 权重加载来覆盖剩余的网络等待时间。
 #ifdef DEEPEP_LIQUID_TRACE
                 auto* markers =
                     trace + (static_cast<int>(TraceStage::Map) * TraceSpan::lanes + vector) * TraceSpan::words;
@@ -3063,8 +3062,8 @@ __schedmode__(1) __global__ __aicore__
             AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(6);
             AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(6);
             asc_sync_inter_arrive(PIPE_MTE3, prefixDone);
-            // Keep all later operations on this peer's AIV1. Hot stripes
-            // already sent the suffix from Pack; only short stripes need it.
+            // 保留此对等方 AIV1 上的所有后续操作。热条带已从数据包发送后缀；
+            // 只有短条带需要它。
             if (worker < 15) {
 #ifdef DEEPEP_LIQUID_TRACE
                 auto* submit =
@@ -3128,8 +3127,8 @@ __schedmode__(1) __global__ __aicore__
 #ifdef DEEPEP_LIQUID_TRACE
             asc_store_dev(timer.record + 6, static_cast<int64_t>(prime ? primedHalves : 0));
 #endif
-            // Only the paired Cube gates the schedule choice on AIV0.
-            // Retire both empty tickets after Cube observed Map ready.
+            // 只有配对的Cube才能控制AIV0上的计划选择。
+            // 在Cube观察到地图就绪后，停用两个空票证。
             LIQUID_TRACE_MARK(23);
             asc_sync_intra_wait(PIPE_S, mapDone);
             asc_sync_inter_wait(PIPE_MTE3, prefixDone);
@@ -3145,9 +3144,9 @@ __schedmode__(1) __global__ __aicore__
             PublishInput(headFlag);
         }
 #else
-        // Local E1/E2 already acquired Map before their FIX.
+        // 当地 E1/E2 在 FIX 之前已经获得了地图。
         if (!localRows || !localExpert) asc_sync_intra_wait(PIPE_S, PeerFlag(1, mapDone));
-        // ID 15 is reused by the FC2 tail after the prologue is consumed.
+        // 前导阶段完成后，ID 15 由 FC2 尾部重新使用。
         asc_sync_intra_arrive(PIPE_S, PeerFlag(0, mapDone));
 #endif
     }
@@ -3156,8 +3155,8 @@ __schedmode__(1) __global__ __aicore__
     const bool stream = ExpertStream(ends, experts, w.merged);
     const int tailFrontier = !stream ? TailFrontier(ends, experts, cuts[parts - 1].row, w.merged) : 0;
 #ifdef __DAV_C310_CUBE__
-    // The fallback discards the speculative column and returns its
-    // five L1 credits. The weight producer also reclaims the UB inputs.
+    // 回退操作会丢弃推测列并返回其五个 L1 信用。
+    // 权重生产者还会回收 UB 输入。
     if (prime && !stream) {
         for (uint32_t slot = 0; slot < primedHalves / 2; ++slot) {
             asc_sync_intra_wait(PIPE_MTE1, PeerFlag(0, slot));
@@ -3174,23 +3173,23 @@ __schedmode__(1) __global__ __aicore__
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(bank);
         }
     }
-    // Send the first complete experts of the second wave before quantizing
-    // its remaining rows. Empty experts still advance the same event.
+    // 在量化第二波的剩余行之前，先发送第一批完整的专家。
+    // 空专家仍然推进相同的事件。
     constexpr int earlyEnd = 12;
-    constexpr int packetFlag = sendFlag + parts;  // One additional AIV inter-core event.
+    constexpr int packetFlag = sendFlag + parts;  // 额外使用一个 AIV 核间事件。
     const bool split = w.merged && cuts[1].row == ends[7] && cuts[2].row == ends[13];
     const int splitRow = split ? static_cast<int>(ends[earlyEnd - 1]) : cuts[1].row;
-    // A long tail of tiny experts keeps AIV0 busy expanding weights.
-    // Share the third return only when the remaining FC2 work is small.
+    // 一大群小专家让 AIV0 忙于扩展权重。仅当剩余的
+    // FC2 工作量较少时，才共享第三次返回。
     const int tailExperts = experts - cuts[sharedWave + 1].expert;
     const int returnRows = cuts[sharedWave + 1].row - cuts[sharedWave].row;
-    // Avoid a third-wave AIV0 handoff if the fourth wave already
-    // publishes its own early return.
+    // 如果第四波已经发布了自己的提前返程，
+    // 则避免第三波的 AIV0 交接。
     const bool shareReturn = experts == 24 && !tailFrontier && returnRows >= 640 && tailExperts <= experts / 3;
     if (get_subblockid() == 1) {
-        // The wire splits by expert, the compute waves by actual row count.
-        // A hot expert can cover both early waves. Wait for each wire
-        // signal only when the next gather needs rows beyond its prefix.
+        // 按专家拆分线，按实际行数计算波。一个热门专家可以覆盖前两个波次。
+        // 仅当下一个采集需要超出其前缀的行时，
+        // 才等待每个线信号。
         const int headRows = ends[experts] & ~singleExpertStreamDisabled;
         const int middleRows = ends[MiddleExperts(experts) - 1];
         const int secondRows = ends[SecondExperts(experts) - 1];
@@ -3205,24 +3204,24 @@ __schedmode__(1) __global__ __aicore__
             PublishInput(headFlag);
         }
         const int owner = worker < 15 ? MegaMoeUrma::PeerForOwner(w.rank, worker) : w.rank;
-        // Large case3 cross-rank edges consume the bounded pushed prefix
-        // first, then submit GETs only for ranges required by upcoming FC1
-        // waves.
+        // 大批量 case3 的跨卡链路先消费已推送的前缀，
+        // 然后仅为即将到来的FC1波次所需的范围提交GET。
+        //
         const bool queueReads = w.merged && DirectPull(w.rank, owner, w.slots, w.local);
         const bool demandReads = queueReads && !stream;
         const int pushedRows = queueReads ? ends[hotPush - 1] : 0;
-        // An untrimmed head may already include E2. Anchor the first
-        // source-ready check at the first possible GET, even on empty peers.
+        // 未修整的头部可能已经包含 E2。将第一次源就绪检查锚定在第一次可能的
+        // GET 上，即使在空对等体上也是如此。
         const int frontier = begin > pushedRows ? begin : pushedRows;
         const int totalRows = ends[experts - 1];
-        // When the first push covers a wave but most remaining rows
-        // belong to later read groups, retain the one-wave lookahead.
+        // 当第一次推送覆盖一个波次，但大多数剩余行属于稍后的读取组时，
+        // 保留一个波次的前瞻。
         const bool lateHeavy = pushedRows * 100 >= totalRows * 25 && ends[readCuts[3] - 1] * 100 < totalRows * 60;
         const bool earlyHot = ends[0] * 4 >= totalRows;
         const bool exact = demandReads && !lateHeavy && !earlyHot;
 #ifdef DEEPEP_LIQUID_TRACE
-        // Words 82..89 hold GET submissions. Four-wave reads also need
-        // their actual row interval and the wait for each completion target.
+        // 第 82-89 个字包含 GET 提交。四波读
+        // 取还需要其实际行间隔以及对每个完成目标的等待。
         auto* readMarks =
             trace + (static_cast<int>(TraceStage::Map) * TraceSpan::lanes + 2 * worker + 1) * TraceSpan::words;
         if (queueReads) {
@@ -3248,7 +3247,7 @@ __schedmode__(1) __global__ __aicore__
             for (; submittedGroup < required;)
                 PrefetchGroup(base, w, owner, x, ++submittedGroup, worker, false LIQUID_TRACE_ARG);
         };
-        // A single AIV1 owns the second push and every GET on its QP.
+        // 单个AIV1拥有第二个推送及其QP上的每个GET。
         if (demandReads && !exact) {
             submitUntil(earlyHot ? 2 : 1);
         } else if (queueReads && stream) {
@@ -3265,7 +3264,7 @@ __schedmode__(1) __global__ __aicore__
             auto* marks = trace + (static_cast<int>(TraceStage::Gather) * TraceSpan::lanes + worker) * TraceSpan::words;
             asc_store_dev(marks + 4, asc_get_system_cycle());
 #endif
-            // Trace segment 3 stays clear of the GET queue timestamps.
+            // 跟踪段 3 不会影响 GET 队列时间戳。
             GatherRuns(q, s, localQ, localS, reinterpret_cast<__gm__ uint32_t*>(x), rowScales, prefix, index, w, begin,
                        ends[pushedExperts - 1], worker, workers, base, middleSignal, 3 LIQUID_TRACE_ARG);
             PublishInput(gatherFlag);
@@ -3284,9 +3283,9 @@ __schedmode__(1) __global__ __aicore__
             asc_store_dev(record + 3, asc_get_system_cycle());
 #endif
         }
-        // With a long E0, cover two GET groups with the first gather and
-        // submit the rest after publishing the first wave. Quiet also
-        // retires any later groups that have already been submitted.
+        // 如果 E0 较长，则用第一次收集覆盖两个 GET
+        // 组，并在发布第一波后提交其余部分。Quiet
+        // 还会停用任何已提交的后续组。
         for (int cut = 0; !stream && cut < 3; ++cut) {
             const int end = cut == 2 ? cuts[parts].row : cuts[cut + 1].row;
             const int required = demandReads && !exact ? requiredFor(end) : 0;
@@ -3357,7 +3356,7 @@ __schedmode__(1) __global__ __aicore__
         }
         ReturnPeer sender;
         if (worker < 15) {
-            // Retire empty edges too, before return can release the peer.
+            // Return 前也要处理空链路，之后才能释放对端资源。
 #ifdef DEEPEP_LIQUID_TRACE
             auto* dispatch =
                 trace + (static_cast<int>(TraceStage::Dispatch) * TraceSpan::lanes + worker) * TraceSpan::words;
@@ -3367,8 +3366,8 @@ __schedmode__(1) __global__ __aicore__
 #ifdef DEEPEP_LIQUID_TRACE
             asc_store_dev(dispatch + 8, asc_get_system_cycle());
 #endif
-            // The merged path retains the source buffers through the final
-            // Return Quiet. The stream consumes queued GETs by completion group.
+            // 合并路径通过最终的 Return Quiet
+            // 保留源缓冲区。流按完成组消耗排队的 GET。
             if (!w.merged) DrainDispatch(w, worker LIQUID_TRACE_ARG);
             sender.Init(base, w, worker);
         }
@@ -3377,8 +3376,8 @@ __schedmode__(1) __global__ __aicore__
                            txS, index, downChannels LIQUID_TRACE_ARG);
             return;
         }
-        // Finish SwiGLU for wave 2 before posting the first return.
-        // Cube can issue FC2 for wave 0 as soon as FC1 wave 2 finishes.
+        // 在发布第一批退货之前，先完成第 2 波的 SwiGLU。
+        // FC1第2波完成后，Cube即可为第0波发布FC2。
         for (int wave = 0; wave <= parts; ++wave) {
             if (wave < parts) {
                 LIQUID_TRACE_SCOPE(TraceStage::ActivationQuant, worker);
@@ -3388,8 +3387,8 @@ __schedmode__(1) __global__ __aicore__
                 int beginRow = cuts[wave].row;
                 int endRow = cuts[wave + 1].row;
                 int lane = worker, lanes = workers;
-                // Fifteen lanes just submitted the first return. Give them
-                // a shorter final activation stripe to offset that delay.
+                // 15 条车道刚刚提交了第一份退货。为他们提供一条更短的最终激活条带，
+                // 以弥补这一延迟。
                 if (wave == 3 && w.merged) {
                     const int boundary = beginRow + (endRow - beginRow) * 43 / 100;
                     if (worker < 15) {
@@ -3402,8 +3401,8 @@ __schedmode__(1) __global__ __aicore__
                     }
                 }
                 if (w.merged && endRow <= ends[0] && endRow > beginRow) {
-                    // WaitProjection has already acquired this wave's FIX.
-                    // The entire slice can reuse E0's channel vector.
+                    // WaitProjection已经获得了此波的FIX。
+                    // 整个切片可以重复使用 E0 的通道向量。
                     WaitFlag<HardEvent::MTE2_S>(7);
                     const int chunk = lanes * (streamMaxRows / 12);
                     for (int first = beginRow; first < endRow; first += chunk) {
@@ -3423,9 +3422,9 @@ __schedmode__(1) __global__ __aicore__
             }
             if (wave < 2) continue;
             const int previous = wave - 2;
-            // Consume FC2 wave ``previous`` after a two-wave lead. That lead
-            // lets FC2 finish while earlier output waves are already being
-            // quantized and published by their owning AIVs.
+            // 在两波提前后消耗上一波FC2。这种提前量使FC2能够完成，
+            // 而较早的输出波段则已由其所属的AIV进行量化并发布。
+            //
             LIQUID_TRACE_SCOPE(TraceStage::ReturnQuant, blocks + worker);
             LIQUID_TRACE_MARK(3 + 3 * previous);
             WaitProjection<true>(downFlag + previous);
@@ -3506,17 +3505,17 @@ __schedmode__(1) __global__ __aicore__
         }
         return;
     }
-    // Only a shared third return needs this AIV0 to publish rows.
-    // Post the empty contributions now and consume the events after
-    // feeding weights. This keeps weight production off the wait path.
+    // 只有共享的第三个返回需要此AIV0才能发布行。
+    // 立即过账空贡献，并在输入权重后消耗事件。
+    // 这使权重生成不会处于等待路径。
     if (tailFrontier) asc_sync_inter_arrive(PIPE_MTE3, sendFlag + parts - 1);
     if (!stream && split) asc_sync_inter_arrive(PIPE_MTE3, packetFlag);
     const int emptyEnd = stream ? gatherFlag + readGroups : sendFlag + (shareReturn ? sharedWave : parts - 1);
     for (int flag = fusedDispatch ? headFlag + 1 : headFlag; flag < emptyEnd; ++flag)
         asc_sync_inter_arrive(PIPE_MTE3, flag);
 #endif
-    // Give activation two waves of FC1 work to hide behind. AIV0 follows
-    // the same order as Cube without waiting on activation or gather.
+    // 为激活提供两波FC1工作，以便隐藏在后面。AIV0遵循与Cube相同的顺序，
+    // 无需等待激活或集结。
     Projection up{x,
                   packed,
                   params,
@@ -3546,7 +3545,7 @@ __schedmode__(1) __global__ __aicore__
         asc_store_dev(record + 176, asc_get_system_cycle());
 #endif
 #ifdef __DAV_C310_VEC__
-        // Finish reading the last weight banks before reusing UB.
+        // 在重复使用UB之前，请先读完最后的权重组。
         PipeBarrier<PIPE_ALL>();
         QuantizeTail(ends, dot, downChannels, scales, expertIds, txQ, txS, index, w.width LIQUID_TRACE_ARG);
         for (int flag = headFlag; flag < emptyEnd; ++flag) asc_sync_inter_wait(PIPE_MTE3, flag);
@@ -3554,9 +3553,9 @@ __schedmode__(1) __global__ __aicore__
 #endif
         return;
     }
-    // Derive the schedule from this rank's map on both Cube and AIV0.
-    // The contiguous FC2 quotas require one M tile per expert and complete
-    // experts at the 8, 14 and 19 boundaries. Other routes use round robin.
+    // 从 Cube 和 AIV0 上此等级的地图中推导出排期。
+    // 连续的 FC2 配额要求每个专家占用一个 M tile，并在 8、
+    // 14 和 19 边界处完成专家。其他路线使用轮询。
     bool linear = w.merged && !localWork && cuts[1].expert == 8 && cuts[2].expert == 14 && cuts[3].expert == 19 &&
                   cuts[1].row == ends[7] && cuts[2].row == ends[13] && cuts[3].row == ends[18];
     if (linear) {
@@ -3573,15 +3572,15 @@ __schedmode__(1) __global__ __aicore__
     asc_store_dev(schedule + 189, static_cast<int64_t>(linear ? 1 : localWork ? 15 : 0));
 #endif
     if (localWork) {
-        // Offset FC2 by half the lanes and spread consecutive columns.
-        // 15 and 28 are coprime, so each task has exactly one owner.
+        // 将 FC2 偏移半个泳道，并展开连续的列。15 和
+        // 28 是互质数，因此每个任务都正好有一个负责人。
         reduce.task = (worker * 15 + 14) % 28;
     }
     constexpr int lead = 2;
     for (int wave = 0; wave < parts + lead; ++wave) {
         if (wave < parts) {
-            // Skip the precomputed E0 prefix in the first FC1 wave.
-            // Preserve the original row boundaries for activation and FC2.
+            // 跳过第一波FC1中预先计算的E0前缀。
+            // 保留激活和 FC2 的原始行边界。
             Boundary first = cuts[wave];
             if (first.row < localHead) first.row = localHead;
             RunGmm<banks, Pass::Up>(up, ends, dot, experts, first, cuts[wave + 1], wave, sequence LIQUID_TRACE_ARG,
@@ -3600,7 +3599,7 @@ __schedmode__(1) __global__ __aicore__
     CloseRing<banks, true>();
 #ifdef __DAV_C310_VEC__
 #ifdef DEEPEP_LIQUID_TRACE
-    // AIV1 owns words 0..17 and 21..23. AIV0 records the shared batch in 18..20.
+    // AIV1 拥有字 0..17 和 21..23。AIV0 在 18..20 中记录共享批次。
     auto* helper = trace +
                    (static_cast<int>(TraceStage::ReturnQuant) * TraceSpan::lanes + blocks + worker) * TraceSpan::words +
                    18;
@@ -3610,7 +3609,7 @@ __schedmode__(1) __global__ __aicore__
     if (split) asc_sync_inter_wait(PIPE_MTE3, packetFlag);
     WaitProjection(downFlag + sharedWave);
     if (shareReturn) {
-        // Retire outstanding weight stores before reusing UB for quantization.
+        // 在将 UB 用于量化之前，先撤销未处理的权重存储。
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(0);
 #ifdef DEEPEP_LIQUID_TRACE
@@ -3624,8 +3623,8 @@ __schedmode__(1) __global__ __aicore__
         asc_sync_inter_arrive(PIPE_MTE3, sendFlag + sharedWave);
         asc_sync_inter_wait(PIPE_MTE3, sendFlag + sharedWave);
     }
-    // AIV1 can publish the final prefix only after all shared-wave
-    // writers, including this AIV0, have finished their stores.
+    // 只有在包括此AIV0在内的所有共享波写入器都完成存储后，
+    // AIV1才能发布最终前缀。
     if (tailFrontier) asc_sync_inter_wait(PIPE_MTE3, sendFlag + parts - 1);
 #endif
 #endif
@@ -3633,8 +3632,8 @@ __schedmode__(1) __global__ __aicore__
 }  // namespace liquid256::gmm
 
 // 按输入规模选择短批或分组计算内核，并查询当前运行时的 QP 数量以决定能否交替预取。
-// Querying runtime QP capacity lets an older SHMEM runtime safely use the
-// single-queue path even when the JIT kernel was built with split-GET support.
+// 查询运行时 QP 容量可让较旧的 SHMEM 运行时安全地使用
+// 即使 JIT 内核是在支持拆分 GET 的情况下构建的，也会使用单队列路径。
 extern "C" void liquid_gmm_activation(void* stream, int8_t* x, uint8_t* packed, uint8_t* params, int64_t* ends,
                                       int32_t* dot, float* channels, float* rowScales, int32_t* expertIds,
                                       float* smooth, int8_t* codes, float* scales, int32_t* completion, uint8_t* base,
@@ -3657,17 +3656,17 @@ extern "C" void liquid_gmm_activation(void* stream, int8_t* x, uint8_t* packed, 
     }
     liquid256::Wire wire{rank, slots, width, local, capacitySlots, merged};
 #if !defined(__NPU_DEVICE__)
-    // The host runtime may be an older wheel with only QP0. Never index
-    // extra QPs based solely on the version of the JIT kernel.
+    // 主机运行时可能是一个仅包含 QP0 的旧版 wheel。
+    // 切勿仅根据 JIT 内核的版本来索引额外的 QP。
     uint32_t qpCount = 0;
     if (merged) {
-        // The JIT library can be loaded before SHMEM is initialized.
+        // JIT 库可以在 SHMEM 初始化之前加载。
         static const auto query =
             reinterpret_cast<decltype(&aclshmemx_get_qp_num)>(dlsym(RTLD_DEFAULT, "aclshmemx_get_qp_num"));
         wire.splitReads = query && query(ACLSHMEM_DATA_OP_UDMA, &qpCount) == 0 && qpCount >= 3;
     }
 #endif
-    // A third input bank keeps two K tiles prefetched during head gather.
+    // 第三个输入库在道集期间预取两个K块。
     if (local == 40 || slots >= 256 * 8) {
         liquid256::gmm::LiquidGmmActivation<3><<<28, nullptr, stream>>>(
             x, packed, params, ends, dot, channels, rowScales, expertIds, smooth, codes, scales, base, prefix, localQ,

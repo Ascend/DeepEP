@@ -5,9 +5,9 @@
 #include <simt_api/device_functions.h>
 #include "liquid_trace.hpp"
 
-// Shared row quantization, LiquidQuant weight decoding, activation epilogues,
-// and deterministic reduction primitives. ``liquid_gmm.hpp`` reuses these
-// layouts and rounding rules inside the fused static pipeline.
+// 共享行量化、LiquidQuant权重解码、激活尾声和确定性规约基元。
+// liquid_gmm.hpp在融合的静态流水线内重用这些布局和舍入规则。
+//
 namespace liquid256 {
 using namespace AscendC;
 
@@ -18,12 +18,12 @@ constexpr int threads = 256;
 constexpr int blocks = 56;
 constexpr int firstReadExpert = 6;
 constexpr int firstRowsPerSource = 84;
-// A dispatch route's low half is the return address, including its source rank.
+// 调度路由的下半部分是返回地址，包括其源排名。
 constexpr int routeBits = 16;
 constexpr int routeMask = (1 << routeBits) - 1;
 
-// One thread expands two K values. Each product plus offset fits a
-// byte by the checkpoint invariant, so the low byte cannot carry into the high.
+// 一个线程展开两个 K 值。每个乘积加上偏移量都适合一个
+// 根据 checkpoint 约束，每个乘积加偏移都落在一个字节内，因此低字节不会向高字节进位。
 // 拆开一个字节中的两个 INT4 值，用分组步长和偏移恢复相邻的两个 INT8 权重。
 __simt_callee__ inline void DecodePair(__gm__ const uint8_t* packed, __gm__ const uint8_t* params,
                                        __gm__ uint16_t* matrix, int j, int groups)
@@ -55,8 +55,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void Decode(__gm__ const uin
                                                                 int experts)
 {
     const int tid = Simt::GetBlockIdx() * threads + Simt::GetThreadIdx<0>();
-    // The group list can change on each graph replay. Empty groups consume no
-    // matrix rows, so their weight spans can be skipped without compacting IDs.
+    // 组列表在每次图重放时都可能发生变化。空组不占用矩阵行，
+    // 因此其权重跨度可以跳过，而无需压缩 ID。
     const int spans = sparse ? experts : 1;
     const int span = pairs / spans;
     for (int e = 0; e < spans; ++e) {
@@ -108,7 +108,7 @@ __simt_callee__ inline float RowScale(float maximum)
 // 将浮点值映射到 INT8，修正接近半整数时倒数乘法带来的舍入偏差。
 __simt_callee__ inline int8_t RowCode(float value, float scale, float reciprocal)
 {
-    // Correct reciprocal lowering before RNE, including exact half-code ties.
+    // 在RNE之前进行正确的倒数舍入，包括精确的半码关系。
     const float ratio = value * reciprocal;
     const float remainder = Simt::Fma(-ratio, scale, value);
     const float code = Simt::Rint(Simt::Fma(remainder, reciprocal, ratio));
@@ -145,8 +145,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void Quant(
 }
 
 #ifdef DEEPEP_LIQUID_STATIC
-// Eight warps jointly quantize a row. Keep the rounded activation in registers
-// until the per-token maximum is known. Every warp runs both barriers.
+// 八个 Warp 共同量化一行。将四舍五入的激活值保留在寄存器中
+// 直到知道每个令牌的最大值。每个 Warp 都运行两个屏障。
 // 让多个 warp 协作量化同一行，在寄存器中保留中间值以复用峰值归约结果。
 template <int stage, int width, bool g64Dispatch = false>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void QuantRow(
@@ -195,8 +195,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void QuantRow(
     }
 }
 
-// Match the host stub's BF16 pointer type so Bisheng resolves the device symbol.
-// QuantRow still takes a read-only input.
+// 与主机存根的 BF16 指针类型匹配，以便 Bisheng 解析设备符号。
+// QuantRow 仍然接受只读输入。
 // 将行任务分给各向量核，调用对应阶段和宽度的量化程序。
 template <int stage, int width, bool g64Dispatch = false>
 __global__ __aicore__ void LiquidQuantRow(__gm__ bfloat16_t* input, __gm__ const int32_t* dot,
@@ -265,8 +265,8 @@ __simd_callee__ inline void Project(RegTensor<float>& result, __ubuf__ int32_t* 
     RoundBF16(result, mask);
 }
 
-// Preserve compensated scale calculation for every row. Only the return
-// projection guarantees BF16-rounded inputs to the encoding step.
+// 保留每行的补偿比例计算。仅返回
+// 投影确保将BF16四舍五入的输入送入编码步骤。
 // 将一行向量按峰值编码为 INT8，同步保存解码所需的比例。
 template <bool bf16 = false, bool projection = false>
 __simd_callee__ inline void Encode(__ubuf__ float* values, __ubuf__ int8_t* codes, __ubuf__ float* scales,
@@ -288,10 +288,10 @@ __simd_callee__ inline void Encode(__ubuf__ float* values, __ubuf__ int8_t* code
     Muls(negative, scale, -1.0f, mask);
     StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(scales, scale, mask);
     if constexpr (bf16) {
-        // With 8-bit significands m and f, a tie requires 254*f = odd*m*2^k.
-        // Unless m == 254, the odd factor has to be 127, i.e. |x| = max/2.
-        // Resolve that case with the same two FMAs as the scalar reference.
-        // The 1e-12 floor has no BF16 input that close to a rounding boundary.
+        // 对于 8 位有效数字 m 和 f，出现平局需要 254*f = odd*m*2^k。
+        // 除非 m == 254，否则奇数因子必须为 127，即 |x|
+        // = max/2。使用与标量参考相同的两个 FMA 来解决该情况。
+        // 1e-12 下限没有接近舍入边界的 BF16 输入。
         RegTensor<float> tie, high, low, adjusted;
         Mul(tie, middle, reciprocal, mask);
         MulAddDst(middle, tie, negative, mask);
@@ -302,9 +302,9 @@ __simd_callee__ inline void Encode(__ubuf__ float* values, __ubuf__ int8_t* code
         Duplicate(mantissa, 0x7fffffU);
         And(fraction, reinterpret_cast<RegTensor<uint32_t>&>(scale), mantissa, mask);
         Compares<uint32_t, CMPMODE::EQ>(exactScale, fraction, 0U, mask);
-        // Recover exact reciprocals for powers of two (multiple ties).
-        // A nonfinite maximum already produces a NaN compensated scale,
-        // for which the original bounds below still apply.
+        // 恢复 2 的幂的精确倒数（多个平局）。
+        // 非有限最大值已经产生 NaN 补偿标度，
+        // 以下原始边界仍适用于该标度。
         RegTensor<float> error = one;
         MulAddDst(error, reciprocal, negative, mask);
         MulAddDst(reciprocal, error, reciprocal, mask);
@@ -324,22 +324,22 @@ __simd_callee__ inline void Encode(__ubuf__ float* values, __ubuf__ int8_t* code
             MulAddDst(v, ratio, negative, mask);
             MulAddDst(ratio, v, reciprocal, mask);
         }
-        // Projection peaks are computed over the same FP32 values being
-        // encoded, with a 1e-12 floor. For finite rows |v / scale| <= 127
-        // up to FP32 rounding and the 2^-21 tie correction above. Both
-        // are far below the half-unit margin to the next integer.
+        // 投影峰值是根据正在编码的相同 FP32 值计算的，下限为
+        // 1e-12。对于有限行，|v / scale| <= 127，
+        // 最多进行 FP32 四舍五入和上述 2^-21 的平局修正。
+        // 两者都远低于到下一个整数的半单位差值。
         if constexpr (!projection) {
             Maxs(ratio, ratio, -127.0f, mask);
             Mins(ratio, ratio, 127.0f, mask);
         }
         Cast<int32_t, float, toInteger>(code, ratio, mask);
-        // Each rounded int32 lane has the wanted signed byte at offset zero.
+        // 每个舍入的 int32 通道在偏移量零处具有所需的带符号字节。
         StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(codes + i * 64, reinterpret_cast<RegTensor<int8_t>&>(code), mask);
     }
 }
 
-// Golden dispatch quantizes x * (127 / peak), not x / (peak / 127).
-// The rounded FP32 inverse matters for exactly half-integral INT8 codes.
+// Golden Dispatch 对 x * (127 / peak) 进行量化，而不是对 x / (peak / 127) 进行量化。
+// 对于正好是半整数的 INT8 代码，四舍五入的 FP32 逆运算很重要。
 // 使用与 golden 一致的乘法顺序量化分发输入，减少临界值的编码差异。
 __simd_callee__ inline void EncodeDispatch(__ubuf__ float* values, __ubuf__ int8_t* codes, __ubuf__ float* scales,
                                            RegTensor<float>& peak, MaskReg& m, uint16_t vectors)
@@ -391,7 +391,7 @@ __simd_vf__ inline void ProjectRow(__ubuf__ int32_t* dots, __ubuf__ float* chann
     for (uint16_t i = 0; i < vectors; ++i) {
         RegTensor<float> v, magnitude;
         if constexpr (stage == Activation) {
-            // W1 stores [gate128, up128] pairs. One vector holds 64 FP32 lanes.
+            // W1 存储 [gate128, up128] 对。一个向量包含 64 个 FP32 通道。
             const uint32_t gate = (i / 2) * 256 + (i % 2) * 64;
             RegTensor<float> up, z, denom, numerator, sigmoid, multiplier;
             MaskReg positive;
@@ -433,11 +433,11 @@ __aicore__ inline void LoadDots(TQue<QuePosition::VECIN, 4>& inputs, const Globa
 }
 
 #ifdef __DAV_C310_VEC__
-// Each bank keeps its own channel vector. Input DMA can reuse the dot
-// storage once the vector pipe finishes, even if the output DMA is busy.
-// ``ahead`` means a later MTE2 producer already owns the next slice. The
-// four-bank ring separates input lifetime from output-write lifetime, so a
-// slow return store does not force all dot-row loads to wait behind it.
+// 每个存储体都保留自己的通道向量。输入 DMA 可以重复使用点积
+// 一旦矢量管道完成，即使输出 DMA 处于忙碌状态，也会将数据写入存储。
+// “提前”是指后面的MTE2生产者已经拥有下一个切片。
+// 四组环将输入寿命与输出写入寿命分开，因此
+// 慢速返回存储不会强制所有点行加载在其后等待。
 // 轮换 UB 缓冲区，让 FC2 点积搬入、逐行量化和按回传地址写出相互重叠。
 template <bool ahead = false, bool oneExpert = false>
 __aicore__ inline void ReturnRowsPipelined(__gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
@@ -475,13 +475,13 @@ __aicore__ inline void ReturnRowsPipelined(__gm__ int32_t* dot, __gm__ float* ch
         SetFlag<HardEvent::MTE3_V>(bank);
         SetFlag<HardEvent::V_MTE2>(bank);
     }
-    // Allow the ring's DMA requests to queue behind FIX before blocking scalar work.
-    // Prime the ring, then consume each row before refilling the same bank.
+    // 允许环的 DMA 请求在阻塞标量工作之前排在 FIX 后面。
+    // 预充环形缓冲区，然后在重新填充同一组之前消耗每一行。
     for (int row = first; row < limit + banks; ++row) {
         const int bank = (row - first) % banks;
         LocalTensor<int32_t> dots(TPosition::VECCALC, bank * bankBytes, width);
-        // All rows in a single peer/expert slice use the same scale vector.
-        // Load it with the first bank and keep it immutable until all stores drain.
+        // 单个同行/专家切片中的所有行都使用相同的缩放向量。使用第一个存储区加载它，
+        // 并保持不变，直到所有存储区都清空。
         const int scaleBank = oneExpert ? 0 : bank;
         LocalTensor<float> factors(TPosition::VECCALC, scaleBank * bankBytes + vectorBytes, width);
         if (row >= first + banks) {
@@ -541,9 +541,9 @@ __aicore__ inline void ReturnRowsPipelined(__gm__ int32_t* dot, __gm__ float* ch
     }
 }
 
-// Each expert is split across at least 12 lanes on the streamed path.
-// Prefetch the next channel vector on the same MTE2 pipe as this
-// expert's dot rows. The first MTE2_V of its successor covers both.
+// 每位专家在流式路径上至少分布在 12 条车道上。
+// 在与此相同的 MTE2 管道上预取下一个通道向量
+// 专家的点行。其后继版本的第一个 MTE2_V 涵盖两者。
 // 处理当前核负责的专家行段，恢复 gate 和 up 后执行 SwiGLU 并量化成 FC2 输入。
 __aicore__ inline void ActivateStripe(__gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
                                       __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales, int begin,
@@ -643,7 +643,7 @@ __aicore__ inline void ActivateStripe(__gm__ int32_t* dot, __gm__ float* channel
     WaitFlag<HardEvent::MTE3_MTE2>(6);
 }
 
-// Split expert-major rows into contiguous stripes to reuse channel multipliers.
+// 将专家-主行拆分为连续条带，以重复使用通道乘数。
 // 按专家连续行分配投影后处理任务，在相邻行之间复用通道比例。
 template <int stage, bool ahead = false, bool official = false>
 __aicore__ inline void ProjectRows(__gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
@@ -795,7 +795,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void Reduce(__gm__ const int
                                                                 __gm__ const float* weights, __gm__ bfloat16_t* output,
                                                                 int rows, int width)
 {
-    // Stripe short batches across columns while preserving the TopK sum order.
+    // 跨列条带化小批量，同时保留 TopK 求和顺序。
     for (int index = Simt::GetBlockIdx() * threads + Simt::GetThreadIdx<0>(); index < rows * width;
          index += blocks * threads) {
         const int row = index / width;

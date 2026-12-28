@@ -20,6 +20,47 @@ PR #74 在 DeepEP MegaMoE 实验目录下增加 EP16 的 INT8 激活、INT4 权�
 
 ## 从 Python 入口走到设备端
 
+### Python 文件的实际调用关系
+
+下面这条链是静态 URMA 整数路径的真实调用顺序。用户代码通常只显式调用第 1 步和第 3 步，后面的函数由前一层继续调用。
+
+```text
+调用方
+  ├─ int4_weights.prepare_int8_int4_weights()
+  ├─ int4.SymmBuffer(...)
+  ├─ SymmBuffer.prepare(bs)
+  └─ int4_runtime.int8_int4_mega_moe(...)
+       └─ int4_urma.forward(...)
+            └─ UrmaPlan.run(...)
+                 ├─ liquid_route_pack_int8(...)
+                 ├─ liquid_gmm_activation(...)
+                 └─ liquid_combine_return(...)
+```
+
+1. **准备权重**
+   调用方先调用 [`prepare_int8_int4_weights()`](../python/deep_ep_experimental/megamoe/int4_weights.py#L252)。它内部对 W1/W2 分别调用 [`_pack()`](../python/deep_ep_experimental/megamoe/int4_weights.py#L179)，检查 packed INT4、scale、step、offset 和 smooth，并返回 `Int4Weights`。这一步只在前向计时区外执行，因为它会做一次性的布局转换，前向阶段只读取已经排好的 tile。
+
+2. **创建整数运行环境**
+   调用方创建 [`SymmBuffer`](../python/deep_ep_experimental/megamoe/int4.py#L21)。[`SymmBuffer.__init__()`](../python/deep_ep_experimental/megamoe/int4.py#L26) 分配 INT8 输入、token scale、TopK ID、TopK 权重和通信工作区，然后创建 [`_MegaRuntime`](../python/deep_ep_experimental/megamoe/_runtime.py#L9)。`_MegaRuntime` 再根据 `backend="urma_int4"` 使用 `deep_ep/_runtime.py` 的 profile 检查 EP16、容量和 peer access，并由 `megamoe_session.cpp` 创建专用 URMA session。这里必须提前完成，因为通信区和 QP 不能在每次 token 前向时动态创建。
+
+3. **按 BS 创建或复用执行计划**
+   调用 [`SymmBuffer.prepare(bs)`](../python/deep_ep_experimental/megamoe/int4.py#L101)。它检查所有 rank 的 BS 是否一致，并创建 [`UrmaPlan`](../python/deep_ep_experimental/megamoe/int4_urma.py#L94)。`UrmaPlan` 保存槽位数、通信区偏移、专家布局和 kernel 选择结果。相同 BS 再次执行时直接复用 plan，避免重复计算地址和重新分配 tensor。
+
+4. **进入公共前向函数**
+   业务代码调用 [`int8_int4_mega_moe()`](../python/deep_ep_experimental/megamoe/int4_runtime.py#L276)。它首先确认传入的是整数 `SymmBuffer`，然后根据 session backend 转到 [`int4_urma.forward()`](../python/deep_ep_experimental/megamoe/int4_urma.py#L476)。如果使用 eager/HCCL 调试模式，则走 `int4_runtime.py` 中的 tensor 实现，不会进入静态 URMA kernel。
+
+5. **前向预检和计划提交**
+   [`int4_urma.forward()`](../python/deep_ep_experimental/megamoe/int4_urma.py#L476) 调用 [`preflight()`](../python/deep_ep_experimental/megamoe/int4_runtime.py#L177)，检查 BF16 或 INT8 激活、路由 ID、TopK 权重、输出和权重 metadata。预检通过后调用 [`UrmaPlan.run()`](../python/deep_ep_experimental/megamoe/int4_urma.py#L184)。这一步把错误挡在通信启动之前，避免不同 rank 进入不同分支。
+
+6. **由 `UrmaPlan.run()` 调用设备入口**
+   `UrmaPlan.run()` 先根据输入模式选择 `liquid_route_pack()` 或 [`liquid_route_pack_int8()`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp#L1209)。然后提交 [`liquid_gmm_activation()`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp#L3638)，由设备侧完成 Map/GET、FC1、SwiGLU 和 FC2。大批量融合路径最后调用 [`liquid_combine_return()`](../csrc/kernels/mega_moe_urma/int8_int4/exchange.hpp#L2386)，将 return 和 combine 合并提交。短 BS 若命中阈值，则改调用 [`UrmaPlan._short_packets()`](../python/deep_ep_experimental/megamoe/int4_urma.py#L128)，进入 `short_packets.hpp` 的短包 kernel。
+
+7. **`int4_native.py` 在哪里参与**
+   [`int4_native.py`](../python/deep_ep_experimental/megamoe/int4_native.py) 不负责决定业务流程，也不直接处理 token。`UrmaKernels` 在创建时调用它编译或加载 AscendC 动态库，并保存 `liquid_route_pack_int8`、`liquid_gmm_activation` 和 `liquid_combine_return` 的函数指针。`UrmaPlan.run()` 通过 `kernels.lib` 调用这些指针，因此 Python 只负责准备参数和提交 stream，真正的循环、通信、Cube/AIV 协作都在 `exchange.hpp`、`liquid_gmm.hpp` 和 `liquid.hpp` 中执行。
+
+8. **`int4_compute.py` 和 `int4_reference.py` 不在生产调用链上**
+   [`int4_compute.py`](../python/deep_ep_experimental/megamoe/int4_compute.py) 是 eager 调试和 bring-up 路径，只有非 URMA 调度时才使用。 [`int4_reference.py`](../python/deep_ep_experimental/megamoe/int4_reference.py) 是独立 CPU golden，由测试代码直接调用，不会被生产前向自动调用。把它们独立出来，是为了让设备实现和参考实现不会共享同一套解码错误。
+
 ### 1. 已量化权重在前向计时区外打包
 
 **源码文件** [`int4_weights.py`](../python/deep_ep_experimental/megamoe/int4_weights.py)。入口是 [`prepare_int8_int4_weights()`](../python/deep_ep_experimental/megamoe/int4_weights.py#L252)，布局转换在 [`_pack()`](../python/deep_ep_experimental/megamoe/int4_weights.py#L179)。

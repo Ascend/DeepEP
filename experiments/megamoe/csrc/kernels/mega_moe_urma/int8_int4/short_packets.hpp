@@ -1,12 +1,12 @@
 #pragma once
 
-// Short EP16 G64: distribute INT8 inputs, IDs and weights, perform both
-// projections, reduce in local expert order, send one weighted INT8 packet
-// per source token and destination rank, then fold peers in rank order.
+// 短EP16 G64：分发INT8输入、ID和权重，
+// 执行两种投影，按本地专家顺序进行降维，
+// 每个源令牌和目标排名发送一个加权INT8数据包，
+// 然后按排名顺序折叠对等体。  只有当路由槽位计数与独立短数据包容量相匹配时，
+// 才会选择此路径。它避免了
+// 为少量token行设置大批量映射/GET协议。
 //
-// This path is selected only when the routed-slot count fits the standalone
-// short-packet capacity. It avoids setting up the large-batch map/GET
-// protocol for a small number of token rows.
 #include <type_traits>
 #include "liquid.hpp"
 #include "liquid_gmm.hpp"
@@ -22,8 +22,8 @@ extern "C" void liquid_short_input_quant(void* stream, bfloat16_t* x, float* smo
 }
 
 #ifdef __DAV_C310_VEC__
-// Keep SIMT indices, counters and hit lists within the first 8 KiB of UB.
-// Valid expert IDs (0..383) and the mask (-1) fit in a signed halfword.
+// 将 SIMT 索引、计数器和命中列表保留在 UB 的前 8 KiB 内。有效的专家
+// ID (0..383) 和掩码 (-1) 适合有符号半字。
 template <int bs>
 using MapId = std::conditional_t<(bs > 10), int16_t, int32_t>;
 
@@ -69,7 +69,7 @@ __simt_callee__ inline void SlotMap(__ubuf__ MapId<bs>* ids, __gm__ uint8_t* inb
         }
         int token = (item % slots) / 8;
         auto* packet = inbox + (item / slots) * stride;
-        // Eight bits record all slots of this source token that reach this rank.
+        // 八位记录此源代币中达到此等级的所有槽位。
         uint32_t peers = 0;
         if constexpr (bs > 1) {
             const int id = ids[(item & ~7) + (lane & 7)];
@@ -101,7 +101,7 @@ __simt_callee__ inline void ExpertMap(__ubuf__ MapId<bs>* ids, __gm__ uint8_t* i
     const int e = block % 24, key = rank * 24 + e;
     auto* partial = reinterpret_cast<__ubuf__ int32_t*>(ids + total);
     auto* hits = reinterpret_cast<__ubuf__ uint16_t*>(partial + 16);
-    // ExpertMap runs only for ranks with at most slots * 5 / 4 hits.
+    // ExpertMap 仅适用于最多有槽位数 * 5 / 4 次命中的等级。
     static_assert(total * sizeof(MapId<bs>) + 64 + slots * 5 / 4 * sizeof(uint16_t) <= 8192);
     uint32_t masks[chunks];
     int lower = 0, count = 0;
@@ -136,7 +136,7 @@ __simt_callee__ inline void ExpertMap(__ubuf__ MapId<bs>* ids, __gm__ uint8_t* i
     for (int h = warp + 8 * (block / 24); h < sum; h += 16) {
         const int item = hits[h], token = (item % slots) / 8;
         auto* packet = inbox + (item / slots) * stride;
-        // Eight bits record all slots of this source token that reach this rank.
+        // 八位记录此源代币达到此等级的所有槽位。
         uint32_t peers = 0;
         if constexpr (bs > 1) {
             const int id = ids[(item & ~7) + (lane & 7)];
@@ -166,8 +166,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void TokenMap(__ubuf__ MapId
                                                                   int physical)
 {
     const int block = physical, tid = Simt::GetThreadIdx<0>(), lane = tid % 32, warp = tid / 32;
-    // A pair of blocks per expert balances ordinary loads. On a hot rank,
-    // distribute individual slots over all lanes instead of serializing the hotspot.
+    // 每位专家一对区块可平衡普通负载。在热点排名中，将单个槽位分布到所有通道上，
+    // 而不是将热点序列化。
     bool dense = false;
     if constexpr (bs > 1) {
         int local = 0;
@@ -215,7 +215,7 @@ __aicore__ inline void StageToken(__gm__ uint8_t* base, __gm__ Id* route, __gm__
     {
         LIQUID_TRACE_SCOPE(TraceStage::Route, block);
 #ifdef DEEPEP_LIQUID_TRACE
-        asc_store_dev(timer.record + 191, static_cast<int64_t>(261224));  // source packet protocol
+        asc_store_dev(timer.record + 191, static_cast<int64_t>(261224));  // 源端数据包协议
 #endif
         if (block < 16) {
             LocalTensor<int8_t> payload(TPosition::VECCALC, 0, stride);
@@ -263,9 +263,9 @@ __aicore__ inline void StageToken(__gm__ uint8_t* base, __gm__ Id* route, __gm__
                     PeerHandshake(base, w.rank, block, sig);
             }
         } else {
-            // Only the 40 non-senders do speculative work. Neither the route table
-            // nor its SIMT scratch uses L1. A miss leaves these five slots unused
-            // until regular FC1 prefetch overwrites them.
+            // 只有 40 个非发送者执行推测性工作。路由表及其 SIMT
+            // 暂存区均不使用 L1。未命中会导致这五个插槽处于未用状态，
+            // 直到常规 FC1 预取覆盖它们。
             const uint32_t lane = block / 2, half = block % 2;
             auto* tmp = reinterpret_cast<__ubuf__ uint8_t*>(0);
             auto* out = reinterpret_cast<__ubuf__ uint8_t*>(32768);
@@ -290,7 +290,7 @@ __aicore__ inline void StageToken(__gm__ uint8_t* base, __gm__ Id* route, __gm__
     SyncAll<true>();
     LIQUID_TRACE_SCOPE(TraceStage::Map, block);
 #ifdef DEEPEP_LIQUID_TRACE
-    asc_store_dev(timer.record + 2, static_cast<int64_t>(1));  // gather happens during row compaction
+    asc_store_dev(timer.record + 2, static_cast<int64_t>(1));  // 建表搬运在行压缩阶段同时进行
 #endif
     if (bs > 1 || block < 19) {
         constexpr int total = 16 * slots;
@@ -313,8 +313,8 @@ __aicore__ inline void StageToken(__gm__ uint8_t* base, __gm__ Id* route, __gm__
 }
 
 #ifdef __DAV_C310_VEC__
-// Match the two explicit FP32 products, BF16 projection rounding and
-// separately rounded TopK weighting of the W4A8 G64 reference.
+// 匹配两个显式 FP32 产品、BF16 投影舍入和
+// W4A8 G64 参考的单独四舍五入 TopK 加权。
 // 还原 FC2 点积并按 BF16 舍入，再应用路由权重生成本卡贡献。
 template <bool first>
 __simd_vf__ inline void WeightedFC2(__ubuf__ int32_t* dots, __ubuf__ float* coeff, __ubuf__ float* values, float scale,
@@ -349,7 +349,7 @@ __simd_callee__ inline void StorePeerCodes(__ubuf__ float* values, __ubuf__ int8
     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
     ReduceMax(peak, peak, m);
     Duplicate(peak, peak, m);
-    // The NPU scalar division by 127 uses this rounded FP32 reciprocal.
+    // NPU 以 127 进行标量除法时，使用此四舍五入的 FP32 倒数。
     Muls(sf, peak, 1.0f / 127.0f, m);
     StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(reinterpret_cast<__ubuf__ float*>(packet + 3840), sf, m);
     Maxs(divisor, sf, 1.0e-30f, m);
@@ -411,8 +411,8 @@ __simd_vf__ inline void SinglePeer(__ubuf__ int32_t* dots, __ubuf__ float* ch, _
     StorePeerCodes(values, packet, peak, m);
 }
 
-// kind=0: pool all return packets; kind=1: early singleton packets owned by
-// this expert; kind=2: the deferred multi-expert packets after the local join.
+// kind=0：汇集所有返回数据包；kind=1：属于……的早期单例数据包
+// 此专家；kind=2：本地加入后的延迟多专家数据包。
 // 按源卡组织回传，允许单命中行先发送，多命中行等本卡各专家结果齐备后发送。
 template <int bs, int kind = 0>
 __aicore__ inline void SendPeerRows(__gm__ uint8_t* base, Wire w, __gm__ int32_t* map, __gm__ int32_t* dots,
@@ -515,7 +515,7 @@ __aicore__ inline void SendPeerRows(__gm__ uint8_t* base, Wire w, __gm__ int32_t
     }
 }
 
-// Packets have already been weighted and quantized once per destination rank.
+// 数据包已按每个目的地等级进行加权和量化。
 // 在源卡按固定卡序反量化并累加各目标卡的加权结果。
 __simd_vf__ inline void FoldPeers(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* dst, int count, int width)
 {
@@ -569,7 +569,7 @@ __aicore__ inline void CombinePackets(__gm__ uint8_t* base, __gm__ Id* ids, __gm
     }
     SyncAll<true>();
     LIQUID_TRACE_SCOPE(TraceStage::Combine, block);
-    // Cover every token with the 56 AIVs, including the last partial group.
+    // 用56个AIV覆盖每个代币，包括最后一个部分组。
     const int shards = bs == 1 ? 8 : (bs <= blocks / 5 ? 5 : blocks / bs);
     const int token = block / shards, shard = block % shards;
 
@@ -762,8 +762,8 @@ __schedmode__(1) __global__ __aicore__
 #endif
 #ifdef __DAV_C310_CUBE__
     if constexpr (bs > 1) {
-        // The activation slice of L1 is unused until the vector ranks have
-        // exchanged IDs. Fetch a bounded FC1 prefix within this timed kernel.
+        // 在向量秩交换 ID 之前，L1 的激活切片未被使用。
+        // 在此定时内核中提取有界 FC1 前缀。
         auto* scratch = reinterpret_cast<__cbuf__ uint8_t*>(5 * tileBytes);
         for (int j = get_block_idx() >= 8 ? 5 : 0; j < 15; j += 5) {
             const int tileId = get_block_idx() * 15 + j;
@@ -777,8 +777,8 @@ __schedmode__(1) __global__ __aicore__
     }
 #endif
     AscendC::SyncAll<false>();
-    // Use the current launch's completed local histogram. All local lanes
-    // choose the same projection/return protocol even when peer ranks differ.
+    // 使用当前发射的已完成本地直方图。即使对等体排名不同，
+    // 所有本地通道也会选择相同的投影/返回协议。
     bool owned = false;
     if constexpr (bs >= 10) {
         int begin = 0, active = 0, peak = 0;
@@ -789,9 +789,9 @@ __schedmode__(1) __global__ __aicore__
             peak = n > peak ? n : peak;
             begin = end;
         }
-        // Two local AIVs handle at most four rows each on the expert path.
-        // Use all 28 Cubes and all 56 AIVs when too few experts are occupied,
-        // or when one owns more than twice a full-occupancy mean.
+        // 在专家路径上，两个本地 AIV 最多各处理四行。当被占用的专家太少，
+        // 或者当某人拥有的数量超过满员平均值的两倍时，请使用全部
+        // 28 个立方体和全部 56 个 AIV。
         owned = active >= 22 && peak <= 8 && peak * 24 <= 2 * begin;
     }
     if (owned) {
@@ -808,7 +808,7 @@ __schedmode__(1) __global__ __aicore__
         SendPeerRows<bs, 2>(base, w, map, dot, c2, sa, ends[23], physical);
     else
         SendPeerRows<bs, 0>(base, w, map, dot, c2, sa, ends[23], physical);
-    // All local return writes must precede the peer-ready handshake.
+    // 所有本地返回写入都必须在对等体就绪握手之前进行。
     SetFlag<HardEvent::MTE3_S>(1);
     WaitFlag<HardEvent::MTE3_S>(1);
     SyncAll<true>();
@@ -829,8 +829,8 @@ extern "C" void liquid_short_forward(void* stream, int8_t* rx, uint8_t* w1, uint
     LiquidRouteShortPeerFold<B, T><<<28, nullptr, stream>>>(                                                         \
         rx, w1, p1, ends, dot, c1, sx, experts, smooth, qa, sa, completion, base, input, inputScale, stats, map, w2, \
         p2, c2, reinterpret_cast<T*>(ids), weights, out, w LIQUID_TRACE_ARG)
-    // Each specialization retains its real batch size: padded tokens are
-    // neither communicated nor counted. The public plan validates the bounds.
+    // 每个专业化模型都保留其真实批次大小：填充的代币既不会被传达，
+    // 也不会被计数。公共计划验证边界。
 #define SHORT_BS(B)                   \
     case (B) * 8:                     \
         if (bytes == 8) {             \

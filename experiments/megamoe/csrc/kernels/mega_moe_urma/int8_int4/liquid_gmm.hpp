@@ -4,49 +4,49 @@
 #include <c_api/asc_simd.h>
 #include "liquid_trace.hpp"
 
-// Fused integer GMM pipeline primitives.
+// 融合整数 GMM 管道基元。  Cube
+// 通道消耗 INT8 激活和打包的 INT4
+// 权重。AIV0 生成权重块，而 AIV1
+// 处理激活就绪、GET、SwiGLU、返回量化和进度发布。
+// 环形标志将生产者和消费者连接起来，
+// 因此缓冲区可以重复使用，而每个区块之间没有全内核屏障。
 //
-// The Cube lane consumes INT8 activations and packed INT4 weights. AIV0
-// produces weight tiles, while AIV1 handles activation readiness, GET,
-// SwiGLU, return quantization, and progress publication. Ring flags connect
-// producers and consumers so buffers can be reused without a whole-kernel
-// barrier between every tile.
 namespace liquid256::gmm {
 constexpr uint32_t tile = 256;
 constexpr uint32_t tileBytes = tile * tile;
 constexpr uint32_t halfBytes = tileBytes / 2;
 constexpr uint32_t packedBytes = halfBytes / 2;
 constexpr uint32_t metaBytes = groupsPerTile * tile * 2;
-// Each transfer covers K128. G64 has two parameter groups per half,
-// whereas both halves of a G256 tile use the same channel parameters.
+// 每次传输覆盖 K128。G64 每个半部分有两个参数组，
+// 而 G256 tile 的两个半部分使用相同的通道参数。
 struct WeightLayout {
     static constexpr uint32_t paramBytes = groupK == 64 ? metaBytes / 2 : metaBytes;
     static constexpr uint32_t inputBytes = packedBytes + paramBytes;
 };
 
-// AIV0 feeds both halves in MIX. Standalone splits K between two AIVs.
+// MIX 模式由 AIV0 处理两个半块，独立模式则把 K 维拆给两个 AIV。
 template <uint32_t banks, bool single>
 constexpr uint32_t inputBanks = single ? 4 : banks;
 template <uint32_t banks, bool single>
 constexpr uint32_t outputBanks = single ? 3 : banks;
-// Give the producer one additional L1 tile to absorb short waits for
-// activation rows. The activation reader needs only one tile of lookahead.
+// 为生产者提供一个额外的 L1 块，以吸收激活行的短暂等待。
+// 激活读取器只需要一个预读区块。
 constexpr uint32_t stages = 5;
 constexpr uint32_t actBanks = 8 - stages;
 constexpr uint32_t emptyFlag = stages;
-// Four row waves. Shrink a heavy peer's head to the first expert.
+// 四排波浪。将一个重型同级的头部缩小到第一个专家的水平。
 constexpr int parts = 4;
 constexpr int headDivisor = 8;
-// Switch to one expert above twice the balanced stripe size over 16 peers.
+// 切换到 16 个对等体上超过平衡条带大小两倍的 1 个专家。
 constexpr int headLoadDivisor = 16 * headDivisor / 2;
-// Deliver eight case3 experts for the first 80 column tiles on balanced routes.
+// 为平衡路线上的前80块柱状瓷砖提供八位case3专家。
 // 根据每卡专家数确定中段推送截止位置，供收发双方计算同一段行范围。
 __aicore__ inline int MiddleExperts(int experts)
 {
     return experts == 24 ? 8 : experts / 4 + 1;
 }
 
-// The second wire boundary follows the first two case3 waves.
+// 第二条线边界遵循前两个case3波。
 // 返回第二个分发边界，使后续 FC1 波次能分段等待输入。
 __aicore__ inline int SecondExperts(int experts)
 {
@@ -58,15 +58,15 @@ struct Boundary {
     int row;
 };
 
-// Round up to an existing M tile boundary. Never insert an extra weight
-// expansion or split a row across waves. Empty waves still signal completion.
+// 向上取整至现有的 M 瓦片边界。切勿插入额外的权重
+// 扩展或将一行拆分到多个波次。空波次仍表示已完成。
 // 根据专家累计行数划分四波任务，将切点对齐已有的 M 分块以免重复解码权重。
 __aicore__ inline Boundary WaveEnd(__gm__ int64_t* ends, int experts, int wave)
 {
     const int rows = ends[experts - 1];
     if (wave == parts - 1) return {experts, rows};
-    // When the first eight experts carry 1/3 to 3/8 of the rows, use
-    // 8/6/5/5 experts. The second gather then overlaps a longer FC1 wave.
+    // 当前八位专家负责 1/3 至 3/8 的行时，使用 8/6/5/5
+    // 位专家。然后，第二次聚集与更长的 FC1 波重叠。
     if (experts == 24 && rows >= 3072 && ends[7] * 3 >= rows && ends[7] * 8 <= rows * 3) {
         constexpr int boundaries[] = {8, 14, 19};
         const int count = boundaries[wave];
@@ -76,8 +76,8 @@ __aicore__ inline Boundary WaveEnd(__gm__ int64_t* ends, int experts, int wave)
     int e = 0;
     while (e + 1 < experts && ends[e] < target) ++e;
     const int begin = e ? ends[e - 1] : 0;
-    // Align hot E0 backwards so the short tile overlaps the local
-    // prefix. Every subsequent interval then contains full M tiles.
+    // 将热点 E0 向后对齐，使短 tile 与本地前缀重叠。
+    // 此后每个区间都包含完整的 M tile。
     int aligned = begin + (target - begin + tile - 1) / tile * tile;
     if (experts == 24 && rows >= 2048 && e == 0 && ends[0] * 3 >= rows)
         aligned = ends[0] - (ends[0] - target) / tile * tile;
@@ -87,8 +87,8 @@ __aicore__ inline Boundary WaveEnd(__gm__ int64_t* ends, int experts, int wave)
 
 constexpr int singleExpertStreamDisabled = 1 << 30;
 
-// Cut the last FC2 wave at an existing M tile boundary. Limit this to
-// skewed ranks with enough work on both sides of the cut to overlap.
+// 在现有 M tile 边界处切分最后一个 FC2 wave。仅在
+// 排名偏斜，临界值两侧的工作量足以重叠。
 // 判断最后一波 FC2 能否再切出可提前回传的一段，返回分界行。
 __aicore__ inline int TailFrontier(__gm__ int64_t* ends, int experts, int begin, bool merged)
 {
@@ -112,10 +112,10 @@ __aicore__ inline int TailFrontier(__gm__ int64_t* ends, int experts, int begin,
 // 根据建表结果确定第一批可送入 FC1 的行数，限制热点专家对启动时间的影响。
 __aicore__ inline int HeadRows(__gm__ int64_t* ends, int experts)
 {
-    // BuildMap supplies the common prefix, including locally packed rows.
+    // BuildMap 提供通用前缀，包括本地打包的行。
     const int rows = ends[experts] & ~singleExpertStreamDisabled;
-    // BuildMap bounds E0 by each sender's published head. Gather up
-    // to six M tiles from those packets before waiting for the suffix.
+    // BuildMap 根据每个发送方的已发布头部对 E0 进行边界处理。
+    // 从这些数据包中收集最多六个 M 区块，然后等待后缀。
     const int limit = experts == 24 && rows <= ends[0] ? 6 * static_cast<int>(tile) : 768;
     return rows < limit ? rows : limit;
 }
@@ -124,10 +124,10 @@ static_assert((stages + actBanks) * tileBytes <= 512 * 1024);
 
 static_assert(tileBytes * sizeof(int32_t) <= 256 * 1024);
 
-// One producer expands all eight K32 planes, or two producers expand four each.
-// Bit 4 selects the producer on the Cube side of an intra-block event.
-// With one producer, 0..4 and 10..14 distinguish the two K128 halves.
-// IDs 5..9 return each L1 slot after both halves have been consumed.
+// 一个生产者展开所有八个K32平面，或者两个生产者各展开四个。
+// 位4选择块内事件的Cube端生产者。
+// 对于一个生产者，0..4 和 10..14 用于区分 K128 的两个半部分。
+// 在两个半场都已用完后，ID 5..9 返回每个 L1 位置。
 // 将流水槽和核间交接阶段映射为同步标志，避免相邻轮次互相覆盖。
 __aicore__ inline uint32_t PeerFlag(uint32_t producer, uint32_t id)
 {
@@ -149,7 +149,7 @@ __simd_callee__ inline void ExpandPlane(__ubuf__ uint8_t* input, __ubuf__ uint8_
     LoadAlign<uint8_t, LoadDist::DIST_US_B8>(packed, input + plane * tile * 16, src);
     ShiftRight(packed, packed, shifts, bytes);
     And(packed, packed, nibbles, bytes);
-    // prepare_int8_int4_weights verifies both products fit in their own byte.
+    // prepare_int8_int4_weights 验证两个乘积是否都适合各自的字节。
     value = offset;
     MulAddDst(value, reinterpret_cast<RegTensor<uint16_t>&>(packed), step, pairs);
     Xor(value, value, signBits, pairs);
@@ -168,12 +168,12 @@ __simd_callee__ inline void LoadParams(__ubuf__ uint16_t* params, AddrReg& metad
     Muls(offset, offset, static_cast<uint16_t>(257), pairs);
 }
 
-// One byte pairs the same column of two K32 planes. Eight channels now
-// fill a single 256-byte load and share a broadcast of their G64 parameters.
-// A G64 parameter pair applies to each 64-wide K group. Expand the two
-// groups represented by this K128 half into the signed-byte tile consumed by
-// Cube. This conversion stays in the AIV producer and overlaps Cube work on
-// the preceding weight tile.
+// 一个字节将两个 K32 平面的同一列配对。现在有八个通道
+// 填充单个 256 字节的负载，并共享其 G64 参数的广播。
+// G64 参数对适用于每个 64 位宽的 K 组。展开这两个
+// 由这个 K128 半块表示的两个分组会展开成 Cube 消费的有符号字节 tile：
+// Cube。此转换保留在AIV制作器中，并与Cube的工作重叠。
+// 前一个权重 tile。
 // 对 K128 的两个 64 元素分组分别应用参数，生成 Cube 使用的 INT8 权重。
 __simd_vf__ inline void ExpandG64(__ubuf__ uint8_t* input, __ubuf__ uint8_t* output)
 {
@@ -187,8 +187,8 @@ __simd_vf__ inline void ExpandG64(__ubuf__ uint8_t* input, __ubuf__ uint8_t* out
     Duplicate(nibbles, uint8_t(15), bytes);
     Duplicate(byteMask, uint16_t(255), pairs);
     Duplicate(signBits, uint16_t(0x8080), pairs);
-    // Broadcast the upper byte of each [step, offset] pair with one VSELR.
-    // Every byte lane j reads the offset at (j | 1) from its own register.
+    // 使用一个 VSELR 广播每个 [step, offset] 对的高字节。
+    // 每个字节通道 j 从其自己的寄存器读取 (j | 1) 处的偏移量。
     RegTensor<int16_t> permutation;
     Arange(permutation, int16_t(0));
     Muls(permutation, permutation, int16_t(514), pairs);
@@ -241,7 +241,7 @@ __simd_vf__ inline void ExpandG256(__ubuf__ uint8_t* input, __ubuf__ uint8_t* ou
         auto metadata = CreateAddrReg<uint16_t>(i, 8);
         auto src = CreateAddrReg<uint8_t>(i, 128);
         auto dst = CreateAddrReg<uint8_t>(i, 256);
-        // K256 reuses the same parameters across all planes.
+        // K256 在所有平面上重复使用相同的参数。
         LoadParams(params, metadata, step, offset, byteMask, pairs);
         ExpandPlane<0>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
         ExpandPlane<1>(input, output, src, dst, step, offset, shifts, nibbles, signBits, bytes, pairs);
@@ -250,9 +250,9 @@ __simd_vf__ inline void ExpandG256(__ubuf__ uint8_t* input, __ubuf__ uint8_t* ou
     }
 }
 
-// The checkpoint stores packed codes and group metadata in separate arrays.
-// Fetch both into adjacent UB ranges using the same ring-bank index so the
-// producer sees a matched tile before it decodes or publishes it to L1.
+// 检查点将打包的代码和组元数据存储在单独的数组中。
+// 使用相同的环形缓冲索引将两者都提取到相邻的 UB 范围，以便
+// 生产者在解码或发布到 L1 之前看到匹配的区块。
 // 预取下一段压缩权重及匹配的分组参数，为向量核解码做准备。
 template <uint32_t banks, bool single>
 __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params, uint32_t weightTile,
@@ -271,8 +271,8 @@ __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params
 }
 
 // 在 AIV 上将已预取的权重展开并送到 L1，通知配对的 Cube 消费对应槽位。
-// Cube returns the ring credit after both K128 halves have been read. The
-// producer must retain the L1 slot until that credit arrives.
+// 在读取 K128 的两个半部分后，Cube 将返回环信用额。
+// 生产者必须保留L1插槽，直到该积分到账。
 template <uint32_t banks, bool single>
 __aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM LIQUID_PROBE_PARAM)
 {
@@ -287,8 +287,8 @@ __aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM LIQUID_PROB
     auto* output = reinterpret_cast<__ubuf__ uint8_t*>(inputs * WeightLayout::inputBytes + bank * halfBytes);
     auto* l1 = reinterpret_cast<__cbuf__ uint8_t*>(slot * tileBytes + producer * halfBytes);
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
-    // The first half of column zero has sequence divisible by ten.
-    // Its input wait uses a separate word after the 390 packed issues.
+    // 第零列的前半部分有可被十整除的序列。它的输入等待在
+    // 390 个打包问题之后使用一个单独的字。
     if (probe) Tick(sample - sequence + 400 + sequence / 10);
 #endif
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(source);
@@ -309,16 +309,16 @@ __aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM LIQUID_PROB
     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(source);
     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(bank);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(bank);
-    // One credit protects the whole L1 tile. Both copies on AIV0 share
-    // the same MTE3 queue and Cube returns the credit after the second read.
+    // 一个 credit 保护整个 L1 tile。AIV0 上的两个副本共享同一个
+    // MTE3 队列，Cube 在第二次读取后返回信用。
     if (!single || producer == 0) asc_sync_intra_wait(PIPE_MTE3, emptyFlag + slot);
     copy_ubuf_to_cbuf(l1, output, 0, 1, halfBytes / 32, 0, 0);
     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bank);
     const uint32_t ready = single ? PeerFlag(0, producer * 2 * stages + slot) : PeerFlag(producer, slot);
     asc_sync_intra_arrive(PIPE_MTE3, ready);
 }
-// Only the last inputBanks-1 reads can still be pending. Consume those
-// banks before CloseRing reclaims the UB and waits on Cube's credits.
+// 只有最后 inputBanks-1 次读取仍可能处于待处理状态。请消耗这些读取。
+// 在CloseRing收回UB并等待Cube的积分之前，银行会先收取费用。
 // 回收权重生产流水仍在使用的搬运事件，避免退出时覆盖在途数据。
 template <uint32_t banks, bool single>
 __aicore__ inline void FinishWeights(uint32_t first, uint32_t end LIQUID_SAMPLE_PARAM)
@@ -345,9 +345,9 @@ __aicore__ inline void LoadActivation(__gm__ int8_t* x, uint32_t k, uint32_t m, 
 }
 
 // 让 Cube 等待激活及解码权重就绪，将分块送入矩阵乘流水并累加点积。
-// Each logical 256-wide K tile is issued as two K128 products. The first
-// keeps the INT32 accumulator, and the last product releases the tile result
-// to the epilogue.
+// 每个逻辑 256 位宽的 K 片被发出为两个 K128 乘积。第一个
+// 保留 INT32 累加器，最后一个乘积释放分块结果
+// 到尾声。
 template <bool single>
 __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32_t group LIQUID_SAMPLE_PARAM)
 {
@@ -369,12 +369,12 @@ __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32
         if (!single || part == 1) asc_sync_intra_arrive(PIPE_MTE1, PeerFlag(single ? 0 : part, emptyFlag + slot));
         AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(part);
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(part);
-        // Only the last K128 product releases this tile to the NZ-to-ND store.
+        // 只有最新的K128产品才会向NZ-to-ND商店发布此瓷砖。
         const bool finalProduct = (group + 1) * tile == k && part == 1;
         const auto flag = finalProduct ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP;
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
         if (sample && sequence == 0 && part == 0) {
-            // Acknowledge the first MTE1 -> M dependency, once per Cube.
+            // 确认第一个 MTE1 -> M 依赖关系，每个 Cube 仅确认一次。
             AscendC::SetFlag<AscendC::HardEvent::M_S>(1);
             AscendC::WaitFlag<AscendC::HardEvent::M_S>(1);
             asc_store_dev(sample, asc_get_system_cycle());
@@ -387,8 +387,8 @@ __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32
 }
 #endif
 
-// The AIV1-to-Cube inputs use 0..7. The reverse FIX signals use
-// 8..14. Inter-core event IDs are local to the issuing engine type.
+// AIV1-to-Cube 输入使用 0..7。反向 FIX 信号使用
+// 8..14。核间事件 ID 对于发出事件的引擎类型是局部的。
 constexpr int headFlag = 0;
 constexpr int gatherFlag = headFlag + 1;
 constexpr int activationFlag = gatherFlag + 3;
@@ -414,7 +414,7 @@ struct Projection {
 };
 
 #if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
-// Keep all bank credits and the K-tile sequence live across both projections.
+// 在两个投影中都保留所有银行信用额度和 K-tile 序列。
 // 初始化激活与权重环形缓冲区的可写事件，使首轮生产可以启动。
 template <uint32_t banks, bool single>
 __aicore__ inline void OpenRing()
@@ -465,15 +465,15 @@ __aicore__ inline void WaitInput(int flag)
 {
     asc_sync_intra_wait(PIPE_MTE2, PeerFlag(1, flag));
 #ifdef DEEPEP_LIQUID_TRACE
-    // In diagnostic builds record the release of MTE2, not just issue
-    // of its asynchronous wait instruction.
+    // 在诊断版本中，记录 MTE2 的释放，
+    // 而不仅仅是其异步等待指令的发出。
     AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
 #endif
 }
 
-// A single epilogue row spans columns written by multiple Cubes. Join
-// their FIX queues on hardware before notifying either vector lane.
+// 单个尾注行跨越由多个多维数据集写入的列。联接
+// 在通知任何矢量通道之前，将它们的 FIX 队列放入硬件中。
 // 为投影写回设置就绪事件，使向量核能消费相应结果。
 __aicore__ inline void PublishProjection(int flag)
 {
@@ -483,14 +483,14 @@ __aicore__ inline void PublishProjection(int flag)
 }
 #endif
 
-// All three lanes and the separate final-return kernel select the same
-// schedule from the local map. The wire protocol is unchanged on other ranks.
+// 所有三条车道和单独的最终返回内核选择相同的
+// 从本地映射中调度。在其他等级上，有线协议保持不变。
 // 检查每个专家是否有数据且行数适合片上处理，决定是否使用逐专家调度。
 __aicore__ inline bool ExpertStream(__gm__ int64_t* ends, int experts, int merged)
 {
     if (!merged || experts != 24 || ends[24] != ends[2]) return false;
-    // Each expert needs a nonempty M tile and one in-UB activation
-    // stripe per lane. The row counts can differ across experts and ranks.
+    // 每个专家都需要一个非空的 M 切片，以及每条通道一个 in-UB
+    // 激活条带。行数在不同的专家和秩之间可能有所不同。
     bool fits = true;
     int previous = 0;
 #pragma unroll 4
@@ -504,8 +504,8 @@ __aicore__ inline bool ExpertStream(__gm__ int64_t* ends, int experts, int merge
 
 constexpr int streamLead = 4;
 constexpr int streamExperts = 24;
-// AIV0 workers 4..16 have no E23 column. Pair them with worker 17
-// while E23 uses the other 14 weight lanes and 12 activation lanes.
+// AIV0 算子 4..16 没有 E23 列。将它们与worker
+// 17配对，而E23使用另外14个权重通道和12个激活通道。
 constexpr int tailLanes = 14;
 constexpr int tailStart = 4;
 // 将尾部工作映射到参与收尾的核，平衡剩余分块。
@@ -514,27 +514,27 @@ __aicore__ inline int TailOrder(int lane)
     return (lane + 28 - tailStart) % 28;
 }
 constexpr int tailFlag = 15;
-// AIV1 -> Cube -> AIV0. Consumed before tailFlag reuses this slot.
+// AIV1 -> Cube -> AIV0。在tailFlag重用此插槽之前消耗。
 constexpr int mapDone = 15;
 constexpr uint32_t primedHalves = 2 * stages;
-// After the last L1 write, the next three K128 reads are pending in UB.
-// Their original MTE2_V events carry over into the first FC1 column.
+// 在最后一次 L1 写操作之后，接下来的三次 K128 读操作在 UB
+// 中处于挂起状态。它们的原始 MTE2_V 事件被移至第一列 FC1。
 constexpr uint32_t primedReads = inputBanks<3, true> - 1;
 static_assert(inputBanks<2, true> == inputBanks<3, true>);
 static_assert(primedHalves + primedReads < 2 * (3840 / tile));
 static_assert(3 * stages <= tailFlag && tailFlag < 16);
 static_assert(primedHalves % 2 == 0 && primedHalves <= 2 * stages);
-// AIV inter-core flags 0..5 belong to dispatch. Keep the activation
-// generation live longer than the four-step FC1 lead.
+// AIV 核间标志 0..5 属于调度。使激活生成保持活动的时间长于四步
+// FC1 提前量。
 constexpr int rowFlag = 6;
 constexpr int rowDepth = 8;
 static_assert(rowFlag + rowDepth <= 16 && rowDepth > streamLead);
 
-// E0 uses blocks 18..27 while blocks 0..14 submit dispatch and GET.
-// FC1 advances by ten lanes per step. Retain the existing FC2 schedule
-// through expert 9. Then assign the least loaded idle lanes first,
-// charging peer owners one extra column for the FC2-only steps.
-// Each block still handles 190 or 195 K tiles.
+// E0使用块18..27，而块0..14提交调度和GET。
+// FC1 每步前进十个通道。通过专家 9 保留现有的 FC2
+// 调度。然后，先分配负载最少的空闲通道，对于仅限 FC2
+// 的步骤，向对等体所有者收取一列的额外费用。每个区块仍处理
+// 190 或 195 个 K tile。
 constexpr int firstUpLane = 18;
 constexpr int rotation = 28 - firstUpLane;
 // 根据专家和核编号分配 FC2 输出列，避开本步正在执行 FC1 的核。
@@ -566,16 +566,16 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
     constexpr uint32_t halves = single ? 2 : 1;
     constexpr uint32_t ahead = inputBanks<banks, single> - 1;
     const uint32_t startTile = (e * columns + col) * groups;
-    // Keep a hot expert's shared weights across M tiles and waves.
+    // 在 M 块和波次之间保留热门专家的共享权重。
     const uint32_t expertBegin = !linear && e ? ends[e - 1] : 0;
     const auto policy = !linear && ends[e] - expertBegin > tile ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
                                                                 : asc_load_l2_cache_mode::NOTALLOC_KEEP;
-    // Carry the MIX prefetch queue across column and wave boundaries.
-    // Both projections have the same packed format. A pending bank
-    // only needs its sequence number to complete the UB-to-L1 copy.
+    // 将 MIX 预取队列跨列和波边界传递。两个投影具有相同的打包格式。
+    // 待处理的存储体只需要其序号即可完成
+    // UB 到 L1 的拷贝。
     if constexpr (!single && groupK == 64) {
-        // Only the actual first FC1 (expert, column) can consume the L1 data
-        // from dispatch. The stored tile order is unchanged on a miss.
+        // 只有实际的第一个 FC1（专家、列）才能使用来自调度的
+        // L1 数据。在未命中时，存储的区块顺序保持不变。
         if (projection.shortPrime && sequence == 0 && get_block_idx() >= 8 && e * columns + col == get_block_idx()) {
             constexpr uint32_t count = 5;
             for (uint32_t j = 0; j < count; ++j) {
@@ -591,9 +591,9 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
         }
     }
     if constexpr (banks == 5 && !single && groupK == 64) {
-        // 3840 and 1280 are both exact multiples of five K256 tiles.
-        // The UB and L1 rings turn together; every event ID in the inner
-        // loop is known at compile time, even across column boundaries.
+        // 3840 和 1280 都是五个 K256 片的整数倍。
+        // UB 和 L1 环一起旋转；内环中的每个事件 ID
+        // 在编译时都是已知的，即使跨越列边界也是如此。
         for (uint32_t p = 0; p < groups; p += 5) {
 #pragma unroll
             for (uint32_t j = 0; j < 5; ++j) {
@@ -605,7 +605,7 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
         return;
     }
     const uint32_t firstHalf = sequence * halves;
-    // A primed input is already in L1, with its original slot and sequence.
+    // 预置输入已位于L1，并保留其原始插槽和序列。
     const uint32_t skip = single && firstHalf == 0 && firstPending ? firstPending + ahead : 0;
 #pragma unroll 2
     for (uint32_t p = skip; p < groups * halves; ++p) {
@@ -624,8 +624,8 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
         Consume<single>(k, m, sequence, g LIQUID_SAMPLE_ARG(sample));
     }
     if constexpr (local) {
-        // Keep the local result in L0C until the output offset is known.
-        // E0 starts at row zero and can go directly to FIX.
+        // 将局部结果保留在 L0C 中，直到知道输出偏移量为止。
+        // E0 从第 0 行开始，可以直接转到 FIX。
         if (e) {
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
             asc_store_dev(sample + 20, asc_get_system_cycle());
@@ -637,8 +637,8 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
 #endif
         }
     }
-    // FC1 writes 2I columns into an H-wide row. Once SwiGLU has
-    // consumed the entire part, FC2 can overwrite exactly those rows.
+    // FC1 将 2I 列写入一行 H 宽的行中。一旦 SwiGLU
+    // 消耗了整个部分，FC2 就可以完全覆盖这些行。
     const uint32_t stride = projection.stride;
     asc_copy_l0c2gm(dot + row * stride + col * tile, reinterpret_cast<__cc__ int32_t*>(0), tile, m, stride,
                     (m + 15) / 16 * 16, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, asc_unit_flag_mode::ENABLE_UPDATE,
@@ -646,8 +646,8 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
 #endif
 }
 
-// Keep one extra step of FIX work in flight. An empty lane arrives
-// without writing a column. Its paired AIV must still consume the signal.
+// 让一个额外的 FIX 工作步骤处于进行中状态。空巷道到达时未写入列。
+// 其配对的AIV仍必须消耗信号。
 #ifdef __DAV_C310_CUBE__
 // 通知配对向量核该专家的投影数据已写回，空闲核也要参与事件交接。
 __aicore__ inline void ReleaseExpert(int flag, bool consumer)
@@ -658,9 +658,9 @@ __aicore__ inline void ReleaseExpert(int flag, bool consumer)
 #endif
 
 // 以专家为步长交错安排 FC1 和 FC2，在后续专家开始前按组等待对应 GET 输入。
-// Rotate columns across the 28 Cube blocks. FC2 for an earlier ready expert
-// can issue while FC1 advances, with each event retired before its ring slot
-// is reused.
+// 在28个立方体方块中轮换列。FC2 用于更早准备就绪的专家
+// 可以在 FC1 前进时发出，每个事件在其环槽之前被撤回
+// 被重复使用。
 template <uint32_t banks>
 __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_t* ends, __gm__ int32_t* dot,
                                  uint32_t& sequence LIQUID_TRACE_PARAM)
@@ -702,8 +702,8 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
         if (step == firstReadExpert) WaitInput(gatherFlag + 1);
         if (step == 11) WaitInput(gatherFlag + 2);
 #else
-        // Join the paired AIV1 writers from the weight lane. Recycle each
-        // event after eight experts, without stalling the corresponding FC1.
+        // 加入来自称重线的配对 AIV1 写入器。在八名专家之后循环使用每个事件，
+        // 而不使相应的FC1停滞。
         if (step < streamExperts) {
             const int flag = rowFlag + step % rowDepth;
             if (step >= rowDepth) asc_sync_inter_wait(PIPE_MTE3, flag);
@@ -728,7 +728,7 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
 #ifdef DEEPEP_LIQUID_TRACE
         first.mark(144 + step);
 #endif
-        // Only the 15 consumers of this expert need its activated rows.
+        // 只有该专家的 15 个消费者需要其已激活的行。
         if (downColumn >= 0) WaitInput(activationFlag + ready % streamLead);
 #endif
 #if defined(DEEPEP_LIQUID_TRACE_DETAIL) && defined(__DAV_C310_VEC__)
@@ -749,8 +749,8 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
         if (ready >= 0) {
             asc_sync_inter_arrive(PIPE_FIX, downFlag + ready % streamLead);
         }
-        // AIV1 handles the preceding FC2 before publishing FC1 activation.
-        // This also retires each slot before its next generation is issued.
+        // AIV1 在发布 FC1 激活之前处理前面的 FC2。
+        // 这也会在发出下一代之前使每个插槽退役。
         if (ready > 0 && ready < streamExperts - 1) ReleaseExpert(downFlag + (ready - 1) % streamLead, lane < 16);
         if (ready == streamExperts - 2) {
             asc_sync_inter_wait(PIPE_FIX, downFlag + ready % streamLead);
@@ -784,9 +784,9 @@ __aicore__ inline void StreamGmm(Projection& up, Projection& down, __gm__ int64_
 enum class Pass { Standalone, Up, Down };
 
 // 按指定波次的行边界推进分组矩阵乘，衔接跨专家和跨波次的预取状态。
-// ``first`` and ``last`` come from actual receive counts and are aligned to
-// complete M tiles. Each finished wave can release activation and return
-// work while later experts continue.
+// “first”和“last”来自实际接收计数，并与
+// 完成M个方块。每完成一波即可释放激活并返回
+// 工作，稍后专家将继续。
 template <uint32_t banks, Pass pass>
 __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot, int experts,
                               Boundary first, Boundary last, int wave, uint32_t& sequence LIQUID_TRACE_PARAM,
@@ -828,18 +828,18 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
     uint32_t taskStride = get_block_num();
     uint32_t stopTask = (last.expert - first.expert) * columns;
     if constexpr (pass == Pass::Up) {
-        // The final gather has already released both waves. Give two
-        // columns of expert 19 to cores 22 and 23 before starting FC2.
-        // Leave the row boundaries for SwiGLU and the return path intact.
+        // 最终道集已经释放了两束波。在启动FC2之前，
+        // 将专家19的两列分配给核心22和23。保留
+        // SwiGLU 的行边界和返回路径不变。
         if (linear && wave == 2) stopTask += 2;
         if (linear && wave == 3) task += 2;
     }
     if constexpr (pass == Pass::Down) {
         if (linear) {
-            // One FC1 column consumes fifteen weight tiles, one FC2 column five.
-            // Give more FC2 work to the lanes with just eight FC1 columns.
-            // Prefixes over 28 physical cores partition 120/90/75/75 FC2
-            // columns. Total cost over both layers is 190 or 195 K tiles.
+            // 一个 FC1 列消耗十五个权重块，一个 FC2 列消耗五个权重块。
+            // 将更多 FC2 工作分配给只有八个 FC1 列的通道。超过 28
+            // 个物理核心的前缀将 120/90/75/75 个 FC2 列进行分区。
+            // 两层的总成本为 19 万或 19.5 万个片上晶体管。
             constexpr uint8_t boundaries[parts][29] = {{0,  4,  8,  12, 16, 20, 24, 28, 32, 36,  40,  44,  48,  52, 56,
                                                         60, 64, 69, 74, 79, 84, 89, 94, 99, 104, 108, 112, 116, 120},
                                                        {0,  3,  6,  9,  12, 15, 18, 20, 22, 24, 26, 28, 30, 32, 34,
@@ -885,7 +885,7 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
             return;
         }
     for (int outer = first.expert; outer < experts && begin < last.row; ++outer) {
-        // Short projections can jump directly to the next nonempty expert.
+        // 短预测可以直接跳转到下一个非空的专家。
         if (activeExperts) outer = activeExperts[begin];
         const uint32_t stop = linear || ends[outer] >= last.row ? last.row : ends[outer];
         uint32_t end = stop;
@@ -896,9 +896,9 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
         const uint32_t regular = linear ? stopTask : rowTiles * columns;
         uint32_t spill = 0;
         if constexpr (pass == Pass::Up) {
-            // Move half of the residual M work to idle Cubes in a
-            // sparse round. The first expert and later waves can use the
-            // split without changing the first wave's gather boundary.
+            // 在稀疏轮次中，将一半的剩余 M 工作移至空闲的
+            // Cube。第一批专家和后续批次可以使用拆分，
+            // 而无需更改第一批的采集边界。
             if (!linear && experts == 24 && (outer == 0 || wave >= 2) && rowTiles >= 3 &&
                 (end - begin - 1) % tile + 1 >= 160) {
                 const uint32_t remaining = regular % 28;
@@ -924,8 +924,8 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
                     m = part;
             }
             if constexpr (pass == Pass::Up) {
-                // E0 is trimmed at the wave boundary. Skip only the
-                // local rows and columns that the prologue actually wrote.
+                // E0 在 wave 边界处截断，只跳过前导阶段实际写入的局部行和列。
+                //
                 if (localPrefix && e > 0 && (e == extraExpert || e * columns + col < 28) && row == ends[e - 1]) {
                     const uint32_t count = localPrefix[e] - localPrefix[e - 1];
                     const uint32_t skip = count < tile ? count : tile;
@@ -944,18 +944,18 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
 #endif
             IssueColumn<banks, single>(projection, ends, dot, e, col, row, m, sequence, firstPending, linear);
 #ifdef DEEPEP_LIQUID_TRACE
-            // At most ceil((256 + 40) * 16 / 28) = 170 tasks per lane.
+            // 每条车道最多 ceil((256 + 40) * 16 / 28) = 170 个任务。
             timer.mark(3 + projection.issued++);
 #endif
         }
-        // The remainder jobs only use idle lanes in this stripe.
-        // Preserve the original downstream column rotation.
+        // 其余作业仅使用此条带中的空闲通道。
+        // 保留原始的下游列轮换。
         task = spill ? (original + 28 - regular % 28) % 28 : task - tasks;
         if constexpr (pass == Pass::Down) {
 #ifdef __DAV_C310_CUBE__
             if (tailFrontier && end == tailFrontier) PublishProjection(downFlag + parts - 1);
 #endif
-            // Continue the same expert after the published M tiles.
+            // 在发布 M 砖后，继续使用同一位专家。
             if (end < stop) --outer;
         }
         begin = end;
@@ -965,7 +965,7 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
 #endif
 #ifdef __DAV_C310_CUBE__
     if constexpr (pass == Pass::Up) {
-        // A core assigned only head rows still consumes the second event.
+        // 仅分配了表头行的核心仍会消耗第二个事件。
         if (gathering) WaitInput(gatherFlag);
         PublishProjection(upFlag + wave);
     }
