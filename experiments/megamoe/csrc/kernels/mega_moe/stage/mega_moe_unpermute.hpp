@@ -413,7 +413,26 @@ __aicore__ inline void ProcessTokenUnpermuteBatch(
     const bool localFirst = NativeSplitFirstWave(params.tilingData);
     for (uint32_t pass = 0; pass < 2U; ++pass)
 #endif
+#if defined(DEEPEP_EP32_TOKEN_PIPELINE) && defined(DEEPEP_EP32_TOKEN_EPOCH) && !defined(DEEPEP_EP32_NATIVE)
+    // Per-owner output reordering only. Suffix is a scheduling hint.
+    // The original RoceWaitCommit still acquires every required remote row.
+    // Slots, localIdx, original weights, and the final output address stay paired.
+    auto arrived = [&](int32_t i) __aicore__ {
+        const uint32_t t=jobOffset+batchTokenOffset+i;
+        auto* last=reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.combinePartialRecvPtr)+
+            static_cast<uint64_t>(t)*PartialStride(common.tokenHiddenDim)+RETURN_BYTES/sizeof(int32_t)-1U;
+        return static_cast<uint32_t>(ReadGmByPassDCache(last))==params.tilingData->hierarchicalSequence;
+    };
+    uint32_t deferred=0;
+    for (int32_t iteration=0;iteration<2*batchTokenCount;++iteration) {
+        const bool first=iteration<batchTokenCount;
+        const int32_t localIdx=first?iteration:iteration-batchTokenCount;
+        if (first) {
+            if (batchTokenCount<=28 && !arrived(localIdx)) {deferred|=1U<<localIdx;continue;}
+        } else if (batchTokenCount>28 || !(deferred&(1U<<localIdx))) continue;
+#else
     for (int32_t localIdx = 0; localIdx < batchTokenCount; ++localIdx) {
+#endif
         int32_t tokenIdx = jobOffset + batchTokenOffset + localIdx;
 #ifdef DEEPEP_EP32_NATIVE
         if ((scratch.localMasks[tokenIdx - scratch.firstOutput] != 0U) != (pass == 0U ? localFirst : !localFirst)) continue;

@@ -34,6 +34,22 @@ __aicore__ inline uint32_t GatewayCombinePacketReadyMask(const Params& params, u
     LocalTensor<uint32_t> result(TPosition::VECCALC, snapshotBytes, blockBytes / sizeof(uint32_t));
     SyncFuncStatic<HardEvent::V_MTE2, MEGAMOE_ROCE_EVENT_ID>();
     const uint32_t selected = mask;
+#if defined(DEEPEP_EP32_TOKEN_PIPELINE) && !defined(DEEPEP_EP32_SPLIT_REDUCE)
+    // Token66 consumes only a whole row. Every valid route needs all
+    // seventeen tails. Coalesce the snapshot only, never the payload or the
+    // original TopK coefficients. This path is incompatible with partial sums.
+    uint32_t total=0;
+    for (uint32_t bits=mask; bits;) {
+        uint32_t first;
+        const uint32_t count=TakeSlotRun(bits,first);
+        DataCopy(snapshot[total*(blockBytes/sizeof(uint32_t))],
+                 tails[first*packets*RAIL_PACKET_WORDS],
+                 DataCopyParams{static_cast<uint16_t>(count*packets),1U,15U,0U});
+        total+=count*packets;
+    }
+    packets=total;
+    topK=mask=1U;
+#else
     uint32_t start;
     if (const uint32_t run = ConsecutiveSlots(mask, start)) {
         // One contiguous snapshot, one all-ready bit. Retain the original coefficient positions.
@@ -50,6 +66,7 @@ __aicore__ inline uint32_t GatewayCombinePacketReadyMask(const Params& params, u
                  DataCopyParams{static_cast<uint16_t>(count * packets), 1U,
                                 static_cast<uint16_t>(RAIL_PACKET_BYTES / blockBytes - 1U), 0U});
     }
+#endif
     SyncFuncStatic<HardEvent::MTE2_V, MEGAMOE_ROCE_EVENT_ID>();
     asc_vf_call<CheckGatewayCombinePacketsVF>(reinterpret_cast<__ubuf__ uint32_t*>(snapshot.GetPhyAddr()),
                                               reinterpret_cast<__ubuf__ uint32_t*>(result.GetPhyAddr()), packets, topK,
