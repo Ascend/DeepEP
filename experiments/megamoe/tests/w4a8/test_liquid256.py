@@ -2,32 +2,90 @@
 
 from dataclasses import replace
 import pickle
+from unittest.mock import Mock
 
 import pytest
 
 from deep_ep_experimental.megamoe.int4 import IntWeightSpec, prepare_int8_int4_weights
-from deep_ep_experimental.megamoe.int4_compute import _decode_groups, expert_forward, quantize_rows, reduce_slots
 from deep_ep_experimental.megamoe.int4_reference import forward, liquid_quantize, restore
-from deep_ep_experimental.megamoe.int4_runtime import Routes, check_batch
+from deep_ep_experimental.megamoe.int4_runtime import check_batch, check_config
 
 
 torch = pytest.importorskip("torch")
 
 
 def test_batch_ranges_and_capacity():
-    """核对静态和即时执行模式的批量范围及容量限制。"""
+    """静态计划覆盖所有批量，且不能超过创建时的容量。"""
     for bs in range(1, 513):
-        check_batch(bs, bs, schedule="static")
-        with pytest.raises(ValueError, match="capacity"):
-            check_batch(bs, bs - 1, schedule="static")
-    for bs in (*range(1, 11), *range(448, 513)):
         check_batch(bs, bs)
-        check_batch(bs, 512)
         with pytest.raises(ValueError, match="capacity"):
             check_batch(bs, bs - 1)
-    for invalid in (None, True, 1.0, 0, 11, 447, 513):
+    for invalid in (None, True, 1.0, 0, 513):
         with pytest.raises(ValueError, match="BS"):
             check_batch(invalid, 512)
+
+
+def test_static_schedule(monkeypatch):
+    """在分配设备资源前检查调度类型和两层分组大小。"""
+    dist = torch.distributed
+    group = Mock(spec=dist.ProcessGroup)
+    group.size.return_value = 16
+    monkeypatch.setattr(dist, "get_backend", lambda group: "hccl")
+    spec = (IntWeightSpec.liquid64(0, "in"), IntWeightSpec.liquid64(0, "out"))
+    args = (group, 384, 512, 8, 3840, 1280)
+    check_config(*args, spec, "static")
+    for schedule in ("eager", "grouped", "urma"):
+        with pytest.raises(ValueError, match="static"):
+            check_config(*args, spec, schedule)
+    with pytest.raises(ValueError, match="LiquidQuant"):
+        check_config(*args, (IntWeightSpec(), IntWeightSpec()), "static")
+
+
+def _quantize_rows(values):
+    """用 CPU 独立计算每行的整数编码和比例。"""
+    scales = values.float().abs().amax(dim=-1).clamp_min(1e-12) / 127
+    return torch.round(values.float() / scales[:, None]).clamp(-127, 127).to(torch.int8), scales
+
+
+def _decode_groups(weight, expert):
+    """Expand one expert from its physical tiles to [groups,N,256]."""
+    tiles = weight.tiles[expert]
+    nb, groups = tiles.shape[:2]
+    if weight.tiles.ndim == 6:
+        pairs = tiles.permute(1, 0, 3, 2, 4)
+        codes = torch.cat((pairs & 15, pairs >> 4), dim=-1).reshape(groups, nb * 256, 256)
+    else:
+        pairs = tiles.permute(1, 0, 3, 4, 2, 5).reshape(groups, nb * 256, 128)
+        codes = torch.stack((pairs & 15, pairs >> 4), dim=-1).reshape(groups, nb * 256, 256)
+    if weight.params is not None:
+        # K256 tiles contain four consecutive K64 parameter rows per output channel.
+        group_k = weight.spec.group_k
+        codes = codes.view(groups, nb * 256, 256 // group_k, group_k)
+        params = weight.params[expert].reshape(nb, groups, 256 // group_k, 256, 2)
+        params = params.permute(1, 0, 3, 2, 4).reshape(groups, nb * 256, 256 // group_k, 1, 2)
+        step, offset = params.unbind(-1)
+        # Preparation checked every code against the byte carry bound.
+        return ((codes * step + offset) ^ 128).view(torch.int8).flatten(2)
+    if weight.spec.encoding == "signed_group":
+        codes = (codes ^ 8).to(torch.int8) - 8
+    else:
+        codes = codes.to(torch.int8)
+    if weight.zeros is not None:
+        zeros = weight.zeros[expert].transpose(0, 1).reshape(groups, nb * 256, 1)
+        codes = codes - zeros.to(torch.int8)
+    return codes
+
+
+def _project(q, scales, weight, expert):
+    """直接读取打包后的物理排列，检查矩阵乘前后的通道顺序。"""
+    codes = _decode_groups(weight, expert)
+    groups, columns, _ = codes.shape
+    matrix = codes.transpose(0, 1).reshape(columns, groups * 256)
+    dot = q.int() @ matrix.int().T
+    result = (dot.float() * scales[:, None] * weight.scales[expert].flatten()).bfloat16()
+    if weight.gate_up:
+        return result.reshape(len(q), -1, 2, 128).transpose(1, 2).reshape(len(q), columns)
+    return result
 
 
 @pytest.mark.parametrize("group_k", [64, 256])
@@ -57,19 +115,20 @@ def test_liquid_forward(high_first, group_k):
     ids = torch.tensor([[0, 1], [1, -1], [-1, -1], [1, 0], [0, 1]])
     probs = torch.randn(5, 2, generator=generator).masked_fill(ids < 0, 0.0)
     expected = forward(x, ids, probs, w1, w2, m1, m2, high_first=(high_first, False))
-    q, sx = quantize_rows(x, weights.w1.smooth)
+    q, sx = _quantize_rows(x.float() * weights.w1.smooth)
     assert sx[0] == torch.tensor(1e-12) / 127
     slots = torch.zeros(5, 2, 512, dtype=torch.int8)
     scales = torch.zeros(5, 2)
     for e in (0, 1):
         rows, cols = torch.where(ids == e)
-        slots[rows, cols], scales[rows, cols] = expert_forward(q[rows], sx[rows], weights, e)
-    actual = reduce_slots(slots, scales, probs, round_bf16=True)
+        gate, up = _project(q[rows], sx[rows], weights.w1, e).float().chunk(2, -1)
+        activation = (gate * torch.sigmoid(gate) * up).bfloat16()
+        qa, sa = _quantize_rows(activation.float() * weights.w2.smooth)
+        slots[rows, cols], scales[rows, cols] = _quantize_rows(_project(qa, sa, weights.w2, e))
+    restored = (slots.float() * scales[..., None]).bfloat16()
+    actual = (restored.float() * probs[..., None]).sum(dim=1).bfloat16()
     assert torch.equal(actual, expected)
     assert not actual[:1].any() and not actual[2].any() and actual[3:].any()
-    routes = Routes.build(ids, 1, 2)
-    assert routes.slots.tolist() == [0, 7, 8, 1, 2, 6, 9]
-    assert routes.counts.tolist() == [[3, 4]]
 
 
 def test_liquid64_paired_planes_and_saved_projection():

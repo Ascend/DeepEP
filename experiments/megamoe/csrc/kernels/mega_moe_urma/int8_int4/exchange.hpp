@@ -46,7 +46,6 @@ constexpr int readGroups = 5;
 // 第 0 组由发送卡补发。之后几组由接收卡主动读取，两种方式都用相同的通知告诉第一层可以开算。
 constexpr int readCuts[readGroups + 1] = {launchExperts, pushedExperts, 11, 16, 21, 24};
 
-#ifdef DEEPEP_LIQUID_STATIC
 // 按这条链路上第一个专家和前三个专家的实际行数，决定从哪个专家开始改由接收卡读取。
 // 发送卡和接收卡要用同一个分界，否则有的行会重复传输或被漏掉。
 __aicore__ constexpr inline int ReadBegin(int stripe, int e0, int slots)
@@ -57,7 +56,6 @@ __aicore__ constexpr inline int ReadBegin(int stripe, int e0, int slots)
     const bool skewed = e0 * 6 < expected || e0 * 3 > expected * 2 || stripe > expected * 2;
     return skewed ? skewPush : pushedExperts;
 }
-#endif
 
 struct Wire {
     int rank;
@@ -95,29 +93,7 @@ struct Wire {
     }
 };
 
-// 让各卡在复用对称窗口前交换就绪状态。
-extern "C" __global__ __aicore__ void LiquidBarrier(__gm__ uint8_t* base, int rank)
-{
-    // 这一步只安排向量核处理数据，矩阵核无需参与。
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
 #ifdef __DAV_C310_VEC__
-    // 初始化本核的搬运和向量指令状态，准备处理这一批数据。
-    AscendC::InitSocState();
-    AscendC::TPipe pipe;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> storage;
-    // 留出 32 字节，专门存放卡间会合时交换的消息。
-    pipe.InitBuffer(storage, 32);
-    auto* epoch = reinterpret_cast<__gm__ uint64_t*>(base + 2048);
-    // 从显存读出上一次的轮次再加一，防止重复使用旧的完成标记。
-    const auto sequence = AscendC::ReadGmBypassDCache(epoch) + 1ULL;
-    // 把新轮次记在本卡，后面用这个数核对对方的通知。
-    AscendC::WriteGmBypassDCache(epoch, static_cast<uint64_t>(sequence));
-    // 等 16 张卡都进入这一轮，再允许它们复用同一片收发空间。
-    MegaMoeUrma::RankBarrier(base, 0, rank, sequence, storage.Get<uint64_t>(), 0);
-#endif
-}
-
-#if defined(DEEPEP_LIQUID_STATIC) && defined(__DAV_C310_VEC__)
 // 每个核负责与一张卡双向确认进度。前 2 KiB 存对方的轮次，后 2 KiB 存本卡的轮次。
 // 再次运行同一张图时轮次继续递增，防止把旧的完成消息当成当前批的数据。
 __aicore__ inline void PeerHandshake(__gm__ uint8_t* base, int rank, int peer, AscendC::LocalTensor<uint64_t> signal)
@@ -455,17 +431,14 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
     AscendC::InitSocState();
     // 从 16 张卡中跳过本卡，为负责通信的核分配一张远端卡。
     const int peer = MegaMoeUrma::PeerForOwner(w.rank, get_block_idx());
-#ifdef DEEPEP_LIQUID_STATIC
     // 根据这批的路由数量选择一次发送还是先发一部分。
     if (!returning && w.slots > StandaloneSlots(w.local)) {
         // 先发布专家行数和第一层最早能用的输入，其余数据分段交付。
         PostDispatch(base, ends, codes, scales, w, peer, false LIQUID_TRACE_ARG);
         return;
     }
-#endif
     // 根据发送方向把耗时记在输入分发或结果回传这一段。
     LIQUID_TRACE_SCOPE(returning ? TraceStage::Return : TraceStage::Dispatch, get_block_idx());
-#ifdef DEEPEP_LIQUID_STATIC
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> storage;
     // 给完成通知和待发数据各留一段空间，组包时就不会互相覆盖。
@@ -475,7 +448,6 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
     // 本轮回传前，双方都已用完输入区。下一轮要先交换新输入，才可以覆盖这次的回传结果。
     // 记下开始整理本次收发数据的时刻。
     LIQUID_TRACE_MARK(2);
-#endif
     if (returning) {
         // 根据每卡的专家总数，定位这张来源卡发来的整行计数表。
         ends = reinterpret_cast<__gm__ int32_t*>(base + 4096) + peer * w.Experts();
@@ -491,7 +463,6 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
     const int capacity = returning ? w.slots : 16 * w.slots;
     const int src = returning ? peer * w.slots : first;
     const int dst = returning ? first : w.rank * w.slots;
-#ifdef DEEPEP_LIQUID_STATIC
     if (count <= shortPacketRows) {
 #ifdef DEEPEP_LIQUID_TRACE
         // 记录本次走小包直传，方便从图中看出实际使用的传输方式。
@@ -527,19 +498,12 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
         PeerHandshake(base, w.rank, peer, signal);
         return;
     }
-#endif
     if (!returning) {
-#ifdef DEEPEP_LIQUID_STATIC
         // 只取目标卡负责的专家边界和前一个边界，起始地址向前对齐到 32 字节。
         const int start = begin ? (begin - 1) / 8 * 8 : 0;
         // 只发送对方负责的专家区间和它前面的边界，减少传输量。
         MegaMoeUrma::Put(base, 4096 + (w.rank * w.Experts() + start) * 4,
                          reinterpret_cast<__gm__ uint8_t*>(ends + start), (begin + w.local - start) * 4, peer);
-#else
-        // 发送完整的专家行边界表，供分步执行的接收端计算每段的起止位置。
-        MegaMoeUrma::Put(base, 4096 + w.rank * w.Experts() * 4, reinterpret_cast<__gm__ uint8_t*>(ends),
-                         w.Experts() * 4, peer);
-#endif
     }
     for (int i = 0; i < count; i += 128) {
         const int n = count - i < 128 ? count - i : 128;
@@ -554,20 +518,11 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
     if (!returning || count) MegaMoeUrma::Quiet(peer);
     // 记录发送完成的时刻，用它和提交时间相减得到等待时长。
     LIQUID_TRACE_MARK(4);
-#ifdef DEEPEP_LIQUID_STATIC
     // 即使本轮两个方向都没有数据，也要让双方确认同一轮已经结束。
     PeerHandshake(base, w.rank, peer, signal);
 #endif
-#endif
 }
 }  // namespace liquid256
-
-// 让各张卡互相确认上一轮都用完了这块空间，再用它传下一轮数据。
-extern "C" void liquid_barrier(void* stream, uint8_t* base, int rank)
-{
-    // 在调用方指定的执行流上启动各卡会合任务，协调下一次空间复用。
-    liquid256::LiquidBarrier<<<1, nullptr, stream>>>(base, rank);
-}
 
 // 在当前流提交独立通信内核，按方向传入分发或回传的量化数据。
 extern "C" void liquid_send(void* stream, uint8_t* base, int32_t* ends, uint8_t* codes, uint8_t* scales, int rank,
@@ -579,7 +534,6 @@ extern "C" void liquid_send(void* stream, uint8_t* base, int32_t* ends, uint8_t*
 }
 
 namespace liquid256 {
-#ifdef DEEPEP_LIQUID_STATIC
 // 小批量时用一组线程共同扫描路由表，确定每行摆放的位置和每个专家的结束行。
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteSmall(__gm__ const int32_t* ids, __gm__ int32_t* inverse,
                                                                     __gm__ int32_t* ends, int experts, int slots,
@@ -1319,7 +1273,6 @@ extern "C" void liquid_route_pack_int8(void* stream, int32_t* ids, int32_t* inve
 }
 
 }  // namespace row_quant
-#endif
 
 // 发送时按来源卡摆放，计算时按专家摆放。为每个有效输入算出两种位置的对应关系。
 // 这样第一层能连续读取同一专家的数据，第二层算完也能沿原路发回。
@@ -1353,7 +1306,6 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
         }
         // 把各卡贡献的行数相加，找出当前专家在本卡输入表中的结束行。
         const int row = Simt::WarpReduceAddSync(part);
-#ifdef DEEPEP_LIQUID_STATIC
         // 负责第一个位置的线程同时汇总首批行数，供其他核决定何时开算。
         // 只有分批传输才需要多记一个边界，告诉第一层最早能用多少行。
         if (slots > StandaloneSlots(local) && slot == 0 && e == local / gmm::headDivisor) {
@@ -1382,19 +1334,16 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
                 groupEnds[local] = (static_cast<int64_t>(extraExpert + 1) << 32) | head;
             }
         }
-#endif
         auto* ends = src == rank ? selfEnds : summaries + (src - (merged && src > rank)) * stride;
         const int first = base + e ? ends[base + e - 1] : 0;
         const int count = ends[base + e] - first;
         const int sendBase = base ? ends[base - 1] : 0;
-#ifdef DEEPEP_LIQUID_STATIC
         // 融合发送时，远端行数表和行比例放在一起。即使某卡没有输入，也要保留它对应的位置。
         if (merged && lane == 0) {
             auto* rowEnds = reinterpret_cast<__gm__ int32_t*>(wireQ) - 16 * experts;
             // 前三个专家先放本地行，算回传位置时也必须采用同样的排列。
             rowEnds[16 * e + (e == extraExpert ? src : slot)] = row + count;
         }
-#endif
         if (slot == 15) {
             if (lane == 0) groupEnds[e] = row + count;
             // 同一组线程已经得到各卡的行数，可以直接求出这个专家对应的行区间。
@@ -1411,7 +1360,6 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
         }
         int headRow = row;
         int tailRow = row;
-#ifdef DEEPEP_LIQUID_STATIC
         // 判断专家 0 是否要把先到的行放在一起，让第一层尽快开算。
         const bool splitHead = e == 0 && slots > StandaloneSlots(local);
         if (splitHead) {
@@ -1432,11 +1380,9 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
         const int e0 = merged ? ends[base] - sendBase : 0;
         // 标记需要接收卡主动读取的行，后面整理输入时跳过这些位置。
         const bool pull = merged && rank != src && e >= ReadBegin(stripe, e0, slots);
-#endif
         for (int i = lane; i < count; i += 32) {
             const int target = (i < firstRowsPerSource ? headRow : tailRow) + i;
             int route = src * slots + first - sendBase + i;
-#ifdef DEEPEP_LIQUID_STATIC
             // 用第 16 到 29 位记下同一来源有多少行连续，第 30 位标记这些行是否由接收端主动读取。
             // 分批计算时记录每个来源的行边界，后续读数据就能按表定位。
             if (!gather && slots > StandaloneSlots(local)) {
@@ -1447,7 +1393,6 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
             if (pull) {
                 route |= pullBit;
             }
-#endif
             if (merged) {
                 const int field = (src - (src > rank)) * stride + first - sendBase + i;
                 dstS[target] = src == rank ? localS[first + i + 32 * (rank + 1)] : wireS[field];
@@ -1519,9 +1464,7 @@ extern "C" __global__ __aicore__ void LiquidMap(__gm__ uint8_t* base, __gm__ int
 #endif
 }
 
-// 三种搬运分别把输入按专家排列、把输出按来源卡排列、把回传结果还原成原始行序。
-enum Move { Gather, Scatter, Unpack };
-#if defined(DEEPEP_LIQUID_STATIC) && defined(__DAV_C310_VEC__)
+#ifdef __DAV_C310_VEC__
 // 每次在八行内查找同一来源的连续数据，合并搬运请求，遇到下一张卡就另起一段。
 __aicore__ inline void GatherRuns(__gm__ uint32_t* wireQ, __gm__ float* wireS, __gm__ uint32_t* localQ,
                                   __gm__ float* localS, __gm__ uint32_t* dstQ, __gm__ float* dstS, __gm__ int32_t* ends,
@@ -1679,8 +1622,7 @@ __aicore__ inline void GatherRuns(__gm__ uint32_t* wireQ, __gm__ float* wireS, _
 }
 #endif
 
-// 按映射同步搬运量化值与比例，完成专家顺序和来源顺序之间的转换。
-template <int phase>
+// 只处理本卡收到的有效行。来自本卡的输入在打包区，其他卡的输入在接收区。
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void MoveRows(__gm__ uint32_t* wireQ, __gm__ float* wireS,
                                                                   __gm__ uint32_t* srcQ, __gm__ float* srcS,
                                                                   __gm__ uint32_t* dstQ, __gm__ float* dstS,
@@ -1691,65 +1633,37 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void MoveRows(__gm__ uint32_
     // 按核分行、按线程分列，保证每个位置都有人搬且只搬一次。
     const int tid = Simt::GetThreadIdx<0>();
     const int begin = rank ? ends[rank * local - 1] : 0;
-    const int end = ends[(rank + 1) * local - 1];
-    const int rows = phase == Unpack ? ends[16 * local - 1] : static_cast<int>(groups[local - 1]);
+    const int rows = static_cast<int>(groups[local - 1]);
     // 每个核按固定的行间隔领取任务，所有核合起来正好搬完整段。
     for (int row = Simt::GetBlockIdx(); row < rows; row += blocks) {
         const int mapped = index[row];
-        int from = row;
-        int to = row;
-        bool remote = false;
-        if constexpr (phase == Gather) {
-            remote = mapped / slots != rank;
-            from = remote ? mapped : begin + mapped % slots;
-        } else if constexpr (phase == Scatter) {
-            to = mapped;
-        } else {
-            remote = row < begin || row >= end;
-            from = remote ? row : rank * slots + row - begin;
-            to = mapped;
-        }
+        const bool remote = mapped / slots != rank;
+        const int from = remote ? mapped : begin + mapped % slots;
         auto* q = remote ? wireQ : srcQ;
         auto* s = remote ? wireS : srcS;
-        if (tid == 0) dstS[to] = s[from];
-#ifdef DEEPEP_LIQUID_STATIC
+        if (tid == 0) dstS[row] = s[from];
         // 把一整行从来源位置复制到表中指定的位置，每个线程只负责其中一部分。
-        CopyToken(q + from * width, dstQ + to * width, width);
-#else
-        for (int i = tid; i < width; i += threads) dstQ[to * width + i] = q[from * width + i];
-#endif
+        CopyToken(q + from * width, dstQ + row * width, width);
     }
 }
 
-// 按当前阶段选择行搬运方向，将激活与对应比例写入下游需要的布局。
+// 当建表和矩阵乘都没有顺带收集输入时，单独按专家整理输入。
 extern "C" __global__ __aicore__ void LiquidMove(__gm__ uint8_t* base, __gm__ uint32_t* srcQ, __gm__ float* srcS,
                                                  __gm__ uint32_t* dstQ, __gm__ float* dstS, __gm__ int32_t* ends,
-                                                 __gm__ int64_t* groups, __gm__ int32_t* index, Wire w,
-                                                 int phase LIQUID_TRACE_PARAM)
+                                                 __gm__ int64_t* groups, __gm__ int32_t* index, Wire w LIQUID_TRACE_PARAM)
 {
     // 这一步只安排向量核处理数据，矩阵核无需参与。
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
 #ifdef __DAV_C310_VEC__
     // 记录把各卡输入按专家顺序集中摆放的时间。
     LIQUID_TRACE_SCOPE(TraceStage::Gather, get_block_idx());
-    const int capacity = phase == Unpack ? w.slots : 16 * w.slots;
-    // 还原原始输入顺序时读回传区，其余搬运从接收区取数据。
-    auto* data = base + (phase == Unpack ? w.Return() : w.Inbox());
+    // 接收区先存 16 张卡的整数数据，后面紧跟每行对应的比例。
+    auto* data = base + w.Inbox();
     auto* q = reinterpret_cast<__gm__ uint32_t*>(data);
-    auto* s = reinterpret_cast<__gm__ float*>(data + capacity * w.width);
-    if (phase == Gather) {
-        // 按专家顺序收集输入，让同一个专家能连续读到自己的全部行。
-        Simt::VF_CALL<MoveRows<Gather>>(Simt::Dim3{threads}, q, s, srcQ, srcS, dstQ, dstS, ends, groups, index, w.rank,
-                                        w.slots, w.local, w.width / 4);
-    } else if (phase == Scatter) {
-        // 按输入来自哪张卡重新排列计算结果，方便按卡连续回传。
-        Simt::VF_CALL<MoveRows<Scatter>>(Simt::Dim3{threads}, q, s, srcQ, srcS, dstQ, dstS, ends, groups, index, w.rank,
-                                         w.slots, w.local, w.width / 4);
-    } else {
-        // 把返回的结果放回原始路由位置，后面按选中专家的顺序加权求和。
-        Simt::VF_CALL<MoveRows<Unpack>>(Simt::Dim3{threads}, q, s, srcQ, srcS, dstQ, dstS, ends, groups, index, w.rank,
-                                        w.slots, w.local, w.width / 4);
-    }
+    auto* s = reinterpret_cast<__gm__ float*>(data + 16 * w.slots * w.width);
+    // 按专家顺序收集输入，让同一个专家能连续读到自己的全部行。
+    Simt::VF_CALL<MoveRows>(Simt::Dim3{threads}, q, s, srcQ, srcS, dstQ, dstS, ends, groups, index, w.rank,
+                            w.slots, w.local, w.width / 4);
 #endif
 }
 }  // namespace liquid256
@@ -1765,18 +1679,17 @@ extern "C" void liquid_map(void* stream, uint8_t* base, int32_t* ends, int64_t* 
                                                                  localS, dstQ, dstS, w LIQUID_TRACE_ARG);
 }
 
-// 提交指定阶段的行重排任务，保持量化数据和行比例一一对应。
+// 把收集输入行的任务提交到当前执行流。
 extern "C" void liquid_move(void* stream, uint8_t* base, uint32_t* srcQ, float* srcS, uint32_t* dstQ, float* dstS,
                             int32_t* ends, int64_t* groups, int32_t* index, int rank, int slots, int width, int local,
-                            int capacitySlots, int phase LIQUID_TRACE_HOST_PARAM)
+                            int capacitySlots LIQUID_TRACE_HOST_PARAM)
 {
     liquid256::Wire w{rank, slots, width, local, capacitySlots};
-    // 启动行搬运任务，根据当前步骤整理输入、回传结果或恢复原顺序。
-    liquid256::LiquidMove<<<liquid256::blocks, nullptr, stream>>>(base, srcQ, srcS, dstQ, dstS, ends, groups, index, w,
-                                                                  phase LIQUID_TRACE_ARG);
+    // 每个核负责一部分输入行，按建表时记下的位置读取。
+    liquid256::LiquidMove<<<liquid256::blocks, nullptr, stream>>>(base, srcQ, srcS, dstQ, dstS, ends, groups, index,
+                                                                  w LIQUID_TRACE_ARG);
 }
 
-#ifdef DEEPEP_LIQUID_STATIC
 namespace liquid256 {
 #ifdef __DAV_C310_VEC__
 // 已完成的结果按专家、来源卡和原输入顺序排列。根据最后完成的那行，算出当前可以连续回给每张卡多少行。
@@ -2736,9 +2649,7 @@ extern "C" void liquid_combine(void* stream, uint8_t* base, int8_t* localQ, floa
     liquid256::LiquidCombine<<<liquid256::blocks, nullptr, stream>>>(base, localQ, localScale, inverse, ends, weights,
                                                                      y, w LIQUID_TRACE_ARG);
 }
-#endif
 
-#ifdef DEEPEP_LIQUID_STATIC
 namespace liquid256::gmm {
 // 小批量的输入已经按专家排好。两个向量核分摊权重展开，其中一个算中间激活时，另一个可以先读第二层权重。
 template <uint32_t width, uint32_t hidden, uint32_t banks, bool packets = false>
@@ -4208,5 +4119,3 @@ extern "C" void liquid_gmm_activation(void* stream, int8_t* x, uint8_t* packed, 
             localS, txQ, txS, index, down, downParams, downChannels, completion, wire LIQUID_TRACE_ARG);
     }
 }
-
-#endif

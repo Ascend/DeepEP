@@ -7,7 +7,7 @@
 
 // 量化就是把一行浮点数压成一组小整数，并记下一个比例。把整数乘回这个比例，就能近似还原原来的数值。
 // 矩阵乘的每个结果都是把两组数一一相乘再相加得到的，下文称为点积。
-// 把浮点输入压成整数，把压缩权重展开给矩阵核，最后按模型指定的顺序合并各专家结果。
+// 这里负责压缩输入和两层计算的输出，矩阵核只需要处理整数。
 // 独立算子和融合算子共用这些步骤，保证两种执行方式在相同的位置舍入。
 namespace liquid256 {
 using namespace AscendC;
@@ -23,85 +23,7 @@ constexpr int firstRowsPerSource = 84;
 constexpr int routeBits = 16;
 constexpr int routeMask = (1 << routeBits) - 1;
 
-// 每个字节保存两个四位权重。模型加载时已检查乘上步长再加偏移不会超过一个字节，因此两个值可以一起算。
-__simt_callee__ inline void DecodePair(__gm__ const uint8_t* packed, __gm__ const uint8_t* params,
-                                       __gm__ uint16_t* matrix, int j, int groups)
-{
-    const int tile = j / 32768;
-    constexpr int rowBytes = groupK == 64 ? 32 : 16;
-    const int row = (j / rowBytes) % 256;
-    const int group = j / (256 * (groupK / 2));
-    const int meta = (group * 256 + row) * 2;
-    const uint32_t byte = packed[j];
-    const uint32_t codes = (byte & 15) | ((byte & 240) << 4);
-    const uint32_t value = (codes * params[meta] + 257u * params[meta + 1]) ^ 0x8080u;
-    const int outRow = tile / groups * 256 + row;
-    auto* dst = matrix + (outRow * groups + tile % groups) * 128;
-    if constexpr (groupK == 64) {
-        auto* plane = reinterpret_cast<__gm__ uint8_t*>(dst) + (group % 4) * 64 + j % 32;
-        plane[0] = static_cast<uint8_t>(value);
-        plane[32] = static_cast<uint8_t>(value >> 8);
-    } else {
-        dst[(j / 4096) % 8 * 16 + j % 16] = value;
-    }
-}
-
-// 按分组参数展开指定专家的压缩权重，稀疏模式跳过没有输入行的专家。
-template <bool sparse>
-__simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void Decode(__gm__ const uint8_t* packed,
-                                                                __gm__ const uint8_t* params, __gm__ uint16_t* matrix,
-                                                                __gm__ const int64_t* ends, int pairs, int groups,
-                                                                int experts)
-{
-    // 每个线程从不同的压缩字节开始解码，让各核分担整层权重。
-    const int tid = Simt::GetBlockIdx() * threads + Simt::GetThreadIdx<0>();
-    // 每次运行，分给各专家的行数都可能变化。没有输入的专家可以跳过，后面专家的编号仍按原顺序使用。
-    const int spans = sparse ? experts : 1;
-    const int span = pairs / spans;
-    for (int e = 0; e < spans; ++e) {
-        if constexpr (sparse) {
-            if (ends[e] == (e == 0 ? 0 : ends[e - 1])) continue;
-        }
-        for (int j = e * span + tid; j < (e + 1) * span; j += blocks * threads) {
-            // 每次拆出两个压缩权重，按同一组步长和偏移恢复成两个带符号整数。
-            DecodePair(packed, params, matrix, j, groups);
-        }
-    }
-}
-
-enum Stage { Input, Activation, Return };
-
-// 按当前步骤选择要压缩的数值。输入先按列调整大小，两层之间先算激活值，第二层算完则直接取输出。
-template <int stage>
-__simt_callee__ inline float ReadValue(__gm__ const bfloat16_t* input, __gm__ const int32_t* dot,
-                                       __gm__ const float* channels, __gm__ const float* smooth, int row, int col,
-                                       int width, int expert, float rowScale)
-{
-    if constexpr (stage == Input) {
-        float x = static_cast<float>(input[row * width + col]);
-        return smooth == nullptr ? x : x * smooth[col];
-    } else if constexpr (stage == Activation) {
-        const int gate = col / 128 * 256 + col % 128;
-        const int src = row * width * 2 + gate;
-        const int scale = expert * width * 2 + gate;
-        // 还原门控值并按模型约定舍入，稍后用它决定每个通道能保留多少。
-        const float g = static_cast<float>(Simt::Cast<bfloat16_t, float, RoundMode::CAST_RINT>(
-            static_cast<float>(dot[src]) * rowScale * channels[scale]));
-        // 还原另一路待筛选的值，按相同的精度和门控值配对。
-        const float u = static_cast<float>(Simt::Cast<bfloat16_t, float, RoundMode::CAST_RINT>(
-            static_cast<float>(dot[src + 128]) * rowScale * channels[scale + 128]));
-        // 先用负的绝对值算指数，避免输入过大时指数溢出。
-        const float z = Simt::Exp(-Simt::Abs(g));
-        const float sigmoid = (g >= 0.0f ? 1.0f : z) / (1.0f + z);
-        // 用门控值决定另一组输入保留多少，再将结果舍入到模型要求的精度。
-        const auto act = Simt::Cast<bfloat16_t, float, RoundMode::CAST_RINT>(g * sigmoid * u);
-        return static_cast<float>(act) * smooth[col];
-    } else {
-        const float value = static_cast<float>(dot[row * width + col]) * rowScale * channels[expert * width + col];
-        // 让这一项先经历一次 BF16 舍入，和实际模型保存中间结果时一致。
-        return static_cast<float>(Simt::Cast<bfloat16_t, float, RoundMode::CAST_RINT>(value));
-    }
-}
+enum Stage { Activation, Return };
 
 // 用这一行绝对值最大的数除以 127，得到还原时要乘的比例，并修正除法带来的微小误差。
 __simt_callee__ inline float RowScale(float maximum)
@@ -124,68 +46,26 @@ __simt_callee__ inline int8_t RowCode(float value, float scale, float reciprocal
     return static_cast<int8_t>(Simt::Max(-127.0f, Simt::Min(127.0f, code)));
 }
 
-// 先找出每行绝对值最大的数，再用它确定比例。每行保存一组整数和一个比例。
-template <int stage>
-__simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void Quant(
-    __gm__ const bfloat16_t* input, __gm__ const int32_t* dot, __gm__ const float* channels,
-    __gm__ const float* rowScales, __gm__ const int32_t* expertIds, __gm__ const int64_t* ends,
-    __gm__ const float* smooth, __gm__ int8_t* codes, __gm__ float* scales, int count, int width)
-{
-    constexpr int warps = threads / 32;
-    // 按线程编号分到一行中的不同通道，一起找出这一行的最大幅度。
-    const int tid = Simt::GetThreadIdx<0>();
-    const int lane = tid % 32;
-    const int rows = stage == Input ? count : static_cast<int>(ends[count - 1]);
-    // 按核编号分摊输入行，处理完一行后跳到本核的下一行。
-    for (int row = Simt::GetBlockIdx() * warps + tid / 32; row < rows; row += blocks * warps) {
-        const int expert = stage == Input ? 0 : expertIds[row];
-        const float rowScale = stage == Input ? 1.0f : rowScales[row];
-        float maximum = 1.0e-12f;
-        for (int col = lane; col < width; col += 32) {
-            // 先按当前阶段的计算规则得到浮点值，用它寻找整行的峰值。
-            const float value = ReadValue<stage>(input, dot, channels, smooth, row, col, width, expert, rowScale);
-            // 每处理一个通道就比较绝对值，保留目前遇到的最大幅度。
-            maximum = Simt::Max(maximum, Simt::Abs(value));
-        }
-        // 汇总各线程的最大值，计算这一行共用的缩放系数。
-        const float scale = RowScale(Simt::WarpReduceMaxSync(maximum));
-        const float reciprocal = 1.0f / scale;
-        if (lane == 0) scales[row] = scale;
-        for (int col = lane; col < width; col += 32) {
-            // 行比例确定后，再取对应的浮点值用于编码。
-            const float value = ReadValue<stage>(input, dot, channels, smooth, row, col, width, expert, rowScale);
-            // 用同一行的比例把每个通道压缩成一个字节。
-            codes[row * width + col] = RowCode(value, scale, reciprocal);
-        }
-    }
-}
-
-#ifdef DEEPEP_LIQUID_STATIC
 // 每行由八组线程共同处理。先保留每个通道的值，等八组找出整行峰值，再用相同的比例量化。
-template <int stage, int width, bool g64Dispatch = false>
+template <int width, bool g64Dispatch = false>
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void QuantRow(
-    __gm__ const bfloat16_t* input, __gm__ const int32_t* dot, __gm__ const float* channels,
-    __gm__ const float* rowScales, __gm__ const int32_t* expertIds, __gm__ const int64_t* ends,
-    __gm__ const float* smooth, __gm__ int8_t* codes, __gm__ float* scales, int count, __ubuf__ float* partial,
-    __gm__ const int32_t* destinations)
+    __gm__ const bfloat16_t* input, __gm__ const float* smooth, __gm__ int8_t* codes, __gm__ float* scales,
+    int rows, __ubuf__ float* partial)
 {
     static_assert(width % threads == 0);
     constexpr int columns = width / threads;
     // 按线程编号分到一行中的不同通道，一起找出这一行的最大幅度。
     const int tid = Simt::GetThreadIdx<0>();
     const int lane = tid % 32;
-    const int rows = stage == Input ? count : static_cast<int>(ends[count - 1]);
     // 按核编号分摊输入行，处理完一行后跳到本核的下一行。
     for (int row = Simt::GetBlockIdx(); row < rows; row += blocks) {
-        const int expert = stage == Input ? 0 : expertIds[row];
-        const float rowScale = stage == Input ? 1.0f : rowScales[row];
-        const int target = destinations == nullptr ? row : destinations[row];
         float values[columns];
         float maximum = g64Dispatch ? 0.0f : 1.0e-12f;
 #pragma unroll
         for (int i = 0; i < columns; ++i) {
-            // 先算出本线程负责的几个通道，暂存在寄存器中等待整行比例。
-            values[i] = ReadValue<stage>(input, dot, channels, smooth, row, i * threads + tid, width, expert, rowScale);
+            const int col = i * threads + tid;
+            const float x = static_cast<float>(input[row * width + col]);
+            values[i] = smooth == nullptr ? x : x * smooth[col];
             // 每处理一个通道就比较绝对值，保留目前遇到的最大幅度。
             maximum = Simt::Max(maximum, Simt::Abs(values[i]));
         }
@@ -209,38 +89,32 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void QuantRow(
             reciprocal = scale > 1.0e-32f ? Simt::Fma(Simt::Fma(-estimate, p, 127.0f), 1.0f / p, estimate) : 0.0f;
         } else
             reciprocal = 1.0f / scale;
-        if (tid == 0) scales[target] = scale;
+        if (tid == 0) scales[row] = scale;
 #pragma unroll
         for (int i = 0; i < columns; ++i) {
             if constexpr (g64Dispatch)
                 // 先乘放大倍数再取最近整数，和分发输入的量化顺序一致。
-                codes[target * width + i * threads + tid] = static_cast<int8_t>(Simt::Rint(values[i] * reciprocal));
+                codes[row * width + i * threads + tid] = static_cast<int8_t>(Simt::Rint(values[i] * reciprocal));
             else
                 // 使用补偿后的行比例取整，减少临界值相差一个整数的问题。
-                codes[target * width + i * threads + tid] = RowCode(values[i], scale, reciprocal);
+                codes[row * width + i * threads + tid] = RowCode(values[i], scale, reciprocal);
         }
     }
 }
 
-// 按输入宽度选择每核要处理的行。函数参数与主机侧启动代码使用相同的指针类型，内部只读输入。
-template <int stage, int width, bool g64Dispatch = false>
-__global__ __aicore__ void LiquidQuantRow(__gm__ bfloat16_t* input, __gm__ const int32_t* dot,
-                                          __gm__ const float* channels, __gm__ const float* rowScales,
-                                          __gm__ const int32_t* expertIds, __gm__ const int64_t* ends,
-                                          __gm__ const float* smooth, __gm__ int8_t* codes, __gm__ float* scales,
-                                          int count, __gm__ const int32_t* destinations LIQUID_TRACE_PARAM)
+// 把一行浮点输入压成一行整数，保留对应的比例供接收端恢复数值。
+template <int width, bool g64Dispatch = false>
+__global__ __aicore__ void LiquidQuantRow(__gm__ bfloat16_t* input, __gm__ const float* smooth,
+                                          __gm__ int8_t* codes, __gm__ float* scales, int rows LIQUID_TRACE_PARAM)
 {
     // 这一步只需向量计算，矩阵核留给矩阵乘。
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
 #ifdef __DAV_C310_VEC__
-    // 根据本次量化的是输入、中间值还是输出，把时间记到对应阶段。
-    LIQUID_TRACE_SCOPE(stage == Input ? TraceStage::InputQuant
-                                      : (stage == Activation ? TraceStage::ActivationQuant : TraceStage::ReturnQuant),
-                       GetBlockIdx());
+    // 记录压缩输入的耗时，便于判断小批量的启动开销。
+    LIQUID_TRACE_SCOPE(TraceStage::InputQuant, GetBlockIdx());
     auto* partial = reinterpret_cast<__ubuf__ float*>(0);
-    // 让一个线程组共同处理一行，先求峰值再按同一比例编码。
-    Simt::VF_CALL<QuantRow<stage, width, g64Dispatch>>(Simt::Dim3{threads}, input, dot, channels, rowScales, expertIds,
-                                                       ends, smooth, codes, scales, count, partial, destinations);
+    // 每个核独立计算这一行的最大绝对值，再用同一比例压缩各列。
+    Simt::VF_CALL<QuantRow<width, g64Dispatch>>(Simt::Dim3{threads}, input, smooth, codes, scales, rows, partial);
 #endif
 }
 
@@ -250,12 +124,10 @@ extern "C" void liquid_static_quant(void* stream, bfloat16_t* x, float* smooth, 
 {
     if (width == 3840) {
         // 根据模型的输入宽度启动逐行量化，每条输入只生成一个缩放系数。
-        LiquidQuantRow<Input, 3840><<<blocks, nullptr, stream>>>(x, nullptr, nullptr, nullptr, nullptr, nullptr, smooth,
-                                                                 q, s, rows, nullptr LIQUID_TRACE_ARG);
+        LiquidQuantRow<3840><<<blocks, nullptr, stream>>>(x, smooth, q, s, rows LIQUID_TRACE_ARG);
     } else {
         // 根据模型的输入宽度启动逐行量化，每条输入只生成一个缩放系数。
-        LiquidQuantRow<Input, 4096><<<blocks, nullptr, stream>>>(x, nullptr, nullptr, nullptr, nullptr, nullptr, smooth,
-                                                                 q, s, rows, nullptr LIQUID_TRACE_ARG);
+        LiquidQuantRow<4096><<<blocks, nullptr, stream>>>(x, smooth, q, s, rows LIQUID_TRACE_ARG);
     }
 }
 
@@ -983,163 +855,19 @@ __global__ __aicore__ void LiquidProjection(__gm__ int32_t* dot, __gm__ float* c
 }
 }  // namespace row_quant
 
-// 根据层次和宽度提交静态投影后处理内核。
+// 第一层需要用平滑系数调整中间结果，第二层直接把结果压缩到回传位置。
 extern "C" void liquid_static_epilogue(void* stream, int32_t* dot, float* channels, float* rowScales,
                                        int32_t* expertIds, int64_t* ends, float* smooth, int8_t* q, float* s,
-                                       int32_t* destinations, int local, int width,
-                                       int largeBatch LIQUID_TRACE_HOST_PARAM)
+                                       int32_t* destinations, int local, int width LIQUID_TRACE_HOST_PARAM)
 {
-    if (largeBatch && smooth != nullptr) {
+    if (smooth != nullptr) {
         // 按当前输入宽度启动门控和逐行量化，准备第二层的输入。
         row_quant::LiquidProjection<Activation><<<blocks, nullptr, stream>>>(
             dot, channels, rowScales, expertIds, ends, smooth, q, s, destinations, local, width LIQUID_TRACE_ARG);
-    } else if (width == 1280) {
-        // 按当前输入宽度启动门控和逐行量化，准备第二层的输入。
-        LiquidQuantRow<Activation, 1280><<<blocks, nullptr, stream>>>(
-            nullptr, dot, channels, rowScales, expertIds, ends, smooth, q, s, local, nullptr LIQUID_TRACE_ARG);
-    } else if (width == 1536) {
-        // 按当前输入宽度启动门控和逐行量化，准备第二层的输入。
-        LiquidQuantRow<Activation, 1536><<<blocks, nullptr, stream>>>(
-            nullptr, dot, channels, rowScales, expertIds, ends, smooth, q, s, local, nullptr LIQUID_TRACE_ARG);
-    } else if (largeBatch) {
+    } else {
         // 按当前输出宽度启动第二层结果的还原和压缩，便于跨卡回传。
         row_quant::LiquidProjection<Return><<<blocks, nullptr, stream>>>(
             dot, channels, rowScales, expertIds, ends, nullptr, q, s, destinations, local, width LIQUID_TRACE_ARG);
-    } else if (width == 3840) {
-        // 按当前输出宽度启动第二层结果的还原和压缩，便于跨卡回传。
-        LiquidQuantRow<Return, 3840><<<blocks, nullptr, stream>>>(nullptr, dot, channels, rowScales, expertIds, ends,
-                                                                  nullptr, q, s, local, destinations LIQUID_TRACE_ARG);
-    } else {
-        // 按当前输出宽度启动第二层结果的还原和压缩，便于跨卡回传。
-        LiquidQuantRow<Return, 4096><<<blocks, nullptr, stream>>>(nullptr, dot, channels, rowScales, expertIds, ends,
-                                                                  nullptr, q, s, local, destinations LIQUID_TRACE_ARG);
     }
-}
-#endif
-
-// 每个核负责几列，按模型选出专家时的顺序，把各个专家的结果还原后加起来。
-__simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void Reduce(__gm__ const int8_t* codes, __gm__ const float* scales,
-                                                                __gm__ const float* weights, __gm__ bfloat16_t* output,
-                                                                int rows, int width)
-{
-    // 小批量按通道分工，同一通道依然按照原来选中专家的顺序相加。
-    // 将输出按列分给不同核，每个核仍按相同顺序累加专家结果。
-    for (int index = Simt::GetBlockIdx() * threads + Simt::GetThreadIdx<0>(); index < rows * width;
-         index += blocks * threads) {
-        const int row = index / width;
-        const int col = index % width;
-        float sum = 0.0f;
-        for (int slot = row * 8; slot < (row + 1) * 8; ++slot) {
-            const float value = static_cast<float>(codes[slot * width + col]) * scales[slot];
-            // 接收的整数结果还原后先按 BF16 精度舍入，再使用路由权重。
-            const auto received = Simt::Cast<bfloat16_t, float, RoundMode::CAST_RINT>(value);
-            volatile float weighted = static_cast<float>(received) * weights[slot];
-            sum += weighted;
-        }
-        // 按顺序加完这一项的所有专家贡献后，转成模型期望的输出精度。
-        output[index] = Simt::Cast<bfloat16_t, float, RoundMode::CAST_RINT>(sum);
-    }
-}
-
-// 分配权重解码工作，根据是否有专家边界选择完整或稀疏展开。
-extern "C" __global__ __aicore__ void DecodeKernel(__gm__ const uint8_t* packed, __gm__ const uint8_t* params,
-                                                   __gm__ uint16_t* matrix, __gm__ const int64_t* ends, int pairs,
-                                                   int groups, int experts)
-{
-    // 这一步只需向量计算，矩阵核留给矩阵乘。
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-#ifdef __DAV_C310_VEC__
-    if (ends != nullptr) {
-        // 只展开本批实际收到输入的专家权重，跳过空专家。
-        Simt::VF_CALL<Decode<true>>(Simt::Dim3{threads}, packed, params, matrix, ends, pairs, groups, experts);
-    } else {
-        // 没有专家行数表时，按存储顺序展开全部权重。
-        Simt::VF_CALL<Decode<false>>(Simt::Dim3{threads}, packed, params, matrix, ends, pairs, groups, experts);
-    }
-#endif
-}
-
-// 让多个线程一起压缩输入，每行写出一组整数和一个还原用的比例。
-extern "C" __global__ __aicore__ void QuantKernel(__gm__ const bfloat16_t* x, __gm__ const float* smooth,
-                                                  __gm__ int8_t* q, __gm__ float* s, int rows, int width)
-{
-    // 这一步只需向量计算，矩阵核留给矩阵乘。
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-#ifdef __DAV_C310_VEC__
-    __gm__ const int32_t* unusedInt = nullptr;
-    __gm__ const int64_t* unusedLong = nullptr;
-    __gm__ const float* unusedFloat = nullptr;
-    // 把每条浮点输入压成整数，同时输出每行各自的缩放系数。
-    Simt::VF_CALL<Quant<Input>>(Simt::Dim3{threads}, x, unusedInt, unusedFloat, unusedFloat, unusedInt, unusedLong,
-                                smooth, q, s, rows, width);
-#endif
-}
-
-// 根据刚算完的是第一层还是第二层，选择怎样把矩阵乘的结果转换成下一步需要的整数。
-extern "C" __global__ __aicore__ void LiquidEpilogue(__gm__ const int32_t* dot, __gm__ const float* channels,
-                                                     __gm__ const float* rowScales, __gm__ const int32_t* expertIds,
-                                                     __gm__ const int64_t* ends, __gm__ const float* smooth,
-                                                     __gm__ int8_t* q, __gm__ float* s, int local, int width,
-                                                     int activation)
-{
-    // 这一步只需向量计算，矩阵核留给矩阵乘。
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-#ifdef __DAV_C310_VEC__
-    __gm__ const bfloat16_t* unused = nullptr;
-    if (activation) {
-        // 将第一层两组输出做门控计算，再为第二层生成整数输入。
-        Simt::VF_CALL<Quant<Activation>>(Simt::Dim3{threads}, unused, dot, channels, rowScales, expertIds, ends, smooth,
-                                         q, s, local, width);
-    } else {
-        // 把第二层点积还原后按行压缩，供回传使用。
-        Simt::VF_CALL<Quant<Return>>(Simt::Dim3{threads}, unused, dot, channels, rowScales, expertIds, ends, smooth, q,
-                                     s, local, width);
-    }
-#endif
-}
-
-// 让多个核一起把各个专家的结果加起来，再按模型要求写成 BF16 浮点数。
-extern "C" __global__ __aicore__ void ReduceKernel(__gm__ const int8_t* q, __gm__ const float* s,
-                                                   __gm__ const float* weights, __gm__ bfloat16_t* y, int rows,
-                                                   int width)
-{
-    // 这一步只需向量计算，矩阵核留给矩阵乘。
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-#ifdef __DAV_C310_VEC__
-    // 按原始选择顺序把各专家的输出加权相加，恢复每条输入的输出。
-    Simt::VF_CALL<Reduce>(Simt::Dim3{threads}, q, s, weights, y, rows, width);
-#endif
 }
 }  // namespace liquid256
-
-// 把四位权重展开后交给矩阵核。已知每个专家负责哪些行时，就能跳过没收到输入的专家。
-extern "C" void liquid_decode(void* stream, uint8_t* packed, uint8_t* params, uint16_t* matrix, int64_t* ends,
-                              int pairs, int groups, int experts)
-{
-    // 启动权重展开任务，供后续整数矩阵乘使用。
-    liquid256::DecodeKernel<<<liquid256::blocks, nullptr, stream>>>(packed, params, matrix, ends, pairs, groups,
-                                                                    experts);
-}
-
-// 将输入量化任务提交到调用者的流，按需应用平滑系数。
-extern "C" void liquid_quant(void* stream, bfloat16_t* x, float* smooth, int8_t* q, float* s, int rows, int width)
-{
-    // 启动输入量化，每条输入共用一个缩放系数。
-    liquid256::QuantKernel<<<liquid256::blocks, nullptr, stream>>>(x, smooth, q, s, rows, width);
-}
-
-// 提交按路由权重归并各槽位输出的任务。
-extern "C" void liquid_reduce(void* stream, int8_t* q, float* s, float* weights, bfloat16_t* y, int rows, int width)
-{
-    // 启动跨专家加权求和，输出模型需要的浮点结果。
-    liquid256::ReduceKernel<<<liquid256::blocks, nullptr, stream>>>(q, s, weights, y, rows, width);
-}
-
-// 单独运行矩阵乘后，先把结果还原为浮点数，再压成下一步要用的整数。
-extern "C" void liquid_epilogue(void* stream, int32_t* dot, float* channels, float* rowScales, int32_t* expertIds,
-                                int64_t* ends, float* smooth, int8_t* q, float* s, int local, int width, int activation)
-{
-    // 根据当前层启动后处理，将点积转成中间激活或回传行。
-    liquid256::LiquidEpilogue<<<liquid256::blocks, nullptr, stream>>>(dot, channels, rowScales, expertIds, ends, smooth,
-                                                                      q, s, local, width, activation);
-}

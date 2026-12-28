@@ -14,8 +14,7 @@ extern "C" void liquid_short_input_quant(void* stream, bfloat16_t* x, float* smo
                                          int width LIQUID_TRACE_HOST_PARAM)
 {
     // 先把浮点输入压成整数，按短包约定为每行保存一个比例。
-    LiquidQuantRow<Input, 3840, true><<<blocks, nullptr, stream>>>(x, nullptr, nullptr, nullptr, nullptr, nullptr,
-                                                                   smooth, q, s, rows, nullptr LIQUID_TRACE_ARG);
+    LiquidQuantRow<3840, true><<<blocks, nullptr, stream>>>(x, smooth, q, s, rows LIQUID_TRACE_ARG);
 }
 
 #ifdef __DAV_C310_VEC__
