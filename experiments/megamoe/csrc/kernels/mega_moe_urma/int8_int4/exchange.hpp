@@ -109,9 +109,9 @@ extern "C" __global__ __aicore__ void LiquidBarrier(__gm__ uint8_t* base, int ra
     pipe.InitBuffer(storage, 32);
     auto* epoch = reinterpret_cast<__gm__ uint64_t*>(base + 2048);
     // 从显存读出上一次的轮次再加一，防止重复使用旧的完成标记。
-    const auto sequence = AscendC::ReadGmByPassDCache(epoch) + 1ULL;
+    const auto sequence = AscendC::ReadGmBypassDCache(epoch) + 1ULL;
     // 把新轮次记在本卡，后面用这个数核对对方的通知。
-    AscendC::WriteGmByPassDCache(epoch, static_cast<uint64_t>(sequence));
+    AscendC::WriteGmBypassDCache(epoch, static_cast<uint64_t>(sequence));
     // 等 16 张卡都进入这一轮，再允许它们复用同一片收发空间。
     MegaMoeUrma::RankBarrier(base, 0, rank, sequence, storage.Get<uint64_t>(), 0);
 #endif
@@ -483,9 +483,9 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
     const int dest = returning ? w.rank : peer;
     const int begin = dest * w.local;
     // 用前一个专家的结束行，算出这张卡的数据从哪里开始。
-    const int first = begin ? AscendC::ReadGmByPassDCache(ends + begin - 1) : 0;
+    const int first = begin ? AscendC::ReadGmBypassDCache(ends + begin - 1) : 0;
     // 用最后一个专家的结束行减去起点，得到本次要发送的行数。
-    const int count = AscendC::ReadGmByPassDCache(ends + begin + w.local - 1) - first;
+    const int count = AscendC::ReadGmBypassDCache(ends + begin + w.local - 1) - first;
     // 分发时送到输入区，回传时写到结果区，防止两批数据互相覆盖。
     const int offset = returning ? w.Return() : w.Inbox();
     const int capacity = returning ? w.slots : 16 * w.slots;
@@ -581,8 +581,7 @@ extern "C" void liquid_send(void* stream, uint8_t* base, int32_t* ends, uint8_t*
 namespace liquid256 {
 #ifdef DEEPEP_LIQUID_STATIC
 // 小批量时用一组线程共同扫描路由表，确定每行摆放的位置和每个专家的结束行。
-template <typename Index, bool saveRows = false>
-__simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteSmall(__gm__ const Index* ids, __gm__ int32_t* inverse,
+__simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteSmall(__gm__ const int32_t* ids, __gm__ int32_t* inverse,
                                                                     __gm__ int32_t* ends, int experts, int slots,
                                                                     __ubuf__ int32_t* targets)
 {
@@ -593,15 +592,15 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteSmall(__gm__ const
     // 按核和线程组分摊任务，每个输入位置或专家边界只算一次。
     for (int item = Simt::GetBlockIdx() * warps + tid / 32; item < slots + experts; item += blocks * warps) {
         const bool slot = item < slots;
-        const Index id = slot ? ids[item] : item - slots;
+        const int32_t id = slot ? ids[item] : item - slots;
         // 把被屏蔽的编号放在最后一个有效专家之后，以免占用正常输入的位置。
-        const int key = id >= 0 && id < experts ? static_cast<int>(id) : experts;
+        const int key = id >= 0 && id < experts ? id : experts;
         const int limit = slot ? item : slots;
         int count = 0;
         for (int j = lane; j < slots; j += 32) {
-            const Index other = ids[j];
+            const int32_t other = ids[j];
             // 把被屏蔽的编号放在最后一个有效专家之后，以免占用正常输入的位置。
-            const int dest = other >= 0 && other < experts ? static_cast<int>(other) : experts;
+            const int dest = other >= 0 && other < experts ? other : experts;
             count += dest < key || (dest == key && j < limit);
         }
         // 汇总各线程数出的排在前面的行数，得到当前行的位置或专家的结束位置。
@@ -609,7 +608,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteSmall(__gm__ const
         if (lane == 0) {
             if (slot) {
                 inverse[item] = prefix;
-                if constexpr (saveRows) targets[tid / 32] = key < experts ? prefix : slots;
+                targets[tid / 32] = key < experts ? prefix : slots;
             } else {
                 ends[key] = prefix;
             }
@@ -625,7 +624,7 @@ static_assert(maxSlots < (pullBit >> routeBits));
 constexpr int maxExperts = 640;
 constexpr int stripeUnit = 1 << 16;
 constexpr int countMask = stripeUnit - 1;
-static_assert(blocks * routeStripe >= maxSlots && maxSlots % threads == 0);
+static_assert(blocks * routeStripe >= maxSlots);
 static_assert(maxSlots < stripeUnit / 2);
 static_assert(16 * maxSlots <= (1U << routeBits));
 
@@ -884,8 +883,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(384) inline void ScanMergedStripe(__gm__ int
 }
 
 // 合并各组统计的行数，记下每条输入选中的每个专家在排序后对应哪一行。
-template <typename Index, int stripe = routeStripe, bool saveRows = false>
-__simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteLarge(__gm__ const Index* ids, __gm__ int32_t* inverse,
+template <int stripe>
+__simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteLarge(__gm__ const int32_t* ids, __gm__ int32_t* inverse,
                                                                     __gm__ int32_t* ends, __ubuf__ int32_t* histogram,
                                                                     int experts, int slots, __ubuf__ uint16_t* counts)
 {
@@ -896,54 +895,30 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteLarge(__gm__ const
     // 用核编号确定本核从哪个路由位置开始，避免多核重复处理。
     const int first = Simt::GetBlockIdx() * stripe;
     auto* keys = histogram + maxExperts + 1;
-    if (counts) {
-        const int aligned = first / 64 * 64;
-        int earlierValid = 0;
-        for (int e = tid; e < experts; e += threads) {
-            const int earlier = aligned && first < slots ? counts[maxExperts + e] : 0;
-            histogram[e] = counts[e] + earlier * stripeUnit;
-            earlierValid += earlier;
-        }
-        if (!tid) histogram[experts] = first < slots ? aligned * stripeUnit : 0;
-        // 等其他线程把计数表准备好，再开始往表里累加。
-        Simt::ThreadBarrier();
-        // 合计本组线程找到的有效行数，扣除它们后就知道有多少空位要放到末尾。
-        const int validInWarp = Simt::WarpReduceAddSync(earlierValid);
-        // 从本片之前的位置数里扣掉有效行，剩下的就是被屏蔽的数量。
-        if (!lane && validInWarp) Simt::AtomicAdd(histogram + experts, -validInWarp * stripeUnit);
-        const int j = aligned + tid;
-        if (j < slots && j < first + stripe) {
-            const Index id = ids[j];
-            // 把被屏蔽的编号放在最后一个有效专家之后，以免占用正常输入的位置。
-            const int key = id >= 0 && id < experts ? static_cast<int>(id) : experts;
-            if (j < first)
-                // 补上分片起点前未满一整组的命中，避免两片把结果写到同一行。
-                Simt::AtomicAdd(histogram + key, stripeUnit);
-            else
-                keys[j - first] = key;
-        }
-    } else {
-        for (int e = tid; e <= experts; e += threads) histogram[e] = 0;
-        // 等其他线程把计数表准备好，再开始往表里累加。
-        Simt::ThreadBarrier();
-        // 先把用到的编号都读进来，再逐个更新共享计数，减少边读边等待的时间。
-        Index batch[maxSlots / threads];
-#pragma unroll
-        for (int i = 0; i < maxSlots / threads; ++i) {
-            const int j = tid + i * threads;
-            if (j < slots) batch[i] = ids[j];
-        }
-#pragma unroll
-        for (int i = 0; i < maxSlots / threads; ++i) {
-            const int j = tid + i * threads;
-            if (j >= slots) continue;
-            const Index id = batch[i];
-            // 把被屏蔽的编号放在最后一个有效专家之后，以免占用正常输入的位置。
-            const int key = id >= 0 && id < experts ? static_cast<int>(id) : experts;
-            // 把同一专家的命中数安全地加在一起，同时统计排在本片之前的行。
-            Simt::AtomicAdd(histogram + key, j < first ? stripeUnit + 1 : 1);
-            if (j >= first && j < first + stripe) keys[j - first] = key;
-        }
+    const int aligned = first / 64 * 64;
+    int earlierValid = 0;
+    for (int e = tid; e < experts; e += threads) {
+        const int earlier = aligned && first < slots ? counts[maxExperts + e] : 0;
+        histogram[e] = counts[e] + earlier * stripeUnit;
+        earlierValid += earlier;
+    }
+    if (!tid) histogram[experts] = first < slots ? aligned * stripeUnit : 0;
+    // 等其他线程把计数表准备好，再开始往表里累加。
+    Simt::ThreadBarrier();
+    // 合计本组线程找到的有效行数，扣除它们后就知道有多少空位要放到末尾。
+    const int validInWarp = Simt::WarpReduceAddSync(earlierValid);
+    // 从本片之前的位置数里扣掉有效行，剩下的就是被屏蔽的数量。
+    if (!lane && validInWarp) Simt::AtomicAdd(histogram + experts, -validInWarp * stripeUnit);
+    const int j = aligned + tid;
+    if (j < slots && j < first + stripe) {
+        const int32_t id = ids[j];
+        // 把被屏蔽的编号放在最后一个有效专家之后，以免占用正常输入的位置。
+        const int key = id >= 0 && id < experts ? id : experts;
+        if (j < first)
+            // 补上分片起点前未满一整组的命中，避免两片把结果写到同一行。
+            Simt::AtomicAdd(histogram + key, stripeUnit);
+        else
+            keys[j - first] = key;
     }
     // 等所有线程都数完，再把每个专家的行数换算成结束位置。
     Simt::ThreadBarrier();
@@ -992,68 +967,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteLarge(__gm__ const
         const int row = start + Simt::WarpReduceAddSync(count) + histogram[key] / stripeUnit;
         if (lane == 0) {
             inverse[first + i] = row;
-            if constexpr (saveRows) histogram[mapOffset / sizeof(int32_t) + i] = key < experts ? row : slots;
+            histogram[mapOffset / sizeof(int32_t) + i] = key < experts ? row : slots;
         }
-    }
-}
-
-// 按路由规模选择计数和扫描路径，写出各专家结束位置及反向索引。
-template <typename Index>
-__global__ __aicore__ void LiquidRoute(__gm__ Index* ids, __gm__ int32_t* inverse, __gm__ int32_t* ends, int experts,
-                                       int slots LIQUID_TRACE_PARAM)
-{
-    // 这一步只安排向量核处理数据，矩阵核无需参与。
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-#ifdef __DAV_C310_VEC__
-    // 记录本核整理专家编号和计算目标行所用的时间。
-    LIQUID_TRACE_SCOPE(TraceStage::Route, get_block_idx());
-    if (slots <= shortSlots) {
-        __ubuf__ int32_t* unused = nullptr;
-        // 输入较少，直接数出每个位置前面应该排几行，同时算出专家的结束行。
-        Simt::VF_CALL<RouteSmall<Index>>(Simt::Dim3{threads}, ids, inverse, ends, experts, slots, unused);
-    } else {
-        auto* histogram = reinterpret_cast<__ubuf__ int32_t*>(0);
-        __ubuf__ uint16_t* counts = nullptr;
-        if constexpr (sizeof(Index) == 4) {
-            if (slots >= 2048) {
-                // 初始化本核的搬运和向量指令状态，准备处理这一批数据。
-                InitSocState();
-                // 在片上留出整批专家编号的位置，统计时可以反复使用。
-                LocalTensor<uint32_t> data(TPosition::VECCALC, routeIdsOffset, maxSlots);
-                GlobalTensor<uint32_t> source;
-                // 指定模型提供的专家编号从哪里读，后面用它确定每条输入的去向。
-                source.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ids));
-                // 一次取回本卡这批的全部专家编号，后面可在片上反复统计。
-                DataCopy(data, source, slots);
-                // 编号到齐就通知向量核开始统计，不必等后面的输入行。
-                SetFlag<HardEvent::MTE2_V>(0);
-                // 等专家编号全部读入，防止统计时混入上一批的编号。
-                WaitFlag<HardEvent::MTE2_V>(0);
-                counts = reinterpret_cast<__ubuf__ uint16_t*>(countsOffset);
-                // 先按专家数出总行数和本片之前的行数，减少后面逐个比较的工作。
-                RouteCounts(reinterpret_cast<__ubuf__ uint32_t*>(data.GetPhyAddr()), counts, experts, slots,
-                            get_block_idx() * routeStripe / 64 * 64);
-                // 确保所有计数都已经写好，后续线程才可以用它们计算目标位置。
-                PipeBarrier<PIPE_V>();
-            }
-        }
-        // 合并各段的计数，得到每条路由的目标行和每个专家的结束行。
-        Simt::VF_CALL<RouteLarge<Index>>(Simt::Dim3{threads}, ids, inverse, ends, histogram, experts, slots, counts);
-    }
-#endif
-}
-
-// 为当前批次提交路由建表内核，供后续按专家打包。
-extern "C" void liquid_route(void* stream, int32_t* ids, int32_t* inverse, int32_t* ends, int experts, int slots,
-                             int bytes LIQUID_TRACE_HOST_PARAM)
-{
-    if (bytes == 8) {
-        // 输入的专家编号占 8 字节，用相同宽度读取，避免把一个编号拆成两个。
-        LiquidRoute<int64_t><<<blocks, nullptr, stream>>>(reinterpret_cast<int64_t*>(ids), inverse, ends, experts,
-                                                          slots LIQUID_TRACE_ARG);
-    } else {
-        // 按每个编号 4 字节读取，为后续打包计算每行该写到哪里。
-        LiquidRoute<int32_t><<<blocks, nullptr, stream>>>(ids, inverse, ends, experts, slots LIQUID_TRACE_ARG);
     }
 }
 
@@ -1073,64 +988,6 @@ __simt_callee__ inline void CopyToken(__gm__ const uint32_t* src, __gm__ uint32_
         const int col = i * threads + lane;
         if (col < words) dst[col] = value[i];
     }
-}
-
-// 沿用发送和回传共用的行号表，同时排列每条输入的整数值和比例。
-__simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void PackDispatch(
-    __gm__ const uint32_t* q, __gm__ const float* scale, __gm__ const int32_t* inverse, __gm__ const int32_t* ends,
-    __gm__ uint32_t* packed, __gm__ float* packedScale, int experts, int slots, int words)
-{
-    // 确定本核负责哪条输入，再由各线程分摊它的列。
-    const int block = Simt::GetBlockIdx();
-    // 线程编号决定它在这一行里负责搬哪几列。
-    const int tid = Simt::GetThreadIdx<0>();
-    const int valid = ends[experts - 1];
-    if (slots <= shortSlots) {
-        for (int tile = block; tile < slots * 4; tile += blocks) {
-            const int row = inverse[tile / 4];
-            if (row >= valid) continue;
-            const int col = tile % 4 * threads + tid;
-            const int token = tile / 32;
-            if (col < words) packed[row * words + col] = q[token * words + col];
-            if (col == 0) packedScale[row] = scale[token];
-        }
-        return;
-    }
-    for (int slot = block; slot < slots; slot += blocks) {
-        const int row = inverse[slot];
-        if (row >= valid) continue;
-        const int token = slot / 8;
-        // 把原始输入的整行复制到该专家对应的位置，同一行命中多个专家时各写一份。
-        CopyToken(q + token * words, packed + row * words, words);
-        if (tid == 0) packedScale[row] = scale[token];
-    }
-}
-
-// 将已量化输入整理成按对端和专家连续存放的发送区。
-extern "C" __global__ __aicore__ void LiquidPackDispatch(__gm__ uint32_t* q, __gm__ float* scale,
-                                                         __gm__ int32_t* inverse, __gm__ int32_t* ends,
-                                                         __gm__ uint32_t* packed, __gm__ float* packedScale,
-                                                         int experts, int slots, int width LIQUID_TRACE_PARAM)
-{
-    // 这一步只安排向量核处理数据，矩阵核无需参与。
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-#ifdef __DAV_C310_VEC__
-    // 记录这一核按专家打包输入的时间，方便与前面建表的时间分开看。
-    LIQUID_TRACE_SCOPE(TraceStage::Pack, get_block_idx());
-    // 让线程按建好的行号表搬运输入，缩放系数和这一行写到同一位置。
-    Simt::VF_CALL<PackDispatch>(Simt::Dim3{threads}, q, scale, inverse, ends, packed, packedScale, experts, slots,
-                                width / 4);
-#endif
-}
-
-// 在当前流提交独立打包步骤，复用已生成的路由映射。
-extern "C" void liquid_pack_dispatch(void* stream, uint32_t* q, float* scale, int32_t* inverse, int32_t* ends,
-                                     uint32_t* packed, float* packedScale, int experts, int slots,
-                                     int width LIQUID_TRACE_HOST_PARAM)
-{
-    // 在当前执行流上启动独立打包任务，复用上一步算好的路由表。
-    LiquidPackDispatch<<<blocks, nullptr, stream>>>(q, scale, inverse, ends, packed, packedScale, experts, slots,
-                                                    width LIQUID_TRACE_ARG);
 }
 
 namespace row_quant {
@@ -1277,8 +1134,8 @@ __schedmode__(1) __global__ __aicore__
                 }
             }
             // 八组线程算出这条输入对应的八个目标行，留在核内供打包时查找。
-            Simt::VF_CALL<RouteSmall<int32_t, true>>(Simt::Dim3{threads}, ids, inverse, ends, experts, slots,
-                                                     reinterpret_cast<__ubuf__ int32_t*>(targets.GetPhyAddr()));
+            Simt::VF_CALL<RouteSmall>(Simt::Dim3{threads}, ids, inverse, ends, experts, slots,
+                                      reinterpret_cast<__ubuf__ int32_t*>(targets.GetPhyAddr()));
             // 把目标行号算完的消息交给按行打包的代码。
             SetFlag<HardEvent::V_S>(0);
             // 等目标行号算好，写入时才能把每个输入送到正确的专家。
@@ -1323,16 +1180,16 @@ __schedmode__(1) __global__ __aicore__
                                                 reinterpret_cast<__ubuf__ const int32_t*>(scaleOffset), stripe, slots);
             } else if (stripe == 32) {
                 // 本核负责 32 个路由位置，给每个位置算出按专家排列后的行号。
-                Simt::VF_CALL<RouteLarge<int32_t, 32, true>>(Simt::Dim3{threads}, ids, inverse, ends, histogram,
-                                                             experts, slots, counts);
+                Simt::VF_CALL<RouteLarge<32>>(Simt::Dim3{threads}, ids, inverse, ends, histogram,
+                                              experts, slots, counts);
             } else if (stripe == 64) {
                 // 本核负责 64 个路由位置，用前面分片的计数确定这些行接在哪里。
-                Simt::VF_CALL<RouteLarge<int32_t, 64, true>>(Simt::Dim3{threads}, ids, inverse, ends, histogram,
-                                                             experts, slots, counts);
+                Simt::VF_CALL<RouteLarge<64>>(Simt::Dim3{threads}, ids, inverse, ends, histogram,
+                                              experts, slots, counts);
             } else {
                 // 大批量时每核最多处理 80 个位置，末片只给实际存在的输入分配行号。
-                Simt::VF_CALL<RouteLarge<int32_t, routeStripe, true>>(Simt::Dim3{threads}, ids, inverse, ends,
-                                                                      histogram, experts, slots, counts);
+                Simt::VF_CALL<RouteLarge<routeStripe>>(Simt::Dim3{threads}, ids, inverse, ends, histogram,
+                                                       experts, slots, counts);
             }
             // 把目标行号算完的消息交给按行打包的代码。
             SetFlag<HardEvent::V_S>(0);
@@ -1461,103 +1318,7 @@ extern "C" void liquid_route_pack_int8(void* stream, int32_t* ids, int32_t* inve
                                                          slots, width, base, rank LIQUID_TRACE_ARG);
 }
 
-// 每行只做一次量化，再把同一份结果和比例分给所有命中的专家。
-extern "C" __global__ __aicore__ void LiquidSmoothDispatch(__gm__ bfloat16_t* x, __gm__ float* smooth,
-                                                           __gm__ int32_t* inverse, __gm__ int32_t* ends,
-                                                           __gm__ int8_t* packed, __gm__ float* packedScale,
-                                                           int experts, int slots, int width LIQUID_TRACE_PARAM)
-{
-    // 这一步只安排向量核处理数据，矩阵核无需参与。
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-#ifdef __DAV_C310_VEC__
-    // 记录这一核按专家打包输入的时间，方便与前面建表的时间分开看。
-    LIQUID_TRACE_SCOPE(TraceStage::Pack, GetBlockIdx());
-    // 由核编号决定从哪一行开始量化。
-    const int first = GetBlockIdx();
-    // 用参与核数作为行间距，保证每一条输入只量化一次。
-    const int stride = GetBlockNum();
-    const int tokens = slots / 8;
-    const int valid = ends[experts - 1];
-    if (first >= tokens || valid == 0) return;
-    TPipe pipe;
-    TQue<QuePosition::VECIN, 2> inputs;
-    TQue<QuePosition::VECOUT, 2> outputs;
-    TBuf<TPosition::VECCALC> scratch;
-    // 交替读入两行输入，一行计算时可以搬入下一行。
-    pipe.InitBuffer(inputs, 2, width * sizeof(bfloat16_t));
-    // 一块空间留给当前量化行，另一块可以同时向外写出上一行。
-    pipe.InitBuffer(outputs, 2, width + 32);
-    // 一半保存当前行的中间值，另一半保存多行共用的通道系数。
-    pipe.InitBuffer(scratch, 2 * width * sizeof(float));
-    GlobalTensor<bfloat16_t> gX;
-    GlobalTensor<float> gSmooth, gScales;
-    GlobalTensor<int8_t> gCodes;
-    // 指向本卡输入，后面按原始行号取数据。
-    gX.SetGlobalBuffer(x);
-    // 指向整层共用的通道调整系数，后面只需读入一次。
-    gSmooth.SetGlobalBuffer(smooth);
-    // 指定按专家重排后的整数激活写到哪里。
-    gCodes.SetGlobalBuffer(packed);
-    // 指定对应行的缩放系数写到哪里。
-    gScales.SetGlobalBuffer(packedScale);
-    // 从临时空间中分出一行浮点数据，供量化时保存中间结果。
-    auto scratchRow = scratch.Get<float>();
-    // 把临时区交给向量计算，供逐通道保存量化前的浮点值。
-    auto* values = reinterpret_cast<__ubuf__ float*>(scratchRow.GetPhyAddr());
-    // 预先取回本层共用的通道系数，后面逐行量化时反复使用。
-    DataCopy(scratchRow[width], gSmooth, width);
-    // 为即将读入的浮点行取一块空闲空间。
-    auto initial = inputs.AllocTensor<bfloat16_t>();
-    // 先读第一行，为接下来边计算边读后续行做准备。
-    DataCopy(initial, gX[first * width], width);
-    // 记下已发起读取的输入行，计算时按原顺序取出。
-    inputs.EnQue(initial);
-    for (int token = first; token < tokens; token += stride) {
-        if (token + stride < tokens) {
-            // 为即将读入的浮点行取一块空闲空间。
-            auto next = inputs.AllocTensor<bfloat16_t>();
-            // 计算当前行之前就发起下一行读取，让计算和搬运重叠。
-            DataCopy(next, gX[(token + stride) * width], width);
-            // 记下已发起读取的输入行，计算时按原顺序取出。
-            inputs.EnQue(next);
-        }
-        // 取出队列中最早读好的一行，准备量化。
-        auto data = inputs.DeQue<bfloat16_t>();
-        // 为当前行的整数结果和比例申请一块输出空间。
-        auto out = outputs.AllocTensor<int8_t>();
-        // 把这一行调整到合适的数值范围并压成整数，供所有命中的专家复用。
-        SmoothRow(reinterpret_cast<__ubuf__ bfloat16_t*>(data.GetPhyAddr()), values + width, values,
-                  reinterpret_cast<__ubuf__ int8_t*>(out.GetPhyAddr()), width / 64);
-        // 当前行量化完成，原始浮点输入占用的空间可以装下一行。
-        inputs.FreeTensor(data);
-        // 将压缩好的行交给负责写出数据的单元。
-        outputs.EnQue(out);
-        // 取出刚刚量化完成的一行，按目标行号分发给多个专家。
-        auto ready = outputs.DeQue<int8_t>();
-        for (int slot = token * 8; slot < token * 8 + 8; ++slot) {
-            const int target = inverse[slot];
-            if (target >= valid) continue;
-            // 把同一行量化结果复制到各个有效专家对应的目标位置。
-            DataCopy(gCodes[target * width], ready, width);
-            // 按相同的行号保存量化比例，确保后续能还原这条输入。
-            DataCopyPad(gScales[target], ready[width].ReinterpretCast<float>(), {1U, 4U, 0U, 0U, 0U});
-        }
-        // 确认这行已交给所有命中的专家，才把输出空间还给下一行。
-        outputs.FreeTensor(ready);
-    }
-#endif
-}
 }  // namespace row_quant
-
-// 在指定流提交平滑量化和按槽位分发的独立内核。
-extern "C" void liquid_smooth_dispatch(void* stream, bfloat16_t* x, float* smooth, int32_t* inverse, int32_t* ends,
-                                       int8_t* packed, float* packedScale, int experts, int slots,
-                                       int width LIQUID_TRACE_HOST_PARAM)
-{
-    // 复用已算好的位置表，单独完成浮点输入的量化与按专家排列。
-    row_quant::LiquidSmoothDispatch<<<blocks, nullptr, stream>>>(x, smooth, inverse, ends, packed, packedScale, experts,
-                                                                 slots, width LIQUID_TRACE_ARG);
-}
 #endif
 
 // 发送时按来源卡摆放，计算时按专家摆放。为每个有效输入算出两种位置的对应关系。

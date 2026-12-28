@@ -229,8 +229,8 @@ __aicore__ inline void DirectEpoch(__gm__ uint8_t* base, int rank, int peer)
 }
 #endif
 // 把短批激活、专家编号、路由权重和比例打成一包，使接收卡能自行选出本地行。
-template <int bs, typename Id>
-__aicore__ inline void StageToken(__gm__ uint8_t* base, __gm__ Id* route, __gm__ int8_t* x, __gm__ float* scale,
+template <int bs>
+__aicore__ inline void StageToken(__gm__ uint8_t* base, __gm__ int32_t* route, __gm__ int8_t* x, __gm__ float* scale,
                                   __gm__ int64_t* ends, __gm__ int32_t* map, __gm__ int32_t* expert,
                                   __gm__ int32_t* stats, __gm__ int8_t* q, __gm__ float* scales, Wire w, int block,
                                   __gm__ uint8_t* w1, __gm__ uint8_t* p1, __gm__ float* weights LIQUID_TRACE_PARAM)
@@ -253,7 +253,7 @@ __aicore__ inline void StageToken(__gm__ uint8_t* base, __gm__ Id* route, __gm__
             GlobalTensor<int8_t> data;
             // 指向原始输入的整数行，装包时一次读入。
             data.SetGlobalBuffer(x);
-            GlobalTensor<Id> ids;
+            GlobalTensor<int32_t> ids;
             // 从本卡的专家选择表取出每条输入要交给谁。
             ids.SetGlobalBuffer(route);
             GlobalTensor<float> sf;
@@ -271,29 +271,8 @@ __aicore__ inline void StageToken(__gm__ uint8_t* base, __gm__ Id* route, __gm__
                         {false, 0U, 0U, 0.0f});
             // 把数据行后面的空间用来存放 32 位专家编号。
             auto header = payload[dataSize].ReinterpretCast<int32_t>();
-            if constexpr (sizeof(Id) == 4) {
-                // 专家编号本来就是 32 位，直接放进报文的编号区。
-                DataCopy(header, ids, slots);
-            } else {
-                // 为较宽的专家编号留一块临时空间，转换时不会覆盖已经装好的内容。
-                LocalTensor<Id> tmp(TPosition::VECCALC, stride, slots);
-                // 先把较宽的编号读进临时区，随后逐个转成报文规定的宽度。
-                DataCopy(tmp, ids, slots);
-                // 把读取完成的时间点标出来，避免后面使用尚未搬完的数据。
-                SetFlag<HardEvent::MTE2_S>(1);
-                // 等编号全部读入，才能逐个检查它们是否属于有效范围。
-                WaitFlag<HardEvent::MTE2_S>(1);
-                for (int j = 0; j < slots; ++j) {
-                    // 取出一个原始编号，检查它是否对应有效专家。
-                    Id id = tmp.GetValue(j);
-                    // 只保留有效的专家编号，其他位置统一写成表示跳过的 -1。
-                    header.SetValue(j, id >= 0 && id < 384 ? static_cast<int>(id) : -1);
-                }
-                // 标记专家编号已经全部转换完，允许写入对方的接收区。
-                SetFlag<HardEvent::S_MTE3>(1);
-                // 等转换过的编号写完，才能把它们和激活一起发出去。
-                WaitFlag<HardEvent::S_MTE3>(1);
-            }
+            // 专家编号已经统一成 32 位，直接放在输入和路由权重之间。
+            DataCopy(header, ids, slots);
             // 标出这次装包最后一项已经读完的位置。
             SetFlag<HardEvent::MTE2_MTE3>(0);
             // 确认激活、权重和缩放系数已经装好，避免发出半个包。
@@ -724,8 +703,7 @@ __simd_vf__ inline void FoldPeers(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* d
 #endif
 
 // 不同核分担不同行和列。每个核把自己负责的那部分结果按卡号顺序相加。
-template <typename Id>
-__aicore__ inline void CombinePackets(__gm__ uint8_t* base, __gm__ Id* ids, __gm__ bfloat16_t* y, Wire w,
+__aicore__ inline void CombinePackets(__gm__ uint8_t* base, __gm__ int32_t* ids, __gm__ bfloat16_t* y, Wire w,
                                       int block LIQUID_TRACE_PARAM)
 {
 #ifdef __DAV_C310_VEC__
@@ -771,7 +749,7 @@ __aicore__ inline void CombinePackets(__gm__ uint8_t* base, __gm__ Id* ids, __gm
         auto* inbox = base + w.Return();
         int peers[8], slots[8], count = 0;
         for (int s = 0; s < 8; ++s) {
-            Id id = ids[8 * token + s];
+            const int32_t id = ids[8 * token + s];
             if (id < 0 || id >= 384) continue;
             int peer = id / 24, j = 0;
             while (j < count && peers[j] < peer) ++j;
@@ -1000,14 +978,14 @@ __aicore__ inline void OwnerBody(__gm__ int8_t* x, __gm__ uint8_t* w1, __gm__ ui
 }
 
 // 组织短批分发、接收端建表、专家计算和卡内加权归并，返回后按卡序规约。
-template <int bs, typename Id>
+template <int bs>
 __schedmode__(1) __global__ __aicore__
     void LiquidRouteShortPeerFold(__gm__ int8_t* rx, __gm__ uint8_t* w1, __gm__ uint8_t* p1, __gm__ int64_t* ends,
                                   __gm__ int32_t* dot, __gm__ float* c1, __gm__ float* sx, __gm__ int32_t* experts,
                                   __gm__ float* smooth, __gm__ int8_t* qa, __gm__ float* sa, __gm__ int32_t* completion,
                                   __gm__ uint8_t* base, __gm__ int8_t* input, __gm__ float* inputScale,
                                   __gm__ int32_t* stats, __gm__ int32_t* map, __gm__ uint8_t* w2, __gm__ uint8_t* p2,
-                                  __gm__ float* c2, __gm__ Id* ids, __gm__ float* weights, __gm__ bfloat16_t* out,
+                                  __gm__ float* c2, __gm__ int32_t* ids, __gm__ float* weights, __gm__ bfloat16_t* out,
                                   Wire w LIQUID_TRACE_PARAM)
 {
     // 让一个矩阵核配两个向量核，同时处理矩阵乘和数据收发。
@@ -1094,24 +1072,16 @@ __schedmode__(1) __global__ __aicore__
 extern "C" void liquid_short_forward(void* stream, int8_t* rx, uint8_t* w1, uint8_t* p1, int64_t* ends, int32_t* dot,
                                      float* c1, float* sx, int32_t* experts, float* smooth, int8_t* qa, float* sa,
                                      int32_t* completion, uint8_t* base, int8_t* input, float* inputScale,
-                                     int32_t* stats, int32_t* map, uint8_t* w2, uint8_t* p2, float* c2, void* ids,
-                                     float* weights, bfloat16_t* out, int rank, int slots, int capacity,
-                                     int bytes LIQUID_TRACE_HOST_PARAM)
+                                     int32_t* stats, int32_t* map, uint8_t* w2, uint8_t* p2, float* c2, int32_t* ids,
+                                     float* weights, bfloat16_t* out, int rank, int slots, int capacity LIQUID_TRACE_HOST_PARAM)
 {
     Wire w{rank, slots, 3840, 24, capacity};
-// 按实际批量和专家编号宽度启动短包计算，使用 28 个矩阵核及配套的向量核。
-#define SHORT_LAUNCH(B, T)                                                                                           \
-    LiquidRouteShortPeerFold<B, T><<<28, nullptr, stream>>>(                                                         \
-        rx, w1, p1, ends, dot, c1, sx, experts, smooth, qa, sa, completion, base, input, inputScale, stats, map, w2, \
-        p2, c2, reinterpret_cast<T*>(ids), weights, out, w LIQUID_TRACE_ARG)
-// 每条输入有 8 个路由位置，按位置总数选择批量，再按编号所占字节选择读取方式。
-#define SHORT_BS(B)                   \
-    case (B) * 8:                     \
-        if (bytes == 8) {             \
-            SHORT_LAUNCH(B, int64_t); \
-        } else {                      \
-            SHORT_LAUNCH(B, int32_t); \
-        }                             \
+// 每条输入选择 8 个专家。按实际行数启动短包计算，让 28 个矩阵核和对应的向量核一起工作。
+#define SHORT_BS(B)                                                                                                  \
+    case (B) * 8:                                                                                                    \
+        LiquidRouteShortPeerFold<B><<<28, nullptr, stream>>>(                                                        \
+            rx, w1, p1, ends, dot, c1, sx, experts, smooth, qa, sa, completion, base, input, inputScale, stats, map, \
+            w2, p2, c2, ids, weights, out, w LIQUID_TRACE_ARG);                                                      \
         break
     // 下面每一项处理对应数量的真实输入行，避免为了凑满一批而多发数据。
     switch (slots) {
@@ -1133,7 +1103,6 @@ extern "C" void liquid_short_forward(void* stream, int8_t* rx, uint8_t* w1, uint
         SHORT_BS(16);
     }
 #undef SHORT_BS
-#undef SHORT_LAUNCH
 }
 
 }  // namespace liquid256::gmm

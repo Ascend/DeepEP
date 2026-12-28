@@ -47,14 +47,12 @@ class UrmaKernels(LiquidKernels):
             if group_k == 64:
                 self.lib.liquid_short_input_quant.argtypes = list(self.lib.liquid_quant.argtypes)
                 self.lib.liquid_short_input_quant.restype = None
-                self.lib.liquid_short_forward.argtypes = [ctypes.c_void_p] * 24 + [ctypes.c_int] * 4
+                self.lib.liquid_short_forward.argtypes = [ctypes.c_void_p] * 24 + [ctypes.c_int] * 3
                 self.lib.liquid_short_forward.restype = None
             self.lib.liquid_standalone_slots.argtypes = [ctypes.c_int]
             self.lib.liquid_standalone_slots.restype = ctypes.c_int
             self.lib.liquid_gmm_activation.argtypes = [ctypes.c_void_p] * 23 + [ctypes.c_int] * 6
             self.lib.liquid_gmm_activation.restype = None
-            self.lib.liquid_route.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 3
-            self.lib.liquid_route.restype = None
             self.lib.liquid_route_pack.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 3
             self.lib.liquid_route_pack.restype = None
             self.lib.liquid_route_pack_int8.argtypes = [
@@ -63,10 +61,6 @@ class UrmaKernels(LiquidKernels):
                 ctypes.c_int,
             ]
             self.lib.liquid_route_pack_int8.restype = None
-            self.lib.liquid_pack_dispatch.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 3
-            self.lib.liquid_pack_dispatch.restype = None
-            self.lib.liquid_smooth_dispatch.argtypes = self.lib.liquid_pack_dispatch.argtypes
-            self.lib.liquid_smooth_dispatch.restype = None
             self.lib.liquid_return.argtypes = [ctypes.c_void_p] * 10 + [ctypes.c_int] * 6
             self.lib.liquid_return.restype = None
             self.lib.liquid_combine_return.argtypes = [ctypes.c_void_p] * 15 + [ctypes.c_int] * 6
@@ -76,11 +70,8 @@ class UrmaKernels(LiquidKernels):
         if trace:
             for function in (
                 *((self.lib.liquid_short_forward, self.lib.liquid_short_input_quant) if group_k == 64 else ()),
-                self.lib.liquid_route,
                 self.lib.liquid_route_pack,
                 self.lib.liquid_route_pack_int8,
-                self.lib.liquid_pack_dispatch,
-                self.lib.liquid_smooth_dispatch,
                 self.lib.liquid_send,
                 self.lib.liquid_map,
                 self.lib.liquid_move,
@@ -134,7 +125,7 @@ class UrmaPlan:
             print(prefix, message % args, file=sys.stderr, flush=True)
 
     # 将短批输入和路由交给融合内核，由接收卡合并本卡命中后再按卡序归并。
-    def _short_packets(self, buf, kernels, weights, x, y, stats, trace_args):
+    def _short_packets(self, buf, kernels, weights, ids, x, y, stats, trace_args):
         import torch
 
         rank, slots, width, local, capacity = self.wire
@@ -144,7 +135,6 @@ class UrmaPlan:
         else:
             self._log("短包输入 通过 kernels.quantize 提交 liquid_short_input_quant，将 BF16 平滑量化为 INT8")
             data, scale = kernels.quantize(x, weights.w1.smooth, trace_args=trace_args, g64_dispatch=True)
-        ids = buf.topk_idx[: self.bs]
         rows = 16 * slots
         ends = torch.empty(local, dtype=torch.int64, device=self.device)
         # Forward slot descriptor, inverse row and (BS > 1) cached per-hit weight bits.
@@ -187,7 +177,6 @@ class UrmaPlan:
             rank,
             slots,
             capacity,
-            ids.element_size(),
             *trace_args,
         )
         self._log("短包前向已提交，输出 BF16")
@@ -221,9 +210,13 @@ class UrmaPlan:
                 timer is not None,
                 stats is not None,
             )
+        # 专家编号只有 -1 和 0 到 639。融合计算统一用 32 位编号，原本就是 32 位时直接复用。
+        ids = buf.topk_idx[: self.bs].flatten()
+        if kernels.fused:
+            ids = ids.int()
         if kernels.fused and local == 24 and self.bs in kernels.packet_batch_sizes and weights.w1.spec.group_k == 64:
             self._log("选择 _short_packets，命中每卡 24 专家、G64、短包批量范围")
-            return self._short_packets(buf, kernels, weights, x, y, stats, trace_args)
+            return self._short_packets(buf, kernels, weights, ids, x, y, stats, trace_args)
         lib = kernels.lib
 
         # Fetch the stream immediately before every direct launch. torch_npu
@@ -232,42 +225,18 @@ class UrmaPlan:
         def context():
             return torch.npu.current_stream(self.device).npu_stream, self.base
 
-        # ``slots`` is the flattened per-rank TopK size. The static route-pack
-        # path can publish its first dispatch prefix while the receiver's MIX
-        # kernel builds the local expert map and schedules later GET ranges.
-        ids = buf.topk_idx[: self.bs].flatten()
         experts = local * 16
         fuse_smooth = kernels.fused and x is not None
-        # All ranks must use the same wire layout even when callers use
-        # different index widths. Preflight bounds the IDs to [-1, 383].
         send_in_pack = self.hybrid and not fuse_smooth
-        if send_in_pack:
-            ids = ids.int()
-        index_bytes = ids.element_size()
-        route_pack = kernels.fused and index_bytes == 4
         self._log(
-            "路由决策 experts=%d 索引字节数=%d route_pack=%s fuse_smooth=%s send_in_pack=%s",
+            "路由决策 experts=%d fuse_smooth=%s send_in_pack=%s",
             experts,
-            index_bytes,
-            route_pack,
             fuse_smooth,
             send_in_pack,
         )
         if kernels.fused:
             inverse = torch.empty(slots, dtype=torch.int32, device=self.device)
             ends = inverse.new_empty(experts)
-            if not route_pack:
-                self._log("提交 liquid_route，生成原始槽位到打包行的映射 inverse 和专家累计行数 ends")
-                lib.liquid_route(
-                    torch.npu.current_stream(self.device).npu_stream,
-                    ids.data_ptr(),
-                    inverse.data_ptr(),
-                    ends.data_ptr(),
-                    experts,
-                    slots,
-                    index_bytes,
-                    *trace_args,
-                )
         else:
             self._log("分步路由 按专家编号和原始槽位排序，统计命中数并计算专家前缀和")
             dest = torch.where((ids >= 0) & (ids < experts), ids, experts).int()
@@ -296,43 +265,26 @@ class UrmaPlan:
             else:
                 packed = data.new_empty((slots, width), dtype=torch.int8), scales.new_empty(slots)
                 dispatch_q = packed[0].data_ptr()
-            if route_pack:
-                pack = lib.liquid_route_pack if fuse_smooth else lib.liquid_route_pack_int8
-                peer_args = () if fuse_smooth else (self.base if send_in_pack else None, rank)
-                if self._log_enabled:
-                    self._log("提交 %s，融合路由建表和打包，内核负责首批分发=%s", pack.__name__, send_in_pack)
-                pack(
-                    torch.npu.current_stream(self.device).npu_stream,
-                    ids.data_ptr(),
-                    inverse.data_ptr(),
-                    ends.data_ptr(),
-                    data.data_ptr(),
-                    scales.data_ptr(),
-                    dispatch_q,
-                    packed[1].data_ptr(),
-                    experts,
-                    slots,
-                    width,
-                    *peer_args,
-                    *trace_args,
-                )
-            else:
-                pack = lib.liquid_smooth_dispatch if fuse_smooth else lib.liquid_pack_dispatch
-                if self._log_enabled:
-                    self._log("提交 %s，按 inverse 重排激活及比例", pack.__name__)
-                pack(
-                    torch.npu.current_stream(self.device).npu_stream,
-                    data.data_ptr(),
-                    scales.data_ptr(),
-                    inverse.data_ptr(),
-                    ends.data_ptr(),
-                    dispatch_q,
-                    packed[1].data_ptr(),
-                    experts,
-                    slots,
-                    width,
-                    *trace_args,
-                )
+            # 建表时就记下每行的目标位置，直接按这个位置写入数据和比例。
+            pack = lib.liquid_route_pack if fuse_smooth else lib.liquid_route_pack_int8
+            peer_args = () if fuse_smooth else (self.base if send_in_pack else None, rank)
+            if self._log_enabled:
+                self._log("提交 %s，融合路由建表和打包，内核负责首批分发=%s", pack.__name__, send_in_pack)
+            pack(
+                torch.npu.current_stream(self.device).npu_stream,
+                ids.data_ptr(),
+                inverse.data_ptr(),
+                ends.data_ptr(),
+                data.data_ptr(),
+                scales.data_ptr(),
+                dispatch_q,
+                packed[1].data_ptr(),
+                experts,
+                slots,
+                width,
+                *peer_args,
+                *trace_args,
+            )
         else:
             self._log("分步打包 按路由排列索引同步重排激活和比例")
             tokens = (permutation // 8).long()
