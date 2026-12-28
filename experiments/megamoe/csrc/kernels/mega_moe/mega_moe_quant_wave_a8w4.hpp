@@ -12,7 +12,7 @@
 #include "common/mega_moe_utils.hpp"
 #include "common/mega_moe_schedule_policy.hpp"
 #include "common/gmm2_async_channels.hpp"
-#include "quantized/mega_moe_quant_arch35.hpp"
+#include "mega_moe_quant_arch35.hpp"
 
 namespace MegaMoeOptimizedImpl {
 
