@@ -14,6 +14,7 @@ import random
 
 ROUTES = ("balanced", "random", "hot_expert", "hot_rank", "local", "remote", "ring", "empty_experts")
 DATA = ("normal", "uniform", "zero", "small", "sparse", "cancellation", "outliers", "labels")
+MX_OPS = ("mxfp8_alltoallv_gmm", "mxfp8_gmm_alltoallv")
 
 
 @dataclass(frozen=True)
@@ -39,7 +40,7 @@ class CaseSpec:
     def __post_init__(self):
         if self.expected_error not in (None, "experts", "zero_input", "dtype", "route_dtype", "route_sum", "capacity"):
             raise ValueError("unknown expected error contract")
-        if self.operator not in {"alltoallv_gmm", "gmm_alltoallv", "composition"}:
+        if self.operator not in {"alltoallv_gmm", "gmm_alltoallv", "composition", *MX_OPS}:
             raise ValueError("unknown operator")
         if self.ep_size not in (1, 2, 4, 8) or self.local_experts < 1:
             raise ValueError("invalid EP size or local expert count")
@@ -52,8 +53,20 @@ class CaseSpec:
             raise ValueError("unknown route/data distribution")
         if self.route_device not in ("host", "cpu", "npu"):
             raise ValueError("route_device must be host/cpu/npu")
-        if self.export and self.operator != "alltoallv_gmm":
+        if self.export and self.operator not in ("alltoallv_gmm", "mxfp8_alltoallv_gmm"):
             raise ValueError("export is only defined for alltoallv_gmm")
+        if self.operator in MX_OPS and (
+            self.export != (self.operator == "mxfp8_alltoallv_gmm")
+            or self.preallocate
+            or self.tiling is not None
+            or self.expected_error
+            or not self.explicit_received
+            or self.route_device != "npu"
+            or self.route not in ("balanced", "random", "hot_expert")
+            or (self.x_data, self.w_data) not in (("labels", "sparse"), ("uniform", "uniform"))
+            or any(d % 256 or d > 8192 for d in (self.k, self.n))
+        ):
+            raise ValueError("unsupported MXFP8 accuracy case")
 
     @property
     def case_id(self):
@@ -95,6 +108,40 @@ def pairwise(factors):
 
 
 def generate(suite="smoke", seed=20260920, random_count=24):
+    if suite == "mxfp8":
+        dispatch, combine = MX_OPS
+        boundary = CaseSpec(
+            operator=dispatch,
+            ep_size=4,
+            local_experts=7,
+            seed=seed,
+            export=True,
+            m=2689,
+            k=768,
+            n=512,
+            route="hot_expert",
+            x_data="labels",
+            w_data="sparse",
+            scenario={"category": "mxfp8_boundary"},
+        )
+        wide = replace(boundary, local_experts=32, route="balanced", m=131, k=8192, n=256)
+        dense = replace(
+            boundary,
+            m=131072,
+            k=3584,
+            route="random",
+            x_data="uniform",
+            w_data="uniform",
+            scenario={"category": "mxfp8_dense"},
+        )
+        return [
+            boundary,
+            replace(boundary, operator=combine, export=False),
+            wide,
+            replace(wide, operator=combine, export=False, k=256, n=8192),
+            *(replace(dense, n=n) for n in (3072, 6144)),
+            *(replace(dense, operator=combine, export=False, k=k, n=3584) for k in (3072, 6144)),
+        ]
     if suite in ("model", "generalization", "all"):
         from .catalog import generate_catalog
 

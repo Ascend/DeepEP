@@ -29,7 +29,8 @@ python -m experiments.ep_gmm_fused.tests.run accuracy --suite generalization --e
 本次检视问题的 CPU 回归（不初始化 NPU）：
 
 ```bash
-python -m pytest tests/runtime/test_ep_gmm_fused_build.py experiments/ep_gmm_fused/tests/test_regressions.py -q
+python -m pytest tests/runtime/test_ep_gmm_fused_build.py tests/runtime/test_ep_gmm_fused_mxfp8.py \
+  experiments/ep_gmm_fused/tests/test_regressions.py -q
 ```
 
 上述回归也检查 Python 中的 EP8 固定参数、EP4 配置匹配范围、旧五字段兼容和两/三缓冲资源边界；
@@ -55,6 +56,25 @@ UB 的 Python 检查和真实 wheel 切换检查不依赖 Torch；Host C++ 检�
 
 重新编译安装后，运行 `accuracy --suite generalization --category ub_regression`，
 覆盖 EP2、自路由、N=2176 的默认配置、29 行合法边界及 30 行拒绝边界；另执行 smoke 精度回归。
+
+### MXFP8 真机回归
+
+使用启用 `DEEPEP_BUILD_EP_GMM_FUSED` 的新 wheel，单机 EP4 在仓库根目录执行。
+
+```bash
+python -m experiments.ep_gmm_fused.tests.run accuracy --suite mxfp8 --dry-run
+python -m experiments.ep_gmm_fused.tests.run accuracy --suite mxfp8 --timeout 180
+```
+
+此套件只支持 accuracy，独立于原 BF16 的 smoke、model、generalization 和 all。
+采用固定的 CPU 参考，`--golden-block-rows` 控制每次比较的行数。
+默认进程组模式还会在启动算子前调用 `validate_mxfp8_routes` 核对全组计数。
+各 rank 更换输入后再次核对 BF16 输出，分发还逐字节核对 E4M3FN 数据和 E8M0 scale。
+
+- `--category mxfp8_boundary` 覆盖双缓冲回绕、3 个 rank 零接收，以及每卡 32 个专家时的 8192→256 分发和 256→8192 回传。
+- `--category mxfp8_dense` 使用不均衡路由，每卡 7 个专家、131072 行，独立核对 3584→3072/6144 分发和 3072/6144→3584 回传。
+
+### BF16 用例目录
 
 生成器和 runner 覆盖真实路由分布检查、同一实例动态调用序列与超时、
 零接收/尾块/容量边界，以及合法调度配置扫描。设备执行仍需 Ascend950 验收。

@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 
-from .cases import CaseSpec
+from .cases import MX_OPS, CaseSpec
 from .installed import load_installed_ep_gmm_fused
 from ..reference.golden import route_matrix
 from ..reference.routing import route_statistics
@@ -212,7 +212,8 @@ def run(args):
     validate_accuracy = args.mode != "bench"
     scenario = case.scenario or {}
     if args.mode != "accuracy" and (
-        case.expected_error
+        case.operator in MX_OPS
+        or case.expected_error
         or scenario.get("category") == "state_reuse"
         or scenario.get("contract") == "reject_zero_input"
     ):
@@ -247,7 +248,7 @@ def run(args):
     if (case.scenario or {}).get("category") == "domain_isolation":
         case = replace(case, seed=case.seed + domain_id * 10000019)
         report["execution_case"] = case.record()  # Distinct data catches cross-domain leakage.
-    if validate_accuracy and args.golden_backend == "npu-fp32":
+    if validate_accuracy and case.operator not in MX_OPS and args.golden_backend == "npu-fp32":
         # Fail explicitly on runtimes without an exposed FP32 precision control.
         if not hasattr(torch_npu.npu, "matmul") or not hasattr(torch_npu.npu.matmul, "allow_hf32"):
             raise RuntimeError("npu-fp32 golden requires torch_npu.npu.matmul.allow_hf32")
@@ -263,7 +264,13 @@ def run(args):
             raise ValueError("multi-domain tests require group bootstrap")
         with package.udma_group(**init):
             scenario = case.scenario or {}
-            if scenario.get("category") == "state_reuse":
+            if case.operator in MX_OPS:
+                from .mxfp8 import check_mxfp8
+
+                report.update(
+                    check_mxfp8(case, ep_rank, package, f"npu:{local_rank}", init.get("group"), args.golden_block_rows)
+                )
+            elif scenario.get("category") == "state_reuse":
                 if args.mode != "accuracy":
                     raise ValueError("state-reuse sequences are accuracy-only")
                 report["accuracy"] = run_sequence(
@@ -307,7 +314,7 @@ def run(args):
             if (
                 args.mode == "accuracy"
                 and not case.expected_error
-                and scenario.get("category") != "state_reuse"
+                and call is not None
                 and not scenario.get("contract") == "reject_zero_input"
             ):
                 # Reuse the same out buffers and route tables with changed input data.

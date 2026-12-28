@@ -8,7 +8,7 @@ from typing import Mapping, Optional, Sequence, Tuple, Union
 
 import torch
 
-from .runtime import get_udma_config
+from .runtime import _control_device, get_udma_config
 from ._tiling import TILING_FIELDS, validate_tiling
 
 
@@ -362,6 +362,208 @@ def gmm_alltoallv(
     if out is None:
         return torch.ops.deep_ep_ep_gmm_fused.grouped_mat_mul_all_to_allv_udma(*arguments, **tiling_arguments)
     return torch.ops.deep_ep_ep_gmm_fused.grouped_mat_mul_all_to_allv_udma_out(*arguments, out, **tiling_arguments)
+
+
+_MX_TRAILER_BYTES = 256
+_MX_MAX_LOCAL_EXPERTS = 32
+
+
+def validate_mxfp8_routes(
+    local_tokens_per_expert: RouteInput,
+    global_tokens_per_local_expert: RouteInput,
+    *,
+    group: torch.distributed.ProcessGroup,
+    expert_num: int,
+    output_rows: int,
+    received_rows: int,
+) -> None:
+    """Debug a route collectively before dispatch or combine, outside the hot path.
+
+    All ranks must call in the same order with the EP group passed to udma_group.
+    output_rows is the dispatch input size M and received_rows is the local GMM
+    size R. This diagnostic reads back device counts and synchronizes all peers.
+    """
+    config = get_udma_config()
+    dist = torch.distributed
+    if group is None or tuple(dist.get_process_group_ranks(group)) != config.members:
+        raise ValueError("group must match the EP group used to initialize UDMA")
+    size = config.world_size
+
+    def counts(route, name):
+        if torch.is_tensor(route):
+            if route.layout != torch.strided or route.is_nested or str(route.device) not in ("cpu", config.device):
+                raise ValueError(f"{name} must be a dense CPU or local NPU tensor")
+            route = route.cpu()
+        return _host_route_values(route, name)
+
+    # A fixed-size record lets all ranks reject even a malformed table or a
+    # different expert count. A zero header signals a local validation error.
+    record = torch.zeros(1 + 2 * size * _MX_MAX_LOCAL_EXPERTS, dtype=torch.int64, device="cpu")
+    try:
+        send = counts(local_tokens_per_expert, "local_tokens_per_expert")
+        recv = counts(global_tokens_per_local_expert, "global_tokens_per_local_expert")
+        experts, m, r = counts([expert_num, output_rows, received_rows], "expert and row counts")
+    except (TypeError, ValueError):
+        experts = 0
+    if (
+        0 < experts <= size * _MX_MAX_LOCAL_EXPERTS
+        and experts % size == 0
+        and len(send) == len(recv) == experts
+        and 0 < m == sum(send) < 1 << 32
+        and r == sum(recv) < 1 << 32
+    ):
+        record[: 1 + 2 * experts] = torch.tensor([experts, *send, *recv], device="cpu")
+    record = record.to(_control_device(group, config.device))
+    peers = [torch.empty_like(record) for _ in range(size)]
+    dist.all_gather(peers, record, group=group)
+    routes = torch.stack([peer.cpu() for peer in peers])
+    if not routes[0, 0] or not torch.all(routes[:, 0] == routes[0, 0]):
+        raise ValueError("invalid MXFP8 route counts, row totals or expert topology on one or more ranks")
+    send, recv = routes[:, 1 : 1 + 2 * experts].reshape(size, 2, size, -1).unbind(1)
+    if not torch.all(send.sum((1, 2)) == send[0].sum()):
+        raise ValueError("output_rows must be equal on all ranks")
+    if not torch.equal(send, recv.transpose(0, 1)):
+        raise ValueError("send and receive counts disagree across ranks")
+
+
+def _pack_mxfp8(data: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    # Keep the E4M3FN and E8M0 bytes in the same UDMA row. The kernel reads
+    # K // 32 bytes of scale from a fixed-size, zero-padded trailer.
+    if data.shape[0] == 0:
+        return scale.new_empty((0, data.shape[-1] + _MX_TRAILER_BYTES))
+    payload = data.view(torch.uint8)
+    scales = scale.flatten(-2)
+    padding = _MX_TRAILER_BYTES - scales.shape[-1]
+    if padding:
+        zeros = scales.new_zeros((*scales.shape[:-1], padding))
+        return torch.cat((payload, scales, zeros), dim=-1)
+    return torch.cat((payload, scales), dim=-1)
+
+
+def _mxfp8_inputs(x, x_scale, weight, weight_scale, local, global_counts, ep_size, expert_num):
+    config = get_udma_config()
+    if ep_size != config.world_size:
+        raise ValueError("TP=1 requires ep_size == UDMA world_size")
+    if expert_num <= 0 or expert_num % ep_size:
+        raise ValueError("expert_num must be positive and divisible by ep_size")
+    if expert_num // ep_size > _MX_MAX_LOCAL_EXPERTS:
+        raise ValueError("MXFP8 supports at most 32 local experts")
+    if x.ndim != 2:
+        raise ValueError("x must have shape [m, k]")
+    k = x.shape[1]
+    if weight.ndim != 3 or weight.shape[0] != expert_num // ep_size or weight.shape[2] != k:
+        raise ValueError("weight must have shape [expert_num / ep_size, n, k]")
+    if any(d < 256 or d > 8192 or d % 256 for d in (k, weight.shape[1])):
+        raise ValueError("k and n must be multiples of 256 in [256, 8192]")
+    for name, data, scale in (("x", x, x_scale), ("weight", weight, weight_scale)):
+        if data.dtype != torch.float8_e4m3fn or scale.dtype != torch.uint8:
+            raise TypeError(f"{name} must be float8_e4m3fn and {name}_scale must be uint8")
+        if scale.shape != (*data.shape[:-1], k // 64, 2):
+            raise ValueError(f"{name}_scale must match {name} with its last dimension replaced by [k // 64, 2]")
+        if data.device != x.device or scale.device != x.device:
+            raise ValueError(f"{name} and {name}_scale must be on the same device as x")
+        if not data.is_contiguous() or not scale.is_contiguous():
+            raise ValueError(f"{name} and {name}_scale must be contiguous")
+    return (
+        _normalize_route(local, "local_tokens_per_expert", x, expert_num),
+        _normalize_route(global_counts, "global_tokens_per_local_expert", x, expert_num),
+    )
+
+
+def mxfp8_alltoallv_gmm(
+    x: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    local_tokens_per_expert: RouteInput,
+    global_tokens_per_local_expert: RouteInput,
+    *,
+    ep_size: int,
+    expert_num: int,
+    received_rows: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Dispatch MXFP8 rows and apply the destination experts' weights.
+
+    Contiguous E4M3FN inputs are [M,K] and [local_experts,N,K]. Their uint8
+    E8M0 scales replace K by [K//64,2]. K and N are multiples of 256 up to
+    8192. M is positive and common to all ranks. Route tables follow
+    :func:`alltoallv_gmm`. Pass received_rows=sum(global_tokens_per_local_expert)
+    to avoid synchronizing an NPU route table. Incorrect row counts can cause
+    out-of-bounds writes. For debugging, call :func:`validate_mxfp8_routes` first.
+
+    Returns BF16 [R,N], E4M3FN [R,K] and uint8 [R,K//64,2], in local expert
+    then source-rank order. The exported rows own their storage for backward.
+    """
+    (local, local_host), (global_counts, global_host) = _mxfp8_inputs(
+        x, x_scale, weight, weight_scale, local_tokens_per_expert, global_tokens_per_local_expert, ep_size, expert_num
+    )
+    m, k = x.shape
+    if m == 0:
+        raise ValueError("dispatch requires a positive x.shape[0]")
+    if local_host is not None and sum(local_host) != m:
+        raise ValueError("sum(local_tokens_per_expert) must equal x.shape[0]")
+    received_rows = _normalize_received_rows(received_rows, global_counts, global_host, ep_size * m)
+    output, exported = torch.ops.deep_ep_ep_gmm_fused.mxfp8_alltoallv_gmm(
+        _pack_mxfp8(x, x_scale),
+        _pack_mxfp8(weight, weight_scale),
+        local,
+        global_counts,
+        ep_size,
+        expert_num,
+        received_rows,
+    )
+    if received_rows == 0:
+        return output, x.new_empty((0, k)), x_scale.new_empty((0, k // 64, 2))
+    # Even single-row slices can alias the full packed allocation after
+    # contiguous(). Clone them separately so replay can own each tensor.
+    data = exported[:, :k].clone(memory_format=torch.contiguous_format)
+    scale = exported[:, k : k + k // 32].clone(memory_format=torch.contiguous_format)
+    return output, data.view(torch.float8_e4m3fn), scale.view(received_rows, k // 64, 2)
+
+
+def mxfp8_gmm_alltoallv(
+    x: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    local_tokens_per_expert: RouteInput,
+    global_tokens_per_local_expert: RouteInput,
+    *,
+    ep_size: int,
+    expert_num: int,
+    output_rows: Optional[int] = None,
+) -> torch.Tensor:
+    """Apply local MXFP8 grouped matmuls and return BF16 rows to their source.
+
+    Use the original dispatch tables, without exchanging them. The data,
+    weight and scale layouts match :func:`mxfp8_alltoallv_gmm`. Local input
+    rows equal sum(global_tokens_per_local_expert), possibly zero. Pass
+    output_rows=sum(local_tokens_per_expert) to avoid synchronizing the NPU.
+    Incorrect row counts can cause out-of-bounds writes. For debugging,
+    call :func:`validate_mxfp8_routes` first.
+    """
+    (local, local_host), (global_counts, global_host) = _mxfp8_inputs(
+        x, x_scale, weight, weight_scale, local_tokens_per_expert, global_tokens_per_local_expert, ep_size, expert_num
+    )
+    if global_host is not None and sum(global_host) != x.shape[0]:
+        raise ValueError("sum(global_tokens_per_local_expert) must equal x.shape[0]")
+    if output_rows is None:
+        output_rows = sum(local_host) if local_host is not None else int(local.sum().item())
+    elif isinstance(output_rows, bool) or not isinstance(output_rows, Integral):
+        raise TypeError("output_rows must be an integer")
+    if local_host is not None and output_rows != sum(local_host):
+        raise ValueError("output_rows does not match sum(local_tokens_per_expert)")
+    if output_rows <= 0 or x.shape[0] > ep_size * output_rows:
+        raise ValueError("output_rows must be positive and ep_size * output_rows must cover the received rows")
+    return torch.ops.deep_ep_ep_gmm_fused.mxfp8_gmm_alltoallv(
+        _pack_mxfp8(x, x_scale),
+        _pack_mxfp8(weight, weight_scale),
+        local,
+        global_counts,
+        ep_size,
+        expert_num,
+        int(output_rows),
+    )
 
 
 # Descriptive aliases share the callable, signature and return contract.
