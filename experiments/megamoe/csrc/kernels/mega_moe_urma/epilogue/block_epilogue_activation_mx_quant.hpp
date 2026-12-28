@@ -88,6 +88,8 @@ public:
     __aicore__ inline void UpdateNextProblem(const ProblemShape& problemShape);
 
 private:
+    __aicore__ inline void StoreActivationTile(const BlockShape& blockShape, const BlockCoord& blockCoord,
+                                               uint16_t pingpongIdx);
     using UbPointers = Detail::ActivationMxQuantUbPointers<DataTypeIn>;
 
     __aicore__ inline void RunMxQuantTile(const UbPointers& ubPointers, uint16_t validRowCount,
@@ -399,16 +401,12 @@ template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t 
           bool IsInterleaved_, bool SeparateSwiGluSigmoid_>
 __aicore__ inline void
 BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeightsPrefetch, IsInterleaved_,
-                               SeparateSwiGluSigmoid_>::operator()(const BlockShape& blockShape,
-                                                                   const BlockCoord& blockCoord, uint16_t pingpongIdx)
+                               SeparateSwiGluSigmoid_>::StoreActivationTile(const BlockShape& blockShape,
+                                                                            const BlockCoord& blockCoord,
+                                                                            uint16_t pingpongIdx)
 {
-    uint32_t tileRowCount = Get<M_VALUE>(blockShape);     // 128
-    uint32_t tileColumnCount = Get<N_VALUE>(blockShape);  // 256
-
-    if (tileRowCount == 0) {
-        return;
-    }
-
+    const uint32_t tileRowCount = Get<M_VALUE>(blockShape);
+    const uint32_t tileColumnCount = Get<N_VALUE>(blockShape);
     uint64_t yOffset = Get<Y_IDX>(blockCoord);
     uint64_t yScaleOffset = Get<Y_SCALE_IDX>(blockCoord);
     __ubuf__ DataTypeIn* secondInputBase = nullptr;
@@ -448,6 +446,17 @@ BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeig
         StoreQuantScaleCompact(quantScaleGlobal_, quantScaleOutput_, tileRowCount, yScaleOffset,
                                intermediateHiddenScaleElements_, tileColumnCount);
     }
+}
+
+template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t TileN, bool TopkWeightsPrefetch,
+          bool IsInterleaved_, bool SeparateSwiGluSigmoid_>
+__aicore__ inline void
+BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeightsPrefetch, IsInterleaved_,
+                               SeparateSwiGluSigmoid_>::operator()(const BlockShape& blockShape,
+                                                                   const BlockCoord& blockCoord, uint16_t pingpongIdx)
+{
+    if (Get<M_VALUE>(blockShape) == 0) return;
+    StoreActivationTile(blockShape, blockCoord, pingpongIdx);
     SetFlag<HardEvent::MTE3_V>(0);
     WaitFlag<HardEvent::MTE3_V>(0);
     SetFlag<HardEvent::MTE3_S>(0);
@@ -461,50 +470,8 @@ BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeig
                                SeparateSwiGluSigmoid_>::SubmitAsync(const BlockShape& blockShape,
                                                                     const BlockCoord& blockCoord, uint16_t pingpongIdx)
 {
-    uint32_t tileRowCount = Get<M_VALUE>(blockShape);
-    uint32_t tileColumnCount = Get<N_VALUE>(blockShape);
-    if (tileRowCount == 0) {
-        SetFlag<HardEvent::MTE3_S>(0);
-        return;
-    }
-    uint64_t yOffset = Get<Y_IDX>(blockCoord);
-    uint64_t yScaleOffset = Get<Y_SCALE_IDX>(blockCoord);
-    __ubuf__ DataTypeIn* secondInputBase = nullptr;
-    if constexpr (!IsInterleaved_) {
-        secondInputBase = (__ubuf__ DataTypeIn*)l0cOutUbSecond_.GetPhyAddr();
-    }
-    auto ubPointers = Detail::ResolveActivationMxQuantUbPointers<DataTypeIn, MAX_SINGLE_MN, IsInterleaved_>(
-        (__ubuf__ DataTypeIn*)l0cOutUbFirst_.GetPhyAddr(), secondInputBase, (__ubuf__ bfloat16_t*)gluRes_.GetPhyAddr(),
-        (__ubuf__ int8_t*)quantOutput_.GetPhyAddr(), (__ubuf__ uint16_t*)quantScaleOutput_.GetPhyAddr(),
-        (__ubuf__ uint16_t*)maxExp_.GetPhyAddr(), (__ubuf__ uint16_t*)halfScale_.GetPhyAddr(), tileColumnCount,
-        pingpongIdx);
-    uint32_t outputRowStrideElements = Ops::Base::CeilAlign(tileColumnCount, static_cast<uint32_t>(ONE_BLK_SIZE));
-    RunGatedActivationTile(ubPointers.firstInput, ubPointers.secondInput, ubPointers.activationOutput,
-                           static_cast<uint16_t>(tileRowCount), static_cast<uint16_t>(tileColumnCount),
-                           outputRowStrideElements);
-    RunMxQuantTile(ubPointers, static_cast<uint16_t>(tileRowCount), outputRowStrideElements);
-    SetFlag<HardEvent::V_MTE3>(0);
-    WaitFlag<HardEvent::V_MTE3>(0);
-    if constexpr (IsInterleaved_) {
-        if (pingpongIdx == 1U) {
-            LocalTensor<int8_t> quantOutputPong = quantOutput_[ubPointers.selectedInt8BufferOffsetElements];
-            LocalTensor<int8_t> quantScalePong = quantScaleOutput_[ubPointers.selectedInt8BufferOffsetElements];
-            StoreQuantOutput(quantOutputGlobal_, quantOutputPong, tileRowCount, yOffset, intermediateHiddenSize_,
-                             tileColumnCount);
-            StoreQuantScaleCompact(quantScaleGlobal_, quantScalePong, tileRowCount, yScaleOffset,
-                                   intermediateHiddenScaleElements_, tileColumnCount);
-        } else {
-            StoreQuantOutput(quantOutputGlobal_, quantOutput_, tileRowCount, yOffset, intermediateHiddenSize_,
-                             tileColumnCount);
-            StoreQuantScaleCompact(quantScaleGlobal_, quantScaleOutput_, tileRowCount, yScaleOffset,
-                                   intermediateHiddenScaleElements_, tileColumnCount);
-        }
-    } else {
-        StoreQuantOutput(quantOutputGlobal_, quantOutput_, tileRowCount, yOffset, intermediateHiddenSize_,
-                         tileColumnCount);
-        StoreQuantScaleCompact(quantScaleGlobal_, quantScaleOutput_, tileRowCount, yScaleOffset,
-                               intermediateHiddenScaleElements_, tileColumnCount);
-    }
+    if (Get<M_VALUE>(blockShape) != 0) StoreActivationTile(blockShape, blockCoord, pingpongIdx);
+    // Even an empty submission must pair with WaitAsync().
     SetFlag<HardEvent::MTE3_S>(0);
 }
 

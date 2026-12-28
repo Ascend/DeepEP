@@ -405,6 +405,24 @@ __launch_bounds__(kRouteSimtThreads) inline void SimtRoutePreparePart2VF(__ubuf_
     asc_syncthreads();
 }
 
+// Both wave layouts issue GMM1(w), then GMM2(w-1), with a final GMM2 for the last wave.
+__simt_callee__ __aicore__ inline void SimtStoreWave(__gm__ uint64_t* batchDst, __gm__ uint64_t* taskDst, uint32_t w,
+                                                     uint32_t waves, uint32_t first, uint32_t count)
+{
+    constexpr uint64_t gmm1 = static_cast<uint32_t>(ComputeBatchStage::Gmm1);
+    constexpr uint64_t gmm2 = static_cast<uint32_t>(ComputeBatchStage::Gmm2);
+    asc_stcg(batchDst + w, static_cast<uint64_t>(first) | (static_cast<uint64_t>(count) << 32U));
+    if (w == 0U) {
+        asc_stcg(taskDst, gmm1);
+    } else {
+        asc_stcg(taskDst + (2U * w - 1U), gmm1 | (static_cast<uint64_t>(w) << 32U));
+        asc_stcg(taskDst + (2U * w), gmm2 | (static_cast<uint64_t>(w - 1U) << 32U));
+    }
+    if (w + 1U == waves) {
+        asc_stcg(taskDst + (2U * waves - 1U), gmm2 | (static_cast<uint64_t>(w) << 32U));
+    }
+}
+
 template <class S>
 __simt_vf__ __aicore__ __launch_bounds__(kRouteSimtThreads) inline void SimtRouteSummaryVF(__ubuf__ uint8_t* ubBase)
 {
@@ -599,23 +617,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kRouteSimtThreads) inline void SimtRout
                         first = wg + midTotal + t * wg;
                         cnt = wg;
                     }
-                    asc_stcg(batchDst + w, static_cast<uint64_t>(first) | (static_cast<uint64_t>(cnt) << 32U));
-                    if (w == 0U) {
-                        asc_stcg(taskDst + 0U,
-                                 static_cast<uint64_t>(static_cast<uint32_t>(ComputeBatchStage::Gmm1)) | (0ULL << 32U));
-                    } else {
-                        asc_stcg(taskDst + (2U * w - 1U),
-                                 static_cast<uint64_t>(static_cast<uint32_t>(ComputeBatchStage::Gmm1)) |
-                                     (static_cast<uint64_t>(w) << 32U));
-                        asc_stcg(taskDst + (2U * w),
-                                 static_cast<uint64_t>(static_cast<uint32_t>(ComputeBatchStage::Gmm2)) |
-                                     (static_cast<uint64_t>(w - 1U) << 32U));
-                    }
-                    if (w + 1U == waves) {
-                        asc_stcg(taskDst + (2U * waves - 1U),
-                                 static_cast<uint64_t>(static_cast<uint32_t>(ComputeBatchStage::Gmm2)) |
-                                     (static_cast<uint64_t>(w) << 32U));
-                    }
+                    SimtStoreWave(batchDst, taskDst, w, waves, first, cnt);
                 }
             } else {
                 waves = (fragmentCount + wg - 1U) / wg;
@@ -623,23 +625,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kRouteSimtThreads) inline void SimtRout
                 for (uint32_t w = tid; w < waves; w += kRouteSimtThreads) {
                     const uint32_t first = w * wg;
                     const uint32_t cnt = (fragmentCount - first < wg) ? (fragmentCount - first) : wg;
-                    asc_stcg(batchDst + w, static_cast<uint64_t>(first) | (static_cast<uint64_t>(cnt) << 32U));
-                    if (w == 0U) {
-                        asc_stcg(taskDst + 0U,
-                                 static_cast<uint64_t>(static_cast<uint32_t>(ComputeBatchStage::Gmm1)) | (0ULL << 32U));
-                    } else {
-                        asc_stcg(taskDst + (2U * w - 1U),
-                                 static_cast<uint64_t>(static_cast<uint32_t>(ComputeBatchStage::Gmm1)) |
-                                     (static_cast<uint64_t>(w) << 32U));
-                        asc_stcg(taskDst + (2U * w),
-                                 static_cast<uint64_t>(static_cast<uint32_t>(ComputeBatchStage::Gmm2)) |
-                                     (static_cast<uint64_t>(w - 1U) << 32U));
-                    }
-                    if (w + 1U == waves) {
-                        asc_stcg(taskDst + (2U * waves - 1U),
-                                 static_cast<uint64_t>(static_cast<uint32_t>(ComputeBatchStage::Gmm2)) |
-                                     (static_cast<uint64_t>(w) << 32U));
-                    }
+                    SimtStoreWave(batchDst, taskDst, w, waves, first, cnt);
                 }
             }
         } else if (tid == 0U) {
@@ -770,15 +756,9 @@ __aicore__ inline void RoutePublishPeerStartScalar(const Arguments& a, uint32_t 
                 a.config.epoch, sigUb, EVENT_ID0);
 }
 
-// Early RouteExchange executed on Helper AIV0s (block in [kCubeCores-kEp, kCubeCores), subblock==0)
-// immediately after SimtRoutePreparePart2VF, keeping Core 0 AIV0 and Comm AIV1s free.
 template <class S>
-__aicore__ inline void RouteExchangeEarlyScalar(const Arguments& a, uint32_t block, uint32_t subblock)
+__aicore__ inline void PublishRouteMailbox(const Arguments& a, uint32_t destPeer)
 {
-    if constexpr (S::kCubeCores <= S::kEp) return;
-    constexpr uint32_t kStartBlock = S::kCubeCores - S::kEp;
-    if (subblock != 0U || block < kStartBlock || block >= S::kCubeCores) return;
-    const uint32_t destPeer = block - kStartBlock;
     constexpr uint32_t le = S::kLocalExperts;
     auto* ubOutgoing = reinterpret_cast<const __ubuf__ uint32_t*>(static_cast<uint64_t>(RouteSimtUb::outgoing));
     const uint32_t peerBase = ubOutgoing[destPeer * le];
@@ -801,7 +781,7 @@ __aicore__ inline void RouteExchangeEarlyScalar(const Arguments& a, uint32_t blo
 // send config directly from UB outgoing[], and join all 64 AIVs on sync2.
 template <class S>
 __aicore__ inline void FinishRoutePreparePart2Scalar(Arguments& a, uint32_t block, uint32_t subblock, uint32_t worker,
-                                                     bool offloadExchangeToHelperAiv0 = false)
+                                                     bool offloadExchangeToHelperAiv0)
 {
     constexpr uint32_t le = S::kLocalExperts;
     auto* ubOutgoing = reinterpret_cast<const __ubuf__ uint32_t*>(static_cast<uint64_t>(RouteSimtUb::outgoing));
@@ -809,23 +789,15 @@ __aicore__ inline void FinishRoutePreparePart2Scalar(Arguments& a, uint32_t bloc
     AscendC::AtomicAdd(sync2, 1);
 
     if (offloadExchangeToHelperAiv0) {
-        // Offload RouteExchange onto Helper AIV0s (strictly off Core 0 AIV0 & Comm AIV1s) with zero extra SIMT VF.
-        RouteExchangeEarlyScalar<S>(a, block, subblock);
-    } else if (worker < S::kEp) {
-        const uint32_t peerBase = ubOutgoing[worker * le];
-        LocalTensor<uint64_t> ret(TPosition::VECCALC, RouteSimtUb::mailbox, 4U);
-        ret.SetValue(0, static_cast<uint64_t>(peerBase));
-        LocalTensor<uint32_t> counts(TPosition::VECCALC, RouteSimtUb::mailbox + 8U, le + 1U);
-        for (uint32_t e = 0U; e <= le; ++e) {
-            counts.SetValue(e, ubOutgoing[worker * le + e] - peerBase);
+        // Use the last EP AIV0s to keep core 0 and the communication AIV1s free.
+        if constexpr (S::kCubeCores > S::kEp) {
+            constexpr uint32_t firstHelper = S::kCubeCores - S::kEp;
+            if (subblock == 0U && block >= firstHelper && block < S::kCubeCores) {
+                PublishRouteMailbox<S>(a, block - firstHelper);
+            }
         }
-        auto* sym = reinterpret_cast<__gm__ uint8_t*>(a.symmetric);
-        const uint64_t target = reinterpret_cast<uint64_t>(
-            aclshmem_ptr(sym + a.config.routeInboxOffset + uint64_t(a.config.rank) * kRouteMailboxBytes, worker));
-        RouteSave(target, RouteSimtUb::mailbox, 8U + (le + 1U) * 4U);
-        LocalTensor<uint64_t> flag(TPosition::VECCALC, RouteSimtUb::signal, 4U);
-        PublishDone(sym, a.config.routeReadyOffset + uint64_t(a.config.rank) * kFlagBytes, worker, a.config.epoch, flag,
-                    EVENT_ID0);
+    } else if (worker < S::kEp) {
+        PublishRouteMailbox<S>(a, worker);
     }
 
     uint32_t packRounds = 0U;

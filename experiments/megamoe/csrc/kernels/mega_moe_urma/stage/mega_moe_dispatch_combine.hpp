@@ -1618,6 +1618,35 @@ struct CommWaveHook {
 };
 
 template <class S>
+__aicore__ inline void RunProfiledCommWave(const Arguments& a, uint32_t core, Timer& timer, const CommWaveHook<S>& hook)
+{
+#ifdef DEEPEP_MEGAMOE_TIMER
+    if (a.coarseTrace || (!a.trace && !a.timer)) {
+        NoopTimer t;
+        RunCubeAndPrologue<S, NoopTimer, CommWaveHook<S>, true>(a, core, t, hook);
+    } else {
+        RunCubeAndPrologue<S, Timer, CommWaveHook<S>, true>(a, core, timer, hook);
+    }
+#else
+    NoopTimer t;
+    RunCubeAndPrologue<S, NoopTimer, CommWaveHook<S>, true>(a, core, t, hook);
+#endif
+}
+
+template <class S>
+__aicore__ inline void DrainSharedActivation(SharedActivationState<S>& shared)
+{
+    while (!shared.Done()) {
+        CooperativeNoWait before;
+        if (!shared.TryOne(before)) {
+            const uint64_t tick = GetSystemCycle();
+            while (GetSystemCycle() - tick < 32U) {
+            }
+        }
+    }
+}
+
+template <class S>
 __aicore__ inline uint32_t RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& timer, SharedIncoming<S>& incoming,
                                               bool skipReduceForComm = false)
 {
@@ -1731,14 +1760,7 @@ __aicore__ inline uint32_t RunCooperativeAiv1(Arguments& a, uint32_t core, Timer
                     packDone = true;
                 }
                 if (!deferSharedActToTail) {
-                    while (!shared.Done()) {
-                        CooperativeNoWait before;
-                        if (!shared.TryOne(before)) {
-                            const uint64_t tick = GetSystemCycle();
-                            while (GetSystemCycle() - tick < 32U) {
-                            }
-                        }
-                    }
+                    DrainSharedActivation<S>(shared);
                 }
                 // Order even-core helpers first (they own floor(W/C) tiles in Wave 0 and finish
                 // Wave 0 earliest) so Wave 1 InputScaleGather completes before any core stalls.
@@ -1761,31 +1783,12 @@ __aicore__ inline uint32_t RunCooperativeAiv1(Arguments& a, uint32_t core, Timer
                 }
                 PipeBarrier<PIPE_ALL>();
                 CommWaveHook<S> helperWaveHook{false, &a, nullptr, nullptr, &timer, helpers, &nextWaveGather, nullptr};
-#ifdef DEEPEP_MEGAMOE_TIMER
-                if (a.coarseTrace || (!a.trace && !a.timer)) {
-                    NoopTimer t;
-                    RunCubeAndPrologue<S, NoopTimer, CommWaveHook<S>, true>(a, core, t, helperWaveHook);
-                } else {
-                    RunCubeAndPrologue<S, Timer, CommWaveHook<S>, true>(a, core, timer, helperWaveHook);
-                }
-#else
-                {
-                    NoopTimer t;
-                    RunCubeAndPrologue<S, NoopTimer, CommWaveHook<S>, true>(a, core, t, helperWaveHook);
-                }
-#endif
+                RunProfiledCommWave<S>(a, core, timer, helperWaveHook);
                 PipeBarrier<PIPE_ALL>();
                 // Run deferred Helper SharedActivation right after detachStep (overlapped with
                 // final-wave GMM2, 20-30us before SharedGmm2 starts and while Reduce waits on Combine).
                 if (deferSharedActToTail) {
-                    while (!shared.Done()) {
-                        CooperativeNoWait before;
-                        if (!shared.TryOne(before)) {
-                            const uint64_t tick = GetSystemCycle();
-                            while (GetSystemCycle() - tick < 32U) {
-                            }
-                        }
-                    }
+                    DrainSharedActivation<S>(shared);
                     PipeBarrier<PIPE_ALL>();
                 }
                 timer.CoarseEnd(CoarsePhase::Activation);
@@ -1937,19 +1940,7 @@ __aicore__ inline uint32_t RunCooperativeAiv1(Arguments& a, uint32_t core, Timer
         if (!fixConsumerInited) RoutedFixChannel::InitConsumer();
         peer.TryInitReceive();
         CommWaveHook<S> commWaveHook{true, &a, &peer, &incoming, &timer, 1U, nullptr, &pack};
-#ifdef DEEPEP_MEGAMOE_TIMER
-        if (a.coarseTrace || (!a.trace && !a.timer)) {
-            NoopTimer t;
-            RunCubeAndPrologue<S, NoopTimer, CommWaveHook<S>, true>(a, core, t, commWaveHook);
-        } else {
-            RunCubeAndPrologue<S, Timer, CommWaveHook<S>, true>(a, core, timer, commWaveHook);
-        }
-#else
-        {
-            NoopTimer t;
-            RunCubeAndPrologue<S, NoopTimer, CommWaveHook<S>, true>(a, core, t, commWaveHook);
-        }
-#endif
+        RunProfiledCommWave<S>(a, core, timer, commWaveHook);
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID4);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID4);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);

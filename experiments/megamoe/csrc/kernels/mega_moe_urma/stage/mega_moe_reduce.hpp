@@ -576,24 +576,7 @@ static_assert(ReduceUbContract::maxTokens == 400U);
 static_assert(ReduceUbContract::preReducedOffset + ReduceUbContract::preReducedBytes <= kRequiredUbBytes);
 static_assert(ReduceUbContract::payloadCapacityBytes >= 147456U);  // >= 2 * 9 * 4096 * 2B
 
-template <class S>
-__aicore__ inline bool GenericAllReduceInputsReady(const Arguments& args)
-{
-    auto* flag =
-        reinterpret_cast<__gm__ int32_t*>(args.localFlags + static_cast<uint64_t>(kLocalFlagIncomingDone) * kFlagBytes);
-    return AscendC::ReadGmByPassDCache(flag) == static_cast<int32_t>(S::kEp);
-}
-
-__aicore__ inline bool GenericReduceBitSet(AscendC::LocalTensor<uint32_t>& bits, uint32_t index)
-{
-    return (bits.GetValue(index / 32U) & (uint32_t{1} << (index % 32U))) != 0U;
-}
-
-__aicore__ inline void GenericSetReduceBit(AscendC::LocalTensor<uint32_t>& bits, uint32_t index)
-{
-    const uint32_t word = index / 32U;
-    bits.SetValue(word, bits.GetValue(word) | (uint32_t{1} << (index % 32U)));
-}
+static_assert(ReduceUbContract::readyGateEvent == MegaMoeUrma::ReduceUbContract::readyGateEvent);
 
 template <class S, uint32_t TopK>
 __aicore__ inline bool GenericTryReduceToken(const Arguments& args, AscendC::LocalTensor<uint64_t>& dependencies,
@@ -609,7 +592,7 @@ __aicore__ inline bool GenericTryReduceToken(const Arguments& args, AscendC::Loc
         const bool self = (dependency & kReduceSelfDependency) != 0U;
         const uint32_t index = static_cast<uint32_t>(dependency & ~kReduceSelfDependency);
         auto& cache = self ? selfCache : remoteCache;
-        if (GenericReduceBitSet(cache, index)) continue;
+        if (ReduceBitSet(cache, index)) continue;
         bool ready;
         if (self) {
             auto* flag = reinterpret_cast<__gm__ int32_t*>(args.gmm2Done + static_cast<uint64_t>(index) * kFlagBytes);
@@ -621,19 +604,9 @@ __aicore__ inline bool GenericTryReduceToken(const Arguments& args, AscendC::Loc
         }
         if (!ready) return false;
         newlyObserved = true;
-        GenericSetReduceBit(cache, index);
+        SetReduceBit(cache, index);
     }
     return true;
-}
-
-__aicore__ inline void GenericGateReduceInputs()
-{
-    using namespace AscendC;
-    const auto gate = static_cast<TEventID>(ReduceUbContract::readyGateEvent);
-    WaitFlag<HardEvent::MTE2_S>(gate);
-    SetFlag<HardEvent::S_MTE2>(gate);
-    WaitFlag<HardEvent::S_MTE2>(gate);
-    SetFlag<HardEvent::MTE2_S>(gate);
 }
 
 template <typename Element, class S, bool FuseShared = false, uint32_t TopK = S::kTopK>
@@ -649,10 +622,9 @@ public:
     static_assert(kChunkCols >= 128U && (kChunkCols % 128U) == 0U);
     static_assert(2U * kStageBytes <= Ub::payloadCapacityBytes);
 
-    __aicore__ inline void Init(const Arguments& args, uint64_t firstToken, uint32_t, uint32_t)
+    __aicore__ inline void Init(const Arguments& args)
     {
         using namespace AscendC;
-        firstToken_ = firstToken;
         stride_ = S::kHidden;
         returned_.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(args.symmetric + args.config.returnYOffset));
         returned_.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
@@ -805,18 +777,17 @@ public:
         if (pending_) ConsumeOne();
     }
 
-    __aicore__ inline void Finish(bool finalBarrier = true)
+    __aicore__ inline void Finish()
     {
         using namespace AscendC;
         SubmitPendingCompute();
         WaitFlag<HardEvent::MTE2_S>(static_cast<TEventID>(Ub::readyGateEvent));
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
-        if (finalBarrier) PipeBarrier<PIPE_ALL>();
+        PipeBarrier<PIPE_ALL>();
     }
 
 private:
-    uint64_t firstToken_ = 0U;
     uint32_t stride_ = 0U;
     uint32_t nextStage_ = 0U;
     bool pending_ = false;
@@ -838,9 +809,8 @@ private:
 };
 
 template <class S, bool FuseShared, typename TraceSink, class Observer>
-__aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uint32_t workers, uint32_t column,
-                                     TraceSink& timer, Observer& observer, uint64_t& sharedReadyMask,
-                                     uint32_t lateWorkers = 0U)
+__aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uint32_t workers, TraceSink& timer,
+                                     Observer& observer, uint64_t& sharedReadyMask, uint32_t lateWorkers = 0U)
 {
     constexpr uint32_t TopK = S::kTopK;
     using namespace AscendC;
@@ -932,12 +902,12 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
     LocalTensor<uint32_t> preReduced(TPosition::VECCALC, Ub::preReducedOffset, Ub::preReducedBytes / 4U);
     using PipelineT = ReduceRoutePipeline<bfloat16_t, S, FuseShared, TopK>;
     PipelineT pipeline;
-    pipeline.Init(args, firstToken, column, S::kHidden);
-    bool allInputsReady = GenericAllReduceInputsReady<S>(args);
-    if (allInputsReady) GenericGateReduceInputs();
+    pipeline.Init(args);
+    bool allInputsReady = AllReduceInputsReady<S>(args);
+    if (allInputsReady) GateReduceInputs();
     static_assert(TopK >= 1U && TopK <= ReduceUbContract::topk);
     bool allowPreReduce = false;
-    if (column == 0U) {
+    {
         WaitPackInverseReady<S>(args);
         GlobalTensor<uint8_t> ids;
         ids.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(args.topkIds));
@@ -1060,8 +1030,8 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
     while (admitted != owned) {
         observer.Poll();
         if (!allInputsReady) {
-            allInputsReady = GenericAllReduceInputsReady<S>(args);
-            if (allInputsReady) GenericGateReduceInputs();
+            allInputsReady = AllReduceInputsReady<S>(args);
+            if (allInputsReady) GateReduceInputs();
         }
         bool progress = false;
         for (uint32_t s = 0U; s < numSlices; ++s) {
@@ -1080,15 +1050,15 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
                         continue;
                     }
                     sharedReadyMask |= (uint64_t{1} << sharedGroup);
-                    GenericGateReduceInputs();
+                    GateReduceInputs();
                 }
             }
             for (uint32_t token = tokBegin; token < tokEnd; ++token) {
-                if (GenericReduceBitSet(issued, token)) continue;
+                if (ReduceBitSet(issued, token)) continue;
                 const uint64_t globalToken = sliceGlobalBase + (token - tokBegin);
                 if constexpr (FuseShared) {
-                    if (GenericReduceBitSet(preReduced, token)) {
-                        GenericSetReduceBit(issued, token);
+                    if (ReduceBitSet(preReduced, token)) {
+                        SetReduceBit(issued, token);
                         pipeline.SubmitToken(token, globalToken, PipelineT::kModeAddShared);
                         ++admitted;
                         progress = true;
@@ -1101,8 +1071,8 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
                     if (pipeline.HasPending()) pipeline.ConsumeOne();
                     continue;
                 }
-                if (newlyObserved) GenericGateReduceInputs();
-                GenericSetReduceBit(issued, token);
+                if (newlyObserved) GateReduceInputs();
+                SetReduceBit(issued, token);
                 pipeline.SubmitToken(token, globalToken, PipelineT::kModeFull);
                 ++admitted;
                 progress = true;
@@ -1116,7 +1086,7 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
                     const uint32_t tokEnd = tokBegin + groupLocalCount[s];
                     const uint64_t sliceGlobalBase = groupGlobalStart[s];
                     for (uint32_t token = tokBegin; token < tokEnd; ++token) {
-                        if (GenericReduceBitSet(issued, token) || GenericReduceBitSet(preReduced, token)) continue;
+                        if (ReduceBitSet(issued, token) || ReduceBitSet(preReduced, token)) continue;
                         bool newlyObserved = false;
                         if (!allInputsReady &&
                             !GenericTryReduceToken<S, TopK>(args, dependenciesUb, remoteCache, selfCache, token * TopK,
@@ -1124,9 +1094,9 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
                             if (pipeline.HasPending()) pipeline.ConsumeOne();
                             continue;
                         }
-                        if (newlyObserved) GenericGateReduceInputs();
+                        if (newlyObserved) GateReduceInputs();
                         const uint64_t globalToken = sliceGlobalBase + (token - tokBegin);
-                        GenericSetReduceBit(preReduced, token);
+                        SetReduceBit(preReduced, token);
                         pipeline.SubmitToken(token, globalToken, PipelineT::kModeRoutedOnly);
                         progress = true;
                         if (++preCount == 2U) break;
@@ -1141,7 +1111,7 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
             }
         }
     }
-    pipeline.Finish(true);
+    pipeline.Finish();
     TraceMeta meta;
     meta.row = firstToken;
     meta.rows = owned;
@@ -1161,7 +1131,7 @@ __aicore__ inline void ReduceGeneric(const Arguments& a, uint32_t worker, uint32
 {
     uint64_t sharedReadyMask = 0U;
     // Token-outer, column-inner: each ready token completes all H slices immediately.
-    GenericReduce::ReduceColumns<S, FuseShared>(a, worker, workers, 0U, timer, observer, sharedReadyMask, lateWorkers);
+    GenericReduce::ReduceColumns<S, FuseShared>(a, worker, workers, timer, observer, sharedReadyMask, lateWorkers);
 }
 template <class S, class T>
 __aicore__ inline void ReduceGeneric(const Arguments& a, uint32_t worker, uint32_t workers, T& timer)

@@ -107,6 +107,16 @@ uint64_t ReceiveXPeerSkewRows(int64_t world, int64_t max_tokens, int64_t topk, i
     return (hidden % 512 == 0) ? 13ULL : 14ULL;
 }
 
+void ApplyToggle(uint32_t& flags, const char* name, uint32_t bit)
+{
+    const auto mode = ParseAutoToggleEnv(name, AutoToggle::Auto);
+    if (mode == AutoToggle::On) {
+        flags |= bit;
+    } else if (mode == AutoToggle::Off) {
+        flags &= ~bit;
+    }
+}
+
 uint32_t ResolveZeroPackFlags()
 {
     const char* raw = std::getenv("DEEPEP_MEGAMOE_URMA_ZERO_PACK_FLAGS");
@@ -149,54 +159,14 @@ uint32_t ResolveZeroPackFlags()
                     "'");
         flags = static_cast<uint32_t>(val);
     }
-    const AutoToggle msge_tok = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_MULTI_SGE_TOKEN", AutoToggle::Auto);
-    if (msge_tok == AutoToggle::Off) {
-        flags &= ~MegaMoeUrma::kZeroPackFlagMultiSgeToken;
-    } else if (msge_tok == AutoToggle::On) {
-        flags |= MegaMoeUrma::kZeroPackFlagMultiSgeToken;
-    }
-    const AutoToggle mte_scale = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_MTE_SCALE", AutoToggle::Auto);
-    if (mte_scale == AutoToggle::Off) {
-        flags &= ~MegaMoeUrma::kZeroPackFlagMteScale;
-    } else if (mte_scale == AutoToggle::On) {
-        flags |= MegaMoeUrma::kZeroPackFlagMteScale;
-    }
-    const AutoToggle mte_mesh = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_MTE_MESH_QP", AutoToggle::Auto);
-    if (mte_mesh == AutoToggle::Off) {
-        flags &= ~MegaMoeUrma::kZeroPackFlagMteMeshQp;
-    } else if (mte_mesh == AutoToggle::On) {
-        flags |= MegaMoeUrma::kZeroPackFlagMteMeshQp;
-    }
-    const AutoToggle wide_gmm2 = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_WIDE_GMM2", AutoToggle::Auto);
-    if (wide_gmm2 == AutoToggle::Off) {
-        flags &= ~MegaMoeUrma::kZeroPackFlagWideGmm2;
-    } else if (wide_gmm2 == AutoToggle::On) {
-        flags |= MegaMoeUrma::kZeroPackFlagWideGmm2;
-    }
-    const AutoToggle no_late_prered = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_NO_LATE_PREREDUCE", AutoToggle::Auto);
-    if (no_late_prered == AutoToggle::Off) {
-        flags &= ~MegaMoeUrma::kZeroPackFlagNoLatePreReduce;
-    } else if (no_late_prered == AutoToggle::On) {
-        flags |= MegaMoeUrma::kZeroPackFlagNoLatePreReduce;
-    }
-    const AutoToggle defer_sh_fix = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_DEFER_SHARED_FIX", AutoToggle::Auto);
-    if (defer_sh_fix == AutoToggle::Off) {
-        flags &= ~MegaMoeUrma::kZeroPackFlagDeferSharedFix;
-    } else if (defer_sh_fix == AutoToggle::On) {
-        flags |= MegaMoeUrma::kZeroPackFlagDeferSharedFix;
-    }
-    const AutoToggle disp_2cv = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_DISP_2CV_DB", AutoToggle::Auto);
-    if (disp_2cv == AutoToggle::Off) {
-        flags &= ~MegaMoeUrma::kZeroPackFlagDispatch2CvDb;
-    } else if (disp_2cv == AutoToggle::On) {
-        flags |= MegaMoeUrma::kZeroPackFlagDispatch2CvDb;
-    }
-    const AutoToggle comb_128 = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_COMBINE_128", AutoToggle::Auto);
-    if (comb_128 == AutoToggle::Off) {
-        flags &= ~MegaMoeUrma::kZeroPackFlagCombine128;
-    } else if (comb_128 == AutoToggle::On) {
-        flags |= MegaMoeUrma::kZeroPackFlagCombine128;
-    }
+    ApplyToggle(flags, "DEEPEP_MEGAMOE_URMA_MULTI_SGE_TOKEN", MegaMoeUrma::kZeroPackFlagMultiSgeToken);
+    ApplyToggle(flags, "DEEPEP_MEGAMOE_URMA_MTE_SCALE", MegaMoeUrma::kZeroPackFlagMteScale);
+    ApplyToggle(flags, "DEEPEP_MEGAMOE_URMA_MTE_MESH_QP", MegaMoeUrma::kZeroPackFlagMteMeshQp);
+    ApplyToggle(flags, "DEEPEP_MEGAMOE_URMA_WIDE_GMM2", MegaMoeUrma::kZeroPackFlagWideGmm2);
+    ApplyToggle(flags, "DEEPEP_MEGAMOE_URMA_NO_LATE_PREREDUCE", MegaMoeUrma::kZeroPackFlagNoLatePreReduce);
+    ApplyToggle(flags, "DEEPEP_MEGAMOE_URMA_DEFER_SHARED_FIX", MegaMoeUrma::kZeroPackFlagDeferSharedFix);
+    ApplyToggle(flags, "DEEPEP_MEGAMOE_URMA_DISP_2CV_DB", MegaMoeUrma::kZeroPackFlagDispatch2CvDb);
+    ApplyToggle(flags, "DEEPEP_MEGAMOE_URMA_COMBINE_128", MegaMoeUrma::kZeroPackFlagCombine128);
     if (const char* raw_asym = std::getenv("DEEPEP_MEGAMOE_URMA_ASYM_MODE"); raw_asym != nullptr && *raw_asym != '\0') {
         uint32_t asym_bits = IsAscend950DtSoc() ? MegaMoeUrma::kZeroPackAsymAuto : 0U;
         if (std::strcmp(raw_asym, "auto") == 0 || std::strcmp(raw_asym, "AUTO") == 0) {
@@ -221,12 +191,7 @@ uint32_t ResolveZeroPackFlags()
         flags = (flags & ~(MegaMoeUrma::kZeroPackAsymMask << MegaMoeUrma::kZeroPackAsymShift)) |
                 (asym_bits << MegaMoeUrma::kZeroPackAsymShift);
     }
-    const AutoToggle asym_force128 = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_ASYM_FORCE128", AutoToggle::Auto);
-    if (asym_force128 == AutoToggle::Off) {
-        flags &= ~MegaMoeUrma::kZeroPackFlagAsymForce128;
-    } else if (asym_force128 == AutoToggle::On) {
-        flags |= MegaMoeUrma::kZeroPackFlagAsymForce128;
-    }
+    ApplyToggle(flags, "DEEPEP_MEGAMOE_URMA_ASYM_FORCE128", MegaMoeUrma::kZeroPackFlagAsymForce128);
     if (const char* raw_cw = std::getenv("DEEPEP_MEGAMOE_URMA_COMM_WEIGHT_MODE");
         raw_cw != nullptr && *raw_cw != '\0') {
         char* end = nullptr;
@@ -295,131 +260,49 @@ uint32_t ResolveAsymSchedFlags()
                      MegaMoeUrma::kAsymSchedFlagSkipCommShared2 | MegaMoeUrma::kAsymSchedFlagUbXScaleDisp;
         }
     }
-    auto parse_small_uint = [](const char* name, uint32_t max_val, uint32_t& out_val) -> bool {
+    auto apply_field = [&flags](const char* name, uint32_t mask, uint32_t shift) {
         const char* raw = std::getenv(name);
-        if (raw == nullptr || *raw == '\0') return false;
-        if (std::strcmp(raw, "auto") == 0 || std::strcmp(raw, "AUTO") == 0) {
-            out_val = max_val;
-            return true;
+        if (raw == nullptr || *raw == '\0') return;
+        // For multi-bit schedule fields, the all-ones value denotes auto.
+        uint32_t value = mask;
+        if (std::strcmp(raw, "auto") != 0 && std::strcmp(raw, "AUTO") != 0) {
+            char* end = nullptr;
+            const long v = std::strtol(raw, &end, 10);
+            TORCH_CHECK(end != raw && *end == '\0' && v >= 0 && v <= static_cast<long>(mask), name, " must be in [0, ",
+                        mask, "]; got '", raw, "'");
+            value = static_cast<uint32_t>(v);
         }
-        char* end = nullptr;
-        const long v = std::strtol(raw, &end, 10);
-        TORCH_CHECK(end != raw && *end == '\0' && v >= 0 && v <= static_cast<long>(max_val), name, " must be in [0, ",
-                    max_val, "]; got '", raw, "'");
-        out_val = static_cast<uint32_t>(v);
-        return true;
+        flags = (flags & ~(mask << shift)) | (value << shift);
     };
-    uint32_t v = 0U;
-    if (parse_small_uint("DEEPEP_MEGAMOE_URMA_ASYM_TAIL_SKIP", MegaMoeUrma::kAsymSchedTailSkipMask, v)) {
-        flags = (flags & ~(MegaMoeUrma::kAsymSchedTailSkipMask << MegaMoeUrma::kAsymSchedTailSkipShift)) |
-                (v << MegaMoeUrma::kAsymSchedTailSkipShift);
-    }
-    if (parse_small_uint("DEEPEP_MEGAMOE_URMA_ASYM_INIT_COMM", MegaMoeUrma::kAsymSchedInitCommMask, v)) {
-        flags = (flags & ~(MegaMoeUrma::kAsymSchedInitCommMask << MegaMoeUrma::kAsymSchedInitCommShift)) |
-                (v << MegaMoeUrma::kAsymSchedInitCommShift);
-    }
-    if (parse_small_uint("DEEPEP_MEGAMOE_URMA_ASYM_INIT_HELPER", MegaMoeUrma::kAsymSchedInitHelperMask, v)) {
-        flags = (flags & ~(MegaMoeUrma::kAsymSchedInitHelperMask << MegaMoeUrma::kAsymSchedInitHelperShift)) |
-                (v << MegaMoeUrma::kAsymSchedInitHelperShift);
-    }
-    if (parse_small_uint("DEEPEP_MEGAMOE_URMA_ASYM_COMB_PERIOD", MegaMoeUrma::kAsymSchedCombPeriodMask, v)) {
-        flags = (flags & ~(MegaMoeUrma::kAsymSchedCombPeriodMask << MegaMoeUrma::kAsymSchedCombPeriodShift)) |
-                (v << MegaMoeUrma::kAsymSchedCombPeriodShift);
-    }
-    if (parse_small_uint("DEEPEP_MEGAMOE_URMA_ASYM_DISP_PERIOD", MegaMoeUrma::kAsymSchedDispPeriodMask, v)) {
-        flags = (flags & ~(MegaMoeUrma::kAsymSchedDispPeriodMask << MegaMoeUrma::kAsymSchedDispPeriodShift)) |
-                (v << MegaMoeUrma::kAsymSchedDispPeriodShift);
-    }
-    if (parse_small_uint("DEEPEP_MEGAMOE_URMA_ASYM_GMM2_STYLE", MegaMoeUrma::kAsymSchedGmm2StyleMask, v)) {
-        flags = (flags & ~(MegaMoeUrma::kAsymSchedGmm2StyleMask << MegaMoeUrma::kAsymSchedGmm2StyleShift)) |
-                (v << MegaMoeUrma::kAsymSchedGmm2StyleShift);
-    }
-    if (parse_small_uint("DEEPEP_MEGAMOE_URMA_ASYM_GMM1_BOOST", MegaMoeUrma::kAsymSchedGmm1BoostMask, v)) {
-        flags = (flags & ~(MegaMoeUrma::kAsymSchedGmm1BoostMask << MegaMoeUrma::kAsymSchedGmm1BoostShift)) |
-                (v << MegaMoeUrma::kAsymSchedGmm1BoostShift);
-    }
-    const AutoToggle no_s0_pre = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_NO_STEP0_PREGATHER", AutoToggle::Auto);
-    if (no_s0_pre == AutoToggle::Off) {
-        flags &= ~MegaMoeUrma::kAsymSchedFlagNoStep0PreGather;
-    } else if (no_s0_pre == AutoToggle::On) {
-        flags |= MegaMoeUrma::kAsymSchedFlagNoStep0PreGather;
-    }
-    const AutoToggle early_start = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_EARLY_STARTUP", AutoToggle::Auto);
-    if (early_start == AutoToggle::Off) {
-        flags &= ~MegaMoeUrma::kAsymSchedFlagEarlyStartup;
-    } else if (early_start == AutoToggle::On) {
-        flags |= MegaMoeUrma::kAsymSchedFlagEarlyStartup;
-    }
-    const AutoToggle early_cv0 = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_EARLY_CV0", AutoToggle::Auto);
-    if (early_cv0 == AutoToggle::Off) {
-        flags &= ~MegaMoeUrma::kAsymSchedFlagEarlyCv0;
-    } else if (early_cv0 == AutoToggle::On) {
-        flags |= MegaMoeUrma::kAsymSchedFlagEarlyCv0;
-    }
-    const AutoToggle helper_g2_g = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_HELPER_GMM2_GATHER", AutoToggle::Auto);
-    if (helper_g2_g == AutoToggle::Off) {
-        flags &= ~MegaMoeUrma::kAsymSchedFlagHelperGmm2Gather;
-    } else if (helper_g2_g == AutoToggle::On) {
-        flags |= MegaMoeUrma::kAsymSchedFlagHelperGmm2Gather;
-    }
-    const AutoToggle fast_comb = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_FAST_COMBINE", AutoToggle::Auto);
-    if (fast_comb == AutoToggle::Off) {
-        flags &= ~MegaMoeUrma::kAsymSchedFlagFastCommCombine;
-    } else if (fast_comb == AutoToggle::On) {
-        flags |= MegaMoeUrma::kAsymSchedFlagFastCommCombine;
-    }
-    const AutoToggle early_sh_act = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_EARLY_SHARED_ACT", AutoToggle::Auto);
-    if (early_sh_act == AutoToggle::Off) {
-        flags &= ~MegaMoeUrma::kAsymSchedFlagEarlySharedAct;
-    } else if (early_sh_act == AutoToggle::On) {
-        flags |= MegaMoeUrma::kAsymSchedFlagEarlySharedAct;
-    }
-    if (parse_small_uint("DEEPEP_MEGAMOE_URMA_HEAD_SHARED2", MegaMoeUrma::kAsymSchedHeadShared2Mask, v)) {
-        flags = (flags & ~(MegaMoeUrma::kAsymSchedHeadShared2Mask << MegaMoeUrma::kAsymSchedHeadShared2Shift)) |
-                (v << MegaMoeUrma::kAsymSchedHeadShared2Shift);
-    }
-    const AutoToggle row_adapt = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_ROW_ADAPT_HEAD", AutoToggle::Auto);
-    if (row_adapt == AutoToggle::Off) {
-        flags &= ~MegaMoeUrma::kAsymSchedFlagRowAdaptHead;
-    } else if (row_adapt == AutoToggle::On) {
-        flags |= MegaMoeUrma::kAsymSchedFlagRowAdaptHead;
-    }
-    const AutoToggle cost_slice = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_COST_SLICE", AutoToggle::Auto);
-    if (cost_slice == AutoToggle::Off) {
-        flags &= ~MegaMoeUrma::kAsymSchedFlagCostSliceWave;
-    } else if (cost_slice == AutoToggle::On) {
-        flags |= MegaMoeUrma::kAsymSchedFlagCostSliceWave;
-    }
-    const AutoToggle gmm2_full_ub = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_GMM2_FULL_UB", AutoToggle::Auto);
-    if (gmm2_full_ub == AutoToggle::Off) {
-        flags &= ~MegaMoeUrma::kAsymSchedFlagGmm2FullUb;
-    } else if (gmm2_full_ub == AutoToggle::On) {
-        flags |= MegaMoeUrma::kAsymSchedFlagGmm2FullUb;
-    }
-    const AutoToggle coal_disp = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_COALESCE_DISP_CV", AutoToggle::Auto);
-    if (coal_disp == AutoToggle::Off) {
-        flags &= ~MegaMoeUrma::kAsymSchedFlagCoalesceDispCv;
-    } else if (coal_disp == AutoToggle::On) {
-        flags |= MegaMoeUrma::kAsymSchedFlagCoalesceDispCv;
-    }
-    const AutoToggle defer_sha = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_DEFER_SHARED_ACT", AutoToggle::Auto);
-    if (defer_sha == AutoToggle::Off) {
-        flags &= ~MegaMoeUrma::kAsymSchedFlagDeferSharedAct;
-    } else if (defer_sha == AutoToggle::On) {
-        flags |= MegaMoeUrma::kAsymSchedFlagDeferSharedAct;
-    }
-    const AutoToggle skip_comm_sh2 = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_SKIP_COMM_SHARED2", AutoToggle::Auto);
-    if (skip_comm_sh2 == AutoToggle::Off) {
-        flags &= ~MegaMoeUrma::kAsymSchedFlagSkipCommShared2;
-    } else if (skip_comm_sh2 == AutoToggle::On) {
-        flags |= MegaMoeUrma::kAsymSchedFlagSkipCommShared2;
-    }
-    const AutoToggle ub_xscale = ParseAutoToggleEnv("DEEPEP_MEGAMOE_URMA_UB_XSCALE_DISP", AutoToggle::Auto);
-    if (ub_xscale == AutoToggle::Off) {
-        flags &= ~MegaMoeUrma::kAsymSchedFlagUbXScaleDisp;
-    } else if (ub_xscale == AutoToggle::On) {
-        flags |= MegaMoeUrma::kAsymSchedFlagUbXScaleDisp;
-    }
+    apply_field("DEEPEP_MEGAMOE_URMA_ASYM_TAIL_SKIP", MegaMoeUrma::kAsymSchedTailSkipMask,
+                MegaMoeUrma::kAsymSchedTailSkipShift);
+    apply_field("DEEPEP_MEGAMOE_URMA_ASYM_INIT_COMM", MegaMoeUrma::kAsymSchedInitCommMask,
+                MegaMoeUrma::kAsymSchedInitCommShift);
+    apply_field("DEEPEP_MEGAMOE_URMA_ASYM_INIT_HELPER", MegaMoeUrma::kAsymSchedInitHelperMask,
+                MegaMoeUrma::kAsymSchedInitHelperShift);
+    apply_field("DEEPEP_MEGAMOE_URMA_ASYM_COMB_PERIOD", MegaMoeUrma::kAsymSchedCombPeriodMask,
+                MegaMoeUrma::kAsymSchedCombPeriodShift);
+    apply_field("DEEPEP_MEGAMOE_URMA_ASYM_DISP_PERIOD", MegaMoeUrma::kAsymSchedDispPeriodMask,
+                MegaMoeUrma::kAsymSchedDispPeriodShift);
+    apply_field("DEEPEP_MEGAMOE_URMA_ASYM_GMM2_STYLE", MegaMoeUrma::kAsymSchedGmm2StyleMask,
+                MegaMoeUrma::kAsymSchedGmm2StyleShift);
+    apply_field("DEEPEP_MEGAMOE_URMA_ASYM_GMM1_BOOST", MegaMoeUrma::kAsymSchedGmm1BoostMask,
+                MegaMoeUrma::kAsymSchedGmm1BoostShift);
+    ApplyToggle(flags, "DEEPEP_MEGAMOE_URMA_NO_STEP0_PREGATHER", MegaMoeUrma::kAsymSchedFlagNoStep0PreGather);
+    ApplyToggle(flags, "DEEPEP_MEGAMOE_URMA_EARLY_STARTUP", MegaMoeUrma::kAsymSchedFlagEarlyStartup);
+    ApplyToggle(flags, "DEEPEP_MEGAMOE_URMA_EARLY_CV0", MegaMoeUrma::kAsymSchedFlagEarlyCv0);
+    ApplyToggle(flags, "DEEPEP_MEGAMOE_URMA_HELPER_GMM2_GATHER", MegaMoeUrma::kAsymSchedFlagHelperGmm2Gather);
+    ApplyToggle(flags, "DEEPEP_MEGAMOE_URMA_FAST_COMBINE", MegaMoeUrma::kAsymSchedFlagFastCommCombine);
+    ApplyToggle(flags, "DEEPEP_MEGAMOE_URMA_EARLY_SHARED_ACT", MegaMoeUrma::kAsymSchedFlagEarlySharedAct);
+    apply_field("DEEPEP_MEGAMOE_URMA_HEAD_SHARED2", MegaMoeUrma::kAsymSchedHeadShared2Mask,
+                MegaMoeUrma::kAsymSchedHeadShared2Shift);
+    ApplyToggle(flags, "DEEPEP_MEGAMOE_URMA_ROW_ADAPT_HEAD", MegaMoeUrma::kAsymSchedFlagRowAdaptHead);
+    ApplyToggle(flags, "DEEPEP_MEGAMOE_URMA_COST_SLICE", MegaMoeUrma::kAsymSchedFlagCostSliceWave);
+    ApplyToggle(flags, "DEEPEP_MEGAMOE_URMA_GMM2_FULL_UB", MegaMoeUrma::kAsymSchedFlagGmm2FullUb);
+    ApplyToggle(flags, "DEEPEP_MEGAMOE_URMA_COALESCE_DISP_CV", MegaMoeUrma::kAsymSchedFlagCoalesceDispCv);
+    ApplyToggle(flags, "DEEPEP_MEGAMOE_URMA_DEFER_SHARED_ACT", MegaMoeUrma::kAsymSchedFlagDeferSharedAct);
+    ApplyToggle(flags, "DEEPEP_MEGAMOE_URMA_SKIP_COMM_SHARED2", MegaMoeUrma::kAsymSchedFlagSkipCommShared2);
+    ApplyToggle(flags, "DEEPEP_MEGAMOE_URMA_UB_XSCALE_DISP", MegaMoeUrma::kAsymSchedFlagUbXScaleDisp);
     return flags;
 }
 

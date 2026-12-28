@@ -41,12 +41,19 @@ public:
     struct VfParamsNz {
         uint32_t loopKNum;
         uint32_t innerLoopNum;
-        uint32_t loopKDstStride;
-        uint32_t innerDstStride;
-        uint32_t nRealSizeAlign;
         __ubuf__ ElementIn* weightInUbAddr;
         __ubuf__ ElementOut* weightOutUbAddr;
     };
+
+    template <class Shape>
+    CATLASS_DEVICE static inline VfParamsNz MakeVfParams(const Shape& shape)
+    {
+        VfParamsNz params{};
+        params.loopKNum = tla::get<0, 1>(shape);
+        const uint32_t columns = tla::get<1, 1>(shape) * AscendC::BLOCK_CUBE;
+        params.innerLoopNum = (columns * tla::get<0, 0>(shape)) / static_cast<uint64_t>(AscendC::GetVecLen());
+        return params;
+    }
 
     static_assert(std::is_same_v<LayoutIn, layout::Weight4BitnZ>, "MegaMoE requires packed NZ weights");
     static_assert(tla::get<1>(TileShapeL1{}) * tla::get<2>(TileShapeL1{}) <= 64 * 1024,
@@ -79,9 +86,16 @@ public:
             return;
         }
         gSlot_ = 0U;
-        asymMode_ = asymMode;
+        l1BListId = 0U;
+        ConfigureUb(highUb);
+        active_ = true;
+    }
+
+    CATLASS_DEVICE
+    void ConfigureUb(bool highUb)
+    {
         highUb_ = highUb;
-        l1BListId = ubInputListId = ubOutputListId = 0;
+        ubInputListId = ubOutputListId = 0U;
         const uint32_t ubBase = highUb ? (128U * 1024U) : 0U;
         ubInputStages_ = highUb ? 3U : UB_INPUT_STAGES;
         ubOutputStages_ = highUb ? 2U : UB_OUTPUT_STAGES;
@@ -97,7 +111,6 @@ public:
             ubOutputEventList[i] = evBase + static_cast<int32_t>(i);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ubOutputEventList[i]);
         }
-        active_ = true;
     }
 
     CATLASS_DEVICE
@@ -106,10 +119,7 @@ public:
         if (!active_) {
             return;
         }
-        for (uint32_t i = 0; i < ubInputStages_; ++i)
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ubInputEventList[i]);
-        for (uint32_t i = 0; i < ubOutputStages_; ++i)
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ubOutputEventList[i]);
+        PauseUb();
         active_ = false;
     }
 
@@ -142,34 +152,14 @@ public:
     void SwitchUbMode(bool highUb)
     {
         if (!active_ || highUb_ == highUb) return;
-        for (uint32_t i = 0; i < ubInputStages_; ++i)
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ubInputEventList[i]);
-        for (uint32_t i = 0; i < ubOutputStages_; ++i)
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ubOutputEventList[i]);
+        PauseUb();
         // Order PIPE_S (e.g. Low-UB Combine spansUb / scalar writes) strictly after all prior
         // PIPE_V (RegComputeNz) and PIPE_MTE3 (CopyUb2L1) UB reads complete.
         AscendC::SetFlag<AscendC::HardEvent::V_S>(0);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(0);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
-        ubInputListId = 0U;
-        ubOutputListId = 0U;
-        highUb_ = highUb;
-        const uint32_t ubBase = highUb ? (128U * 1024U) : 0U;
-        ubInputStages_ = highUb ? 3U : UB_INPUT_STAGES;
-        ubOutputStages_ = highUb ? 2U : UB_OUTPUT_STAGES;
-        const int32_t evBase = highUb ? 4 : 0;
-        for (uint32_t i = 0; i < ubInputStages_; ++i) {
-            ubCastInTensor[i] = resource_->ubBuf.template GetBufferByByte<ElementIn>(ubBase + i * UB_INPUT_BYTES);
-            ubInputEventList[i] = evBase + static_cast<int32_t>(i);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ubInputEventList[i]);
-        }
-        const uint32_t outBase = ubBase + ubInputStages_ * UB_INPUT_BYTES;
-        for (uint32_t i = 0; i < ubOutputStages_; ++i) {
-            ubCastOutTensor[i] = resource_->ubBuf.template GetBufferByByte<ElementOut>(outBase + i * UB_OUTPUT_BYTES);
-            ubOutputEventList[i] = evBase + static_cast<int32_t>(i);
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ubOutputEventList[i]);
-        }
+        ConfigureUb(highUb);
     }
 
     CATLASS_DEVICE
@@ -234,13 +224,7 @@ public:
             const uint32_t chunkOutElems = halfK * nCols;
             AscendC::DataCopyParams mte3Params(1U, chunkOutElems / 32U, 0U, 0U);
 
-            VfParamsNz vfParams{};
-            vfParams.loopKNum = tla::get<0, 1>(layoutCastIn0.shape());
-            vfParams.nRealSizeAlign = tla::get<1, 1>(layoutCastIn0.shape()) * AscendC::BLOCK_CUBE;
-            vfParams.innerDstStride = AscendC::GetVecLen();
-            vfParams.innerLoopNum = (vfParams.nRealSizeAlign * tla::get<0, 0>(layoutCastIn0.shape())) /
-                                    static_cast<uint64_t>(AscendC::GetVecLen());
-            vfParams.loopKDstStride = vfParams.innerLoopNum * vfParams.innerDstStride;
+            auto vfParams = MakeVfParams(layoutCastIn0.shape());
 
             uint32_t pfInSlot = ubInputListId;
             for (uint32_t p = 0U; p < PF_DEPTH && p < totalHalfChunks; ++p) {
@@ -335,13 +319,7 @@ public:
             const uint32_t chunkOutElems = halfK * nCols;
             AscendC::DataCopyParams mte3Params(1U, chunkOutElems / 32U, 0U, 0U);
 
-            VfParamsNz vfParams{};
-            vfParams.loopKNum = tla::get<0, 1>(layoutCastIn0.shape());
-            vfParams.nRealSizeAlign = tla::get<1, 1>(layoutCastIn0.shape()) * AscendC::BLOCK_CUBE;
-            vfParams.innerDstStride = AscendC::GetVecLen();
-            vfParams.innerLoopNum = (vfParams.nRealSizeAlign * tla::get<0, 0>(layoutCastIn0.shape())) /
-                                    static_cast<uint64_t>(AscendC::GetVecLen());
-            vfParams.loopKDstStride = vfParams.innerLoopNum * vfParams.innerDstStride;
+            auto vfParams = MakeVfParams(layoutCastIn0.shape());
 
             uint32_t pfInSlot = ubInputListId;
             uint32_t pfK = cK;
@@ -538,16 +516,9 @@ public:
     template <class TensorCastOut, class TensorCastIn>
     __aicore__ inline void AntiQuantComputeNz(const TensorCastOut& tensorCastOut, const TensorCastIn& tensorCastIn)
     {
-        VfParamsNz params;
+        auto params = MakeVfParams(tensorCastIn.shape());
         params.weightInUbAddr = (__ubuf__ ElementIn*)tensorCastIn.data().GetPhyAddr();
         params.weightOutUbAddr = (__ubuf__ ElementOut*)tensorCastOut.data().GetPhyAddr();
-
-        params.loopKNum = tla::get<0, 1>(tensorCastIn.shape());
-        params.nRealSizeAlign = tla::get<1, 1>(tensorCastIn.shape()) * AscendC::BLOCK_CUBE;
-        params.innerDstStride = AscendC::GetVecLen();
-        params.innerLoopNum = (params.nRealSizeAlign * tla::get<0, 0>(tensorCastIn.shape())) /
-                              static_cast<uint64_t>(AscendC::GetVecLen());
-        params.loopKDstStride = params.innerLoopNum * params.innerDstStride;
 
         RegComputeNz<TensorCastOut, TensorCastIn>(params);
     }
@@ -656,7 +627,6 @@ public:
 
     static constexpr uint32_t E2M1_SHIFT_RIGHT_SIZE = 0x2;
     static constexpr uint32_t E2M1_AND_MASK = 0x9C;
-    static constexpr uint32_t SHIFT_LEFT_SIZE = 0x4;
 
     static constexpr int32_t SYNC_MODE = 4;
     constexpr static uint16_t AIV_SYNC_AIC_FLAG = Buffers::BFull;
@@ -672,7 +642,7 @@ public:
     bool highUb_ = false;
     uint32_t ubInputStages_ = UB_INPUT_STAGES, ubOutputStages_ = UB_OUTPUT_STAGES;
     uint32_t l1BListId{0}, ubInputListId{0}, ubOutputListId{0};
-    uint32_t gSlot_{0}, asymMode_{0};
+    uint32_t gSlot_{0};
     int32_t ubInputEventList[UB_INPUT_STAGES], ubOutputEventList[UB_OUTPUT_STAGES];
     AscendC::LocalTensor<ElementIn> ubCastInTensor[UB_INPUT_STAGES];
     AscendC::LocalTensor<ElementOut> ubCastOutTensor[UB_OUTPUT_STAGES];
