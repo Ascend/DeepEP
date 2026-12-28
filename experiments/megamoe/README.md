@@ -48,6 +48,13 @@ def fp8_fp4_mega_moe(
 
 在测试或推理前调用 `w1, w2 = transform_weights_for_mega_moe(raw_w1, raw_w2)`，从原始 ND 权重准备输入。这一步不计入算子耗时。两种量化格式的原始布局如下。
 
+EPLB 迁移建议使用 TensorList 形式的 `PreparedWeights`。它在设备侧维护稳定的
+`[4, E]` 专家指针表。迁移专家时调用 `owner.update_experts(...)`，或调用
+`sym_buffer.update_experts(owner, ...)`。指针表本身不会换地址，MTE/URMA 路径可继续引用
+同一张表。`sym_buffer.update_experts` 会同步运行流并使旧 Graph 和 LL panel 失效，下一次
+LL 调用必须重新 warmup。不要在 Graph capture 期间更新权重，也不要直接原地修改已经准备好的
+TensorList 权重。
+
 | 权重 | W4A8，uint8，每字节打包两个 FP4 值 | W8A8，FP8 E4M3 | E8M0 scale |
 | --- | --- | --- | --- |
 | GMM1 | `[L,2I,H/2]` | `[L,2I,H]` | `[L,2I,H/64,2]` |

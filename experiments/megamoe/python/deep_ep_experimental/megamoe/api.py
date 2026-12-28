@@ -630,6 +630,33 @@ class SymmBuffer:
             # weight update, and clearing it would make every later forward
             # incompatible with LL until the window is rebound.
 
+    def update_experts(self, weights, indices, l1_list, l2_list, *, input_layout="nd"):
+        """Publish an EPLB expert update and retire plans using old weights.
+
+        ``weights`` accepts a ``PreparedWeights`` owner or either of its
+        ``WeightHandle`` objects. The device pointer-table allocation keeps
+        its address, so MTE and URMA calls can continue to reference it. Native
+        LL consumes dense panel tensors, so its cached panels and graph plans
+        are invalidated and must be warmed again before the next LL capture.
+
+        Call this method on every rank in the same order after EPLB has
+        produced the migrated expert tensors. Updates are forbidden during
+        graph capture.
+        """
+        from .weights import WeightHandle, PreparedWeights
+
+        owner = weights.owner if isinstance(weights, WeightHandle) else weights
+        if not isinstance(owner, PreparedWeights):
+            raise TypeError("weights must be a PreparedWeights owner or WeightHandle")
+        if owner._device != self._device:
+            raise ValueError("Prepared weights and SymmBuffer must use the same NPU")
+        with self._lock:
+            self._runtime.ensure_alive()
+            self._runtime.stream.synchronize()
+            owner.update_experts(indices, l1_list, l2_list, input_layout=input_layout)
+            self.invalidate_ll_weights()
+        return owner.revision
+
     def _bind_window(self, *, other=None):
         """Publish the LL view only after every rank agrees on the transport."""
         if not self._use_ll:
