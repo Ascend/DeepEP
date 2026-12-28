@@ -33,7 +33,6 @@ constexpr uint32_t kLocalFlagPackDone = 3U;
 constexpr uint32_t kLocalFlagReorderDone = 4U;
 constexpr uint32_t kLocalFlagSharedGmm1Done = 5U;
 constexpr uint32_t kLocalFlagRouteSummaryDone = 6U;
-constexpr uint32_t kLocalFlagRouteSourcesDone = 7U;  // committed AIV0 source snapshots
 #if defined(__NPU_DEVICE__)
 #define MEGAMOE_URMA_TILING_INLINE __aicore__ inline
 #else
@@ -54,9 +53,7 @@ MEGAMOE_URMA_TILING_INLINE constexpr uint32_t SharedLocalFlagCount(uint32_t cube
 }
 constexpr uint32_t kLocalFlagRoutedPrologueReleased = LocalFlagRoutedPrologueReleased(kAic);
 constexpr uint32_t kSharedLocalFlagCount = SharedLocalFlagCount(kAic);
-constexpr uint32_t kLocalFlagRouteExpertsDone = 8U;  // committed AIV0 expert shards
-constexpr uint32_t kLocalFlagAivRouteSync1 = 9U;     // AIV-only barrier after Reset/Quant/RouteOwnedExperts
-constexpr uint32_t kLocalFlagAivRouteSync2 = 10U;    // AIV-only barrier after RouteExpertPrefix
+constexpr uint32_t kLocalFlagAivRouteSync2 = 10U;  // AIV-only route barrier
 // Reduce dependency values are uint64 bit patterns stored in an int64 tensor.
 // Low values address a producer/CV completion flag; tagged values address a
 // local GMM2 group that writes its self return rows directly.

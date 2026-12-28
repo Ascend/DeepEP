@@ -636,17 +636,6 @@ __aicore__ inline void GenericGateReduceInputs()
     SetFlag<HardEvent::MTE2_S>(gate);
 }
 
-__aicore__ inline uint64_t GenericGlobalTokenOf(uint32_t localTok, uint32_t fullGroupTokens, uint32_t groupSpan,
-                                                uint32_t worker, uint64_t tailFirst)
-{
-    if (localTok < fullGroupTokens) {
-        const uint32_t g = localTok >> 2U;
-        const uint32_t rem = localTok & 3U;
-        return static_cast<uint64_t>(g) * groupSpan + static_cast<uint64_t>(worker) * 4U + rem;
-    }
-    return tailFirst + (localTok - fullGroupTokens);
-}
-
 template <typename Element, class S, bool FuseShared = false, uint32_t TopK = S::kTopK>
 class ReduceRoutePipeline {
 public:

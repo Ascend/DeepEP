@@ -82,9 +82,7 @@ struct RuntimeGroupSegments {
         }
     };
 
-    // 与通用 SegmentedRowIO 的默认 GM provider 保持相同入口。当前 provider
-    // 从计数前缀推导，故不读取历史的 descriptor 指针/count。
-    __aicore__ inline Cursor MakeCursor(const __gm__ RowSegment* = nullptr, uint32_t = 0U) const
+    __aicore__ inline Cursor MakeCursor() const
     {
         return {info, expert, first, last, world, cvRows, maxPeerChunks, sourcePitch, 0U, first};
     }

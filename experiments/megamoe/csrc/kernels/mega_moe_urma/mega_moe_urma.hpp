@@ -23,10 +23,6 @@
 namespace MegaMoeUrma {
 using namespace AscendC;
 
-// Peer-start publication uses scratch above Pack's live buffers.
-constexpr uint32_t kCommunicationSignalOffset = kPackUbBase + kPackUbBytes;
-static_assert(kCommunicationSignalOffset % 32U == 0U);
-
 __aicore__ inline void TraceLocalSync(Timer& timer, uint32_t stage)
 {
     TraceMeta meta;
@@ -37,26 +33,6 @@ __aicore__ inline void TraceLocalSync(Timer& timer, uint32_t stage)
     SyncAll<false>();
     timer.CoarseEnd(coarsePhase);
     timer.TraceEnd(TraceEvent::LocalSync, start, meta);
-}
-
-// Publish before packing so remote startup can overlap local DMA. Do not
-// wait here: all workers must reach the two-round startup join. Previous-call
-// receive/return consumers finished at the prior local join, and this call's
-// counter resets completed before the first local route join. Self pack and remote
-// PUTs address disjoint source intervals in receive storage.
-template <class S>
-__aicore__ inline void PublishPeerStart(const Arguments& args, uint32_t owner, Timer& timer)
-{
-    const uint32_t peer = PeerForOwner(args.config.rank, owner);
-    LocalTensor<uint64_t> signal(TPosition::VECCALC, kCommunicationSignalOffset, 4U);
-    TraceMeta meta;
-    meta.peer = peer;
-    timer.Begin(Phase::Barrier);
-    const uint64_t start = timer.TraceBegin();
-    PublishDone(reinterpret_cast<__gm__ uint8_t*>(args.symmetric), PeerPhaseSlot<S>(args, 0U, args.config.rank), peer,
-                args.config.epoch, signal, EVENT_ID0);
-    timer.TraceEnd(TraceEvent::PublishStart, start, meta);
-    timer.End(Phase::Barrier);
 }
 
 template <class S>
@@ -99,7 +75,6 @@ __aicore__ inline void ProcessRouted(Arguments& args)
     // AIV0 immediately starts RunAiv0RouteSummary and helpers run lightweight self+inverse.
     const bool zeroPack = ZeroPackActive(args);
     if constexpr (g_coreType == AIV) {
-        // PublishPeerStart was already issued inside PrepareDeviceRoutes right after SyncAll #1.
         if (!zeroPack) {
             timer.CoarseBegin(CoarsePhase::Pack);
             const uint32_t worker = LocalWorkerIndex(block, GetSubBlockIdx());
@@ -156,9 +131,8 @@ __aicore__ inline void ProcessRouted(Arguments& args)
     }
     // A local MIX join, not a rank barrier: every reducer, peer owner and AIC
     // must finish before returning and reusing this invocation's workspaces.
-    // PrepareDeviceRoutes already joined all 96 cores after MegaMoeUrmaPrologue, so
-    // writing epochPtr on block 0 subblock 0 before the single TraceLocalSync(3)
-    // guarantees global DDR visibility at kernel exit without a redundant 2nd SyncAll.
+    // The route join completed before this epoch advance. The final local join
+    // makes it visible before the next invocation.
     if constexpr (g_coreType == AIV) {
         if (block == 0U && GetSubBlockIdx() == 0U) {
             auto* epochPtr = reinterpret_cast<__gm__ uint64_t*>(args.symmetric + args.config.epochOffset);
@@ -312,7 +286,6 @@ __aicore__ inline void ProcessShared(Arguments& a)
         ReduceGeneric<S, true>(a, block, reduceWorkers, timer, observer, lateWorkers);
         timer.CoarseEnd(CoarsePhase::Reduce);
     } else {
-        // PublishPeerStart was already issued inside PrepareDeviceRoutes* right after sync1.
         if (block >= comm && !ZeroPackActive(a)) {
             timer.CoarseBegin(CoarsePhase::Pack);
             PackBatch<S> pack(a, timer);

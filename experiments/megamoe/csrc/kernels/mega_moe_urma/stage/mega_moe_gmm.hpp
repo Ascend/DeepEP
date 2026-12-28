@@ -48,12 +48,6 @@ __aicore__ inline uint32_t FragmentGmm1Tiles(const Arguments& args, const Fragme
     return Gmm1ComputeTileCount<S>(fragment.rows);
 }
 
-template <class S>
-__aicore__ inline uint32_t FragmentGmm2Tiles(const Arguments& args, const Fragment& fragment)
-{
-    return ComputeTileCount(fragment.rows, S::kHidden);
-}
-
 __aicore__ inline GM_ADDR ResolveExpertAddress(uint64_t baseOrTable, bool isTable, uint64_t expert, uint64_t byteOffset)
 {
     if (isTable) {
@@ -153,8 +147,6 @@ using UrmaProblemConfig = UrmaGmmConfig::ProblemConfig;
 using UrmaRoutedGmmConfig =
     UrmaMegaMoeImpl::GmmKernel::Config<true, 0, fp8_e4m3fn_t, fp4x2_e2m1_t, bfloat16_t, fp8_e8m0_t, fp8_e8m0_t, false,
                                        false, false, false, false, false, true>;
-using UrmaInputRows = UrmaMegaMoeImpl::GmmKernel::SegmentedRowIO<RowSegment, true, false, RuntimeGroupSegments>;
-using UrmaOutputRows = UrmaMegaMoeImpl::GmmKernel::SegmentedRowIO<RowSegment, false, true, RuntimeGroupSegments>;
 // Only URMA uses a separate FP32 sigmoid, matching the NPU cascade's operation order.
 using UrmaActivation = UrmaMegaMoeImpl::BlockEpilogueActivationMxQuant<fp8_e4m3fn_t, bfloat16_t, kActivationTileM,
                                                                        kComputeTileN, false, false, true>;
@@ -172,22 +164,6 @@ static_assert(kActualActivationUb.firstInputOffsetBytes == ActivationUbContract:
                   kActualActivationUb.reciprocalScaleOffsetBytes == ActivationUbContract::reciprocalOffset &&
                   kActualActivationUb.scaleElementCapacity == ActivationUbContract::scaleElements,
               "URMA activation UB contract must match the shared epilogue");
-
-template <class S, typename RowIO>
-__aicore__ inline RowIO FragmentRowIO(const Arguments& args, const Fragment& fragment)
-{
-    return {nullptr,
-            fragment.segmentCount,
-            args.config.rank,
-            reinterpret_cast<GM_ADDR>(args.symmetric + args.config.receiveXOffset),
-            reinterpret_cast<GM_ADDR>(args.symmetric + args.config.receiveScaleOffset),
-            S::kHidden,
-            S::kHidden / 32U,
-            reinterpret_cast<GM_ADDR>(args.gmm2Output),
-            reinterpret_cast<GM_ADDR>(args.symmetric + args.config.returnYOffset),
-            S::kHidden,
-            RuntimeSegments<S>(args, fragment)};
-}
 
 template <class S>
 __aicore__ inline UrmaMegaMoeImpl::ProblemShape FragmentShape(const Arguments& args, const Fragment& fragment,
