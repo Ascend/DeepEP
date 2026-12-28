@@ -13,6 +13,9 @@
 namespace deepep::ep_gmm_fused::TilingValidation {
 
 constexpr uint64_t kSymmetricDataBytes = 400ULL * 1024 * 1024;
+// A fixed suffix keeps every MX row aligned, with one E8M0 byte per 32 values.
+constexpr uint32_t kMxTrailerBytes = 256;
+constexpr uint32_t kMxMaxWidth = kMxTrailerBytes * 32;
 // CATLASS Ascend950 LocalTensorBuffer allocates ArchTag::UB_SIZE, not the
 // physical 256 KiB. Device configuration headers assert this budget matches.
 constexpr uint64_t kCompiledUbBytes = 248ULL * 1024;

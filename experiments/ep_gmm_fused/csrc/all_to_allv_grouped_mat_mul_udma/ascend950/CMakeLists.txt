@@ -3,4 +3,8 @@
 
 set(ALL_TO_ALLV_GROUPED_MAT_MUL_UDMA_ASC_FLAGS
     "--npu-arch=dav-3510 -mllvm -cce-aicore-stack-size=0x8000 -mllvm -cce-aicore-function-stack-size=0x8000 -mllvm -cce-aicore-record-overflow=true -mllvm -cce-aicore-addr-transform -mllvm -cce-aicore-dcci-insert-for-scalar=false")
-add_sources("${ALL_TO_ALLV_GROUPED_MAT_MUL_UDMA_ASC_FLAGS}")
+add_sources("${ALL_TO_ALLV_GROUPED_MAT_MUL_UDMA_ASC_FLAGS}"
+    all_to_allv_grouped_mat_mul_udma_kernel.cpp
+    dispatch_bf16_128x256_kernel.cpp
+    dispatch_bf16_256x128_kernel.cpp
+    dispatch_bf16_256x256_kernel.cpp)

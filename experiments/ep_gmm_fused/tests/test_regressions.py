@@ -220,6 +220,9 @@ def torch_contracts(tmp_path_factory):
 void overlap(const at::Tensor& out, const at::Tensor& input) {
     deepep::ep_gmm_fused::CheckNoOverlap(out, input, "out", "input");
 }
+void check_mx(const at::Tensor& x, const at::Tensor& w, const at::Tensor& counts, int64_t rows, bool dispatch) {
+    deepep::ep_gmm_fused::CheckPackedMx(x, w, counts, counts, 2, 4, rows, dispatch);
+}
 at::Tensor inverse_meta(const at::Tensor& x, const at::Tensor& weight,
                         const at::Tensor& local, const at::Tensor& global,
                         const at::Tensor& out, bool preallocated) {
@@ -229,12 +232,30 @@ at::Tensor inverse_meta(const at::Tensor& x, const at::Tensor& weight,
     return deepep::ep_gmm_fused::GroupedMatMulAllToAllVUdmaMeta(x, weight, local, global, 2, 2, {});
 }
 """,
-        functions=["overlap", "inverse_meta"],
+        functions=["overlap", "inverse_meta", "check_mx"],
         extra_include_paths=[str(COMPONENT / "csrc")],
         extra_cflags=["-O0"],
         build_directory=str(tmp_path_factory.mktemp("aten-contracts")),
     )
     return torch, extension
+
+
+@pytest.mark.parametrize("dispatch", [True, False])
+def test_native_mxfp8_contract(torch_contracts, dispatch):
+    torch, extension = torch_contracts
+    counts = torch.empty(4, dtype=torch.int64, device="meta")
+    x = torch.empty((3 if dispatch else 0, 512), dtype=torch.uint8, device="meta")
+    weight = x.new_empty((2, 768, 512))
+    rows = 0 if dispatch else 3
+    extension.check_mx(x, weight, counts, rows, dispatch)
+    with pytest.raises(RuntimeError, match="routed row counts"):
+        extension.check_mx(x, weight, counts, 7 if dispatch else 0, dispatch)
+    with pytest.raises(RuntimeError, match="count tables"):
+        extension.check_mx(x, weight, counts.int(), rows, dispatch)
+    with pytest.raises(RuntimeError, match="multiples of 256"):
+        extension.check_mx(x, weight[:, :192].contiguous(), counts, rows, dispatch)
+    with pytest.raises(RuntimeError, match="packed MXFP8"):
+        extension.check_mx(x, weight.transpose(1, 2), counts, rows, dispatch)
 
 
 def test_contiguous_view_overlap(torch_contracts):

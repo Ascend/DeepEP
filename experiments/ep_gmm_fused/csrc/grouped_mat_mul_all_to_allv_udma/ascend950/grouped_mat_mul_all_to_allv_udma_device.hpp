@@ -26,8 +26,9 @@
 #include "catccos/detail/remote_copy_type.hpp"
 #include "catccos/dgemm/alltoallv_allgather_problem_shape.hpp"
 #include "catccos/dgemm/block/block_scheduler_gmm_alltoallv_target_order.hpp"
-#include "catccos/dgemm/device/device_dgemm.hpp"
 #include "catccos/dgemm/kernel/grouped_matmul_alltoallv_tla.hpp"
+
+#include "../../packed_mxfp8.hpp"
 
 namespace deepep::ep_gmm_fused {
 
@@ -35,7 +36,7 @@ template <class ElementA, class LayoutA, class ElementB, class LayoutB, class El
           uint32_t N0, uint32_t K0, uint32_t WorkspaceStages = 2>
 struct GroupedMatMulAllToAllVUdmaConfig {
     static_assert(WorkspaceStages == 2 || WorkspaceStages == 3,
-                  "Ascend950 BF16 UDMA MoE supports two or three workspace stages");
+                  "Ascend950 UDMA MoE supports two or three workspace stages");
     using ArchTag = Catlass::Arch::Ascend950;
     static_assert(ArchTag::UB_SIZE == TilingValidation::kCompiledUbBytes, "Update the Host and Python UB budgets");
     static constexpr uint32_t kM0 = M0;
@@ -47,8 +48,9 @@ struct GroupedMatMulAllToAllVUdmaConfig {
     using L0TileShape = tla::Shape<tla::Int<M0>, tla::Int<N0>, tla::Int<64>>;
     using TileCopy =
         Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, ElementA, LayoutA, ElementB, LayoutB, ElementC, LayoutC>;
-    using BlockMmad = Catlass::Gemm::Block::BlockMmadTla<MmadDispatchPolicy, L1TileShape, L0TileShape, ElementA,
-                                                         ElementB, ElementC, void, TileCopy>;
+    using PlainBlock = Catlass::Gemm::Block::BlockMmadTla<MmadDispatchPolicy, L1TileShape, L0TileShape, ElementA,
+                                                          ElementB, ElementC, void, TileCopy>;
+    using BlockMmad = std::conditional_t<std::is_same_v<ElementA, float8_e4m3_t>, PackedMxBlock, PlainBlock>;
 
     using MoeConstraints = Catccos::DGemm::MoeConstraints<1, 8, 32>;
     static constexpr bool kIsDynamic = true;
@@ -75,8 +77,12 @@ struct GroupedMatMulAllToAllVUdmaConfig {
     using Kernel = Catccos::DGemm::Kernel::GroupedMatmulAllToAllVTla<ProblemShape, BlockMmad, BlockComm,
                                                                      BlockMmadScheduler, BlockCommScheduler,
                                                                      kWorkspaceStages, kSymmetricDataBytes, true>;
-    using Device = Catccos::DGemm::Device::DeviceDGemm<Kernel>;
 };
+
+using MxGroupedMatMulAllToAllVUdmaConfig =
+    GroupedMatMulAllToAllVUdmaConfig<float8_e4m3_t, Catlass::layout::RowMajor, float8_e4m3_t,
+                                     Catlass::layout::ColumnMajor, bfloat16_t, Catlass::layout::RowMajor, 128, 256,
+                                     256>;
 
 using GroupedMatMulAllToAllVUdmaDefaultConfig =
     GroupedMatMulAllToAllVUdmaConfig<bfloat16_t, Catlass::layout::RowMajor, bfloat16_t, Catlass::layout::RowMajor,
