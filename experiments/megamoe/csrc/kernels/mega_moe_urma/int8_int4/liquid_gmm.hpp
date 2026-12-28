@@ -29,7 +29,7 @@ constexpr uint32_t outputBanks = single ? 3 : banks;
 // 权重多预留一块位置，这样即使激活晚到一点，准备权重的核也能继续工作。
 constexpr uint32_t stages = 5;
 // 预取激活继续使用双缓冲。最后一个 64 KiB 区域留给按列打包的缩放系数。
-constexpr uint32_t actBanks = (fixUp || fixDown ? 7 : 8) - stages;
+constexpr uint32_t actBanks = (useFixpipe ? 7 : 8) - stages;
 constexpr uint32_t emptyFlag = stages;
 // 按行分四批计算。某张卡首批行数过多时，优先只发第一个专家。
 constexpr int parts = 4;
@@ -302,7 +302,7 @@ __aicore__ inline void LoadWeight(__gm__ uint8_t* packed, __gm__ uint8_t* params
 
 // 把预先读入的权重展开并送到矩阵核的一级缓存。前后两半都被取走后，原位置才能写入新的权重。
 template <uint32_t banks, bool single>
-__aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM LIQUID_PROBE_PARAM)
+__aicore__ inline void Produce(uint32_t sequence, __gm__ int64_t* sample = nullptr, bool probe = false)
 {
     // 两个向量核共同准备权重时，按各自编号确定负责前半块还是后半块。
     const uint32_t producer = single ? sequence % 2 : get_subblockid();
@@ -363,12 +363,12 @@ __aicore__ inline void Produce(uint32_t sequence LIQUID_SAMPLE_PARAM LIQUID_PROB
 }
 // 主循环结束时，最后几次读取可能还没处理完。先展开这几块，再交还片上空间。
 template <uint32_t banks, bool single>
-__aicore__ inline void FinishWeights(uint32_t first, uint32_t end LIQUID_SAMPLE_PARAM)
+__aicore__ inline void FinishWeights(uint32_t first, uint32_t end, __gm__ int64_t* sample = nullptr)
 {
     constexpr uint32_t ahead = inputBanks<banks, single> - 1;
     for (uint32_t p = end - first < ahead ? first : end - ahead; p < end; ++p) {
         // 处理循环末尾已经读入、还没来得及展开的权重。
-        Produce<banks, single>(p LIQUID_SAMPLE_ARG(sample ? sample + p : nullptr));
+        Produce<banks, single>(p, sample ? sample + p : nullptr);
     }
 }
 
@@ -393,7 +393,7 @@ __aicore__ inline void LoadActivation(__gm__ int8_t* x, uint32_t k, uint32_t m, 
 
 // 把沿输入方向的 256 个数拆成两次各 128 个的乘法。中途保留 32 位整数和，最后一次乘完再写出。
 template <bool single>
-__aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32_t group LIQUID_SAMPLE_PARAM)
+__aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32_t group, __gm__ int64_t* sample = nullptr)
 {
     const uint32_t slot = sequence % stages;
     const uint32_t activation = sequence % actBanks;
@@ -479,7 +479,7 @@ __aicore__ inline void OpenRing()
 {
 #ifdef __DAV_C310_CUBE__
     // 启动时各输入位置都没有旧数据要等，允许第一批直接写入。
-    if constexpr (fixUp || fixDown) AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(0);
+    if constexpr (useFixpipe) AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(0);
     for (uint32_t slot = 0; slot < actBanks; ++slot) AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
     for (uint32_t slot = 0; slot < stages; ++slot) {
         // 把空的一级缓存位置交给第一个向量核，允许它写入首批权重。
@@ -519,7 +519,7 @@ __aicore__ inline void CloseRing()
     // 等最后的矩阵乘用完两套输入位置。
     for (uint32_t bank = 0; bank < 2; ++bank) AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(bank);
     // 确认矩阵单元已经取走一级缓存里的最后几块激活。
-    if constexpr (fixUp || fixDown) AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE2>(0);
+    if constexpr (useFixpipe) AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE2>(0);
     for (uint32_t slot = 0; slot < actBanks; ++slot) AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(slot);
 #else
     for (uint32_t bank = 0; bank < inputBanks<banks, single>; ++bank) {
@@ -624,7 +624,7 @@ __aicore__ inline int DownColumn(int expert, int lane)
 template <uint32_t banks, bool single, bool local = false>
 __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends, __gm__ int32_t* dot, int e,
                                    uint32_t col, uint32_t row, uint32_t m, uint32_t& sequence, uint32_t firstPending,
-                                   bool linear LIQUID_SAMPLE_PARAM)
+                                   bool linear, __gm__ int64_t* sample = nullptr)
 {
     const uint32_t k = projection.k;
     const uint32_t groups = k / tile;
@@ -703,8 +703,8 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
         LoadWeight<banks, single>(packed, params, startTile + p / halves, current, policy);
         if (current >= firstPending + ahead) {
             // 在新权重搬入期间展开较早读完的半块，减少矩阵核等权重的时间。
-            Produce<banks, single>(current - ahead LIQUID_SAMPLE_ARG(sample ? sample + (current - ahead) : nullptr)
-                                                 LIQUID_SAMPLE_ARG(sample && col == 0 && p == ahead));
+            Produce<banks, single>(current - ahead, sample ? sample + (current - ahead) : nullptr,
+                                   sample && col == 0 && p == ahead);
         }
     }
     sequence += groups;
@@ -714,7 +714,7 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
         // 本块开始乘法之前先读下一块输入，两次计算之间就能少等一次搬运。
         if (g + 1 < groups) LoadActivation(x + row * k + (g + 1) * tile, k, m, sequence + 1);
         // 取当前输入与配套权重，分两次乘加到同一个结果里。
-        Consume<single>(k, m, sequence, g LIQUID_SAMPLE_ARG(sample));
+        Consume<single>(k, m, sequence, g, sample);
     }
     if constexpr (local) {
         // 先把点积留在矩阵核内部，等知道目标行号再写回。第一个专家总是从第 0 行开始，可以直接写。
@@ -1027,10 +1027,8 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
 
                 // 当前专家分到的行较少，按输出列直接执行这一块矩阵乘。
                 IssueColumn<banks, false>(projection, ends, dot, e, c, row, end - row, sequence, firstPending, true);
-#ifdef DEEPEP_LIQUID_TRACE
                 // 每完成一个输出块就记录一次时间，按先后顺序保存。
-                timer.mark(3 + projection.issued++);
-#endif
+                LIQUID_TRACE_MARK(3 + projection.issued++);
             }
 #ifdef __DAV_C310_VEC__
             // 把提前读取但尚未展开的权重处理完，避免最后几列一直等输入。
@@ -1098,11 +1096,9 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
 #endif
             // 用本核分到的行和列计算当前专家的一个输出块。
             IssueColumn<banks, single>(projection, ends, dot, e, col, row, m, sequence, firstPending, linear);
-#ifdef DEEPEP_LIQUID_TRACE
             // 每个核最多分到 170 个任务，时间记录按这个上限留空间。
             // 每完成一个输出块就记录一次时间，按先后顺序保存。
-            timer.mark(3 + projection.issued++);
-#endif
+            LIQUID_TRACE_MARK(3 + projection.issued++);
         }
         // 剩下的行只分给这一轮空闲的核，下一轮仍按原有顺序分列。
         task = spill ? (original + 28 - regular % 28) % 28 : task - tasks;

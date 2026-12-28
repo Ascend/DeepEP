@@ -40,51 +40,31 @@ class UrmaKernels(LiquidKernels):
         if not fused:
             raise ValueError("INT8xINT4 only supports static kernels")
         super().__init__(trace=trace, group_k=group_k, fixpipe=fixpipe)
-        for func, pointers, integers in (
-            (self.lib.liquid_send, 5, 6),
-            (self.lib.liquid_map, 11, 6),
-            (self.lib.liquid_move, 9, 5),
-        ):
-            func.argtypes = [ctypes.c_void_p] * pointers + [ctypes.c_int] * integers
-            func.restype = None
+
+        # 同一入口的普通版和打点版只差末尾的计时区地址，绑定时统一追加。
+        def bind(function, pointers, integers, *, extra=()):
+            args = [ctypes.c_void_p] * pointers + [ctypes.c_int] * integers
+            args.extend(extra)
+            if trace:
+                args.append(ctypes.c_void_p)
+            function.argtypes = args
+            function.restype = None
+
+        bind(self.lib.liquid_send, 5, 6)
+        bind(self.lib.liquid_map, 11, 6)
+        bind(self.lib.liquid_move, 9, 5)
         if group_k == 64:
-            self.lib.liquid_short_input_quant.argtypes = list(self.lib.liquid_static_quant.argtypes)
-            self.lib.liquid_short_input_quant.restype = None
-            self.lib.liquid_short_forward.argtypes = [ctypes.c_void_p] * 24 + [ctypes.c_int] * 3
-            self.lib.liquid_short_forward.restype = None
+            bind(self.lib.liquid_short_input_quant, 5, 2)
+            bind(self.lib.liquid_short_forward, 24, 3)
         self.lib.liquid_standalone_slots.argtypes = [ctypes.c_int]
         self.lib.liquid_standalone_slots.restype = ctypes.c_int
-        self.lib.liquid_gmm_activation.argtypes = [ctypes.c_void_p] * 23 + [ctypes.c_int] * 6
-        self.lib.liquid_gmm_activation.restype = None
-        self.lib.liquid_route_pack.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 3
-        self.lib.liquid_route_pack.restype = None
-        self.lib.liquid_route_pack_int8.argtypes = [
-            *self.lib.liquid_route_pack.argtypes,
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_void_p,
-        ]
-        self.lib.liquid_route_pack_int8.restype = None
-        self.lib.liquid_return.argtypes = [ctypes.c_void_p] * 10 + [ctypes.c_int] * 6
-        self.lib.liquid_return.restype = None
-        self.lib.liquid_combine_return.argtypes = [ctypes.c_void_p] * 15 + [ctypes.c_int] * 6
-        self.lib.liquid_combine_return.restype = None
-        self.lib.liquid_combine.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 5
-        self.lib.liquid_combine.restype = None
-        if trace:
-            for function in (
-                *((self.lib.liquid_short_forward,) if group_k == 64 else ()),
-                self.lib.liquid_route_pack,
-                self.lib.liquid_route_pack_int8,
-                self.lib.liquid_send,
-                self.lib.liquid_map,
-                self.lib.liquid_move,
-                self.lib.liquid_return,
-                self.lib.liquid_gmm_activation,
-                self.lib.liquid_combine,
-                self.lib.liquid_combine_return,
-            ):
-                function.argtypes = [*function.argtypes, ctypes.c_void_p]
+        bind(self.lib.liquid_gmm_activation, 23, 6)
+        bind(self.lib.liquid_route_pack, 8, 3)
+        # INT8 打包额外接收对称区基址、本卡编号和路由权重。
+        bind(self.lib.liquid_route_pack_int8, 8, 3, extra=(ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p))
+        bind(self.lib.liquid_return, 10, 6)
+        bind(self.lib.liquid_combine_return, 15, 6)
+        bind(self.lib.liquid_combine, 8, 5)
 
 
 class UrmaPlan:
@@ -226,8 +206,6 @@ class UrmaPlan:
             return self._short_packets(buf, kernels, weights, ids, x, y, stats, trace_args)
         lib = kernels.lib
 
-        # Fetch the stream immediately before every direct launch. torch_npu
-        # drains pending host tasks when exposing the underlying ACL stream.
         # 在提交通信前获取当前 NPU 流和对称区基址，保证与前序张量操作按序执行。
         def context():
             return torch.npu.current_stream(self.device).npu_stream, self.base
@@ -251,11 +229,14 @@ class UrmaPlan:
         if fuse_smooth:
             self._log("输入处理 将 BF16 平滑量化合入打包")
             data, scales = x, weights.w1.smooth
+            pack = lib.liquid_route_pack
+            peer_args = ()
         else:
             self._log("输入处理 复用缓冲区中的 INT8 激活和逐 token FP32 比例")
             data, scales = buf.x[: self.bs], buf.x_sf[: self.bs]
-        # Own stripe in the symmetric inbox doubles as the GET source.
-        # Each peer's scale slice starts with a 32-word route header.
+            pack = lib.liquid_route_pack_int8
+            peer_args = (self.base if send_in_pack else None, rank, buf.topk_weights.data_ptr())
+        # 直接用对称区的本卡分段作为 GET 数据源，每张卡的比例表前预留 32 个字的路由头。
         if send_in_pack:
             dispatch_q = self.base + 4096 + 16 * experts * 4 + rank * slots * width
             packed = None, scales.new_empty((2 if use_weight else 1) * slots + 16 * 32)
@@ -263,8 +244,6 @@ class UrmaPlan:
             packed = data.new_empty((slots, width), dtype=torch.int8), scales.new_empty(slots)
             dispatch_q = packed[0].data_ptr()
         # 建表时就记下每行的目标位置，直接按这个位置写入数据和比例。
-        pack = lib.liquid_route_pack if fuse_smooth else lib.liquid_route_pack_int8
-        peer_args = () if fuse_smooth else (self.base if send_in_pack else None, rank, buf.topk_weights.data_ptr())
         if self._log_enabled:
             self._log("提交 %s，融合路由建表和打包，内核负责首批分发=%s", pack.__name__, send_in_pack)
         pack(
@@ -302,7 +281,6 @@ class UrmaPlan:
         # Each map warp copies a single source/expert run. Longer hot runs
         # benefit from the row-parallel gather even on the standalone path.
         gather_in_map = self.bs <= 8
-        outputs = (None, None)
         gather_in_mix = not self.small
         self._log(
             "接收决策 Map=%s gather_in_map=%s gather_in_mix=%s 专家边界表长度=%d",
@@ -321,12 +299,10 @@ class UrmaPlan:
             rx_s = scale_storage[:rows]
         else:
             rx_s = packed[1].new_empty(rows)
-        if gather_in_map:
-            outputs = rx_q.data_ptr(), rx_s.data_ptr()
         stats_ptr = None if stats is None else stats.data_ptr()
-        # ``send_in_pack`` means the fused MIX kernel consumes the published
-        # metadata directly. Separate Map/Gather launches serve other plans.
+        # 分组 GET 在融合核内建表，其他路径需要单独提交建表任务。
         if not send_in_pack:
+            outputs = (rx_q.data_ptr(), rx_s.data_ptr()) if gather_in_map else (None, None)
             self._log("提交 liquid_map，建立接收行到本地专家和回传位置的映射")
             lib.liquid_map(
                 *context(),
@@ -383,35 +359,9 @@ class UrmaPlan:
             del completion
             if gather_in_map:
                 send(tx, True)
-            elif send_in_pack:
-                # The large hybrid path quantizes and returns rows by wave.
-                # Its return sender and deterministic TopK combine share one
-                # kernel so completed prefixes can be reduced immediately.
-                self._log("提交 liquid_combine_return，衔接分波回传并按 TopK 槽位顺序规约")
-                lib.liquid_combine_return(
-                    *context(),
-                    dot.data_ptr(),
-                    down_scales.data_ptr(),
-                    sa.data_ptr(),
-                    row_experts.data_ptr(),
-                    groups.data_ptr(),
-                    index.data_ptr(),
-                    tx[0].data_ptr(),
-                    tx[1].data_ptr(),
-                    inverse.data_ptr(),
-                    ends.data_ptr(),
-                    buf.topk_weights.data_ptr(),
-                    y.data_ptr(),
-                    ids.data_ptr(),
-                    *self.wire,
-                    send_in_pack,
-                    *trace_args,
-                )
-                self._log("融合前向已提交，输出 BF16")
-                return
             else:
-                self._log("提交 liquid_return，逐行量化并回传 FC2 结果")
-                lib.liquid_return(
+                # 两条回传路径共用相同的行号、比例和输出缓冲区。
+                return_args = (
                     *context(),
                     dot.data_ptr(),
                     down_scales.data_ptr(),
@@ -421,10 +371,24 @@ class UrmaPlan:
                     index.data_ptr(),
                     tx[0].data_ptr(),
                     tx[1].data_ptr(),
-                    *self.wire,
-                    send_in_pack,
-                    *trace_args,
                 )
+                if send_in_pack:
+                    self._log("提交 liquid_combine_return，衔接分波回传并按 TopK 槽位顺序规约")
+                    lib.liquid_combine_return(
+                        *return_args,
+                        inverse.data_ptr(),
+                        ends.data_ptr(),
+                        buf.topk_weights.data_ptr(),
+                        y.data_ptr(),
+                        ids.data_ptr(),
+                        *self.wire,
+                        True,
+                        *trace_args,
+                    )
+                    self._log("融合前向已提交，输出 BF16")
+                    return
+                self._log("提交 liquid_return，逐行量化并回传 FC2 结果")
+                lib.liquid_return(*return_args, *self.wire, False, *trace_args)
         else:
             # case4 的 BS 9～80 和 case3 G256 的 BS 9～24 需要先单独收集输入，再按专家算两层。
             self._log("提交 liquid_move，按专家顺序整理输入和比例")

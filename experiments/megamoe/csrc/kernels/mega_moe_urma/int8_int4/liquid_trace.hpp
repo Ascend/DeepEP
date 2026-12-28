@@ -6,6 +6,13 @@ namespace liquid256 {
 constexpr int streamMaxRows = 12 * 15;
 }  // namespace liquid256
 
+// 细粒度打点才需要计算采样地址，普通调用使用函数的默认参数。
+#ifdef DEEPEP_LIQUID_TRACE_DETAIL
+#define LIQUID_SAMPLE_ARG(address) , address
+#else
+#define LIQUID_SAMPLE_ARG(address)
+#endif
+
 // 每个阶段的每个核各写一份记录，下一次运行会覆盖上一次的时间。
 #ifdef DEEPEP_LIQUID_TRACE
 #include <c_api/asc_simd.h>
@@ -15,17 +22,6 @@ constexpr int streamMaxRows = 12 * 15;
 #define LIQUID_TRACE_ARG , trace
 #define LIQUID_TRACE_SCOPE(stage, lane) liquid256::TraceSpan timer(trace, stage, lane)
 #define LIQUID_TRACE_MARK(index) timer.mark(index)
-
-// 只有需要细看每次搬运、计算和等待时，才额外传入保存这些时间的位置。
-#ifdef DEEPEP_LIQUID_TRACE_DETAIL
-#define LIQUID_SAMPLE_PARAM , __gm__ int64_t* sample = nullptr
-#define LIQUID_PROBE_PARAM , bool probe = false
-#define LIQUID_SAMPLE_ARG(address) , address
-#else
-#define LIQUID_SAMPLE_PARAM
-#define LIQUID_PROBE_PARAM
-#define LIQUID_SAMPLE_ARG(address)
-#endif
 
 namespace liquid256 {
 enum class TraceStage {
@@ -146,9 +142,6 @@ struct TraceSpan {
 #endif
 }  // namespace liquid256
 #else
-#define LIQUID_SAMPLE_PARAM
-#define LIQUID_PROBE_PARAM
-#define LIQUID_SAMPLE_ARG(address)
 #define LIQUID_TRACE_PARAM
 #define LIQUID_TRACE_HOST_PARAM
 #define LIQUID_TRACE_ARG

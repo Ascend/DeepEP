@@ -16,6 +16,7 @@ import tempfile
 
 
 TRACE_DETAIL = os.getenv("DEEPEP_LIQUID_TRACE_DETAIL") == "1"
+FIXPIPE_MODES = {"0": 0, "1": 1, "joint": 2}
 
 
 # 按打点开关和权重分组编译静态设备内核。
@@ -34,10 +35,7 @@ def _compile(*, trace=False, group_k=256, fixpipe="0"):
     if group_k not in (64, 256):
         raise ValueError("LiquidQuant requires groups of 64 or 256")
     flags.append(f"-DDEEPEP_LIQUID_GROUP_K={group_k}")
-    if fixpipe != "0":
-        flags.append("-DDEEPEP_EP16_FIXPIPE=1")
-    if fixpipe == "joint":
-        flags.append("-DDEEPEP_EP16_JOINT=1")
+    flags.append(f"-DDEEPEP_EP16_FIXPIPE_MODE={FIXPIPE_MODES[fixpipe]}")
     source_headers = [header]
     inputs = [header, header.with_name("liquid_trace.hpp")]
     if trace:

@@ -17,7 +17,6 @@
 // 大批量时，发送卡先送一小段让第一层开算，接收卡随后按需取回其余行。
 // 计算完成后，结果按原路发回。来源卡按选中专家的顺序加权求和，得到每条输入的输出。
 namespace liquid256 {
-constexpr int shortSlots = 16 * 8;
 
 // 根据本地专家数和权重分组大小，确定一次处理多少条路由以内适合使用短批流程。
 __host__ __aicore__ constexpr inline int StandaloneSlots(int local)
@@ -836,7 +835,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(384) inline void ScanMergedStripe(__gm__ int
             // 按相同的行序发送比例和路由权重，接收端无需再次按专家查找权重。
             const int field = fieldsPerRow * row + 32 * (key / 24 + 1);
             scales[field] = rowScales[(i / 8) * 8];
-            if constexpr (earlyWeight) scales[field + 1] = weights[first + i];
+            if constexpr (jointMode) scales[field + 1] = weights[first + i];
         }
     }
 }
@@ -1403,7 +1402,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void BuildMap(
                 const int own = fieldsPerRow * (first + i) + 32 * (rank + 1);
                 dstS[target] = src == rank ? localS[own] : wireS[field];
                 // 中间激活的行比例和路由权重各用一段，与 FC2 输出行一一对应。
-                if constexpr (earlyWeight)
+                if constexpr (jointMode)
                     dstS[2 * maxRoutes + target] = src == rank ? localS[own + 1] : wireS[field + 1];
             }
             index[target] = route;
@@ -1924,7 +1923,7 @@ __aicore__ inline int FetchContributions(const ReturnRows& src, int token, Local
     // 从当前输入对应的八个权重开始读，防止和下一行混用。
     weights.SetGlobalBuffer(src.weights + token * 8);
     // 一次取出该输入选中的 8 个专家各占多大权重，所有输出通道共用。
-    if constexpr (!earlyWeight) DataCopy(meta[64], weights, 8);
+    if constexpr (!jointMode) DataCopy(meta[64], weights, 8);
     int active = 0;
     for (int s = first; s < last; ++s) {
         const int j = rows ? rows[s] : src.inverse[token * 8 + s];
@@ -1977,7 +1976,7 @@ __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* 
         // 让这一组通道共用同一个行缩放系数，便于还原整数值。
         LoadAlign<float, LoadDist::DIST_BRC_B32>(scales[s], meta + s * 8);
         // 取出模型为这个专家给出的权重，后面用它计算该专家占多少。
-        if constexpr (!earlyWeight) LoadAlign<float, LoadDist::DIST_BRC_B32>(weights[s], meta + 64 + s);
+        if constexpr (!jointMode) LoadAlign<float, LoadDist::DIST_BRC_B32>(weights[s], meta + 64 + s);
     }
     // 将一个带符号字节还原成浮点数时，先给它加上可精确表示的固定偏移，再把偏移减掉。
     RegTensor<uint32_t> exponent;
@@ -2008,7 +2007,7 @@ __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* 
             // 先按模型约定舍入到 BF16 精度，保证随后加权的数值与参考结果一致。
             row_quant::RoundBF16(value, mask);
             // 提前加权时第二层已经计入路由权重，避免在归约时再次相乘。
-            if constexpr (!earlyWeight) Mul(value, value, weights[s], mask);
+            if constexpr (!jointMode) Mul(value, value, weights[s], mask);
             // 按原始路由顺序把这一项加到总和中，避免到达顺序改变舍入结果。
             Add(sum, sum, value, mask);
         }
@@ -2235,13 +2234,11 @@ extern "C" __schedmode__(1) __global__ __aicore__
                             ReadGmBypassDCache(reinterpret_cast<__gm__ uint64_t*>(peerBase + rowsReady));
                         int frontier = (value >> rowsProgressBits) == epoch ? startAt[peer] + (value & rowsProgressMask)
                                                                             : readyUntil[peer];
-                        if constexpr (true) {
-                            // 如果对方只发来了前几组专家的完成消息，就先检查这些组。
-                            if (ReadGmBypassDCache(reinterpret_cast<__gm__ uint64_t*>(peerBase + prefixReady)) >=
-                                epoch) {
-                                const int prefix = ends[peer * 24 + notifyEnd - 1];
-                                if (prefix > frontier) frontier = prefix;
-                            }
+                        // 前几组专家已回传时，至少可以规约到这一组的末行。
+                        auto* prefixEpoch = reinterpret_cast<__gm__ uint64_t*>(peerBase + prefixReady);
+                        if (ReadGmBypassDCache(prefixEpoch) >= epoch) {
+                            const int prefix = ends[peer * 24 + notifyEnd - 1];
+                            if (prefix > frontier) frontier = prefix;
                         }
                         if (frontier > readyUntil[peer]) {
                             readyUntil[peer] = frontier;
@@ -2286,12 +2283,10 @@ extern "C" __schedmode__(1) __global__ __aicore__
                         readyPrefixes |= tokenBit;
                 }
                 if (!(ready | readyPrefixes)) {
-#ifdef DEEPEP_EP16_JOINT
-                    if (drainPending) {
+                    if (jointMode && drainPending) {
                         MegaMoeUrma::Quiet(sender.peer);
                         drainPending = false;
                     }
-#endif
                     continue;
                 }
             }
@@ -2467,12 +2462,10 @@ extern "C" __schedmode__(1) __global__ __aicore__
                     // 取出这张卡应当返回的轮次，排除上轮还留在原位置的通知。
                     const uint64_t sequence = epochs.GetValue(peer * epochStride);
                     // 等这张卡发回本轮结果，确认一次后其他行也能直接使用。
-#ifdef DEEPEP_EP16_JOINT
-                    if (drainPending && !SourceReady(base, peer, returnSignal)) {
+                    if (jointMode && drainPending && !SourceReady(base, peer, returnSignal)) {
                         MegaMoeUrma::Quiet(sender.peer);
                         drainPending = false;
                     }
-#endif
                     MegaMoeUrma::WaitStartAtLeast(base + peer * signalStride + returnSignal, sequence);
                     missing &= missing - 1;
                 }
@@ -2481,10 +2474,8 @@ extern "C" __schedmode__(1) __global__ __aicore__
                 // 收到确认后再读取这批数据，避免搬运早于通知。
                 WaitFlag<HardEvent::S_MTE2>(0);
                 checked |= pending[i];
-#ifdef DEEPEP_LIQUID_TRACE
-                // 记录等待缺少的结果前后的时刻，便于定位哪条输入被拖慢。
-                timer.mark(pos + 2);
-#endif
+                // 记录等到最后一张卡回传的时刻。
+                LIQUID_TRACE_MARK(pos + 2);
             }
             const int token = laneBegin + i * laneStride;
             const int bank = issued++ % banks;
@@ -3112,7 +3103,7 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
         if (worker < peerOwners && upcoming >= streamLead && upcoming < streamExperts)
             // 本核没有分到这一轮的激活行，提前报到后就能专心处理回传。
             asc_sync_inter_arrive(PIPE_MTE3, rowFlag + upcoming % rowDepth);
-        if (step >= streamLead && worker < 16) {
+        if (step >= streamLead && worker < peerOwners) {
             const int e = step - streamLead;
             if (e == streamExperts - 2) continue;
             const bool final = e == streamExperts - 1;
@@ -3169,11 +3160,11 @@ __aicore__ inline void StreamEpilogue(ReturnPeer& sender, Wire w, __gm__ uint8_t
                     sender.PublishScales(base, w, txS, limit, final ? returnSignal : prefixReady,
                                          ReadGmBypassDCache(LocalEpoch(base, peer)));
                 }
-            }
 #ifdef DEEPEP_LIQUID_TRACE
-            // 记下本核把这一批结果交给通信设备的时刻。
-            if (worker < 15 && flush) ret.mark(mark + 3);
+                // 记下本核把这一批结果交给通信设备的时刻。
+                ret.mark(mark + 3);
 #endif
+            }
         }
         if (step < streamExperts) {
             const int mark = 3 + step * 3;
@@ -3308,7 +3299,7 @@ __schedmode__(1) __global__ __aicore__
                                  static_cast<uint32_t>(k),
                                  static_cast<uint32_t>(k),
                                  static_cast<uint32_t>(column)};
-                if constexpr (fixUp) local.channelParams = channels;
+                if constexpr (useFixpipe) local.channelParams = channels;
                 uint32_t pos = 0;
 #ifdef DEEPEP_LIQUID_TRACE
                 auto* mark =
@@ -3621,10 +3612,8 @@ __schedmode__(1) __global__ __aicore__
             submitUntil(earlyHot ? 2 : 1);
         } else if (queueReads && stream) {
 #ifdef DEEPEP_LIQUID_TRACE
-            auto* getMarks =
-                trace + (static_cast<int>(TraceStage::Map) * TraceSpan::lanes + 2 * worker + 1) * TraceSpan::words;
             // 记录第一组读取的准备时间，检查首批消息是否拖慢取数。
-            asc_store_dev(getMarks + 24, asc_get_system_cycle());
+            asc_store_dev(readMarks + 24, asc_get_system_cycle());
 #endif
             // 开始取下一组之前，先核对远端输入和比例属于本轮。
             WaitSource(base, owner, headSignal);
@@ -3646,20 +3635,14 @@ __schedmode__(1) __global__ __aicore__
 #ifdef DEEPEP_LIQUID_TRACE
             // 记下首批后续输入已交给第一层的时间。
             asc_store_dev(marks + 5, asc_get_system_cycle());
-#endif
-        }
-        if (stream) {
-#ifdef DEEPEP_LIQUID_TRACE
-            auto* record =
-                trace + (static_cast<int>(TraceStage::Gather) * TraceSpan::lanes + worker) * TraceSpan::words;
-            // 记录复制本地行的起止时间，便于对照远端读取的进度。
-            asc_store_dev(record + 2, asc_get_system_cycle());
+            // 记录本地行复制开始时间，便于对照远端读取的进度。
+            asc_store_dev(marks + 2, asc_get_system_cycle());
 #endif
             // 远端读取还在进行时，顺手补齐本卡自己的后续输入。
             CopyLocalTail(base, w, prefix, localQ, x, worker);
 #ifdef DEEPEP_LIQUID_TRACE
-            // 记录复制本地行的起止时间，便于对照远端读取的进度。
-            asc_store_dev(record + 3, asc_get_system_cycle());
+            // 记录本地行复制结束时间。
+            asc_store_dev(marks + 3, asc_get_system_cycle());
 #endif
         }
         // 专家 0 有很多行时，先读两组，交付第一批后再取其余输入。确认队列时会一起等已经提交的请求。
@@ -3972,8 +3955,10 @@ __schedmode__(1) __global__ __aicore__
                       static_cast<uint32_t>(n / 2),
                       static_cast<uint32_t>(k),
                       static_cast<uint32_t>(worker)};
-    if constexpr (fixUp) up.channelParams = channels;
-    if constexpr (fixDown) reduce.channelParams = downChannels;
+    if constexpr (useFixpipe) {
+        up.channelParams = channels;
+        reduce.channelParams = downChannels;
+    }
     uint32_t sequence = 0;
     if (stream) {
         // 按专家交错计算两层，前一个专家可以算第二层时就穿插执行。

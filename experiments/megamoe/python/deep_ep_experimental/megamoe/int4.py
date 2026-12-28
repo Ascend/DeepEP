@@ -11,6 +11,7 @@ import threading
 from deep_ep._native import npu_api
 from deep_ep._runtime import integer, warn_unclosed
 from ._runtime import _MegaRuntime
+from .int4_native import FIXPIPE_MODES
 from .int4_runtime import TRACE_SHAPE, check_batch, check_config, int8_int4_mega_moe, preflight
 from .int4_urma import UrmaKernels, UrmaPlan, symmetric_bytes
 from .int4_weights import IntWeightSpec, prepare_int8_int4_weights
@@ -58,7 +59,7 @@ class SymmBuffer:
                 raise TypeError("Integer MegaMoE dimensions must be integers")
             check_config(group, *shape, quant_spec, schedule)
             self.ep16_fixpipe = os.getenv("DEEPEP_EP16_FIXPIPE", "joint")
-            if self.ep16_fixpipe not in ("0", "1", "joint"):
+            if self.ep16_fixpipe not in FIXPIPE_MODES:
                 raise ValueError("DEEPEP_EP16_FIXPIPE must be 0, 1 or joint")
         except (TypeError, ValueError, RuntimeError) as failure:
             error = str(failure)
