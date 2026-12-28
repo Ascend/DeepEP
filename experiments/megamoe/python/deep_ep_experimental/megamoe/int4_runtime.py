@@ -120,7 +120,10 @@ def preflight(buf, bs, x, *, outputs=None, timer=None, capturing=False):
                         raise ValueError("Integer output, stats or timer overlap input or other output")
                     storage.add(address)
             # Report JIT failures to all peers before launching any communication.
-            if timer is not None and buf._runtime.trace_kernels is None:
+            if x is None and buf._plan.fixpipe != "0":
+                if not capturing:
+                    buf._plan.prepare_fixpipe(weights, trace=timer is not None)
+            elif timer is not None and buf._runtime.trace_kernels is None:
                 if capturing:
                     raise RuntimeError("Warm up with a timer before capturing the traced graph")
                 from .int4_urma import UrmaKernels

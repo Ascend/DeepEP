@@ -5,6 +5,7 @@ The existing ``deep_ep_experimental.megamoe`` API remains available for its
 original FP8 paths.
 """
 
+import os
 import threading
 
 from deep_ep._native import npu_api
@@ -56,9 +57,15 @@ class SymmBuffer:
             if any(type(value) is not int for value in shape):
                 raise TypeError("Integer MegaMoE dimensions must be integers")
             check_config(group, *shape, quant_spec, schedule)
+            self.ep16_fixpipe = os.getenv("DEEPEP_EP16_FIXPIPE", "0")
+            if self.ep16_fixpipe not in ("0", "1", "joint"):
+                raise ValueError("DEEPEP_EP16_FIXPIPE must be 0, 1 or joint")
         except (TypeError, ValueError, RuntimeError) as failure:
             error = str(failure)
-        signature = (shape, schedule, tuple(vars(s) for s in quant_spec), timeout) if error is None else None
+        # 在申请对称窗口之前对齐全部卡的元数据格式，避免运行期间更换配置。
+        signature = (
+            (shape, schedule, self.ep16_fixpipe, tuple(vars(s) for s in quant_spec), timeout) if error is None else None
+        )
         collective_check(group, "integer configuration", error, signature)
 
         self.group = group
@@ -84,7 +91,7 @@ class SymmBuffer:
             kernels = UrmaKernels(group_k=group_k)
             # 4. 按最大批量计算对称窗口的字节数，覆盖握手信号、专家前缀表、分发区和回传区。
             # 不同 BS 共用同一窗口，切换批量时仍能按固定边界找到回传区。
-            capacity = symmetric_bytes(rows, hidden, num_experts)
+            capacity = symmetric_bytes(rows, hidden, num_experts, self.ep16_fixpipe == "joint")
         except Exception as failure:
             error = str(failure)
         # 任一卡分配输入或加载内核失败时，各卡一起退出，避免其余卡进入建链流程后一直等待。
@@ -94,6 +101,7 @@ class SymmBuffer:
         runtime = _MegaRuntime(group, capacity, timeout, backend="urma_int4")
         runtime.kernels = kernels
         runtime.trace_kernels = None
+        runtime.fixpipe_kernels = {}
         self._runtime = runtime
 
     @staticmethod

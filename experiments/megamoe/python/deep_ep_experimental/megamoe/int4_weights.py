@@ -7,6 +7,7 @@ the physical tile layouts consumed by the AscendC LiquidQuant kernels.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 import hashlib
 from typing import TYPE_CHECKING
 
@@ -80,8 +81,20 @@ class Int4Projection:
     smooth: Tensor | None = None
     smooth_hash: str = ""
 
+    @cached_property
+    def fixpipe_scales(self):
+        # 在预热阶段按 Fixpipe 的每列 64 位格式打包一次，图回放时直接使用。
+        import torch_npu
+
+        return torch_npu.npu_trans_quant_param(self.scales.flatten()).contiguous()
+
+    def __getstate__(self):
+        # 只保存模型权重。与设备相关的列系数在加载后的首次预热时生成。
+        return {key: value for key, value in vars(self).items() if key != "fixpipe_scales"}
+
     # 恢复序列化权重，并在图捕获前将旧版 K32 布局一次性转换为当前布局。
     def __setstate__(self, state):
+        state.pop("fixpipe_scales", None)
         # Upgrade previously serialized K32 pairs once, before graph capture.
         tiles = state["tiles"]
         if state["spec"].group_k == 64 and tiles.ndim == 7:

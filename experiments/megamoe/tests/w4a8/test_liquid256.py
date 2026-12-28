@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import pickle
+import sys
 from unittest.mock import Mock
 
 import pytest
@@ -39,6 +40,45 @@ def test_static_schedule(monkeypatch):
             check_config(*args, spec, schedule)
     with pytest.raises(ValueError, match="LiquidQuant"):
         check_config(*args, (IntWeightSpec(), IntWeightSpec()), "static")
+
+
+def test_fixpipe_plan_and_window(monkeypatch):
+    """跨过分组 GET 门槛时才切换报文，按最大容量给每条路由多留一个 FP32 权重。"""
+    from deep_ep import _native
+    from deep_ep_experimental.megamoe.int4_urma import UrmaPlan, symmetric_bytes
+
+    monkeypatch.delenv("DEEPEP_MEGAMOE_RESOURCE_MODE", raising=False)
+    monkeypatch.setattr(_native, "require_native", Mock(return_value=Mock()))
+    buf = Mock(num_experts=384, hidden=3840, num_max_tokens_per_rank=512, ep16_fixpipe="joint")
+    buf._runtime.kernels.lib.liquid_standalone_slots.return_value = 128
+    buf.quant_spec = (IntWeightSpec.liquid64(0, "in"), IntWeightSpec.liquid64(0, "out"))
+    assert UrmaPlan(buf, 59).fixpipe == "0"
+    assert UrmaPlan(buf, 60).fixpipe == "joint"
+    monkeypatch.setenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "elastic")
+    assert UrmaPlan(buf, 60).fixpipe == "0"
+
+    for capacity in range(60, 513):
+        slots = capacity * 8
+        dispatch = 16 * slots * (3840 + 8)
+        returns = slots * (3840 + 4)
+        assert symmetric_bytes(capacity, 3840, 384, route_weights=True) >= 4096 + 16 * 384 * 4 + dispatch + returns
+
+
+def test_fixpipe_scales_rebuilt_after_loading(monkeypatch):
+    """同一层反复调用只转换一次，重新加载后根据当前列比例重新转换。"""
+    from deep_ep_experimental.megamoe.int4_weights import Int4Projection
+
+    convert = Mock(side_effect=lambda scales: scales.to(torch.int64))
+    monkeypatch.setitem(sys.modules, "torch_npu", Mock(npu_trans_quant_param=convert))
+    scales = torch.arange(256, dtype=torch.float32).reshape(1, 1, 256)
+    layer = Int4Projection(torch.empty(0), scales, None, IntWeightSpec.liquid64(0, "out"), False)
+    packed = layer.fixpipe_scales
+    assert torch.equal(packed, scales.flatten().long())
+    assert layer.fixpipe_scales is packed
+    assert convert.call_count == 1
+    restored = pickle.loads(pickle.dumps(layer))
+    assert torch.equal(restored.fixpipe_scales, layer.fixpipe_scales)
+    assert convert.call_count == 2
 
 
 def _quantize_rows(values):

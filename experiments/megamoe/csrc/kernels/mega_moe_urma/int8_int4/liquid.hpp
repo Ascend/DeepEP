@@ -22,6 +22,19 @@ constexpr int firstRowsPerSource = 84;
 // 路由记录的低 16 位保存结果要回到哪张卡、哪一行。
 constexpr int routeBits = 16;
 constexpr int routeMask = (1 << routeBits) - 1;
+#ifdef DEEPEP_EP16_FIXPIPE
+constexpr bool fixUp = true;
+#else
+constexpr bool fixUp = false;
+#endif
+constexpr bool fixDown = fixUp;
+#ifdef DEEPEP_EP16_JOINT
+constexpr bool earlyWeight = true;
+#else
+constexpr bool earlyWeight = false;
+#endif
+constexpr int fieldsPerRow = earlyWeight ? 2 : 1;
+constexpr int maxRoutes = 1 << routeBits;
 
 enum Stage { Activation, Return };
 
@@ -150,10 +163,19 @@ __simd_callee__ inline void RoundBF16(RegTensor<float>& v, MaskReg& mask)
 }
 
 // 把矩阵乘算出的整数分别乘上每行和每列的比例，还原成浮点数，再按模型要求保留到 BF16 精度。
-template <bool official = false>
+template <bool official = false, bool fixed = false>
 __simd_callee__ inline void Project(RegTensor<float>& result, __ubuf__ int32_t* dots, __ubuf__ float* channels,
                                     float scale, MaskReg& mask)
 {
+    if constexpr (fixed) {
+        // 矩阵核已乘过通道系数，这里只需把 FP16 展成 FP32 再乘当前行系数。
+        RegTensor<half> column;
+        LoadAlign<half, LoadDist::DIST_UNPACK_B16>(column, reinterpret_cast<__ubuf__ half*>(dots));
+        Cast<float, half, fromBf16>(result, column, mask);
+        Muls(result, result, scale, mask);
+        RoundBF16(result, mask);
+        return;
+    }
     RegTensor<int32_t> dot;
     RegTensor<float> channel;
     // 一次取回这组输出通道的整数点积。
@@ -348,6 +370,8 @@ __simd_vf__ inline void ProjectRow(__ubuf__ int32_t* dots, __ubuf__ float* chann
     auto mask = CreateMask<float, MaskPattern::ALL>();
     RegTensor<float> maximum, one;
     // 为寻找峰值设置起点，普通路径给全零行留一个很小的正下限。
+    constexpr bool fixed = stage == Activation ? fixUp : fixDown;
+    constexpr int divisor = fixed ? 2 : 1;
     Duplicate(maximum, official ? 0.0f : 1.0e-12f);
     // 准备常数 1，用于计算门控函数的分子。
     Duplicate(one, 1.0f);
@@ -359,9 +383,9 @@ __simd_vf__ inline void ProjectRow(__ubuf__ int32_t* dots, __ubuf__ float* chann
             RegTensor<float> up, z, denom, numerator, sigmoid, multiplier;
             MaskReg positive;
             // 还原第一层的门控值，它决定另一路输出能保留多少。
-            Project<official>(v, dots + gate, channels + gate, rowScale, mask);
+            Project<official, fixed>(v, dots + (gate) / divisor, channels + gate, rowScale, mask);
             // 读取与门控值配对的另一组输出，作为待筛选的内容。
-            Project<official>(up, dots + gate + 128, channels + gate + 128, rowScale, mask);
+            Project<official, fixed>(up, dots + (gate + 128) / divisor, channels + gate + 128, rowScale, mask);
             // 取出每个通道在送入第二层前需要乘的调整系数。
             LoadAlign(multiplier, smooth + i * 64);
             // 记下门控值的正负，稍后选择数值更稳定的计算方式。
@@ -388,7 +412,7 @@ __simd_vf__ inline void ProjectRow(__ubuf__ int32_t* dots, __ubuf__ float* chann
             Mul(v, v, multiplier, mask);
         } else {
             // 第二层只需把整数点积还原成浮点输出，不再做门控。
-            Project<official>(v, dots + i * 64, channels + i * 64, rowScale, mask);
+            Project<official, fixed>(v, dots + (i * 64) / divisor, channels + i * 64, rowScale, mask);
         }
         // 暂存处理好的通道值，待整行比例确定后直接复用。
         StoreAlign(values + i * 64, v, mask);
@@ -488,6 +512,8 @@ __aicore__ inline void ReturnRowsPipelined(__gm__ int32_t* dot, __gm__ float* ch
                 }
             }
             const int target = destinations[source] & routeMask;
+            // 第二层输出按行缩放时一并乘路由权重，省去归约时逐元素的乘法。
+            const float ratio = earlyWeight ? rowScales[source] * rowScales[maxRoutes + source] : rowScales[source];
             // 一行整数和它的比例放在一起，写回时再分别存放。
             LocalTensor<int8_t> out(TPosition::VECCALC, bank * bankBytes + 2 * vectorBytes, width + 32);
             // 找到本次量化结果的起点，随后按通道连续写入。
@@ -513,7 +539,7 @@ __aicore__ inline void ReturnRowsPipelined(__gm__ int32_t* dot, __gm__ float* ch
             // 还原第二层这一行的点积，找整行峰值并压缩成待回传的整数。
             ProjectRow<Return>(reinterpret_cast<__ubuf__ int32_t*>(dots.GetPhyAddr()),
                                reinterpret_cast<__ubuf__ float*>(factors.GetPhyAddr()), nullptr, scratch, q,
-                               reinterpret_cast<__ubuf__ float*>(q + width), rowScales[source], width / 64);
+                               reinterpret_cast<__ubuf__ float*>(q + width), ratio, width / 64);
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
             // 采样时等本次向量运算真正结束，再记录结束时间。
             if (probe) FinishVector();
@@ -538,8 +564,8 @@ __aicore__ inline void ReturnRowsPipelined(__gm__ int32_t* dot, __gm__ float* ch
             // 等上一行点积已经用完，再往原位置读入后面的行。
             WaitFlag<HardEvent::V_MTE2>(bank);
             // 在计算其他行时读入下一行点积，让搬运和量化同时进行。
-            DataCopy(dots, gDot[row * width], width);
-            if (cached[scaleBank] != expert) {
+            DataCopy(dots, gDot[row * width], fixDown ? width / 2 : width);
+            if (!fixDown && cached[scaleBank] != expert) {
                 // 读取该专家各输出通道的比例，同一专家的相邻行可以复用。
                 DataCopy(factors, gChannels[expert * width], width);
                 cached[scaleBank] = expert;
@@ -593,7 +619,7 @@ __aicore__ inline void ActivateStripe(__gm__ int32_t* dot, __gm__ float* channel
     LocalTensor<float> smoothRow(TPosition::VECCALC, multiplier, width);
     if (expert == 0) {
         // 读入门控和候选值两组通道比例，本专家所有输入行共用。
-        DataCopy(channel, coeffs[0], 2 * width);
+        if constexpr (!fixUp) DataCopy(channel, coeffs[0], 2 * width);
         // 读取进入第二层前需要乘的通道调整系数。
         DataCopy(smoothRow, factors, width);
     }
@@ -617,13 +643,14 @@ __aicore__ inline void ActivateStripe(__gm__ int32_t* dot, __gm__ float* channel
         const int row = b * rowsPerLoad;
         const int count = rows - row < rowsPerLoad ? rows - row : rowsPerLoad;
         // 一次读入相邻多行中门控和候选值所占的列，跳过行尾的空位。
-        DataCopy(dots[row * 2 * width], src[(first + row) * stride],
-                 DataCopyParams{static_cast<uint16_t>(count), inputBytes / 32,
-                                (stride - 2 * width) * sizeof(int32_t) / 32, 0});
+        constexpr int dotWords = fixUp ? width : 2 * width;
+        DataCopy(dots[row * dotWords], src[(first + row) * stride],
+                 DataCopyParams{static_cast<uint16_t>(count), dotWords * sizeof(int32_t) / 32,
+                                (stride - dotWords) * sizeof(int32_t) / 32, 0});
         // 让量化计算等到本轮的点积和相应系数都已读入。
         SetFlag<HardEvent::MTE2_V>(b);
     }
-    if (prefetchNext) {
+    if (!fixUp && prefetchNext) {
         // 选另一块空间放下一个专家的系数，避免覆盖当前正在用的那份。
         LocalTensor<float> later(TPosition::VECCALC, coeff + ((expert + 1) % 2) * channelStride, 2 * width);
         // 趁当前专家还在计算，提前取下一专家的通道比例。
@@ -660,7 +687,7 @@ __aicore__ inline void ActivateStripe(__gm__ int32_t* dot, __gm__ float* channel
 #endif
             // 用第一层的门控筛选另一组输出，再压成第二层要用的整数行。
             ProjectRow<Activation>(
-                reinterpret_cast<__ubuf__ int32_t*>(dots.GetPhyAddr()) + i * 2 * width,
+                reinterpret_cast<__ubuf__ int32_t*>(dots.GetPhyAddr()) + i * (fixUp ? width : 2 * width),
                 reinterpret_cast<__ubuf__ float*>(channel.GetPhyAddr()),
                 reinterpret_cast<__ubuf__ float*>(smoothRow.GetPhyAddr()), reinterpret_cast<__ubuf__ float*>(scratch),
                 reinterpret_cast<__ubuf__ int8_t*>(out.GetPhyAddr()) + i * width,
@@ -714,6 +741,8 @@ __aicore__ inline void ProjectRows(__gm__ int32_t* dot, __gm__ float* channels, 
         return;
     }
     const int inputWidth = stage == Activation ? width * 2 : width;
+    constexpr bool fixed = stage == Activation ? fixUp : fixDown;
+    const int dotWords = fixed ? inputWidth / 2 : inputWidth;
     const int rowStride = dotStride ? dotStride : inputWidth;
     TPipe pipe;
     TQue<QuePosition::VECIN, 4> inputs;
@@ -748,11 +777,11 @@ __aicore__ inline void ProjectRows(__gm__ int32_t* dot, __gm__ float* channels, 
         DataCopy(values[width], gSmooth, width);
     }
     // 先读入第一行点积，让后面的计算有数据可用。
-    LoadDots(inputs, gDot, first, inputWidth, rowStride);
+    LoadDots(inputs, gDot, first, dotWords, rowStride);
     // 如果还有第二行就提前读入，第一行计算时无需再等它。
-    if (first + 1 < limit) LoadDots(inputs, gDot, first + 1, inputWidth, rowStride);
+    if (first + 1 < limit) LoadDots(inputs, gDot, first + 1, dotWords, rowStride);
     // 有第三行时也先排入读取队列，保持三行轮换。
-    if (first + 2 < limit) LoadDots(inputs, gDot, first + 2, inputWidth, rowStride);
+    if (first + 2 < limit) LoadDots(inputs, gDot, first + 2, dotWords, rowStride);
     if constexpr (ahead) {
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
         // 单独量出等待矩阵结果可读的时间，避免将等待算成向量计算。
@@ -766,7 +795,7 @@ __aicore__ inline void ProjectRows(__gm__ int32_t* dot, __gm__ float* channels, 
     int previous = -1;
     for (int row = first; row < limit; ++row) {
         const int expert = expertIds[row];
-        if (expert != previous) {
+        if (!fixed && expert != previous) {
             // 用完当前专家的通道系数后再释放，避免重复读取。
             if (row != first) coefficients.FreeTensor(channel);
             // 为新专家的系数分配片上位置。
@@ -780,7 +809,7 @@ __aicore__ inline void ProjectRows(__gm__ int32_t* dot, __gm__ float* channels, 
             previous = expert;
         }
         // 处理当前行的同时，提前读入往后数第三行的矩阵乘结果。
-        if (row + 3 < limit) LoadDots(inputs, gDot, row + 3, inputWidth, rowStride);
+        if (row + 3 < limit) LoadDots(inputs, gDot, row + 3, dotWords, rowStride);
         const float rowScale = rowScales[row];
         const int target = destinations == nullptr ? row : destinations[row];
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
@@ -806,7 +835,8 @@ __aicore__ inline void ProjectRows(__gm__ int32_t* dot, __gm__ float* channels, 
         const int64_t issuedAt = record ? asc_get_system_cycle() : 0;
 #endif
         // 根据所在层，把本行处理成第二层的输入或准备发回的专家结果。
-        ProjectRow<stage, official>(dots, reinterpret_cast<__ubuf__ float*>(channel.GetPhyAddr()), temp + width, temp,
+        auto* coefficient = fixed ? temp : reinterpret_cast<__ubuf__ float*>(channel.GetPhyAddr());
+        ProjectRow<stage, official>(dots, coefficient, temp + width, temp,
                                     q, reinterpret_cast<__ubuf__ float*>(q + width), rowScale, width / 64);
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
         // 采样时等本次向量运算真正结束，再记录结束时间。
@@ -832,7 +862,7 @@ __aicore__ inline void ProjectRows(__gm__ int32_t* dot, __gm__ float* channels, 
     if (sample) Tick(sample + 3);
 #endif
     // 用完当前专家的通道系数后再释放，避免重复读取。
-    coefficients.FreeTensor(channel);
+    if constexpr (!fixed) coefficients.FreeTensor(channel);
 }
 #endif
 

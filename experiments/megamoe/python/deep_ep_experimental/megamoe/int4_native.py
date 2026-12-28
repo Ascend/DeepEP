@@ -20,7 +20,7 @@ TRACE_DETAIL = os.getenv("DEEPEP_LIQUID_TRACE_DETAIL") == "1"
 
 # 按打点开关和权重分组编译静态设备内核。
 # 缓存键覆盖源码和编译选项，文件锁避免多卡同时发布同一个库。
-def _compile(*, trace=False, group_k=256):
+def _compile(*, trace=False, group_k=256, fixpipe="0"):
     import deep_ep
 
     relative = Path("kernels/mega_moe_urma/int8_int4/liquid.hpp")
@@ -34,6 +34,10 @@ def _compile(*, trace=False, group_k=256):
     if group_k not in (64, 256):
         raise ValueError("LiquidQuant requires groups of 64 or 256")
     flags.append(f"-DDEEPEP_LIQUID_GROUP_K={group_k}")
+    if fixpipe != "0":
+        flags.append("-DDEEPEP_EP16_FIXPIPE=1")
+    if fixpipe == "joint":
+        flags.append("-DDEEPEP_EP16_JOINT=1")
     source_headers = [header]
     inputs = [header, header.with_name("liquid_trace.hpp")]
     if trace:
@@ -94,8 +98,8 @@ class LiquidKernels:
     """Launch on the caller's stream. Inputs have passed integer buffer preflight."""
 
     # 加载所选量化内核并约定各入口的参数类型，使设备地址和整数参数按正确宽度传递。
-    def __init__(self, *, trace=False, group_k=256):
-        self.lib = _compile(trace=trace, group_k=group_k)
+    def __init__(self, *, trace=False, group_k=256, fixpipe="0"):
+        self.lib = _compile(trace=trace, group_k=group_k, fixpipe=fixpipe)
 
     # 分配行编码与比例，依据激活来源选择常规量化或与 G64 分发对齐的量化入口。
     def quantize(self, x, smooth=None, *, trace_args=(), g64_dispatch=False):
