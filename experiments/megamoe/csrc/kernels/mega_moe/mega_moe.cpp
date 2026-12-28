@@ -7,6 +7,11 @@
 // Modified by xixing 2026
 // Modified by guofanfeng 2026
 
+// This entry owns ordinary W8A8 inference. Keep its shared activation
+// and inline ActivationCursor separate from the W8A8 training entries.
+#define MegaMoeSharedBF16 MegaMoeBaseSharedBF16
+#define DEEPEP_MEGAMOE_LEGACY_SHARED_HP 1
+
 #if __has_include("version/asc_devkit_version.h")
 #include "version/asc_devkit_version.h"
 #endif
@@ -18,10 +23,12 @@
 #if defined(__NPU_DEVICE__)
 #include "mega_moe_wave_a8w8.hpp"
 #include "mega_moe_wave_a8w4.hpp"
+#include "stage/mega_moe_shared_bf16.hpp"
 #endif
 
 using namespace AscendC;
 
+#if !defined(DEEPEP_MEGAMOE_TRAIN_ONLY) || !DEEPEP_MEGAMOE_TRAIN_ONLY
 // Explicit types replace asc_opc dtype/format/tiling-key specialisation.
 // A8W4's existing matmul prologue continues to interpret weights as NZ/C0_32.
 // Batch scheduling preserves the old ACL schemMode=1 cross-core contract.
@@ -32,7 +39,8 @@ __schedmode__(1) __global__
                                        GM_ADDR weight_scales2, GM_ADDR shared_weight1, GM_ADDR shared_weight2,
                                        GM_ADDR shared_weight_scales1, GM_ADDR shared_weight_scales2, GM_ADDR y,
                                        GM_ADDR expert_token_nums, GM_ADDR workspace, GM_ADDR timer,
-                                       MegaMoeTilingData tiling, uint64_t ffts_addr)
+                                       MegaMoeTilingData tiling, uint64_t ffts_addr, MegaMoeImpl::SharedBF16Args shared,
+                                       GM_ADDR staging)
 {
 #if defined(__NPU_DEVICE__)
     InitSocState();
@@ -54,7 +62,8 @@ __schedmode__(1) __global__
         op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
                 shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
                 workspace, &tiling, nullptr);
-        op.Process();
+        op.BindForwardStaging(staging);
+        op.ProcessWithSharedExpert(shared);
     }
 #endif
 }
@@ -64,38 +73,40 @@ extern "C" __attribute__((visibility("default"))) void mega_moe_kernel_do(
     uint8_t* topk_ids, uint8_t* topk_weights, uint8_t* weight1, uint8_t* weight2, uint8_t* weight_scales1,
     uint8_t* weight_scales2, uint8_t* shared_weight1, uint8_t* shared_weight2, uint8_t* shared_weight_scales1,
     uint8_t* shared_weight_scales2, uint8_t* y, uint8_t* expert_token_nums, uint8_t* workspace, uint8_t* timer,
-    const uint8_t* tiling_host, uint64_t ffts_addr, bool shared_weight_fp8)
+    const uint8_t* tiling_host, uint64_t ffts_addr, bool shared_weight_fp8, const MegaMoeImpl::SharedBF16Args* shared,
+    uint8_t* staging)
 {
     const auto& tiling = *reinterpret_cast<const MegaMoeTilingData*>(tiling_host);
-    static_assert(sizeof(MegaMoeTilingData) == 224, "MegaMoE tiling ABI changed");
+    static_assert(sizeof(MegaMoeTilingData) == 272, "MegaMoE tiling ABI changed");
     // 按本次实际 BS 编译期特化；不改变 wave 预算、Dispatch/Combine 或共享专家策略。
     if (is_a8w4 && shared_weight_fp8 && tiling.bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS) {
         mega_moe_kernel<true, true, true><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
             shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-            workspace, timer, tiling, ffts_addr);
+            workspace, timer, tiling, ffts_addr, *shared, staging);
     } else if (is_a8w4 && shared_weight_fp8) {
         mega_moe_kernel<true, false, true><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
             shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-            workspace, timer, tiling, ffts_addr);
+            workspace, timer, tiling, ffts_addr, *shared, staging);
     } else if (is_a8w4 && tiling.bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS) {
         mega_moe_kernel<true, true><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
             shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-            workspace, timer, tiling, ffts_addr);
+            workspace, timer, tiling, ffts_addr, *shared, staging);
     } else if (is_a8w4) {
         mega_moe_kernel<true, false><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
             shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-            workspace, timer, tiling, ffts_addr);
+            workspace, timer, tiling, ffts_addr, *shared, staging);
     } else {
         mega_moe_kernel<false><<<block_dim, ub_bytes, stream>>>(
             context, x, x_scales, topk_ids, topk_weights, weight1, weight2, weight_scales1, weight_scales2,
             shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-            workspace, timer, tiling, ffts_addr);
+            workspace, timer, tiling, ffts_addr, *shared, staging);
     }
 }
+#endif
 
 // The Host pass needs only the launch signatures and shared tiling layout.
 #include "mega_moe_bf16_tiling.hpp"
@@ -182,6 +193,23 @@ __mix__(1, 2) __global__ __aicore__
     op.Init(context, gradY, topkWeights, weight1, weight2, gradX, gradTopkWeights, gradWeight1, gradWeight2,
             trainingSavedState, dispatchOutput, backwardWorkspace, &tilingData);
     op.SetTimer(timer.Enabled() ? &timer : nullptr);
+    if (tilingData.shared.w1 && tilingData.savedGateUpMode == MegaMoeBF16Impl::kSaveNone) {
+        MegaMoeSharedBF16::Backward(
+            tilingData.shared, &timer,
+            [&]() __aicore__ {
+                if (tilingData.replaySourceX) op.PublishReplay();
+            },
+            [&]() __aicore__ {
+                if (tilingData.replaySourceX) op.FetchReplay();
+            });
+    } else if (!tilingData.shared.w1 && tilingData.replaySourceX) {
+        if constexpr (g_coreType == AscendC::AIV) {
+            op.PublishReplay();
+            op.FetchReplay();
+        }
+        // Recomputed GMM1 can consume X immediately on the Cube.
+        MegaMoeSharedBF16::Fence();
+    }
     op.Process();
     if (timer.Enabled()) AscendC::PipeBarrier<PIPE_ALL>();
     timer.End(MegaMoeTrainTimer::KERNEL_TIMING);

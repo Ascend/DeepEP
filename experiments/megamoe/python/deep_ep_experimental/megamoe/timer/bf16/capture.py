@@ -61,6 +61,14 @@ class TimerCapture:
                 values = tensor.detach().cpu().contiguous().numpy().astype("<i8", copy=False)
                 values.tofile(directory / f"rank_{rank}_{name}_time.bin")
                 manifest["phases"].append(name)
+        if getattr(self, "rank_workspace", None) is not None:
+            from .protocol import RANK_PLANNER_LANES, RANK_PLANNER_MARKS
+
+            words = 2 * RANK_PLANNER_LANES * len(RANK_PLANNER_MARKS)
+            world = self.op._runtime.world_size
+            raw = self.rank_workspace[-world - words:-world].detach().cpu().contiguous().numpy()
+            raw.astype("<i4", copy=False).tofile(directory / f"rank_{rank}_planner_time.bin")
+            manifest["planner_marks"] = RANK_PLANNER_MARKS
         native = Path(_C.__file__)
         for name, path in (("host", native), ("device", native.with_name("libmegamoe_kernel.so"))):
             manifest["libraries"][name] = dict(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest())

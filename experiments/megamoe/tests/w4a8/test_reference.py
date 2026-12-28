@@ -45,6 +45,12 @@ def test_quant_block_scale_and_zero():
     assert not scale.any()
 
 
+def test_w4a8_keeps_exponent_only_scale():
+    codes, scale = quantize_input(np.full((1, 32), 480.0, dtype=np.float32))
+    assert int(scale[0, 0]) == 127
+    np.testing.assert_array_equal(dequantize_input(codes, scale), 448.0)
+
+
 def test_fp4_nibble_and_scale_order():
     packed = np.tile(np.arange(16, dtype=np.uint8) | (np.arange(16, dtype=np.uint8)[::-1] << 4), 2).reshape(1, 1, 32)
     scales = np.array([[[[127, 128]]]], dtype=np.uint8)

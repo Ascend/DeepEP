@@ -1,4 +1,12 @@
-// Copyright (c) 2026, Lu Lu
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See third-party/cann.LICENSE for the full text of the License.
+ */
 // Modified by SimpleBright_Man 2026
 
 /*!
@@ -422,15 +430,6 @@ template <typename ElementType>
 __aicore__ inline GM_ADDR GetExpertWeightAddr(GM_ADDR tensorListAddr, bool isPerExpertWeightTensor, uint32_t expertIdx,
                                               uint64_t elementOffset)
 {
-#if defined(ASCEND_DEEPEP_DIRECT_TENSOR_INPUT)
-    if (isPerExpertWeightTensor) {
-        auto* entry = reinterpret_cast<__gm__ uint64_t*>(tensorListAddr) + expertIdx;
-        GlobalTensor<uint8_t> line;
-        line.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(entry));
-        DataCacheCleanAndInvalid<uint8_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(line);
-        return reinterpret_cast<GM_ADDR>(*entry);
-    }
-#endif
     uint16_t tensorIdx = isPerExpertWeightTensor ? static_cast<uint16_t>(expertIdx) : 0U;
     GM_ADDR tensorAddr = GetTensorAddr(tensorIdx, tensorListAddr);
     if (isPerExpertWeightTensor) {

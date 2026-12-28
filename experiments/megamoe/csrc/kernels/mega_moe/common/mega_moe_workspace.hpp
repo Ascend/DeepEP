@@ -19,6 +19,20 @@ constexpr int64_t SIZE_INT_8 = 1U;
 constexpr int64_t SIZE_INT_32 = 4U;
 constexpr int64_t SIZE_BF_16 = 2U;
 
+// The plan is built before a training call chooses transport or saved-X mode.
+// Reserve both layouts at the same offsets. Only BindTrainingState can activate
+// the packed view. Keep the full row pitch representable by an ND->NZ copy.
+HOST_DEVICE uint32_t W8A8DispatchRowPitch(const MegaMoeTilingData& t)
+{
+    if (!t.topkWeightsPrefetch || t.groupedMatmulMode != GROUPED_MATMUL_MODE_GENERAL ||
+        t.topoType != TOPO_TYPE_MTE || t.scratchWaveSlots != 0 || t.h % 64U != 0) {
+        return 0;
+    }
+    const auto wire = CalcQuantTokenScaleBytes(t.h, 1U, t.topK, true);
+    const auto pitch = Ops::Base::CeilAlign(wire, ALIGN_128);
+    return pitch <= 65535 ? static_cast<uint32_t>(pitch) : 0U;
+}
+
 struct WorkspaceInfo {
     GM_ADDR dispatchRevDataPtr;
     GM_ADDR dispatchRevScalePtr;
@@ -27,6 +41,18 @@ struct WorkspaceInfo {
     GM_ADDR activationQuantScalePtr;
     GM_ADDR expertRevTokenNumsPtr;
     GM_ADDR metaInfoPtr;
+    GM_ADDR savedDispatchBf16Ptr{nullptr};
+    GM_ADDR dispatchStaging{nullptr};
+    uint32_t dispatchRowPitch{0};  // Nonzero only for direct routed W8A8 training rows.
+    uint32_t trainingRank{0};
+    GM_ADDR combineRowsReady{nullptr};
+    GM_ADDR savedDispatchFp8Ptr{nullptr};
+    GM_ADDR savedDispatchScalePtr{nullptr};
+    GM_ADDR savedRoutesPtr{nullptr};
+    GM_ADDR savedGateUpPtr{nullptr};
+    uint64_t savedPlaneRows = 0;
+    float savedClampLimit = 0;
+    bool saveGateUpBf16 = false;
     GM_ADDR flagActivationToGmm2Ptr;
     GM_ADDR flagDispatchToGmm1Ptr;
     GM_ADDR flagSendCntCalToUpdParamsPtr;
@@ -87,6 +113,8 @@ private:
             Ops::Base::CeilDiv(static_cast<int64_t>(tilingData->h), static_cast<int64_t>(MXFP_DIVISOR_SIZE)) *
             MXFP_MULTI_BASE_SIZE;
         workspaceSize += Ops::Base::CeilAlign(SIZE_INT_8 * payloadRows * dispatchScaleElementsPerToken, ALIGN_512);
+        const int64_t rowBytes = Ops::Base::CeilAlign(payloadRows * W8A8DispatchRowPitch(*tilingData), ALIGN_512);
+        if (rowBytes > workspaceSize) workspaceSize = rowBytes;
 
         if (tilingData->topkWeightsPrefetch == 1 && tilingData->topoType == TOPO_TYPE_URMA) {
             dispatchRevWeightsPtr = base + workspaceSize;

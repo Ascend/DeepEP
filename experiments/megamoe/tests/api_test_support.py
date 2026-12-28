@@ -15,6 +15,10 @@ from deep_ep_experimental.megamoe import api
 
 class Device(str):
     @property
+    def index(self):
+        return int(self.split(":")[1]) if ":" in self else None
+
+    @property
     def type(self):
         return self.split(":")[0]
 

@@ -7,15 +7,29 @@
 #include "common/mega_moe_bf16_layout.hpp"
 
 namespace MegaMoeBF16Impl {
-template <uint32_t RawRows = 128, uint32_t Columns = 256>
+template <uint32_t RawRows = 128, uint32_t Columns = 256, uint32_t ChunkRows = (RawRows > 128 ? 64 : RawRows),
+          uint32_t ScratchOffset = 2 * RawRows * Columns * sizeof(bfloat16_t), int FixedEvent = -1>
 class SavedGateUpMxFp8 {
 public:
-    static constexpr uint32_t kChunkRows = RawRows > 128 ? 64 : RawRows;
-    using Layout = MegaMoeBF16Impl::SavedGateUpQuantUbLayoutFor<RawRows, kChunkRows, Columns>;
+    static constexpr uint32_t kChunkRows = ChunkRows;
+    using Layout = MegaMoeBF16Impl::SavedGateUpQuantUbLayoutFor<RawRows, kChunkRows, Columns, ScratchOffset>;
 
 private:
+    template <AscendC::HardEvent Event>
+    __aicore__ inline void Sync() const
+    {
+        if constexpr (FixedEvent < 0) {
+            AscendC::SyncFunc<Event>();
+        } else {
+            AscendC::SetFlag<Event>(FixedEvent);
+            AscendC::WaitFlag<Event>(FixedEvent);
+        }
+    }
+
     using DataTypeOut = fp8_e4m3fn_t;
     static constexpr uint16_t MAX_EXP_FOR_BF16 = 0x7f80;
+    static constexpr uint16_t ABS_MASK_FOR_BF16 = 0x7fff;
+    static constexpr uint16_t FP8_CEIL_OFFSET_BF16 = 0x001f;
     static constexpr uint16_t MAX_EXP_FOR_FP8 = 0xff;
     static constexpr uint16_t BF16_EXP_BIAS = 0x7f00;
     // CANN ShiftRights requires a signed int16_t scalar shift count.
@@ -47,7 +61,7 @@ public:
         // scratch region after all previous chunk stores have completed.
         for (uint16_t row = 0; row < rows; row += kChunkRows) {
             if (row != 0) {
-                AscendC::SyncFunc<AscendC::HardEvent::MTE3_V>();
+                Sync<AscendC::HardEvent::MTE3_V>();
             }
             const uint16_t remaining = rows - row;
             const uint16_t chunkRows = remaining < kChunkRows ? remaining : kChunkRows;
@@ -57,15 +71,52 @@ public:
         }
     }
 
+    // Wave order is contiguous in UB. Each full 256-column row has eight
+    // independent MX groups, so quantization may cross canonical run boundaries.
+    // Scatter only the stores. The run and destination at every row describe
+    // the remaining suffix, including a run split at a chunk or sub-tile edge.
+    template <uint32_t Words, uint32_t Saved, uint32_t Run>
+    __aicore__ inline void SaveBatched(AscendC::LocalTensor<bfloat16_t> gate, AscendC::LocalTensor<bfloat16_t> up,
+                                       AscendC::LocalTensor<int32_t> metadata, GM_ADDR gateGm, GM_ADDR upGm,
+                                       GM_ADDR gateScaleGm, GM_ADDR upScaleGm, GM_ADDR gateHighGm, GM_ADDR upLowGm,
+                                       GM_ADDR upHighGm, float limit, uint32_t rows, uint32_t width, uint32_t nLoc)
+    {
+        static_assert(Columns == 256 && Saved < Words && Run < Words);
+        for (uint32_t base = 0; base < rows; base += kChunkRows) {
+            const uint32_t count = rows - base < kChunkRows ? rows - base : kChunkRows;
+            EncodeChunk(gate[base * Columns], up[base * Columns], gateHighGm != nullptr, limit, count, Columns);
+            for (uint32_t first = 0; first < count;) {
+                const uint32_t at = (base + first) * Words;
+                const uint32_t saved = metadata.GetValue(at + Saved);
+                const uint32_t run = metadata.GetValue(at + Run);
+                const uint32_t remaining = count - first;
+                const uint32_t length = run == 0 ? 1U : (run < remaining ? run : remaining);
+                StoreRun(gateGm, upGm, gateScaleGm, upScaleGm, gateHighGm, upLowGm, upHighGm,
+                         length, Columns, width, uint64_t(saved) * width + nLoc, first);
+                first += length;
+            }
+            // The caller consumes the original BF16 planes immediately after
+            // this return. Retire every store before the next UB reuse.
+            Sync<AscendC::HardEvent::MTE3_V>();
+        }
+    }
+
 private:
     __aicore__ inline void SaveChunk(AscendC::LocalTensor<bfloat16_t> gate, AscendC::LocalTensor<bfloat16_t> up,
                                      GM_ADDR gateGm, GM_ADDR upGm, GM_ADDR gateScaleGm, GM_ADDR upScaleGm,
                                      GM_ADDR gateHighGm, GM_ADDR upLowGm, GM_ADDR upHighGm, float limit, uint16_t rows,
                                      uint16_t columns, uint32_t width, uint64_t offset)
     {
+        EncodeChunk(gate, up, gateHighGm != nullptr, limit, rows, columns);
+        StoreRun(gateGm, upGm, gateScaleGm, upScaleGm, gateHighGm, upLowGm, upHighGm,
+                 rows, columns, width, offset, 0);
+    }
+
+    __aicore__ inline void EncodeChunk(AscendC::LocalTensor<bfloat16_t> gate, AscendC::LocalTensor<bfloat16_t> up,
+                                       bool saveMasks, float limit, uint16_t rows, uint16_t columns)
+    {
         // Host requires F%32==0; the 256-column tile therefore has whole groups.
         // Both BF16 inputs remain intact until the caller computes SwiGLU.
-        const bool saveMasks = gateHighGm != nullptr;
         if (saveMasks) {
             ComputeClipMasks(gate, up, rows, columns, limit);
         }
@@ -76,19 +127,25 @@ private:
         AscendC::SetCtrlSpr<60, 60>(0);
         Quantize(gate, gateData_, gateScale_, rows, columns);
         Quantize(up, upData_, upScale_, rows, columns);
-        AscendC::SyncFunc<AscendC::HardEvent::V_S>();
+        Sync<AscendC::HardEvent::V_S>();
         AscendC::SetCtrlSpr<60, 60>(overflowMode);
-        AscendC::SyncFunc<AscendC::HardEvent::V_MTE3>();
-        Store(gateGm, gateData_, rows, columns, width, offset);
-        Store(upGm, upData_, rows, columns, width, offset);
-        Store(gateScaleGm, gateScale_, rows, columns / 32, width / 32, offset / 32);
-        Store(upScaleGm, upScale_, rows, columns / 32, width / 32, offset / 32);
-        if (saveMasks) {
-            // One bit per column, uint32 words in increasing lane order.
-            // GM is compact; each UB source row is padded to 32 bytes.
-            Store(gateHighGm, gateHigh_, rows, columns / 8, width / 8, offset / 8);
-            Store(upLowGm, upLow_, rows, columns / 8, width / 8, offset / 8);
-            Store(upHighGm, upHigh_, rows, columns / 8, width / 8, offset / 8);
+        Sync<AscendC::HardEvent::V_MTE3>();
+    }
+
+    __aicore__ inline void StoreRun(GM_ADDR gateGm, GM_ADDR upGm, GM_ADDR gateScaleGm, GM_ADDR upScaleGm,
+                                    GM_ADDR gateHighGm, GM_ADDR upLowGm, GM_ADDR upHighGm, uint16_t rows,
+                                    uint16_t columns, uint32_t width, uint64_t offset, uint32_t first)
+    {
+        // GM scales and masks are compact. In UB both have 32 bytes per row.
+        const uint32_t padded = first * 32U;
+        Store(gateGm, gateData_[first * Columns], rows, columns, width, offset);
+        Store(upGm, upData_[first * Columns], rows, columns, width, offset);
+        Store(gateScaleGm, gateScale_[padded], rows, columns / 32, width / 32, offset / 32);
+        Store(upScaleGm, upScale_[padded], rows, columns / 32, width / 32, offset / 32);
+        if (gateHighGm != nullptr) {
+            Store(gateHighGm, gateHigh_[padded], rows, columns / 8, width / 8, offset / 8);
+            Store(upLowGm, upLow_[padded], rows, columns / 8, width / 8, offset / 8);
+            Store(upHighGm, upHigh_[padded], rows, columns / 8, width / 8, offset / 8);
         }
         // These private quant buffers do not alias raw gate/up. SwiGLU may
         // run while MTE3 writes them. The caller's final MTE3 completion wait
@@ -203,7 +260,7 @@ private:
             AscendC::Reg::RegTensor<uint16_t> vdExpExtract1;
 
             AscendC::Reg::RegTensor<uint16_t> expMaskBF16;
-            AscendC::Reg::Duplicate(expMaskBF16, MAX_EXP_FOR_BF16);
+            AscendC::Reg::Duplicate(expMaskBF16, ABS_MASK_FOR_BF16);
 
             AscendC::Reg::RegTensor<uint16_t> vdMaxExp;
             AscendC::Reg::MaskReg scaleMask1;
@@ -243,35 +300,33 @@ private:
             AscendC::Reg::RegTensor<uint16_t> vdMaxExp;
             AscendC::Reg::RegTensor<bfloat16_t> vdExp0, vdExp1;
             AscendC::Reg::MaskReg cmpResult, zeroMask, cmpResultSub, preMaskScale;
-            AscendC::Reg::RegTensor<uint16_t> maxExpValue, zeroRegTensor, nanRegTensor, specialExpRegTensor;
-            AscendC::Reg::Duplicate(maxExpValue, fpEmax_);      // 0x0780 大小：128 对应bf16指数位后四位
+            AscendC::Reg::RegTensor<uint16_t> maxExpValue, zeroRegTensor, nanRegTensor, specialExpRegTensor, ceilOffsetReg;
+            AscendC::Reg::Duplicate(maxExpValue, fpEmax_);      // E4M3 maximum exponent 8
             AscendC::Reg::Duplicate(scaleBias, BF16_EXP_BIAS);  // 0x7f00 大小：128
             AscendC::Reg::Duplicate(fp8NanRegTensor, MAX_EXP_FOR_FP8);  // 0x00ff 大小：128
             AscendC::Reg::Duplicate(zeroRegTensor, 0);                  // 0 大小：128
             AscendC::Reg::Duplicate(nanRegTensor, NAN_CUSTOMIZATION);   // 0x7f81 大小：128
+            AscendC::Reg::Duplicate(ceilOffsetReg, FP8_CEIL_OFFSET_BF16);
             AscendC::Reg::MaskReg invalidDataMask, specialDataMask;
             AscendC::Reg::Duplicate(specialExpRegTensor, SPECIAL_EXP_THRESHOLD);    // 0x0040 大小：128
             for (uint16_t i = 0; i < loopNumScale; i++) {                           // 8
                 preMaskScale = AscendC::Reg::UpdateMask<uint16_t>(totalScaleInUB);  // 128*8
                 AscendC::Reg::DataCopy<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(
                     vdMaxExp, maxExpAddr, vlForHalfNumber_);  // 每次搬运128个数到vdMaxExp
-                // 得到不等于INF的结果掩码 cmpResult
-                AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::NE>(cmpResult, vdMaxExp, expMask,
-                                                                      preMaskScale);  // INF/NAN
-                // 得到不等于0的结果掩码 zeroMask
-                AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::NE>(zeroMask, vdMaxExp, zeroRegTensor, preMaskScale);
-                // 得到小于或等于0x0780的结果掩码 invalidDataMask
+                // 得到小于INF的结果掩码 cmpResult
+                AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::LT>(cmpResult, vdMaxExp, expMask,
+                                                                      preMaskScale);  // finite
+                AscendC::Reg::Add(sharedExp, vdMaxExp, ceilOffsetReg, preMaskScale);
+                AscendC::Reg::And(vdMaxExp, sharedExp, expMask, preMaskScale);
                 AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::LE>(invalidDataMask, vdMaxExp, maxExpValue,
                                                                       preMaskScale);
-                // 将vdMaxExp中小于或等于0x0780的结果替换成0x0780
                 AscendC::Reg::Select<uint16_t>(vdMaxExp, maxExpValue, vdMaxExp, invalidDataMask);
-                AscendC::Reg::Sub(sharedExp, vdMaxExp, maxExpValue, preMaskScale);  // sharedExp = vdMaxExp - 0x0780
+                AscendC::Reg::Sub(sharedExp, vdMaxExp, maxExpValue, preMaskScale);
+                // Match npu_dynamic_mx_quant for routed and shared training state.
+                AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::NE>(zeroMask, sharedExp, zeroRegTensor, preMaskScale);
                 AscendC::Reg::ShiftRights(scaleValue, sharedExp, SHR_NUM_FOR_BF16, preMaskScale);
-                // 逻辑右移7位 当前指数位在减去0x0780后，已移至最低位
                 // 将scaleValue中INF的结果替换成0x00ff
                 AscendC::Reg::Select<uint16_t>(scaleValue, scaleValue, fp8NanRegTensor, cmpResult);
-                // 将scaleValue中原来是0的结果替换成0
-                AscendC::Reg::Select<uint16_t>(scaleValue, scaleValue, zeroRegTensor, zeroMask);
 
                 AscendC::Reg::DataCopy<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
                                        AscendC::Reg::StoreDist::DIST_PACK_B16>(mxScaleLocalAddr, scaleValue,

@@ -1,0 +1,31 @@
+# clangd 配置：实现 csrc 源码内代码跳转（定义/引用/补全）
+# 说明：本机未安装 CANN SDK / torch_npu，外部头文件（kernel_operator.h 等）会显示红色波浪线，
+#       但不影响仓库内 .hpp/.cpp 之间的跳转。拿到 SDK 后可运行 CMake 生成 compile_commands.json 自动补齐。
+CompileFlags:
+  CompilationDatabase: ""          # 无 compile_commands.json 时启用启发式解析
+  Add:
+    - "-std=c++17"
+    - "--target=x86_64-w64-windows-gnu"
+    - "-Icsrc"                     # 头文件以 csrc 为根，如 "runtime/session.hpp"
+    # 本机本地 libstdc++（MinGW UCRT64 14.2.0）标准库头
+    - "-isystemC:/Users/admin/.local/lib/ucrt64/include/c++/14.2.0"
+    - "-isystemC:/Users/admin/.local/lib/ucrt64/include/c++/14.2.0/x86_64-w64-mingw32"
+    - "-isystemC:/Users/admin/.local/lib/ucrt64/include/c++/14.2.0/backward"
+    - "-isystemC:/Users/admin/.local/lib/ucrt64/include"
+    - "-D_GLIBCXX_USE_CXX11_ABI=1"
+    - "-ferror-limit=0"            # 不让错误数上限截断索引
+  Remove:
+    - "-fstack-protector-strong"
+    - "-Werror"
+Diagnostics:
+  UnusedIncludes: None
+  Suppress:
+    # 无 CANN/torch_npu/SDK 时的级联误报，抑制后不影响仓库内跳转
+    - unknown_warning_option
+    - pp_file_not_found
+    - unknown_typename
+    - undeclared_var_use
+    - expected_namespace_name
+    - missing_type_specifier
+Index:
+  Background: Skip                 # 加快首次索引

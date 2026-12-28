@@ -92,6 +92,11 @@ def prepare(csrc, output, catlass, shmem):
             headers.extend(
                 sorted(path for path in subdir.rglob("*") if path.is_file() and path.suffix in {".h", ".hpp"})
             )
+    # mega_moe_urma/mega_moe_combine.hpp includes ../mega_moe/common/mega_moe_forward_combine_peers.hpp.
+    # Keep the referenced header inside the JIT view so the normalized include resolves.
+    peers = kernels / "mega_moe/common/mega_moe_forward_combine_peers.hpp"
+    if peers.is_file():
+        headers.append(peers)
     if not headers:
         raise RuntimeError(f"no URMA device headers under {kernels}")
     output = output.resolve()

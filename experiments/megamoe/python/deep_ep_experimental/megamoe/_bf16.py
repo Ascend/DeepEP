@@ -4,12 +4,12 @@
 
 """BF16 validation, collective execution and per-call autograd state."""
 
-from ctypes import c_float
 from dataclasses import dataclass
-import math
 
 import torch
 from ._autograd import BF16Function
+from ._gate_up import finish_shared_forward, start_shared_forward
+from .validation import resolve_weight_grad_dtype, training_clamp, validate_weight_grad_out
 
 from deep_ep._native import require_native
 from deep_ep._runtime import integer
@@ -20,55 +20,6 @@ class Call:
     max_recv: int
     limit: float
     save_type: str
-    activation: str = "swiglu"
-    beta2: float = 0.0
-
-
-_KIMI_SITU_BETA_GATE_DEFAULT = 4.0
-_KIMI_SITU_BETA_UP_DEFAULT = 25.0
-
-
-def _resolve_activation(activation, clamp):
-    """Normalize (activation, activation_clamp) into (name, beta1, beta2).
-
-    SwiGLU keeps the dsv4 hard clamp: clamp is a nonnegative float or None.
-    SiTU-GLU (Kimi K3) softcaps both branches with beta * tanh(x / beta):
-    clamp is a (beta_gate, beta_up) tuple, beta_gate must be positive, and
-    beta_up of None or 0 selects the linear up branch (0.0 sentinel end to
-    end). clamp=None defaults to Kimi K3's (4.0, 25.0). A bare float with
-    situglu is rejected so the two families cannot be mixed up.
-    """
-    name = str(activation).strip().lower().replace("-", "").replace("_", "")
-    if name not in ("swiglu", "situglu"):
-        raise NotImplementedError(f"activation must be 'swiglu' or 'situglu', got {activation!r}")
-    if name == "swiglu":
-        if isinstance(clamp, (tuple, list)):
-            raise TypeError("activation_clamp for swiglu must be a float or None, not a tuple")
-        limit = 0.0 if clamp is None else float(clamp)
-        if limit < 0 or not math.isfinite(limit) or not math.isfinite(c_float(limit).value):
-            raise ValueError("activation_clamp must be a finite nonnegative float or None")
-        return name, limit, 0.0
-    if isinstance(clamp, (int, float)) and not isinstance(clamp, bool):
-        raise TypeError(
-            "activation='situglu' requires activation_clamp as a (gate, up) tuple of softcap betas, "
-            f"got a float {clamp!r}"
-        )
-    if clamp is None:
-        betas = (_KIMI_SITU_BETA_GATE_DEFAULT, _KIMI_SITU_BETA_UP_DEFAULT)
-    else:
-        if not isinstance(clamp, (tuple, list)) or len(clamp) != 2:
-            raise ValueError(f"activation_clamp for situglu must be (beta_gate, beta_up), got {clamp!r}")
-        betas = (
-            _KIMI_SITU_BETA_GATE_DEFAULT if clamp[0] is None else float(clamp[0]),
-            0.0 if clamp[1] is None else float(clamp[1]),
-        )
-    if betas[0] <= 0:
-        raise ValueError(f"activation_clamp[0] (beta_gate) must be positive, got {betas[0]!r}")
-    if betas[1] < 0:
-        raise ValueError(f"activation_clamp[1] (beta_up) must be None/0 (linear up) or positive, got {betas[1]!r}")
-    if not all(math.isfinite(v) and math.isfinite(c_float(v).value) for v in betas):
-        raise ValueError("activation_clamp betas must be finite and representable as float32")
-    return name, betas[0], betas[1]
 
 
 def validate_buffer_inputs(b, bs):
@@ -93,7 +44,7 @@ def validate_buffer_inputs(b, bs):
         raise ValueError("topk_weights must be bfloat16 or float32")
 
 
-def prepare_plan(b, bs, activation, beta1, beta2, save_type):
+def prepare_plan(b, bs, limit, save_type):
     from .api import _extension
 
     mode = b.gmm1_save_type if save_type is None else save_type
@@ -110,9 +61,7 @@ def prepare_plan(b, bs, activation, beta1, beta2, save_type):
         b.need_grad,
         b.ranks_per_node,
         mode,
-        activation,
-        beta1,
-        beta2,
+        limit,
     )
     if b._plan_key != key:
         native = require_native("BF16 MegaMoE")
@@ -125,6 +74,7 @@ def prepare_plan(b, bs, activation, beta1, beta2, save_type):
             b.x[:bs],
             b.need_grad,
             b.ranks_per_node,
+            b._udma_stages,
         )
         plan.prepare(
             bs,
@@ -133,17 +83,16 @@ def prepare_plan(b, bs, activation, beta1, beta2, save_type):
             b.num_topk,
             b.num_experts // b.group.size(),
             b.max_recv_tokens,
-            beta1,
+            limit,
             mode,
             b.topk_weights.dtype == torch.float32,
-            activation,
-            beta2,
         )
         b._plan, b._plan_key, b._plan_bs = plan, key, bs
     return b._plan
 
 
-def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math):
+def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math, *,
+        weight_grad_dtype=None, weight_grad_out=None):
     from .api import SymmBuffer
 
     if not isinstance(b, SymmBuffer) or b.mma_type != "bf16xbf16":
@@ -153,11 +102,26 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math)
     if b.gmm1_save_type not in ("bf16", "mxfp8", "none"):
         raise ValueError("gmm1_save_type must be bf16, mxfp8 or none")
     integer("max_recv_tokens", b.max_recv_tokens, 1, (1 << 31) - 1)
-    if shared_w1 is not None or shared_w2 is not None:
-        raise NotImplementedError("BF16 shared experts are not implemented")
-    if fast_math is not True:
-        raise NotImplementedError("BF16 supports the default math configuration only")
-    activation, beta1, beta2 = _resolve_activation(activation, clamp)
+    shared = ()
+    if b.num_shared_experts:
+        if not all(isinstance(t, torch.Tensor) for t in (shared_w1, shared_w2)):
+            raise ValueError("BF16 shared forward requires both shared weights")
+        if shared_w2.ndim != 3:
+            raise ValueError("Expected shared W2 [1,H,F_shared]")
+        f_shared = shared_w2.shape[2]
+        if (
+            f_shared < 64
+            or f_shared % 64
+            or shared_w2.shape != (1, b.hidden, f_shared)
+            or shared_w1.shape != (1, 2 * f_shared, b.hidden)
+        ):
+            raise ValueError("Expected shared W1 [1,2F_shared,H] and W2 [1,H,F_shared], F_shared a multiple of 64")
+        shared = (shared_w1, shared_w2)
+    elif shared_w1 is not None or shared_w2 is not None:
+        raise ValueError("Set num_shared_experts=1 when providing shared weights")
+    if activation != "swiglu" or fast_math is not True:
+        raise NotImplementedError("BF16 supports SwiGLU and the default math configuration")
+    limit = training_clamp(clamp)
     if not isinstance(y, torch.Tensor) or y.ndim != 2 or y.dtype != torch.bfloat16 or y.device != b._device:
         raise ValueError("y must be BF16 [M,H] on the buffer device")
     bs = y.shape[0]
@@ -172,9 +136,9 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math)
     legacy = tuple(w1.shape) == (e, h, 2 * f) and tuple(w2.shape) == (e, f, h)
     if not (canonical or legacy):
         raise ValueError("BF16 weights must match [E,2F,H]/[E,H,F] or [E,H,2F]/[E,F,H]")
-    if any(t.dtype != torch.bfloat16 or t.device != b._device or not t.is_contiguous() for t in (w1, w2)):
+    if any(t.dtype != torch.bfloat16 or t.device != b._device or not t.is_contiguous() for t in (w1, w2, *shared)):
         raise ValueError("BF16 weights must be contiguous on the buffer device")
-    if any(y.untyped_storage().data_ptr() == t.untyped_storage().data_ptr() for t in (x, ids, p, w1, w2)):
+    if any(y.untyped_storage().data_ptr() == t.untyped_storage().data_ptr() for t in (x, ids, p, w1, w2, *shared)):
         raise ValueError("y must not overlap BF16 inputs")
     if stats is not None:
         if (
@@ -184,29 +148,43 @@ def run(y, w1, w2, b, shared_w1, shared_w2, stats, activation, clamp, fast_math)
             or not stats.is_contiguous()
         ):
             raise ValueError("Cumulative stats must be contiguous local-expert int32 on the buffer device")
-        if any(stats.untyped_storage().data_ptr() == t.untyped_storage().data_ptr() for t in (x, ids, p, w1, w2, y)):
+        if any(
+            stats.untyped_storage().data_ptr() == t.untyped_storage().data_ptr()
+            for t in (x, ids, p, w1, w2, y, *shared)
+        ):
             raise ValueError("Cumulative stats must not overlap inputs or output")
-    gradients = torch.is_grad_enabled() and any(t.requires_grad for t in (x, p, w1, w2))
+    gradients = torch.is_grad_enabled() and any(t.requires_grad for t in (x, p, w1, w2, *shared))
     if gradients and not b.need_grad:
         raise ValueError("Use a SymmBuffer with need_grad=True for differentiable BF16 calls")
+    if not gradients and (weight_grad_dtype is not None or weight_grad_out is not None):
+        raise ValueError("Weight gradient options require an autograd-enabled BF16 training call")
+    grad_dtype = resolve_weight_grad_dtype(weight_grad_dtype, weight_grad_out)
+    destinations = validate_weight_grad_out(
+        weight_grad_out, grad_dtype, (w1, w2, *shared),
+        (x, ids, p, y, w1, w2, *shared) + (() if stats is None else (stats,)),
+        bool(shared) and getattr(b, "shared_backward", None) is None,
+    )
     mode = b.gmm1_save_type if gradients else "none"
-    if activation == "situglu" and mode == "mxfp8":
-        raise NotImplementedError("SiTU-GLU with gmm1_save_type='mxfp8' is not supported yet")
-    config = Call(b.max_recv_tokens, beta1, mode, activation, beta2)
+    config = Call(b.max_recv_tokens, limit, mode)
     with b._lock:
         runtime = b._runtime
         runtime.ensure_alive()
-        caller = runtime.use_bf16_caller_stream()
-        plan = prepare_plan(b, bs, activation, beta1, beta2, mode)
+        caller = runtime.use_caller_stream()
+        plan = prepare_plan(b, bs, limit, mode)
         if gradients:
-            _, counts = BF16Function.apply(b, plan, config, x, ids, p, w1, w2, y)
+            _, counts = BF16Function.apply(b, plan, config, x, ids, p, w1, w2, y, grad_dtype, destinations, *shared)
         else:
             capture = getattr(b, "_timer_capture", None)
             if capture is not None:
                 capture.claim()
+            provider = getattr(b, "shared_forward", None) if shared else None
+            finish = start_shared_forward(provider, x, *shared, False, limit) if provider is not None else None
+            extra = ([x, *shared, x.new_empty((2, bs, f_shared))],) if shared and finish is None else ()
             result = plan.forward(
-                y, x, ids, p, w1, w2, config.max_recv, beta1, mode, capture is not None, False, activation, beta2
+                y, x, ids, p, w1, w2, config.max_recv, limit, mode, capture is not None, False, *extra
             )
+            if finish is not None:
+                finish_shared_forward(finish, y, f_shared, "none", limit)
             if capture is not None:
                 capture.forward = result.timer
             counts = result.counts

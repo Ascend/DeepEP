@@ -90,14 +90,20 @@ def combine_rms_norm(combined, gamma, eps):
     return bf16((x * inv) * gamma)
 
 
-def quantize_input(x):
-    """ComputeMaxExp/ComputeScale: floor(log2(block_amax))-8, block size 32."""
+def quantize_input(x, *, scale_alg=0):
+    """Use exponent-only scaling for inference and the 448 ceiling for W8A8 training."""
     x = bf16(x)
     if x.shape[-1] % 32 or not np.isfinite(x).all():
         raise ValueError("Finite inputs and K divisible by 32 are required")
     blocks = x.reshape(*x.shape[:-1], x.shape[-1] // 32, 32)
     maximum = np.abs(blocks).max(axis=-1)
-    exponent = np.maximum(np.floor(np.log2(np.maximum(maximum, 2.0**-119))) - 8, -127)
+    safe_max = np.maximum(maximum, 2.0**-119)
+    if scale_alg == 0:
+        exponent = np.floor(np.log2(safe_max)) - 8
+    elif scale_alg == 1:
+        exponent = np.ceil(np.log2(safe_max / 448.0))
+    else:
+        raise ValueError("scale_alg must be 0 or 1")
     scale = np.exp2(exponent).astype(np.float32)
     codes = fp8_encode((blocks / scale[..., None]).reshape(x.shape))
     return codes, (exponent + 127).astype(np.uint8)

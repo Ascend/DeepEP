@@ -103,11 +103,7 @@ def test_late_retention_keeps_borrowed_workspace_exclusive(replay_buffer, monkey
         b.retain_prepared_plan()
 
     b.prepare(17)
-    if capture:
-        # Graph-captured plans share workspace across BS; only explicit retain_prepared_plan() isolates replay scratch.
-        assert b._plan.workspace_tensor is workspace
-    else:
-        assert b._plan.workspace_tensor is not workspace
+    assert b._plan.workspace_tensor is not workspace
     b.prepare(1)
     assert b._plan is retained_plan and b._plan.workspace_tensor is workspace
 

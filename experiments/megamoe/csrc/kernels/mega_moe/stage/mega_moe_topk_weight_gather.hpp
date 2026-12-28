@@ -434,4 +434,49 @@ __aicore__ inline bool TryGatherTopkWeights(AscendC::TPipe& pipe, GM_ADDR weight
     return true;
 }
 
+template <typename TopkWeightBitsT>
+__aicore__ inline void GatherTopkWeightsFallback(GM_ADDR weights, GM_ADDR indices, GM_ADDR routed, int64_t totalRoutes,
+                                                 uint32_t core, uint32_t cores, AscendC::LocalTensor<TopkWeightBitsT> buffer,
+                                                 uint32_t chunkSize)
+{
+    using namespace AscendC;
+    const int64_t routesPerCore = (totalRoutes + cores - 1) / cores;
+    const int64_t indexBase = static_cast<int64_t>(core) * routesPerCore;
+    const int64_t elements = indexBase >= totalRoutes                  ? 0
+                             : indexBase + routesPerCore > totalRoutes ? totalRoutes - indexBase
+                                                                       : routesPerCore;
+    if (elements == 0) {
+        return;
+    }
+
+    // Do not publish the permutation with SIMT scalar stores.  A peer may
+    // observe the following count notification before those cached stores
+    // have become visible to its MTE2 reader.  Gather each core's contiguous
+    // span into UB and publish it with MTE3 instead, matching the established
+    // GM -> UB -> GM visibility model used by the normal Dispatch payload.
+    GlobalTensor<int32_t> expandedRowIdx;
+    expandedRowIdx.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(indices));
+    GlobalTensor<TopkWeightBitsT> topkWeights;
+    topkWeights.SetGlobalBuffer(reinterpret_cast<__gm__ TopkWeightBitsT*>(weights));
+    GlobalTensor<TopkWeightBitsT> routedTopkWeights;
+    routedTopkWeights.SetGlobalBuffer(
+        reinterpret_cast<__gm__ TopkWeightBitsT*>(routed));
+
+    const int64_t processCount = (elements + chunkSize - 1) / chunkSize;
+    for (int64_t processIndex = 0; processIndex < processCount; ++processIndex) {
+        const int64_t chunkOffset = processIndex * chunkSize;
+        const int64_t chunkElements =
+            chunkOffset + chunkSize > elements ? elements - chunkOffset : chunkSize;
+        for (int64_t index = 0; index < chunkElements; ++index) {
+            const int64_t sortedRow = indexBase + chunkOffset + index;
+            const int32_t originalRoute = expandedRowIdx.GetValue(sortedRow);
+            buffer.SetValue(index, topkWeights.GetValue(originalRoute));
+        }
+        SyncFunc<AscendC::HardEvent::S_MTE3>();
+        DataCopyExtParams copyParams{1U, static_cast<uint32_t>(chunkElements * sizeof(TopkWeightBitsT)), 0U, 0U, 0U};
+        DataCopyPad(routedTopkWeights[indexBase + chunkOffset], buffer, copyParams);
+        SyncFunc<AscendC::HardEvent::MTE3_S>();
+    }
+}
+
 }  // namespace MegaMoeBF16Routing

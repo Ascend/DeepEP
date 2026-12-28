@@ -26,22 +26,24 @@ struct Prefix {
 
 // Encode dY as (peer, route ordinal) so both a duplicate and a silent row
 // permutation are visible. Check the exact M/N rectangles handed to Cube.
+template <uint32_t TileM>
 static void CheckBackwardWaveRows()
 {
     constexpr uint32_t cores = 32, experts = 4;
     // Each peer falls three rows short of a wave. The first wave still
     // draws one complete canonical tile from each of six different peers.
     const std::vector<uint32_t> peerEnds{765, 1530, 2295, 3060, 3825, 4590, 5355, 6120};
-    const MegaMoeBF16Impl::BackwardWavePlan geometry(peerEnds.back(), 3072, cores, 0, 0);
+    const MegaMoeImpl::StagedBackwardWavePlan<TileM> geometry(peerEnds.back(), 3072, cores, 0, 0);
     const auto chunk = geometry.SelectChunkTiles(Prefix{peerEnds}, 8, 1, 0);
-    const MegaMoeBF16Impl::BackwardWavePlan firstWave(peerEnds.back(), 3072, cores, 0, 0, chunk);
+    const MegaMoeImpl::StagedBackwardWavePlan<TileM> firstWave(peerEnds.back(), 3072, cores, 0, 0, chunk);
     for (uint32_t i = 0; i < firstWave.groups; ++i) {
         const auto row = firstWave.TileOffset(i) * firstWave.tileM;
         assert(row >= i * 765 && row + firstWave.tileM <= peerEnds[i]);
     }
     std::mt19937 rng(20261120);
-    for (uint32_t ep : {8U, 16U, 32U, 128U}) {
+    for (uint32_t ep : {8U, 16U, 32U, 64U, 128U}) {
         for (uint32_t scenario = 0; scenario < 10; ++scenario) {
+            const uint32_t ranksPerNode = scenario % 2 == 0 ? 8U : 0U;
             std::vector<uint32_t> prefix(ep * experts);
             std::vector<std::vector<Row>> expected(experts);
             for (uint32_t peer = 0; peer < ep; ++peer) {
@@ -67,21 +69,21 @@ static void CheckBackwardWaveRows()
                     if (scenario == 9) m = 1399;
                     uint32_t n = ep == 16 ? 2304 : 3072, cols = (n + 255) / 256;
                     const uint32_t sourceBegin = rank ? prefix[(rank - 1) * experts + e] : 0;
-                    const MegaMoeBF16Impl::BackwardWavePlan geometry(m, n, cores, sourceBegin, previous);
-                    const uint32_t chunk = geometry.SelectChunkTiles(Prefix{prefix}, ep, experts, e);
+                    const MegaMoeImpl::StagedBackwardWavePlan<TileM> geometry(m, n, cores, sourceBegin, previous);
+                    const uint32_t chunk = geometry.SelectChunkTiles(Prefix{prefix}, ep, experts, e, ranksPerNode);
                     if (m < expected[e].size()) {
                         auto admitted = prefix;
                         for (uint32_t peer = 0; peer < ep; ++peer) {
                             auto& end = admitted[peer * experts + e];
                             end = std::min(end, m);
                         }
-                        assert(chunk == geometry.SelectChunkTiles(Prefix{admitted}, ep, experts, e));
+                        assert(chunk == geometry.SelectChunkTiles(Prefix{admitted}, ep, experts, e, ranksPerNode));
                     }
-                    const MegaMoeBF16Impl::BackwardWavePlan plan(m, n, cores, sourceBegin, previous, chunk);
+                    const MegaMoeImpl::StagedBackwardWavePlan<TileM> plan(m, n, cores, sourceBegin, previous, chunk);
                     std::vector<unsigned> tileVisits(plan.tiles);
                     for (uint32_t visit = 0; visit < plan.tiles; ++visit) {
                         const auto tile = (plan.pivot + plan.TileOffset(visit)) % plan.tiles;
-                        assert(plan.WaveId(tile * 128) == (previous + visit) / plan.groups);
+                        assert(plan.WaveId(tile * TileM) == (previous + visit) / plan.groups);
                         assert(++tileVisits[tile] == 1);
                     }
                     std::vector<Row> actual(m);
@@ -89,7 +91,7 @@ static void CheckBackwardWaveRows()
                     std::vector<unsigned> required(plan.tiles), writers(plan.tiles);
                     for (uint32_t lane = 0; lane < cores; ++lane) {
                         plan.ForEach(lane, [&](uint32_t row, uint32_t rows, uint32_t member, uint32_t owners) {
-                            assert(row % 128 == 0 && rows == std::min(128U, m - row));
+                            assert(row % TileM == 0 && rows == std::min(TileM, m - row));
                             const auto band = MegaMoeImpl::GetBalancedTokenRange(rows, member, owners);
                             if (band.count) {
                                 MegaMoeBF16Impl::VisitCanonicalPeerRows(Prefix{prefix}, ep, experts, e,
@@ -100,15 +102,15 @@ static void CheckBackwardWaveRows()
                                                                                 ++visited[dst + i];
                                                                             }
                                                                         });
-                                ++arrivals[row / 128];
+                                ++arrivals[row / TileM];
                             }
                         });
                         plan.ForEachDhpRow(lane, cols, (uint64_t(previous) * cols) % cores,
                                            [&](uint32_t row, uint32_t, uint32_t firstCol, uint32_t dmaArrivals) {
-                                               required[row / 128] = dmaArrivals;
-                                               ++writers[row / 128];
+                                               required[row / TileM] = dmaArrivals;
+                                               ++writers[row / TileM];
                                                for (uint32_t col = firstCol; col < cols; col += cores)
-                                                   ++products[row / 128 * cols + col];
+                                                   ++products[row / TileM * cols + col];
                                            });
                     }
                     assert(arrivals == required && std::equal(actual.begin(), actual.end(), expected[e].begin()));
@@ -123,6 +125,7 @@ static void CheckBackwardWaveRows()
     }
 }
 
+template <uint32_t TileM>
 static void CheckDhpWaveOwnership()
 {
     for (uint32_t cores : {24U, 32U}) {
@@ -130,16 +133,16 @@ static void CheckDhpWaveOwnership()
             unsigned previous = 0;
             std::vector<unsigned> work(cores);
             for (uint32_t m : {0U, 33U, 511U, 16384U, 65U, 1025U}) {
-                const MegaMoeBF16Impl::BackwardWavePlan plan(m, cols * 256, cores, m / 2, previous);
+                const MegaMoeImpl::StagedBackwardWavePlan<TileM> plan(m, cols * 256, cores, m / 2, previous);
                 std::vector<unsigned> visits(plan.tiles * cols);
                 for (unsigned lane = 0; lane < cores; ++lane) {
                     plan.ForEachDhpRow(lane, cols, previous * cols % cores,
                                        [&](unsigned row, unsigned rows, unsigned firstCol, unsigned) {
-                                           assert(rows == std::min(128U, m - row));
-                                           unsigned ordinal = (row / 128 + plan.tiles - plan.pivot) % plan.tiles;
+                                           assert(rows == std::min(TileM, m - row));
+                                           unsigned ordinal = (row / TileM + plan.tiles - plan.pivot) % plan.tiles;
                                            for (unsigned col = firstCol; col < cols; col += cores) {
                                                assert(((previous + ordinal) * cols + col) % cores == lane);
-                                               ++visits[row / 128 * cols + col];
+                                               ++visits[row / TileM * cols + col];
                                                ++work[lane];
                                            }
                                        });
@@ -152,17 +155,19 @@ static void CheckDhpWaveOwnership()
         }
     }
 
-    // EP16: three experts with 16384 rows and F2304 share 3456 tiles across 32 AICs.
+    // EP16: three experts with 16384 rows each and F2304 share work across 32 AICs.
+    constexpr unsigned tilesPerExpert = 16384 / TileM;
     std::vector<unsigned> work(32);
     for (unsigned expert = 0; expert < 3; ++expert) {
-        const MegaMoeBF16Impl::BackwardWavePlan plan(16384, 2304, 32, 0, expert * 128);
+        const MegaMoeImpl::StagedBackwardWavePlan<TileM> plan(16384, 2304, 32, 0, expert * tilesPerExpert);
         for (unsigned lane = 0; lane < 32; ++lane)
-            plan.ForEachDhpRow(lane, 9, expert * 128 * 9 % 32, [&](unsigned, unsigned, unsigned firstCol, unsigned) {
-                assert(firstCol < 9);
-                ++work[lane];
-            });
+            plan.ForEachDhpRow(lane, 9, expert * tilesPerExpert * 9 % 32,
+                               [&](unsigned, unsigned, unsigned firstCol, unsigned) {
+                                   assert(firstCol < 9);
+                                   ++work[lane];
+                               });
     }
-    assert(std::all_of(work.begin(), work.end(), [](unsigned count) { return count == 108; }));
+    assert(std::all_of(work.begin(), work.end(), [](unsigned count) { return count == 3 * tilesPerExpert * 9 / 32; }));
 }
 
 static void CheckTokenCountExchange()
@@ -210,8 +215,10 @@ int main()
 {
     CheckForwardPeerTopology();
     CheckTokenCountExchange();
-    CheckBackwardWaveRows();
-    CheckDhpWaveOwnership();
+    CheckBackwardWaveRows<128>();
+    CheckBackwardWaveRows<256>();
+    CheckDhpWaveOwnership<128>();
+    CheckDhpWaveOwnership<256>();
     // A prefix above 2^32 still rotates the remainder to the correct worker.
     constexpr uint64_t wavePrefix = (uint64_t{1} << 32) + 1;
     static_assert(MegaMoeImpl::GetRotatedBalancedTokenRange(8, 2, 3, wavePrefix).count == 3);

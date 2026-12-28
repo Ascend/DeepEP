@@ -1,4 +1,12 @@
-// Copyright (c) 2026, Lu Lu
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See third-party/cann.LICENSE for the full text of the License.
+ */
 // Modified by SimpleBright_Man 2026
 
 #ifndef DEEPEP_OPTIMIZED_MEGA_MOE_UNPERMUTE_H
@@ -345,12 +353,12 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
                 auto tile = packed[slot * slotElements];
                 WaitFlag<HardEvent::MTE3_MTE2>(event);
                 DataCopyPad(
-                    tile, input[token * common.topK * common.tokenHiddenDim + channel],
+                    tile, input[uint64_t(token) * common.topK * common.tokenHiddenDim + channel],
                     {static_cast<uint16_t>(common.topK), columns * 2U, (common.tokenHiddenDim - columns) * 2U, 0U, 0U},
                     {false, 0U, 0U, 0U});
                 if constexpr (HasSharedOutput) {
                     // 共享行来自本地 workspace，追加到本次实际宽度的 TopK 紧凑行之后。
-                    DataCopy(tile[common.topK * columns], sharedResult[token * common.tokenHiddenDim + channel],
+                    DataCopy(tile[common.topK * columns], sharedResult[uint64_t(token) * common.tokenHiddenDim + channel],
                              columns);
                 }
                 SetFlag<HardEvent::MTE2_V>(event);
@@ -359,7 +367,7 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
                     reinterpret_cast<__ubuf__ bfloat16_t*>(tile.GetPhyAddr()), weights, common.topK, columns);
                 SetFlag<HardEvent::V_MTE3>(event);
                 WaitFlag<HardEvent::V_MTE3>(event);
-                DataCopy(output[token * common.tokenHiddenDim + channel], tile, columns);
+                DataCopy(output[uint64_t(token) * common.tokenHiddenDim + channel], tile, columns);
                 SetFlag<HardEvent::MTE3_MTE2>(event);
             }
         }

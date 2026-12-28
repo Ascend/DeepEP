@@ -1,4 +1,12 @@
-// Copyright (c) 2026, Lu Lu
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See third-party/cann.LICENSE for the full text of the License.
+ */
 // Modified by SimpleBright_Man 2026
 
 #ifndef MEGA_MOE_GMM_COMMON_H
@@ -26,9 +34,23 @@ constexpr uint32_t L1_TILE_K = 256U;
 template <bool IsA8W4, typename C>
 struct BlockMmadSelector;
 
+template <typename ElementA, typename ElementB, typename ElementC,
+          typename ElementMxScaleA, typename ElementMxScaleB, bool IsWeightNZ>
+struct MxMatmulKey {
+    using ElementAType = ElementA;
+    using ElementBType = ElementB;
+    using ElementCType = ElementC;
+    using ElementMxScaleAType = ElementMxScaleA;
+    using ElementMxScaleBType = ElementMxScaleB;
+    static constexpr bool IS_WEIGHT_NZ = IsWeightNZ;
+};
+
 template <typename C>
 struct BlockMmadSelector<false, C> {
-    using type = CatlassMxMatmul<C>;
+    using type = CatlassMxMatmul<MxMatmulKey<typename C::ElementAType, typename C::ElementBType,
+                                             typename C::ElementCType, typename C::ElementMxScaleAType,
+                                             typename C::ElementMxScaleBType, C::IS_WEIGHT_NZ>,
+                                 C::IS_WEIGHT_ROW_MAJOR, C::IS_SCALE_ROW_MAJOR>;
 };
 
 // A8W4 execution uses CatlassGmm1/Gmm2 directly; only tiling metadata is shared.
@@ -48,12 +70,14 @@ struct BlockMmadSelector<true, C> {
 template <bool IsA8W4, uint8_t CombineQuantMode, typename ElementA, typename ElementB, typename ElementC,
           typename ElementMxScaleA, typename ElementMxScaleB, bool IsWeightNZ = false, bool TopkWeightsPrefetch = false,
           bool IsShared = false, bool IsLayered = false, bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false,
-          bool FuseGateUp = false>
+          bool FuseGateUp = false, bool IsWeightRowMajor = false, bool IsScaleRowMajor = false>
 struct Config {
     static_assert(!FuseGateUp || (IsA8W4 && !IsShared && !IsLayered && !IsGmm1Interleaved),
                   "Fused gate/up is restricted to routed local W4A8");
     static constexpr bool IS_SHARED = IsShared;
     static constexpr bool IS_WEIGHT_NZ = IsWeightNZ;
+    static constexpr bool IS_WEIGHT_ROW_MAJOR = IsWeightRowMajor;
+    static constexpr bool IS_SCALE_ROW_MAJOR = IsScaleRowMajor;
     static constexpr bool TOPK_WEIGHTS_PREFETCH = TopkWeightsPrefetch;
     using ElementAType = ElementA;
     using ElementBType = ElementB;
@@ -71,11 +95,12 @@ struct Config {
     using LayoutA = Te::NDExtLayoutPtn;
     using LayoutC = Te::NDExtLayoutPtn;
     using LayoutScaleA = Te::ScaleANDLayoutPtn;
-    using LayoutScaleB = Te::ScaleBDNLayoutPtn;
+    using LayoutScaleB = Std::conditional_t<IsScaleRowMajor, Te::ScaleBNDLayoutPtn, Te::ScaleBDNLayoutPtn>;
 
     using LayoutBias = Te::NDExtLayoutPtn;
     using LayoutB = Std::conditional_t<IsA8W4, Te::ZNLayoutPtn,
-                                       Std::conditional_t<IsWeightNZ, Te::ZNLayoutPtn, Te::DNExtLayoutPtn>>;
+                    Std::conditional_t<IsWeightNZ, Te::ZNLayoutPtn,
+                    Std::conditional_t<IsWeightRowMajor, Te::NDExtLayoutPtn, Te::DNExtLayoutPtn>>>;
 
     using MakeLayoutA = Te::FrameLayoutFormat<LayoutA, Std::Int<C0_SIZE_A>>;
     using MakeLayoutB = Te::FrameLayoutFormat<LayoutB, Std::Int<C0_SIZE_B>>;
@@ -123,6 +148,7 @@ struct Config {
         uint32_t blockNum = 0;
         uint32_t blockIdx = 0;
         uint32_t scaleK = 0;
+        uint32_t aRowPitch = 0;  // Routed GMM1 only. Zero denotes two compact planes.
         uint32_t tileM = 0;
         uint32_t activationTileM = L1_TILE_M_256;
         BlockMmadTilingConfig blockMmadTiling{};
@@ -184,9 +210,12 @@ struct Config {
     __aicore__ static inline LayoutBundle BuildLayouts(const ProblemConfig& config)
     {
         LayoutBundle layouts;
-        layouts.a = MakeLayoutA{}(config.m, config.k);
+        // Te::Slice computes the tile's GM start before the CATLASS adapter
+        // rebuilds the logical shape. Advance both A and SA by the same pitch
+        // for packed rows, including the next-M prefetch.
+        layouts.a = MakeLayoutA{}(config.m, config.aRowPitch ? config.aRowPitch : config.k);
         layouts.b = MakeLayoutB{}(config.k, config.n);
-        layouts.scaleA = MakeLayoutScaleA{}(config.m, config.scaleK);
+        layouts.scaleA = MakeLayoutScaleA{}(config.m, config.aRowPitch ? config.aRowPitch : config.scaleK);
         layouts.scaleB = MakeLayoutScaleB{}(config.scaleK, config.n);
         layouts.c = MakeLayoutC{}(config.m, config.n);
         layouts.bias = MakeLayoutBias{}(1U, config.n);
@@ -203,11 +232,13 @@ struct BlockMmadInitConfig {
     uint32_t tileN = 0U;
     uint64_t kL1 = 0U;
     uint64_t scaleKL1 = 0U;
+    uint32_t aRowPitch = 0U;
 
     __aicore__ inline bool operator!=(const BlockMmadInitConfig& other) const
     {
         return problemK != other.problemK || problemN != other.problemN || tileM != other.tileM ||
-               tileN != other.tileN || kL1 != other.kL1 || scaleKL1 != other.scaleKL1;
+               tileN != other.tileN || kL1 != other.kL1 || scaleKL1 != other.scaleKL1 ||
+               aRowPitch != other.aRowPitch;
     }
 };
 
@@ -230,12 +261,14 @@ __aicore__ inline void InitBlockMmad(MmadContext& context, const ProblemConfig& 
                                               tilingConfig.tileM,
                                               tilingConfig.tileN,
                                               tilingConfig.l1Params.kL1,
-                                              tilingConfig.l1Params.scaleKL1};
+                                              tilingConfig.l1Params.scaleKL1,
+                                              config.aRowPitch};
     if (!context.initialized || context.initConfig != requestedConfig) {
         typename BlockMmad::BlockShape l0TileShape{tilingConfig.tileM, tilingConfig.tileN, L0_TILE_K, 0};
         typename BlockMmad::ProblemShape matmulShape{config.m, config.n, config.k, 0};
         constexpr bool enableL0CPingPong = false;
-        context.blockMmad.Init(matmulShape, l0TileShape, tilingConfig.l1Params, false, enableL0CPingPong);
+        context.blockMmad.Init(matmulShape, l0TileShape, tilingConfig.l1Params, false, enableL0CPingPong,
+                               config.aRowPitch);
         context.initConfig = requestedConfig;
         context.initialized = true;
     }
@@ -255,21 +288,15 @@ __aicore__ inline void SetWaveWeightL2CacheHint(const typename MatmulConfig::Pro
     // coversWholeExpert 防止跨 Wave 复用；m <= tileM 防止同一 problem 内跨 M tile 复用。
     bool hasNoLaterWeightReuse = coversWholeExpert && config.m <= config.tileM;
 
-    /*
-     * NZ 已由分形布局保证物理块对齐。ND/DN(transB) 的连续维是 K，每一行的起点只有在
-     * K 方向物理字节数为 128B 整数倍时才允许绕过 L2。统一要求 256 个 logical element：
-     * packed FP4 恰为 128B，FP8 为 256B；对 FP8 比最低 128-element 要求更保守，但不会误开 bypass。
-     */
+    // The raw training layout uses the full N width as the physical row pitch.
     bool bypassWeightL2 = hasNoLaterWeightReuse;
     if constexpr (!IsWeightNz) {
-        bypassWeightL2 = bypassWeightL2 && config.k % 256U == 0U;
+        const uint32_t rowWidth = MatmulConfig::IS_SCALE_ROW_MAJOR ? config.n : config.k;
+        bypassWeightL2 = bypassWeightL2 && rowWidth % 256U == 0U;
     }
     gmB.SetL2CacheHint(bypassWeightL2 ? Te::CacheMode::CACHE_MODE_DISABLE : Te::CacheMode::CACHE_MODE_NORMAL);
 
-    /*
-     * ScaleBDN 的连续维是 N，每个 logical N 含 C0_SIZE_SCALE 个 scale。这里检查完整 N 行跨度；
-     * tile-N 固定为 256，其 tile 行跨度天然满足 128B 对齐，因此无需再做动态 baseN 检查。
-     */
+    // With row-major scales each K group holds N consecutive E8M0 pairs.
     constexpr uint64_t scaleTileNStrideBytes = static_cast<uint64_t>(L1_TILE_N) * MatmulConfig::C0_SIZE_SCALE *
                                                sizeof(typename MatmulConfig::ElementMxScaleBType);
     static_assert(scaleTileNStrideBytes % cacheLineBytes == 0U, "ScaleB tile-N stride must be cache-line aligned");

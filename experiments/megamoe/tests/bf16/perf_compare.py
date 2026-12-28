@@ -104,9 +104,6 @@ class BaselinePlan:
         "hidden",
         "local_experts",
         "swiglu_limit",
-        "activation",
-        "beta_gate",
-        "beta_up",
         "order",
         "route_row",
         "counts",
@@ -152,9 +149,6 @@ def baseline_plan(ids, w1, w2, group, args, rank, world, mode):
     plan.group = group
     plan.tokens, plan.topk, plan.hidden = tokens, topk, args.hidden
     plan.local_experts, plan.swiglu_limit, plan.recompute = local_experts, args.swiglu_limit, mode == "none"
-    plan.activation = getattr(args, "activation", "swiglu")
-    plan.beta_gate = getattr(args, "act_beta_gate", 0.0)
-    plan.beta_up = getattr(args, "act_beta_up", 0.0)
     plan.order = order.to(ids.device)
     plan.route_row = (order // topk).to(ids.device)
     plan.counts = sent_to_us.sum(dim=0).to(ids.device)
@@ -238,7 +232,7 @@ def baseline_chain():
             )
             gate_up = _grouped_matmul(global_x, plan.weight1, counts)
             gate, up = clip_gate_up(*torch.chunk(gate_up, 2, dim=-1), plan.swiglu_limit)
-            activation = plan_activation(gate, up, plan)
+            activation = torch.nn.functional.silu(gate) * up
             if global_p.dtype == torch.float32:
                 # FP32 p must not promote the following BF16 GMM operands.
                 intermediate = (activation.float() * global_p.unsqueeze(-1)).to(activation.dtype)
@@ -280,7 +274,7 @@ def baseline_chain():
             )
             gate_up = _grouped_matmul(global_x, plan.weight1, counts) if plan.recompute else ctx.saved_tensors[2]
             gate, up = clip_gate_up(*torch.chunk(gate_up, 2, dim=-1), plan.swiglu_limit)
-            activation = plan_activation(gate, up, plan)
+            activation = torch.nn.functional.silu(gate) * up
             if global_p.dtype == torch.float32:
                 intermediate = (activation.float() * global_p.unsqueeze(-1)).to(activation.dtype)
             else:
@@ -299,7 +293,7 @@ def baseline_chain():
                 replay = gate_up.detach().requires_grad_(True)
                 replay_gate, replay_up = clip_gate_up(*torch.chunk(replay, 2, dim=-1), plan.swiglu_limit)
                 (grad_gate_up,) = torch.autograd.grad(
-                    plan_activation(replay_gate, replay_up, plan), replay, grad_activation
+                    torch.nn.functional.silu(replay_gate) * replay_up, replay, grad_activation
                 )
             grad_x = _grouped_matmul(grad_gate_up, weight1_transposed, counts)
             grad_w1 = _grouped_wgrad(global_x, grad_gate_up, counts)
@@ -318,22 +312,7 @@ def baseline_chain():
     return _BASELINE_CHAIN
 
 
-def fused_forward(
-    op,
-    x,
-    ids,
-    weights,
-    w1,
-    w2,
-    capacity,
-    *,
-    save_gmm1_output,
-    swiglu_limit,
-    api,
-    activation="swiglu",
-    activation_clamp=None,
-    collect_counts=True,
-):
+def fused_forward(op, x, ids, weights, w1, w2, capacity, *, save_gmm1_output, swiglu_limit, api, collect_counts=True):
     """Test adapter for the unified in-place interface."""
     import torch
     from deep_ep_experimental.megamoe import bf16_mega_moe
@@ -343,24 +322,8 @@ def fused_forward(
     op.max_recv_tokens = capacity
     y = torch.empty_like(x, requires_grad=False)
     counts = torch.zeros(w1.shape[0], dtype=torch.int32, device=x.device) if collect_counts else None
-    # SwiGLU reuses swiglu_limit as the dsv4 clamp; SiTU-GLU takes the
-    # (beta_gate, beta_up) tuple the caller resolved.
-    clamp = swiglu_limit if activation == "swiglu" else activation_clamp
-    bf16_mega_moe(
-        y, w1, w2, op, cumulative_local_expert_recv_stats=counts, activation=activation, activation_clamp=clamp
-    )
+    bf16_mega_moe(y, w1, w2, op, cumulative_local_expert_recv_stats=counts, activation_clamp=swiglu_limit)
     return y, counts
-
-
-def plan_activation(gate, up, plan):
-    """Small-op baseline activation; autograd differentiates both families."""
-    import torch
-
-    if getattr(plan, "activation", "swiglu") == "situglu":
-        a = plan.beta_gate * torch.tanh(gate / plan.beta_gate) * torch.sigmoid(gate)
-        b = plan.beta_up * torch.tanh(up / plan.beta_up) if plan.beta_up > 0 else up
-        return a * b
-    return torch.nn.functional.silu(gate) * up
 
 
 def profile_training_forward(forward, args, path):
@@ -427,8 +390,6 @@ def measure(op, tensors, capacity, args, mode, output):
             save_gmm1_output=args.save_gmm1_output,
             swiglu_limit=args.swiglu_limit,
             api=args.api,
-            activation=getattr(args, "activation", "swiglu"),
-            activation_clamp=getattr(args, "act_clamp", None),
             collect_counts=collect_counts,
         )
         return y, counts
@@ -437,6 +398,21 @@ def measure(op, tensors, capacity, args, mode, output):
         y, counts = megamoe_forward(collect_counts)
         y.backward(dy)
         return y, counts
+
+    if getattr(args, "kernel_benchmark", None):
+        from training_kernel_benchmark import profile_calls
+
+        names = {"forward": "mega_moe_bf16_forward", "backward": "mega_moe_bf16_backward"}
+        samples = profile_calls(
+            lambda: megamoe_forward()[0], lambda y: y.backward(dy), names, args,
+            output / f"rank_{rank}_profiler.json", dist.group.WORLD,
+        )
+        _, counts = megamoe_forward(collect_counts=True)
+        return {
+            "operator": "megamoe_bf16",
+            "kernel_alignment": args.kernel_benchmark,
+            **{f"{scope}_kernel_ms": event_stats(times) for scope, times in samples.items()},
+        }, counts
 
     stage(f"scopes start warmup={args.warmup} loops={args.loops}")
     megamoe = {}
@@ -583,6 +559,8 @@ def summarize_event_rounds(reports):
     from deep_ep_experimental.megamoe.performance import summarize_rounds
 
     runs = [r["performance"] for r in reports]
+    if runs[0].get("kernel_alignment"):
+        return {}
     groups = {"megamoe": runs}
     if all(run["baseline"].get("status") == "RUN" for run in runs):
         groups["bigop"] = [run["baseline"] for run in runs]
@@ -603,6 +581,12 @@ def performance_summary(reports):
     """
     first = reports[0]
     perf = first["performance"]
+    if perf.get("kernel_alignment"):
+        stats = group_performance(reports)
+        return [
+            f"[KERNEL] {scope} rank-max P50 {stats[scope + '_kernel_ms']['median']:.3f} ms"
+            for scope in ("forward", "backward")
+        ]
     baseline = perf.get("baseline", {})
     speeds = baseline.get("speedup") or {}
     base_mfu = baseline.get("mfu") or {}
@@ -669,7 +653,8 @@ def group_performance(reports):
         summary["kernel_rank_min_mean_ms"] = statistics.mean(
             min(values) for values in zip(*(p["forward_ms"]["samples"] for p in per_rank), strict=True)
         )
-    if "forward_kernel_ms" in per_rank[0]:
-        rounds = zip(*(p["forward_kernel_ms"]["samples"] for p in per_rank), strict=True)
-        summary["forward_kernel_ms"] = event_stats([max(values) for values in rounds])
+    for key in ("forward_kernel_ms", "backward_kernel_ms"):
+        if key in per_rank[0]:
+            rounds = zip(*(p[key]["samples"] for p in per_rank), strict=True)
+            summary[key] = event_stats([max(values) for values in rounds])
     return summary

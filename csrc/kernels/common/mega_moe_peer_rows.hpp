@@ -208,13 +208,21 @@ struct PeerTransfer {
     uint32_t sourceRank, sourceOrdinalBegin, rowCount, destinationRow;
 };
 
+// Optional scalar resume point for an irregular slice. The cut remainders
+// and the destination must describe the same next unvisited peer.
+struct PeerTransferState {
+    PeerRowCut begin, end;
+    uint32_t ordinal, destination;
+};
+
 template <typename PeerCounts>
 class PeerTransferCursor {
 public:
     MEGA_MOE_PEER_HOST_DEVICE inline PeerTransferCursor(const PeerCounts& counts, const PeerRowLimits& limits,
                                                         uint32_t sliceBegin, uint32_t sliceEnd, uint32_t ownedBegin,
                                                         uint32_t ownedEnd, uint32_t peers, uint32_t rank,
-                                                        uint32_t ranksPerNode = 0U)
+                                                        uint32_t ranksPerNode = 0U,
+                                                        const PeerTransferState* state = nullptr)
         : counts_(counts),
           peers_(peers),
           rank_(rank),
@@ -232,10 +240,20 @@ public:
             regularSlice_ = CreateRegularPeerSlice(peers, sliceBegin, sliceEnd);
             ordinal_ = FindRegularPeerOrdinal(regularSlice_, peers, ownedBegin - sliceBegin);
             destination_ += regularSlice_.Prefix(ordinal_);
+        } else if (state) {
+            beginCut_ = state->begin;
+            endCut_ = state->end;
+            ordinal_ = state->ordinal;
+            destination_ = state->destination;
         } else {
             beginCut_ = GetPeerRowCut(counts, peers, limits, sliceBegin);
             endCut_ = GetPeerRowCut(counts, peers, limits, sliceEnd);
         }
+    }
+
+    MEGA_MOE_PEER_HOST_DEVICE inline PeerTransferState IrregularState() const
+    {
+        return {beginCut_, endCut_, ordinal_, destination_};
     }
 
     MEGA_MOE_PEER_HOST_DEVICE inline bool Next(PeerTransfer& transfer)

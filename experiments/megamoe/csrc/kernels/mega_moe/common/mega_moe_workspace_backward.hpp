@@ -4,6 +4,7 @@
 
 #pragma once
 #include "mega_moe_bf16_layout.hpp"
+#include "mega_moe_transport.hpp"
 #include "mega_moe_bf16_wave_plan.hpp"
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
 #define MEGA_MOE_WORKSPACE_HD __host_aicore__
@@ -18,11 +19,12 @@ struct BackwardWorkspaceLayout {
     uint64_t dzOffset, hpOffset, dpOffset, dispatchReadyOffset, aivReadyOffset, hDoneOffset;
     uint64_t dhpReadyOffset, dzReadyOffset, dxReadyOffset, doReleasedOffset;
     uint64_t controlOffset, totalBytes;
-    uint64_t stagedReadyOffset, wideDpOffset;
+    uint64_t stagedReadyOffset, wideDpOffset, dxScratchOffset, dxBandRows;
     bool gmDataGrad, recompute;
     MEGA_MOE_WORKSPACE_HD constexpr BackwardWorkspaceLayout(uint64_t e, uint64_t r, uint64_t h, uint64_t n,
                                                             uint32_t splitExperts, uint32_t savedMode,
-                                                            uint32_t vectorCores)
+                                                            uint32_t vectorCores,
+                                                            uint32_t udmaStages = MegaMoeTransport::kBF16Default)
         : doOffset(0),
           recomputeGateOffset(0),
           recomputeUpOffset(0),
@@ -40,6 +42,8 @@ struct BackwardWorkspaceLayout {
           totalBytes(0),
           stagedReadyOffset(0),
           wideDpOffset(0),
+          dxScratchOffset(0),
+          dxBandRows(0),
           gmDataGrad(UseGmForBackwardDataGrad(savedMode)),
           recompute(savedMode == kSaveNone)
     {
@@ -58,13 +62,33 @@ struct BackwardWorkspaceLayout {
             wideDpOffset = offset;
             offset += vectorCores * (n / 2) * sizeof(float);
         }
+        if (recompute) {
+            // The P1 fence releases both recomputed activation planes. Wider dX
+            // bands amortize the all-core handoff and cover more peer rows per PUT phase.
+            const uint64_t nTiles = (h + 255) / 256;
+            const uint64_t cubeCores = vectorCores / 2;
+            const uint64_t wideRows = 128 * ((16 * cubeCores + nTiles - 1) / nTiles);
+            dxBandRows = r < wideRows ? r : wideRows;
+            if (2 * dxBandRows * h * sizeof(uint16_t) > dzOffset - recomputeGateOffset) {
+                // Keep the smaller ring when the released storage cannot hold two wide bands.
+                const uint64_t compactRows = 128 * ((4 * cubeCores + nTiles - 1) / nTiles);
+                dxBandRows = r < compactRows ? r : compactRows;
+            }
+            const uint64_t ringBytes = 2 * dxBandRows * h * sizeof(uint16_t);
+            dxScratchOffset = recomputeGateOffset;
+            if (ringBytes > dzOffset - recomputeGateOffset) {
+                dxScratchOffset = offset;
+                offset += AlignUp(ringBytes, 512);
+            }
+        }
         controlOffset = offset;
         dispatchReadyOffset = offset;
         offset += AlignUp(4 * e * 16, 128);
         aivReadyOffset = offset;
         offset += AlignUp(4, 32);
         hDoneOffset = offset;
-        offset += AlignUp(4, 32);
+        // P1 arrivals, shared activation, replayed TopK weights and shared dX completion.
+        offset += AlignUp(4 * sizeof(int32_t), 32);
         dhpReadyOffset = offset;
         offset += AlignUp(4 * e * 16, 128);
         dzReadyOffset = offset;
@@ -82,7 +106,7 @@ struct BackwardWorkspaceLayout {
     template <typename Tiling>
     MEGA_MOE_WORKSPACE_HD explicit BackwardWorkspaceLayout(const Tiling& t, uint32_t splitExperts, uint32_t vectorCores)
         : BackwardWorkspaceLayout(t.expertPerRank, t.maxOutputSize, t.k, t.n, splitExperts, t.savedGateUpMode,
-                                  vectorCores)
+                                  vectorCores, t.udmaStages)
     {
     }
 };

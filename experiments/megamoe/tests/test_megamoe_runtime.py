@@ -25,9 +25,13 @@ from deep_ep_experimental.megamoe.api import _MegaRuntime
         "engine",
         "bf16",
         "bf16-debug-mismatch",
-        "urma",
+        "w8a8-training",
+        "w8a8-urma",
+        "bf16-urma",
+        "bf16-urma-28",
+        "w8a8-urma-36",
         "urma-mismatch",
-        "mte-capacity",
+        "w8a8-dual-qp-mismatch",
     ],
 )
 def test_megamoe_bootstrap(monkeypatch, backend, case):
@@ -37,12 +41,9 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
     visible_devices = {"mapping": "7", "invalid-mapping": "4,4"}.get(case, "0,1")
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", visible_devices)
     created = []
-    session_backend = "urma" if case in ("urma", "urma-mismatch") else "mte"
-    capacity = 2 << 30 if case in ("urma", "mte-capacity") else 2 << 20
 
-    def create(*args, bf16=False, backend="mte"):
-        assert backend == session_backend
-        created.append((*args, bf16))
+    def create(*args, bf16=False, udma_qps=0, udma_port_weighted_qps=False):
+        created.append((*args, bf16, udma_qps, udma_port_weighted_qps))
         return SimpleNamespace(close=lambda: None)
 
     def core_runtime(*args):
@@ -52,12 +53,14 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
         runtime_busy=lambda: False, next_instance_id=lambda: 0, Runtime=core_runtime, create_megamoe_runtime=create
     )
     monkeypatch.setattr(_runtime, "require_native", lambda operation: native)
-    stream = SimpleNamespace(synchronize=lambda: None)
+    caller = SimpleNamespace(synchronize=lambda: None)
     monkeypatch.setattr(
         _runtime,
         "npu_api",
         lambda: SimpleNamespace(
-            current_device=lambda: 0, Stream=lambda **kwargs: stream, current_stream=lambda device: stream
+            current_device=lambda: 0,
+            current_stream=lambda device: caller,
+            Stream=lambda **kwargs: SimpleNamespace(synchronize=lambda: None),
         ),
     )
 
@@ -76,11 +79,12 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
             peer[6] = 0
         elif case == "bf16-debug-mismatch":
             peer[-1] ^= 16  # Peer enabled debug_collectives.
-        elif case == "engine":
-            peer[7] = 1
         elif case == "urma-mismatch":
-            assert local[-1] & 64
             peer[-1] ^= 64
+        elif case == "w8a8-dual-qp-mismatch":
+            peer[-1] ^= 1 << 15
+        elif case == "engine":
+            peer[-1] = 1
         return [local, peer]
 
     if backend == "store":
@@ -107,19 +111,25 @@ def test_megamoe_bootstrap(monkeypatch, backend, case):
         "engine": "runtime engines",
         "bf16-debug-mismatch": "debug_collectives",
         "urma-mismatch": "runtime engines",
-        "mte-capacity": "capacity",
+        "w8a8-dual-qp-mismatch": "runtime engines",
     }
-    bf16 = case in ("bf16", "bf16-debug-mismatch")
+    bf16 = case.startswith("bf16")
+    w8a8 = case.startswith("w8a8")
+    qps = {
+        "bf16-urma-28": 28, "bf16-urma": 32, "w8a8-urma": 32, "w8a8-urma-36": 36, "w8a8-dual-qp-mismatch": 32,
+    }.get(case, 0)
     if case in errors:
         with pytest.raises((ValueError, RuntimeError), match=errors[case]):
-            _MegaRuntime(group, capacity, bf16=bf16, backend=session_backend)
+            _MegaRuntime(group, 2 << 20, bf16=bf16, w8a8_training=w8a8, udma_qps=qps)
         assert not created
     else:
-        runtime = _MegaRuntime(group, capacity, bf16=bf16, backend=session_backend)
+        capacity = (1 << 30) + (2 << 20) if w8a8 else 2 << 20
+        runtime = _MegaRuntime(group, capacity, bf16=bf16, w8a8_training=w8a8, udma_qps=qps)
         try:
             assert len(created) == 1
             assert created[0][:3] == (0, 2, capacity)
-            assert created[0][-1] is bf16
+            assert created[0][-3:] == (bf16 or w8a8, qps, w8a8 and bool(qps))
+            assert (runtime.stream is caller) == (bf16 or w8a8)
             if bf16:
                 with pytest.raises(RuntimeError, match="already owns"):
                     _MegaRuntime(group, 2 << 20, bf16=True)

@@ -1,4 +1,12 @@
-// Copyright (c) 2026, Lu Lu
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See third-party/cann.LICENSE for the full text of the License.
+ */
 // Modified by SimpleBright_Man 2026
 
 #ifndef MEGA_MOE_GMM1_ACTIVATION_H
@@ -8,12 +16,18 @@
 
 #include "kernel_operator.h"
 #include "../common/ascend_timer_v2_device.hpp"
+#include "../timer/ascend_timer_device.hpp"
 #include "kernel_tiling/kernel_tiling.h"
 #include "kernel_operator_list_tensor_intf.h"
 #include "lib/matmul_intf.h"
 #include "tensor_api/tensor.h"
 #include "../epilogue/block_epilogue_activation_mx_quant.hpp"
+#include "../epilogue/block_saved_gate_up_mxfp8.hpp"
 #include "../common/mega_moe_gmm_common.hpp"
+#include "../common/mega_moe_fix_carry.hpp"
+#include "../common/mega_moe_forward_burst.hpp"
+#include "../common/mega_moe_transport.hpp"
+#include "mega_moe_shared_bf16.hpp"
 
 namespace MegaMoeImpl {
 
@@ -34,6 +48,9 @@ __aicore__ inline void WaitForGmm1InputReady(const GMMAddrInfo& gmmAddrInfo, con
     uint64_t flagOffset = static_cast<uint64_t>(waveIdx) * INT_CACHELINE;
     __gm__ int32_t* flagValueAddr = gmmAddrInfo.dispatchToGmm1Flag + flagOffset;
     AscendTimerWaitScope wait(gmmAddrInfo.timer, AscendTimer::AIC_GMM1_WAIT);
+#ifdef DEEPEP_MEGAMOE_TIMER
+    MegaMoeTrainTimerWaitScope trainWait(gmmAddrInfo.trainingTimer, MegaMoeTrainTimer::AIC_GMM1_WAIT);
+#endif
     WaitUntilGmFlagEquals(flagValueAddr, static_cast<int32_t>(targetValue));
 }
 
@@ -70,13 +87,30 @@ __aicore__ inline void NotifyGmm1TileStatus(const GMMAddrInfo& gmmAddrInfo, uint
     AscendC::WriteGmByPassDCache(statusAddr, static_cast<int32_t>(expertIdx + 1));
 }
 
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+template <bool IsWaveFlagGrained>
+__aicore__ inline void NotifyGmm2InputReady(const GMMAddrInfo& info, uint32_t slot)
+{
+    auto* timer = info.trainingTimer;
+    MegaMoeTrainTimerFlagScope publication(timer, true, 0x81, 0,
+        timer != nullptr ? uint32_t(timer->PhysicalCoreId()) : 0, 1, true);
+    NotifyGmm2InputReady<IsWaveFlagGrained>(info.activationToGmm2Flag, slot);
+}
+#endif
+
 // 计算一个 Prefetch GMM1 tile 并直接写入 GM。
+struct EmptyMidTileCallback {
+    __aicore__ inline void operator()() const {}
+};
+
 template <typename BlockMmad, bool IsGmm1Interleaved, typename Config, typename TensorB, typename TensorScaleB,
-          typename TensorBias, typename ActualShape, typename TensorA, typename TensorScaleA, typename TensorC>
+          typename TensorBias, typename ActualShape, typename TensorA, typename TensorScaleA, typename TensorC,
+          typename MidTileCallback = EmptyMidTileCallback>
 __aicore__ inline void Gmm1AicMmadTileToGmGeneric(BlockMmad& blockMmad, const Config& config, TensorB& gmB,
                                                   TensorScaleB& gmScaleB, TensorBias& gmBias, TensorC& gmC,
                                                   const ActualShape& actualShape, uint32_t mLoc, uint32_t nLoc,
-                                                  uint32_t kLoc, TensorA& gmBlockA, TensorScaleA& gmBlockScaleA)
+                                                  uint32_t kLoc, TensorA& gmBlockA, TensorScaleA& gmBlockScaleA,
+                                                  MidTileCallback&& onAfterGate = {})
 {
     typename BlockMmad::BlockShape singleShape{Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape),
                                                Get<K_VALUE>(actualShape), 0};
@@ -89,6 +123,7 @@ __aicore__ inline void Gmm1AicMmadTileToGmGeneric(BlockMmad& blockMmad, const Co
         auto tensorBlockGm =
             gmC.Slice(Te::MakeCoord(mLoc, nLoc), Te::MakeShape(Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
         blockMmad(gmBlockA, gmBlockB, gmBlockScaleA, gmBlockScaleB, gmBias, tensorBlockGm, singleShape);
+        onAfterGate();
     } else {
         for (uint32_t weightBlock = 0; weightBlock < ACTIVATION_N_HALF; ++weightBlock) {
             uint32_t nOffset = nLoc + weightBlock * config.outputN;
@@ -99,6 +134,19 @@ __aicore__ inline void Gmm1AicMmadTileToGmGeneric(BlockMmad& blockMmad, const Co
             auto tensorBlockGm = gmC.Slice(Te::MakeCoord(mLoc, nOffset),
                                            Te::MakeShape(Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
             blockMmad(gmBlockA, gmBlockB, gmBlockScaleA, gmBlockScaleB, gmBias, tensorBlockGm, singleShape);
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+            if (weightBlock + 1U < ACTIVATION_N_HALF) {
+                uint32_t nextNOffset = nLoc + (weightBlock + 1U) * config.outputN;
+                auto nextB = gmB.Slice(Te::MakeCoord(kLoc, nextNOffset),
+                                       Te::MakeShape(Get<K_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
+                auto nextSB = gmScaleB.Slice(Te::MakeCoord(0, nextNOffset),
+                                             Te::MakeShape(config.scaleK, Get<N_VALUE>(actualShape)));
+                blockMmad.PrefetchTile(gmBlockA, gmBlockScaleA, nextB, nextSB, singleShape);
+            }
+#endif
+            if (weightBlock == 0U) {
+                onAfterGate();
+            }
         }
     }
 }
@@ -151,12 +199,69 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
     InitBlockMmad(*blockMmadContext, config);
     auto& blockMmad = blockMmadContext->blockMmad;
 
-    uint32_t lastWaveWaited = static_cast<uint32_t>(-1);
+    constexpr uint32_t noGroup = static_cast<uint32_t>(-1);
+    uint32_t lastWaveWaited = noGroup;
+    // A training input probe is valid only for this slice and its immediate consumer.
+    uint32_t prefetchedGroup = noGroup;
+    const bool replicaSlot = gmmAddrInfo.replica.IsReplicaSlot(gmmAddrInfo.replicaSlot);
+    auto* const prefixes = gmmAddrInfo.guestPrefixes;
+    uint32_t visibleStripes = replicaSlot ? (prefixes ? prefixes->Get(0U, gmmAddrInfo.replicaSlot) : 0U)
+                                          : UINT32_MAX;
+    const bool eagerPublish = gmmAddrInfo.eagerPublish && !replicaSlot;
+    uint32_t pendingLoops[2][4];
+    uint32_t pendingCount[2] = {0U, 0U};
+    uint32_t batchSlot = 0U;
+    bool hasPendingFix = false;
+    uint32_t pendingLoop = 0U;
+    uint32_t fixSlot = 0U;
+    auto retirePendingFix = [&]() __aicore__ {
+        if (!hasPendingFix) return;
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+        MegaMoeTrainTimerFlagScope fix(gmmAddrInfo.trainingTimer, true, 0x82, expertIdx, GetBlockIdx(), 1, true);
+#endif
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+        NotifyGmm1TileStatus(gmmAddrInfo, expertIdx, pendingLoop);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+        hasPendingFix = false;
+    };
+    auto retireBatchSlot = [&](uint32_t slot) __aicore__ {
+        if (pendingCount[slot] == 0U) return;
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+        MegaMoeTrainTimerFlagScope fix(gmmAddrInfo.trainingTimer, true, 0x82, expertIdx, GetBlockIdx(),
+                                        pendingCount[slot], true);
+#endif
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(slot ? EVENT_ID7 : EVENT_ID6);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+        for (uint32_t pi = 0U; pi < pendingCount[slot]; ++pi) {
+            NotifyGmm1TileStatus(gmmAddrInfo, expertIdx, pendingLoops[slot][pi]);
+        }
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+        pendingCount[slot] = 0U;
+    };
     for (uint32_t loopIdx = startLoopIdx; loopIdx < tileNum; loopIdx += config.blockNum) {
         auto blockCoord = workSet.scheduler.GetBlockCoord(loopIdx);
         auto actualShape = workSet.scheduler.GetBlockShape(blockCoord);
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
+        // Replica transfers are flat byte stripes. Raw [K,N] and [K/64,N,2]
+        // span all stripes for any N tile, so require the whole projection.
+        using WeightLayout = typename std::remove_reference_t<decltype(config)>::KernelConfig;
+        const uint32_t stripeEnd = WeightLayout::IS_SCALE_ROW_MAJOR ? config.outputN
+                                                                   : nLoc + Get<N_VALUE>(actualShape);
+        const uint32_t stripes = (stripeEnd + 255U) / 256U;
+        if (visibleStripes < stripes) {
+            // A guest can wait on a producer stalled behind the previous G1.
+            if (gmmAddrInfo.fixCarry) gmmAddrInfo.fixCarry->Retire();
+            if (eagerPublish) retirePendingFix();
+            else retireBatchSlot(batchSlot ^ 1U);
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+            MegaMoeTrainTimerFlagScope weight(gmmAddrInfo.trainingTimer, false, 0x88, expertIdx,
+                                               GetBlockIdx(), stripes);
+#endif
+            visibleStripes = gmmAddrInfo.replica.Wait(0, gmmAddrInfo.replicaSlot, stripes);
+            if (prefixes) prefixes->Observe(0U, gmmAddrInfo.replicaSlot, visibleStripes);
+        }
         uint32_t kLoc = Get<K_VALUE>(blockCoord);
         auto gmBlockA = workSet.gmA.Slice(Te::MakeCoord(mLoc, kLoc),
                                           Te::MakeShape(Get<M_VALUE>(actualShape), Get<K_VALUE>(actualShape)));
@@ -166,17 +271,131 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
          */
         auto gmBlockScaleA =
             workSet.gmScaleA.Slice(Te::MakeCoord(mLoc, 0), Te::MakeShape(Get<M_VALUE>(actualShape), config.scaleK));
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+        MegaMoeTrainTimerWaitTask waitTask(gmmAddrInfo.trainingTimer, mLoc, nLoc,
+            Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape), Get<K_VALUE>(actualShape),
+            mLoc / config.tileM);
+#endif
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+        if (loopIdx == startLoopIdx) {
+            auto b = workSet.gmB.Slice(Te::MakeCoord(kLoc, nLoc),
+                Te::MakeShape(Get<K_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
+            auto sb = workSet.gmScaleB.Slice(Te::MakeCoord(0, nLoc),
+                Te::MakeShape(config.scaleK, Get<N_VALUE>(actualShape)));
+            typename BlockMmad::BlockShape shape{Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape),
+                                                Get<K_VALUE>(actualShape), 0};
+            // Never poll behind an unretired FIX. The one speculative
+            // read can only advance A/SA loads for an already visible group.
+            bool ready = false;
+            if constexpr (!IsShared) {
+                if (gmmAddrInfo.fixCarry && gmmAddrInfo.dispatchToGmm1Flag) {
+                    const auto rows = ForwardBurst8::Rows(gmmAddrInfo.forwardPipeline, gmmAddrInfo.fixCarry->count,
+                                                          config.m, mLoc, config.tileM);
+                    ready = rows && AscendC::ReadGmByPassDCache(gmmAddrInfo.dispatchToGmm1Flag +
+                        uint64_t(mLoc / config.tileM) * INT_CACHELINE) == static_cast<int32_t>(rows);
+                    if (ready) prefetchedGroup = mLoc / config.tileM;
+                }
+            }
+            if (ready) blockMmad.PrefetchTile(gmBlockA, gmBlockScaleA, b, sb, shape);
+            else blockMmad.PrefetchWeight(b, sb, shape);
+        }
+#endif
+        // A missing guest stripe has already retired this carry before replica.Wait.
+        auto* carry = loopIdx == startLoopIdx ? gmmAddrInfo.fixCarry : nullptr;
+        const bool issueFirst = carry && carry->count && !eagerPublish && prefetchedGroup == mLoc / config.tileM && !carry->tag;
+        if (carry && !issueFirst) carry->Retire();
         uint32_t waveIdx = mLoc / config.tileM;
         if (waveIdx != lastWaveWaited) {
-            WaitForGmm1InputReady<IsShared>(gmmAddrInfo, config, mLoc);
+            if (eagerPublish) retirePendingFix();
+            else retireBatchSlot(batchSlot ^ 1U);
+            if (waveIdx != prefetchedGroup) {
+                WaitForGmm1InputReady<IsShared>(gmmAddrInfo, config, mLoc);
+            }
             lastWaveWaited = waveIdx;
         }
-        Gmm1AicMmadTileToGmGeneric<BlockMmad, IsGmm1Interleaved>(blockMmad, config, workSet.gmB, workSet.gmScaleB,
-                                                                 workSet.gmBias, workSet.gmC, actualShape, mLoc, nLoc,
-                                                                 kLoc, gmBlockA, gmBlockScaleA);
-        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
-        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
-        NotifyGmm1TileStatus(gmmAddrInfo, expertIdx, loopIdx);
+        if (eagerPublish) {
+            Gmm1AicMmadTileToGmGeneric<BlockMmad, IsGmm1Interleaved>(blockMmad, config, workSet.gmB, workSet.gmScaleB,
+                                                                     workSet.gmBias, workSet.gmC, actualShape, mLoc, nLoc,
+                                                                     kLoc, gmBlockA, gmBlockScaleA, retirePendingFix);
+        } else {
+            Gmm1AicMmadTileToGmGeneric<BlockMmad, IsGmm1Interleaved>(blockMmad, config, workSet.gmB, workSet.gmScaleB,
+                                                                     workSet.gmBias, workSet.gmC, actualShape, mLoc, nLoc,
+                                                                     kLoc, gmBlockA, gmBlockScaleA);
+        }
+        // Before reusing any FIX_S slot, probing the next tile or waiting on its stripe.
+        if (issueFirst) carry->Retire();
+        const uint32_t nextIdx = loopIdx + config.blockNum;
+        bool nextInputReady = false;
+        // A missing tile or an unpublished guest stripe must leave no cached hit.
+        prefetchedGroup = noGroup;
+        // Replica weights can still be in flight. Keep the current FIX
+        // publication ahead of the next iteration's weight readiness wait.
+        if (nextIdx < tileNum) {
+            const auto nextCoord = workSet.scheduler.GetBlockCoord(nextIdx);
+            const auto nextShape = workSet.scheduler.GetBlockShape(nextCoord);
+            const uint32_t required = (Get<N_VALUE>(nextCoord) + Get<N_VALUE>(nextShape) + 255) / 256;
+            if (visibleStripes >= required) {
+                const uint32_t nextMLoc = Get<M_VALUE>(nextCoord);
+                const uint32_t nextWave = nextMLoc / config.tileM;
+                const uint32_t nextTarget =
+                    (nextMLoc + config.tileM > config.m) ? (config.m - nextMLoc) : config.tileM;
+                nextInputReady = (nextWave == waveIdx) || IsShared ||
+                                 (gmmAddrInfo.dispatchToGmm1Flag != nullptr &&
+                                  AscendC::ReadGmByPassDCache(
+                                      gmmAddrInfo.dispatchToGmm1Flag +
+                                      static_cast<uint64_t>(nextWave) * INT_CACHELINE) ==
+                                      static_cast<int32_t>(nextTarget));
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+                if (!IsShared && nextInputReady) prefetchedGroup = nextWave;
+                const auto actual = nextShape;
+                auto b = workSet.gmB.Slice(Te::MakeCoord(Get<K_VALUE>(nextCoord), Get<N_VALUE>(nextCoord)),
+                    Te::MakeShape(Get<K_VALUE>(actual), Get<N_VALUE>(actual)));
+                auto sb = workSet.gmScaleB.Slice(Te::MakeCoord(0, Get<N_VALUE>(nextCoord)),
+                    Te::MakeShape(config.scaleK, Get<N_VALUE>(actual)));
+                typename BlockMmad::BlockShape shape{Get<M_VALUE>(actual), Get<N_VALUE>(actual), Get<K_VALUE>(actual), 0};
+                if (nextInputReady) {
+                    auto na = workSet.gmA.Slice(Te::MakeCoord(Get<M_VALUE>(nextCoord), Get<K_VALUE>(nextCoord)),
+                        Te::MakeShape(Get<M_VALUE>(actual), Get<K_VALUE>(actual)));
+                    auto nsa = workSet.gmScaleA.Slice(Te::MakeCoord(Get<M_VALUE>(nextCoord), 0),
+                        Te::MakeShape(Get<M_VALUE>(actual), config.scaleK));
+                    blockMmad.PrefetchTile(na, nsa, b, sb, shape);
+                } else {
+                    blockMmad.PrefetchWeight(b, sb, shape);
+                }
+#endif
+            }
+        }
+        if (eagerPublish) {
+            retirePendingFix();
+            fixSlot ^= 1U;
+            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
+            pendingLoop = loopIdx;
+            hasPendingFix = true;
+        } else {
+            pendingLoops[batchSlot][pendingCount[batchSlot]++] = loopIdx;
+            if (pendingCount[batchSlot] >= 2U || !nextInputReady) {
+                AscendC::SetFlag<AscendC::HardEvent::FIX_S>(batchSlot ? EVENT_ID7 : EVENT_ID6);
+                batchSlot ^= 1U;
+                retireBatchSlot(batchSlot);
+            }
+        }
+    }
+    if (eagerPublish) {
+        retirePendingFix();
+    } else {
+        const auto last = batchSlot ^ 1U;
+        if (gmmAddrInfo.fixCarry && pendingCount[last] && !pendingCount[batchSlot] &&
+            (!replicaSlot || (gmmAddrInfo.fixCarry->allowGuest && gmmAddrInfo.fixCarry->currentWave &&
+                               !gmmAddrInfo.eagerPublish))) {
+            gmmAddrInfo.fixCarry->Save(gmmAddrInfo.gmm1TileStatus, int32_t(expertIdx + 1), last,
+                                       pendingLoops[last], pendingCount[last]);
+            return;
+        }
+        retireBatchSlot(last);
+        if (pendingCount[batchSlot] > 0U) {
+            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(batchSlot ? EVENT_ID7 : EVENT_ID6);
+            retireBatchSlot(batchSlot);
+        }
     }
 }
 
@@ -220,8 +439,15 @@ __aicore__ inline void Gmm1AicMmadGeneric(WorkSet& workSet, const GMMAddrInfo& g
             if (vecSetSyncCom >= 2) {
                 WaitForVector(pingpongIdx);
             }
-        } else if (vecSetSyncCom != 0) {
-            WaitForVector();
+        } else {
+            if (gmmAddrInfo.gmm1UbTicket) {
+                // Announce the tile before FIX can write AIV0's input buffers.
+                WriteGmByPassDCache(gmmAddrInfo.gmm1UbTicket, ++*gmmAddrInfo.gmm1UbSequence);
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+                WaitForVector();
+            } else if (vecSetSyncCom != 0) {
+                WaitForVector();
+            }
         }
 
         Gmm1AicMmadTileToUbGeneric<BlockMmad, IsGmm1Interleaved>(
@@ -264,11 +490,14 @@ __aicore__ inline void Gmm1AicMmadA8W4(BlockMmad& blockMmad, WorkSet& workSet, c
 
         AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         if constexpr (TopkWeightsPrefetch) {
             NotifyGmm1TileStatus(gmmAddrInfo, expertIdx, loopIdx);
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         } else if (gmmAddrInfo.gmmToEpilogueFlag != nullptr) {
             // Shared GMM1 stores raw output; shared activation uses an independent readiness protocol.
             AscendC::WriteGmByPassDCache(gmmAddrInfo.gmmToEpilogueFlag, ++gmm1TileReadySequence);
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         }
     }
 }
@@ -316,7 +545,11 @@ __aicore__ inline void Gmm1Aiv0PrefetchInterleavedEpilogueTileGeneric(
             0};
         AscendC::SetCtrlSpr<60, 60>(0);
         activationQuantOp(epilogueShape, epilogueOffset, 0U);
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+        NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo, subMLoc / L1_TILE_M_256);
+#else
         NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo.activationToGmm2Flag, subMLoc / L1_TILE_M_256);
+#endif
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(0);
     }
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0);
@@ -346,7 +579,79 @@ __aicore__ inline void Gmm1Aiv0InterleavedEpilogueTileGeneric(const Config& conf
         0};
     AscendC::SetCtrlSpr<60, 60>(0);
     activationQuantOp(epilogueShape, epilogueOffset, pingpongIdx);
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+    NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo, mLoc / L1_TILE_M_256);
+#else
     NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo.activationToGmm2Flag, mLoc / L1_TILE_M_256);
+#endif
+}
+
+// The activation consumes Wave order. Save contiguous canonical runs from the
+// same UB tile so backward can use the framework's dispatch order.
+__aicore__ inline bool SaveCanonicalGateUp(const GMMAddrInfo& addr, LocalTensor<int32_t> metadata, uint32_t rows,
+                                           uint32_t columns, uint32_t nLoc, uint32_t ffn)
+{
+    LocalTensor<bfloat16_t> gate{TPosition::VECCALC, 0, 128 * 256};
+    LocalTensor<bfloat16_t> up{TPosition::VECCALC, 128 * 256 * sizeof(bfloat16_t), 128 * 256};
+    const uint64_t plane = addr.savedPlaneRows * ffn;
+    if (addr.saveGateUpBf16) {
+        GlobalTensor<bfloat16_t> savedGate, savedUp;
+        auto* base = reinterpret_cast<__gm__ bfloat16_t*>(addr.savedGateUp);
+        savedGate.SetGlobalBuffer(base);
+        savedUp.SetGlobalBuffer(base + plane);
+        savedGate.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        savedUp.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        // The UB tile keeps a 256-element pitch even for a 128-column tail.
+        // UB gaps use 32-byte blocks, GM gaps use bytes.
+        constexpr uint32_t elemBytes = sizeof(bfloat16_t);
+        const uint32_t srcGap = (L1_TILE_N - columns) * elemBytes / AscendC::ONE_BLK_SIZE;
+        SyncFuncStatic<HardEvent::MTE2_MTE3, SYNC_EVENT_ID5>();
+        for (uint32_t first = 0; first < rows;) {
+            const uint32_t saved = metadata.GetValue(first * INT32_PER_256B + SAVED_ROW_INDEX);
+            const uint32_t run = metadata.GetValue(first * INT32_PER_256B + SAVED_RUN_LENGTH_INDEX);
+            const uint16_t take = run < rows - first ? run : rows - first;
+            const uint64_t dst = uint64_t(saved) * ffn + nLoc;
+            const DataCopyExtParams copy{take, columns * elemBytes, srcGap, (ffn - columns) * elemBytes, 0};
+            DataCopyPad(savedGate[dst], gate[first * L1_TILE_N], copy);
+            DataCopyPad(savedUp[dst], up[first * L1_TILE_N], copy);
+            first += take;
+        }
+        // The epilogue can read both projections while MTE3 saves them.
+        // Its quantizer must wait for this event before reusing Up.
+        AscendC::SetFlag<HardEvent::MTE3_V>(SYNC_EVENT_ID5);
+        return true;
+    }
+    // Gate and Up use the first 128 KiB; preserve the next 32 KiB of route metadata for SwiGLU.
+    using Encoder = MegaMoeBF16Impl::SavedGateUpMxFp8<128, 256, 64, 160 * 1024, SYNC_EVENT_ID5>;
+    static_assert(Encoder::Layout::totalBytesWithClipMasks <= 248 * 1024);
+    Encoder encoder;
+    GM_ADDR g = addr.savedGateUp;
+    GM_ADDR u = g + plane;
+    GM_ADDR gs = u + plane;
+    GM_ADDR us = gs + plane / 32;
+    GM_ADDR masks = us + plane / 32;
+    const bool clip = addr.savedClampLimit >= 0;
+    constexpr uint32_t required = MegaMoeTransport::kFlexDirectRows | MegaMoeTransport::kFlexSaveBatch;
+    if ((addr.forwardPipeline & required) == required && columns == 256U && rows <= 128U) {
+        encoder.SaveBatched<INT32_PER_256B, SAVED_ROW_INDEX, SAVED_RUN_LENGTH_INDEX>(
+            gate, up, metadata, g, u, gs, us, clip ? masks : nullptr, clip ? masks + plane / 8 : nullptr,
+            clip ? masks + plane / 4 : nullptr, addr.savedClampLimit, rows, ffn, nLoc);
+        return false;  // SaveBatched has already drained its MTE3 stores.
+    }
+    for (uint32_t first = 0; first < rows;) {
+        const uint32_t saved = metadata.GetValue(first * INT32_PER_256B + SAVED_ROW_INDEX);
+        // Dispatch knows the length of each contiguous canonical run. Clamp
+        // it to this UB tile; a partial N tile is stored one padded row at a time.
+        const uint32_t run =
+            columns == L1_TILE_N ? metadata.GetValue(first * INT32_PER_256B + SAVED_RUN_LENGTH_INDEX) : 1U;
+        const uint32_t end = first + (run < rows - first ? run : rows - first);
+        encoder.Save(gate[first * L1_TILE_N], up[first * L1_TILE_N], g, u, gs, us, clip ? masks : nullptr,
+                     clip ? masks + plane / 8 : nullptr, clip ? masks + plane / 4 : nullptr, addr.savedClampLimit,
+                     end - first, columns, ffn, uint64_t(saved) * ffn + nLoc);
+        SyncFuncStatic<HardEvent::MTE3_V, SYNC_EVENT_ID5>();
+        first = end;
+    }
+    return false;
 }
 
 // Prefetch 非交错路径从 GM 取回两路 GMM1 输出，再执行 SwiGLU/量化。
@@ -356,7 +661,8 @@ __aicore__ inline void Gmm1Aiv0PrefetchEpilogueTileGeneric(const Config& config,
                                                            TensorMetaInfo& metaInfoGm,
                                                            ActivationQuantOp& activationQuantOp,
                                                            const GMMAddrInfo& gmmAddrInfo, uint32_t expertBeforeCnt,
-                                                           const ActualShape& actualShape, uint32_t mLoc, uint32_t nLoc)
+                                                           const ActualShape& actualShape, uint32_t mLoc, uint32_t nLoc,
+                                                           uint32_t expertIdx)
 {
     uint32_t mLen = Get<M_VALUE>(actualShape);
     if (mLen == 0U) {
@@ -394,6 +700,21 @@ __aicore__ inline void Gmm1Aiv0PrefetchEpilogueTileGeneric(const Config& config,
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
 
+        bool needsScalarInput = gmmAddrInfo.savedGateUp != nullptr;
+#ifdef DEEPEP_MEGAMOE_TIMER
+        needsScalarInput |= gmmAddrInfo.trainingTimer != nullptr;
+#endif
+        // W8A8 owns its event IDs explicitly. Saving and timing share the
+        // same completion fence for Gate/Up and the canonical row metadata.
+        if (needsScalarInput) SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID5>();
+#ifdef DEEPEP_MEGAMOE_TIMER
+        MegaMoeTrainTimerPassiveScope activation(gmmAddrInfo.trainingTimer, MegaMoeTrainTimer::AIV_SWIGLU, expertIdx,
+                                                 gmmAddrInfo.trainingRowInExpert + subMLoc, subM, nLoc, subTileM);
+#endif
+        const bool rawSavePending =
+            gmmAddrInfo.savedGateUp != nullptr &&
+            SaveCanonicalGateUp(gmmAddrInfo, topkWeightTensor.template ReinterpretCast<int32_t>(), subM,
+                                Get<N_VALUE>(actualShape), nLoc, config.outputN);
         Std::tuple<int64_t, int64_t, int64_t, int64_t> epilogueShape{subM, Get<N_VALUE>(actualShape), 0, 0};
         Std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t> epilogueOffset{
             subMLoc * config.outputN + nLoc,
@@ -404,8 +725,12 @@ __aicore__ inline void Gmm1Aiv0PrefetchEpilogueTileGeneric(const Config& config,
             static_cast<int64_t>(metaInfoRow),
             0};
         AscendC::SetCtrlSpr<60, 60>(0);
-        activationQuantOp(epilogueShape, epilogueOffset);
+        activationQuantOp(epilogueShape, epilogueOffset, 0, rawSavePending);
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+        NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo, subMLoc / L1_TILE_M_256);
+#else
         NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo.activationToGmm2Flag, subMLoc / L1_TILE_M_256);
+#endif
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(0);
     }
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0);
@@ -432,7 +757,11 @@ __aicore__ inline void Gmm1Aiv0EpilogueTileGeneric(const Config& config, Activat
         0};
     AscendC::SetCtrlSpr<60, 60>(0);
     activationQuantOp(epilogueShape, epilogueOffset);
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+    NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo, mLoc / L1_TILE_M_256);
+#else
     NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo.activationToGmm2Flag, mLoc / L1_TILE_M_256);
+#endif
 }
 
 // Prefetch 路径的 AIV1 从 GM 取回 A8W4 GMM1 子 tile，执行 SwiGLU/量化并发布完成状态。
@@ -490,7 +819,11 @@ __aicore__ inline void Gmm1Aiv1PrefetchEpilogueTileA8W4(ActivationQuantOp& activ
             0};
         AscendC::SetCtrlSpr<60, 60>(0);
         activationQuantOp(epilogueShape, epilogueOffset);
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+        NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo, subMLoc / L1_TILE_M_256);
+#else
         NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo.activationToGmm2Flag, subMLoc / L1_TILE_M_256);
+#endif
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(0);
     }
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0);
@@ -538,7 +871,11 @@ __aicore__ inline void Gmm1Aiv1EpilogueTileA8W4(ActivationQuantOp& activationQua
         0};
     AscendC::SetCtrlSpr<60, 60>(0);
     activationQuantOp(epilogueShape, epilogueOffset);
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+    NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo, mLoc / L1_TILE_M_256);
+#else
     NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo.activationToGmm2Flag, mLoc / L1_TILE_M_256);
+#endif
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
     AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
 }
@@ -563,7 +900,23 @@ __aicore__ inline void WaitGmm1TileStatus(const GMMAddrInfo& gmmAddrInfo, uint32
 {
     __gm__ int32_t* statusAddr = gmmAddrInfo.gmm1TileStatus + static_cast<uint64_t>(loopIdx) * INT_CACHELINE;
     int32_t roundTag = static_cast<int32_t>(expertIdx + 1);
+    if (auto* shared = gmmAddrInfo.sharedActivation) {
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+        // Only a matching tile tag completes the wait. Exhausting shared work
+        // still requires the blocking poll below.
+        for (;;) {
+            if (ReadGmByPassDCache(statusAddr) == roundTag) return;
+            if (!shared->RunTile()) break;
+        }
+#else
+        while (ReadGmByPassDCache(statusAddr) != roundTag && shared->RunTile()) {
+        }
+#endif
+    }
     AscendTimerWaitScope wait(gmmAddrInfo.timer, AscendTimer::AIV_SWIGLU_WAIT);
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+    MegaMoeTrainTimerFlagScope tile(gmmAddrInfo.trainingTimer, false, 0x8a, expertIdx, GetBlockIdx(), loopIdx);
+#endif
     WaitUntilGmFlagEquals(statusAddr, roundTag);
 }
 
@@ -589,7 +942,7 @@ __aicore__ inline void Gmm1Aiv0PrefetchEpilogueGeneric(WorkSet& workSet, const P
         } else {
             Gmm1Aiv0PrefetchEpilogueTileGeneric<MakeLayoutC, ElementC, IsWaveFlagGrained>(
                 config, workSet.gmC, workSet.metaInfoGm, activationQuantOp, gmmAddrInfo, expertBeforeCnt, actualShape,
-                mLoc, nLoc);
+                mLoc, nLoc, expertIdx);
         }
     }
 }
@@ -612,10 +965,18 @@ __aicore__ inline void Gmm1Aiv0EpilogueGeneric(WorkSet& workSet, const GMMAddrIn
             NotifyCube(pingpongIdx);
             pingpongIdx = 1U - pingpongIdx;
         } else {
+            if (gmmAddrInfo.gmm1UbTicket) {
+                const int32_t seq = ++*gmmAddrInfo.gmm1UbSequence;
+                auto* shared = gmmAddrInfo.sharedActivation;
+                while (ReadGmByPassDCache(gmmAddrInfo.gmm1UbTicket) < static_cast<int32_t>(seq) && shared->RunTile()) {
+                }
+                // After granting FIX the buffers, only the routed epilogue may use them.
+                NotifyCube();
+            }
             WaitForCube();
             Gmm1Aiv0EpilogueTileGeneric<IsWaveFlagGrained>(config, activationQuantOp, gmmAddrInfo, actualShape, mLoc,
                                                            nLoc);
-            NotifyCube();
+            if (!gmmAddrInfo.gmm1UbTicket) NotifyCube();
         }
     }
 }
@@ -841,7 +1202,8 @@ __aicore__ inline void Gmm1ExecA8W4(Scheduler& scheduler, const Params& params, 
 template <typename ElementA, typename EpilogueElementA, typename ElementB, typename ElementC, typename ElementMxScaleA,
           typename ElementMxScaleB, bool IsWeightNZ = false, uint32_t Gmm1TileM = L1_TILE_M_256,
           uint32_t EpilogueTileM = Gmm1TileM, bool TopkWeightsPrefetch = false, bool IsShared = false,
-          bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false>
+          bool IsGmm1Interleaved = false, bool IsWaveFlagGrained = false, bool IsWeightRowMajor = false,
+          bool IsScaleRowMajor = false>
 __aicore__ inline void RunGmm1Generic(
     BlockEpilogueActivationMxQuant<EpilogueElementA, ElementC, EpilogueTileM, L1_TILE_N, TopkWeightsPrefetch,
                                    IsGmm1Interleaved>& epilogueOp,
@@ -852,8 +1214,12 @@ __aicore__ inline void RunGmm1Generic(
 {
     using GmmConfig =
         GmmKernel::Config<false, COMBINE_NO_QUANT, ElementA, ElementB, ElementC, ElementMxScaleA, ElementMxScaleB,
-                          IsWeightNZ, TopkWeightsPrefetch, IsShared, false, IsGmm1Interleaved, IsWaveFlagGrained>;
+                          IsWeightNZ, TopkWeightsPrefetch, IsShared, false, IsGmm1Interleaved, IsWaveFlagGrained, false,
+                          IsWeightRowMajor, IsScaleRowMajor>;
     auto config = GmmConfig::BuildGmm1ProblemConfig(problemShape, blockJob, Gmm1TileM);
+    if constexpr (TopkWeightsPrefetch && !IsShared) {
+        config.aRowPitch = params.workspaceInfo.dispatchRowPitch;
+    }
 
     GmmKernel::BlockScheduler scheduler({config.m, config.schedulerN, config.k},
                                         GmmKernel::BlockScheduler::Params{Te::MakeCoord(
@@ -1036,6 +1402,13 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
             workspace.gmm1MmadResPtr + globalTokenStartIndex * gmmAddrInfo.gmm1OutRowStride * sizeof(bfloat16_t);
     }
     if constexpr (TopkWeightsPrefetch) {
+        gmmAddrInfo.savedGateUp = workspace.savedGateUpPtr;
+#ifdef DEEPEP_MEGAMOE_TIMER
+        gmmAddrInfo.trainingRowInExpert = rowOffsetInExpert;
+#endif
+        gmmAddrInfo.savedPlaneRows = workspace.savedPlaneRows;
+        gmmAddrInfo.savedClampLimit = workspace.savedClampLimit;
+        gmmAddrInfo.saveGateUpBf16 = workspace.saveGateUpBf16;
         gmmAddrInfo.gmm1TileStatus = reinterpret_cast<__gm__ int32_t*>(workspace.gmm1TileStatusPtr) +
                                      (static_cast<uint64_t>(state.expertIdx) * syncLayout.gmm1TileStatusCountPerExpert +
                                       static_cast<uint64_t>(expertMGroupOffset) * gmm1TilesPerMGroup) *
@@ -1045,15 +1418,23 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
     gmmAddrInfo.activationToGmm2Flag = reinterpret_cast<__gm__ int32_t*>(workspace.flagActivationToGmm2Ptr) +
                                        expertOffset * syncLayout.activationFlagSlotCountPerExpert +
                                        static_cast<uint64_t>(expertMGroupOffset) * INT_CACHELINE;
-    gmmAddrInfo.aGlobal =
-        workspace.dispatchRevDataPtr + globalTokenStartIndex * k / ActivationElementsPerByte * sizeof(ActivationType);
-    gmmAddrInfo.aScaleGlobal = workspace.dispatchRevScalePtr + globalTokenStartIndex * scaleK * sizeof(QuantScaleType);
+    if (workspace.dispatchRowPitch) {
+        const int64_t offset = globalTokenStartIndex * workspace.dispatchRowPitch;
+        gmmAddrInfo.aGlobal = workspace.dispatchRevDataPtr + offset;
+        gmmAddrInfo.aScaleGlobal = workspace.dispatchRevScalePtr + offset;
+    } else {
+        gmmAddrInfo.aGlobal = workspace.dispatchRevDataPtr +
+                              globalTokenStartIndex * k / ActivationElementsPerByte * sizeof(ActivationType);
+        gmmAddrInfo.aScaleGlobal =
+            workspace.dispatchRevScalePtr + globalTokenStartIndex * scaleK * sizeof(QuantScaleType);
+    }
+    const auto weightSlot = gmmAddrInfo.replica.WeightSlot(state.expertIdx);
     gmmAddrInfo.bGlobal =
-        GetExpertWeightAddr<ActivationType>(weights.weight1, gmmConfig.isPerExpertWeightTensor, state.expertIdx,
-                                            static_cast<uint64_t>(state.expertIdx) * n * k / weightElementsPerByte);
+        GetExpertWeightAddr<ActivationType>(weights.weight1, gmmConfig.isPerExpertWeightTensor, weightSlot,
+                                            static_cast<uint64_t>(weightSlot) * n * k / weightElementsPerByte);
     gmmAddrInfo.bScaleGlobal =
-        GetExpertWeightAddr<QuantScaleType>(weights.weightScales1, gmmConfig.isPerExpertWeightTensor, state.expertIdx,
-                                            static_cast<uint64_t>(state.expertIdx) * n * scaleK);
+        GetExpertWeightAddr<QuantScaleType>(weights.weightScales1, gmmConfig.isPerExpertWeightTensor, weightSlot,
+                                            static_cast<uint64_t>(weightSlot) * n * scaleK);
     if constexpr (g_coreType == AIV) {
         bool runsActivation = true;
         if constexpr (EnableA8W4) {
@@ -1096,6 +1477,28 @@ __aicore__ inline void RunGmm1GenericByWeightFormat(const GmmExecutionConfig& gm
                                                     void* persistentBlockMmadContext = nullptr,
                                                     bool allowWeightL2Bypass = false)
 {
+    if constexpr (!IsShared && g_coreType == AIC) {
+        if (gmmConfig.rowMajorWeight) {
+            const auto run = [&](auto scaleRowMajor) __aicore__ {
+                RunGmm1Generic<QuantOutType, ActivationOutType, QuantOutType, bfloat16_t, QuantScaleType,
+                               QuantScaleType, false, Gmm1TileM, EpilogueTileM, TopkWeightsPrefetch, false,
+                               IsGmm1Interleaved, IsWaveFlagGrained, true, decltype(scaleRowMajor)::value>(
+                    epilogueOp, gmmParams, problemShape, gmmAddrInfo, runtimeState.startBlockIdx,
+                    runtimeState.vecSetSyncCom, gmmConfig.blockJob, globalTokenStartIndex, expertIdx,
+                    runtimeState.pingpongIdx, persistentBlockMmadContext, allowWeightL2Bypass);
+            };
+            if (gmmConfig.rowMajorWeightScale) {
+                run(std::true_type{});
+            }
+#if !defined(DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS)
+            else {
+                run(std::false_type{});
+            }
+#endif
+            return;
+        }
+    }
+#if !defined(DEEPEP_MEGAMOE_W8A8_CANONICAL_WEIGHTS)
     if (gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W8_NZ ||
         gmmConfig.groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ) {
         RunGmm1Generic<QuantOutType, ActivationOutType, QuantOutType, bfloat16_t, QuantScaleType, QuantScaleType, true,
@@ -1103,7 +1506,9 @@ __aicore__ inline void RunGmm1GenericByWeightFormat(const GmmExecutionConfig& gm
             epilogueOp, gmmParams, problemShape, gmmAddrInfo, runtimeState.startBlockIdx, runtimeState.vecSetSyncCom,
             gmmConfig.blockJob, globalTokenStartIndex, expertIdx, runtimeState.pingpongIdx, persistentBlockMmadContext,
             allowWeightL2Bypass);
-    } else {
+    } else
+#endif
+    {
         RunGmm1Generic<QuantOutType, ActivationOutType, QuantOutType, bfloat16_t, QuantScaleType, QuantScaleType, false,
                        Gmm1TileM, EpilogueTileM, TopkWeightsPrefetch, IsShared, IsGmm1Interleaved, IsWaveFlagGrained>(
             epilogueOp, gmmParams, problemShape, gmmAddrInfo, runtimeState.startBlockIdx, runtimeState.vecSetSyncCom,
@@ -1138,10 +1543,10 @@ __aicore__ inline void UpdateSharedExpertGmm1GlobalBuffer(const MoeStageCommonCo
         gmmAddrInfo.gmm1OutRowStride = n;
         gmmAddrInfo.gmm1OutGlobal = workspace.sharedExpertGmm1OutPtr + expertIdx * m * n * sizeof(bfloat16_t);
     }
-    gmmAddrInfo.bGlobal = GetExpertWeightAddr<WeightType>(weights.weight1, gmmConfig.isSharedPerExpertWeightTensor,
+    gmmAddrInfo.bGlobal = GetExpertWeightAddr<WeightType>(weights.weight1, gmmConfig.isPerExpertWeightTensor,
                                                           sharedExpertIdx, expertIdx * n * k / weightElemsPerByte);
     gmmAddrInfo.bScaleGlobal = GetExpertWeightAddr<QuantScaleType>(
-        weights.weightScales1, gmmConfig.isSharedPerExpertWeightTensor, sharedExpertIdx, expertIdx * n * scaleK);
+        weights.weightScales1, gmmConfig.isPerExpertWeightTensor, sharedExpertIdx, expertIdx * n * scaleK);
     gmmAddrInfo.activationToGmm2Flag = nullptr;
     gmmAddrInfo.metaInfoGlobal = nullptr;
     gmmAddrInfo.dispatchToGmm1Flag = nullptr;

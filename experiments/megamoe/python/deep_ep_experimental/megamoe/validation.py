@@ -3,8 +3,23 @@
 
 """Explicit host-side preflight, never a hidden scan in the kernel hot path."""
 
+from ctypes import c_float
 import math
+import numbers
+
 from deep_ep._store import StoreGroup
+
+
+def training_clamp(value):
+    """Use one FP32 limit in forward, callbacks, saved-state sizing and backward."""
+    if value is None:
+        return 0.0
+    if isinstance(value, bool) or not isinstance(value, numbers.Real) or not 0 <= value <= 3.4028234663852886e38:
+        raise ValueError("activation_clamp must be None or a finite nonnegative FP32 value")
+    limit = c_float(value).value
+    if value and not limit:
+        raise ValueError("positive activation_clamp underflows FP32")
+    return limit
 
 
 def check_routing(indices, weights, num_experts, num_topk, *, allow_invalid=False):
@@ -42,3 +57,73 @@ def collective_check(group, stage, error, signature=None):
             f"MegaMoE {stage}: ranks disagree: "
             + "; ".join(f"rank={rank}: {value[1]}" for rank, value in enumerate(peers))
         )
+
+
+def resolve_weight_grad_dtype(weight_grad_dtype, weight_grad_out):
+    import torch
+
+    if weight_grad_dtype is None:
+        bf16_destination = (
+            isinstance(weight_grad_out, (tuple, list))
+            and bool(weight_grad_out)
+            and isinstance(weight_grad_out[0], torch.Tensor)
+            and weight_grad_out[0].dtype == torch.bfloat16
+        )
+        weight_grad_dtype = torch.bfloat16 if bf16_destination else torch.float32
+    if weight_grad_dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError("weight_grad_dtype must be torch.float32 or torch.bfloat16")
+    return weight_grad_dtype
+
+
+def validate_flexbal_outputs(inputs, y, stats, *, collect_ranges):
+    """Check storage identity for y/stats and optionally retain spans for this call's dW check."""
+    ranges = []
+
+    def base(value):
+        storage = value.untyped_storage()
+        start = storage.data_ptr()
+        if collect_ranges:
+            ranges.append((start, start + storage.nbytes()))
+        return start
+
+    sources = {base(t) for t in inputs}
+    output = base(y)
+    if y.requires_grad or output in sources:
+        raise ValueError("y must be separate storage without an existing autograd history")
+    if stats is not None:
+        addr = base(stats)
+        if addr == output or addr in sources:
+            raise ValueError("Cumulative stats must not alias inputs or output")
+    return ranges
+
+
+def validate_weight_grad_out(destinations, dtype, weights, inputs, allow_shared, *, input_ranges=()):
+    import torch
+
+    if destinations is None:
+        return ()
+    if not isinstance(destinations, (tuple, list)) or (
+        len(destinations) != 2 and not (allow_shared and len(destinations) == 4)
+    ):
+        raise ValueError("weight_grad_out must contain the routed dW pair, optionally followed by the fused shared dW pair")
+    ranges = list(input_ranges)
+    for value in inputs:
+        storage = value.untyped_storage()
+        start = storage.data_ptr()
+        ranges.append((start, start + storage.nbytes()))
+    for grad, weight in zip(destinations, weights):
+        if (
+            not isinstance(grad, torch.Tensor)
+            or grad.shape != weight.shape
+            or grad.device != weight.device
+            or grad.dtype != dtype
+            or not grad.is_contiguous()
+            or grad.requires_grad
+        ):
+            raise ValueError("Each weight_grad_out tensor must match the weight shape, device and requested dW dtype")
+        start = grad.data_ptr()
+        end = start + grad.numel() * grad.element_size()
+        if any(start < other_end and other_start < end for other_start, other_end in ranges):
+            raise ValueError("weight_grad_out tensors must not overlap inputs, y or each other")
+        ranges.append((start, end))
+    return tuple(destinations)

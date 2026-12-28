@@ -123,8 +123,7 @@ struct ForwardWorkspaceInfo {
             tilingData->m, tilingData->k, tilingData->topK, tilingData->epWorldSize, tilingData->expertPerRank,
             tilingData->maxOutputSize, tilingData->n, tilingData->savedGateUpMode == MegaMoeBF16Impl::kSaveMxFp8,
             tilingData->savedGateUpMode != MegaMoeBF16Impl::kSaveNone,
-            tilingData->actMode == MegaMoeImpl::MegaMoeActMode::SWIGLU &&
-                MegaMoeBF16Impl::SaveGateUpClipMasks(tilingData->activationBeta1, tilingData->savedGateUpMode),
+            MegaMoeBF16Impl::SaveGateUpClipMasks(tilingData->swigluLimit, tilingData->savedGateUpMode),
             embeddedDispatchOutput, MegaMoeBF16Impl::TopkWeightBytes(tilingData->topkWeightType));
         ptrA = embeddedDispatchOutput ? savedStateBase + savedLayout.ptrAOffset : nullptr;
         ptrcumsumMM = savedStateBase + savedLayout.cumsumOffset;
@@ -218,6 +217,7 @@ struct BackwardWorkspaceInfo {
     GM_ADDR ptrDpProducts;
     GM_ADDR ptrWideDp;
     GM_ADDR ptrDX;
+    uint32_t dxBandRows;
     GM_ADDR ptrBwFlagDOReleased;
     GM_ADDR ptrBwFlagDZReady;
     GM_ADDR ptrBwFlagDXReady;
@@ -247,7 +247,8 @@ struct BackwardWorkspaceInfo {
         ptrBwFlagDXReady = base + layout.dxReadyOffset;
         ptrRecomputeGate = layout.recompute ? base + layout.recomputeGateOffset : nullptr;
         ptrRecomputeUp = layout.recompute ? base + layout.recomputeUpOffset : nullptr;
-        ptrDX = layout.gmDataGrad ? ptrDO : nullptr;
+        dxBandRows = layout.dxBandRows;
+        ptrDX = layout.gmDataGrad ? ptrDO : (layout.dxScratchOffset ? base + layout.dxScratchOffset : nullptr);
         ptrBwFlagDOReleased = layout.gmDataGrad ? base + layout.doReleasedOffset : nullptr;
         ptrStagedReady = layout.stagedReadyOffset ? base + layout.stagedReadyOffset : nullptr;
         workspaceSize = layout.totalBytes;
