@@ -374,6 +374,17 @@ class SymmBuffer:
                             raise ValueError("Cannot attach a URMA-only SymmBuffer to an MTE base SymmBuffer")
                         session_backend = "mte"
                         urma_capable = False
+                    elif base._urma_capable and urma_capable:
+                        # Two URMA views sharing the same symmetric URMA heap offset
+                        # deadlock on device because their URMA plan metadata collides.
+                        if mte_capable:
+                            session_backend = "mte"
+                            urma_capable = False
+                        else:
+                            raise ValueError(
+                                "Cannot attach a URMA-only SymmBuffer to a URMA base SymmBuffer "
+                                "sharing the same URMA window"
+                            )
                     if base.uses_ll:
                         raise ValueError("Non-LL SymmBuffer cannot attach to an LL-only base SymmBuffer")
         except (TypeError, ValueError, ImportError, RuntimeError) as failure:
@@ -632,6 +643,8 @@ class SymmBuffer:
                         self._shared_workspace = base_ws
                     else:
                         self._shared_workspace = torch.empty((ws_bytes,), dtype=torch.uint8, device=self._device)
+                        if base is not None:
+                            base._shared_workspace = self._shared_workspace
         except Exception as failure:
             error = str(failure)
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
@@ -977,9 +990,15 @@ class SymmBuffer:
             ext = _extension()
             # Size Wave lazily on the first LL fallback. Its receive buffers
             # can exceed even the maximum LL scratch, regardless of local BS.
-            workspace_hint = self._fallback_workspace if fallback else self._shared_workspace
+            shared_ws = self._shared_workspace
+            if self._shared_base is not None:
+                base_ws = self._shared_base._shared_workspace
+                if base_ws is not None and (shared_ws is None or base_ws.numel() > shared_ws.numel()):
+                    shared_ws = base_ws
+                    self._shared_workspace = base_ws
+            workspace_hint = self._fallback_workspace if fallback else shared_ws
             if fallback and workspace_hint is None:
-                workspace_hint = self._shared_workspace
+                workspace_hint = shared_ws
             if (
                 (self._urma_capable or (fallback and self._fallback_workspace is None))
                 and call_backend == "mte"
@@ -1076,6 +1095,11 @@ class SymmBuffer:
                 and (self._shared_workspace is None or plan_ws.numel() > self._shared_workspace.numel())
             ):
                 self._shared_workspace = plan_ws
+                if self._shared_base is not None and (
+                    self._shared_base._shared_workspace is None
+                    or plan_ws.numel() > self._shared_base._shared_workspace.numel()
+                ):
+                    self._shared_base._shared_workspace = plan_ws
             if call_backend == "mte" and not fallback and self._mte_context is None and hasattr(plan, "context_tensor"):
                 self._mte_context = plan.context_tensor
             self._cache_plan(plan_key, plan)
@@ -1196,6 +1220,8 @@ class SymmBuffer:
             if retained_ws is not None:
                 if self._shared_workspace is retained_ws:
                     self._shared_workspace = None
+                if self._shared_base is not None and self._shared_base._shared_workspace is retained_ws:
+                    self._shared_base._shared_workspace = None
                 if self._fallback_workspace is retained_ws:
                     self._fallback_workspace = None
                 for k in [

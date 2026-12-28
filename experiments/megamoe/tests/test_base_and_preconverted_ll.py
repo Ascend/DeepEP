@@ -400,9 +400,52 @@ def test_base_prefill_reuses_offset_zero_and_supports_urma_target_with_mte_draft
     assert draft._runtime is target._runtime
     assert draft._ll_heap_offset == 0
     assert not draft._ll_view
+    assert draft._shared_workspace is not None
+    # Child MTE workspace must be written back to URMA base so Target reuses it lazily.
+    assert target._shared_workspace is draft._shared_workspace
     assert len([e for e in env.events if e[0] == "runtime_init"]) == 1
     draft.destroy()
     assert not target._runtime.closed
+    assert target._shared_workspace is not None
+    target.destroy()
+
+
+def test_base_downgrades_dual_urma_child_to_mte_instead_of_colliding(env, monkeypatch):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "urma")
+    group = env.Group(size=8, rank=0)
+    target = api.SymmBuffer(
+        group,
+        384,
+        8192,
+        6,
+        5120,
+        2304,
+        num_shared_experts=1,
+        mma_type="fp8xfp4",
+        ranks_per_node=8,
+        variable_token_counts=True,
+    )
+    assert target._session_backend == "urma"
+    assert target._urma_capable
+
+    draft = api.SymmBuffer(
+        group,
+        128,
+        8192,
+        3,
+        5120,
+        2304,
+        num_shared_experts=1,
+        mma_type="fp8xfp4",
+        ranks_per_node=8,
+        variable_token_counts=True,
+        base=target,
+    )
+    assert draft._session_backend == "mte"
+    assert not draft._urma_capable
+    assert draft._shared_workspace is not None
+    assert target._shared_workspace is draft._shared_workspace
+    draft.destroy()
     target.destroy()
 
 
