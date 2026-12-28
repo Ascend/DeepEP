@@ -130,7 +130,7 @@ def _report_failure(path, previous):
 def install(destination):
     if platform.machine() != "x86_64":
         raise RuntimeError("The A5 nightly job requires x86_64")
-    if os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("GITHUB_EVENT_NAME") not in ("schedule", "workflow_dispatch"):
+    if os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("GITHUB_EVENT_NAME") != "workflow_dispatch":
         raise RuntimeError("Run only in the disposable GitHub Actions Nightly container")
     if not destination.is_absolute():
         raise ValueError("Use a new absolute CANN installation directory")

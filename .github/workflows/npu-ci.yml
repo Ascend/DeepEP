@@ -120,7 +120,7 @@ jobs:
     permissions:
       actions: read
       contents: read
-      pull-requests: read
+      pull-requests: write
       statuses: write
     steps:
       - uses: actions/checkout@v6
