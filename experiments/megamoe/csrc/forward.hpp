@@ -17,6 +17,7 @@ namespace deepep::megamoe_ep32 { class Plan; }
 namespace deepep::megamoe {
 
 struct UrmaWorkspace;
+struct LiquidState;
 
 // One Host plan; backend selects private resource layout and the device entry.
 class Plan {
@@ -24,7 +25,7 @@ public:
     Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world, int64_t max_tokens,
          bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts, uint64_t symmetric_address,
          int64_t symmetric_bytes, const std::string& backend = "mte", int64_t topk_weights_type = 0,
-         int64_t private_offset = 0, uint32_t domain = 0, Plan* base_plan = nullptr);
+         int64_t private_offset = 0, uint32_t domain = 0, Plan* base_plan = nullptr, int64_t local_rank = -1);
     ~Plan();
 
     std::tuple<torch::Tensor, torch::Tensor> forward(
@@ -36,17 +37,25 @@ public:
         float activation_clamp = std::numeric_limits<float>::max(), c10::optional<torch::Tensor> routed_table = {},
         c10::optional<torch::Tensor> shared_table = {}, bool shared_is_nz = false,
         c10::optional<torch::Tensor> cumulative = {});
+    void mxfp4_liquid_mega_moe(torch::Tensor y, torch::Tensor x, torch::Tensor xScale, torch::Tensor ids, torch::Tensor probabilities,
+                 torch::Tensor w1, torch::Tensor sf1, torch::Tensor w2, torch::Tensor meta2,
+                 torch::Tensor s1, torch::Tensor smooth, int64_t rotate, c10::optional<torch::Tensor> stats, c10::optional<torch::Tensor> cycles);
+
     bool native_enabled() const;
     std::string ep32_variant() const;
     void ep32_drain();
     void ep32_clear();
 
     int64_t workspace_bytes() const;
+    torch::Tensor workspace_tensor() const { return workspace_; }
     uint32_t effective_wave() const;
     bool bf16_decode_active(uint32_t bs = 0) const;
 
 private:
     std::unique_ptr<megamoe_ep32::Plan> ep32_;
+    void init_liquid(torch::Tensor like, int64_t capacity, int64_t intermediate, int64_t topk,
+                     int64_t experts, int64_t rank, int64_t world, uint64_t address, uint64_t bytes);
+    std::unique_ptr<LiquidState> liquid_;
     Backend backend_;
     int64_t topk_weights_type_;
     std::unique_ptr<UrmaWorkspace> urma_;
@@ -69,7 +78,7 @@ private:
 torch::Tensor allocate_timer(torch::Tensor example, const std::string& backend = "mte");
 
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
-                    const std::string& backend = "mte", int64_t topk_weights_type = 0);
+                    const std::string& backend = "mte", int64_t topk_weights_type = 0, int64_t intermediate = 0);
 
 void copy_prepared_storage(torch::Tensor dst, torch::Tensor src);
 

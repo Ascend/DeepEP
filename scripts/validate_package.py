@@ -371,9 +371,11 @@ def main():
     run([python, "-I", "-c", probe], output, env, 120)
     if info.get("megamoe", {}).get("enabled"):
         probe_beta = (
-            "import pathlib,sys; from deep_ep_experimental.megamoe.api import _extension; "
+            "import pathlib,sys; from deep_ep_experimental.megamoe import liquid_mega_moe; "
+            "from deep_ep_experimental.megamoe.api import _extension; "
             "m=_extension(); assert pathlib.Path(m.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()); "
-            "assert callable(m.buffer_size) and callable(m.init_megamoe_jit) and m.api_protocol == 19; "
+            "assert callable(m.buffer_size) and callable(m.init_megamoe_jit) and m.api_protocol == 20; "
+            "assert callable(liquid_mega_moe) and callable(m.Plan.mxfp4_liquid_mega_moe); "
             "assert pathlib.Path(m.__file__).parent.parent.parent.joinpath('deep_ep/_kernel_src/megamoe').is_dir(); "
             "print('Installed MegaMoE extension loaded; no device call')"
         )

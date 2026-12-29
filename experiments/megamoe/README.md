@@ -8,6 +8,48 @@ Modified by Joyce_An 2026
 公开入口：`deep_ep_experimental.megamoe`。W4A8 共享专家按实际单卡 B 自动选择小 BS / Prefill 策略；路由专家保留 Prefill 调度。
 构建和多机测试入口位于本目录的 `scripts/`；机器地址及环境配置由使用者提供。
 
+## EP16：MXFP4 × MXFP4 / INT8 × INT4
+
+本场景移植自 `feat/megamoe-mxfp4xfp4-int8xint4` 的已提交版本
+`df37fc775347be115a3f77950b0a11a023c663af`，基线是 `feat/roce-support`
+的 `3b526c9e9feaa3786ec89c3917791f14dfba1a30`。只支持推理，无共享专家。
+本分支验证 H=3840、SwiGLU 后 I=1280、TopK=8、每卡 24 个专家
+（全局 384）。16 个 rank 在同一 SHMEM MTE 可访问域；H256 旋转、INT32 路由索引，
+每卡容量 512，BS=1、10、448、512，均衡和合成 P99 共 8 个点。
+
+一次前向只启动一个 `mega_moe_mxfp4_liquid` 混合核，完成 Dispatch、MXFP4 GMM1、
+SwiGLU 量化、INT8×INT4 G64 GMM2 和 Combine。Host 按 BS 选择一个设备变体；
+三个变体不会在同一次前向中串联执行。
+
+```python
+from deep_ep_experimental.megamoe import SymmBuffer, liquid_mega_moe, prepare_weights_for_mega_moe
+
+# group 为已初始化的 16-rank 进程组。
+assert group.size() == 16
+h, i, global_experts, k, capacity = 3840, 1280, 384, 8, 512
+# W1 [24,2I,H]、W2 [24,H,I]；所有 rank 共用 FP32 smooth2[I]。
+weights = prepare_weights_for_mega_moe(w1, w2, smooth2, rotate_block=256)
+buf = SymmBuffer(group, num_experts=global_experts, num_max_tokens_per_rank=capacity,
+                 num_topk=k, hidden=h, intermediate_hidden=i,
+                 mma_type="mxfp4xfp4_int8xint4", rotate_block=256)
+try:
+    buf.topk_idx[:bs].copy_(ids)            # [BS,K]；-1 槽位的权重须为 0
+    buf.topk_weights[:bs].copy_(probs)      # FP32 [BS,K]
+    buf.validate_inputs(bs, x=x, x_scale=x_scale)
+    liquid_mega_moe(y, weights, buf, x=x, x_scale=x_scale)
+    # x: 连续 INT8 [BS,H]，x_scale: FP32 [BS,1]；y: 调用方分配的 BF16 [BS,H]
+finally:
+    buf.destroy()
+```
+
+输入、通信窗口和工作区在构造 `SymmBuffer` 时按容量一次分配；同一组 rank 切换 BS 时复用同一份计划。图捕获前在目标流调用 `validate_inputs`，无需逐 BS 调用 `prepare`。
+
+沿用本仓库的 MegaMoE 构建入口（`DEEPEP_BUILD_MEGAMOE=ON`）。
+现有 FP8 路径使用 DeepJIT；Liquid 的三种形状变体在构建时编译进
+`libmegamoe_kernel.so`，由 `liquid_mega_moe` 通过原生 `Plan` 调用。修改设备核后需重新构建 wheel。
+若 GCC 在 torch_npu 的 `OptionsManager.h` 报 `-Werror=unused-function`，
+可在构建前将当前 torch_npu 的 include 目录通过 `CXXFLAGS=-isystem <目录>` 标为系统头文件。
+
 ## 1. 输入、输出与公开接口
 
 定义：`B` 为每卡 token 数，`H` 为隐藏维度，`I` 为 SwiGLU 后宽度，`K` 为 top-k，
@@ -159,7 +201,7 @@ dist.destroy_process_group()
 
 原生计划可用时，BF16 输入在同一 kernel 内完成 MX 量化、打包和同步，再由路由和共享投影读取。入口名以 `mega_moe_ep32_bf16_mx` 开头。S0 跳过共享输入写入，有共享时原生计划要求 FP8 权重。共享 FP4 走普通 EP32，BF16 共享权重仅 URMA 支持。
 
-公共 `api_protocol` 保持 19，只有 EP32 在创建 SymmBuffer 时额外校验 `ep32_protocol=1`。升级 EP32 时，两机需要使用相同版本重新编译、重建 SymmBuffer 和重新捕图。
+本分支公共 `api_protocol` 为 20（统一 Liquid Plan），只有 EP32 在创建 SymmBuffer 时额外校验 `ep32_protocol=1`。升级 EP32 时，两机需要使用相同版本重新编译、重建 SymmBuffer 和重新捕图。
 
 ```bash
 CATLASS_ROOT="$PWD/third-party/catlass" DEEPEP_MEGAMOE_TIMER=OFF bash experiments/megamoe/scripts/build.sh --rdma-backend HNS_1825

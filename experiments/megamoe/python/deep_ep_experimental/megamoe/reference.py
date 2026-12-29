@@ -7,6 +7,9 @@ Finite test data only. BF16/GMM output rounding and MXFP8 intermediate rounding
 are modeled; this is not a bitwise emulator of Cube accumulation or exp.
 """
 
+from __future__ import annotations
+
+import hashlib
 import numpy as np
 from .numerics import normalize_clamp
 
@@ -149,3 +152,164 @@ def expand_fp4_to_fp8(pair):
     codes = np.empty((*packed.shape[:-1], packed.shape[-1] * 2), dtype=np.uint8)
     codes[..., ::2], codes[..., 1::2] = lut[packed & 15], lut[packed >> 4]
     return codes, np.asarray(scales, dtype=np.uint8).copy()
+
+
+# MXFP4 / group64 quantization and packed layouts.
+_MX_BLOCK = 32
+_LQQ_GROUP_K = 64
+_SUPPORTED_ROTATE_BLOCKS = (32, 64, 128, 256)
+
+
+def _hadamard_matrix(block: int) -> np.ndarray:
+    """Normalized Sylvester Hadamard matrix ``R`` with ``R @ R.T == I``."""
+    if type(block) is not int or block not in _SUPPORTED_ROTATE_BLOCKS:
+        raise ValueError(f"rotate_block must be one of {_SUPPORTED_ROTATE_BLOCKS}, got {block!r}")
+    h = np.array([[1.0]], dtype=np.float32)
+    while h.shape[0] < block:
+        h = np.block([[h, h], [h, -h]]).astype(np.float32)
+    return (h / np.float32(np.sqrt(block))).astype(np.float32)
+
+
+def _resolve_rotate_matrix(block: int, matrix_id: str | None) -> tuple[str, np.ndarray]:
+    expected = f"hadamard{block}"
+    if matrix_id is None:
+        matrix_id = expected
+    if not isinstance(matrix_id, str) or matrix_id != expected:
+        raise ValueError(f"rotate_matrix_id must be {expected!r} for rotate_block={block}")
+    return matrix_id, _hadamard_matrix(block)
+
+
+def _rotation_hash(matrix: np.ndarray, matrix_id: str) -> str:
+    payload = np.ascontiguousarray(matrix, dtype=np.float32).tobytes()
+    return hashlib.sha256(matrix_id.encode("utf-8") + b":" + payload).hexdigest()
+
+
+def _smooth_hash(smooth2: np.ndarray) -> str:
+    return hashlib.sha256(np.ascontiguousarray(smooth2, dtype=np.float32).tobytes()).hexdigest()
+
+
+def _rotate_last_dim(x: np.ndarray, block: int, matrix: np.ndarray | None = None) -> np.ndarray:
+    """Apply block-diagonal Hadamard rotation along the last dimension in FP32."""
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.ndim < 1 or arr.shape[-1] % block:
+        raise ValueError(f"last dimension {arr.shape[-1] if arr.ndim else None} must be divisible by {block}")
+    if matrix is None:
+        matrix = _hadamard_matrix(block)
+    matrix = np.asarray(matrix, dtype=np.float32)
+    if matrix.shape != (block, block):
+        raise ValueError(f"rotation matrix must be [{block},{block}]")
+    shaped = arr.reshape(*arr.shape[:-1], arr.shape[-1] // block, block)
+    # Row-vector convention: x_rot[b, :] = x[b, :] @ R_block.
+    return np.matmul(shaped, matrix).reshape(arr.shape).astype(np.float32)
+
+
+def _e8m0_bytes_from_amax(amax: np.ndarray) -> np.ndarray:
+    """E8M0 byte matching the Ascend BF16 exponent-window rule (scale = 2^(byte-127))."""
+    amax = np.asarray(amax, dtype=np.float32)
+    _, exponent = np.frexp(amax)  # amax = mantissa * 2**exponent, 0.5 <= mantissa < 1
+    floor_log2 = exponent - 1  # floor(log2(amax)); -1 for zero
+    byte = floor_log2.astype(np.int32) - 2 + 127
+    byte = np.where(amax == 0.0, 0, byte)
+    return np.clip(byte, 0, 254).astype(np.uint8)
+
+
+def _e8m0_scale(sf: np.ndarray) -> np.ndarray:
+    sf = np.asarray(sf, dtype=np.uint8)
+    # E8M0 0 means 2^-127 (the device/OCP convention); 255 is NaN and rejected above.
+    scale = np.zeros(sf.shape, dtype=np.float32)
+    nonzero = sf != 0
+    scale[nonzero] = np.exp2(sf[nonzero].astype(np.float32) - np.float32(127.0)).astype(np.float32)
+    if not np.all(nonzero):  # 2^-127 is a float32 subnormal, construct by bits to avoid FTZ differences.
+        scale[~nonzero] = np.array(0x00400000, dtype=np.uint32).view(np.float32)
+    return scale
+
+
+def _e2m1_encode_scaled(scaled: np.ndarray) -> np.ndarray:
+    value = np.asarray(scaled, dtype=np.float32)
+    # Prefer even codes on equal FP32 distances, including after BF16 overflow.
+    order = np.array([0, 2, 4, 6, 1, 3, 5, 7], dtype=np.uint8)
+    distances = np.abs(np.abs(value)[..., None] - FP4[order])
+    mag_code = order[distances.argmin(axis=-1)]
+    sign = ((value < 0) & (mag_code != 0)).astype(np.uint8) << 3
+    return (mag_code | sign).astype(np.uint8)
+
+
+def _mxfp4_quantize(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Quantize FP32 ``[..., K]`` to packed E2M1 (low nibble even K) and E8M0/32."""
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.ndim < 1 or arr.shape[-1] % _MX_BLOCK:
+        raise ValueError(f"MXFP4 requires last dimension divisible by {_MX_BLOCK}")
+    if not np.isfinite(arr).all():
+        raise ValueError("MXFP4 quantization requires finite values")
+    arr = bf16(arr)
+    blocks = arr.reshape(*arr.shape[:-1], arr.shape[-1] // _MX_BLOCK, _MX_BLOCK)
+    amax = np.abs(blocks).max(axis=-1)
+    sf = _e8m0_bytes_from_amax(amax)
+    scale = _e8m0_scale(sf)
+    scaled = (blocks / scale[..., None]).reshape(arr.shape).astype(np.float32)
+    codes = _e2m1_encode_scaled(scaled).reshape(arr.shape)
+    packed = (codes[..., 0::2] | (codes[..., 1::2] << np.uint8(4))).astype(np.uint8)
+    return packed, sf
+
+
+def _lqq_quantize_w2(w2_folded: np.ndarray, *, group_k: int = _LQQ_GROUP_K) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """LiquidQuant two-level quantization: per-channel INT8 [-119,119] + per-group64 UINT4."""
+    if group_k != _LQQ_GROUP_K:
+        raise ValueError(f"Only group_k={_LQQ_GROUP_K} is part of the LQQ group64 recipe")
+    w = np.asarray(w2_folded, dtype=np.float32)
+    if w.ndim < 1 or w.shape[-1] % group_k:
+        raise ValueError(f"W2 last dimension must be divisible by {group_k}")
+    if not np.isfinite(w).all():
+        raise ValueError("W2 must be finite")
+    amax = np.abs(w).max(axis=-1)
+    s1 = (np.maximum(amax, np.float32(1e-12)) / np.float32(119.0)).astype(np.float32)
+    q8 = np.clip(np.rint(w / s1[..., None]), -119, 119).astype(np.int32)
+    groups = w.shape[-1] // group_k
+    qg = q8.reshape(*w.shape[:-1], groups, group_k)
+    gmin = qg.min(axis=-1)
+    gmax = qg.max(axis=-1)
+    step = np.clip((gmax - gmin + 14) // 15, 1, 16).astype(np.uint8)
+    step_f = step.astype(np.float32)
+    q4 = np.clip(np.rint((qg - gmin[..., None]).astype(np.float32) / step_f[..., None]), 0, 15).astype(np.uint8)
+    offset = (gmin + 128).astype(np.uint8)
+    # Byte-carry invariant: q4*step + offset must stay in one byte.
+    restored = q4.astype(np.int32) * step[..., None].astype(np.int32) + offset[..., None].astype(np.int32)
+    if restored.min() < 0 or restored.max() > 255:
+        raise ValueError("LiquidQuant q4*step+offset would overflow a byte")
+    if (offset < 9).any() or (offset > 247).any():
+        raise ValueError("LiquidQuant offset must stay in [9,247]")
+    if (step < 1).any() or (step > 16).any():
+        raise ValueError("LiquidQuant step must stay in [1,16]")
+    # Golden G64 pairs k=j in the low nibble with k=j+32 in the high nibble.
+    packed = (q4[..., :32] | (q4[..., 32:] << np.uint8(4))).reshape(*w.shape[:-1], w.shape[-1] // 2)
+    return packed, step, offset, s1
+
+
+def _pack_blocks(array, rows, width):
+    """[E,N,K] to [E,ceil(N/rows),K/width,rows,width], padding only the last N tile."""
+    e, n, k = array.shape
+    if n % rows:
+        array = np.pad(array, ((0, 0), (0, -n % rows), (0, 0)))
+    return array.reshape(e, -1, rows, k // width, width).swapaxes(2, 3).copy()
+
+
+def _unpack_blocks(array, experts, n, k, rows, width):
+    if array.shape != (experts, (n + rows - 1) // rows, k // width, rows, width):
+        raise ValueError("Packed weight shape does not match logical dimensions")
+    return array.swapaxes(2, 3).reshape(experts, -1, k)[:, :n].copy()
+
+
+def _pack_w2_nz(q4, step, offset, s1):
+    # Each K64 group has 32 packed bytes and two metadata bytes. Both use N256 tiles.
+    e, n, _ = q4.shape
+    meta = np.stack((step, offset), axis=-1).reshape(e, n, -1)
+    padded_s1 = np.pad(s1, ((0, 0), (0, -n % 256))).reshape(e, -1, 256)
+    return _pack_blocks(q4, 256, 32), _pack_blocks(meta, 256, 2), padded_s1
+
+
+def _unpack_w2_nz(q4_nz, meta_nz, s1_nz, experts, n, k):
+    if s1_nz.shape != (experts, (n + 255) // 256, 256):
+        raise ValueError("W2 channel scale shape does not match logical dimensions")
+    q4 = _unpack_blocks(q4_nz, experts, n, k // 2, 256, 32)
+    meta = _unpack_blocks(meta_nz, experts, n, k // 32, 256, 2).reshape(experts, n, k // 64, 2)
+    return q4, meta[..., 0].copy(), meta[..., 1].copy(), s1_nz.reshape(experts, -1)[:, :n].copy()

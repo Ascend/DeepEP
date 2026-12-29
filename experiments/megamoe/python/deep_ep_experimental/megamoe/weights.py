@@ -1,9 +1,15 @@
 """Prepared expert weights. Updates run outside capture under caller-owned stream ordering."""
 
+from __future__ import annotations
+
+from dataclasses import dataclass
 from functools import wraps
+from operator import attrgetter
 from threading import RLock
 
-from . import api
+import numpy as np
+
+from . import api, reference as _ref
 from .api import _SharedFp8Pair, _check_fp4_weight_format, _interleave_gate_up_128, _transform_nd_pairs
 
 
@@ -880,6 +886,275 @@ class PreparedWeights:
         self.commit_prepared_update()
 
 
-def prepare_weights_for_mega_moe(l1_weights, l2_weights, *, shared=False, input_layout="nd", planar_l1=None,
-                                 fused_only=False, use_routed_n256=False):
-    return PreparedWeights(l1_weights, l2_weights, shared, input_layout, planar_l1, fused_only, use_routed_n256)
+_PACKING_VERSION = 2
+
+
+def _is_torch_tensor(value) -> bool:
+    return hasattr(value, "detach") and hasattr(value, "device") and hasattr(value, "dtype")
+
+
+def _to_numpy_f32(value, name: str) -> np.ndarray:
+    if _is_torch_tensor(value):
+        import torch
+
+        if value.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+            raise TypeError(f"{name} must be floating point FP32/BF16/FP16, got {value.dtype}")
+        value = value.detach().to(torch.float32).cpu().numpy()
+    elif not np.issubdtype(np.asarray(value).dtype, np.floating):
+        raise TypeError(f"{name} must be floating point")
+    array = np.array(value, dtype=np.float32, order="C", copy=True)
+    if not np.isfinite(array).all():
+        raise ValueError(f"{name} contains non-finite values")
+    return array
+
+
+class _Mxfp4LiquidW1View:
+    def __init__(self, owner):
+        self._owner = owner
+
+    q = property(attrgetter("_owner.w1_q"))
+    sf = property(attrgetter("_owner.w1_sf"))
+    q_nz = property(attrgetter("_owner.w1_q_nz"))
+    sf_nz = property(attrgetter("_owner.w1_sf_nz"))
+
+    def unpack(self):
+        return self._owner.unpack_w1()
+
+
+class _Mxfp4LiquidW2View:
+    def __init__(self, owner):
+        self._owner = owner
+
+    q4 = property(attrgetter("_owner.w2_q4"))
+    step = property(attrgetter("_owner.w2_step"))
+    offset = property(attrgetter("_owner.w2_offset"))
+    s1 = property(attrgetter("_owner.w2_s1"))
+    q4_nz = property(attrgetter("_owner.w2_q4_nz"))
+    meta_nz = property(attrgetter("_owner.w2_meta_nz"))
+    s1_nz = property(attrgetter("_owner.w2_s1_nz"))
+
+    def unpack(self):
+        return self._owner.unpack_w2()
+
+
+@dataclass
+class _Mxfp4LiquidWeights:
+    """Immutable prepared weights for the MXFP4 + LiquidGEMM MegaMoE recipe."""
+
+    w1_q: object
+    w1_sf: object
+    w1_q_nz: object
+    w1_sf_nz: object
+    w2_q4: object
+    w2_step: object
+    w2_offset: object
+    w2_s1: object
+    w2_q4_nz: object
+    w2_meta_nz: object
+    w2_s1_nz: object
+    smooth2: object
+    w1_rotate_block: int
+    w1_rotate_matrix_id: str
+    w1_rotate_hash: str
+    smooth2_hash: str
+    w2_folded: bool
+    num_experts: int
+    hidden: int
+    intermediate_hidden: int
+    packing_version: int = _PACKING_VERSION
+    group_k: int = _ref._LQQ_GROUP_K
+    mx_block: int = _ref._MX_BLOCK
+
+    def __post_init__(self):
+        if self.packing_version != _PACKING_VERSION:
+            raise ValueError("Unsupported Liquid packing_version; regenerate weights with G64 nibble pairing")
+        self._np = {}
+        self._rotation_matrix = None
+        self._device_caches = {}
+        self.w1 = _Mxfp4LiquidW1View(self)
+        self.w2 = _Mxfp4LiquidW2View(self)
+
+    @property
+    def version(self) -> int:
+        return self.packing_version
+
+    @property
+    def w1_sf_pairs(self):
+        """E8M0 scales viewed as ``[L, N, ceil(H/64), 2]``."""
+        return self.w1_sf.reshape(self.num_experts, 2 * self.intermediate_hidden, self.hidden // 64, 2)
+
+    @property
+    def w2_step_nz(self):
+        return self.w2_meta_nz[..., 0]
+
+    @property
+    def w2_offset_nz(self):
+        return self.w2_meta_nz[..., 1]
+
+    def _set_numpy_fields(self, fields: dict[str, np.ndarray], matrix: np.ndarray):
+        self._np = fields
+        self._rotation_matrix = matrix
+
+    def numpy_fields(self) -> dict[str, np.ndarray]:
+        if self._np:
+            return self._np
+        fields = {}
+        for name in ("w1_q", "w1_sf", "w1_q_nz", "w1_sf_nz", "w2_q4", "w2_step", "w2_offset",
+                     "w2_s1", "w2_q4_nz", "w2_meta_nz", "w2_s1_nz", "smooth2"):
+            value = getattr(self, name)
+            if _is_torch_tensor(value):
+                value = value.detach().cpu().numpy()
+            fields[name] = np.ascontiguousarray(value)
+        self._np = fields
+        return fields
+
+    def unpack_w1(self):
+        return self.w1_q, self.w1_sf
+
+    def unpack_w2(self):
+        return self.w2_q4, self.w2_step, self.w2_offset, self.w2_s1
+
+    def unpack(self):
+        return (*self.unpack_w1(), *self.unpack_w2())
+
+    def unpack_physical(self) -> dict[str, np.ndarray]:
+        """Reconstruct logical packed arrays from the physical NZ fields (NumPy)."""
+        fields = self.numpy_fields()
+        q1 = _ref._unpack_blocks(fields["w1_q_nz"], self.num_experts, 2 * self.intermediate_hidden, self.hidden // 2, 16, 16)
+        sf1 = _ref._unpack_blocks(fields["w1_sf_nz"], self.num_experts, 2 * self.intermediate_hidden, self.hidden // 32, 256, 2)
+        q4, step, offset, s1 = _ref._unpack_w2_nz(
+            fields["w2_q4_nz"],
+            fields["w2_meta_nz"],
+            fields["w2_s1_nz"],
+            self.num_experts,
+            self.hidden,
+            self.intermediate_hidden,
+        )
+        return {"w1_q": q1, "w1_sf": sf1, "w2_q4": q4, "w2_step": step, "w2_offset": offset, "w2_s1": s1}
+
+    def verify_layout_roundtrip(self) -> bool:
+        """Validate every physical NZ layout round-trips to the logical arrays."""
+        fields = self.numpy_fields()
+        restored = self.unpack_physical()
+        for name, value in restored.items():
+            if not np.array_equal(value, fields[name]):
+                raise ValueError(f"Physical layout round-trip mismatch for {name}")
+        if not np.array_equal(self.numpy_fields()["smooth2"], _to_numpy_f32(self.smooth2, "smooth2")):
+            raise ValueError("smooth2 cache mismatch")
+        return True
+
+    def rotation_matrix(self) -> np.ndarray:
+        if self._rotation_matrix is None:
+            _, matrix = _ref._resolve_rotate_matrix(self.w1_rotate_block, self.w1_rotate_matrix_id)
+            self._rotation_matrix = matrix
+        return self._rotation_matrix
+
+    def device_native(self, device):
+        """Cache packed bytes for the native kernel, without decoded BF16/INT8 weights."""
+        import torch
+
+        key = str(device)
+        if key not in self._device_caches:
+            fields = self.numpy_fields()
+            # CATLASS's FP4 nZ has K64 planes with N contiguous inside each plane.
+            # The public checkpoint NZ layout remains unchanged and round-trippable.
+            q = fields["w1_q"]
+            w1 = q.reshape(self.num_experts, 2 * self.intermediate_hidden, self.hidden // 64, 32)
+            w1 = np.ascontiguousarray(w1.transpose(0, 2, 1, 3))
+            # G64 bytes already pair k=j / k=j+32; the kernel consumes K64 groups directly.
+            w2 = fields["w2_q4_nz"]
+            arrays = (w1, fields["w1_sf_nz"], w2, fields["w2_meta_nz"],
+                      fields["w2_s1_nz"], fields["smooth2"])
+            self._device_caches[key] = tuple(torch.from_numpy(value).to(device) for value in arrays)
+        return self._device_caches[key]
+
+
+def prepare_weights_for_mega_moe(
+    l1_weights,
+    l2_weights,
+    smooth2=None,
+    *,
+    shared: bool = False,
+    input_layout: str = "nd",
+    planar_l1=None, fused_only=False, use_routed_n256=False,
+    rotate_block: int = 256,
+    rotate_matrix_id: str | None = None,
+    w2_folded: bool = False,
+) -> PreparedWeights | _Mxfp4LiquidWeights:
+    """Prepare routed/shared weights, or MXFP4 W1 and group64 W2 when smooth2 is supplied."""
+    if smooth2 is None:
+        if rotate_block != 256 or rotate_matrix_id is not None or w2_folded:
+            raise ValueError("Liquid rotation and folding options require smooth2")
+        return PreparedWeights(l1_weights, l2_weights, shared, input_layout, planar_l1, fused_only, use_routed_n256)
+    if shared or input_layout != "nd" or planar_l1 is not None or fused_only or use_routed_n256:
+        raise ValueError("Liquid requires routed W1/W2 in ND layout")
+    w1, w2 = l1_weights, l2_weights
+    if type(w2_folded) is not bool:
+        raise TypeError("w2_folded must be bool")
+    matrix_id, matrix = _ref._resolve_rotate_matrix(rotate_block, rotate_matrix_id)
+    torch_inputs = tuple(_is_torch_tensor(t) for t in (w1, w2, smooth2))
+    if any(torch_inputs):
+        if not all(torch_inputs):
+            raise TypeError("Pass either all Torch tensors or all NumPy arrays")
+        if w1.device != w2.device or smooth2.device != w1.device:
+            raise ValueError("W1, W2 and smooth2 must reside on the same device")
+    else:
+        w1, w2 = np.asarray(w1), np.asarray(w2)
+    if w1.ndim != 3 or w2.ndim != 3:
+        raise ValueError("weights must be 3D [experts, N, K]")
+    experts, two_i, hidden = w1.shape
+    w2_experts, hidden2, intermediate = w2.shape
+    if experts <= 0 or hidden <= 0 or intermediate <= 0 or two_i != 2 * intermediate:
+        raise ValueError("W1 must be [L,2I,H] with positive dimensions")
+    if w2_experts != experts or hidden2 != hidden:
+        raise ValueError("W1 and W2 expert/hidden dimensions must match")
+    if hidden % 128 or intermediate % 128:
+        raise ValueError("Baseline recipe requires H%128==0 and I%128==0")
+    if hidden % rotate_block:
+        raise ValueError(f"H={hidden} must be divisible by rotate_block={rotate_block}")
+
+    smooth2_np = _to_numpy_f32(smooth2, "smooth2")
+    if smooth2_np.ndim == 2 and smooth2_np.shape[0] == 1:
+        smooth2_np = smooth2_np[0]
+    if smooth2_np.ndim != 1 or smooth2_np.shape[0] != intermediate:
+        raise ValueError(f"smooth2 must be FP32 [I={intermediate}]")
+    if not (smooth2_np > 0).all():
+        raise ValueError("smooth2 must be finite and strictly positive")
+
+    w1_q = np.empty((experts, two_i, hidden // 2), dtype=np.uint8)
+    w1_sf = np.empty((experts, two_i, hidden // _ref._MX_BLOCK), dtype=np.uint8)
+    w2_q4 = np.empty((experts, hidden, intermediate // 2), dtype=np.uint8)
+    w2_step = np.empty((experts, hidden, intermediate // _ref._LQQ_GROUP_K), dtype=np.uint8)
+    w2_offset = np.empty((experts, hidden, intermediate // _ref._LQQ_GROUP_K), dtype=np.uint8)
+    w2_s1 = np.empty((experts, hidden), dtype=np.float32)
+
+    for expert in range(experts):
+        # Convert one expert at a time so FP32 temporaries stay bounded for large shards.
+        w1_e = _to_numpy_f32(w1[expert], f"w1[{expert}]")
+        w1_q[expert], w1_sf[expert] = _ref._mxfp4_quantize(_ref._rotate_last_dim(w1_e, rotate_block, matrix))
+        del w1_e
+        w2_e = _to_numpy_f32(w2[expert], f"w2[{expert}]")
+        if not w2_folded:
+            w2_e /= smooth2_np
+        w2_q4[expert], w2_step[expert], w2_offset[expert], w2_s1[expert] = _ref._lqq_quantize_w2(w2_e)
+        del w2_e
+
+    w1_q_nz = _ref._pack_blocks(w1_q, 16, 16)
+    w1_sf_nz = _ref._pack_blocks(w1_sf, 256, 2)
+    w2_q4_nz, w2_meta_nz, w2_s1_nz = _ref._pack_w2_nz(w2_q4, w2_step, w2_offset, w2_s1)
+
+    fields = dict(w1_q=w1_q, w1_sf=w1_sf, w1_q_nz=w1_q_nz, w1_sf_nz=w1_sf_nz, w2_q4=w2_q4,
+                  w2_step=w2_step, w2_offset=w2_offset, w2_s1=w2_s1, w2_q4_nz=w2_q4_nz,
+                  w2_meta_nz=w2_meta_nz, w2_s1_nz=w2_s1_nz, smooth2=smooth2_np)
+    wrapped = fields
+    if all(torch_inputs):
+        import torch
+
+        wrapped = {name: torch.from_numpy(value).to(w1.device) for name, value in fields.items()}
+    weights = _Mxfp4LiquidWeights(
+        **wrapped, w1_rotate_block=rotate_block, w1_rotate_matrix_id=matrix_id,
+        w1_rotate_hash=_ref._rotation_hash(matrix, matrix_id), smooth2_hash=_ref._smooth_hash(smooth2_np),
+        w2_folded=w2_folded, num_experts=experts, hidden=hidden, intermediate_hidden=intermediate,
+    )
+    weights._set_numpy_fields(fields, matrix)
+    return weights
