@@ -176,6 +176,59 @@ def test_ll_prepared_weight_layout(backend, monkeypatch, table):
     forward.assert_called_once()
 
 
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("prepare", [False, True])
+def test_variable_ll_forward_changes_bs_without_collectives(backend, monkeypatch, packed, prepare):
+    from deep_ep_experimental.megamoe import ll_weights
+
+    capacity = 289
+    mma = "fp4xfp4" if packed else "fp8xfp4"
+    backend.ext.buffer_size = lambda *args, **kwargs: 2 << 20
+    b = api.SymmBuffer(backend.buffer.group, 4, capacity, 2, 1024, 256, mma_type=mma)
+    monkeypatch.setattr(Tensor, "data_ptr", lambda t: t.data.ctypes.data, raising=False)
+    b._use_ll, b._ll_channels = True, 1
+    wire = (b.x_fp4, b.x_fp4_sf) if packed else (b.x, b.x_sf)
+    b._wire_pair = tuple(t.data_ptr() for t in wire)
+    monkeypatch.setattr(ll_weights, "streams", lambda owner, routed, shared, *_: (routed, shared))
+    forward = Mock(return_value=())
+    backend.ext.Plan.forward = forward
+    backend.ext.Plan.optimized_available = True
+    backend.ext.Plan.is_a4w4 = packed
+    backend.ext.Plan.last_launched_backend = "mte_optimized"
+    backend.ext.Plan.flash_schedule = {"uses_ll": 1, "protocol_bs": capacity}
+    w1, w2 = weights()
+    if packed:
+        w1, w2 = api._NativeGateUpPair(w1), api._NativeNDPair(w2)
+    else:
+        w1, w2 = (api._RoutedWeightPair(pair, tiled=True) for pair in (w1, w2))
+    call = api.fp4_fp4_mega_moe if packed else api.fp8_fp4_mega_moe
+    y = Tensor(np.zeros((capacity, 1024)), "bfloat16")
+    try:
+        if prepare:
+            b.prepare(63)
+        # Negotiate LL weight compatibility once. Even a rank whose BS stays
+        # at 63 must reserve space for a peer that grows beyond 64 or 256.
+        gather = Mock(wraps=backend.dist.all_gather_object)
+        backend.dist.all_gather_object = gather
+        call(y[:63], w1, w2, b)
+        gather.assert_called_once()
+        initial = b._plan
+        for bs in (63, 65, 257, 64, 63):
+            call(y[:bs], w1, w2, b)
+            assert b.last_launched_ll and b._plan.bs == bs
+            assert b._plan.plan_kwargs["protocol_bs"] == capacity
+            assert b._plan.plan_kwargs["all_equal"] is False
+            assert b.flash_schedule == {"uses_ll": 1, "protocol_bs": capacity, "local_bs": bs}
+            args = forward.call_args.args
+            assert all(x.shape[0] == bs for x in (*args[:4], args[13]))
+            if packed:
+                assert all(x.shape[0] == bs for x in args[-2:])
+        assert b._plan is initial
+        gather.assert_called_once()
+    finally:
+        b.destroy()
+
+
 def test_store_group_public_configuration_and_prepare_without_process_group(backend, monkeypatch):
     from deep_ep._store import StoreGroup
 

@@ -97,15 +97,9 @@ struct Transmitter {
 
     __aicore__ inline void init(const Flow& f)
     {
-        // Each plane has one SQ per remote rank. Compact the 3:1 stripes
-        // into unique indices on that plane, skipping this host. Unassigned
-        // AIVs use symmetric MTE aliases for every row, including remote rows.
-        if (f.a.world <= 8U) return;
-        const uint32_t lane = (f.core + (f.a.rank >> 3U)) & 31U;
-        const uint32_t plane = uint32_t((lane & 3U) == 3U);
-        const uint32_t slot = plane ? (lane >> 2U) : (lane >> 2U) * 3U + (lane & 3U);
-        if (slot >= f.a.world - 8U) return;
-        const uint32_t owner = slot < (f.a.rank & ~7U) ? slot : slot + 8U;
+        if (f.a.world <= Window::HostRanks) return;
+        const auto sender = Window::senderQueue(f.core, f.a.rank, f.a.world);
+        const uint32_t plane = sender.plane;
         const uint32_t bytes = f.a.world * sizeof(Address);
         auto* cache = f.a.window + Cache + f.core * CacheStride;
         auto* tag = reinterpret_cast<__gm__ uint64_t*>(cache);
@@ -119,14 +113,14 @@ struct Transmitter {
         }
         // Only immutable destination data is cached. The hardware channel
         // cursors, including the wrap phase, always come from this launch.
-        queue.Init(f.a.channels, owner, plane, f.a.world);
+        queue.Init(f.a.channels, sender.peer, sender.tableRow, f.a.world);
         // Two batches, a fenced NOP and four guard entries must fit without wrapping into live work.
         const uint32_t fit = queue.sqDepth > 6U ? (queue.sqDepth - 6U) / 2U : 0U;
         limit = fit < Burst ? fit : Burst;
         if (!limit || queue.sqDepth > 65536U || (queue.sqDepth & (queue.sqDepth - 1U)) || queue.cqDepth < 2U ||
             (queue.cqDepth & (queue.cqDepth - 1U)) || queue.completed != queue.completions ||
             queue.startHead != queue.head) {
-            aclshmemi_kernel_abort("LL: incompatible or busy striped CTP queue %u\n", owner);
+            aclshmemi_kernel_abort("LL: incompatible or busy striped CTP queue %u\n", sender.peer);
         }
         checkpoint = queue.head;
         if (hot) {

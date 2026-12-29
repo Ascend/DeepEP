@@ -15,7 +15,7 @@ constexpr uint32_t Buckets = (Window::MaxExperts + Owners - 1U) / Owners;
 constexpr uint32_t IndexBits = 14U;
 constexpr uint32_t Mask = (1U << IndexBits) - 1U;
 static_assert(Window::Rows * Window::MaxRoutes - 1U <= Mask);
-static_assert(Window::MaxExperts * sizeof(uint32_t) <= Window::CountPage);
+static_assert(Window::MaxExperts * sizeof(uint64_t) <= Window::HeadPage);
 static_assert(Window::MaxExperts * Window::Rows * sizeof(uint64_t) <= Window::RecordPage);
 
 // One epoch and row count per local expert, also published for empty experts.
@@ -60,12 +60,13 @@ __simt_callee__ __aicore__ inline uint32_t traversal(uint32_t n, uint32_t votes,
     return n | (step << TotalBits) | (mode << ModeShift);
 }
 
-// A small batch fits a count, a flat slot and the complete FP32 gate
-// into one store. The high tag bit distinguishes a live empty list from
-// a retired head. A consumer always clears its slot before bank reuse.
-constexpr uint32_t CountBits = 7U;
+// All ranks use the same 64-bit head, regardless of local batch length.
+// The low word holds [valid:1, generation:6, count:11, slot:14]. A live
+// empty list must differ from a retired head, even at generation wrap.
+// The high word carries the first route's full FP32 gate.
+constexpr uint32_t CountBits = 11U;
 constexpr uint32_t HeadMask = ~((1U << (IndexBits + CountBits)) - 1U);
-static_assert(Window::VectorCores < (1U << CountBits));
+static_assert(Window::Rows < (1U << CountBits) && IndexBits + CountBits < 31U);
 
 constexpr __aicore__ __attribute__((always_inline)) uint32_t headTag(uint32_t epoch)
 {
@@ -101,12 +102,13 @@ constexpr __aicore__ __attribute__((always_inline)) uint32_t ticket(uint32_t epo
     return 0x80000000U | ((epoch << IndexBits) & 0x7fffffffU);
 }
 
-// A source owns one list per local expert. Group the first sixteen entries
-// of those lists together. Each page has space for world * local lists.
+// Ordinal zero lives in the head. Place ordinal one at the beginning of
+// an aligned 16-ticket sector, keeping adjacent experts' first sectors close.
 constexpr __aicore__ __attribute__((always_inline)) uint32_t address(uint32_t peer, uint32_t expert, uint32_t ordinal,
                                                                      uint32_t local)
 {
-    return (peer * Window::Rows + (ordinal & ~15U)) * local + expert * 16U + (ordinal & 15U);
+    const uint32_t index = ordinal - 1U;
+    return (peer * Window::Rows + (index & ~15U)) * local + expert * 16U + (index & 15U);
 }
 
 __aicore__ inline __gm__ uint64_t* list(__gm__ uint8_t* base, uint32_t epoch)
@@ -116,8 +118,8 @@ __aicore__ inline __gm__ uint64_t* list(__gm__ uint8_t* base, uint32_t epoch)
 
 // Partition the global expert IDs across publishers. The segment for one
 // publisher may cross rank boundaries or cover part of a large local shard.
-// Keep one SIMT entry per directory format. A second full queue for a
-// CheckMasks specialization would alone take the static UB past 256 KiB.
+// Short only controls the local queue and publisher count. Another full
+// queue for a CheckMasks specialization would exceed the static UB budget.
 template <bool Short>
 __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(
     __gm__ int32_t* ids, __gm__ uint32_t* gates, __gm__ uint64_t* peers, __gm__ uint8_t* window,
@@ -144,7 +146,6 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(
     alignas(32) __ubuf__ uint64_t destinations[MaxBuckets];
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid / 32U, lane = tid % 32U;
-    const uint32_t page = Window::Directory + (epoch & 1U) * Window::CountPage;
     const uint32_t generation = ticket(epoch);
     if (tid < buckets) {
         destinations[tid] = peers[(base + tid) / local];
@@ -185,18 +186,13 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(
         auto* target = reinterpret_cast<__gm__ uint8_t*>(destinations[tid]);
         const uint32_t index = rank * local + (base + tid) % local;
         const uint32_t n = length[tid] < bs ? length[tid] : bs;
-        if constexpr (Short) {
-            uint64_t head = headTag(epoch) | (n << IndexBits);
-            if (n) {
-                const uint32_t flat = queue[Pitch * tid];
-                head |= (static_cast<uint64_t>(gates[flat]) << 32) | flat;
-            }
-            auto* dst = reinterpret_cast<__gm__ uint64_t*>(target + headOffset(epoch));
-            asc_stcg(dst + index, head);
-        } else {
-            auto* dst = reinterpret_cast<__gm__ uint32_t*>(target + page);
-            asc_stcg(dst + index, generation | n);
+        uint64_t head = headTag(epoch) | (n << IndexBits);
+        if (n) {
+            const uint32_t flat = queue[Pitch * tid];
+            head |= (static_cast<uint64_t>(gates[flat]) << 32) | flat;
         }
+        auto* dst = reinterpret_cast<__gm__ uint64_t*>(target + headOffset(epoch));
+        asc_stcg(dst + index, head);
     }
     if (core < local) asc_syncthreads();
     for (uint32_t id = warp; id < buckets; id += Threads / 32U) {
@@ -205,7 +201,7 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(
             reinterpret_cast<__gm__ uint64_t*>(target + Window::Records + (epoch & 1U) * Window::RecordPage);
         const uint32_t expert = (base + id) % local;
         const uint32_t n = length[id] < bs ? length[id] : bs;
-        for (uint32_t i = lane + uint32_t(Short); i < n; i += 32U) {
+        for (uint32_t i = lane + 1U; i < n; i += 32U) {
             const uint32_t flat = queue[Pitch * id + i];
             const uint64_t value = (static_cast<uint64_t>(gates[flat]) << 32) | generation | flat;
             asc_stcg(records + address(rank, expert, i, local), value);
@@ -214,7 +210,7 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(
     if (core >= local || warp != Threads / 32U - 1U) return;
 
     auto* reports = reinterpret_cast<__gm__ uint64_t*>(window + Reports);
-    auto* incoming = reinterpret_cast<__gm__ volatile uint32_t*>(window + page);
+    auto* incoming = reinterpret_cast<__gm__ volatile uint64_t*>(window + headOffset(epoch));
     const uint32_t stride = (world + 7U) & ~7U;
     for (uint32_t expert = core; expert < local; expert += Owners) {
         uint32_t sum = 0, votes = 0, width = 0;
@@ -224,21 +220,11 @@ __simt_vf__ __aicore__ __launch_bounds__(Threads) void exchange(
             // Inactive lanes contribute zero to the scan and never touch a peer.
             if (i < world) {
                 const uint32_t index = i * local + expert;
-                if constexpr (Short) {
-                    auto* head = reinterpret_cast<__gm__ volatile uint64_t*>(window + headOffset(epoch)) + index;
-                    do {
-                        row = static_cast<uint32_t>(*head);
-                    } while ((row & HeadMask) != headTag(epoch));
-                    row = (row & ~HeadMask) >> IndexBits;
-                    if (!row) *head = 0;  // The puller retires nonempty heads.
-                } else {
-                    auto* count = incoming + index;
-                    do {
-                        row = *count;
-                    } while ((row & ~Mask) != generation);
-                    *count = 0;
-                    row &= Mask;
-                }
+                do {
+                    row = static_cast<uint32_t>(incoming[index]);
+                } while ((row & HeadMask) != headTag(epoch));
+                row = (row & ~HeadMask) >> IndexBits;
+                if (!row) incoming[index] = 0;  // The puller retires nonempty heads.
             }
             if (!first) width = asc_shfl(row, 0);
             // Four independent byte sums: active sources and violations
@@ -319,14 +305,11 @@ __aicore__ inline void publish(const Flow& f, Clock<Trace>& clock)
     clock.stop(Metadata);
 }
 
-// Only the short directory embeds ordinal zero in Heads. The local
-// output length says nothing about the format written by remote peers.
-template <bool SingleOwner>
 struct Puller : PullLayout {
     uint32_t stages = 0, firstWave = 0, reported = 0;
     bool done = false;
     uint32_t blocks = 0, block = 0, preview = 0, stage = 0;
-    uint32_t expert = 0, cursor = 0, limit = 0;
+    uint32_t expert = 0, cursor = 0, limit = 0, rowBase = 0;
     uint32_t total = 0, mode = 0, pos = 0, delta = 0;
 
     template <typename T>
@@ -404,6 +387,15 @@ struct Puller : PullLayout {
             fence<PIPE_MTE2, PIPE_S>(2);
         }
         const Panel panel = ub<volatile Panel>(Directory)[block % Page];
+        // Spread small panels across otherwise idle owners. Once all owners
+        // have work, preserve the regular per-core DMA and return ordering.
+        const uint32_t rows = panelRows(panel);
+        cursor = f.core;
+        if (rows < routing::Owners) {
+            cursor = (cursor - rowBase) & (routing::Owners - 1U);
+            rowBase += rows;
+        }
+        if (cursor >= rows) return rows;
         expert = panelExpert(panel);
         const uint32_t pitch = (f.a.world + 7U) & ~7U;
         const uint32_t plan = ub<volatile uint32_t>(Ends)[expert * pitch + f.a.world - 1U];
@@ -412,9 +404,9 @@ struct Puller : PullLayout {
         const uint32_t stride = (plan & ((1U << routing::ModeShift) - 1U)) >> routing::TotalBits;
         // One owner advances by a whole core group. Only initialization
         // needs division. The inner loop wraps with a single subtraction.
-        pos = ((panelFirst(panel) + f.core) * stride) % total;
+        pos = ((panelFirst(panel) + cursor) * stride) % total;
         delta = (routing::Owners * stride) % total;
-        return panelRows(panel);
+        return rows;
     }
 
     __aicore__ inline uint32_t advance(uint32_t index) const
@@ -485,7 +477,7 @@ struct Puller : PullLayout {
         const uint32_t peer = locate(f, begin, end);
         const uint32_t ordinal = pos - begin;
         auto* table = routing::list(f.a.window, f.epoch);
-        const bool head = SingleOwner && !ordinal;
+        const bool head = !ordinal;
         auto* heads = reinterpret_cast<__gm__ uint64_t*>(f.a.window + routing::headOffset(f.epoch));
         auto* ptr =
             head ? heads + peer * f.locals() + expert : table + routing::address(peer, expert, ordinal, f.locals());
@@ -502,8 +494,7 @@ struct Puller : PullLayout {
         uint32_t next = advance(pos);
         __gm__ uint64_t* other = nullptr;
         uint64_t b = 0;
-        if (block < firstWave && !head && cursor + routing::Owners < limit && next >= begin && next < end &&
-            !(SingleOwner && next == begin)) {
+        if (block < firstWave && cursor + routing::Owners < limit && next > begin && next < end) {
             other = table + routing::address(peer, expert, next - begin, f.locals());
             b = asc_load_dev(other);
             const uint32_t second = (static_cast<uint32_t>(b) & routing::Mask) / f.routesN();
@@ -553,7 +544,6 @@ struct Puller : PullLayout {
             if (!blocks && block >= preview && !acquire(f)) return false;
             if (done) return true;
             limit = openPanel(f);
-            cursor = f.core;
             if (cursor >= limit) {
                 done = ++block == blocks;
                 return true;

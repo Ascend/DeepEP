@@ -1,5 +1,9 @@
 """Public LL contracts that can be checked without starting a device runtime."""
 
+from contextlib import contextmanager
+from pathlib import Path
+import shutil
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -9,11 +13,54 @@ from api_test_support import quantized_backend as quantized_backend
 from deep_ep_experimental.megamoe import api, backend, ll_weights
 
 
-def test_reject_native_wheel_without_a4_postweight_sizing(monkeypatch):
+@pytest.mark.parametrize("protocol", [15, 16, 17, 18])
+def test_reject_incompatible_w4_native_protocol(monkeypatch, protocol):
     monkeypatch.setattr(api, "require_native", lambda _: SimpleNamespace(create_megamoe_runtime=True))
-    monkeypatch.setitem(sys.modules, api.__package__ + "._C", SimpleNamespace(api_protocol=15))
+    monkeypatch.setitem(sys.modules, api.__package__ + "._C", SimpleNamespace(api_protocol=protocol))
     with pytest.raises(RuntimeError, match="versions differ"):
         api._extension.__wrapped__()
+
+
+def test_ll_sender_queues_are_exclusive(tmp_path):
+    compiler = shutil.which("g++") or shutil.which("clang++")
+    if not compiler:
+        pytest.skip("C++17 compiler is required")
+    header_root = Path(__file__).resolve().parents[1] / "csrc/kernels/mega_moe/quantized/common"
+    output = tmp_path / "sender_queues"
+    subprocess.run(
+        [compiler, "-std=c++17", "-UNDEBUG", f"-I{header_root}", "-x", "c++", "-", "-o", str(output)],
+        input=r"""
+#include "mega_moe_window_layout.hpp"
+#include <cassert>
+#include <set>
+#include <utility>
+
+int main() {
+    using MegaMoePanel::Window;
+    constexpr auto host = Window::HostRanks;
+    for (uint32_t world = 2 * host; world <= Window::Peers; world += host) {
+        const auto peers = world - host;
+        const auto sets = 1 + (Window::WideSenders + peers - 1) / peers;
+        for (uint32_t rank = 0; rank < world; ++rank) {
+            std::set<std::pair<uint32_t, uint32_t>> used;
+            uint32_t wide = 0;
+            for (uint32_t core = 0; core < Window::MatrixCores; ++core) {
+                const auto sq = Window::senderQueue(core, rank, world);
+                assert(sq.peer < world && sq.peer / host != rank / host);
+                assert(sq.tableRow < sets && sq.plane == (sq.tableRow == 1));
+                assert(used.emplace(sq.tableRow, sq.peer).second);
+                wide += sq.plane == 0;
+            }
+            assert(wide == Window::WideSenders);
+        }
+    }
+}
+""",
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    subprocess.run([str(output)], check=True, timeout=10)
 
 
 @pytest.fixture
@@ -144,6 +191,20 @@ def test_large_a4_prepares_mte_with_requested_protocol(backend, pre, variable):
         buf.destroy()
 
 
+def test_ll_rejects_peer_using_separate_count_before_registration(backend, monkeypatch):
+    monkeypatch.setattr(backend.ext, "ll_device_supported", lambda: True, raising=False)
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "auto")
+
+    def gather(rows, value, **kwargs):
+        error, config = value
+        assert not error and config[-2:] == ("ll_head_11", "ll_sender_queues")
+        rows[:] = [value, (None, config[:-2])]
+
+    backend.dist.all_gather_object = gather
+    with pytest.raises(ValueError, match="configuration: ranks disagree"):
+        api.SymmBuffer(backend.dist.ProcessGroup(), 4, 128, 2, 1024, 256, ranks_per_node=2)
+
+
 def test_dedicated_queue_required(peer, monkeypatch):
     monkeypatch.setenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "elastic")
     assert not backend.ll_eligible(**peer)
@@ -238,7 +299,7 @@ def test_ll_window_geometry(peer, backend, monkeypatch, mma, world, experts, h, 
         variable_token_counts=variable,
     )
     try:
-        assert calls == [(4096, 2 << 20, packed, "ep64" if world > 8 else "", h, k)]
+        assert calls == [(4096, 2 << 20, packed, "ep64" if world > 8 else "", h, k, False)]
         assert buf._session_backend == "mte" and buf.uses_ll and buf._ll_channels == (42 if world > 8 else 1)
         assert buf.topk_idx.shape == (32, k)
         assert (buf.x_fp4_sf if packed else buf.x_sf).shape == (32, h // 32)
@@ -440,6 +501,7 @@ def test_mixed_views_share_main_mte_runtime_without_ll(backend):
     backend.ext.buffer_size = lambda *args, **kwargs: 2 << 20
     owner = api.SymmBuffer.mixed_ll(backend.buffer.group, 4, 32, 2, 1024, 384)
     try:
+        assert owner.draft is None
         for i, view in enumerate((owner.a8w4, owner.a4w4, owner.a8w8)):
             assert view._runtime is owner._runtime and view._session_backend == "mte"
             assert not view.uses_ll and view._ll_heap_offset == i * (2 << 20)
@@ -492,6 +554,29 @@ def test_mixed_w4_prepare_once(backend, mixed, capacity, remote, bound, pre):
         owner.prepare(63)
         assert [v._plan for v in owner._layers] == old
         assert old[0].workspace_tensor is not old[1].workspace_tensor
+    finally:
+        owner.destroy()
+
+
+def test_mixed_ll_ragged_w4_can_change_local_bs_after_owner_prepare(backend, mixed):
+    owner = mixed(317)
+    for view in (owner.a4w4, owner.a8w4):
+        view._use_ll, view._ll_channels = True, 1
+
+    def gather(out, value, **kwargs):
+        out[:] = [value, (None, 65, False) if len(value) == 3 else value]
+
+    backend.dist.all_gather_object = gather
+    try:
+        owner.prepare(32)
+        for view in (owner.a4w4, owner.a8w4):
+            assert view._plan.plan_kwargs["protocol_bs"] == 317
+            view._prepare(257)
+            assert view._plan.bs == 257 and view._plan.plan_kwargs["all_equal"] is False
+            view._prepare(32, capturing=True)
+            assert view._graph_plans[id(view._plan)] is view._plan
+        with pytest.raises(ValueError, match="equal BS"):
+            owner.a8w8._prepare(32)
     finally:
         owner.destroy()
 
@@ -645,6 +730,262 @@ def test_mixed_modes_must_agree_before_partition(backend, mixed):
     backend.dist.all_gather_object = disagree
     with pytest.raises(ValueError, match="mixed modes: ranks disagree"):
         mixed(modes=("a8w4",))
+
+
+@pytest.mark.parametrize("key,value", [("hidden", 1536), ("num_experts", 8), ("num_topk", 3)])
+def test_mixed_draft_inherits_other_dimensions(mixed, key, value):
+    owner = mixed(33, modes=("a4w4",), draft={key: value})
+    try:
+        main, draft = owner.main.a4w4, owner.draft.a4w4
+        assert main is owner.a4w4 and draft is not main
+        assert owner.draft.a8w4 is owner.draft.a8w8 is None
+        for name in ("hidden", "num_experts", "num_topk", "intermediate_hidden", "num_shared_experts"):
+            assert getattr(draft, name) == (value if key == name else getattr(main, name))
+        assert draft.x_fp4.shape == (33, draft.hidden // 2)
+        assert draft.x_fp4_sf.shape == (33, draft.hidden // 32)
+        assert draft.topk_idx.shape == draft.topk_weights.shape == (33, draft.num_topk)
+        assert draft.route_weight_before_quant and draft.variable_token_counts
+    finally:
+        owner.destroy()
+
+
+@pytest.mark.parametrize(
+    "draft",
+    [
+        {"num_experts": 5},
+        {"num_topk": 5},
+        {"hidden": 1025},
+        {"modes": ("a4w4", "a4w4")},
+        {"hidden_size": 1536},
+    ],
+)
+def test_mixed_invalid_draft_rejected_before_runtime(mixed, monkeypatch, draft):
+    monkeypatch.setattr(api, "_MegaRuntime", lambda *a, **k: pytest.fail("invalid draft reached the runtime"))
+    with pytest.raises(ValueError, match="rank=0"):
+        mixed(33, draft=draft)
+
+
+def test_mixed_draft_combined_window_limit(backend, mixed):
+    backend.ext.buffer_size = lambda *a, **kw: 514 << 20
+    with pytest.raises(ValueError, match="1 GiB"):
+        mixed(33, modes=("a8w4",), draft={"num_topk": 3})
+
+
+def test_mixed_draft_routing_validation_uses_its_own_shape(mixed):
+    owner = mixed(17, modes=("a8w4",), draft={"hidden": 1536, "num_experts": 8, "num_topk": 3})
+    try:
+        main, draft = owner.a8w4, owner.draft.a8w4
+        main.topk_idx.data[0] = [0, 3]
+        main.topk_weights.data[0] = [0.5, 0.5]
+        draft.topk_idx.data[0] = [2, 4, 7]
+        draft.topk_weights.data[0] = [0.5, 0.3, 0.2]
+        draft.validate_inputs(1)
+        draft.topk_idx.data[0, 2] = 8
+        with pytest.raises(ValueError, match="expert IDs"):
+            draft.validate_inputs(1)
+        draft.topk_idx = main.topk_idx
+        with pytest.raises(ValueError, match="topk_idx"):
+            draft.validate_inputs(1)
+        main.validate_inputs(1)
+    finally:
+        owner.destroy()
+
+
+def test_mixed_draft_independent_prepare_and_atomic_owner_prepare(mixed, monkeypatch):
+    owner = mixed(257, modes=("a8w4", "a4w4"), draft={"hidden": 1536, "modes": ("a8w4",)})
+    try:
+        assert owner.draft.a4w4 is None
+        owner.prepare(16)
+        main, draft = owner.a8w4, owner.draft.a8w4
+        main._agreed_ll = True
+        owner.draft.prepare(7)
+        assert main._agreed_ll is True and main._plan.bs == owner.a4w4._plan.bs == 16
+        owner.main.prepare(32)
+        assert draft._plan.bs == 7 and main._plan.bs == owner.a4w4._plan.bs == 32
+        previous = [(v._plan, v._prepared_protocol) for v in owner._layers]
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("draft plan failed")
+
+        monkeypatch.setattr(draft, "_prepare", fail)
+        with pytest.raises(ValueError, match="draft plan failed"):
+            owner.prepare(9)
+        assert previous == [(v._plan, v._prepared_protocol) for v in owner._layers]
+    finally:
+        owner.destroy()
+
+
+@contextmanager
+def _replay_peer(backend, operation):
+    # Capture the exact control messages of one rank, then replay them as its peer.
+    peer = []
+
+    def record(out, value, **kwargs):
+        peer.append(value)
+        out[:] = [value, value]
+
+    def replay(out, value, **kwargs):
+        out[:] = [value, peer.pop(0)]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(backend.dist, "all_gather_object", record)
+        operation()
+        patch.setattr(backend.dist, "all_gather_object", replay)
+        yield
+
+
+@pytest.mark.parametrize("draft", [None, {"hidden": 2048}, {"hidden": 1536, "modes": ("a8w4",)}])
+def test_mixed_draft_configuration_must_agree(backend, mixed, draft):
+    with _replay_peer(backend, lambda: mixed(33, draft={"hidden": 1536}).destroy()):
+        with pytest.raises(ValueError, match="ranks disagree"):
+            mixed(33, draft=draft)
+
+
+@pytest.mark.parametrize("view_only", [True, False])
+def test_mixed_draft_rejects_cross_rank_prepare_order(backend, mixed, view_only):
+    owner = mixed(33, modes=("a8w4",), draft={"num_experts": 8})
+    try:
+        main, draft = owner.main, owner.draft
+        if view_only:
+            main, draft = main.a8w4, draft.a8w4
+        with _replay_peer(backend, lambda: main.prepare(7)):
+            with pytest.raises(ValueError, match="disagree|mismatch"):
+                draft.prepare(7)
+        assert owner.draft.a8w4._plan is None
+    finally:
+        owner.destroy()
+
+
+def test_mixed_draft_warmup_checks_model_even_for_same_shape(backend, mixed, monkeypatch):
+    owner = mixed(33, modes=("a8w4",), draft={})
+    monkeypatch.setattr(ll_weights, "streams", lambda *args: object())
+    try:
+        main, draft = owner.a8w4, owner.draft.a8w4
+        with _replay_peer(backend, lambda: main._ll_streams(True, (), (), False, False)):
+            with pytest.raises(ValueError, match="ranks disagree"):
+                draft._ll_streams(True, (), (), False, False)
+        assert draft._agreed_ll is None
+    finally:
+        owner.destroy()
+
+
+@pytest.mark.parametrize("both", [False, True])
+def test_mixed_draft_ragged_prepare_blocks_a8w8_in_prepared_scope(backend, mixed, both):
+    # The first variable view can belong to the draft model.
+    owner = mixed(65, modes=("a8w8",), draft={"num_experts": 8, "modes": ("a8w4", "a8w8")})
+    try:
+        owner.prepare(7)
+        main_plan = owner.a8w8._plan
+        target = owner if both else owner.draft
+        with _replay_peer(backend, lambda: target.prepare(65)):
+            target.prepare(7)
+        assert not owner.draft.a8w4._prepared_protocol.all_equal
+        with pytest.raises(ValueError, match="equal BS"):
+            owner.draft.a8w8._prepare(7)
+        if both:
+            with pytest.raises(ValueError, match="equal BS"):
+                owner.a8w8._prepare(7)
+        else:
+            owner.a8w8._prepare(7)
+            assert owner.a8w8._plan is main_plan
+        target.prepare(7)
+        owner.draft.a8w8._prepare(7)
+        assert owner.draft.a8w8._plan.bs == owner.a8w8._plan.bs == 7
+    finally:
+        owner.destroy()
+
+
+def test_mixed_draft_reuse_with_wave_only_main(backend, mixed):
+    owner = mixed(65, modes=("a8w4",), draft={"hidden": 2048})
+    try:
+        main, draft = owner.a8w4, owner.draft.a8w4
+        assert not main.uses_ll and main._agreed_ll is None
+        draft._use_ll, draft._ll_channels, draft._agreed_ll = True, 1, True
+        owner.prepare(7, reuse_ll=True)
+        assert draft._agreed_ll is True
+    finally:
+        owner.destroy()
+
+
+def test_mixed_draft_fixed_legacy_width_requires_equal_prepare(backend, mixed):
+    owner = mixed(65, modes=("a8w4",), route_weight_before_quant=False, draft={"hidden": 1152})
+    try:
+        main, draft = owner.a8w4, owner.draft.a8w4
+        assert main.variable_token_counts and not draft.variable_token_counts
+        owner.prepare(7)
+        with _replay_peer(backend, lambda: owner.prepare(65)):
+            owner.prepare(7)
+        assert not main._prepared_protocol.all_equal
+        with pytest.raises(ValueError, match="equal BS"):
+            draft._prepare(7)
+        owner.draft.prepare(7)
+        draft._prepare(7)
+        assert not main._prepared_protocol.all_equal
+    finally:
+        owner.destroy()
+
+
+def test_mixed_draft_windows_and_lifetime(backend, mixed, monkeypatch):
+    windows, previous, closed = [], [], []
+
+    def window(address, size, packed, comm, hidden, topk, draft):
+        index = len(windows)
+        windows.append((address - 4096, size, packed, hidden, topk, draft))
+        return SimpleNamespace(
+            target=lambda: b"",
+            post=lambda records, bound: previous.append([w.channels for w in bound]),
+            finish=lambda: None,
+            input=lambda tensor, scale: tensor,
+            channels=index + 1,
+            close=lambda: closed.append(index),
+        )
+
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "auto")
+    monkeypatch.setattr(type(backend.buffer.x), "data_ptr", lambda t: t.data.ctypes.data, raising=False)
+    backend.buffer._runtime.stream.synchronize = lambda: None
+    backend.ext.ll_device_supported = lambda: True
+    backend.ext.buffer_size = lambda world, local_experts, *a, **kw: local_experts << 20
+    backend.ext._WaveWindow = window
+    model = dict(hidden=1536, intermediate_hidden=512, num_experts=8, num_topk=3, num_shared_experts=0)
+    owner = mixed(65, modes=("a4w4", "a8w4"), draft=model)
+    try:
+        layers = (owner.a8w4, owner.a4w4, owner.draft.a8w4, owner.draft.a4w4)
+        assert owner._layers == layers
+        assert windows == [
+            (0, 2 << 20, False, 1024, 2, False),
+            (2 << 20, 2 << 20, True, 1024, 2, False),
+            (4 << 20, 4 << 20, False, 1536, 3, True),
+            (8 << 20, 4 << 20, True, 1536, 3, True),
+        ]
+        assert previous == [[], [1], [1, 2], [1, 2, 3]]
+        assert owner.symmetric_buffer_bytes == 12 << 20
+        owner.prepare(7)
+        assert all(v._runtime is owner._runtime and v._lock is owner._lock for v in layers)
+        assert len({id(v._plan.workspace_tensor) for v in layers}) == 4
+        for view in layers[2:]:
+            assert view.intermediate_hidden == 512 and view.num_shared_experts == 0
+            with pytest.raises(RuntimeError, match="owner"):
+                view.destroy()
+    finally:
+        owner.destroy()
+    owner.destroy()
+    assert closed == [3, 2, 1, 0] and backend.events.count("close") == 1
+    assert all(v.x is None and v._plan is None for v in layers)
+
+
+def test_ll_local_size_change_does_not_relax_fallback_or_legacy(backend):
+    b = backend.buffer
+    b._use_ll, b._ll_channels, b._fallback_bytes = True, 1, 2 << 20
+    b.variable_token_counts = True
+    b.prepare(8)
+    b._prepare(13)
+    assert b._plan.plan_kwargs["protocol_bs"] == 17
+    with pytest.raises(ValueError, match="Local BS changed"):
+        b._prepare(13, fallback=True)
+    with pytest.raises(ValueError, match="Local BS changed|equal BS"):
+        b._prepare(13, fallback=True, legacy=True)
+    b._prepare(8, fallback=True)
+    assert b._plan.plan_kwargs["protocol_bs"] == 8 and b._plan.plan_kwargs["all_equal"]
 
 
 def test_ll_and_wave_use_independent_protocol_state(backend):

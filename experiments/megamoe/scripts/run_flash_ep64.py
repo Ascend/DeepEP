@@ -173,7 +173,11 @@ def read_case(run, mode, case):
         not isinstance(schedule, dict)
         or schedule.get("uses_ll") != 1
         or schedule.get("routed_bits") != (4 if precision == "a4w4" else 8)
-        or schedule.get("protocol_bs") != bs
+        # Variable LL receivers cover the full registration even if all
+        # ranks happen to submit the same smaller BS on this iteration.
+        or schedule.get("variable_token_counts") != 1
+        or schedule.get("local_bs") != bs
+        or schedule.get("protocol_bs") != resources.get("max_tokens")
         or resources.get("schedule") != schedule
         or resources.get("prepared_bs") != bs
         or resources.get("max_tokens") != max(BATCHES)

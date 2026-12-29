@@ -120,8 +120,8 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
         const uint32_t inner = hidden_dim / 2U;
         const uint32_t pack = is_a4w4 ? 2U : 1U;
         // A short receiver can own hot experts selected by every other rank.
-        // Size the receive bound by the negotiated protocol BS: equal calls keep
-        // the local-BS bound, ragged calls use the largest local BS on any rank.
+        // Variable-size LL plans use the shared capacity, independently of
+        // this rank's local publisher queue and the previous invocation.
         t.maxOutputSize = std::min(max_recv, InferenceMaxRecvTokens(t.protocolBs, world, topk, local_experts));
         // The window retains its physical layout. The shared capacity bounds
         // protocolBs, while t.bs remains the actual number of local rows.
@@ -197,8 +197,8 @@ std::map<std::string, int64_t> Plan::flash_schedule() const
             {"variable_token_counts", t.variableTokenCounts},
             {"all_equal", t.allEqual},
             {"protocol_bs", t.protocolBs},
-            {"ll_short", t.panelPipeline && MegaMoePanel::Window::singleOwner(t.protocolBs)},
-            {"ctp_owners", std::min(remote, 24U) + std::min(remote, 8U)},
+            {"ll_short", t.panelPipeline && MegaMoePanel::Window::singleOwner(t.bs)},
+            {"ctp_owners", remote ? MegaMoePanel::Window::MatrixCores : 0U},
             {"a4_mte_schedule", t.a4Schedule},
             {"wave_groups", t.mGroupsPerWave},
             {"dispatch_slots", c.bufferCount},

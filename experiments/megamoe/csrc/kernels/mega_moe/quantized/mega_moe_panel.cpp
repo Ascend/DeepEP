@@ -22,13 +22,12 @@ __global__ __mix__(1, 2) void mega_moe_panel_kernel(GM_ADDR context, GM_ADDR inp
 {
 #if defined(__NPU_DEVICE__)
     static_assert(Four == MegaMoePanel::Packed);
-    // The directory format is common to all ranks. A full directory can
-    // serve a short local batch when another rank has more than 64 tokens.
+    // Only the private publisher queue is specialized by the local size.
     using MegaMoePanel::Window;
     __builtin_assume(bs > 0U && bs <= Window::Rows);
     if constexpr (SingleOwner)
         __builtin_assume(bs <= Window::VectorCores);
-    else if constexpr (!Variable)
+    else
         __builtin_assume(bs > Window::VectorCores);
     asc_init();
     util_set_ffts_config(ffts);
@@ -88,10 +87,9 @@ void LaunchPanelKernel(uint32_t blocks, uint32_t, void* stream, const MegaMoeOpt
     if (!t.protocolBs || t.bs > t.numMaxTokensPerRank || t.protocolBs > t.numMaxTokensPerRank ||
         t.numMaxTokensPerRank > Window::Rows)
         throw std::invalid_argument("Invalid panel protocol capacity");
-    // The directory format is common to every rank, so the protocol follows the
-    // negotiated bound. Variable permits -1 slots. Dispatch checks this launch.
+    // Peers can publish from different local queue sizes in the same launch.
     const bool variable = t.variableTokenCounts != 0U;
-    const bool single = Window::singleOwner(t.protocolBs);
+    const bool single = Window::singleOwner(t.bs);
     if (single && variable)
         LaunchOwners<Four, Trace, true, Preweight, true>(stream, t, ffts, io);
     else if (single)
