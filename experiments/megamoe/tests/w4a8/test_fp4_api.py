@@ -331,3 +331,122 @@ def test_format_cast_returning_nd_fails_at_preparation(backend, monkeypatch):
     pair = (Tensor(np.zeros((1, 256, 64)), "uint8"), Tensor(np.full((1, 256, 2, 2), 127), "float8_e8m0fnu"))
     with pytest.raises(ValueError, match="l1_weights:.*got format=2"):
         api.transform_weights_for_mega_moe(pair, pair)
+
+
+def test_dedup_graph_capture_checks_legacy_layouts_for_both_weights(backend, monkeypatch):
+    plan = backend.ext.Plan
+    original_forward = plan.forward
+    calls = []
+
+    def record_forward(self, *args, **kwargs):
+        calls.append((args, kwargs))
+        return original_forward(self, *args[:14])
+
+    monkeypatch.setattr(plan, "optimized_available", True, raising=False)
+    monkeypatch.setattr(plan, "dedup_available", True, raising=False)
+    monkeypatch.setattr(plan, "forward", record_forward)
+
+    b = backend.buffer
+    b.num_max_tokens_per_rank = 512
+    b.x = Tensor(np.zeros((512, b.hidden)), "float8_e4m3fn")
+    b.x_sf = Tensor(np.ones((512, b.hidden // 32)), "float8_e8m0fnu")
+    b.topk_idx = Tensor(np.tile([0, 1], (512, 1)), "int32")
+    b.topk_weights = Tensor(np.tile([0.4, 0.6], (512, 1)), "float32")
+
+    torch_npu = sys.modules["torch_npu"]
+    format_cast = torch_npu.npu_format_cast
+
+    def cast_with_inverse(tensor, acl_format, **kwargs):
+        if acl_format == 2:
+            return Tensor(tensor.data.copy(), tensor.dtype, tensor.device)
+        return format_cast(tensor, acl_format, **kwargs)
+
+    monkeypatch.setattr(torch_npu, "npu_format_cast", cast_with_inverse)
+    monkeypatch.setattr(b._runtime.stream, "synchronize", lambda: None, raising=False)
+
+    raw = weights()
+    for weight, _ in raw:
+        weight.npu_format = 2
+    w1, w2 = api.transform_weights_for_mega_moe(*raw)
+    out = Tensor(np.zeros((512, b.hidden)), "bfloat16")
+
+    capturing = True
+    monkeypatch.setattr(b, "_stream_is_capturing", lambda: capturing)
+
+    # 1. Before warmup, legacy layouts are missing -> fall back cleanly to optimized.
+    api.fp8_fp4_mega_moe(out, w1, w2, b)
+    assert len(calls[-1][0]) == 16 and calls[-1][0][-2] is True
+
+    # 2. Eager warmup prepares legacy layouts for both l1/l2 and launches dedup.
+    capturing = False
+    api.fp8_fp4_mega_moe(out, w1, w2, b)
+    assert False in w1._legacy_layouts and None in w2._legacy_layouts
+    assert len(calls[-1][0]) == 14
+
+    # 3. Graph capture after warmup stays on dedup instead of silently degrading.
+    capturing = True
+    api.fp8_fp4_mega_moe(out, w1, w2, b)
+    assert len(calls[-1][0]) == 14
+
+    # 4. Asymmetric missing l2 legacy cache falls back cleanly to optimized.
+    w2._legacy_layouts = {}
+    api.fp8_fp4_mega_moe(out, w1, w2, b)
+    assert len(calls[-1][0]) == 16 and calls[-1][0][-2] is True
+
+
+def test_dedup_plan_routes_rms_weight_and_soft_clamp_to_optimized(backend, monkeypatch):
+    plan = backend.ext.Plan
+    original_forward = plan.forward
+    calls = []
+
+    def record_forward(self, *args, **kwargs):
+        calls.append((args, kwargs))
+        return original_forward(self, *args[:14])
+
+    monkeypatch.setattr(plan, "optimized_available", True, raising=False)
+    monkeypatch.setattr(plan, "dedup_available", True, raising=False)
+    monkeypatch.setattr(plan, "forward", record_forward)
+
+    b = backend.buffer
+    raw = weights()
+    for weight, _ in raw:
+        weight.npu_format = 2
+    w1, w2 = api.transform_weights_for_mega_moe(*raw)
+    out = Tensor(np.zeros((17, b.hidden)), "bfloat16")
+    monkeypatch.setattr(Tensor, "float", lambda self: self, raising=False)
+    gamma = Tensor(np.ones(b.hidden), "float32")
+
+    api.fp8_fp4_mega_moe(out, w1, w2, b, rms_weight=gamma)
+    args, kwargs = calls[-1]
+    assert args[4:8] == (w1[0], w2[0], w1[1], w2[1])
+    assert args[-2] is True and kwargs["rms_weight"] is gamma
+
+    api.fp8_fp4_mega_moe(out, w1, w2, b, activation="swiglu_soft_clamp", activation_clamp=7.0)
+    args, kwargs = calls[-1]
+    assert args[4:8] == (w1[0], w2[0], w1[1], w2[1])
+    assert args[-2:] == (True, 7.0) and kwargs["soft_clamp"] is True
+
+
+def test_prepare_hex_encodes_plan_options_for_json_collective_check(backend, monkeypatch):
+    import json
+
+    b = backend.buffer
+    gathered = []
+    original_check = api.collective_check
+
+    def record_check(group, stage, error=None, signature=None):
+        json.dumps(dict(stage=stage, value=(error, signature)), allow_nan=False)
+        gathered.append((stage, error, signature))
+        return original_check(group, stage, error, signature)
+
+    monkeypatch.setattr(api, "collective_check", record_check)
+    sample = b"\x00auto\x00\x071\x00"
+    monkeypatch.setattr(backend.ext, "_plan_options", lambda: sample, raising=False)
+    b.prepare(17)
+    assert gathered[-1][0] == "prepare BS=17"
+    assert gathered[-1][2] == sample.hex()
+    assert isinstance(gathered[-1][2], str)
+
+    monkeypatch.setattr(backend.ext, "_plan_options", lambda: b"", raising=False)
+    b.prepare(17)
+    assert gathered[-1][2] is None

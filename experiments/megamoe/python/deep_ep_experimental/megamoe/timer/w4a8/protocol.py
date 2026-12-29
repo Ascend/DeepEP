@@ -16,6 +16,7 @@ FIXED_NAMES = [
     "AIV_FINAL_CROSS_RANK_WAIT",
     "AIV_UNPERMUTE",
     "AIC_WAIT_INPUT_PREP",
+    "AIV_DEDUP_PREPASS",
 ]
 
 DYNAMIC_NAMES = [
@@ -127,9 +128,23 @@ def task_metadata(raw, core_id, logical_index, layout=LAYOUT):
     mask = (1 << 32) - 1
     expert = ((first >> 32) & mask) - 1
     row_start = first & mask
-    n_tile = ((second >> 32) & mask) - 1
+    high = (second >> 32) & mask
     row_count = second & mask
+    family = layout.names[dynamic_index // MAX_DYNAMIC_ITER]
+    remote_rows = None
+    combine_remote_rows_tag = 1 << 30
+    if family in ("AIV_COMBINE", "AIV_COMBINE_WAIT") and (high & combine_remote_rows_tag):
+        remote_rows = high & ~combine_remote_rows_tag
+        if expert < 0 or row_count == 0:
+            return {}
+        n_tile = -1
+    else:
+        n_tile = high - 1
     if expert < 0 or row_count == 0:
+        # Batched AIV_COMBINE slices clear slice coordinates before recording remote-row stats;
+        # keep the timing interval and wave ID without failing metadata decoding.
+        if family in ("AIV_COMBINE", "AIV_COMBINE_WAIT"):
+            return {}
         raise ValueError(f"invalid task metadata: core={core_id}, slot={dynamic_index}")
     result = dict(
         expert_id=expert,
@@ -138,7 +153,8 @@ def task_metadata(raw, core_id, logical_index, layout=LAYOUT):
         m_tile=row_start // 256,
         granularity="tile" if n_tile >= 0 else "slice",
     )
-    family = layout.names[dynamic_index // MAX_DYNAMIC_ITER]
+    if remote_rows is not None:
+        result["remote_rows"] = remote_rows
     if "_SHARED_" in family:
         result["expert_kind"] = "shared"
     if n_tile >= 0:

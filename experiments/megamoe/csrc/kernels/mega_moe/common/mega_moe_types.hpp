@@ -16,10 +16,7 @@
 #endif
 #include "../mc2_common/mc2_moe_context.hpp"
 
-template <class Schema>
-class BasicAscendTimerDevice;
-struct MegaMoeTimerSchema;
-using AscendTimerDevice = BasicAscendTimerDevice<MegaMoeTimerSchema>;
+class AscendTimerDevice;
 
 namespace MegaMoeImpl {
 
@@ -58,6 +55,7 @@ struct ExpertTokenRange {
 };
 
 using Mc2MoeContext = Mc2Aclnn::Mc2MoeContext;
+
 
 struct Bf16GMMAddrInfo {
     MegaMoeTrainTimerDevice* timer = nullptr;
@@ -109,6 +107,10 @@ struct GMMAddrInfo {
     __gm__ int32_t* sharedExpertGmm2TileCounter;
     uint32_t gmm1OutRowStride = 0;
     void* routedA8W4Pipeline = nullptr;
+    bool singleUsePackedWeight = false;
+    bool gmm2PairN512 = false;
+    // Cached 128-byte exec -> physical expert map (core-local stack/UB; null when natural order).
+    const uint8_t* execToPhys = nullptr;
     // 仅 Wave 调试采集设置；其他调用保持空指针。
     AscendTimerDevice* timer = nullptr;
 };

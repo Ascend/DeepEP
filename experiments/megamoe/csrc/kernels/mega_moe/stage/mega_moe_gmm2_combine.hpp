@@ -542,6 +542,8 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
         uint32_t kLoc = Get<K_VALUE>(blockCoord);
+        AscendTimerTileScope tileTimer(IsShared ? gmmAddrInfo.timer : nullptr, AscendTimer::AIC_SHARED_GMM2,
+                                       mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
 
         // Slice only builds tensor views. Keep it ahead of the synchronization waits so the
         // current tile's address calculation is not inserted into the compute critical path.
@@ -918,6 +920,11 @@ __aicore__ inline void RunGmm2A8W4(const AscendC::Shape<int64_t, int64_t, int64_
         GmmKernel::Config<true, 0, ElementA, ElementB, ElementC, ElementMxScaleA, ElementMxScaleB, false,
                           TopkWeightsPrefetch, IsShared, IsLayered, false, IsWaveFlagGrained, SourceGmm1Fused>;
     auto config = GmmConfig::BuildGmm2ProblemConfig(problemShape, blockJob, Gmm1TileM);
+    if constexpr (TokenCombine && !IsShared && !IsLayered) {
+        if (gmmAddrInfo.gmm2PairN512 && config.outputN % (2U * L1_TILE_N) == 0U && config.k <= 1024U) {
+            config.tileN = 2U * L1_TILE_N;
+        }
+    }
 
     GmmKernel::BlockScheduler scheduler({config.m, config.outputN, config.k},
                                         GmmKernel::BlockScheduler::Params{Te::MakeCoord(
@@ -953,7 +960,7 @@ __aicore__ inline void RunGmm2A8W4(const AscendC::Shape<int64_t, int64_t, int64_
 }
 
 // 紧凑 token 资源按累计行偏移寻址，专家固定资源按 expertIdx 寻址。
-template <typename WeightType, typename ActivationOutType, typename QuantScaleType>
+template <typename WeightType, typename ActivationOutType, typename QuantScaleType, bool ExpertOrder = false>
 __aicore__ inline void UpdateMoeExpertGmm2GlobalBuffer(const GmmExecutionConfig& gmmConfig,
                                                        const MoeSyncWorkspaceLayout& syncLayout,
                                                        const WorkspaceInfo& workspace,
@@ -979,12 +986,14 @@ __aicore__ inline void UpdateMoeExpertGmm2GlobalBuffer(const GmmExecutionConfig&
                                                                  sizeof(ActivationOutType);
     gmmAddrInfo.aScaleGlobal =
         workspace.activationQuantScalePtr + globalTokenStartIndex * activationScaleWidth * sizeof(QuantScaleType);
+    const uint32_t physical =
+        ExpertOrder ? static_cast<uint32_t>(gmmAddrInfo.execToPhys[state.expertIdx]) : state.expertIdx;
     gmmAddrInfo.bGlobal = GetExpertWeightAddr<WeightType>(
-        weights.weight2, gmmConfig.isPerExpertWeightTensor, state.expertIdx,
-        static_cast<uint64_t>(state.expertIdx) * tokenHiddenDim * activationOutputWidth / weightElementsPerByte);
+        weights.weight2, gmmConfig.isPerExpertWeightTensor, physical,
+        static_cast<uint64_t>(physical) * tokenHiddenDim * activationOutputWidth / weightElementsPerByte);
     gmmAddrInfo.bScaleGlobal = GetExpertWeightAddr<QuantScaleType>(
-        weights.weightScales2, gmmConfig.isPerExpertWeightTensor, state.expertIdx,
-        static_cast<uint64_t>(state.expertIdx) * tokenHiddenDim * activationScaleWidth);
+        weights.weightScales2, gmmConfig.isPerExpertWeightTensor, physical,
+        static_cast<uint64_t>(physical) * tokenHiddenDim * activationScaleWidth);
     gmmAddrInfo.activationToGmm2Flag =
         reinterpret_cast<__gm__ int32_t*>(workspace.flagActivationToGmm2Ptr) +
         static_cast<uint64_t>(state.expertIdx) * syncLayout.activationFlagSlotCountPerExpert +
@@ -1176,9 +1185,11 @@ __aicore__ inline __gm__ int32_t* GetTokenCombineReadyCounter(const Params& para
 // 独立游标/反向分核只置换 owner，循环分配仍恰有 min(tile数, AIC数) 个生产核。
 // 这让少 tile、尾 slice 不必等待空 AIC；所有行、所有 N 列完成前仍不能发送。
 __aicore__ inline uint32_t GetTokenCombineProducerCount(const MoeStageCommonConfig& common, const AivJobContext& job,
-                                                        uint32_t rowCount)
+                                                        uint32_t rowCount, uint32_t tileN = L1_TILE_N)
 {
-    const uint32_t tiles = GetGmm2SliceTiles<L1_TILE_M_256, L1_TILE_N>(rowCount, common.tokenHiddenDim);
+    const uint32_t tiles = tileN == 2U * L1_TILE_N
+                               ? GetGmm2SliceTiles<L1_TILE_M_256, 2U * L1_TILE_N>(rowCount, common.tokenHiddenDim)
+                               : GetGmm2SliceTiles<L1_TILE_M_256, L1_TILE_N>(rowCount, common.tokenHiddenDim);
     return GetGmm2ProducerCount(tiles, job.totalJobs);
 }
 

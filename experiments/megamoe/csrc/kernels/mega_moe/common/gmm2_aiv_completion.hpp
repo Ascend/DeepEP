@@ -7,7 +7,7 @@
 
 namespace MegaMoeImpl {
 
-// One FIX completion credit per AIC/AIV1 pair. Flags 0/1 are separate from
+// Counted FIX completion credits per AIC/AIV1 pair. Flags 0/1 are separate from
 // the AIV0 weight queues. The submitted sequence only announces a queued event.
 struct Gmm2AivCompletion {
     static constexpr uint32_t kMode = 4U;
@@ -15,9 +15,11 @@ struct Gmm2AivCompletion {
     static constexpr uint32_t kEmpty = 1U;
     static constexpr uint32_t kAiv1 = 16U;
 
-    __aicore__ static inline void InitConsumer()
+    __aicore__ static inline void InitConsumer(uint32_t credits = 1U)
     {
-        AscendC::CrossCoreSetFlag<kMode, PIPE_S>(kEmpty);
+        for (uint32_t i = 0U; i < credits; ++i) {
+            AscendC::CrossCoreSetFlag<kMode, PIPE_S>(kEmpty);
+        }
     }
 
     __aicore__ static inline void Submit(__gm__ int32_t* submitted, int32_t sequence)
@@ -32,6 +34,11 @@ struct Gmm2AivCompletion {
         return AscendC::ReadGmByPassDCache(submitted) > completed;
     }
 
+    __aicore__ static inline int32_t PendingCount(__gm__ int32_t* submitted, int32_t completed)
+    {
+        return AscendC::ReadGmByPassDCache(submitted) - completed;
+    }
+
     // After HasPending, FIX must finish before this AIC is counted as ready for its slice.
     __aicore__ static inline void Acknowledge(__gm__ int32_t* sliceReady, int32_t& completed)
     {
@@ -41,9 +48,11 @@ struct Gmm2AivCompletion {
         ++completed;
     }
 
-    __aicore__ static inline void Drain(AscendC::TEventID fenceEvent)
+    __aicore__ static inline void Drain(AscendC::TEventID fenceEvent, uint32_t credits = 1U)
     {
-        AscendC::CrossCoreWaitFlag<kMode, PIPE_FIX>(kAiv1 | kEmpty);
+        for (uint32_t i = 0U; i < credits; ++i) {
+            AscendC::CrossCoreWaitFlag<kMode, PIPE_FIX>(kAiv1 | kEmpty);
+        }
         AscendC::SetFlag<AscendC::HardEvent::FIX_S>(fenceEvent);
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(fenceEvent);
     }

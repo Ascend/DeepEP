@@ -40,7 +40,8 @@ __aicore__ inline uint32_t CompactExpertRoutes(AscendC::LocalTensor<int32_t> rou
 // GetSpr()/V-to-scalar round trip is needed.
 __simd_vf__ inline void RelayCompactRoutesVF(__ubuf__ int32_t* topkIds, __ubuf__ int32_t* routeIndices,
                                              __ubuf__ int32_t* counts, uint32_t itemCount, uint32_t topK,
-                                             int32_t expertBegin, uint32_t expertCount, uint32_t routeStrideItems)
+                                             int32_t expertBegin, uint32_t expertCount, uint32_t routeStrideItems,
+                                             uint32_t itemBegin = 0U)
 {
     (void)topK;
     constexpr uint32_t ELEMENTS_PER_VECTOR = AscendC::GetVecLen() / sizeof(int32_t);
@@ -64,7 +65,7 @@ __simd_vf__ inline void RelayCompactRoutesVF(__ubuf__ int32_t* topkIds, __ubuf__
             uint32_t remaining = itemCount - offset;
             AscendC::Reg::MaskReg activeMask = AscendC::Reg::UpdateMask<int32_t>(remaining);
             AscendC::Reg::LoadAlign(idsReg, topkIds + offset);
-            AscendC::Reg::Arange(indexReg, static_cast<int32_t>(offset));
+            AscendC::Reg::Arange(indexReg, static_cast<int32_t>(itemBegin + offset));
             AscendC::Reg::MaskReg matchMask;
             AscendC::Reg::Compares<int32_t, AscendC::CMPMODE::EQ>(
                 matchMask, idsReg, expertBegin + static_cast<int32_t>(expert), activeMask);

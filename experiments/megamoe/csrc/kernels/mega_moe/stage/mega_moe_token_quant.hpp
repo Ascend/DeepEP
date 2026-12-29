@@ -24,7 +24,8 @@ struct QuantProcessConfig {
  * 与 host CalcDispatchBufferConfig 的 copyBufferBytes 契约恒相等。
  */
 template <typename ActivationType, typename QuantScaleOutType, bool TopkWeightsPrefetch, uint32_t AElemsPerByte>
-__aicore__ inline QuantProcessConfig CreateQuantProcessConfig(uint32_t tokenHiddenDim, const Params& params)
+__aicore__ inline QuantProcessConfig CreateQuantProcessConfig(uint32_t tokenHiddenDim, const Params& params,
+                                                              bool packDedupWeights = false)
 {
     uint32_t quantScaleNumAlignPerToken = Ops::Base::CeilDiv(tokenHiddenDim, static_cast<uint32_t>(ALIGN_32));
     uint32_t quantTokenAlignBytes =
@@ -32,7 +33,7 @@ __aicore__ inline QuantProcessConfig CreateQuantProcessConfig(uint32_t tokenHidd
     uint32_t quantScaleAlignBytes = Ops::Base::CeilAlign(
         quantScaleNumAlignPerToken * static_cast<uint32_t>(sizeof(QuantScaleOutType)), static_cast<uint32_t>(ALIGN_32));
     uint32_t quantTokenScaleAlignBytes = quantTokenAlignBytes + quantScaleAlignBytes;
-    if constexpr (TopkWeightsPrefetch) {
+    if (TopkWeightsPrefetch || packDedupWeights) {
         uint32_t weightAlignBytes = Ops::Base::CeilAlign(static_cast<uint32_t>(params.tilingData->topK * sizeof(float)),
                                                          static_cast<uint32_t>(ALIGN_32));
         quantTokenScaleAlignBytes += weightAlignBytes;
@@ -86,7 +87,7 @@ __aicore__ inline void LoadTopkWeightsToUb(const Params& params, const QuantProc
 
 // 原型：MegaMoe::QuantProcessInRank。量化一个逻辑 AIV 任务负责的本卡 token。
 // FP8 输入只重排为原来的逐 token 通信记录；不解量化、不重复量化。
-template <typename ActivationType>
+template <typename TopkWeightsType, bool PackWeights, typename ActivationType>
 __aicore__ inline void PackFp8LocalTokens(const WorkRange& range, uint32_t hidden, const Params& params,
                                           const QuantProcessConfig& config,
                                           QuantProcessScratch<ActivationType>& scratch)
@@ -107,6 +108,12 @@ __aicore__ inline void PackFp8LocalTokens(const WorkRange& range, uint32_t hidde
         DataCopyPad(buffer, input[row * hidden], {1U, hidden, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
         DataCopyPad(buffer[config.quantTokenAlignBytes], scales[row * scaleBytes], {1U, scaleBytes, 0U, 0U, 0U},
                     {false, 0U, 0U, 0U});
+        if constexpr (PackWeights) {
+            static_assert(Std::IsSame<TopkWeightsType, float>::value,
+                          "PackFp8LocalTokens with PackWeights requires float TopkWeightsType");
+            auto& slot = index % DOUBLE_BUFFER == 0 ? scratch.xOutTensor0 : scratch.xOutTensor1;
+            LoadTopkWeightsToUb<TopkWeightsType, ActivationType, true>(params, config, scratch, slot, row, event);
+        }
         SetFlag<HardEvent::MTE2_MTE3>(event);
         WaitFlag<HardEvent::MTE2_MTE3>(event);
         DataCopyPad(output[row * config.quantTokenScaleAlignBytes], buffer,
@@ -118,7 +125,7 @@ __aicore__ inline void PackFp8LocalTokens(const WorkRange& range, uint32_t hidde
 }
 
 template <int32_t QuantMode, typename QuantOutType, typename ActivationType, typename TopkWeightsType,
-          bool TopkWeightsPrefetch>
+          bool TopkWeightsPrefetch, bool PackFp8Weights = false>
 __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeStageCommonConfig& common,
                                            const Params& params, const QuantProcessConfig& config,
                                            QuantProcessScratch<ActivationType>& scratch)
@@ -132,7 +139,7 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
     }
     uint32_t hiddenDim = common.tokenHiddenDim;
     if (params.inputScaleGmAddr != nullptr) {
-        PackFp8LocalTokens(tokenRange, hiddenDim, params, config, scratch);
+        PackFp8LocalTokens<TopkWeightsType, PackFp8Weights>(tokenRange, hiddenDim, params, config, scratch);
         return;
     }
     GlobalTensor<bfloat16_t> srcGlobalTensor;

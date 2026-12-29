@@ -2,6 +2,7 @@
 // Modified by SimpleBright_Man 2026
 
 #include <torch/extension.h>
+#include <pybind11/stl.h>
 #include "plan.hpp"
 #include "host_utils.hpp"
 #include "plan_urma.hpp"
@@ -50,6 +51,7 @@ PYBIND11_MODULE(_C, module)
     module.def("allocate_timer", &deepep::megamoe::allocate_timer, py::arg("example"), py::arg("backend") = "mte");
     module.def("_prefix_capacity", &deepep::megamoe::prefix_capacity);
     module.def("_inference_max_recv_tokens", &deepep::megamoe::InferenceMaxRecvTokens);
+    module.def("_plan_options", [] { return py::bytes(Plan::options()); });
     py::class_<Plan>(module, "Plan")
         .def(py::init<torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, uint64_t,
                       uint64_t, int64_t, int64_t, bool, bool, c10::optional<torch::Tensor>, const std::string&,
@@ -80,6 +82,8 @@ PYBIND11_MODULE(_C, module)
         .def("prepare_local_compute", &Plan::prepare_local_compute, py::arg("data"), py::arg("scales"),
              py::arg("counts"))
         .def("local_compute_output", &Plan::local_compute_output)
+        .def_property_readonly("dedup_available", &Plan::dedup_available)
+        .def_property_readonly("_route_info", &Plan::route_info)
         .def_property_readonly("optimized_available", &Plan::optimized_available)
         .def_property_readonly("workspace_bytes", &Plan::workspace_bytes)
         .def_property_readonly("workspace_tensor", &Plan::workspace_tensor)

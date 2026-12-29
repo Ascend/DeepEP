@@ -94,3 +94,27 @@ def test_truncated_and_overflow_rejected(raw_file):
 def test_sync_alignment_is_explicit_and_requires_anchor():
     with pytest.raises(ValueError, match="missing"):
         synchronized_rank_bases({0: [{"name": "AIC_GMM1", "start_cycle": 100, "end_cycle": 200}]})
+
+
+def test_combine_remote_rows_tag_metadata_decoding():
+    raw = [0] * p.TOTAL_BUFFER_SIZE
+    core_id = 1
+    family_idx = p.LAYOUT.names.index("AIV_COMBINE")
+    logical_index = len(p.FIXED_NAMES) + family_idx * p.MAX_DYNAMIC_ITER
+    dynamic_index = logical_index - len(p.FIXED_NAMES)
+    offset = p.LAYOUT.metadata_offset + (core_id * len(p.LAYOUT.names) * p.MAX_DYNAMIC_ITER + dynamic_index) * 2
+    tag = 1 << 30
+    # Single-expert slice: expert_id=7, row_start=64, row_count=32, remote_rows=19.
+    raw[offset] = ((7 + 1) << 32) | 64
+    raw[offset + 1] = ((tag | 19) << 32) | 32
+    meta = p.task_metadata(raw, core_id, logical_index)
+    assert meta["expert_id"] == 7
+    assert meta["row_start"] == 64
+    assert meta["row_count"] == 32
+    assert meta["granularity"] == "slice"
+    assert meta["remote_rows"] == 19
+    assert "n_tile" not in meta
+    # Multi-expert batched slice: cleared coordinates (expert=-1, row_count=0) return {}.
+    raw[offset] = 0
+    raw[offset + 1] = (tag | 25) << 32
+    assert p.task_metadata(raw, core_id, logical_index) == {}

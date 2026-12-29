@@ -5,6 +5,7 @@
 #define MEGA_MOE_SEND_MASK_H
 
 #include "../common/mega_moe_utils.hpp"
+#include "../common/mega_moe_dedup_layout.hpp"
 #include "mega_moe_route_compact.hpp"
 
 namespace MegaMoeImpl {
@@ -124,6 +125,64 @@ __aicore__ inline void GatherAndSendExpertCompactRouteBatch(const MoeStageCommon
     }
 }
 
+__aicore__ __attribute__((noinline)) inline bool GatherAndSendBatchedCompactRoutes(
+    const MoeStageCommonConfig& common, GM_ADDR* winRankAddr, const SendMaskConfig& config, SendMaskScratch& scratch,
+    GlobalTensor<int32_t>& topkIdsGm, int32_t ownedExpertBegin, int32_t ownedExpertNum)
+{
+    const auto& buffer = config.bufferConfig;
+    // The batch may cut two different tokens. One occurrence per token fits,
+    // including both boundary tokens, as in the regular SendMask ring.
+    const uint32_t items = buffer.routeItemsPerBatch;
+    const uint32_t tokenSpan = (items + 2U * common.topK - 2U) / common.topK;
+    const uint32_t stride = Ops::Base::CeilAlign(tokenSpan, uint32_t{64});
+    const uint32_t slots = buffer.bufferCount * buffer.bufferBytes / (sizeof(int32_t) * stride);
+    if (slots < 2U) return false;
+    const uint32_t count = static_cast<uint32_t>(ownedExpertNum);
+    const uint32_t expertsPerVF = slots < count ? slots : count;
+    auto routes = scratch.routeRingTensor.template ReinterpretCast<int32_t>();
+    auto batchCounts = scratch.topkIndexTensor;
+    GlobalTensor<int32_t> dst;
+    Duplicate(scratch.sendCntAccTensor, int32_t{0}, count);
+    const uint32_t total = common.tokenNum * common.topK;
+    for (uint32_t start = 0U; start < total; start += items) {
+        const uint32_t valid = total - start < items ? total - start : items;
+        DataCopyPad(scratch.topkIdsTensor, topkIdsGm[start], {1U, valid * uint32_t(sizeof(int32_t)), 0U, 0U, 0U},
+                    {false, 0U, 0U, 0U});
+        SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID1>();
+        for (uint32_t base = 0U; base < count; base += expertsPerVF) {
+            const uint32_t experts = count - base < expertsPerVF ? count - base : expertsPerVF;
+            asc_vf_call<RelayCompactRoutesVF>(
+                reinterpret_cast<__ubuf__ int32_t*>(scratch.topkIdsTensor.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ int32_t*>(routes.GetPhyAddr()),
+                reinterpret_cast<__ubuf__ int32_t*>(batchCounts.GetPhyAddr()), valid, common.topK,
+                ownedExpertBegin + static_cast<int32_t>(base), experts, stride, start);
+            SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID2>();
+            SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID3>();
+            for (uint32_t i = 0U; i < experts; ++i) {
+                const uint32_t offset = base + i;
+                const uint32_t previous = scratch.sendCntAccTensor.GetValue(offset);
+                const uint32_t matched = batchCounts.GetValue(i);
+                const uint32_t remaining = common.tokenNum - previous;
+                const uint32_t copied = matched < remaining ? matched : remaining;
+                if (copied == 0U) continue;
+                scratch.sendCntAccTensor.SetValue(offset, previous + copied);
+                const uint32_t expert = ownedExpertBegin + offset;
+                const uint32_t destinationRank = expert / common.moeExpertPerRank;
+                const uint32_t localExpert = expert % common.moeExpertPerRank;
+                const uint64_t dstOffset = config.routeIndexWinOffset +
+                    (uint64_t(localExpert) * common.worldSize + common.rankId) * config.routeIndexAlignSize +
+                    uint64_t(previous) * sizeof(int32_t);
+                dst.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(winRankAddr[destinationRank] + dstOffset));
+                DataCopyPad(dst, routes[i * stride], {1U, copied * uint32_t(sizeof(int32_t)), 0U, 0U, 0U});
+            }
+            SyncFuncStatic<HardEvent::MTE3_V, SYNC_EVENT_ID3>();
+        }
+        SyncFuncStatic<HardEvent::V_MTE2, SYNC_EVENT_ID1>();
+    }
+    SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID3>();
+    return true;
+}
+
 // 将本核连续专家区间的 raw count 发布到各目标 rank 的 [localExpert][sourceRank] 表。
 __aicore__ inline void PublishExpertCounts(const MoeStageCommonConfig& common, GM_ADDR* winRankAddr,
                                            const SendMaskConfig& config, const SendMaskScratch& scratch,
@@ -183,8 +242,16 @@ __aicore__ inline void PublishExpertCounts(const MoeStageCommonConfig& common, G
     SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID3>();
 }
 
+template <bool RailPackets>
+__aicore__ inline bool TrySingleBatchCompactRoutes(const MoeStageCommonConfig& common, GM_ADDR* winRankAddr,
+                                                   const SendMaskConfig& config, SendMaskScratch& scratch,
+                                                   GlobalTensor<int32_t>& topkIdsGm, int32_t ownedExpertBegin,
+                                                   int32_t ownedExpertNum, int32_t sourceRank, int32_t srcTokenNum,
+                                                   uint64_t items);
+
 // Prefill 和不适用 rail 分组的形状保留直发 route：连续 quotient/remainder
 // 专家分配，count 按目标 rank 合并成二维 strided copy。
+template <bool AllowBatched>
 __aicore__ inline void GatherAndSendExpertCompactRoutesDirect(const AivJobContext& job,
                                                               const MoeStageCommonConfig& common, const Params& params,
                                                               GM_ADDR* winRankAddr, const SendMaskConfig& config,
@@ -210,19 +277,32 @@ __aicore__ inline void GatherAndSendExpertCompactRoutesDirect(const AivJobContex
 
     GlobalTensor<int32_t> topkIdsGm;
     topkIdsGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
-    GlobalTensor<int32_t> dstRouteIndexGm;
-    Duplicate<int32_t>(scratch.sendCntAccTensor, 0, ownedExpertNum);
-    SyncFuncStatic<AscendC::HardEvent::V_S, SYNC_EVENT_ID2>();
+    const uint64_t items = uint64_t(common.tokenNum) * common.topK;
+    const bool single = params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 &&
+        TrySingleBatchCompactRoutes<false>(common, winRankAddr, config, scratch, topkIdsGm, ownedExpertBegin,
+                                           ownedExpertNum, common.rankId, common.tokenNum, items);
+    bool batched = false;
+    if constexpr (AllowBatched) {
+        // The caller supplies both sub-blocks for S=0 and AIV1 only for shared prefill.
+        batched = !single && (params.tilingData->dedupMode & DEDUP_ROUTE_BATCHED) &&
+            GatherAndSendBatchedCompactRoutes(common, winRankAddr, config, scratch, topkIdsGm, ownedExpertBegin,
+                                              ownedExpertNum);
+    }
+    if (!single && !batched) {
+        GlobalTensor<int32_t> dstRouteIndexGm;
+        Duplicate<int32_t>(scratch.sendCntAccTensor, 0, ownedExpertNum);
+        SyncFuncStatic<AscendC::HardEvent::V_S, SYNC_EVENT_ID2>();
 
-    for (int32_t bufferIdx = 0; bufferIdx < bufferConfig.bufferCount; ++bufferIdx) {
-        SetFlag<AscendC::HardEvent::MTE3_V>(static_cast<TEventID>(bufferIdx));
-    }
-    for (int32_t batchIdx = 0; batchIdx < bufferConfig.routeBatchCount; ++batchIdx) {
-        GatherAndSendExpertCompactRouteBatch(common, winRankAddr, config, scratch, topkIdsGm, dstRouteIndexGm,
-                                             ownedExpertBegin, ownedExpertNum, batchIdx);
-    }
-    for (int32_t bufferIdx = 0; bufferIdx < bufferConfig.bufferCount; ++bufferIdx) {
-        WaitFlag<AscendC::HardEvent::MTE3_V>(static_cast<TEventID>(bufferIdx));
+        for (int32_t bufferIdx = 0; bufferIdx < bufferConfig.bufferCount; ++bufferIdx) {
+            SetFlag<AscendC::HardEvent::MTE3_V>(static_cast<TEventID>(bufferIdx));
+        }
+        for (int32_t batchIdx = 0; batchIdx < bufferConfig.routeBatchCount; ++batchIdx) {
+            GatherAndSendExpertCompactRouteBatch(common, winRankAddr, config, scratch, topkIdsGm, dstRouteIndexGm,
+                                                 ownedExpertBegin, ownedExpertNum, batchIdx);
+        }
+        for (int32_t bufferIdx = 0; bufferIdx < bufferConfig.bufferCount; ++bufferIdx) {
+            WaitFlag<AscendC::HardEvent::MTE3_V>(static_cast<TEventID>(bufferIdx));
+        }
     }
     __gm__ int32_t* launchCountSlot =
         reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
@@ -238,28 +318,28 @@ __aicore__ inline int32_t RailItemsPerBatch(const MegaMoeSendMaskBufferConfig& c
     return config.routeItemsPerBatch / RAIL_PACKET_WORDS * RAIL_PACKET_DATA_WORDS;
 }
 
-// 只在所有包标记匹配后消费数据，允许网络以任意次序交付这些包。
-// 第一个包的标记还给出实际 item 数，因而可变 BS 和零 token 不必发送定容 padding 包。
-__aicore__ inline int32_t WaitRailPacketArrival(__gm__ int32_t* slot, int32_t expectEpoch)
+// All ranks prepare the same BS. Never derive the number of packets to poll from a received word.
+__aicore__ inline void WaitRailPacketArrival(__gm__ int32_t* slot, uint32_t epoch, uint32_t items)
 {
-    int32_t firstMarker = ReadGmByPassDCache(slot + RAIL_PACKET_DATA_WORDS);
-    while ((static_cast<uint32_t>(firstMarker) >> 24) != static_cast<uint32_t>(expectEpoch)) {
-        int64_t startCycle = AscendC::GetSystemCycle();
-        while (AscendC::GetSystemCycle() - startCycle < GM_FLAG_POLL_BACKOFF_CYCLES) {
-        }
-        firstMarker = ReadGmByPassDCache(slot + RAIL_PACKET_DATA_WORDS);
+    const int32_t expected = static_cast<int32_t>(RailPacketMarker(epoch, items));
+    const uint32_t packets = RailPacketCount(items);
+    for (uint32_t packet = 0; packet < packets; ++packet) {
+        WaitUntilGmFlagEquals(slot + packet * RAIL_PACKET_WORDS + RAIL_PACKET_DATA_WORDS, expected);
     }
-    const int32_t totalItems = firstMarker & 0x00FFFFFF;
-    const int32_t packetCount = (totalItems + RAIL_PACKET_DATA_WORDS - 1U) / RAIL_PACKET_DATA_WORDS;
-    for (int32_t packet = 1; packet < packetCount; ++packet) {
-        __gm__ int32_t* marker = slot + packet * RAIL_PACKET_WORDS + RAIL_PACKET_DATA_WORDS;
-        while (ReadGmByPassDCache(marker) != firstMarker) {
-            int64_t startCycle = AscendC::GetSystemCycle();
-            while (AscendC::GetSystemCycle() - startCycle < GM_FLAG_POLL_BACKOFF_CYCLES) {
-            }
+}
+
+// All local relays have finished reading. Retire each marker before the output rank sync
+// so even a sparse Decode that reuses the same 7-bit epoch cannot consume an old packet.
+__aicore__ inline void RetireRailPacketMarkers(const AivJobContext& job, const MoeStageCommonConfig& common,
+                                               const SendMaskConfig& config, GM_ADDR railBase)
+{
+    const uint32_t packets = RailPacketCount(common.tokenNum * common.topK);
+    for (uint32_t packet = job.jobIndex; packet < packets; packet += job.totalJobs) {
+        for (uint32_t server = 0; server < config.serverNum; ++server) {
+            auto slot = reinterpret_cast<__gm__ int32_t*>(railBase + server * config.railTopkIdsSlotBytes);
+            WriteGmByPassDCache(slot + packet * RAIL_PACKET_WORDS + RAIL_PACKET_DATA_WORDS, 0);
         }
     }
-    return totalItems;
 }
 
 // Compact MTE2 去掉每包的末尾标记，UB 中仍为原来的连续 topkIds。
@@ -297,7 +377,7 @@ __aicore__ inline void SendTopkIdsToRailServer(const MoeStageCommonConfig& commo
         reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
                                           static_cast<uint64_t>(targetServerIdx) * RANK_SYNC_COUNTER_SLOT_BYTES);
     const uint32_t epoch = ((ReadGmByPassDCache(launchCountSlot) + 1) & 0x7F) | 0x80;
-    const int32_t marker = static_cast<int32_t>((epoch << 24) | static_cast<uint32_t>(totalItems));
+    const int32_t marker = static_cast<int32_t>(RailPacketMarker(epoch, totalItems));
     GlobalTensor<int32_t> topkIdsGm;
     topkIdsGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
     GlobalTensor<int32_t> dstRailGm;
@@ -537,16 +617,19 @@ __aicore__ inline void CalcRailRelayExpertRange(uint32_t serverExpertNum, uint32
 
 // 单批且 UB 足够时，一次 VF 生成本核所有专家的 route/count，再连续提交 route DMA。
 // 复用现有 ring 或 topkIndex 区，不增加 UB/tiling 空间；其余规格保持分批 ring 路径。
-__aicore__ inline bool TryRelayCompactRoutes(const MoeStageCommonConfig& common, GM_ADDR* winRankAddr,
-                                             const SendMaskConfig& config, SendMaskScratch& scratch,
-                                             GlobalTensor<int32_t>& topkIdsGm, int32_t ownedExpertBegin,
-                                             int32_t ownedExpertNum, int32_t sourceRank, int32_t srcTokenNum,
-                                             int32_t realSendTotalNum)
+template <bool RailPackets>
+__aicore__ inline bool TrySingleBatchCompactRoutes(const MoeStageCommonConfig& common, GM_ADDR* winRankAddr,
+                                                   const SendMaskConfig& config, SendMaskScratch& scratch,
+                                                   GlobalTensor<int32_t>& topkIdsGm, int32_t ownedExpertBegin,
+                                                   int32_t ownedExpertNum, int32_t sourceRank, int32_t srcTokenNum,
+                                                   uint64_t items)
 {
     const MegaMoeSendMaskBufferConfig& bufferConfig = config.bufferConfig;
-    if (realSendTotalNum <= 0 || realSendTotalNum > RailItemsPerBatch(bufferConfig)) {
+    const int32_t capacity = RailPackets ? RailItemsPerBatch(bufferConfig) : bufferConfig.routeItemsPerBatch;
+    if (capacity <= 0 || items == 0U || items > static_cast<uint64_t>(capacity)) {
         return false;
     }
+    const int32_t realSendTotalNum = static_cast<int32_t>(items);
     const uint32_t routeStrideItems =
         (static_cast<uint32_t>(srcTokenNum) + INT32_PER_256B - 1U) / INT32_PER_256B * INT32_PER_256B;
     const uint64_t routeBytes = static_cast<uint64_t>(ownedExpertNum) * routeStrideItems * sizeof(int32_t);
@@ -558,12 +641,19 @@ __aicore__ inline bool TryRelayCompactRoutes(const MoeStageCommonConfig& common,
         }
         routeTensor = scratch.topkIndexTensor;
     }
-    LoadRailTopkIdsBatch(config, scratch, topkIdsGm, 0, realSendTotalNum);
+    if constexpr (RailPackets) {
+        LoadRailTopkIdsBatch(config, scratch, topkIdsGm, 0, realSendTotalNum);
+    } else {
+        DataCopyPad(scratch.topkIdsTensor, topkIdsGm,
+                    {1U, static_cast<uint32_t>(realSendTotalNum * sizeof(int32_t)), 0U, 0U, 0U},
+                    {false, 0U, 0U, 0U});
+        SyncFuncStatic<AscendC::HardEvent::MTE2_V, SYNC_EVENT_ID1>();
+    }
     RelayCompactRoutesVF(reinterpret_cast<__ubuf__ int32_t*>(scratch.topkIdsTensor.GetPhyAddr()),
                          reinterpret_cast<__ubuf__ int32_t*>(routeTensor.GetPhyAddr()),
                          reinterpret_cast<__ubuf__ int32_t*>(scratch.sendCntAccTensor.GetPhyAddr()),
                          static_cast<uint32_t>(realSendTotalNum), common.topK, ownedExpertBegin,
-                         static_cast<uint32_t>(ownedExpertNum), routeStrideItems);
+                         static_cast<uint32_t>(ownedExpertNum), routeStrideItems, 0U);
     SyncFuncStatic<AscendC::HardEvent::V_S, SYNC_EVENT_ID2>();
     SyncFuncStatic<AscendC::HardEvent::V_MTE3, SYNC_EVENT_ID3>();
     GlobalTensor<int32_t> dstRouteGm;
@@ -610,15 +700,16 @@ __aicore__ inline void RelayRailTopkIdsToExperts(const MoeStageCommonConfig& com
         reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
                                           static_cast<uint64_t>(aivCoreIdx) * RANK_SYNC_COUNTER_SLOT_BYTES);
     int32_t expectEpoch = ((ReadGmByPassDCache(launchCountSlot) + 1) & 0x7F) | 0x80;
-    const int32_t realSendTotalNum = WaitRailPacketArrival(railSlotBase, expectEpoch);
-    const int32_t srcTokenNum = realSendTotalNum / static_cast<int32_t>(common.topK);
+    const int32_t srcTokenNum = static_cast<int32_t>(common.tokenNum);
+    const int32_t realSendTotalNum = static_cast<int32_t>(common.tokenNum * common.topK);
+    WaitRailPacketArrival(railSlotBase, expectEpoch, realSendTotalNum);
     const int32_t sourceRank = static_cast<int32_t>(relayIdx * static_cast<uint32_t>(MEGA_MOE_SERVER_SIZE) +
                                                     common.rankId % static_cast<uint32_t>(MEGA_MOE_SERVER_SIZE));
 
     GlobalTensor<int32_t> topkIdsGm;
     topkIdsGm.SetGlobalBuffer(railSlotBase);
-    if (TryRelayCompactRoutes(common, winRankAddr, config, scratch, topkIdsGm, ownedExpertBegin, ownedExpertNum,
-                              sourceRank, srcTokenNum, realSendTotalNum)) {
+    if (TrySingleBatchCompactRoutes<true>(common, winRankAddr, config, scratch, topkIdsGm, ownedExpertBegin,
+                                          ownedExpertNum, sourceRank, srcTokenNum, realSendTotalNum)) {
         PublishRailExpertCounts(common, winRankAddr, config, scratch, ownedExpertBegin, ownedExpertNum, sourceRank,
                                 expectEpoch);
         return;
@@ -699,6 +790,7 @@ __aicore__ inline void GatherAndSendExpertCompactRoutesRail(const AivJobContext&
 }
 
 // Decode uses rail packets and source-major counts; prefill keeps its original wire protocol.
+template <bool AllowBatched = false>
 __aicore__ inline void GatherAndSendExpertCompactRoutes(const AivJobContext& job, const MoeStageCommonConfig& common,
                                                         const Params& params, GM_ADDR* winRankAddr,
                                                         const SendMaskConfig& config, SendMaskScratch& scratch)
@@ -706,7 +798,7 @@ __aicore__ inline void GatherAndSendExpertCompactRoutes(const AivJobContext& job
     if (UseDecodeRailRouting(params.tilingData)) {
         GatherAndSendExpertCompactRoutesRail(job, common, params, winRankAddr, config, scratch);
     } else {
-        GatherAndSendExpertCompactRoutesDirect(job, common, params, winRankAddr, config, scratch);
+        GatherAndSendExpertCompactRoutesDirect<AllowBatched>(job, common, params, winRankAddr, config, scratch);
     }
 }
 

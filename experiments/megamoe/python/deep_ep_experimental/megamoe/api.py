@@ -60,6 +60,16 @@ def _extension():
     return extension
 
 
+def _ep4_options():
+    # Keep process-local diagnostics out of the collective signature.
+    keys = (
+        "DEDUP", "EP4_MXFP8_DEDUP_COMBINE", "EP4_EXPERT_ORDER", "EP4_W0_GROUPS",
+        "EP4_WS_COMBINE", "EP4_GMM2_N512", "EP4_MXFP8_COMBINE_OPT",
+        "EP4_MXFP8_UNPERMUTE_OPT", "EP4_FAST_INIT", "EP4_UB216",
+    )
+    return tuple(os.environ.get("DEEPEP_MEGAMOE_" + key) for key in keys)
+
+
 def _matching_hccl(dist, group):
     if not dist.is_initialized():
         return None
@@ -389,6 +399,8 @@ class SymmBuffer:
         )
         if self._ll_view:
             config += ("mixed_ll",)
+        if size == 4 and mma_type == "fp8xfp4":
+            config += (_ep4_options(),)
         collective_check(group, "configuration", error, config)
         ext = _extension()
         mte_symm_bytes = 0
@@ -895,7 +907,9 @@ class SymmBuffer:
                 raise ValueError("Legacy A8W4 weights require fixed counts and post-GMM2 weighting")
             if self.variable_token_counts and (prepared is None or not prepared.all_equal or bs != prepared.local_bs):
                 raise ValueError("Legacy A8W4 weights need equal BS. Call prepare on all ranks or use fixed counts")
-        plan_key = (bs, call_backend, force_s0_mte, fallback, protocol, legacy)
+        ext = _extension()
+        plan_opts = ext._plan_options() if hasattr(ext, "_plan_options") else b""
+        plan_key = (bs, call_backend, force_s0_mte, fallback, protocol, legacy, plan_opts)
         if self._plan_key == plan_key and self._plan is not None:
             if capturing:
                 if getattr(self._plan, "compute_replay_enabled", False):
@@ -1119,7 +1133,12 @@ class SymmBuffer:
             except Exception as failure:
                 error = str(failure)
             stage = "prepare complete" if self.variable_token_counts else f"prepare BS={bs}"
-            collective_check(self.group, stage, error)
+            active_key = candidate[2] if candidate is not None else self._plan_key
+            raw_opts = active_key[6] if active_key is not None and len(active_key) > 6 else None
+            if isinstance(raw_opts, (bytes, bytearray)):
+                raw_opts = raw_opts.hex()
+            plan_opts = raw_opts or None
+            collective_check(self.group, stage, error, plan_opts)
             self._commit_prepared(candidate, prepared, keep_ll)
         return self
 
@@ -2129,13 +2148,44 @@ def _run(
             else:
                 native_args = ()
                 optimized = getattr(b._plan, "optimized_available", False)
+                dedup = getattr(b._plan, "dedup_available", False)
+                l1_legacy_key = fused if getattr(l1_weights, "fused", None) is not None else None
+                l2_legacy_key = True if getattr(l2_weights, "fused", None) is not None else None
+                dedup_legacy_ready = (not capturing) or (
+                    l1_legacy_key in (getattr(l1_weights, "_legacy_layouts", None) or {})
+                    and l2_legacy_key in (getattr(l2_weights, "_legacy_layouts", None) or {})
+                )
+                can_use_dedup = (
+                    dedup
+                    and not native_a4
+                    and not ll
+                    and activation_clamp is None
+                    and rms_weight is None
+                    and not soft_clamp
+                    and routed_table is None
+                    and shared_table is None
+                    and not replay_active
+                    and not force_s0_mte
+                    and shared[0] is None
+                    and (
+                        not tiled
+                        or (
+                            routed_owner is None
+                            and getattr(l1_weights, "_allow_legacy_fallback", False)
+                            and getattr(l2_weights, "_allow_legacy_fallback", False)
+                            and dedup_legacy_ready
+                        )
+                    )
+                )
                 if activation_clamp is not None and not optimized:
                     raise ValueError("Activation clamp requires an optimized MegaMoE plan")
                 if (
                     tiled
                     and routed_owner is None
                     and (
-                        not optimized or (shared[0] is not None and not force_s0_mte and shared[0].dtype == torch.uint8)
+                        can_use_dedup
+                        or not optimized
+                        or (shared[0] is not None and not force_s0_mte and shared[0].dtype == torch.uint8)
                     )
                 ):
                     w1, s1 = l1_weights.select_legacy(fused, runtime.stream, capturing=capturing)
@@ -2155,7 +2205,7 @@ def _run(
                 ):
                     (w1, s1), (w2, s2), routed_table = routed_owner.select_for_call("fused" if fused else "planar")
                     tiled = False
-                use_optimized = optimized and (native_a4 or tiled or w1.dtype == torch.float8_e4m3fn)
+                use_optimized = optimized and (not can_use_dedup) and (native_a4 or tiled or w1.dtype == torch.float8_e4m3fn)
                 call_shared = (None, None, None, None) if force_s0_mte else shared
                 if ll and (
                     not use_optimized

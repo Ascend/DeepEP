@@ -11,9 +11,11 @@
  */
 
 #include "../common/mega_moe_utils.hpp"
+#include "../common/ascend_timer_v2_device.hpp"
 #include "csrc/kernels/common/mega_moe_peer_rows.hpp"
 #include "mega_moe_token_quant.hpp"
 #include "mega_moe_count_arrival.hpp"
+#include "mega_moe_ep4_count_sort.hpp"
 
 namespace MegaMoeImpl {
 
@@ -572,11 +574,12 @@ __aicore__ inline void LoadMteExpertCounts(const MoeStageCommonConfig& common, c
 
 // Wave 进入逐专家流水前一次准备完整 count 表；每个物理 block 只发布一次 ready。
 // W4 Wave-ahead 路径同时将 prefix 持久化到 GM，避免后续 Activation 覆盖 UB 后丢失 Dispatch 状态。
-template <bool NeedCumsumReload = false, typename ActivationType>
+template <bool NeedCumsumReload = false, bool ExpertOrder = false, typename ActivationType>
 __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfig& common,
                                                        const BlockWorkspaceContext& countWorkspace,
                                                        const Params& params,
-                                                       TokenDispatchScratch<ActivationType>& scratch)
+                                                       TokenDispatchScratch<ActivationType>& scratch,
+                                                       AscendTimerDevice* timer = nullptr)
 {
     if constexpr (g_coreType == AIC) {
         return;
@@ -588,6 +591,16 @@ __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfi
     uint32_t rawCountElementCount = common.worldSize * common.moeExpertPerRank;
     // 每次重新准备输入路由都失效缓存。不能仅靠 expertId，否则重复 launch 可能复用旧计数。
     scratch.peerRowLimitsCache = {};
+    if constexpr (ExpertOrder) {
+        if (GetBlockIdx() / GetTaskRation() != 0U) {
+            // AIV0 and AIC acquire block 0's ready flag. Other AIV1s consume the
+            // exact same ordered snapshot with no extra rendezvous.
+            WaitForMoeExpertTokenCountReady(params.workspaceInfo.flagSendCntCalToUpdParamsPtr, countWorkspace, 0U);
+            DataCopy(scratch.cumsumInfoTensor, scratch.cumsumInfoGlobalTensor, rawCountElementCount);
+            SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID2>();
+            return;
+        }
+    }
     __gm__ int32_t* launchCountSlot0 =
         reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES);
     int32_t expectEpoch = (ReadGmByPassDCache(launchCountSlot0) & 0x7F) | 0x80;
@@ -629,18 +642,39 @@ __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfi
     }
     SyncFuncStatic<AscendC::HardEvent::S_V, SYNC_EVENT_ID2>();
 
-    ComputeExpertCountTables(scratch.cumsumInfoTensor, scratch.expertTokenNumsOutTensor, common.moeExpertPerRank,
-                             common.worldSize, params.tilingData->maxOutputSize);
-    SyncFuncStatic<AscendC::HardEvent::V_S, SYNC_EVENT_ID2>();
-    uint64_t countOffset = GetExpertCountWorkspaceOffset(countWorkspace, common.moeExpertPerRank, 0U, true);
-    SyncFuncStatic<AscendC::HardEvent::V_MTE3, SYNC_EVENT_ID2>();
-    DataCopyPad(scratch.expertRevNumsGlobalTensor[countOffset], scratch.expertTokenNumsOutTensor,
-                {1U, common.moeExpertPerRank * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U});
-    if constexpr (NeedCumsumReload) {
-        DataCopyPad(scratch.cumsumInfoGlobalTensor, scratch.cumsumInfoTensor,
-                    {1U, rawCountElementCount * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U});
+    if constexpr (ExpertOrder) {
+        (void)timer;
+        const uint8_t orderMode = DecodeEp4ExpertOrder(params.tilingData->prefillAiv1RowSlots);
+        // Reuse UB past the 512-word prefix [0, 2048B): tmp[0..895] occupies [2048B, 5632B).
+        LocalTensor<int32_t> tmp(TPosition::VECCALC, 2048U, 896U);
+        BuildEp4OrderedCountTable(scratch.cumsumInfoTensor, tmp, orderMode, params.tilingData->bs);
+        GlobalTensor<int32_t> physical, order;
+        physical.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertTokenNumsOutGmAddr));
+        order.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.expertExecOrderPtr));
+        DataCopy(physical, tmp, EP4_ORDER_WORDS);
+        DataCopy(scratch.expertRevNumsGlobalTensor, tmp[128], EP4_ORDER_WORDS);
+        // Contiguous 640B copy: 512B int32[128] (for Prepass) + 128B packed uint8[128] (for AIC/AIV0).
+        DataCopy(order, tmp[256], EP4_ORDER_WORDS + EP4_ORDER_PACKED_WORDS);
+        if constexpr (NeedCumsumReload) {
+            DataCopyPad(scratch.cumsumInfoGlobalTensor, scratch.cumsumInfoTensor,
+                        {1U, rawCountElementCount * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U});
+        }
+        SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID2>();
+    } else {
+        (void)timer;
+        ComputeExpertCountTables(scratch.cumsumInfoTensor, scratch.expertTokenNumsOutTensor, common.moeExpertPerRank,
+                                 common.worldSize, params.tilingData->maxOutputSize);
+        SyncFuncStatic<AscendC::HardEvent::V_S, SYNC_EVENT_ID2>();
+        uint64_t countOffset = GetExpertCountWorkspaceOffset(countWorkspace, common.moeExpertPerRank, 0U, true);
+        SyncFuncStatic<AscendC::HardEvent::V_MTE3, SYNC_EVENT_ID2>();
+        DataCopyPad(scratch.expertRevNumsGlobalTensor[countOffset], scratch.expertTokenNumsOutTensor,
+                    {1U, common.moeExpertPerRank * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U});
+        if constexpr (NeedCumsumReload) {
+            DataCopyPad(scratch.cumsumInfoGlobalTensor, scratch.cumsumInfoTensor,
+                        {1U, rawCountElementCount * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U});
+        }
+        SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID2>();
     }
-    SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID2>();
 
     __gm__ int32_t* countTableReady =
         reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.flagSendCntCalToUpdParamsPtr) +
@@ -686,6 +720,10 @@ __aicore__ inline void ExportCompactExpertTokenCounts(const MoeStageCommonConfig
                                                       TokenDispatchScratch<ActivationType>& scratch)
 {
     if constexpr (g_coreType == AIC) {
+        return;
+    }
+    // Reordered producer (block 0) already exported the original physical totals.
+    if (params.workspaceInfo.expertExecOrderPtr != nullptr) {
         return;
     }
     if (GetSubBlockIdx() != 1U || countWorkspace.blockIdx != 0U) {
