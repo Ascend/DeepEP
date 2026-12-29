@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "suite": "dsv4_1_workloads",
+  "description": "DeepSeek V4.1 Ascend 950DT EngramBuffer 18-case traffic stress suite (half-full captured graph pad50, Zipf 1.1 hotspots, 100% cross-host remote fetches, and 50% negative-index holes).",
+  "model": {
+    "entries_per_layer": [
+      524288,
+      524309
+    ],
+    "hidden": 256,
+    "entries_per_token": 24,
+    "num_max_tokens": 16384
+  },
+  "configs": [
+    {
+      "name": "fp8_col",
+      "dtype": "float8_e4m3fn",
+      "num_sf_packs": 4,
+      "col_major_sf": true
+    },
+    {
+      "name": "fp8_row",
+      "dtype": "float8_e4m3fn",
+      "num_sf_packs": 4,
+      "col_major_sf": false
+    },
+    {
+      "name": "bf16",
+      "dtype": "bfloat16",
+      "num_sf_packs": 0,
+      "col_major_sf": false
+    }
+  ],
+  "cases": [
+    {
+      "name": "decode_B64_pad50",
+      "num_tokens": 384,
+      "pattern": "pad50"
+    },
+    {
+      "name": "decode_B64_zipf1_1",
+      "num_tokens": 384,
+      "pattern": "zipf_1.1"
+    },
+    {
+      "name": "decode_B64_cross_host",
+      "num_tokens": 384,
+      "pattern": "cross_host_only"
+    },
+    {
+      "name": "decode_B64_holes50",
+      "num_tokens": 384,
+      "pattern": "holes_50pct"
+    },
+    {
+      "name": "prefill_16k_zipf1_1",
+      "num_tokens": 16384,
+      "pattern": "zipf_1.1"
+    },
+    {
+      "name": "prefill_16k_cross_host",
+      "num_tokens": 16384,
+      "pattern": "cross_host_only"
+    }
+  ],
+  "protocol": {
+    "rotating_indices": 25,
+    "alignment_prefix_iters": 12,
+    "alignment_matrix_dim": 8192,
+    "hot_warmup": 5,
+    "hot_iters": 20,
+    "cold_warmup": 5,
+    "cold_iters": 15,
+    "l2_flush_mib": 256,
+    "seed": 20261222
+  }
+}

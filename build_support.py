@@ -213,6 +213,7 @@ def source_fingerprint(*, deepjit):
             and path.name != "_build_info.json"
             and not path.is_relative_to(ROOT / "deep_ep/jit")
             and not path.is_relative_to(ROOT / "deep_ep/_kernel_src")
+            and not path.is_relative_to(ROOT / "deep_ep/_engram_src")
         )
     digest = hashlib.sha256()
     for path in sorted(files):
@@ -628,6 +629,8 @@ def publish_source_native(destination, *, dispatch_jit=True, megamoe=False):
     for name in required:
         if not (destination / name).is_file():
             raise RuntimeError(f"Incomplete native build: {destination / name}")
+    if (destination / "libdeepep_ubmem.so").is_file():
+        names.append("libdeepep_ubmem.so")
     names.extend(sorted(directories))
     anchor = package / ".native-build"
     storage = ROOT / "build" / "source-native"
