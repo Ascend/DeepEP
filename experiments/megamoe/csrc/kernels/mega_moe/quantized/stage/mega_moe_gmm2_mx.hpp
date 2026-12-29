@@ -12,11 +12,25 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
                                           const Config& config, uint32_t startLoopIdx, uint32_t tileNum,
                                           uint32_t rowOffsetInExpert = 0U, int32_t* gmTileSequence = nullptr)
 {
+#if DEEPEP_MEGAMOE_WAVE_28
+    const bool deferShared = OptimizeSharedProjection && IsShared && config.activationTileM == L1_TILE_M_128;
+    SharedTileCompletion completion;
+#endif
     uint32_t lastWaveWaited = static_cast<uint32_t>(-1);
     GroupSyncSlotLayout groupSyncSlotLayout{};
 
+#if DEEPEP_MEGAMOE_WAVE_28
+    Fp4WeightPanel panel;
+    if constexpr (!IsShared && !NotifyCombineTileReady) {
+        panel.Init<true>(config, startLoopIdx);
+    }
+#endif
     for (uint32_t loopIdx = startLoopIdx; loopIdx < tileNum; loopIdx += config.blockNum) {
+#if DEEPEP_MEGAMOE_WAVE_28
+        auto blockCoord = panel.Next(workSet.scheduler, loopIdx);
+#else
         auto blockCoord = workSet.scheduler.GetBlockCoord(loopIdx);
+#endif
         auto actualShape = workSet.scheduler.GetBlockShape(blockCoord);
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
@@ -52,7 +66,12 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
             workSet.gmScaleB.Slice(Te::MakeCoord(0, nLoc), Te::MakeShape(config.scaleK, Get<N_VALUE>(actualShape)));
         auto gmBlockC = workSet.gmC.Slice(Te::MakeCoord(mLoc, nLoc),
                                           Te::MakeShape(Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
+#if DEEPEP_MEGAMOE_WAVE_28
+        blockMmad(gmBlockA, gmBlockB, gmBlockScaleA, gmBlockScaleB, workSet.gmBias, gmBlockC, singleShape,
+                  panel.Hint(loopIdx, nLoc, config.blockNum));
+#else
         blockMmad(gmBlockA, gmBlockB, gmBlockScaleA, gmBlockScaleB, workSet.gmBias, gmBlockC, singleShape);
+#endif
         if constexpr (NotifyCombineTileReady && !IsShared) {
             // GMM2 tile 与配对 AIV1 的 Combine tile 一对一通知。
             if (gmmAddrInfo.a4TileEvents) {
@@ -63,9 +82,20 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
                 AscendC::WriteGmByPassDCache(gmmAddrInfo.gmmToEpilogueFlag, ++(*gmTileSequence));
             }
         } else if constexpr (IsShared) {
+#if DEEPEP_MEGAMOE_WAVE_28
+            completion.Record(mLoc, gmmAddrInfo.sharedExpertGmm2TileCounter, deferShared, loopIdx == startLoopIdx);
+#else
             NotifySharedExpertTileCompletion(mLoc, gmmAddrInfo.sharedExpertGmm2TileCounter);
+#endif
         }
     }
+#if DEEPEP_MEGAMOE_WAVE_28
+    if constexpr (IsShared) {
+        if (deferShared && startLoopIdx < tileNum) {
+            completion.Drain(gmmAddrInfo.sharedExpertGmm2TileCounter);
+        }
+    }
+#endif
 }
 
 template <typename BlockMmad, typename ElementC, bool IsShared = false, bool NotifyCombineTileReady = false,
@@ -139,8 +169,18 @@ __aicore__ inline void RunGmm2Generic(const AscendC::Shape<int64_t, int64_t, int
                                       const Params* params = nullptr, int32_t* gmTileSequence = nullptr)
 {
     static_assert(!IsShared || !NotifyCombineTileReady, "Shared expert GMM2 has its own completion counter");
+#if DEEPEP_MEGAMOE_WAVE_28
+    // Only the packed wave uses M128 for the shared activation.
+    constexpr auto projection = IsShared && !IsWeightNZ && Gmm1TileM == L1_TILE_M_128
+                                    ? GmmKernel::SharedProjection::Down
+                                    : GmmKernel::SharedProjection::Default;
+#endif
     using GmmConfig = GmmKernel::Config<false, ElementA, ElementB, ElementC, ElementMxScaleA, ElementMxScaleB,
+#if DEEPEP_MEGAMOE_WAVE_28
+                                        IsWeightNZ, IsShared, IsGmm1Interleaved, IsWaveFlagGrained, false, projection>;
+#else
                                         IsWeightNZ, IsShared, IsGmm1Interleaved, IsWaveFlagGrained>;
+#endif
     // Each nonempty GMM1 half publishes one credit per gate/up pair. This
     // leaves the GMM2 M256 ownership unchanged, including partial final rows.
     uint32_t activationRows = GmmConfig::IS_A4W4 && gmmAddrInfo.a4SplitRows ? L1_TILE_M_128 : Gmm1TileM;

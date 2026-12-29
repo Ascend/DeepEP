@@ -126,7 +126,7 @@ Config UnpermuteConfig(const Tiling& t, uint32_t core_tokens, uint32_t ub)
 }
 
 template <typename Config, typename Tiling>
-void SetUnpermuteConfigs(Tiling& t, uint32_t ub)
+void SetUnpermuteConfigs(Tiling& t, uint32_t ub, bool striped)
 {
     const uint32_t full = CeilDiv(t.bs, t.blockAivNum);
     const uint32_t active = CeilDiv(t.bs, full);
@@ -134,7 +134,9 @@ void SetUnpermuteConfigs(Tiling& t, uint32_t ub)
     const bool tail_full = tail == full;
     t.unpermuteFullTokenChunkCoreCount = tail_full ? active : active - 1U;
     t.unpermuteConfigForFullTokenChunk = UnpermuteConfig<Config>(t, full, ub);
-    t.unpermuteConfigForTailTokenChunk = tail_full ? Config{} : UnpermuteConfig<Config>(t, tail, ub);
+    // Striped reduction can give work to lanes beyond the last contiguous chunk.
+    const Config aligned_tail = striped ? t.unpermuteConfigForFullTokenChunk : Config{};
+    t.unpermuteConfigForTailTokenChunk = tail_full ? aligned_tail : UnpermuteConfig<Config>(t, tail, ub);
 }
 
 }  // namespace

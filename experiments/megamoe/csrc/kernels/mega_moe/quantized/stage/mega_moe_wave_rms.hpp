@@ -23,12 +23,20 @@ __simd_vf__ inline void RowSquareMean(__ubuf__ float* data, __ubuf__ float* valu
 
 // Reuse the unpermute allocation only after its final store. Each AIV
 // reads back its own rows in the same kernel, preserving BF16 rounding.
+#if DEEPEP_MEGAMOE_WAVE_28
+__aicore__ inline void FinishWaveRms(const AivJobContext& job, const MoeStageCommonConfig& common, const Params& params)
+#else
 __aicore__ inline void FinishWaveRms(const TokenUnpermuteConfig& config, const MoeStageCommonConfig& common,
                                      const Params& params)
+#endif
 {
     const auto& t = *params.tilingData;
     if (!t.rmsWeight) return;
+#if DEEPEP_MEGAMOE_WAVE_28
+    const auto range = TilingByJobContext(common.tokenNum, job.jobIndex, job.totalJobs, 1U);
+#else
     const auto range = TilingByJobContext(common.tokenNum, config.job.jobIndex, config.job.totalJobs, 1U);
+#endif
     if (!range.count) return;
     PipeBarrier<PIPE_ALL>();
     const uint32_t h = common.tokenHiddenDim;

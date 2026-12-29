@@ -105,24 +105,38 @@ add_custom_command(OUTPUT "${object}"
 list(APPEND megamoe_objects "${object}")
 
 set(optimized_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/quantized/mega_moe.cpp")
-set(optimized_object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_quantized.o")
-add_custom_command(OUTPUT "${optimized_object}"
-    COMMAND "${BISHENG}" ${megamoe_device_flags}
-        -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1 -c "${optimized_entry}" -o "${optimized_object}"
-    DEPENDS "${optimized_entry}" ${megamoe_headers} VERBATIM)
-list(APPEND megamoe_objects "${optimized_object}")
-
-# Compile each input precision once. Shape and group size are launch arguments.
 set(panel_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/quantized/mega_moe_panel.cpp")
-foreach(packed IN ITEMS 0 1)
-    set(panel_object "${CMAKE_CURRENT_BINARY_DIR}/wave_panel_${packed}.o")
-    add_custom_command(OUTPUT "${panel_object}"
-        COMMAND "${BISHENG}" ${megamoe_device_flags} -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1
-            --cce-disable-vf-stack-reserved-ubuf -mllvm -enable-hiipu-vf-loop-unroll
-            -mllvm -cce-aicore-dcpreload-args=false
-            -DDEEPEP_PANEL_FP4=${packed} -c "${panel_entry}" -o "${panel_object}"
-        DEPENDS "${panel_entry}" ${panel_headers} ${megamoe_headers} VERBATIM)
-    list(APPEND megamoe_objects "${panel_object}")
+# Each Wave entry links only its own panel launchers. Keep the original
+# template signatures and symbols for the default build.
+foreach(cores IN ITEMS 32 28)
+    set(wave_flags)
+    set(panel_flags)
+    set(optimized_object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_quantized.o")
+    if(cores EQUAL 28)
+        set(optimized_object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_quantized_28.o")
+        list(APPEND panel_flags -DDEEPEP_PANEL_CORES=28 -DMegaMoePanel=MegaMoePanel28
+            -DLaunchPanelKernel=LaunchPanelKernel28 -Dmega_moe_panel_kernel=mega_moe_panel_kernel_28)
+        list(APPEND wave_flags -DDEEPEP_MEGAMOE_WAVE_28=1
+            -Dmega_moe_optimized_kernel=mega_moe_optimized_kernel_28
+            -Dmega_moe_optimized_kernel_do=mega_moe_optimized_kernel_do_28
+            -DMegaMoeOptimizedImpl=MegaMoeOptimizedImpl28)
+    endif()
+    add_custom_command(OUTPUT "${optimized_object}"
+        COMMAND "${BISHENG}" ${megamoe_device_flags} ${wave_flags} ${panel_flags}
+            -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1 -c "${optimized_entry}" -o "${optimized_object}"
+        DEPENDS "${optimized_entry}" ${megamoe_headers} VERBATIM)
+    list(APPEND megamoe_objects "${optimized_object}")
+
+    foreach(packed IN ITEMS 0 1)
+        set(panel_object "${CMAKE_CURRENT_BINARY_DIR}/wave_panel_${cores}_${packed}.o")
+        add_custom_command(OUTPUT "${panel_object}"
+            COMMAND "${BISHENG}" ${megamoe_device_flags} -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1
+                --cce-disable-vf-stack-reserved-ubuf -mllvm -enable-hiipu-vf-loop-unroll
+                -mllvm -cce-aicore-dcpreload-args=false
+                ${panel_flags} -DDEEPEP_PANEL_FP4=${packed} -c "${panel_entry}" -o "${panel_object}"
+            DEPENDS "${panel_entry}" ${panel_headers} ${megamoe_headers} VERBATIM)
+        list(APPEND megamoe_objects "${panel_object}")
+    endforeach()
 endforeach()
 
 set(clock_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/clock.cpp")

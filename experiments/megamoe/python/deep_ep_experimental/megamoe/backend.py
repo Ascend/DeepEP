@@ -128,6 +128,7 @@ def select_session_backend(
     num_shared_experts: int,
     *,
     require_optimized: bool = False,
+    postweighted_28: bool = False,
 ) -> str:
     """Decide whether SymmBuffer initializes a URMA-capable session ('urma') or pure MTE ('mte')."""
     override = get_backend_override()
@@ -141,6 +142,15 @@ def select_session_backend(
         return "mte"
     if override == "urma":
         return "urma"
+    # Flash prefill on 28 cores favors MTE from 3072 rows. Its segmented
+    # window also handles the 16K capacity without reserving a second heap.
+    if (
+        postweighted_28
+        and world in (8, 16)
+        and 3072 <= max_tokens <= URMA_MAX_BS
+        and (hidden, intermediate, topk, num_experts, num_shared_experts) == (5120, 2304, 6, 384, 1)
+    ):
+        return "mte"
     min_bs = urma_min_bs(world, intermediate, topk, num_shared_experts)
     if min_bs is not None and min_bs <= URMA_MAX_BS and max_tokens >= min_bs:
         return "urma"

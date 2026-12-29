@@ -180,6 +180,7 @@ def quantized_backend(monkeypatch):
             return output, Tensor([2, 3], "int32")
 
     ext = SimpleNamespace(
+        _is_28_core=lambda: False,
         buffer_size=lambda *args: 2 << 20,
         Plan=Plan,
         ffts_config=lambda: 123,

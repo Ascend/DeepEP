@@ -48,7 +48,11 @@ __schedmode__(1) __global__
     static_assert(!Preweight || (Mode != WaveMode::A8W8 && !RoutedOnly));
     static_assert(!VariableRouted || (RoutedOnly && IsA8W4));
     // Never write through a pointer into the kernel argument packet.
+#if DEEPEP_MEGAMOE_WAVE_28
+    using Tiling = MegaMoeOptimizedTilingData;
+#else
     using Tiling = std::conditional_t<RoutedOnly, MegaMoeOptimizedTilingData, MegaMoeOptimizedTilingData&>;
+#endif
     Tiling tiling = launch;
     if constexpr (RoutedOnly) {
         // Expose the host-validated communication and epilogue contract to
@@ -67,28 +71,69 @@ __schedmode__(1) __global__
         tiling.isPerExpertWeightTensor = tiling.sharedWeightList = false;
     }
     const auto traceBuffer = RoutedOnly ? nullptr : timer;
-    if constexpr (IsA4W4) {
-        MegaMoeOptimizedImpl::MegaMoeA4W4Wave<Preweight> op;
-        op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
-                shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-                workspace, &tiling, nullptr, shared_x, shared_sf, traceBuffer);
-        op.Process();
-    } else if constexpr (IsA8W4) {
-        MegaMoeOptimizedImpl::MegaMoeA8W4Wave<bfloat16_t, bfloat16_t, float, fp4x2_e2m1_t, kDispatchE4M3, true,
-                                              Preweight>
-            op;
-        op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
-                shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-                workspace, &tiling, nullptr, traceBuffer);
-        op.SetComputeReplay(!RoutedOnly && compute_replay);
-        op.Process();
-    } else {
-        MegaMoeOptimizedImpl::MegaMoeA8W8Wave<bfloat16_t, bfloat16_t, float, fp8_e4m3fn_t, kDispatchE4M3> op;
-        op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
-                shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-                workspace, &tiling, nullptr);
-        op.Process();
+#if DEEPEP_MEGAMOE_WAVE_28
+    // The peer window and workspace are reused only after all local cores have
+    // finished consuming the previous chunk. All ranks take the same number of steps.
+    const uint32_t rows = tiling.bs;
+    const uint32_t bound = tiling.protocolBs;
+    const uint32_t capacity = tiling.numMaxTokensPerRank;
+    const uint32_t chunks = (bound + capacity - 1U) / capacity;
+    for (uint32_t part = 0; part < chunks; ++part) {
+        if (chunks > 1U) {
+            const uint32_t begin = part * rows / chunks;
+            // At the row limit, chunks * rows can equal 2^32.
+            const uint32_t end = part + 1U == chunks ? rows : (part + 1U) * rows / chunks;
+            tiling.bs = end - begin;
+            tiling.protocolBs = (bound + chunks - 1U) / chunks;
+            tiling.accumulateCounts = part != 0U;
+            // All senders choose the destination bank from the common pass index.
+            // Delay reduction only when the local row geometry remains unchanged.
+            tiling.combineState = part & 1U;
+            if (!tiling.rmsWeight && tiling.sharedExpertNum <= 1U && rows % chunks == 0U) {
+                if (part) tiling.combineState |= MegaMoeOptimizedTilingData::ConsumePrevious;
+                if (part + 1U < chunks) tiling.combineState |= MegaMoeOptimizedTilingData::DeferCurrent;
+            }
+        }
+#endif
+        if constexpr (IsA4W4) {
+            MegaMoeOptimizedImpl::MegaMoeA4W4Wave<Preweight> op;
+            op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2,
+                    x_scales, shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y,
+                    expert_token_nums, workspace, &tiling, nullptr, shared_x, shared_sf, traceBuffer);
+            op.Process();
+        } else if constexpr (IsA8W4) {
+            MegaMoeOptimizedImpl::MegaMoeA8W4Wave<bfloat16_t, bfloat16_t, float, fp4x2_e2m1_t, kDispatchE4M3, true,
+                                                  Preweight>
+                op;
+            op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2,
+                    x_scales, shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y,
+                    expert_token_nums, workspace, &tiling, nullptr, traceBuffer);
+            op.SetComputeReplay(!RoutedOnly && compute_replay);
+            op.Process();
+        } else {
+            MegaMoeOptimizedImpl::MegaMoeA8W8Wave<bfloat16_t, bfloat16_t, float, fp8_e4m3fn_t, kDispatchE4M3> op;
+            op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2,
+                    x_scales, shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y,
+                    expert_token_nums, workspace, &tiling, nullptr);
+            op.Process();
+        }
+
+#if DEEPEP_MEGAMOE_WAVE_28
+        if (part + 1U == chunks) break;
+        AscendC::PipeBarrier<PIPE_ALL>();
+        AscendC::SyncAll<false>();
+        const uint32_t elements = tiling.bs * tiling.h;
+        x += IsA4W4 ? elements / 2U : (x_scales ? elements : elements * 2U);
+        if (x_scales) x_scales += elements / 32U;
+        if constexpr (IsA4W4) {
+            shared_x += elements;
+            shared_sf += elements / 32U;
+        }
+        topk_ids += tiling.bs * tiling.topK * sizeof(int32_t);
+        topk_weights += tiling.bs * tiling.topK * sizeof(float);
+        y += elements * sizeof(bfloat16_t);
     }
+#endif
 #endif
 }
 

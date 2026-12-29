@@ -15,6 +15,33 @@
 #include "tla/tensor.hpp"
 
 namespace Catlass::Gemm::Block {
+#if DEEPEP_MEGAMOE_WAVE_28
+// Producer and consumer use the same allocation and eligibility limits.
+// M256/N256, packed K512 data, E8M0 scale groups of 32. Two A pages
+// and two A scales rotate independently. The B scale stays with the panel.
+template <bool Down, uint32_t Capacity>
+struct MegaMoeFp4PanelLayout {
+    static constexpr uint32_t K = 512U;
+    static constexpr uint32_t PageBytes = 256U * K / 2U;
+    static constexpr uint32_t ScalePageBytes = 256U * (K / 32U);
+    static constexpr uint32_t Available = Capacity - 2U * PageBytes;
+    static constexpr uint32_t ScaleCost = 3U * ScalePageBytes;
+    // Down holds an entire B column, including a possible final K256 half page.
+    // Gate/up pins two B pages and streams the rest through two more pages.
+    static constexpr uint32_t ScalePages = Down ? (Available + PageBytes + ScaleCost - 1U) / (PageBytes + ScaleCost)
+                                                : (Available - 4U * PageBytes) / ScaleCost;
+    static constexpr uint32_t ScaleBytes = ScalePages * ScalePageBytes;
+    static constexpr uint32_t HalfPageBytes = PageBytes / 2U;
+    static constexpr uint32_t BBytes =
+        Down ? (Available - 3U * ScaleBytes) / HalfPageBytes * HalfPageBytes : 4U * PageBytes;
+    static constexpr uint32_t MaxK = Down ? BBytes / HalfPageBytes * (K / 2U) : ScalePages * K;
+    static_assert(BBytes + 3U * ScaleBytes <= Available && MaxK <= ScalePages * K);
+};
+
+struct MegaMoePanelFlags {
+    enum : uint32_t { Load = 1U, Reuse = 2U, Last = 4U, SameLayout = 8U };
+};
+#endif
 
 #if (defined(CATLASS_ARCH) && CATLASS_ARCH == 3510)
 
@@ -209,6 +236,9 @@ public:
                 AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0CEventList[i]);
             }
         } else {
+#if DEEPEP_MEGAMOE_WAVE_28
+            l0CEventList[0] = 0;
+#endif
             l0CTensorList[0] = resource.l0CBuf.template GetBufferByByte<ElementAccumulator>(0);
         }
         if constexpr (HAS_BIAS) {
@@ -259,6 +289,135 @@ public:
         if constexpr (HAS_BIAS) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(L1A_STAGES + L1B_STAGES);
             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(L0A_STAGES + L0B_STAGES);
+#if DEEPEP_MEGAMOE_WAVE_28
+        }
+    }
+
+    // Reuse the resident B pages and scales until this AIC changes columns.
+    template <bool Down, class TA, class TB, class TC, class TSA, class TSB>
+    CATLASS_DEVICE void MmadWithResidentB(TA& a, TB& b, TC& c, TSA& sa, TSB& sb, uint32_t depth, uint32_t hint)
+    {
+        static_assert(ENABLE_UNIT_FLAG && !ENABLE_L1_RESIDENT && !HAS_BIAS);
+        static_assert(L1_TILE_M == 256U && L1_TILE_N == 256U && L1_TILE_K == 512U && L0_TILE_K == 256U);
+        static_assert(L1A_STAGES == 2U && L1B_STAGES == 2U && L0A_STAGES == 2U && L0B_STAGES == 2U);
+        static_assert(L1A_TILE_SIZE == 65536U && L1B_TILE_SIZE == 65536U);
+        static_assert(sizeof(ElementMxScaleA) == 1U && sizeof(ElementMxScaleB) == 1U);
+        static_assert(L0B_TILE_SIZE == 32768U);
+        using Panel = MegaMoeFp4PanelLayout<Down, ArchTag::L1_SIZE>;
+        static_assert(L1_TILE_K == Panel::K && MX_SCALE_GROUP_NUM == 32U);
+        constexpr uint32_t sfBytes = Panel::ScaleBytes;
+        constexpr uint32_t sfPitch = sfBytes / L1_TILE_N;
+        constexpr uint32_t bBytes = Panel::BBytes;
+        constexpr uint32_t sfBase = bBytes + 2U * L1A_TILE_SIZE;
+        static_assert(sfBase + 3U * sfBytes <= ArchTag::L1_SIZE);
+        constexpr auto la = tla::MakeMxScaleLayout<ElementMxScaleA, LayoutTagL1MxScaleA, false>(tla::Int<L1_TILE_M>{},
+                                                                                                tla::Int<sfPitch>{});
+        constexpr auto lb = tla::MakeMxScaleLayout<ElementMxScaleB, LayoutTagL1MxScaleB, true>(tla::Int<sfPitch>{},
+                                                                                               tla::Int<L1_TILE_N>{});
+        using HE = AscendC::HardEvent;
+        typename TileCopy::template CopyGmToL1A<TA> loadA;
+        typename TileCopy::template CopyGmToL1B<TB> loadB;
+        typename TileCopy::template CopyGmToL1MxScaleA<TSA> loadSA;
+        typename TileCopy::template CopyGmToL1MxScaleB<TSB> loadSB;
+        typename TileCopy::template CopyL0CToDst<TC> store;
+        MegaMoeResource view;
+        const bool cold = (hint & MegaMoePanelFlags::Load) != 0U;
+        const bool carry = (hint & MegaMoePanelFlags::SameLayout) != 0U;
+        if (cold && !carry) {
+            AscendC::SetFlag<HE::MTE1_MTE2>(4);
+            AscendC::WaitFlag<HE::MTE1_MTE2>(4);
+        }
+
+        // L1 credits 0/1 protect activation scales, 2/3 protect activations.
+        // The panel switch must complete before replacing the resident B scale.
+        const uint32_t sf = l1MxScaleAListId;
+        AscendC::WaitFlag<HE::MTE1_MTE2>(sf);
+        auto sa1 = tla::MakeTensor(view.l1Buf.template GetBufferByByte<ElementMxScaleA>(sfBase + sf * sfBytes), la,
+                                   Arch::PositionL1{});
+        auto sb1 = tla::MakeTensor(view.l1Buf.template GetBufferByByte<ElementMxScaleB>(sfBase + 2U * sfBytes), lb,
+                                   Arch::PositionL1{});
+        const uint32_t rows = L1_TILE_M, cols = L1_TILE_N, scaleK = depth / MX_SCALE_GROUP_NUM;
+        auto tileSA = GetTile(sa, tla::MakeCoord(0, 0), tla::MakeShape(rows, scaleK));
+        loadSA(sa1, tileSA);
+
+        auto c0 = tla::MakeTensor(l0CTensorList[0], tla::MakeLayoutL0C(rows, cols), Arch::PositionL0C{});
+        for (uint32_t k = 0U; k < depth; k += L1_TILE_K) {
+            const uint32_t ring = l1BListId;
+            const uint32_t width = depth - k < L1_TILE_K ? depth - k : L1_TILE_K;
+            // Gate/up caches two pages and streams the rest in the original ping-pong order.
+            const bool prefix = Down || k < 2U * L1_TILE_K;
+            const uint32_t slot = prefix ? k / L1_TILE_K : 2U + ring;
+            const bool refill = cold || !prefix;
+            auto a1 = tla::MakeTensor(view.l1Buf.template GetBufferByByte<ElementA>(bBytes + ring * L1A_TILE_SIZE),
+                                      L1A_LAYOUT, Arch::PositionL1{});
+            auto b1 = tla::MakeTensor(view.l1Buf.template GetBufferByByte<ElementB>(slot * L1B_TILE_SIZE), L1B_LAYOUT,
+                                      Arch::PositionL1{});
+            AscendC::WaitFlag<HE::MTE1_MTE2>(2U + ring);
+            auto ga = GetTile(a, tla::MakeCoord(0, k), tla::MakeShape(rows, width));
+            loadA(a1, ga);
+            AscendC::SetFlag<HE::MTE2_MTE1>(ring);
+            if (cold && k == 0U) {
+                // Only the resident scale and weights alias the outgoing B panel.
+                // Publish the independent first A page before draining its final read.
+                if (carry) {
+                    AscendC::SetFlag<HE::MTE1_MTE2>(4);
+                    AscendC::WaitFlag<HE::MTE1_MTE2>(4);
+                }
+                auto tileSB = GetTile(sb, tla::MakeCoord(0, 0), tla::MakeShape(scaleK, cols));
+                loadSB(sb1, tileSB);
+            }
+            if (refill) {
+                // The final half page is one complete, aligned K256 slice.
+                auto gb = GetTile(b, tla::MakeCoord(k, 0), tla::MakeShape(width, cols));
+                loadB(b1, gb);
+                AscendC::SetFlag<HE::MTE2_MTE1>(2U + ring);
+            }
+
+#pragma unroll
+            for (uint32_t r = 0U; r < 2U; ++r) {
+                const uint32_t offset = r * L0_TILE_K;
+                if (offset >= width) break;
+                const uint32_t se = (k + offset) / MX_SCALE_GROUP_NUM;
+                const uint32_t inner = L0_TILE_K, span = L0_TILE_K / MX_SCALE_GROUP_NUM;
+                const uint32_t bank = l0AListId;
+                const bool last = k + offset + inner == depth;
+                auto a0 = tla::MakeTensor(l0ATensorList[bank], tla::MakeLayout<ElementA, LayoutTagL0A>(rows, inner),
+                                          Arch::PositionL0A{});
+                auto b0 = tla::MakeTensor(l0BTensorList[bank], tla::MakeLayout<ElementB, LayoutTagL0B>(inner, cols),
+                                          Arch::PositionL0B{});
+                auto aPart = GetTile(a1, tla::MakeCoord(0, offset), tla::MakeShape(rows, inner));
+                auto bPart = GetTile(b1, tla::MakeCoord(offset, 0), tla::MakeShape(inner, cols));
+                auto saPart = GetTile(sa1, tla::MakeCoord(0, se), tla::MakeShape(rows, span));
+                auto sbPart = GetTile(sb1, tla::MakeCoord(se, 0), tla::MakeShape(span, cols));
+                // The two operands advance in lockstep and the same MMAD consumes both.
+                AscendC::WaitFlag<HE::M_MTE1>(bank);
+                // A warm B slice can enter L0B before the new A slice arrives.
+                if (!refill) copyL1ToL0B(b0, bPart, sbPart);
+                if (!r) AscendC::WaitFlag<HE::MTE2_MTE1>(ring);
+                copyL1ToL0A(a0, aPart, saPart);
+                if (refill) {
+                    if (!r) AscendC::WaitFlag<HE::MTE2_MTE1>(2U + ring);
+                    copyL1ToL0B(b0, bPart, sbPart);
+                }
+                if (offset + inner == width) AscendC::SetFlag<HE::MTE1_MTE2>(2U + ring);
+                if (last) AscendC::SetFlag<HE::MTE1_MTE2>(sf);
+                AscendC::SetFlag<HE::MTE1_M>(bank);
+                AscendC::WaitFlag<HE::MTE1_M>(bank);
+                tileMmad(c0, a0, b0, rows, cols, inner, k + offset == 0U, last ? 0b11 : 0b10);
+                AscendC::SetFlag<HE::M_MTE1>(bank);
+                l0AListId ^= 1U;
+            }
+            l1BListId ^= 1U;
+        }
+        store(c, c0, 0b11);
+        l1MxScaleBListId ^= 1U;
+        l1MxScaleAListId = l1MxScaleBListId;
+        l1AListId = l1BListId;
+        l0BListId = l0AListId;
+        if (hint & MegaMoePanelFlags::Last) {
+            AscendC::SetFlag<HE::MTE1_MTE2>(4);
+            AscendC::WaitFlag<HE::MTE1_MTE2>(4);
+#endif
         }
     }
 

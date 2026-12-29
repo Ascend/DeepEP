@@ -4,6 +4,9 @@
 #ifndef DEEPEP_OPTIMIZED_MEGA_MOE_CATLASS_BLOCK_PROLOGUE_A8W4_HPP
 #define DEEPEP_OPTIMIZED_MEGA_MOE_CATLASS_BLOCK_PROLOGUE_A8W4_HPP
 
+#if DEEPEP_MEGAMOE_WAVE_28
+#include <c_api/asc_simd.h>
+#endif
 #include "../../catlass_gmm/resource.hpp"
 #include "a8w4_k_plan.hpp"
 #include "packed_weight_tiles.hpp"
@@ -23,12 +26,17 @@ template <class ArchTag, uint32_t L1B_STAGES_, class InType_, class OutType_, cl
 struct MegaMoeOptimizedBlockPrologueA8W4 {
 public:
     using DispatchPolicy = MxA8W4Prologue<ArchTag, L1B_STAGES_>;
+#if !DEEPEP_MEGAMOE_WAVE_28
     using Buffers = MegaMoeOptimizedImpl::GmmKernel::A8W4BufferPlan;
+#endif
     using ElementIn = typename InType_::Element;
     using ElementOut = typename OutType_::Element;
     using LayoutIn = typename InType_::Layout;
     using LayoutOut = typename OutType_::Layout;
     static constexpr bool PACKED_WEIGHT = std::is_same_v<LayoutIn, layout::Weight4BitnZ>;
+#if DEEPEP_MEGAMOE_WAVE_28
+    using Buffers = MegaMoeOptimizedImpl::GmmKernel::WeightBufferPlan<PACKED_WEIGHT>;
+#endif
     using TileShapeL1 = TileShapeL1_;
     using TileCopy = TileCopy_;
     using LayoutPrologueB = typename TileCopy::LayoutPrologueB;
@@ -85,7 +93,11 @@ public:
             }
             for (uint32_t i = 0; i < UB_OUTPUT_STAGES; i++) {
                 ubCastOutTensor[i] = params.resource.ubBuf.template GetBufferByByte<ElementOut>(
+#if DEEPEP_MEGAMOE_WAVE_28
+                    UB_INPUT_STAGES * UB_INPUT_BYTES + i * (Buffers::Compact ? UB_OUTPUT_BYTES : 256U));
+#else
                     UB_INPUT_STAGES * UB_INPUT_BYTES + i * 256U);
+#endif
                 ubOutputEventList[i] = i;
             }
         }
@@ -156,7 +168,12 @@ public:
 
     template <class TensorBIn, class ActualBlockShape>
     CATLASS_DEVICE void operator()(const TensorBIn& bGlobal, const ActualBlockShape& actualBlockShape,
+#if DEEPEP_MEGAMOE_WAVE_28
+                                   const Params& params, bool allowDynamicB = false, uint32_t weightN = 0U,
+                                   bool reuseB = false)
+#else
                                    const Params& params, bool allowDynamicB = false, uint32_t weightN = 0U)
+#endif
     {
         uint32_t kSize = tla::get<0>(params.layoutPrologueB.originShape());
         const auto kPlan = MegaMoeOptimizedImpl::GmmKernel::MakeA8W4KPlan(actualBlockShape.m());
@@ -167,6 +184,12 @@ public:
         if (AscendC::GetSubBlockIdx() != 0) {
             return;
         }
+#if DEEPEP_MEGAMOE_WAVE_28
+        const bool holdB = PACKED_WEIGHT && Buffers::CanHoldB(actualBlockShape.m(), actualBlockShape.n(), kSize);
+        if constexpr (Buffers::Compact) {
+            if (holdB || l1BListId >= Buffers::BCredits) l1BListId = 0U;
+        }
+#endif
         for (uint32_t kLoopIdx = 0; kLoopIdx < kGmLoop; ++kLoopIdx) {
             uint32_t actualK = Min(kL1Size, kSize - kLoopIdx * kL1Size);
             for (uint32_t n = 0; n < actualBlockShape.n(); n += kPlan.bColumns) {
@@ -175,8 +198,20 @@ public:
                 auto tensorL1B = tla::MakeTensor(l1BTensorList[l1BListId], layout, Arch::PositionL1{});
                 auto gmTile = GetTile(bGlobal, tla::MakeCoord(kLoopIdx * kL1Size, n), tla::MakeShape(actualK, columns));
                 auto l1Tile = GetTile(tensorL1B, tla::MakeCoord(0, 0), tla::MakeShape(actualK, columns));
+#if DEEPEP_MEGAMOE_WAVE_28
+                const bool stream = holdB && l1BListId == Buffers::BKeep;
+                if constexpr (PACKED_WEIGHT) {
+                    if (Buffers::Compact && reuseB && kLoopIdx < Buffers::BKeep) {
+                        // Retain the empty/full handshake even if no MTE3 store is needed.
+                        AscendC::CrossCoreWaitFlag<SYNC_MODE, PIPE_MTE3>(AIC_SYNC_AIV_FLAG +
+                                                                         Buffers::BToken(l1BListId));
+                    } else {
+                        ProcessL1Nz(l1Tile, gmTile, kSize, kLoopIdx * kL1Size, weightN + n, stream);
+                    }
+#else
                 if constexpr (PACKED_WEIGHT) {
                     ProcessL1Nz(l1Tile, gmTile, kSize, kLoopIdx * kL1Size, weightN + n);
+#endif
                 } else {
                     CopyFp8NzToL1(l1Tile, gmTile, tla::get<1>(params.layoutPrologueB.originShape()), weightN + n,
                                   kLoopIdx * kL1Size, actualK, columns);
@@ -184,8 +219,15 @@ public:
                 ubInputListId = (ubInputListId + 1U) % UB_INPUT_STAGES;
                 ubOutputListId = (ubOutputListId + 1U) % UB_OUTPUT_STAGES;
                 // 小M每K窗口依次发布N0/N128；每个独立64KiB槽均有自己的full/empty。
+#if DEEPEP_MEGAMOE_WAVE_28
+                if (!stream) {
+                    AscendC::CrossCoreSetFlag<SYNC_MODE, PIPE_MTE3>(AIV_SYNC_AIC_FLAG + Buffers::BToken(l1BListId));
+                }
+                l1BListId = holdB ? Buffers::NextStreamingB(l1BListId) : (l1BListId + 1U) % Buffers::BCredits;
+#else
                 AscendC::CrossCoreSetFlag<SYNC_MODE, PIPE_MTE3>(AIV_SYNC_AIC_FLAG + l1BListId);
                 l1BListId = (l1BListId + 1) % L1B_STAGES;
+#endif
             }
         }
     }
@@ -207,7 +249,11 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(event);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(event);
         // L1仍由配对AIC的最后一次MTE1读取归还，不能用本核DMA完成替代。
+#if DEEPEP_MEGAMOE_WAVE_28
+        AscendC::CrossCoreWaitFlag<SYNC_MODE, PIPE_MTE3>(AIC_SYNC_AIV_FLAG + Buffers::BToken(l1BListId));
+#else
         AscendC::CrossCoreWaitFlag<SYNC_MODE, PIPE_MTE3>(AIC_SYNC_AIV_FLAG + l1BListId);
+#endif
         const auto dstOffset = out.layout()(out.coord());
         AscendC::DataCopy(out.data()[dstOffset], ubCastOutTensor[ubOutputListId], tileK * tileN);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(event);
@@ -215,7 +261,11 @@ public:
 
     template <class TensorOut, class TensorIn>
     __aicore__ inline void ProcessL1Nz(const TensorOut& tensorOut, const TensorIn& tensorIn, uint32_t fullK,
+#if DEEPEP_MEGAMOE_WAVE_28
+                                       uint32_t startK, uint32_t startN, bool stream)
+#else
                                        uint32_t startK, uint32_t startN)
+#endif
     {
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ubInputEventList[ubInputListId]);
         uint32_t shapeN;
@@ -245,9 +295,29 @@ public:
 
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ubInputEventList[ubInputListId]);
 
+#if DEEPEP_MEGAMOE_WAVE_28
+        if (Buffers::Compact && stream) {
+            // Submit each half as soon as its final MTE1 read completes. UB
+            // input and VF retain a single contiguous K256 decode.
+            constexpr uint32_t halfBytes = 128U * 256U;
+            const auto offset = tensorOut.layout()(tensorOut.coord());
+            AscendC::DataCopyParams part(1U, halfBytes / 32U, 0U, 0U);
+#pragma unroll
+            for (uint32_t partId = 0; partId < 2U; ++partId) {
+                AscendC::CrossCoreWaitFlag<SYNC_MODE, PIPE_MTE3>(AIC_SYNC_AIV_FLAG + partId);
+                AscendC::DataCopy(tensorOut.data()[offset + partId * halfBytes],
+                                  tensorCastOut.data()[partId * halfBytes], part);
+                AscendC::CrossCoreSetFlag<SYNC_MODE, PIPE_MTE3>(AIV_SYNC_AIC_FLAG + partId);
+            }
+        } else {
+            AscendC::CrossCoreWaitFlag<SYNC_MODE, PIPE_MTE3>(AIC_SYNC_AIV_FLAG + Buffers::BToken(l1BListId));
+            CopyUb2L1(tensorOut, tensorCastOut);
+        }
+#else
         // Unpack the next page while the cube finishes reading this L1 slot.
         AscendC::CrossCoreWaitFlag<SYNC_MODE, PIPE_MTE3>(AIC_SYNC_AIV_FLAG + l1BListId);
         CopyUb2L1(tensorOut, tensorCastOut);
+#endif
 
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ubOutputEventList[ubOutputListId]);
     }
@@ -276,7 +346,11 @@ public:
 
         params.loopKNum = tla::get<0, 1>(tensorCastIn.shape());
         params.nRealSizeAlign = tla::get<1, 1>(tensorCastIn.shape()) * AscendC::BLOCK_CUBE;
+#if DEEPEP_MEGAMOE_WAVE_28
+        params.innerDstStride = AscendC::GetVecLen() * (Buffers::Compact ? 1U : UB_OUTPUT_STAGES);
+#else
         params.innerDstStride = AscendC::GetVecLen() * UB_OUTPUT_STAGES;
+#endif
         params.innerLoopNum = (params.nRealSizeAlign * tla::get<0, 0>(tensorCastIn.shape())) /
                               static_cast<uint64_t>(AscendC::GetVecLen());
         params.loopKDstStride = params.innerLoopNum * params.innerDstStride;
@@ -287,6 +361,31 @@ public:
     template <class TensorCastOut, class TensorCastIn>
     CATLASS_DEVICE_SIMD_VF void RegComputeNz(VfParamsNz params)
     {
+#if DEEPEP_MEGAMOE_WAVE_28
+        const auto mask = asc_create_mask_b8(PAT_ALL);
+        // Convert the sign, exponent and mantissa to exact E4M3 encodings in registers.
+        vector_int8_t signBit, magnitude;
+        asc_duplicate_scalar(signBit, int8_t{-128});
+        asc_duplicate_scalar(magnitude, int8_t{28});
+        auto ids = asc_xor(asc_arange(int8_t{-128}), signBit, mask);
+        auto mag = asc_and(asc_shiftright_scalar(ids, 2, mask), magnitude, mask);
+        auto value = asc_add_scalar(mag, int8_t{48}, mask);
+        asc_duplicate_scalar_merge(value, int8_t{0}, asc_eq_scalar(mag, int8_t{0}, mask));
+        asc_duplicate_scalar_merge(value, int8_t{48}, asc_eq_scalar(mag, int8_t{4}, mask));
+        auto hi = asc_or(value, asc_and(ids, signBit, mask), mask);
+        auto index = asc_shiftleft_scalar(ids, 4, mask);
+        auto lo = asc_gather(hi, reinterpret_cast<vector_uint8_t&>(index));
+        auto* src = reinterpret_cast<__ubuf__ uint8_t*>(params.weightInUbAddr);
+        auto* dst = reinterpret_cast<__ubuf__ int8_t*>(params.weightOutUbAddr);
+        const uint16_t panels = params.nRealSizeAlign / 128U;
+        for (uint16_t k = 0; k < params.loopKNum; ++k) {
+            for (uint16_t p = 0; p < panels; ++p) {
+#pragma unroll
+                for (uint16_t v = 0; v < 8U; ++v) {
+                    auto x = asc_loadalign(src + (p * params.loopKNum + k) * 2048U + v * 256U);
+                    asc_storealign_intlv(dst + (k * panels + p) * 4096U + v * 512U, asc_gather(lo, x),
+                                         asc_gather(hi, x));
+#else
         AscendC::Reg::RegTensor<int8_t> wShrReg;
         AscendC::Reg::RegTensor<int8_t> wShlReg;
         AscendC::Reg::RegTensor<int8_t> wAndReg;
@@ -326,6 +425,7 @@ public:
                     AscendC::Reg::StoreAlign<uint8_t, AscendC::Reg::StoreDist::DIST_NORM_B8>(
                         (__ubuf__ uint8_t*&)params.weightOutUbAddr, (AscendC::Reg::RegTensor<uint8_t>&)wAnd,
                         aregWeightB8Out, preg);
+#endif
                 }
             }
         }
@@ -334,13 +434,19 @@ public:
     template <class TensorDst, class TensorSrc>
     __aicore__ inline void CopyUb2L1(TensorDst const& dstTensor, TensorSrc const& srcTensor)
     {
+#if !DEEPEP_MEGAMOE_WAVE_28
         // 将交错输出中的当前槽收集为连续 NZ L1；跨过其他 UB 槽的向量。
         constexpr uint32_t VECTOR_BYTES = 256U;
+#endif
         constexpr uint32_t BLOCK_BYTES = 32U;
         const uint32_t elements = tla::get<0, 1>(srcTensor.shape()) * C0_SIZE_B8 * tla::get<1, 0>(srcTensor.shape()) *
                                   tla::get<1, 1>(srcTensor.shape());
+#if DEEPEP_MEGAMOE_WAVE_28
+        AscendC::DataCopyParams dataCopyParams(1U, static_cast<uint16_t>(elements / BLOCK_BYTES), 0U, 0U);
+#else
         AscendC::DataCopyParams dataCopyParams(elements / VECTOR_BYTES, VECTOR_BYTES / BLOCK_BYTES,
                                                (UB_OUTPUT_STAGES - 1U) * VECTOR_BYTES / BLOCK_BYTES, 0);
+#endif
         auto dstOffset = dstTensor.layout()(dstTensor.coord());
         AscendC::DataCopy(dstTensor.data()[dstOffset], srcTensor.data(), dataCopyParams);
     }

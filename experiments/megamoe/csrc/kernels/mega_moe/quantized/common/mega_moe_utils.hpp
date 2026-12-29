@@ -559,6 +559,30 @@ __aicore__ inline void WaitUntilGmFlagAtLeast(__gm__ int32_t* flagAddr, int32_t 
     }
 }
 
+#if DEEPEP_MEGAMOE_WAVE_28
+__aicore__ inline __gm__ int32_t* PayloadRelease(const WorkspaceInfo& ws, uint64_t wave)
+{
+    return reinterpret_cast<__gm__ int32_t*>(ws.waveReleased) + wave * INT_CACHELINE;
+}
+
+// A speculative Dispatch must keep serving Combine until its slot is free.
+__aicore__ inline bool AcquirePayload(const WorkspaceInfo& ws, uint64_t wave, int32_t lanes, bool wait = false)
+{
+    if (!ws.slotRows || wave < WorkspaceInfo::WaveSlots) return true;
+    auto* released = PayloadRelease(ws, wave - WorkspaceInfo::WaveSlots);
+    if (!wait) return AscendC::ReadGmByPassDCache(released) >= lanes;
+    WaitUntilGmFlagAtLeast(released, lanes);
+    return true;
+}
+
+__aicore__ inline void ReleasePayload(const WorkspaceInfo& ws, uint64_t wave, TEventID event)
+{
+    // Once the last GM read reaches UB, peer writes use only their own credits.
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(event);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(event);
+    AscendC::AtomicAdd(PayloadRelease(ws, wave), int32_t(1));
+}
+#endif
 // Each producer owns one cache line. No barrier includes the concurrently running AIV1 Combine cores.
 __aicore__ inline void WaitForAllCoreFlags(GM_ADDR flags, uint32_t coreCount)
 {

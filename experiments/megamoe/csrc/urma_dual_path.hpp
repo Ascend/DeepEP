@@ -8,6 +8,7 @@
 #include <hcomm/hcomm_channel.h>
 #include <hcomm/hcomm_res.h>
 #include <pybind11/pybind11.h>
+#include "host_utils.hpp"
 #include "shmem.h"
 
 #include <algorithm>
@@ -157,13 +158,13 @@ struct DirectUrmaContext {
         return board;
     }
 
-    // Discover Direct-WQE HcommChannel endpoints on supported POD (mesh_clos, board 3/7) products:
-    // - Default (DEEPEP_MEGAMOE_URMA_CLOS=0): FullMesh across intra-node peers, falling back
+    // Discover Direct-WQE endpoints on Mesh+Clos PODs or a fully mapped UB mesh.
+    // - Default (DEEPEP_MEGAMOE_URMA_CLOS=0): FullMesh within the mesh domain, falling back
     //   per-peer to CLOS across domains.
     // - DEEPEP_MEGAMOE_URMA_CLOS=1: 6-port CLOS + optional hybrid Mesh multi-QP on EP4/EP8.
     static bool ProbeLocalPodTopology(int32_t& outLocalId, uint32_t& outBoardId, uint64_t& outHostHash,
                                       bool& outHasClos, EndpointDesc& outClosDesc,
-                                      std::unordered_map<int32_t, EndpointDesc>& outMeshDescs)
+                                      std::unordered_map<int32_t, EndpointDesc>& outMeshDescs, bool use28 = Is28Core())
     {
         outLocalId = -1;
         outBoardId = 0U;
@@ -176,9 +177,13 @@ struct DirectUrmaContext {
         if (aclrtGetDevice(&devId) != ACL_SUCCESS) return false;
         uint32_t descNum = 0;
         if (HcommEndpointGetDescNum(devId, &descNum) != 0 || descNum == 0U) return false;
-        std::vector<EndpointDesc> descs(descNum);
-        EndpointDescInit(descs.data(), descNum);
-        if (HcommEndpointGetDescs(devId, &descNum, descs.data()) != 0) return false;
+        std::vector<EndpointDesc> descs;
+        auto fetchDescs = [&]() {
+            descs.resize(descNum);
+            EndpointDescInit(descs.data(), descNum);
+            return HcommEndpointGetDescs(devId, &descNum, descs.data()) == 0;
+        };
+        if (!use28 && !fetchDescs()) return false;
 
         auto findHcommDesc = [&](const EidBytes& targetEid, EndpointDesc& outDesc) -> bool {
             for (uint32_t i = 0U; i < descNum; ++i) {
@@ -196,14 +201,19 @@ struct DirectUrmaContext {
             auto machine = pybind11::module_::import("ascend_deepep._machine");
             const int32_t phys = machine.attr("physical_device")().cast<int32_t>();
             const uint32_t board = CachedBoardId(machine, phys);
-            if (board != 3U && board != 7U) return false;
+            const bool meshOnly = use28 && board == 0x27U;
+            if (!meshOnly) {
+                if (board != 3U && board != 7U) return false;
+                if (use28 && !fetchDescs()) return false;
+            }
             outBoardId = board;
 
             pybind11::tuple rootTuple = machine.attr("read_json")("/etc/hccl_rootinfo.json").cast<pybind11::tuple>();
             pybind11::object root = rootTuple[0];
             pybind11::tuple topoTuple = machine.attr("read_json")(root["topo_file_path"]).cast<pybind11::tuple>();
             pybind11::object topo = topoTuple[0];
-            if (machine.attr("classify_root")(root, topo, phys).cast<std::string>() != "mesh_and_clos") return false;
+            if (!meshOnly && machine.attr("classify_root")(root, topo, phys).cast<std::string>() != "mesh_and_clos")
+                return false;
             const std::string physStr = std::to_string(phys);
 
             pybind11::object rankEntry = pybind11::none();
@@ -230,6 +240,7 @@ struct DirectUrmaContext {
                     }
                 }
             }
+            if (meshOnly && hostKey.empty()) return false;
             if (hostKey.empty()) {
                 char hostBuf[256]{};
                 if (gethostname(hostBuf, sizeof(hostBuf) - 1U) == 0 && hostBuf[0] != '\0') {
@@ -245,7 +256,7 @@ struct DirectUrmaContext {
             std::string bestHex;
             size_t bestPorts = 0;
             for (auto level : rankEntry["level_list"]) {
-                if (pybind11::str(level["net_type"]).cast<std::string>() != "CLOS") continue;
+                if (meshOnly || pybind11::str(level["net_type"]).cast<std::string>() != "CLOS") continue;
                 for (auto ep : level["rank_addr_list"]) {
                     if (pybind11::str(ep["addr_type"]).cast<std::string>() != "EID") continue;
                     EidBytes candidate{};
@@ -290,6 +301,10 @@ struct DirectUrmaContext {
             for (auto eObj : topo["edge_list"]) {
                 auto e = pybind11::reinterpret_borrow<pybind11::dict>(eObj);
                 if (!e.contains("local_a")) continue;
+                if (meshOnly &&
+                    (!e.contains("protocols") || !e.contains("link_type") || !e.contains("local_b") ||
+                     !e.contains("position") || pybind11::str(e["position"]).cast<std::string>() != "DEVICE"))
+                    continue;
                 if (e.contains("protocols")) {
                     bool supportsUbCtp = false;
                     for (auto protoObj : e["protocols"]) {
@@ -305,6 +320,7 @@ struct DirectUrmaContext {
                     (e.contains("topo_type") && pybind11::str(e["topo_type"]).cast<std::string>() == "CLOS") ||
                     !e.contains("local_b");
                 if (isClosEdge) {
+                    if (meshOnly) continue;
                     if (!outHasClos && std::stoi(pybind11::str(e["local_a"]).cast<std::string>()) == outLocalId &&
                         e.contains("local_a_ports")) {
                         size_t portCnt = 0;
@@ -342,10 +358,29 @@ struct DirectUrmaContext {
                     if (it == portToEid.end()) continue;
                     EndpointDesc matched{};
                     EndpointDescInit(&matched, 1U);
-                    if (findHcommDesc(it->second, matched)) {
+                    if (meshOnly) {
+                        // Enumerating all transports also resolves UBoE IPs. A device mesh
+                        // only needs the local UBC_CTP EID from the port on this edge.
+                        matched.loc.locType = ENDPOINT_LOC_TYPE_DEVICE;
+                        matched.loc.device.devPhyId = static_cast<uint32_t>(phys);
+                        matched.protocol = COMM_PROTOCOL_UBC_CTP;
+                        matched.commAddr.type = COMM_ADDR_TYPE_EID;
+                        std::memcpy(matched.commAddr.eid, it->second.bytes, COMM_ADDR_EID_LEN);
+                    }
+                    if (meshOnly || findHcommDesc(it->second, matched)) {
                         outMeshDescs[peerLocalId] = matched;
                         break;
                     }
+                }
+            }
+            // Only accept a complete device mesh. Bootstrap also checks all participating rank pairs.
+            if (meshOnly) {
+                if (outMeshDescs.empty() || outMeshDescs.size() > descNum ||
+                    pybind11::len(topo["peer_list"]) != outMeshDescs.size() + 1U)
+                    return false;
+                for (auto peer : topo["peer_list"]) {
+                    const int32_t id = std::stoi(pybind11::str(peer["local_id"]).cast<std::string>());
+                    if (id != outLocalId && !outMeshDescs.count(id)) return false;
                 }
             }
             return outHasClos || !outMeshDescs.empty();
@@ -420,7 +455,8 @@ struct DirectUrmaContext {
         EndpointDesc closDesc{};
         EndpointDescInit(&closDesc, 1U);
         std::unordered_map<int32_t, EndpointDesc> meshDescs;
-        const bool probeOk = ProbeLocalPodTopology(localId, boardId, hostHash, hasClos, closDesc, meshDescs);
+        const bool use28 = Is28Core();
+        const bool probeOk = ProbeLocalPodTopology(localId, boardId, hostHash, hasClos, closDesc, meshDescs, use28);
 
         PeerProbe localProbe{};
         if (probeOk && meshDescs.size() <= kMaxMeshNeighbors) {
@@ -584,7 +620,7 @@ struct DirectUrmaContext {
                              hybridClosMesh ? 1 : 0);
             }
 
-            RegisterEndpoints(symmetric_address, symmetric_bytes, "mm_du_w");
+            RegisterEndpoints(symmetric_address, symmetric_bytes, "mm_du_w", use28);
             std::vector<PeerTarget> localTargets(world);
             for (uint32_t p = 0U; p < world; ++p) {
                 if (p == rank) continue;
@@ -640,16 +676,22 @@ struct DirectUrmaContext {
         }
     }
 
-    void RegisterEndpoints(uint64_t symmetric_address, uint64_t symmetric_bytes, const std::string& prefix)
+    void RegisterEndpoints(uint64_t symmetric_address, uint64_t symmetric_bytes, const std::string& prefix,
+                           bool use28 = Is28Core())
     {
         CommMem region{};
         region.type = COMM_MEM_TYPE_DEVICE;
         region.addr = reinterpret_cast<void*>(symmetric_address);
         region.size = symmetric_bytes;
+        // On a 28-core mesh peer endpoint indices can differ in width. Hcomm sizes
+        // its receive buffer from the local descriptor, so pad both ends equally.
+        const size_t width = use28 ? std::to_string(world).size() : 0;
         for (uint32_t idx = 0U; idx < static_cast<uint32_t>(endpoints.size()); ++idx) {
             auto& ep = endpoints[idx];
             CheckHcomm(static_cast<int>(HcommEndpointCreate(&ep.descriptor, &ep.handle)), "HcommEndpointCreate");
-            const std::string memTag = prefix + std::to_string(idx);
+            std::string id = std::to_string(idx);
+            if (id.size() < width) id.insert(0, width - id.size(), '0');
+            const std::string memTag = prefix + id;
             CheckHcomm(static_cast<int>(HcommMemReg(ep.handle, memTag.c_str(), &region, &ep.memory)), "HcommMemReg");
             CheckHcomm(static_cast<int>(HcommEndpointGetListenPort(ep.handle, &ep.port)), "HcommEndpointGetListenPort");
         }

@@ -47,7 +47,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 16:
+    if getattr(extension, "api_protocol", None) != 17:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     if getattr(extension, "jit_enabled", False):
         import os
@@ -139,6 +139,7 @@ class SymmBuffer:
 
     _ll_view = False
     _ll_heap_offset = 0
+    _wave_rows = 0
 
     @staticmethod
     def mixed_ll(
@@ -217,6 +218,7 @@ class SymmBuffer:
         urma_clos = False
         session_backend = "mte"
         use_ll = False
+        self._use_28_core = False
         fallback_bytes = 0
         # Keep user requirements separate from defaults that may adapt to
         # an old weight layout. All ranks must agree on fallback permission.
@@ -270,6 +272,8 @@ class SymmBuffer:
                 mma_type,
                 num_shared_experts,
             )
+            if not bf16:
+                self._use_28_core = _extension()._is_28_core()
             if activation == "swiglu" and mma_type in ("fp8xfp4", "fp4xfp4"):
                 local = ranks_per_node or int(os.environ.get("LOCAL_WORLD_SIZE") or 0)
                 use_ll = ll_eligible(
@@ -303,7 +307,10 @@ class SymmBuffer:
                     if hidden < 1024 or intermediate_hidden > 4096:
                         raise ValueError("Shape outside MTE bounds [H>=1024, I<=4096] and unsupported by URMA")
                 session_backend = select_session_backend(
-                    ext_probe, *shape, require_optimized=route_weight_before_quant or variable_token_counts
+                    ext_probe,
+                    *shape,
+                    require_optimized=route_weight_before_quant or variable_token_counts,
+                    postweighted_28=self._use_28_core and not route_weight_before_quant,
                 )
                 if self._ll_view or activation == "swiglu_soft_clamp":
                     if not mte_capable:
@@ -375,6 +382,7 @@ class SymmBuffer:
             route_weight_before_quant,
             variable_token_counts,
             self._allow_legacy,
+            self._use_28_core,
             session_backend,
             use_ll,
             urma_clos,
@@ -386,6 +394,7 @@ class SymmBuffer:
         mte_symm_bytes = 0
         urma_symm_bytes = 0
         mte_max_tokens = num_max_tokens_per_rank
+        prefix_ws = 0
         if bf16:
             if not getattr(ext, "bf16_enabled", False):
                 raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
@@ -408,21 +417,53 @@ class SymmBuffer:
             a4_size = {}
             if mma_type == "fp4xfp4":
                 a4_size = dict(is_a4w4=True, route_weight_before_quant=route_weight_before_quant)
+            mte_rows = num_max_tokens_per_rank
             if mte_capable:
                 req_opt = mma_type == "fp4xfp4" or route_weight_before_quant or variable_token_counts
+                can_slice = (
+                    self._use_28_core
+                    and mma_type in ("fp8xfp4", "fp4xfp4")
+                    and not use_ll
+                    and not urma_capable
+                    and hidden % 256 == 0
+                )
                 try:
-                    mte_symm_bytes = int(
-                        ext.buffer_size(
-                            size,
-                            num_experts // size,
-                            num_max_tokens_per_rank,
-                            num_topk,
-                            hidden,
-                            req_opt,
-                            **a4_size,
-                            **({"native_ll": True} if use_ll else {}),
-                        )
-                    )
+                    while True:
+                        try:
+                            mte_symm_bytes = int(
+                                ext.buffer_size(
+                                    size,
+                                    num_experts // size,
+                                    mte_rows,
+                                    num_topk,
+                                    hidden,
+                                    req_opt,
+                                    **a4_size,
+                                    **({"native_ll": True} if use_ll else {}),
+                                    **({"double_combine": True} if self._wave_rows else {}),
+                                )
+                            )
+                            break
+                        except RuntimeError as error:
+                            if (
+                                not can_slice
+                                or mte_rows <= 1
+                                or not str(error).startswith(
+                                    (
+                                        "Wave window exceeds symmetric heap capacity",
+                                        "MegaMoE legacy SHMEM needs ",
+                                        "MegaMoE optimized SHMEM needs ",
+                                    )
+                                )
+                            ):
+                                raise
+                            # Keep the original single window, including legacy
+                            # layouts and replay, whenever it fits. Only a
+                            # segmented invocation needs two BF16 return banks.
+                            bank_rows = (1 << 30) // (4 * hidden * num_topk)
+                            parts = max(2, (mte_rows + bank_rows - 1) // bank_rows)
+                            mte_rows = (mte_rows + parts - 1) // parts
+                            self._wave_rows = mte_rows
                 except RuntimeError:
                     if not urma_capable:
                         raise
@@ -439,6 +480,22 @@ class SymmBuffer:
                     mte_symm_bytes = best_bytes
                     if mte_max_tokens == 0:
                         mte_capable = False
+            # Keep the segmented plan for routed-only execution, including the BF16 shared-expert fallback.
+            # Only ordinary S1 W4 with the compact row kernel can share the
+            # packed input tail with the start of a single Combine bank.
+            if self._wave_rows and not self._ll_view and num_shared_experts == 1 and hasattr(ext, "_prefix_capacity"):
+                prefix_window, prefix_ws = ext._prefix_capacity(
+                    size,
+                    num_experts // size,
+                    num_max_tokens_per_rank,
+                    num_topk,
+                    hidden,
+                    intermediate_hidden,
+                    self._wave_rows,
+                    mma_type == "fp4xfp4",
+                    route_weight_before_quant,
+                )
+                mte_symm_bytes = max(mte_symm_bytes, prefix_window)
             if urma_capable:
                 urma_symm_bytes = int(
                     ext.buffer_size(
@@ -482,6 +539,7 @@ class SymmBuffer:
         self.activation = activation
         self._registered = None
         self._mte_symm_bytes = mte_symm_bytes
+        self._prefix_capable = bool(prefix_ws)
         self._urma_symm_bytes = urma_symm_bytes
         self.group, self.num_experts = group, num_experts
         self.num_max_tokens_per_rank, self.num_topk = num_max_tokens_per_rank, num_topk
@@ -512,7 +570,7 @@ class SymmBuffer:
                         num_topk,
                         num_experts // size,
                         size,
-                        num_max_tokens_per_rank,
+                        mte_rows,
                         mma_type in ("fp8xfp4", "fp4xfp4"),
                         num_shared_experts,
                         ranks_per_node,
@@ -522,14 +580,16 @@ class SymmBuffer:
                         0,
                         **({"is_a4w4": True} if mma_type == "fp4xfp4" else {}),
                         **({"native_ll": True} if use_ll else {}),
+                        **({"banked": True} if self._wave_rows else {}),
                     )
                 )
+                ws_bytes = max(ws_bytes, prefix_ws)
                 if ws_bytes > 0:
                     self._shared_workspace = torch.empty((ws_bytes,), dtype=torch.uint8, device=self._device)
         except Exception as failure:
             error = str(failure)
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
-        collective_check(group, "input allocation", error)
+        collective_check(group, "input allocation", error, bool(prefix_ws) if self._wave_rows else None)
         runtime_kwargs = dict(bf16=bf16, debug_collectives=debug_collectives)
         if session_backend != "mte":
             runtime_kwargs["backend"] = session_backend
@@ -603,7 +663,7 @@ class SymmBuffer:
             # incompatible with LL until the window is rebound.
 
     def _bind_window(self, *, other=None):
-        """Publish the LL view only after every rank can use both planes."""
+        """Publish the LL view only after every rank agrees on the transport."""
         if not self._use_ll:
             return
         import torch
@@ -622,28 +682,35 @@ class SymmBuffer:
             collective_check(self.group, f"LL {name}", error, (name, *signature))
             return result
 
+        def gather(value, label):
+            if isinstance(self.group, StoreGroup):
+                return self.group.all_gather(value, label)
+            records = [None] * self.group.size()
+            dist.all_gather_object(records, value, group=self.group)
+            return records
+
+        def communicator():
+            pg = _matching_hccl(dist, self.group)
+            if pg is None:
+                raise RuntimeError("Multi-host LL needs an HCCL group with matching rank order and size")
+            name = pg._get_backend(torch.device("npu")).get_hccl_comm_name(pg.rank())
+            if not name:
+                raise RuntimeError("Missing HCCL communicator name")
+            return name
+
         def register():
             nonlocal lane
-            comm_name = ""
-            if self.group.size() > 8:
-                pg = _matching_hccl(dist, self.group)
-                if pg is None:
-                    raise RuntimeError("Multi-host LL needs an HCCL group with matching rank order and size")
-                comm_name = pg._get_backend(torch.device("npu")).get_hccl_comm_name(pg.rank())
+            name = communicator() if comm_name is None else comm_name
             raw = require_native("MegaMoE").megamoe_workspace_address(self._runtime.native)
             lane = _extension()._WaveWindow(
-                raw + self._ll_heap_offset, self._mte_symm_bytes, packed, comm_name, self.hidden, self.num_topk
+                raw + self._ll_heap_offset, self._mte_symm_bytes, packed, name, self.hidden, self.num_topk
             )
             return lane.target().hex()
 
         def post():
             # StoreGroup accepts JSON control data only. No peer SHMEM read
             # or device barrier is needed to exchange EIDs and listen ports.
-            if isinstance(self.group, StoreGroup):
-                records = self.group.all_gather(target, "LL endpoints")
-            else:
-                records = [None] * self.group.size()
-                dist.all_gather_object(records, target, group=self.group)
+            records = gather(target, "LL endpoints")
             lane.post(bytes.fromhex("".join(records)), other)
 
         def finish():
@@ -654,6 +721,19 @@ class SymmBuffer:
 
         try:
             try:
+                # The original multi-host path resolves the CLOS communicator during registration.
+                comm_name = None if self.group.size() > 8 else ""
+                if self._use_28_core and comm_name is None:
+                    comm_name = phase("communicator", communicator)
+                    probe = getattr(_extension(), "_ll_direct_layers", None)
+                    try:
+                        layers = probe(comm_name, self.group.rank(), self.group.size()) if probe else []
+                    except RuntimeError:
+                        # A local probe failure must not strand other ranks in the layer exchange.
+                        layers = []
+                    # Only a common direct layer lets every rank skip CLOS registration.
+                    if set.intersection(*(set(ids) for ids in gather(layers, "LL direct layers"))):
+                        comm_name = ""
                 target = phase("register", register)
             except ValueError as exc:
                 # Registration is still local. All ranks saw the same failure
@@ -853,7 +933,7 @@ class SymmBuffer:
                         self.num_topk,
                         self.num_experts // self.group.size(),
                         self.group.size(),
-                        self.num_max_tokens_per_rank,
+                        self._wave_rows or self.num_max_tokens_per_rank,
                         self.mma_type in ("fp8xfp4", "fp4xfp4"),
                         self.num_shared_experts,
                         self.ranks_per_node,
@@ -896,6 +976,10 @@ class SymmBuffer:
                 extra_kwargs["backend"] = call_backend
                 if shared_intermediate > 0:
                     extra_kwargs["shared_intermediate"] = shared_intermediate
+            if call_backend == "mte" and self._wave_rows:
+                extra_kwargs["wave_rows"] = self._wave_rows
+                if self._prefix_capable and not legacy and not force_s0_mte and not fallback:
+                    extra_kwargs["prefix_capable"] = True
             if protocol is not None:
                 extra_kwargs["protocol_bs"] = protocol[0]
                 extra_kwargs["all_equal"] = protocol[1]
@@ -981,6 +1065,10 @@ class SymmBuffer:
             # A power-of-two receive bound preserves the LL (64) and
             # Wave (256) cutoffs. The actual token rows are untouched.
             bound = min(self.num_max_tokens_per_rank, 1 << (maximum - 1).bit_length())
+            if self._wave_rows:
+                # Rounding must not introduce an extra window pass for a ragged batch.
+                parts = (maximum + self._wave_rows - 1) // self._wave_rows
+                bound = min(bound, parts * self._wave_rows)
         return _PreparedProtocol(bs, bound, equal, maximum, mean), keep_ll
 
     def _commit_prepared(self, candidate, prepared, keep_ll=False):
@@ -1070,6 +1158,8 @@ class SymmBuffer:
                 raise RuntimeError("Compute replay cannot be enabled during graph capture")
             if self.uses_ll and not self._plan_key[3]:
                 raise RuntimeError("LL requires live dispatch. Use ordinary MTE for local compute replay")
+            if self._wave_rows:
+                raise RuntimeError("Compute replay requires retaining all dispatched rows")
             self._plan.enable_compute_replay()
 
     def disable_compute_replay(self):
@@ -2127,7 +2217,7 @@ def _run(
                     act = F.silu(gate) * up
                     shared_out = torch.matmul(act.to(torch.bfloat16), sw2_2d.t())
                     result[0].add_(shared_out)
-            if cumulative_stats is not None:
+            if cumulative_stats is not None and not b._wave_rows:
                 cumulative_stats.add_(result[1])
                 cumulative_stats.record_stream(runtime.stream)
         if capturing:
@@ -2140,6 +2230,10 @@ def _run(
         caller.wait_stream(runtime.stream)
         for tensor in result:
             tensor.record_stream(caller)
+        if cumulative_stats is not None and b._wave_rows:
+            # The caller already waits for the complete window sequence.
+            cumulative_stats.add_(result[1])
+            cumulative_stats.record_stream(caller)
         return result
 
 
