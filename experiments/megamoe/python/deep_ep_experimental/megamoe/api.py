@@ -1644,8 +1644,15 @@ def transform_weights_for_mega_moe(
             _native_nd_pair(l1_weights, shared, pair_gate_up=not shared),
             _native_nd_pair(l2_weights, shared),
         )
-    if layout not in ("auto", "tiled", "legacy") or type(keep_planar) is not bool:
-        raise ValueError("layout must be auto, tiled, legacy or a4w4_nd and keep_planar must be bool")
+    ll_layout = layout in ("a4w4_ll", "a8w4_ll")
+    ll_packed = layout == "a4w4_ll"
+    if layout not in ("auto", "tiled", "legacy", "a4w4_ll", "a8w4_ll") or type(keep_planar) is not bool:
+        raise ValueError("layout must be auto, tiled, legacy, a4w4_nd, a4w4_ll or a8w4_ll and keep_planar must be bool")
+    if ll_layout:
+        if shared:
+            raise ValueError("LL preconversion currently applies to routed weights only")
+        layout = "tiled"
+        keep_planar = False
     integer("legacy_batch_size", legacy_batch_size, 1, 65536)
     from .weights import _expert_group, prepare_weights_for_mega_moe
 
@@ -1787,6 +1794,25 @@ def transform_weights_for_mega_moe(
             weight = torch_npu.npu_format_cast(weight, 29)
             _check_shared_fp8_weight_format(weight, name)
         transformed.append((weight, scale))
+    if ll_layout:
+        # Materialize the LL issue order once at load time. The returned
+        # routed pairs point directly at those panels, so forward and EPLB do
+        # not allocate or retain a second private _ll_panels copy.
+        from .ll_weights import streams
+
+        class _PreconvertOwner:
+            num_shared_experts = 0
+
+        routed = (transformed[0][0], transformed[1][0], transformed[0][1], transformed[1][1])
+        all_panels = streams(
+            _PreconvertOwner(), routed, (None, None, None, None), ll_packed, False, cache_result=False
+        )
+        panels = all_panels[0]
+        first = _RoutedWeightPair((panels[0], panels[2]), tiled=True, fused=True)
+        second = _RoutedWeightPair((panels[1], panels[3]), tiled=True, fused=False)
+        first._preconverted_ll = all_panels
+        second._preconverted_ll = all_panels
+        transformed = [first, second]
     if shared and transformed[0][0].dtype != transformed[1][0].dtype:
         raise TypeError("Shared L1 and L2 weights must use the same dtype")
     if squeeze_2d_shared:
@@ -1996,8 +2022,10 @@ def _run(
 
     b = sym_buffer
     ll = getattr(b, "uses_ll", False)
+    preconverted_ll = getattr(l1_weights, "_preconverted_ll", None)
     if ll:
-        l1_weights, l2_weights = _prepare_raw_nd_for_ll(b, l1_weights, l2_weights, native_a4)
+        if preconverted_ll is None:
+            l1_weights, l2_weights = _prepare_raw_nd_for_ll(b, l1_weights, l2_weights, native_a4)
     if soft_clamp and (activation_clamp is None or native_a4):
         raise ValueError("Soft SwiGLU needs an A8W4 plan and a positive limit")
     if rms_weight is not None:
@@ -2190,7 +2218,7 @@ def _run(
             raise TypeError("URMA topk_idx must be int32 or int64")
     elif topk_idx.dtype != torch.int32:
         raise TypeError("topk_idx must be int32; convert explicitly before timing")
-    if w1.dtype == torch.uint8 and not native_a4:
+    if w1.dtype == torch.uint8 and not native_a4 and preconverted_ll is None:
         _check_fp4_weight_format(w1, "l1_weights")
         _check_fp4_weight_format(w2, "l2_weights")
 
@@ -2266,7 +2294,13 @@ def _run(
                     and view[1] is not None
                     and (view[0].data_ptr(), view[1].data_ptr()) == b._wire_pair
                 )
-                panels = b._ll_streams(compatible, (w1, w2, s1, s2), shared, native_a4, capturing, legacy=legacy)
+                if preconverted_ll is not None:
+                    if not compatible:
+                        raise ValueError("Preconverted LL weights are incompatible with this buffer call")
+                    b._agreed_ll = True
+                    panels = preconverted_ll
+                else:
+                    panels = b._ll_streams(compatible, (w1, w2, s1, s2), shared, native_a4, capturing, legacy=legacy)
                 if panels is None:
                     # A fallback must not inherit LL channel or graph state.
                     ll = False
