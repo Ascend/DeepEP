@@ -89,7 +89,7 @@ private:
         if (tilingData->topkWeightsPrefetch == 1 && tilingData->topoType == TOPO_TYPE_URMA) {
             dispatchRevWeightsPtr = base + workspaceSize;
             uint32_t weightAlignBytes = Ops::Base::CeilAlign(static_cast<uint32_t>(tilingData->topK * sizeof(float)),
-                                                             static_cast<uint32_t>(ALIGN_32));
+                                                             static_cast<uint32_t>(ALIGN_32_BYTES));
             workspaceSize += Ops::Base::CeilAlign(
                 static_cast<int64_t>(tilingData->maxOutputSize) * static_cast<int64_t>(weightAlignBytes), ALIGN_512);
         }
@@ -105,7 +105,7 @@ private:
 
         expertRevTokenNumsPtr = base + workspaceSize;
         int64_t expertMajorPaddedCountBytes =
-            static_cast<int64_t>(tilingData->moeExpertPerRank) * ALIGN_32 * tilingData->aicNum;
+            static_cast<int64_t>(tilingData->moeExpertPerRank) * ALIGN_32_BYTES * tilingData->aicNum;
         int64_t blockMajorCountStride = static_cast<int64_t>(
             Ops::Base::CeilAlign(tilingData->moeExpertPerRank, static_cast<uint32_t>(INT_CACHELINE)));
         int64_t blockMajorCountBytes =
@@ -120,7 +120,7 @@ private:
         workspaceSize += Ops::Base::CeilAlign(expertCountWorkspaceBytes, ALIGN_512);
 
         metaInfoPtr = base + workspaceSize;
-        workspaceSize += Ops::Base::CeilAlign(tilingData->maxOutputSize * ALIGN_32, ALIGN_512);
+        workspaceSize += Ops::Base::CeilAlign(tilingData->maxOutputSize * ALIGN_32_BYTES, ALIGN_512);
 
         // 以下三组 flag 仅由 MoE 专家使用；共享专家路径不使用这些 flag。
 #ifdef DEEPEP_MEGAMOE_ROCE
@@ -248,7 +248,7 @@ private:
             cumsumInfoPtr = base + workspaceSize;
             workspaceSize += Ops::Base::CeilAlign(static_cast<int64_t>(SIZE_INT_32 * tilingData->moeExpertPerRank *
                                                                        tilingData->epWorldSize),
-                                                  ALIGN_32) *
+                                                  ALIGN_32_BYTES) *
                              tilingData->aicNum;
         }
         if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 || tilingData->topkWeightsPrefetch == 1) {
@@ -293,15 +293,15 @@ private:
             int64_t sendTotalNum = static_cast<int64_t>(tilingData->bs) * tilingData->topK;
             int64_t compareCount = Ops::Base::CeilAlign(sendTotalNum * (int64_t)sizeof(int32_t), (int64_t)ALIGN_256) /
                                    (int64_t)sizeof(int32_t);
-            int64_t maskAlignSize = Ops::Base::CeilAlign(compareCount / 8, (int64_t)ALIGN_32);
-            int64_t maskSlotSize = maskAlignSize + (int64_t)ALIGN_32;  // mask + 32B count
+            int64_t maskAlignSize = Ops::Base::CeilAlign(compareCount / 8, (int64_t)ALIGN_32_BYTES);
+            int64_t maskSlotSize = maskAlignSize + (int64_t)ALIGN_32_BYTES;  // mask + 32B count
 
             workspaceSize += Ops::Base::CeilAlign(
                 (int64_t)tilingData->moeExpertPerRank * tilingData->epWorldSize * maskSlotSize, (int64_t)ALIGN_512);
 
             dispatchL1CommPtr = base + workspaceSize;
             int64_t serverWorkspaceBytes =
-                static_cast<int64_t>(ALIGN_32) + static_cast<int64_t>(tilingData->bs) * ALIGN_32;
+                static_cast<int64_t>(ALIGN_32_BYTES) + static_cast<int64_t>(tilingData->bs) * ALIGN_32_BYTES;
             workspaceSize += Ops::Base::CeilAlign(static_cast<int64_t>(serverNum) * serverWorkspaceBytes,
                                                   static_cast<int64_t>(ALIGN_512));
 
