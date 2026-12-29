@@ -22,7 +22,7 @@ def test_peer_row_mapping_round_trip(tmp_path, fast_path):
             "-O2",
             f"-DMEGAMOE_PREFILL_PEER_FAST_PATH={fast_path}",
             f"-iquote{root}",
-            f"-iquote{root / 'experiments/megamoe/csrc/kernels/mega_moe'}",
+            f"-iquote{root / 'experiments/common/csrc/kernels/mega_moe'}",
             str(Path(__file__).with_name("megamoe_peer_rows_test.cpp")),
             "-o",
             str(output),

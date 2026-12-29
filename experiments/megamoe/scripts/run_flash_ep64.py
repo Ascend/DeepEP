@@ -25,7 +25,7 @@ BACKEND = "mte_optimized"
 WORLD = 64
 ROUNDS = 30
 CLAMP = 10.0
-CONFIGS = Path("experiments/megamoe/python/deep_ep_experimental/megamoe/configs")
+CONFIGS = Path("experiments/common/python/deep_ep_experimental/common/moe/configs")
 
 
 def parse_args(argv=None):

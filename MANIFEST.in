@@ -25,6 +25,8 @@ exclude deep_ep/_build_info.json
 prune deep_ep/jit
 prune deep_ep/_kernel_src
 recursive-include experiments/megamoe *.sh *.py *.cpp *.hpp *.h *.cmake CMakeLists.txt *.json *.md *.txt *.LICENSE
+recursive-include experiments/common *.py *.hpp *.cpp *.h *.cmake *.json *.md *.LICENSE *.txt CMakeLists.txt
+recursive-include experiments/latent_megamoe *.py *.md *.hpp *.cpp *.h *.json *.cmake CMakeLists.txt
 include experiments/__init__.py
 include experiments/ep_gmm_fused/tests/requirements.txt
 recursive-include experiments/ep_gmm_fused *.py *.cpp *.hpp *.h *.cmake CMakeLists.txt *.md *.json LICENSE

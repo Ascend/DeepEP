@@ -24,6 +24,7 @@ from build_support import (  # noqa: E402
 )
 
 MEGAMOE = "experiments/megamoe/python"
+latent_enabled = enabled("DEEPEP_BUILD_LATENT_MEGAMOE")
 dispatch_jit = dispatch_jit_enabled()
 megamoe_enabled = os.environ.get("DEEPEP_BUILD_MEGAMOE", "OFF") == "ON"
 ep_gmm_fused = enabled("DEEPEP_BUILD_EP_GMM_FUSED")
@@ -36,16 +37,28 @@ cmdclass = {
     "sdist": SourceDistribution,
 }
 licenses = ["LICENSE", "third-party/deepseek-deepep.LICENSE", "third-party/cann.LICENSE"]
-if dispatch_jit or megamoe_enabled:
+if dispatch_jit or megamoe_enabled or latent_enabled:
     licenses += ["third-party/deepseek-deepjit.LICENSE", "third-party/fmt/LICENSE"]
 if ep_gmm_fused:
     packages += ["deep_ep_experimental", "deep_ep_experimental.ep_gmm_fused"]
     package_dir["deep_ep_experimental"] = "experiments/ep_gmm_fused/python/deep_ep_experimental"
     cmdclass["egg_info"] = BuildEggInfo
-if megamoe_enabled:
-    packages += [name for name in find_packages(where=MEGAMOE) if name not in packages]
-    package_dir.setdefault("deep_ep_experimental", MEGAMOE + "/deep_ep_experimental")
-    package_dir["deep_ep_experimental.megamoe"] = MEGAMOE + "/deep_ep_experimental/megamoe"
+if megamoe_enabled or latent_enabled:
+    if "deep_ep_experimental" not in packages:
+        packages.append("deep_ep_experimental")
+        package_dir["deep_ep_experimental"] = (
+            MEGAMOE if megamoe_enabled else "experiments/latent_megamoe/python"
+        ) + "/deep_ep_experimental"
+    components = ["common"]
+    if megamoe_enabled:
+        components.append("megamoe")
+    if latent_enabled:
+        components.append("latent_megamoe")
+    for component in components:
+        package = "deep_ep_experimental." + component
+        package_dir[package] = f"experiments/{component}/python/deep_ep_experimental/{component}"
+        packages.append(package)
+        packages.extend(f"{package}.{child}" for child in find_packages(where=package_dir[package]))
     cmdclass["build"] = VariantBuild
     cmdclass["egg_info"] = BuildEggInfo
 
@@ -59,7 +72,9 @@ setup(
     package_dir=package_dir,
     package_data={
         "deep_ep_experimental.ep_gmm_fused": ["NOTICE.md", "upstream.json"],
-        "deep_ep_experimental.megamoe": ["*.so", "configs/*.json"],
+        "deep_ep_experimental.latent_megamoe": ["*.so"],
+        "deep_ep_experimental.megamoe": ["*.so"],
+        "deep_ep_experimental.common.moe": ["configs/*.json"],
     },
     ext_modules=[Extension("deep_ep._C", sources=[])],
     cmdclass=cmdclass,

@@ -56,7 +56,7 @@ test('default suite checks two MTE shapes and six UDMA shapes plus MegaMoE', () 
     'global_clos-dispatch-t16384-h2816', 'global_clos-combine-t16384-h2816',
     'global_clos-dispatch-t16384-h6144', 'global_clos-combine-t16384-h6144',
     'global_clos-dispatch-t16384-h7168', 'global_clos-combine-t16384-h7168',
-    'megamoe',
+    'megamoe', 'latent-megamoe-w4a8', 'latent-megamoe-w4a4',
   ]);
 });
 
@@ -426,12 +426,23 @@ function writeArtifacts(workspace, result, wheelName = 'test.whl') {
   fs.writeFileSync(path.join(directory, 'package/validation.json'), JSON.stringify({
     ...(result.pr === '' ? { wheel_filename: wheelName } : {}),
     wheel_sha256: result.wheel_sha256, runtime_ranks: 0,
-    build_info: { source_sha256: result.source_sha256, megamoe: { enabled: !auto } },
+    build_info: { source_sha256: result.source_sha256, megamoe: { enabled: !auto }, latent_megamoe: { enabled: !auto } },
   }));
   const deviceStages = expectedStages(result.world, result.mode).slice(2).filter(stage => stage !== 'megamoe');
   for (const stage of deviceStages) {
     const stageDir = path.join(directory, result.mode, stage);
     fs.mkdirSync(stageDir, { recursive: true });
+    if (stage.startsWith('latent-megamoe-')) {
+      const folder = path.join(directory, stage);
+      fs.mkdirSync(folder, { recursive: true });
+      fs.writeFileSync(path.join(folder, 'accuracy.json'), JSON.stringify(
+        Array.from({ length: result.world }, (_, rank) => ({
+          rank, mode: stage.split('-').at(-1), passed: true, counts_equal: true,
+          cumulative_counts_equal: true, checked_token_count: 32,
+        })),
+      ));
+      continue;
+    }
     for (let rank = 0; rank < result.world; rank++) {
       const [machine, op, size, width] = stage.split('-');
       const dispatch = stage.startsWith('dispatch-');
@@ -472,6 +483,22 @@ function writeMegaMoE(directory, result, communication, backend) {
     fs.writeFileSync(path.join(directoryForRank, 'bs_32', 'accuracy.json'), JSON.stringify(accuracy));
   }
 }
+
+test('LatentMegaMoE requires the correct mode and expert counts from every rank', async t => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-latent-'));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  writeArtifacts(workspace, report());
+  const m = mocks();
+  m.env = { ...env, GITHUB_WORKSPACE: workspace };
+  const file = path.join(workspace, 'reports/latent-megamoe-w4a4/accuracy.json');
+  const rows = JSON.parse(fs.readFileSync(file, 'utf8'));
+  for (const change of [{ mode: 'w4a8' }, { cumulative_counts_equal: false }, { checked_token_count: 0 }]) {
+    fs.writeFileSync(file, JSON.stringify([{ ...rows[0], ...change }, ...rows.slice(1)]));
+    await finalize(m);
+    assert.equal(m.statuses.at(-1).state, 'failure');
+    assert.match(m.failures.at(-1), /Invalid LatentMegaMoE accuracy evidence/);
+  }
+});
 
 test('MegaMoE auto requires a consistent MTE backend in every rank report', async t => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deepep-megamoe-'));
