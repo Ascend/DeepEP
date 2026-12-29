@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 import importlib
 import os
@@ -13,10 +13,10 @@ import threading
 from typing import TYPE_CHECKING
 
 from deep_ep._runtime import integer, warn_unclosed
-from ._runtime import FIXPIPE_MODES, INT4_TRACE_SHAPE, _Int4Workspace, _MegaRuntime
+from ._runtime import _MegaRuntime
 from deep_ep._native import npu_api, require_native
 from deep_ep._store import StoreGroup
-from .validation import collective_check
+from .validation import INT4_TRACE_SHAPE, check_int4_config, check_int4_forward, collective_check
 from .numerics import normalize_clamp
 
 if TYPE_CHECKING:
@@ -101,7 +101,6 @@ class SymmBuffer:
         ranks_per_node: int = 0,
         topk_weights_type: int = 0,
         quant_spec=None,
-        schedule=None,
     ):
         import torch
         import torch.distributed as dist
@@ -135,21 +134,20 @@ class SymmBuffer:
             integer("topk_weights_type", topk_weights_type, 0, 1)
             h_align, i_align = (256, 256) if urma else (64, 128)
             if int4:
-                from .validation import check_int4_config
-
-                # 整数通信使用独立的队列和报文格式，不能借用浮点缓冲区的对称窗口。
+                # 当前整数路径独立建链，分组读取会使用额外的队列，暂不复用其他会话。
                 if base is not None or topk_weights_type != 0 or ranks_per_node not in (0, 16):
                     raise ValueError("INT8xINT4 requires a standalone EP16 buffer and post-GMM2 weights")
                 check_int4_config(group, num_experts, num_max_tokens_per_rank, num_topk,
-                                  hidden, intermediate_hidden, quant_spec, schedule)
+                                  hidden, intermediate_hidden, quant_spec)
                 self.quant_spec = quant_spec
                 self._grouped_reads = num_experts == 384 and os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE") != "elastic"
                 mode = os.getenv("DEEPEP_EP16_FIXPIPE", "joint")
-                if mode not in FIXPIPE_MODES:
+                fixpipe_modes = {"0": 0, "1": 1, "joint": 2}
+                if mode not in fixpipe_modes:
                     raise ValueError("DEEPEP_EP16_FIXPIPE must be 0, 1 or joint")
                 self.ep16_fixpipe = mode if self._grouped_reads and quant_spec[0].group_k == 64 else "0"
-            elif quant_spec is not None or schedule is not None:
-                raise ValueError("quant_spec and schedule require int8xint4")
+            elif quant_spec is not None:
+                raise ValueError("quant_spec requires int8xint4")
             if hidden % h_align or intermediate_hidden % i_align:
                 raise ValueError(f"hidden must be divisible by {h_align}; intermediate_hidden by {i_align}")
             if self._backend_name == "ep32" and (mma_type != "fp8xfp4" or topk_weights_type != 0):
@@ -196,24 +194,13 @@ class SymmBuffer:
         if int4 and error is None:
             config += (tuple(vars(spec) for spec in quant_spec), self._grouped_reads, self.ep16_fixpipe)
         collective_check(group, "configuration", error, config)
-        if int4:
-            # 对称区依次容纳握手信号、各卡专家前缀、16 个输入分段和回传区。
-            slots = num_max_tokens_per_rank * num_topk
-            size_bytes = 4096 + 16 * num_experts * 4 + 17 * slots * (hidden + 4)
-            if self.ep16_fixpipe == "joint":
-                size_bytes += 16 * slots * 4
-            if num_experts == 384:
-                size_bytes += 28 * min(slots, 16 * 8)
-            alignment = 2 << 20
-            capacity = (size_bytes + alignment - 1) // alignment * alignment
-        else:
-            ext = _extension()
-            capacity = int(
-                ext.buffer_size(
-                    size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden,
-                    backend=self._backend_name, topk_weights_type=topk_weights_type
-                )
+        ext = _extension()
+        capacity = int(
+            ext.buffer_size(
+                size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden,
+                backend=self._backend_name, topk_weights_type=topk_weights_type,
             )
+        )
         if base is not None and self._backend_name != "ep32" and capacity > base.num_bytes:
             raise ValueError(f"Requires {capacity} bytes, but the base buffer has {base.num_bytes}")
         self._lock = base._lock if base is not None else threading.RLock()
@@ -275,9 +262,12 @@ class SymmBuffer:
                     base._sync_ep32()
             self._allocate_inputs()
             if int4:
-                # 一次申请最大工作区，直接执行和图回放都按实际输入行数复用。
-                self._plan = _Int4Workspace(self)
+                # 只传入固定配置，C++ Plan 在建立通信后按最大容量一次分配工作区。
+                self._plan_options = dict(int4_config=(
+                    quant_spec[0].group_k, self._grouped_reads, fixpipe_modes[self.ep16_fixpipe],
+                ))
                 self._captured = {}
+                self._warmed = None
                 log_rank = os.getenv("DEEPEP_MEGAMOE_LOG_RANK")
                 self._log_int4 = os.getenv("DEEPEP_MEGAMOE_RUN_LOG") == "1" and log_rank in (None, str(group.rank()))
         except Exception as failure:
@@ -291,25 +281,25 @@ class SymmBuffer:
             self._runtime = _MegaRuntime(group, capacity, _DEFAULT_TIMEOUT, backend=self._backend_name)
         else:
             self._runtime = base._runtime
-        if int4:
-            self._int4_base = require_native("integer URMA").megamoe_workspace_address(self._runtime.native)
-        elif self._backend_name == "ep32":
-            # Register every view's scratch requirement before its first eager or captured launch.
+        if int4 or self._backend_name == "ep32":
+            # 在首次调用和捕获前建立原生 Plan。任一卡失败时所有卡一起释放通信资源。
             try:
                 with npu_api().stream(self._runtime.stream):
                     self._prepare(num_max_tokens_per_rank)
             except Exception as failure:
                 error = str(failure)
             try:
-                collective_check(group, "EP32 plan", error, None if error else self._plan.native_enabled)
+                collective_check(group, "INT4 plan" if int4 else "EP32 plan", error,
+                                 None if error else self._plan.native_enabled)
             except BaseException:
                 self._plan = None
                 if base is None:
                     self._runtime.close()
                 self._destroyed = True
                 raise
-            self._arena[domain] = offset, controls, payload
-            self._runtime._ep32_views = getattr(self._runtime, "_ep32_views", 0) + 1
+            if self._backend_name == "ep32":
+                self._arena[domain] = offset, controls, payload
+                self._runtime._ep32_views = getattr(self._runtime, "_ep32_views", 0) + 1
 
     def _allocate_inputs(self):
         import torch
@@ -349,7 +339,7 @@ class SymmBuffer:
             self.num_experts // self._world_size,
             self._world_size,
             self.num_max_tokens_per_rank,
-            self.mma_type == "fp8xfp4",
+            self.mma_type in ("fp8xfp4", "int8xint4"),
             self.num_shared_experts,
             self.ranks_per_node,
             ext.ffts_config(),
@@ -404,8 +394,11 @@ class SymmBuffer:
                 return
             close = self._owns_runtime
             if self.mma_type == "int8xint4":
-                # 等图回放用完固定地址后，再释放共享工作区和权重引用。
-                npu_api().synchronize(self._device)
+                # 普通前向在专属流上执行，图回放还会在调用方的流上使用这些地址。
+                if self._captured:
+                    npu_api().synchronize(self._device)
+                else:
+                    self._runtime.stream.synchronize()
                 self._captured.clear()
             elif self._backend_name == "ep32":
                 self._sync_ep32(drain=len(self._arena) == 1 or (not close and self._plan.native_enabled))
@@ -697,6 +690,19 @@ def _run(x, topk_idx, topk_weights, l1_weights, l2_weights, sym_buffer, **option
         return _run_locked(x, topk_idx, topk_weights, l1_weights, l2_weights, sym_buffer, **options)
 
 
+@contextmanager
+def _forward_stream(caller, stream):
+    """专属流先等输入就绪，再通知调用流使用输出。图捕获在同一条流上直接提交。"""
+    if caller != stream:
+        stream.wait_stream(caller)
+    try:
+        with npu_api().stream(stream):
+            yield
+    finally:
+        if caller != stream:
+            caller.wait_stream(stream)
+
+
 def _run_locked(
     x,
     topk_idx,
@@ -724,11 +730,47 @@ def _run_locked(
             sym_buffer._ensure_alive()
             if out is None:
                 out = torch.empty_like(data, dtype=torch.bfloat16)
-            # 实际批量来自输入张量，所有阶段由同一主机入口提交。
-            return sym_buffer._plan.forward(
-                sym_buffer, data, scales, topk_idx, topk_weights, l1_weights, l2_weights,
-                out, cumulative_stats, timer,
-            )
+            b = sym_buffer
+            npu = npu_api()
+            capture = npu.is_current_stream_capturing()
+            caller = npu.current_stream(b._device)
+            stream = caller if capture else b._runtime.stream
+            error = signature = None
+            try:
+                bs = check_int4_forward(b, data, scales, topk_idx, topk_weights, l1_weights,
+                                        l2_weights, out, cumulative_stats, timer, capture)
+                signature = (bs, scales is None, l1_weights.smooth_hash, l2_weights.smooth_hash, timer is not None)
+                variant = (bs, scales is None, id(l1_weights), id(l2_weights), timer is not None)
+                if capture and b._warmed != variant:
+                    raise RuntimeError("Warm up this INT8xINT4 batch, input mode, weights and timer before capture")
+                # 固定的列比例由权重对象缓存。是否使用 Fixpipe 由原生 Plan 按本轮行数决定。
+                extra = tuple((w.params, w.smooth, w.fixpipe_scales if b.ep16_fixpipe != "0" else None)
+                              for w in (l1_weights, l2_weights))
+                ids = topk_idx.int()
+            except Exception as failure:
+                if capture:
+                    raise
+                error = str(failure)
+            if not capture:
+                collective_check(b.group, "integer forward", error, signature)
+            if b._log_int4:
+                print(f"[MegaMoE rank={b.group.rank()}] BS={bs} G{b.quant_spec[0].group_k} "
+                      f"FixpipeConfig={b.ep16_fixpipe} trace={timer is not None} capture={capture}", flush=True)
+            # 输入、路由、权重和输出复用原有参数位置，整数专用参数放在末尾。
+            with _forward_stream(caller, stream):
+                b._plan.forward(
+                    data, scales, ids, topk_weights, l1_weights.tiles, l2_weights.tiles,
+                    l1_weights.scales, l2_weights.scales, timer, None, None, None, None, out,
+                    cumulative=cumulative_stats, int4_weights=extra,
+                )
+            if capture:
+                for value in (data, scales, ids, topk_idx, topk_weights, l1_weights, l2_weights,
+                              out, cumulative_stats, timer):
+                    if value is not None:
+                        b._captured[id(value)] = value
+            else:
+                b._warmed = variant
+            return out, cumulative_stats
     from .weights import WeightHandle
 
     managed_routed = isinstance(l1_weights, WeightHandle)
@@ -925,10 +967,8 @@ def _run_locked(
                     raise RuntimeError("warm up this EP32 kernel variant before graph capture")
                 if getattr(runtime, "_capture_stream", stream) != stream:
                     raise RuntimeError("capture graphs sharing an EP32 root on one stream")
-        if caller != stream:
-            stream.wait_stream(caller)
         # 同一 owner 的调用串行进入专属流，禁止不同流覆盖仍在使用的对称空间。
-        with npu_api().stream(stream):
+        with _forward_stream(caller, stream):
             try:
                 b._prepare(data.shape[0])
                 generation = b._generation + 1
@@ -961,8 +1001,6 @@ def _run_locked(
                 if not fused_stats:
                     cumulative_stats.add_(result[1])
                 cumulative_stats.record_stream(stream)
-        if caller != stream:
-            caller.wait_stream(stream)
         for tensor in result:
             tensor.record_stream(caller)
         return result

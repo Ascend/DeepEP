@@ -301,20 +301,17 @@ def test_batch_ranges_and_capacity():
             check_int4_batch(invalid, 512)
 
 
-def test_static_schedule(monkeypatch):
-    """在分配设备资源前检查调度类型和两层分组大小。"""
+def test_int4_weight_config(monkeypatch):
+    """在分配设备资源前检查两层的分组大小。"""
     dist = torch.distributed
     group = Mock(spec=dist.ProcessGroup)
     group.size.return_value = 16
     monkeypatch.setattr(dist, "get_backend", lambda group: "hccl")
     spec = (IntWeightSpec.liquid64(0, "in"), IntWeightSpec.liquid64(0, "out"))
     args = (group, 384, 512, 8, 3840, 1280)
-    check_int4_config(*args, spec, "static")
-    for schedule in ("eager", "grouped", "urma"):
-        with pytest.raises(ValueError, match="static"):
-            check_int4_config(*args, spec, schedule)
+    check_int4_config(*args, spec)
     with pytest.raises(ValueError, match="LiquidQuant"):
-        check_int4_config(*args, (IntWeightSpec(), IntWeightSpec()), "static")
+        check_int4_config(*args, (IntWeightSpec(), IntWeightSpec()))
 
 
 def test_integer_buffer_and_mask_contract():
@@ -329,7 +326,8 @@ def test_integer_buffer_and_mask_contract():
 @pytest.mark.parametrize("setting, expected", [(None, "joint"), ("0", "0"), ("1", "1"), ("joint", "joint")])
 def test_int4_single_launch_and_capacity(monkeypatch, setting, expected):
     """同一缓冲区反复跨越分组 GET 边界，每次只调用一次前向并复用所有工作地址。"""
-    from deep_ep_experimental.megamoe import _runtime, api, backend, validation
+    from contextlib import nullcontext
+    from deep_ep_experimental.megamoe import api, backend
 
     if setting is None:
         monkeypatch.delenv("DEEPEP_EP16_FIXPIPE", raising=False)
@@ -343,34 +341,44 @@ def test_int4_single_launch_and_capacity(monkeypatch, setting, expected):
     monkeypatch.setattr(dist, "get_world_size", lambda group: 16)
     monkeypatch.setattr(backend, "select_backend", Mock(return_value="urma"))
     monkeypatch.setattr(api, "collective_check", Mock())
-    monkeypatch.setattr(validation, "collective_check", Mock())
-    monkeypatch.setattr(validation, "check_int4_forward", lambda buf, data, *args: data.size(0))
-    monkeypatch.setattr(api, "npu_api", Mock())
+    monkeypatch.setattr(api, "check_int4_forward", lambda buf, data, *args: data.size(0))
     monkeypatch.setattr(api, "require_native", Mock())
     monkeypatch.setattr(api, "_MegaRuntime", Mock())
     monkeypatch.setattr(torch, "device", Mock(return_value=torch.device("cpu")))
     npu = Mock()
+    npu.stream.side_effect = lambda stream: nullcontext()
     npu.is_current_stream_capturing.return_value = False
-    monkeypatch.setattr("deep_ep._native.npu_api", lambda: npu)
-    launch = Mock()
-    monkeypatch.setattr(_runtime, "_int4_forward", Mock(return_value=launch))
+    monkeypatch.setattr(api, "npu_api", lambda: npu)
+    ext = Mock()
+    ext.buffer_size.return_value = 34 << 20
+    monkeypatch.setattr(api, "_extension", lambda: ext)
     spec = (IntWeightSpec.liquid64(0, "in"), IntWeightSpec.liquid64(0, "out"))
     buf = SymmBuffer(group, 384, 64, 8, 3840, 1280, mma_type="int8xint4", quant_spec=spec)
     try:
         assert buf.ep16_fixpipe == expected
         assert expected in api.collective_check.call_args_list[0].args[3]
-        slots = 64 * 8
-        assert api._MegaRuntime.call_args.args[1] >= 4096 + 16 * 384 * 4 + 17 * slots * (3840 + 4)
-        workspace = buf._plan
-        addresses = [value.data_ptr() for value in workspace.tensors]
+        ext.buffer_size.assert_called_once_with(16, 24, 64, 8, 3840, backend="urma_int4", topk_weights_type=0)
+        assert api._MegaRuntime.call_args.args[1] == ext.buffer_size.return_value
+        assert ext.Plan.call_args.kwargs["int4_config"] == (64, True, {"0": 0, "1": 1, "joint": 2}[expected])
+        launch = ext.Plan.return_value.forward
+        caller = npu.current_stream.return_value
+        stream = buf._runtime.stream
         w1, w2 = Mock(), Mock()
         for count, bs in enumerate((1, 59, 60, 64, 8), 1):
             out = torch.empty((bs, 3840), dtype=torch.bfloat16)
             mega_moe((buf.x[:bs], buf.x_sf[:bs]), buf.topk_idx[:bs], buf.topk_weights[:bs], w1, w2, buf, out=out)
             assert launch.call_count == count
-            assert launch.call_args.args[-5:] == (0, bs, 64, 24, bs >= 60)
-            assert buf._plan is workspace
-            assert [value.data_ptr() for value in workspace.tensors] == addresses
-        assert (expected, False) in workspace.kernels
+            assert launch.call_args.args[0].size(0) == bs
+            assert launch.call_args.args[13] is out
+            assert launch.call_args.kwargs["int4_weights"][0][0] is w1.params
+            assert ext.Plan.call_count == 1
+            stream.wait_stream.assert_called_with(caller)
+            caller.wait_stream.assert_called_with(stream)
+        npu.is_current_stream_capturing.return_value = True
+        mega_moe((buf.x[:8], buf.x_sf[:8]), buf.topk_idx[:8], buf.topk_weights[:8], w1, w2, buf, out=out)
+        npu.stream.assert_called_with(caller)
+        assert stream.wait_stream.call_count == 5
+        assert id(w1) in buf._captured
+        npu.is_current_stream_capturing.return_value = False
     finally:
         buf.destroy()

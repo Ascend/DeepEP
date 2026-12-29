@@ -40,7 +40,7 @@ enum class TraceStage {
 };
 
 #if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
-// 画图的脚本 int4_urma.py 也按相同大小分配空间。两种模型下，每个矩阵核最多要记录的任务数为
+// 主机端按相同大小分配打点空间。两种模型下，每个矩阵核最多要记录的任务数为
 // ceil((65536 / 256 + 40) * 16 / 28)，也就是把所有任务分给 28 个核后向上取整。
 #if defined(DEEPEP_LIQUID_TRACE_DETAIL) && defined(__DAV_C310_VEC__)
 // 每个计算小组最多记录 390 次半块权重展开。另一个向量核分别记录 24 个专家的激活和回传量化。

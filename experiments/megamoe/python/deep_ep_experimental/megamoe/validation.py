@@ -4,6 +4,7 @@
 """Explicit host-side preflight, never a hidden scan in the kernel hot path."""
 
 import math
+import os
 from deep_ep._store import StoreGroup
 
 
@@ -45,6 +46,8 @@ def collective_check(group, stage, error, signature=None):
         )
 
 
+# 打点缓冲区按阶段、物理核、记录数排布。详细模式额外记录搬运和等待。
+INT4_TRACE_SHAPE = (24 if os.getenv("DEEPEP_LIQUID_TRACE_DETAIL") == "1" else 12, 84, 192)
 INT4_SHAPES = {"case3": (3840, 1280, 24), "case4": (4096, 1536, 40)}
 
 
@@ -55,7 +58,7 @@ def check_int4_batch(bs, capacity):
 
 
 # 在建立通信资源前核对 EP 规模、专家布局、TopK、矩阵形状和量化约定。
-def check_int4_config(group, experts, capacity, topk, hidden, intermediate, spec, schedule):
+def check_int4_config(group, experts, capacity, topk, hidden, intermediate, spec):
     import torch.distributed as dist
     from .weights import IntWeightSpec
 
@@ -67,8 +70,6 @@ def check_int4_config(group, experts, capacity, topk, hidden, intermediate, spec
         raise ValueError(f"Expected case3 or case4, got H={hidden}, I={intermediate}, E={experts}")
     if not isinstance(spec, tuple) or len(spec) != 2 or not all(isinstance(s, IntWeightSpec) for s in spec):
         raise TypeError("quant_spec must be the prepared integer weights.spec")
-    if schedule not in (None, "static"):
-        raise ValueError(f"INT8xINT4 only supports schedule='static', got {schedule!r}")
     if not all(s.is_liquid for s in spec) or spec[0].group_k != spec[1].group_k:
         raise ValueError("INT8xINT4 requires two LiquidQuant projections of the same group size")
 
@@ -86,7 +87,6 @@ def _tensor(value, name, device, dtype, shape):
 def check_int4_forward(buf, data, scales, ids, probs, w1, w2, out, stats, timer, capturing):
     """校验当前输入行数和张量布局。捕获时只读主机元数据，避免设备同步。"""
     import torch
-    from ._runtime import INT4_TRACE_SHAPE
     from .weights import Int4Projection
 
     bs = data.size(0)
