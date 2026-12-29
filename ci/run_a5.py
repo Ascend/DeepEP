@@ -1,5 +1,5 @@
 # Copyright (c) 2026, Lu Lu
-"""Single-host NPU gate orchestration; run this file from the trusted CI checkout."""
+"""Single-host NPU gate orchestration for a selected source checkout."""
 
 import argparse
 import ctypes
