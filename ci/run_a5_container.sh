@@ -36,7 +36,9 @@ runner_checkout="${1:-trusted-ci}"
 DEEPEP_CI_WORK="$(mktemp -d /tmp/deepep.XXXXXXXX)"
 export DEEPEP_CI_WORK
 cp -a source "$DEEPEP_CI_WORK/"
-if [[ "$runner_checkout" != source ]]; then
+if [[ "$runner_checkout" == source ]]; then
+    export DEEPEP_CI_PR_SHMEM_ROOT="$DEEPEP_CI_WORK/shmem-sdk"
+else
     cp -a "$runner_checkout" "$DEEPEP_CI_WORK/"
 fi
 cd "$DEEPEP_CI_WORK"

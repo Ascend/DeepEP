@@ -9,6 +9,8 @@ if [[ ! -f "$config" ]]; then
     exit 1
 fi
 source "$config"
+pr_shmem_root="${DEEPEP_CI_PR_SHMEM_ROOT:-}"
+SHMEM_ROOT="${pr_shmem_root:-${SHMEM_ROOT:-}}"
 # A custom runner.env can load the image SDK. Select the daily build last.
 if [[ "${DEEPEP_CI_DAILY_CANN:-false}" == true ]]; then
     daily_root=$(realpath -e -- "${DEEPEP_CI_DAILY_ROOT:?Daily CANN requires the job container}")
@@ -70,14 +72,17 @@ publish_shmem_sdk() (
     mv -T -- "$local_stage/sdk" "$SHMEM_ROOT"
 )
 
-reference_ref=HEAD
-if [[ -n "${CI_PR:-}" && "$runner_root" -ef "$1" ]]; then
-    reference_ref="${CI_BASE_SHA:?Missing PR base revision}"
-fi
-reference_pin=$(env -u LD_LIBRARY_PATH -u LD_PRELOAD git -C "$runner_root" rev-parse --verify "$reference_ref:third-party/shmem")
 source_pin=$(env -u LD_LIBRARY_PATH -u LD_PRELOAD git -C "$1" rev-parse --verify HEAD:third-party/shmem)
-if [[ "$source_pin" == "$reference_pin" ]]; then
-    printf '%s\n' 'Building the pinned SHMEM SDK'
+reference_pin=
+if [[ -z "$pr_shmem_root" ]]; then
+    reference_ref=HEAD
+    if [[ -n "${CI_PR:-}" && "$runner_root" -ef "$1" ]]; then
+        reference_ref="${CI_BASE_SHA:?Missing PR base revision}"
+    fi
+    reference_pin=$(env -u LD_LIBRARY_PATH -u LD_PRELOAD git -C "$runner_root" rev-parse --verify "$reference_ref:third-party/shmem")
+fi
+if [[ -n "$pr_shmem_root" || "$source_pin" == "$reference_pin" ]]; then
+    printf 'Building SHMEM SDK for %s at %s\n' "$source_pin" "$SHMEM_ROOT"
     env -u LD_LIBRARY_PATH -u LD_PRELOAD git -C "$runner_root" submodule update --init --recursive -- third-party/shmem
     "$ci_python" "$runner_root/scripts/build_shmem.py" --rebuild
     mkdir -p -- "$(dirname -- "$SHMEM_ROOT")"
