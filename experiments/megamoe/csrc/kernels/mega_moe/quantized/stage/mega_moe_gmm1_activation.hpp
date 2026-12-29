@@ -83,19 +83,31 @@ __aicore__ inline void Gmm1AicMmadA8W4(BlockMmad& blockMmad, Scheduler& schedule
             lastWaveWaited = waveIdx;
         }
 
+#if DEEPEP_MEGAMOE_WAVE_28
         const bool direct =
             gmmAddrInfo.activationInUb && static_cast<uint32_t>(gmm1TileReadySequence) >= gmmAddrInfo.activationGmTiles;
         blockMmad.SetActivationInUb(direct);
+        const auto sequence = direct ? 0 : gmm1TileReadySequence;
+#endif
         if (gmmAddrInfo.gmm1AsyncCompletion) {
-            Gmm1AsyncCompletion::AcquireProducer(direct ? 0 : gmm1TileReadySequence);
+#if DEEPEP_MEGAMOE_WAVE_28
+            Gmm1AsyncCompletion::AcquireProducer(sequence);
+#else
+            Gmm1AsyncCompletion::AcquireProducer(gmm1TileReadySequence);
+#endif
         }
         blockMmad.Compute(mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
 
         if (gmmAddrInfo.gmm1AsyncCompletion) {
-            Gmm1AsyncCompletion::PublishCompleted(direct ? 0 : gmm1TileReadySequence);
-        } else if (!IsShared || config.m <= W4A8_WAVE_MAX_TOKENS || gmmAddrInfo.gmmToEpilogueFlag != nullptr ||
-                   tileNum - loopIdx <= config.blockNum) {
+#if DEEPEP_MEGAMOE_WAVE_28
+            Gmm1AsyncCompletion::PublishCompleted(sequence);
+        } else if (!OptimizeSharedProjection || !IsShared || config.m <= W4A8_WAVE_MAX_TOKENS ||
+                   gmmAddrInfo.gmmToEpilogueFlag != nullptr || tileNum - loopIdx <= config.blockNum) {
             // Without a per-tile reader, the last local FIX fences the entire shared projection.
+#else
+            Gmm1AsyncCompletion::PublishCompleted(gmm1TileReadySequence);
+        } else {
+#endif
             AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
             AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
         }
@@ -123,6 +135,7 @@ __aicore__ inline void Gmm1Aiv1EpilogueTileA8W4(ActivationQuantOp& activationQua
     // 激活工作区可以小于GMM tile；按行分段，不改变一个原始tile只贡献一次ready。
     constexpr uint32_t ubRows = ActivationQuantOp::UB_TILE_M;
     constexpr uint32_t ubColumns = ActivationQuantOp::UB_TILE_N;
+#if DEEPEP_MEGAMOE_WAVE_28
     if constexpr (Config::FUSED_GATE_UP && ActivationQuantOp::kMergePair) {
         if (gmmAddrInfo.activationInUb) {
             // WaitConsumer used MTE2 as in the GM path. Carry that dependency
@@ -134,6 +147,7 @@ __aicore__ inline void Gmm1Aiv1EpilogueTileA8W4(ActivationQuantOp& activationQua
             return;
         }
     }
+#endif
     auto layoutL0cUb = MakeLayoutC{}(ubRows, ubColumns);
     int64_t ubOffsetFirst = 0;
     constexpr uint32_t ubBufferSize = ubRows * ubColumns;
@@ -282,11 +296,14 @@ __aicore__ inline __gm__ int32_t* RunReadyGmm1ActivationTileA8W4(
     using GmmConfig = GmmKernel::Config<true, ElementA, ElementB, ElementC, ElementMxScaleA, ElementMxScaleB, false,
                                         false, false, true, FuseGateUp>;
     auto config = GmmConfig::BuildGmm1ProblemConfig(problemShape, blockJob, Gmm1TileM);
-    GmmKernel::WeightLocalScheduler<FuseGateUp> scheduler(
+#if DEEPEP_MEGAMOE_WAVE_28
+    auto scheduler = GmmKernel::MakeTileScheduler<FuseGateUp>(config, config.outputN, decltype(config)::GMM1_TILE_N);
+#else
+    GmmKernel::BlockScheduler scheduler(
         {config.m, config.outputN, config.k},
         GmmKernel::BlockScheduler::Params{
-            Te::MakeCoord(static_cast<int64_t>(config.tileM), static_cast<int64_t>(decltype(config)::GMM1_TILE_N))},
-        config.blockNum);
+            Te::MakeCoord(static_cast<int64_t>(config.tileM), static_cast<int64_t>(decltype(config)::GMM1_TILE_N))});
+#endif
     auto coord = scheduler.GetBlockCoord(loopIdx);
     auto shape = scheduler.GetBlockShape(coord);
     uint32_t m = Get<M_VALUE>(coord);
@@ -333,11 +350,13 @@ __aicore__ inline void RunGmm1A8W4(
 
     using MakeLayoutC = typename GmmConfig::MakeLayoutC;
 
-    GmmKernel::WeightLocalScheduler<FuseGateUp> scheduler(
-        {config.m, config.schedulerN, config.k},
-        GmmKernel::BlockScheduler::Params{
-            Te::MakeCoord(static_cast<int64_t>(config.tileM), static_cast<int64_t>(config.tileN))},
-        config.blockNum);
+#if DEEPEP_MEGAMOE_WAVE_28
+    auto scheduler = GmmKernel::MakeTileScheduler<FuseGateUp>(config, config.schedulerN, config.tileN);
+#else
+    GmmKernel::BlockScheduler scheduler({config.m, config.schedulerN, config.k},
+                                        GmmKernel::BlockScheduler::Params{Te::MakeCoord(
+                                            static_cast<int64_t>(config.tileM), static_cast<int64_t>(config.tileN))});
+#endif
     uint32_t tileNum = scheduler.GetTileNum();
     uint32_t startLoopIdx =
         (config.blockIdx < startBlockIdx ? config.blockIdx + config.blockNum : config.blockIdx) - startBlockIdx;
@@ -406,12 +425,18 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
     int64_t expertOffset = expertContext.expertIdx;
     gmmAddrInfo.expertTokenCount = static_cast<uint32_t>(Get<M_VALUE>(expertContext.problemShape));
     int64_t globalTokenStartIndex = expertContext.globalTokenStartIndex + rowOffsetInExpert;
+#if DEEPEP_MEGAMOE_WAVE_28
     const int64_t payload = workspace.PayloadRow(globalTokenStartIndex);
+#endif
     uint32_t expertMGroupOffset = rowOffsetInExpert / L1_TILE_M_256;
     int64_t scaleK = Ops::Base::CeilDiv(k, static_cast<int64_t>(MXFP_DIVISOR_SIZE)) * MXFP_MULTI_BASE_SIZE;
 
     if constexpr (EnableA8W4) {
+#if DEEPEP_MEGAMOE_WAVE_28
         gmmAddrInfo.gmm1OutGlobal = workspace.gmm1MmadResPtr + payload * n * sizeof(bfloat16_t);
+#else
+        gmmAddrInfo.gmm1OutGlobal = workspace.gmm1MmadResPtr + globalTokenStartIndex * n * sizeof(bfloat16_t);
+#endif
     }
 
     gmmAddrInfo.metaInfoGlobal = workspace.metaInfoPtr + globalTokenStartIndex * META_INFO_SIZE * sizeof(int32_t);
@@ -419,8 +444,13 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
                                        expertOffset * syncLayout.activationFlagSlotCountPerExpert +
                                        static_cast<uint64_t>(expertMGroupOffset) * INT_CACHELINE;
     gmmAddrInfo.aGlobal =
+#if DEEPEP_MEGAMOE_WAVE_28
         workspace.dispatchRevDataPtr + payload * k / ActivationElementsPerByte * sizeof(ActivationType);
     gmmAddrInfo.aScaleGlobal = workspace.dispatchRevScalePtr + payload * scaleK * sizeof(QuantScaleType);
+#else
+        workspace.dispatchRevDataPtr + globalTokenStartIndex * k / ActivationElementsPerByte * sizeof(ActivationType);
+    gmmAddrInfo.aScaleGlobal = workspace.dispatchRevScalePtr + globalTokenStartIndex * scaleK * sizeof(QuantScaleType);
+#endif
     gmmAddrInfo.bGlobal = GetExpertWeightAddr<ActivationType>(
         weights.weight1, gmmConfig.isPerExpertWeightTensor, expertContext.expertIdx,
         static_cast<uint64_t>(expertContext.expertIdx) * n * k / weightElementsPerByte);
@@ -436,8 +466,13 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
             int64_t scaleN = Ops::Base::CeilDiv(n / ACTIVATION_N_HALF, static_cast<int64_t>(MXFP_DIVISOR_SIZE)) *
                              MXFP_MULTI_BASE_SIZE;
             AscendC::Coord<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t> vecBaseOffset{
+#if DEEPEP_MEGAMOE_WAVE_28
                 payload * n / ACTIVATION_N_HALF / outputElementsPerByte,
                 payload * scaleN,
+#else
+                globalTokenStartIndex * n / ACTIVATION_N_HALF / outputElementsPerByte,
+                globalTokenStartIndex * scaleN,
+#endif
                 expertOffset * syncLayout.activationFlagSlotCountPerExpert / INT_CACHELINE + expertMGroupOffset,
                 0L,
                 0L,

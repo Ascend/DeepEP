@@ -46,6 +46,16 @@ inline PlatformInfo GetPlatformInfo()
             platform->GetLibApiWorkSpaceSize()};
 }
 
+inline bool Is28Core(const PlatformInfo& p)
+{
+    return p.aic == 28 && p.aiv == 56 && p.block_dim == p.aic;
+}
+
+inline bool Is28Core()
+{
+    return Is28Core(GetPlatformInfo());
+}
+
 inline void CheckNpuContiguous(const torch::Tensor& tensor, const char* name)
 {
     TORCH_CHECK(tensor.device().type() == c10::DeviceType::PrivateUse1, name, " must be an NPU tensor");

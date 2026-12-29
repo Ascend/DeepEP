@@ -15,7 +15,7 @@
 #include "tla/tensor.hpp"
 
 namespace Catlass::Gemm::Block {
-
+#if DEEPEP_MEGAMOE_WAVE_28
 // Producer and consumer use the same allocation and eligibility limits.
 // M256/N256, packed K512 data, E8M0 scale groups of 32. Two A pages
 // and two A scales rotate independently. The B scale stays with the panel.
@@ -41,6 +41,7 @@ struct MegaMoeFp4PanelLayout {
 struct MegaMoePanelFlags {
     enum : uint32_t { Load = 1U, Reuse = 2U, Last = 4U, SameLayout = 8U };
 };
+#endif
 
 #if (defined(CATLASS_ARCH) && CATLASS_ARCH == 3510)
 
@@ -235,7 +236,9 @@ public:
                 AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0CEventList[i]);
             }
         } else {
+#if DEEPEP_MEGAMOE_WAVE_28
             l0CEventList[0] = 0;
+#endif
             l0CTensorList[0] = resource.l0CBuf.template GetBufferByByte<ElementAccumulator>(0);
         }
         if constexpr (HAS_BIAS) {
@@ -286,6 +289,7 @@ public:
         if constexpr (HAS_BIAS) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(L1A_STAGES + L1B_STAGES);
             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(L0A_STAGES + L0B_STAGES);
+#if DEEPEP_MEGAMOE_WAVE_28
         }
     }
 
@@ -413,6 +417,7 @@ public:
         if (hint & MegaMoePanelFlags::Last) {
             AscendC::SetFlag<HE::MTE1_MTE2>(4);
             AscendC::WaitFlag<HE::MTE1_MTE2>(4);
+#endif
         }
     }
 

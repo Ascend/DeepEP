@@ -100,7 +100,7 @@ struct Transmitter {
         // Each plane has one SQ per remote rank. Compact the 3:1 stripes
         // into unique indices on that plane, skipping this host. Unassigned
         // AIVs use symmetric MTE aliases for every row, including remote rows.
-        if (f.a.world <= 8U || f.a.channels == 1U) return;
+        if (f.a.world <= 8U || (Cores == 28U && f.a.channels == 1U)) return;
         const uint32_t lane = (f.core + (f.a.rank >> 3U)) % Cores;
         const uint32_t plane = uint32_t((lane & 3U) == 3U);
         const uint32_t slot = plane ? (lane >> 2U) : (lane >> 2U) * 3U + (lane & 3U);

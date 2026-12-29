@@ -47,7 +47,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 16:
+    if getattr(extension, "api_protocol", None) != 17:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     if getattr(extension, "jit_enabled", False):
         import os
@@ -216,6 +216,7 @@ class SymmBuffer:
         urma_clos = False
         session_backend = "mte"
         use_ll = False
+        self._use_28_core = False
         fallback_bytes = 0
         # Keep user requirements separate from defaults that may adapt to
         # an old weight layout. All ranks must agree on fallback permission.
@@ -269,6 +270,8 @@ class SymmBuffer:
                 mma_type,
                 num_shared_experts,
             )
+            if not bf16:
+                self._use_28_core = _extension()._is_28_core()
             if activation == "swiglu" and mma_type in ("fp8xfp4", "fp4xfp4"):
                 local = ranks_per_node or int(os.environ.get("LOCAL_WORLD_SIZE") or 0)
                 use_ll = ll_eligible(
@@ -302,7 +305,10 @@ class SymmBuffer:
                     if hidden < 1024 or intermediate_hidden > 4096:
                         raise ValueError("Shape outside MTE bounds [H>=1024, I<=4096] and unsupported by URMA")
                 session_backend = select_session_backend(
-                    ext_probe, *shape, require_optimized=route_weight_before_quant or variable_token_counts
+                    ext_probe,
+                    *shape,
+                    require_optimized=route_weight_before_quant or variable_token_counts,
+                    postweighted_28=self._use_28_core and not route_weight_before_quant,
                 )
                 if self._ll_view or activation == "swiglu_soft_clamp":
                     if not mte_capable:
@@ -374,6 +380,7 @@ class SymmBuffer:
             route_weight_before_quant,
             variable_token_counts,
             self._allow_legacy,
+            self._use_28_core,
             session_backend,
             use_ll,
             urma_clos,
@@ -411,7 +418,13 @@ class SymmBuffer:
             mte_rows = num_max_tokens_per_rank
             if mte_capable:
                 req_opt = mma_type == "fp4xfp4" or route_weight_before_quant or variable_token_counts
-                can_slice = not use_ll and not urma_capable and hidden % 256 == 0 and mma_type in ("fp8xfp4", "fp4xfp4")
+                can_slice = (
+                    self._use_28_core
+                    and mma_type in ("fp8xfp4", "fp4xfp4")
+                    and not use_ll
+                    and not urma_capable
+                    and hidden % 256 == 0
+                )
                 try:
                     while True:
                         try:
@@ -685,9 +698,10 @@ class SymmBuffer:
 
         def register():
             nonlocal lane
+            name = communicator() if comm_name is None else comm_name
             raw = require_native("MegaMoE").megamoe_workspace_address(self._runtime.native)
             lane = _extension()._WaveWindow(
-                raw + self._ll_heap_offset, self._mte_symm_bytes, packed, comm_name, self.hidden, self.num_topk
+                raw + self._ll_heap_offset, self._mte_symm_bytes, packed, name, self.hidden, self.num_topk
             )
             return lane.target().hex()
 
@@ -705,8 +719,9 @@ class SymmBuffer:
 
         try:
             try:
-                comm_name = ""
-                if self.group.size() > 8:
+                # The original multi-host path resolves the CLOS communicator during registration.
+                comm_name = None if self.group.size() > 8 else ""
+                if self._use_28_core and comm_name is None:
                     comm_name = phase("communicator", communicator)
                     probe = getattr(_extension(), "_ll_direct_layers", None)
                     try:

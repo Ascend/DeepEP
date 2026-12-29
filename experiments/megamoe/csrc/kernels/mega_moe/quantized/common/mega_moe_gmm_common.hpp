@@ -21,6 +21,13 @@ using namespace AscendC;
 namespace GmmKernel {
 
 using MegaMoeImpl::GmmKernel::BlockScheduler;
+#if DEEPEP_MEGAMOE_WAVE_28
+using MegaMoeImpl::GmmKernel::SharedProjection;
+constexpr uint32_t L1_TILE_K = 256U;
+#endif
+
+#if DEEPEP_MEGAMOE_WAVE_28
+constexpr bool OptimizeSharedProjection = true;
 
 // Prefix sum for a balanced contiguous assignment with one extra tile on the first lanes.
 __aicore__ inline uint32_t FirstPanelTile(uint32_t lane, uint32_t turns, uint32_t extra)
@@ -61,9 +68,6 @@ public:
 private:
     uint32_t jobs_, tileM_, tileN_, rows_;
 };
-
-constexpr uint32_t L1_TILE_K = 256U;
-using MegaMoeImpl::GmmKernel::SharedProjection;
 
 // Assign consecutive M tiles of a weight column to the same core.
 // Within a column, order the owners by their issue rounds.
@@ -153,13 +157,27 @@ struct Fp4WeightPanel {
     }
 };
 
+template <bool Local, typename Problem>
+__aicore__ inline auto MakeTileScheduler(const Problem& p, uint32_t n, uint32_t tileN)
+{
+    const BlockScheduler::Params params{Te::MakeCoord(static_cast<int64_t>(p.tileM), static_cast<int64_t>(tileN))};
+    return WeightLocalScheduler<Local>({p.m, n, p.k}, params, p.blockNum);
+}
+#else
+constexpr uint32_t L1_TILE_K = 256U;
+#endif
+
 // 根据数据类型路径选择对应的 BlockMmad 实现。
 template <bool IsA8W4, typename C>
 struct BlockMmadSelector;
 
 template <typename C>
 struct BlockMmadSelector<false, C> {
+#if DEEPEP_MEGAMOE_WAVE_28
     using type = MegaMoeImpl::GmmKernel::CatlassMxMatmul<C, C::IS_A4W4, C::SHARED_PROJECTION>;
+#else
+    using type = MegaMoeImpl::GmmKernel::CatlassMxMatmul<C, C::IS_A4W4>;
+#endif
 };
 
 // A8W4 execution uses CatlassGmm1/Gmm2 directly; only tiling metadata is shared.
@@ -178,10 +196,17 @@ struct BlockMmadSelector<true, C> {
 // 汇总 GMM1/GMM2 在不同量化路径下共用的类型、shape 和 layout 配置。
 template <bool IsA8W4, typename ElementA, typename ElementB, typename ElementC, typename ElementMxScaleA,
           typename ElementMxScaleB, bool IsWeightNZ = false, bool IsShared = false, bool IsGmm1Interleaved = false,
+#if DEEPEP_MEGAMOE_WAVE_28
           bool IsWaveFlagGrained = false, bool FuseGateUp = false,
           SharedProjection Projection = SharedProjection::Default>
+#else
+          bool IsWaveFlagGrained = false, bool FuseGateUp = false>
+#endif
 struct Config {
-    static constexpr SharedProjection SHARED_PROJECTION = Projection;
+#if DEEPEP_MEGAMOE_WAVE_28
+    static constexpr SharedProjection SHARED_PROJECTION =
+        OptimizeSharedProjection ? Projection : SharedProjection::Default;
+#endif
     static_assert(!FuseGateUp || (IsA8W4 && !IsShared && !IsGmm1Interleaved),
                   "Fused gate/up is restricted to routed local W4A8");
     static constexpr bool IS_SHARED = IsShared;

@@ -10,6 +10,7 @@
 #include <c_api/asc_simd.h>
 
 namespace MegaMoeOptimizedImpl {
+#if DEEPEP_MEGAMOE_WAVE_28
 // The unweighted Wave epilogue has a bounded FP32 result and 128 columns.
 // Shift by 3 exponents before jamming. Even the smallest meaningful midpoint
 // (0.25 * 2^-127) is then normal, so exponent subtraction is valid for every
@@ -120,7 +121,7 @@ __simd_callee__ inline void PrepareMxFp4(vector_float& x, vector_uint32_t& peak,
     asc_max_scalar(x, x, -6.0F, mask);
     asc_select(reinterpret_cast<vector_uint32_t&>(x), reinterpret_cast<vector_uint32_t&>(x), zero, finite);
 }
-
+#endif
 // Convert one pair of 32-lane groups. On each E2M1 interval, adding a
 // power of two gives an FP32 ULP of 0.5, 1 or 2. The low bits of the sum
 // are already the nearest-even integer. Add the interval's code origin
@@ -275,7 +276,11 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
                 const bool valid = pair < 2U || dstRow < rows;
                 vector_uint32_t bits[2];
                 asc_abs(reinterpret_cast<vector_float&>(bits[0]), value[pair], pairMask);
+#if DEEPEP_MEGAMOE_WAVE_28
                 if constexpr (Paired || (PackedFp4 && !PanelLayout)) {
+#else
+                if constexpr (Paired) {
+#endif
                     asc_reduce_max(bits[1], bits[0], upperMask);
                 } else {
                     asc_gather(bits[1], bits[0], highGroup);
@@ -286,11 +291,15 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
                 asc_duplicate(bits[1], bits[1], pairMask);
                 asc_select(bits[0], bits[0], bits[1], groupMask);
                 if constexpr (PackedFp4) {
+#if DEEPEP_MEGAMOE_WAVE_28
                     if constexpr (!PanelLayout) {
                         PrepareMxFp4(value[pair], bits[0], exponentMask, invBias, pairMask);
                     } else {
                         EncodeMxFp4(codes[pair], value[pair], bits[0], exponentMask, invBias, pairMask);
                     }
+#else
+                    EncodeMxFp4(codes[pair], value[pair], bits[0], exponentMask, invBias, pairMask);
+#endif
                 } else {
                     // ceil_pow2(max(amax,1e-4)/448)，不能仅取BF16最大指数再减8。
                     asc_max_scalar(bits[0], bits[0], 0x38d1b717u, pairMask);
@@ -320,6 +329,7 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
                     PanelLayout ? half * 128U + dstRow : row * (outputStride / 64U) + col / 64U + pair;
                 if (valid) asc_storealign_1st(scales + index, reinterpret_cast<vector_int16_t&>(packed), 0);
             }
+#if DEEPEP_MEGAMOE_WAVE_28
             if constexpr (PackedFp4 && !PanelLayout) {
                 const vector_bool lanes = asc_create_mask_b16(PAT_ALL);
                 vector_uint16_t tail, head;
@@ -334,6 +344,9 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
                     reinterpret_cast<__ubuf__ uint32_t*>(output + (row * outputStride + col) / 2U),
                     reinterpret_cast<vector_uint32_t&>(out), pairMask);
             } else if constexpr (PackedFp4) {
+#else
+            if constexpr (PackedFp4) {
+#endif
                 // One contiguous 64-byte store for 128 columns. The low nibble
                 // holds the even element, the high nibble the odd element.
                 vector_uint32_t even, odd;

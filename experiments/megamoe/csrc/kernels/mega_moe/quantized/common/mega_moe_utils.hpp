@@ -559,6 +559,7 @@ __aicore__ inline void WaitUntilGmFlagAtLeast(__gm__ int32_t* flagAddr, int32_t 
     }
 }
 
+#if DEEPEP_MEGAMOE_WAVE_28
 __aicore__ inline __gm__ int32_t* PayloadRelease(const WorkspaceInfo& ws, uint64_t wave)
 {
     return reinterpret_cast<__gm__ int32_t*>(ws.waveReleased) + wave * INT_CACHELINE;
@@ -581,7 +582,7 @@ __aicore__ inline void ReleasePayload(const WorkspaceInfo& ws, uint64_t wave, TE
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(event);
     AscendC::AtomicAdd(PayloadRelease(ws, wave), int32_t(1));
 }
-
+#endif
 // Each producer owns one cache line. No barrier includes the concurrently running AIV1 Combine cores.
 __aicore__ inline void WaitForAllCoreFlags(GM_ADDR flags, uint32_t coreCount)
 {

@@ -48,7 +48,11 @@ __schedmode__(1) __global__
     static_assert(!Preweight || (Mode != WaveMode::A8W8 && !RoutedOnly));
     static_assert(!VariableRouted || (RoutedOnly && IsA8W4));
     // Never write through a pointer into the kernel argument packet.
+#if DEEPEP_MEGAMOE_WAVE_28
+    using Tiling = MegaMoeOptimizedTilingData;
+#else
     using Tiling = std::conditional_t<RoutedOnly, MegaMoeOptimizedTilingData, MegaMoeOptimizedTilingData&>;
+#endif
     Tiling tiling = launch;
     if constexpr (RoutedOnly) {
         // Expose the host-validated communication and epilogue contract to
@@ -67,6 +71,7 @@ __schedmode__(1) __global__
         tiling.isPerExpertWeightTensor = tiling.sharedWeightList = false;
     }
     const auto traceBuffer = RoutedOnly ? nullptr : timer;
+#if DEEPEP_MEGAMOE_WAVE_28
     // The peer window and workspace are reused only after all local cores have
     // finished consuming the previous chunk. All ranks take the same number of steps.
     const uint32_t rows = tiling.bs;
@@ -89,6 +94,7 @@ __schedmode__(1) __global__
                 if (part + 1U < chunks) tiling.combineState |= MegaMoeOptimizedTilingData::DeferCurrent;
             }
         }
+#endif
         if constexpr (IsA4W4) {
             MegaMoeOptimizedImpl::MegaMoeA4W4Wave<Preweight> op;
             op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2,
@@ -112,6 +118,7 @@ __schedmode__(1) __global__
             op.Process();
         }
 
+#if DEEPEP_MEGAMOE_WAVE_28
         if (part + 1U == chunks) break;
         AscendC::PipeBarrier<PIPE_ALL>();
         AscendC::SyncAll<false>();
@@ -127,10 +134,11 @@ __schedmode__(1) __global__
         y += elements * sizeof(bfloat16_t);
     }
 #endif
+#endif
 }
 
 // Keep profiling and production variants on the same launch ABI.
-template <unsigned Cores, bool Packed, bool Trace, bool Preweight>
+template <bool Packed, bool Trace, bool Preweight>
 void LaunchPanelKernel(uint32_t blocks, uint32_t ub, void* stream, const MegaMoeOptimizedTilingData& t, uint64_t ffts,
                        uint8_t** io);
 
@@ -138,17 +146,10 @@ template <bool Packed, bool Preweight>
 static void LaunchPanel(uint32_t blocks, uint32_t ub, void* stream, const MegaMoeOptimizedTilingData& t, uint64_t ffts,
                         uint8_t** io)
 {
-    if (blocks == 28) {
-        if (io[16])
-            LaunchPanelKernel<28, Packed, true, Preweight>(blocks, ub, stream, t, ffts, io);
-        else
-            LaunchPanelKernel<28, Packed, false, Preweight>(blocks, ub, stream, t, ffts, io);
-    } else {
-        if (io[16])
-            LaunchPanelKernel<32, Packed, true, Preweight>(blocks, ub, stream, t, ffts, io);
-        else
-            LaunchPanelKernel<32, Packed, false, Preweight>(blocks, ub, stream, t, ffts, io);
-    }
+    if (io[16])
+        LaunchPanelKernel<Packed, true, Preweight>(blocks, ub, stream, t, ffts, io);
+    else
+        LaunchPanelKernel<Packed, false, Preweight>(blocks, ub, stream, t, ffts, io);
 }
 
 extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel_do(

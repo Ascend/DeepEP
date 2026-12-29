@@ -24,7 +24,7 @@ struct QuantProcessConfig {
 #else
 #define MEGAMOE_RECORD_INLINE constexpr inline
 #endif
-
+#if DEEPEP_MEGAMOE_WAVE_28
 // One private Wave metadata word per row. The source token is local to
 // this pass. Wave accepts up to 65536 tokens and forward checks topK <= 32.
 namespace CombineImpl {
@@ -50,7 +50,7 @@ MEGAMOE_RECORD_INLINE CombineTokenRoute DecodeRoute(uint32_t word)
     return {word & ((1U << RankBits) - 1U), word >> TokenShift, (word >> RankBits) & ((1U << SlotBits) - 1U)};
 }
 }  // namespace CombineImpl
-
+#endif
 template <class Tiling>
 MEGAMOE_RECORD_INLINE uint32_t RouteWeightCount(const Tiling& t)
 {

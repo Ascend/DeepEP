@@ -44,11 +44,16 @@ private:
     // 一个逻辑任务对应一对 gate/up；生产、SwiGLU 和 GMM2 ready 必须使用同一粒度。
     static constexpr uint32_t GMM1_TASK_N = FuseGateUp ? GMM1_FUSED_TILE_N : L1_TILE_N;
     static constexpr bool ASYNC_GMM1 = true;
+#if DEEPEP_MEGAMOE_WAVE_28
     // The producer, idle-core check and completion cursor must agree.
     __aicore__ inline bool ReverseDown() const
     {
         return commonConfig_.tokenNum > W4A8_WAVE_MAX_TOKENS;
     }
+#else
+    // 两层同向分核；执行、空任务判断与完成通知必须共用这个方向。
+    static constexpr bool GMM2_REVERSE_BLOCKS = false;
+#endif
 
     using Gmm1Config = GmmKernel::Config<true, QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType,
                                          QuantScaleOutType, false, false, false, true, FuseGateUp>;
@@ -86,7 +91,9 @@ private:
         ExpertTokenPosition position{};
         ExpertTokenRange slice{};
         uint64_t wave = 0U;
+#if DEEPEP_MEGAMOE_WAVE_28
         int64_t payloadDelta = 0;
+#endif
         uint32_t mGroups = 0U;
         uint32_t startBlockIdx = 0U;
         uint32_t nextTile = 0U;
@@ -96,12 +103,12 @@ private:
         Activation,
         Combine,
     };
-
     DispatchAsyncState dispatchAsync_{};
     uint32_t combineRowSequence_ = 0U;
     int32_t gmm2IssuedSequence_ = 0;
     __gm__ int32_t* activationReadyFlag_ = nullptr;
     bool activationPending_ = false;
+#if DEEPEP_MEGAMOE_WAVE_28
     uint32_t pairOutput_ = 0U;
 
     __aicore__ inline void PlanPairOutput()
@@ -152,7 +159,7 @@ private:
         return static_cast<uint32_t>((static_cast<uint64_t>(groups) * columns * sharedExpertNum_) %
                                      gmmExecutionConfig_.blockJob.totalJobs);
     }
-
+#endif
     __aicore__ inline bool RetireActivation();
     __aicore__ inline bool NextAivSlice(AivTaskCursor& cursor, AivTaskKind kind);
     __aicore__ inline bool TryRunReadyActivation(AivTaskCursor& cursor, int32_t& readySequence);
@@ -202,8 +209,10 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunGmm1
         gmmAddrInfo, expertContext, slice.rowStartInExpert, gmm1TilesPerMGroup);
     gmmAddrInfo.timer = timer_.Enabled() ? &timer_ : nullptr;
     gmmAddrInfo.gmm1AsyncCompletion = ASYNC_GMM1;
+#if DEEPEP_MEGAMOE_WAVE_28
     gmmAddrInfo.activationInUb = DirectActivation();
     gmmAddrInfo.activationGmTiles = activationGmTiles_;
+#endif
     if (computeReplay_) {
         // 输入已在 priming 中完成；本次没有 Dispatch producer，不能等待其被清零的 flag。
         gmmAddrInfo.dispatchToGmm1Flag = nullptr;
@@ -320,8 +329,10 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::NextAiv
         if (cursor.position.expertIdx >= commonConfig_.moeExpertPerRank) {
             return false;
         }
+#if DEEPEP_MEGAMOE_WAVE_28
         if (!cursor.mGroups)
             cursor.payloadDelta = params_.workspaceInfo.PayloadDelta(cursor.wave, cursor.position.globalTokenIndex);
+#endif
         cursor.slice = PlanNextExpertTokenRangeInWave<GMM1_TILE_M>(params_.workspaceInfo.expertRevTokenNumsPtr,
                                                                    countWorkspace_, commonConfig_.moeExpertPerRank,
                                                                    mGroupsPerWave_, cursor.mGroups, cursor.position);
@@ -364,7 +375,9 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
     GMMAddrInfo addr{};
     uint32_t tilesPerM =
         Ops::Base::CeilDiv(commonConfig_.gmm1OutputDim / ACTIVATION_N_HALF, static_cast<uint32_t>(GMM1_TASK_N));
+#if DEEPEP_MEGAMOE_WAVE_28
     params_.workspaceInfo.waveRowDelta = cursor.payloadDelta;
+#endif
     UpdateMoeExpertGmm1GlobalBuffer<ActivationType, Weight1Type, ActivationQuantOutType, QuantScaleOutType,
                                     A_ELEMS_PER_BYTE, true>(
         gmmExecutionConfig_, syncWorkspaceLayout_, params_.workspaceInfo, moeWeightTensorListAddrs_, epilogueOp_, addr,
@@ -374,9 +387,13 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
     timer_.SetSlice(begin.expertIdx, begin.tokenIndexInExpert, rows);
     if constexpr (ASYNC_GMM1) {
         // issued探测成功才排入等待，避免抢占AIV1后阻止尚未提交任务所需的Dispatch。
+#if DEEPEP_MEGAMOE_WAVE_28
         addr.activationInUb = DirectActivation() && static_cast<uint32_t>(readySequence) >= activationGmTiles_;
         addr.pairOutput = addr.activationInUb ? pairOutput_ : 0U;
         Gmm1AsyncCompletion::WaitConsumer(addr.activationInUb ? 0 : readySequence);
+#else
+        Gmm1AsyncCompletion::WaitConsumer(readySequence);
+#endif
     }
     activationReadyFlag_ = RunReadyGmm1ActivationTileA8W4<QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType,
                                                           QuantScaleOutType, GMM1_TILE_M, FuseGateUp>(
@@ -387,7 +404,11 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
     timer_.ClearSlice();
     if constexpr (ASYNC_GMM1) {
         // 归还事件槽；输出GM独立寻址不复用，SwiGLU的读入/量化/写出均保持原依赖。
+#if DEEPEP_MEGAMOE_WAVE_28
         if (addr.pairOutput == 0U) Gmm1AsyncCompletion::ReleaseConsumer(addr.activationInUb ? 0 : readySequence);
+#else
+        Gmm1AsyncCompletion::ReleaseConsumer(readySequence);
+#endif
     }
     {
         ++readySequence;
@@ -434,7 +455,9 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
     // 当前 slice 已检查就绪，模板 true 跳过发送入口内的重复等待。计数只增不减，
     // 到本次算子结束前不会重置，因此检查与发送之间无需再次轮询。
     // timer 仍记录物理核；完整行发送及 UB 排空规则保持原样。
+#if DEEPEP_MEGAMOE_WAVE_28
     params_.workspaceInfo.waveRowDelta = cursor.payloadDelta;
+#endif
     RunTokenCombineSlice<true>(commonConfig_, combineJob, params_, expertContext, begin.tokenIndexInExpert, rows,
                                timer_, waveCombineScratch_, &waveCombineBuffers_, &combineRowSequence_);
     return true;
@@ -451,7 +474,11 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::NextGmm
             static_cast<uint32_t>(cursor.slice.end.globalTokenIndex - cursor.slice.begin.globalTokenIndex);
         const uint32_t tiles = GetMGroupCountForRows(rows, GMM1_TILE_M) * nTiles;
         const bool owns =
+#if DEEPEP_MEGAMOE_WAVE_28
             GetGmmFirstOwnedTile(job.jobIndex, job.totalJobs, cursor.startBlockIdx, ReverseDown()) < tiles;
+#else
+            GetGmmFirstOwnedTile(job.jobIndex, job.totalJobs, cursor.startBlockIdx, GMM2_REVERSE_BLOCKS) < tiles;
+#endif
         cursor.startBlockIdx = (cursor.startBlockIdx + tiles) % job.totalJobs;
         if (owns) return true;
     }
@@ -490,7 +517,9 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     int32_t& readySequence)
 {
     AivTaskCursor activation{}, combine{};
+#if DEEPEP_MEGAMOE_WAVE_28
     activation.startBlockIdx = RoutedStart();
+#endif
     bool hasActivation = NextAivSlice(activation, AivTaskKind::Activation);
     bool hasCombine = !computeReplay_ && NextAivSlice(combine, AivTaskKind::Combine);
     SharedActivationCursor shared{};
@@ -504,11 +533,13 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     bool hasCompletion = NextGmm2CompletionSlice(completion);
     int32_t completedSequence = 0;
     Gmm2AivCompletion::InitConsumer();
-    const bool direct = DirectActivation();
     if constexpr (ASYNC_GMM1) Gmm1AsyncCompletion::InitConsumer();
     Aiv1ActivationUb::Init();
     uint64_t dispatchWave = 0U;
+#if DEEPEP_MEGAMOE_WAVE_28
+    const bool direct = DirectActivation();
     int64_t dispatchDelta = 0;
+#endif
     bool preferCombine = false;
     while (hasActivation || activationPending_ || hasCombine || !shared.done || dispatchAsync_.pending ||
            dispatch.expertIdx < commonConfig_.moeExpertPerRank || hasCompletion) {
@@ -523,11 +554,15 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
             hasCompletion = NextGmm2CompletionSlice(completion);
             progressed = true;
         }
+#if DEEPEP_MEGAMOE_WAVE_28
         // Defer consuming the last GM tile until all shared stores are drained.
         // Only this consumer can then release credit 0 for the first direct FIX.
         if (hasActivation &&
             (!direct || shared.done || static_cast<uint32_t>(readySequence) + 1U < activationGmTiles_) &&
             TryRunReadyActivation(activation, readySequence)) {
+#else
+        if (hasActivation && TryRunReadyActivation(activation, readySequence)) {
+#endif
             activation.nextTile += gmmExecutionConfig_.blockJob.totalJobs;
             if (activation.nextTile >= activation.tileCount) {
                 hasActivation = NextAivSlice(activation, AivTaskKind::Activation);
@@ -537,6 +572,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         if (!shared.done && TryRunSharedExpertActivation(shared)) {
             progressed = true;
         }
+#if DEEPEP_MEGAMOE_WAVE_28
         if (!dispatchAsync_.pending && dispatchGroups >= mGroupsPerWave_) {
             dispatchGroups = 0U;
             ++dispatchWave;
@@ -559,6 +595,18 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         } else if (dispatchReady) {
             if (!dispatchGroups) dispatchDelta = ws.PayloadDelta(dispatchWave, dispatch.globalTokenIndex);
             ws.waveRowDelta = dispatchDelta;
+#else
+        const bool hasDispatch = dispatchAsync_.pending || dispatch.expertIdx < commonConfig_.moeExpertPerRank;
+        if (hasCombine && (preferCombine || !hasDispatch) && TryRunReadyCombine(combine)) {
+            hasCombine = NextAivSlice(combine, AivTaskKind::Combine);
+            preferCombine = false;
+            progressed = true;
+        } else if (hasDispatch) {
+            if (!dispatchAsync_.pending && dispatchGroups >= mGroupsPerWave_) {
+                dispatchGroups = 0U;
+                ++dispatchWave;
+            }
+#endif
             DispatchNextExpertSlice(dispatch, dispatchGroups, dispatchWave);
             preferCombine = true;
             progressed = true;
@@ -608,9 +656,16 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunGmm2
             const auto& job = gmmExecutionConfig_.blockJob;
             const uint32_t tiles = GetMGroupCountForRows(slice.rowCount, GMM1_TILE_M) *
                                    Ops::Base::CeilDiv(commonConfig_.tokenHiddenDim, uint32_t(L1_TILE_N));
+#if DEEPEP_MEGAMOE_WAVE_28
             const bool owns = GetGmmFirstOwnedTile(job.jobIndex, job.totalJobs, startBlockIdx, ReverseDown()) < tiles;
             this->template RunGmm2CombineForExpert<FuseGateUp>(gmm2ExpertContext, slice, gmm2AddrInfo, startBlockIdx,
                                                                gmm2WaveContext_, ReverseDown());
+#else
+            const bool owns =
+                GetGmmFirstOwnedTile(job.jobIndex, job.totalJobs, startBlockIdx, GMM2_REVERSE_BLOCKS) < tiles;
+            this->template RunGmm2CombineForExpert<FuseGateUp>(gmm2ExpertContext, slice, gmm2AddrInfo, startBlockIdx,
+                                                               gmm2WaveContext_, GMM2_REVERSE_BLOCKS);
+#endif
             if constexpr (g_coreType == AIC) {
                 if (owns) {
                     // FULL 排在本 slice 的全部 FIX 后、下一个 slice 的输出前；不排空到 Scalar。
@@ -635,6 +690,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
 {
     // GMM1/GMM2 交错流水只记录一次阶段入口，各 Wave 完成轮次由独立计数记录。
     exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::MOE_GMM1_ACTIVATION);
+#if DEEPEP_MEGAMOE_WAVE_28
     if (DirectActivation() && sharedExpertNum_ > 0U) {
         const uint64_t mt = Ops::Base::CeilDiv(commonConfig_.tokenNum, GMM1_TILE_M);
         const uint64_t nt =
@@ -649,6 +705,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     if constexpr (g_coreType == AIV) {
         if (GetSubBlockIdx() == 1U && DirectActivation()) PlanPairOutput();
     }
+#endif
     DispatchBuffInit();
     if (!computeReplay_) {
         const int32_t produced = PrepareMoeExpertTokenCountTable<false, true>(commonConfig_, countWorkspace_, params_,
@@ -737,9 +794,15 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     GMMAddrInfo gmm1AddrInfo{};
     GMMAddrInfo gmm2AddrInfo{};
 
+#if DEEPEP_MEGAMOE_WAVE_28
     // Continue gate/up ownership after the shared work. AIV1 uses the same
     // origin and follows the down projection's physical direction.
     uint32_t gmm1StartBlockIdx = RoutedStart();
+#else
+    // 两阶段各自跨专家、跨 Wave 轮转。GMM1 从物理核 0 正向分配，
+    // GMM2同向分配；完成发布使用同一个方向常量。
+    uint32_t gmm1StartBlockIdx = 0U;
+#endif
     uint32_t gmm2StartBlockIdx = 0U;
 
     // 小BS保留较早的下游启动；阈值按本卡实际BS，不按容量或专家接收行数判断。
@@ -749,7 +812,9 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     // cursor 总是指向下一待规划位置；本次计算使用 TakeNextExpertSliceInWave 返回的固定 slice。
     ExpertTokenPosition gmm1Cursor{};
     while (gmm1Cursor.expertIdx < commonConfig_.moeExpertPerRank) {
+#if DEEPEP_MEGAMOE_WAVE_28
         params_.workspaceInfo.BindPayload(gmm1Count, gmm1Cursor.globalTokenIndex);
+#endif
         const ExpertWaveRange wave = RunGmm1Wave(gmm1Cursor, gmm1ExpertContext, gmm1AddrInfo, gmm1StartBlockIdx,
                                                  gmm1TileReadySequence, gmm1Count);
         UpdateGmmLoopCount(gmmLoopCount_, LoopCountIndex::GMM1, ++gmm1Count);
@@ -757,7 +822,9 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         if (!gmm2LagActive || gmm1Count > 1U) {
             const ExpertWaveRange& gmm2Wave = gmm2LagActive ? pendingWave : wave;
             timer_.SetWave(static_cast<int64_t>(gmm2Count));
+#if DEEPEP_MEGAMOE_WAVE_28
             params_.workspaceInfo.BindPayload(gmm2Count, gmm2Wave.begin.globalTokenIndex);
+#endif
             RunGmm2CombineForWaveRange(gmm2Wave, gmm2ExpertContext, gmm2AddrInfo, gmm2StartBlockIdx);
             UpdateGmmLoopCount(gmmLoopCount_, LoopCountIndex::GMM2, ++gmm2Count);
         }
@@ -768,7 +835,9 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     // 计算侧补跑最后一个 Wave；非量化 AIV1 仍按自己的 ready 游标发送 Combine。
     if (gmm2Count < gmm1Count) {
         timer_.SetWave(static_cast<int64_t>(gmm2Count));
+#if DEEPEP_MEGAMOE_WAVE_28
         params_.workspaceInfo.BindPayload(gmm2Count, pendingWave.begin.globalTokenIndex);
+#endif
         RunGmm2CombineForWaveRange(pendingWave, gmm2ExpertContext, gmm2AddrInfo, gmm2StartBlockIdx);
         UpdateGmmLoopCount(gmmLoopCount_, LoopCountIndex::GMM2, ++gmm2Count);
     }

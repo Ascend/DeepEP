@@ -32,6 +32,9 @@
 #include "stage/mega_moe_gmm1_mx.hpp"
 #include "stage/mega_moe_gmm2_mx.hpp"
 #include "stage/mega_moe_unpermute.hpp"
+#if !DEEPEP_MEGAMOE_WAVE_28
+#include "stage/mega_moe_wave_rms.hpp"
+#endif
 #include "../mc2_common/quantize_functions.hpp"
 
 namespace MegaMoeOptimizedImpl {
@@ -69,6 +72,9 @@ private:
     using SendMaskBufferConfig = MegaMoeSendMaskBufferConfig;
     using DispatchBufferConfig = MegaMoeDispatchBufferConfig;
     using CombineBufferConfig = WaveCombineBufferConfig;
+#if !DEEPEP_MEGAMOE_WAVE_28
+    using UnpermuteBufferConfig = MegaMoeUnpermuteBufferConfig;
+#endif
     __aicore__ inline void InitInputPrepareConfigs();
     __aicore__ inline void InitGmmConfigs(int32_t dispatchFlagSlotsPerExpert);
     __aicore__ inline void InitTokenUnpermuteConfig();
@@ -90,6 +96,9 @@ private:
     __aicore__ inline void ProcessGmm2Wave(ExpertTokenPosition& gmm2Cursor, const ExpertTokenPosition& waveEndPosition,
                                            ExpertContext& gmm2ExpertContext, GMMAddrInfo& gmm2AddrInfo,
                                            GmmRuntimeState& runtimeState, int32_t& gmm2TileSequence);
+#if !DEEPEP_MEGAMOE_WAVE_28
+    __aicore__ inline UnpermuteBufferConfig InitTokenUnpermuteBuffers();
+#endif
 
     __gm__ Mc2MoeContext* mc2Context_{nullptr};
     Params params_{};
@@ -249,10 +258,12 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::Init(
     params_.expertTokenNumsOutGmAddr = expertTokenNumsOut;
     params_.probsGmAddr = topkWeights;
     params_.workspaceInfo = WorkspaceInfo(workspaceGM, tilingData);
+#if DEEPEP_MEGAMOE_WAVE_28
     if (tilingData->combineState & MegaMoeOptimizedTilingData::DeferCurrent) {
         // Preserve this pass's single shared output while the next pass reuses workspace.
         params_.workspaceInfo.sharedExpertResultPtr = yOut;
     }
+#endif
     params_.peermemInfo = PeermemInfo(g_winRankAddr_[rankId_], tilingData, A_ELEMS_PER_BYTE);
     if constexpr (A4W4) {
         params_.workspaceInfo.sharedExpertInputDataPtr = sharedX;
@@ -531,6 +542,16 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessSharedExpertG
 }
 
 // Wave 模板主流程。
+#if !DEEPEP_MEGAMOE_WAVE_28
+// 在 wave 模板内构造 Unpermute 使用的 UB 视图，并返回当前 AIV 对应的 buffer 配置。
+template <int32_t QuantMode, bool Preweight>
+__aicore__ inline typename MegaMoeMxWave<QuantMode, Preweight>::UnpermuteBufferConfig
+MegaMoeMxWave<QuantMode, Preweight>::InitTokenUnpermuteBuffers()
+{
+    return CreateTokenUnpermuteBuffers<TopkWeightsType, COMBINE_NO_QUANT>(
+        tokenUnpermuteConfig_, commonConfig_.tokenHiddenDim, tokenUnpermuteScratch_);
+}
+#endif
 template <int32_t QuantMode, bool Preweight>
 __aicore__ inline bool MegaMoeMxWave<QuantMode, Preweight>::IsSameExpertTokenPosition(
     const ExpertTokenPosition& currentPosition, const ExpertTokenPosition& targetPosition) const
@@ -799,7 +820,6 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessMoeExpertStag
     GmmRuntimeState gmm1RuntimeState{startBlockIdx_, vecSetSyncCom, gmm1PingPongIdx_};
 
     ExpertTokenPosition waveBeginPosition{};
-    uint64_t ahead = 0;
     ExpertTokenPosition dispatchPosition{};
     ExpertTokenPosition gmm1Cursor{};
     ExpertTokenPosition gmm2Cursor{};
@@ -810,13 +830,17 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessMoeExpertStag
         }
     }
 
+#if DEEPEP_MEGAMOE_WAVE_28
+    uint64_t ahead = 0;
     auto& ws = params_.workspaceInfo;
+#endif
     for (uint64_t wave = 0; waveBeginPosition.expertIdx < moeExpertPerRank_; ++wave) {
         const uint32_t waveStartBlockIndex = startBlockIdx_;
         ExpertTokenPosition waveEndPosition = waveBeginPosition;
         timer_.SetWave(static_cast<int64_t>(wave));
         if constexpr (g_coreType == AIV) {
             if (GetSubBlockIdx() == 1U) {
+#if DEEPEP_MEGAMOE_WAVE_28
                 if (A4W4 && (ws.slotRows || (rowCombine_ && !splitRows_))) {
                     // The dispatch cursor can lead the compute cursor. The latter determines
                     // which expert slices are eligible for Combine in the current wave.
@@ -841,6 +865,7 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessMoeExpertStag
                     }
                     timer_.SetWave(static_cast<int64_t>(wave));
                 } else {
+#endif
                     if (wave == 0U) DispatchNextWave(dispatchPosition);
                     waveEndPosition = dispatchPosition;
                     if (waveEndPosition.expertIdx < moeExpertPerRank_) {
@@ -848,13 +873,16 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessMoeExpertStag
                         DispatchNextWave(dispatchPosition);
                         timer_.SetWave(static_cast<int64_t>(wave));
                     }
+#if DEEPEP_MEGAMOE_WAVE_28
                 }
+#endif
                 if (!splitRows_) AdvanceStartBlockIdxForSkippedGmm1(waveBeginPosition, waveEndPosition);
             }
         }
-        // The same lane may have prefetched a later slot. Restore the current
-        // wave for both projections, including the upper-half activation on AIV1.
-        if constexpr (A4W4) ws.BindPayload(wave, waveBeginPosition.globalTokenIndex);
+#if DEEPEP_MEGAMOE_WAVE_28
+        // The dispatch lane may have prefetched a later slot.
+        if constexpr (A4W4) params_.workspaceInfo.BindPayload(wave, waveBeginPosition.globalTokenIndex);
+#endif
         // Dispatch must publish the wave before AIV1 waits for an upper half of that same wave.
         if (g_coreType == AIC || GetSubBlockIdx() == 0U || splitRows_) {
             waveEndPosition = ProcessGmm1Wave(gmm1Cursor, gmm1ExpertContext, gmm1AddrInfo, gmm1RuntimeState);
@@ -864,12 +892,14 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessMoeExpertStag
         GmmRuntimeState gmm2RuntimeState{startBlockIdx_, vecSetSyncCom, gmm2PingPongIdx_};
         ProcessGmm2Wave(gmm2Cursor, waveEndPosition, gmm2ExpertContext, gmm2AddrInfo, gmm2RuntimeState,
                         gmm2TileSequence);
+#if DEEPEP_MEGAMOE_WAVE_28
         if constexpr (A4W4 && g_coreType == AIV) {
             if (ws.slotRows && GetSubBlockIdx() == 1U &&
                 waveEndPosition.globalTokenIndex > waveBeginPosition.globalTokenIndex) {
                 ReleasePayload(ws, wave, static_cast<TEventID>(Aiv1AsyncEvents::CombineBase));
             }
         }
+#endif
         UpdateGmmLoopCount(gmmLoopCount_, LoopCountIndex::GMM2, wave + 1U);
 
         const bool hasNextWave = waveEndPosition.expertIdx < moeExpertPerRank_;
@@ -903,6 +933,7 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessGmmPipeline()
     const bool overlap = Enabled(A4W4Policy::OVERLAP_SHARED) && sharedExpertNum_ != 0U &&
                          params_.workspaceInfo.flagSharedActivationDonePtr != nullptr;
     if (overlap) {
+#if DEEPEP_MEGAMOE_WAVE_28
         if constexpr (g_coreType == AIV) {
             if (GetSubBlockIdx() == 1U) {
                 exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::CROSS_RANK_SYNC_INPUT);
@@ -917,6 +948,12 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessGmmPipeline()
                 timer_.End(OptimizedAscendTimer::AIV_INPUT_CROSS_RANK_SYNC);
             }
         }
+#else
+        // The MTE count table uses a world handshake. Complete it before
+        // separating AIV0 for shared FP8 and AIV1 for Dispatch.
+        exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::CROSS_RANK_SYNC_INPUT);
+        CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
+#endif
     }
     // AIC and AIV0 own shared FP8. AIV1 can collect counts and feed the first routed tile.
     if (sharedExpertNum_ && (!overlap || g_coreType == AIC || GetSubBlockIdx() == 0U)) {
@@ -955,8 +992,13 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::ProcessGmmPipeline()
     }
 
     if constexpr (g_coreType == AIV) {
+#if DEEPEP_MEGAMOE_WAVE_28
         PrepareWaveOutput<TopkWeightsType, Preweight, WAVE_ROWS>(tokenUnpermuteConfig_, commonConfig_, params_,
                                                                  tokenUnpermuteScratch_);
+#else
+        PipeBarrier<PIPE_ALL>();
+        SyncAll<true>();
+#endif
     }
 
     if (sharedExpertNum_ > 0) {
@@ -1008,8 +1050,22 @@ __aicore__ inline void MegaMoeMxWave<QuantMode, Preweight>::Process()
 
     // 阶段 3：等待所有 rank 的 Combine 发送完成，再执行本卡 Unpermute。
     if constexpr (g_coreType == AIV) {
+#if DEEPEP_MEGAMOE_WAVE_28
         FinishWaveOutput<TopkWeightsType, Preweight, WAVE_ROWS>(tokenUnpermuteConfig_, commonConfig_, params_,
                                                                 tokenUnpermuteScratch_, exceptionDump_, timer_);
+#else
+        exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::CROSS_RANK_SYNC_OUTPUT);
+        timer_.Start(OptimizedAscendTimer::AIV_FINAL_CROSS_RANK_WAIT);
+        CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
+        timer_.End(OptimizedAscendTimer::AIV_FINAL_CROSS_RANK_WAIT);
+        exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::UNPERMUTE);
+        UnpermuteBufferConfig unpermuteBufferConfig = InitTokenUnpermuteBuffers();
+        timer_.Start(OptimizedAscendTimer::AIV_UNPERMUTE);
+        UnpermuteTokens<COMBINE_NO_QUANT, TopkWeightsType, Preweight, WAVE_ROWS>(
+            tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig);
+        FinishWaveRms(tokenUnpermuteConfig_, commonConfig_, params_);
+        timer_.End(OptimizedAscendTimer::AIV_UNPERMUTE);
+#endif
     }
     // 恢复入口时保存的溢出模式。
     SetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>(oriOverflowMode);

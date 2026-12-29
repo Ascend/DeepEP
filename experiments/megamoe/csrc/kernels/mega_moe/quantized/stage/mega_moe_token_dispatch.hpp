@@ -10,7 +10,9 @@
  * 保留 Prefill 的规则配额快路径；本累计版索引由Scalar直读GM，token环跨peer/任务复用。
  */
 
+#if DEEPEP_MEGAMOE_WAVE_28
 #include "../common/mega_moe_dispatch_record.hpp"
+#endif
 #include "../common/mega_moe_utils.hpp"
 #include "../common/mega_moe_peer_rows.hpp"
 #include "mega_moe_token_quant.hpp"
@@ -136,7 +138,13 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     }
     auto route = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr) +
                  static_cast<uint64_t>(copyIdx) * INT32_PER_256B;
+#if DEEPEP_MEGAMOE_WAVE_28
     WriteGmByPassDCache(route, CombineImpl::EncodeRoute(remoteRankIdx, tokenIndex, topkSlot));
+#else
+    WriteGmByPassDCache(route + RANK_ID, remoteRankIdx);
+    WriteGmByPassDCache(route + TOKEN_ID, tokenIndex);
+    WriteGmByPassDCache(route + TOPK_INDEX, topkSlot);
+#endif
 }
 
 // copyIdx 是 workspace 绝对行号；待写行可能来自上一个 peer，不能再读取已复用的 route-index 缓冲。
@@ -169,11 +177,18 @@ __aicore__ inline void StoreDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     LocalTensor<QuantScaleType> scaleBuffer =
         tokenScaleBuffer[context.quantTokenAlignBytes].template ReinterpretCast<QuantScaleType>();
 
+#if DEEPEP_MEGAMOE_WAVE_28
     const auto payload = params.workspaceInfo.PayloadRow(copyIdx);
     DataCopyPad(tokenRevGlobalTensor[payload * scratch.revTokenElemCnt], tokenScaleBuffer,
                 {1, static_cast<uint16_t>(scratch.revTokenElemCnt * sizeof(ActivationType)), 0U, 0U, 0U});
     DataCopyPad(scaleRevGlobalTensor[payload * scratch.revScaleElemCnt], scaleBuffer,
                 {1, static_cast<uint16_t>(scratch.revScaleElemCnt * sizeof(QuantScaleType)), 0U, 0U, 0U});
+#else
+    DataCopyPad(tokenRevGlobalTensor[copyIdx * scratch.revTokenElemCnt], tokenScaleBuffer,
+                {1, static_cast<uint16_t>(scratch.revTokenElemCnt * sizeof(ActivationType)), 0U, 0U, 0U});
+    DataCopyPad(scaleRevGlobalTensor[copyIdx * scratch.revScaleElemCnt], scaleBuffer,
+                {1, static_cast<uint16_t>(scratch.revScaleElemCnt * sizeof(QuantScaleType)), 0U, 0U, 0U});
+#endif
     SetFlag<AscendC::HardEvent::MTE3_MTE2>(eventId);
 }
 
@@ -839,10 +854,15 @@ __aicore__ inline void ExportCompactExpertTokenCounts(const MoeStageCommonConfig
 
     GlobalTensor<int32_t> expertTokenNumsOut;
     expertTokenNumsOut.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertTokenNumsOutGmAddr));
-    if (params.tilingData->accumulateCounts) SetAtomicAdd<int32_t>();
+#if DEEPEP_MEGAMOE_WAVE_28
+    const bool accumulate = params.tilingData->accumulateCounts;
+    if (accumulate) SetAtomicAdd<int32_t>();
+#endif
     DataCopyPad(expertTokenNumsOut, scratch.expertTokenNumsOutTensor,
                 {1U, common.moeExpertPerRank * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U});
-    if (params.tilingData->accumulateCounts) SetAtomicNone();
+#if DEEPEP_MEGAMOE_WAVE_28
+    if (accumulate) SetAtomicNone();
+#endif
     SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID2>();
 }
 

@@ -31,8 +31,11 @@ struct MegaMoeOptimizedBlockMmadA8W4 {
 public:
     using DispatchPolicy = DispatchPolicy_;
     using ArchTag = typename DispatchPolicy::ArchTag;
-    using Buffers = std::conditional_t<PackedWeight, MegaMoeOptimizedImpl::GmmKernel::RoutedWeightReusePlan,
-                                       MegaMoeOptimizedImpl::GmmKernel::A8W4BufferPlan>;
+#if DEEPEP_MEGAMOE_WAVE_28
+    using Buffers = MegaMoeOptimizedImpl::GmmKernel::WeightBufferPlan<PackedWeight>;
+#else
+    using Buffers = MegaMoeOptimizedImpl::GmmKernel::A8W4BufferPlan;
+#endif
     using TileCopy = TileCopy_;
     using L1TileShape = L1TileShape_;
     using L0TileShape = L0TileShape_;
@@ -109,7 +112,11 @@ public:
     static_assert(L1_TILE_M == 256 && L1_TILE_N == 256 && L1_TILE_K == 256 && L1A_STAGES == Buffers::AStages &&
                       L1B_STAGES == Buffers::BStages && L1_SCALE_FACTOR_K == 8 && SizeOfBits<ElementA>::value == 8 &&
                       SizeOfBits<ElementB>::value == 8 && !HAS_BIAS,
+#if DEEPEP_MEGAMOE_WAVE_28
                   "A8W4 must match its 512 KiB staging plan and have no bias");
+#else
+                  "A8W4 requires A64KiB x3, B64KiB x4, scale16KiB x2 per operand and no bias");
+#endif
 
     // Check L0C_STAGES
     static_assert(!(ENABLE_UNIT_FLAG && L0C_STAGES != 1), "L0C_STAGES must be 1 when UnitFlag is true!");
@@ -176,7 +183,8 @@ public:
     CATLASS_DEVICE
     MegaMoeOptimizedBlockMmadA8W4(MegaMoeResource& resource, uint32_t l1BufAddrStart = 0, bool activate = true)
     {
-        // Route uses 2A/5B, shared FP8 retains 3A/4B. Scales start at 448 KiB in both plans.
+        // L1: A[0,192KiB), B[192,448KiB), SA[448,480KiB), SB[480,512KiB).
+        // MTE1_MTE2: A 使用 0..2，scale 使用 3..4；padding 的 7 独立。
         uint32_t l1Offset = l1BufAddrStart;
         for (uint32_t i = 0; i < L1B_STAGES; i++) {
             // Assign L1/L0A/L0B space for each stages
@@ -385,13 +393,23 @@ public:
         const uint32_t ka = kPlan.ka;
         const uint32_t kb = kPlan.kb;
         const uint32_t kL1Loop = CeilDiv(kBlockActual, kb);
+#if DEEPEP_MEGAMOE_WAVE_28
         const bool holdB = PackedWeight && Buffers::CanHoldB(mBlockActual, nBlockActual, kBlockActual);
-        if (holdB || l1BListId >= Buffers::BCredits) l1BListId = 0U;
+        if constexpr (Buffers::Compact) {
+            if (holdB || l1BListId >= Buffers::BCredits) l1BListId = 0U;
+        }
         static_assert(L0_TILE_K == 128U && Buffers::BBytes == 2U * 128U * 256U);
+#endif
         // 最后K衔接：一个N半块完成累加就发FIX，不等另一半的MMAD提交。
+        // FP4 位展开需补偿64倍；原生 FP8 不经过展开，FIX 必须保持1倍。
         auto emitHalf = [&](const auto& accumulator, uint32_t column, uint32_t columns) __aicore__ {
             auto destination = GetTile(tensorC, tla::MakeCoord(0U, column), tla::MakeShape(mBlockActual, columns));
             typename TileCopy::template CopyL0CToDst<decltype(destination)> copy;
+#if DEEPEP_MEGAMOE_WAVE_28
+            if constexpr (!Buffers::Compact) copy.params.scale = MegaMoeImpl::GmmKernel::WeightFixScale(PackedWeight);
+#else
+            copy.params.scale = MegaMoeImpl::GmmKernel::WeightFixScale(PackedWeight);
+#endif
             copy(destination, accumulator, 0b11);
         };
         for (uint32_t kL1Idx = 0; kL1Idx < kL1Loop; ++kL1Idx) {
@@ -442,7 +460,9 @@ public:
                 InitZeroInL1A(tensorL1A, tla::MakeShape(mL1Actual, aActual));
             }
 
+#if DEEPEP_MEGAMOE_WAVE_28
             const bool stream = holdB && l1BListId == Buffers::BKeep;
+#endif
             const uint32_t bChunks = CeilDiv(nL1Actual, kPlan.bColumns);
             // Slots 0/1 and 2/3 are double-buffered even for N tails.
             // The first two B events remain reserved for MX scales.
@@ -450,8 +470,13 @@ public:
             if (!PackedWeight && nativeB != nullptr) {
                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[2U + (l1BListId >> 1U)]);
             }
+#if DEEPEP_MEGAMOE_WAVE_28
             for (uint32_t chunk = 0; !stream && chunk < bChunks; ++chunk) {
                 const uint32_t slot = (l1BListId + chunk) % Buffers::BCredits;
+#else
+            for (uint32_t chunk = 0; chunk < bChunks; ++chunk) {
+                const uint32_t slot = (l1BListId + chunk) % L1B_STAGES;
+#endif
                 const uint32_t columns = Min(kPlan.bColumns, nL1Actual - chunk * kPlan.bColumns);
                 auto paddedB = tla::MakeTensor(
                     l1BTensorList[slot], tla::MakeLayout<ElementB, LayoutTagL1B>(kb, columns), Arch::PositionL1{});
@@ -471,12 +496,20 @@ public:
                     copy.dstStride = 0;
                     AscendC::DataCopy(l1BTensorList[slot], weight[byteOffset], copy);
                 } else if (kL1Actual % MX_BASEK_FACTOR != 0U) {
+#if DEEPEP_MEGAMOE_WAVE_28
                     AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE2>(AIV_SYNC_AIC_FLAG + Buffers::BToken(slot));
+#else
+                    AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE2>(AIV_SYNC_AIC_FLAG + slot);
+#endif
                     InitZeroInL1B(paddedB, tla::MakeShape(kL1Actual, columns));
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(L1A_STAGES + L1B_STAGES);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(L1A_STAGES + L1B_STAGES);
                 } else {
+#if DEEPEP_MEGAMOE_WAVE_28
                     AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIV_SYNC_AIC_FLAG + Buffers::BToken(slot));
+#else
+                    AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIV_SYNC_AIC_FLAG + slot);
+#endif
                 }
             }
             // One fence covers scale and A transfers at each K-window boundary.
@@ -554,6 +587,7 @@ public:
                     AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[l0BListId]);
 
                     // Load current tile from L1 to L0B
+#if DEEPEP_MEGAMOE_WAVE_28
                     // Only the two rolling half-pages need per-L0 credits.
                     if (stream) {
                         AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIV_SYNC_AIC_FLAG + kL0Idx);
@@ -562,6 +596,9 @@ public:
                     if (stream) {
                         AscendC::CrossCoreSetFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIC_SYNC_AIV_FLAG + kL0Idx);
                     }
+#else
+                    copyL1ToL0B(tensorL0B, tensorTileL1B, tensorTileL1MxScaleB);
+#endif
 
                     bool initC = ((kL1Idx == 0) && (kL0Idx == 0));
                     if constexpr (HAS_BIAS && !std::is_same_v<TensorBias, EmptyClass>) {
@@ -618,11 +655,19 @@ public:
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[2U + (l1BListId >> 1U)]);
                 l1BListId = (l1BListId + 2U) % L1B_STAGES;
             } else {
+#if DEEPEP_MEGAMOE_WAVE_28
                 for (uint32_t chunk = 0; !stream && chunk < bChunks; ++chunk) {
                     AscendC::CrossCoreSetFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(
                         AIC_SYNC_AIV_FLAG + Buffers::BToken((l1BListId + chunk) % Buffers::BCredits));
                 }
                 l1BListId = holdB ? Buffers::NextStreamingB(l1BListId) : (l1BListId + bChunks) % Buffers::BCredits;
+#else
+                for (uint32_t chunk = 0; chunk < bChunks; ++chunk) {
+                    AscendC::CrossCoreSetFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIC_SYNC_AIV_FLAG +
+                                                                            (l1BListId + chunk) % L1B_STAGES);
+                }
+                l1BListId = (l1BListId + bChunks) % L1B_STAGES;
+#endif
             }
             if (nextK == kBlockActual || nextK % l1ScaleTileK == 0U) {
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1MxScaleAListId]);
@@ -634,6 +679,13 @@ public:
             if (mL1Actual <= 128U) return;  // 两个N半块已在最后K中各提交一次FIX。
         }
         // copy block out
+#if DEEPEP_MEGAMOE_WAVE_28
+        if constexpr (!Buffers::Compact) {
+            copyL0CToDst.params.scale = MegaMoeImpl::GmmKernel::WeightFixScale(PackedWeight);
+        }
+#else
+        copyL0CToDst.params.scale = MegaMoeImpl::GmmKernel::WeightFixScale(PackedWeight);
+#endif
         if constexpr (!ENABLE_UNIT_FLAG) {
             AscendC::SetFlag<AscendC::HardEvent::M_FIX>(l0CEventList[l0CListId]);
             AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(l0CEventList[l0CListId]);
@@ -671,7 +723,11 @@ protected:
             auto issueHalf = [&](uint32_t no, uint32_t nn) __aicore__ {
                 auto l0b = tla::MakeTensor(l0BTensorList[l0BListId], tla::MakeLayout<ElementB, LayoutTagL0B>(kk, nn),
                                            Arch::PositionL0B{});
+#if DEEPEP_MEGAMOE_WAVE_28
                 const uint32_t bSlot = (l1BListId + no / 128U) % Buffers::BCredits;
+#else
+                const uint32_t bSlot = (l1BListId + no / 128U) % L1B_STAGES;
+#endif
                 auto b = tla::MakeTensor(l1BTensorList[bSlot], tla::MakeLayout<ElementB, LayoutTagL1B>(bStrideK, nn),
                                          Arch::PositionL1{});
                 auto tb = GetTile(b, tla::MakeCoord(k, 0), tla::MakeShape(kk, nn));

@@ -12,6 +12,14 @@
 #include <cstdint>
 #include "kernel_tiling/kernel_tiling.h"
 
+// The host sizes both layouts. Only the compact Wave kernel needs the
+// additional state on device; the original kernel keeps its workspace ABI.
+#if (!defined(__DAV_C310_CUBE__) && !defined(__DAV_C310_VEC__)) || DEEPEP_MEGAMOE_WAVE_28
+#define DEEPEP_MEGAMOE_HAS_COMPACT_LAYOUT 1
+#else
+#define DEEPEP_MEGAMOE_HAS_COMPACT_LAYOUT 0
+#endif
+
 namespace MegaMoeOptimized {
 
 // MegaMoe adaptive UB buffer policy shared by host tiling and kernel address binding.
@@ -167,15 +175,19 @@ struct MegaMoeOptimizedTilingData {
     int64_t combineQuantMode;
     float clampLimit;
     uint8_t groupedMatmulMode;
+#if DEEPEP_MEGAMOE_HAS_COMPACT_LAYOUT
     bool accumulateCounts{false};
-    uint8_t combineBanks{1};
+    uint8_t combineBanks{0};
     uint8_t combineState{0};
     static constexpr uint8_t SecondBank = 1U;
     static constexpr uint8_t ConsumePrevious = 2U;
     static constexpr uint8_t DeferCurrent = 4U;
+#endif
     int64_t topoType;
     uint32_t sharedExpertNum;  // 独立 dense 路径的共享专家数，不进入 topK/SendMask expert id 空间
+#if DEEPEP_MEGAMOE_HAS_COMPACT_LAYOUT
     uint32_t combinePrefixTokens{0};  // Reuse Dispatch tail after all ranks have drained their input reads.
+#endif
 
     // 每个 MoE 专家固定预留的 GMM2 -> Combine 同步 slot 数。
     uint64_t combineSyncSlotCountPerExpert;
@@ -197,9 +209,12 @@ struct MegaMoeOptimizedTilingData {
     uint32_t maxTilesPerExpert;  // GMM1 tile 状态位区每 expert 的容量，按交织调度的完整 N 上界预留
     uint8_t actMode;             // MegaMoeOptimizedImpl::MegaMoeActMode 的底层协议值
     uint8_t actSubMode;          // MegaMoeOptimizedImpl::MegaMoeActSubMode 的底层协议值
-    float activationAlpha;       // situ: linear_beta; swigluoai: alpha(默认1.702); swiglu/swiglustep: 占位
-    float activationBeta;        // situ/swigluoai: beta(默认1.0); swiglu/swiglustep: 占位
-    uint32_t mGroupsPerWave;     // 每个 routed expert Wave 消费的 256-row M 分组数
+#if DEEPEP_MEGAMOE_HAS_COMPACT_LAYOUT
+    bool compactWave{false};  // Select the matching Wave kernel and workspace layout.
+#endif
+    float activationAlpha;    // situ: linear_beta; swigluoai: alpha(默认1.702); swiglu/swiglustep: 占位
+    float activationBeta;     // situ/swigluoai: beta(默认1.0); swiglu/swiglustep: 占位
+    uint32_t mGroupsPerWave;  // 每个 routed expert Wave 消费的 256-row M 分组数
     // MoE 和共享专家使用相同布局：true 表示每个专家一个二维 tensor，false 表示单个三维堆叠 tensor。
     bool isPerExpertWeightTensor;
     bool sharedWeightList{false};

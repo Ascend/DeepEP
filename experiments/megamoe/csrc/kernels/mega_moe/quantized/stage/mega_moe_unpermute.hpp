@@ -5,11 +5,13 @@
 #define DEEPEP_OPTIMIZED_MEGA_MOE_UNPERMUTE_H
 
 #include "../../common/mega_moe_mxfp8_utils.hpp"
-#include "../common/mega_moe_exception_dump_policy.hpp"
 #include "../common/mega_moe_utils.hpp"
-#include "mega_moe_gmm2_combine.hpp"
 #include "mega_moe_unpermute_fused.hpp"
+#if DEEPEP_MEGAMOE_WAVE_28
+#include "../common/mega_moe_exception_dump_policy.hpp"
+#include "mega_moe_gmm2_combine.hpp"
 #include "mega_moe_wave_rms.hpp"
+#endif
 
 namespace MegaMoeOptimizedImpl {
 
@@ -137,8 +139,10 @@ template <uint32_t Gmm1TileM>
 __aicore__ inline void WaitForSharedExpertResult(const MoeStageCommonConfig& common, const Params& params,
                                                  uint32_t tokenGroupIndex, uint32_t sharedExpertIdx)
 {
+#if DEEPEP_MEGAMOE_WAVE_28
     // A previous bank is consumed only after the inter-pass AIC/AIV barrier.
     if (params.workspaceInfo.sharedExpertGmm2TileCounterPtr == nullptr) return;
+#endif
     uint32_t tokenGroupCount = Ops::Base::CeilDiv(common.tokenNum, Gmm1TileM);
     uint64_t sharedExpertStride = static_cast<uint64_t>(tokenGroupCount) * INT_CACHELINE;
     __gm__ int32_t* counterAddr = GetCombineSyncCounterAddress(
@@ -382,13 +386,21 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
 
 // 原型：MegaMoe::Unpermute。执行当前 token 分区的完整 Unpermute 流水。
 template <uint8_t CombineMode, typename TopkWeightsType, bool Preweight, uint32_t Gmm1TileM>
+#if DEEPEP_MEGAMOE_WAVE_28
 __aicore__ inline void UnpermuteRange(const TokenUnpermuteConfig& context, const MoeStageCommonConfig& common,
                                       const Params& params, TokenUnpermuteScratch& scratch,
                                       const MegaMoeUnpermuteBufferConfig& bufferConfig, WorkRange tokenRange)
 {
+#else
+__aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, const MoeStageCommonConfig& common,
+                                       const Params& params, TokenUnpermuteScratch& scratch,
+                                       const MegaMoeUnpermuteBufferConfig& bufferConfig)
+{
     if constexpr (g_coreType == AIC) {
         return;
     }
+    WorkRange tokenRange = TilingByJobContext(common.tokenNum, context.job.jobIndex, context.job.totalJobs, 1U);
+#endif
     if (tokenRange.count == 0U) {
         return;
     }
@@ -427,19 +439,22 @@ __aicore__ inline void UnpermuteRange(const TokenUnpermuteConfig& context, const
             batchTokenCount, outputBufferEvent);
     }
     WaitFlag<HardEvent::MTE3_V>(outputBufferEvent);
+#if DEEPEP_MEGAMOE_WAVE_28
     // The next stripe can load route IDs into the same UB as the last BF16 store.
     SyncFuncStatic<HardEvent::MTE3_MTE2, SYNC_EVENT_ID0>();
+#endif
 }
 
+#if DEEPEP_MEGAMOE_WAVE_28
 template <uint8_t CombineMode, typename TopkWeightsType, bool Preweight, uint32_t Gmm1TileM>
 __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, const MoeStageCommonConfig& common,
                                        const Params& params, TokenUnpermuteScratch& scratch,
                                        const MegaMoeUnpermuteBufferConfig& bufferConfig)
 {
     if constexpr (g_coreType == AIC) return;
+    const auto job = context.job;
     // Distribute each ready shared-expert tile across the AIVs. With contiguous
     // ownership, the last lanes process their entire range after the last tile.
-    const auto job = context.job;
     constexpr uint32_t stripe = 4U;
     const auto mode = params.tilingData->groupedMatmulMode;
     const bool striped = mode == GROUPED_MATMUL_MODE_A4W4 ||
@@ -523,6 +538,7 @@ __aicore__ inline void FinishWaveOutput(const TokenUnpermuteConfig& config, cons
     FinishWaveRms(config.job, common, params);
     timer.End(OptimizedAscendTimer::AIV_UNPERMUTE);
 }
+#endif
 
 }  // namespace MegaMoeOptimizedImpl
 

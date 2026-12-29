@@ -18,7 +18,9 @@ struct Aiv1ResidentUbLayout {
         ActivationRows * ActivationColumns * 2U * 2U + ActivationRows * 32U + ActivationRows * ActivationColumns / 32U;
     static constexpr uint32_t CombineMetaRows = 256U;
     static constexpr uint32_t MetaWords = 8U;
+#if (!defined(__DAV_C310_CUBE__) && !defined(__DAV_C310_VEC__)) || DEEPEP_MEGAMOE_WAVE_28
     static constexpr uint32_t RouteStep = 256U;
+#endif
     uint64_t dispatchBase;
     uint64_t routeIndicesBase;
     uint64_t dispatchCopyBase;
@@ -74,6 +76,7 @@ MEGAMOE_UB_PLAN_INLINE Aiv1ResidentUbLayout MakeAiv1ResidentUbLayout(uint32_t hi
 }
 
 // Dispatch shares UB with the 128-row activation tile and the Combine ring.
+#if (!defined(__DAV_C310_CUBE__) && !defined(__DAV_C310_VEC__)) || DEEPEP_MEGAMOE_WAVE_28
 MEGAMOE_UB_PLAN_INLINE uint32_t RouteBatchCapacity(uint64_t bytes)
 {
     constexpr uint32_t step = Aiv1ResidentUbLayout::RouteStep;
@@ -89,12 +92,17 @@ MEGAMOE_UB_PLAN_INLINE void LimitRouteBatch(Config& config, uint32_t limit, uint
     }
 }
 
+#endif
 // Preserve the slot count whenever a single aligned route batch still fits.
 template <typename Tiling>
 constexpr void FitAiv1Dispatch(Tiling& t, uint32_t ubBytes, int32_t minSlots, uint32_t combineSlots,
                                uint32_t elemsPerByte = 1U)
 {
+#if (!defined(__DAV_C310_CUBE__) && !defined(__DAV_C310_VEC__)) || DEEPEP_MEGAMOE_WAVE_28
     constexpr uint32_t step = Aiv1ResidentUbLayout::RouteStep;
+#else
+    constexpr uint32_t step = 256U;
+#endif
     const uint32_t limit = ubBytes < 256U * 1024U ? ubBytes : 256U * 1024U;
     auto& config = t.dispatchBufferConfig;
     for (int32_t slots = config.bufferCount; slots >= minSlots; --slots) {
@@ -102,8 +110,17 @@ constexpr void FitAiv1Dispatch(Tiling& t, uint32_t ubBytes, int32_t minSlots, ui
             MakeAiv1ResidentUbLayout(t.h, t.epWorldSize, t.moeExpertPerRank, step, slots, config.copyBufferBytes,
                                      combineSlots, elemsPerByte, RouteWeightCount(t));
         if (!layout.valid || layout.end > limit) continue;
+#if (!defined(__DAV_C310_CUBE__) && !defined(__DAV_C310_VEC__)) || DEEPEP_MEGAMOE_WAVE_28
         config.bufferCount = slots;
         LimitRouteBatch(config, step + RouteBatchCapacity(limit - layout.end), t.numMaxTokensPerRank);
+#else
+        const auto capacity = step + (limit - layout.end) / (step * sizeof(int32_t)) * step;
+        config.bufferCount = slots;
+        if (capacity < static_cast<uint32_t>(config.routeItemsPerBatch)) {
+            config.routeItemsPerBatch = static_cast<int32_t>(capacity);
+            config.routeBatchCount = static_cast<int32_t>((t.numMaxTokensPerRank + capacity - 1U) / capacity);
+        }
+#endif
         return;
     }
     // Leave unsupported layouts intact for the existing launch-time diagnostic.

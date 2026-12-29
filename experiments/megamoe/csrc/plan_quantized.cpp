@@ -206,7 +206,7 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
     t.dispatchBufferConfig =
         quantized_buffers::DispatchConfig<MegaMoeDispatchBufferConfig>(t, DispatchCopyBytes(t), p.ub);
     SetSendMaskConfigs(t, p.ub);
-    quantized_buffers::SetUnpermuteConfigs<MegaMoeUnpermuteBufferConfig>(t, p.ub);
+    quantized_buffers::SetUnpermuteConfigs<MegaMoeUnpermuteBufferConfig>(t, p.ub, Is28Core(p));
     return t;
 }
 
@@ -286,8 +286,6 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                 "Plan ranks_per_node must divide EP");
     const int64_t rows = example.size(0);
     const uint32_t bound = protocol_bs ? protocol_bs : (variable_token_counts ? max_tokens : rows);
-    TORCH_CHECK(rows <= bound && bound <= max_tokens && (!(all_equal || !variable_token_counts) || rows == bound),
-                "Invalid MegaMoE protocol BS");
     platform_ = GetPlatformInfo();
     uint32_t prefix = 0;
     if (prefix_capable) {
@@ -301,14 +299,17 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
         wave_rows = 0;
     }
     if (wave_rows) {
-        TORCH_CHECK(!ll && is_a8w4 && local_rank < 0 && example.size(1) % 256 == 0 && wave_rows <= max_tokens,
+        TORCH_CHECK(Is28Core(platform_) && !ll && is_a8w4 && local_rank < 0 && example.size(1) % 256 == 0 &&
+                        wave_rows <= max_tokens,
                     "Segmented execution requires an optimized W4 Wave plan");
+        TORCH_CHECK(rows <= bound && bound <= max_tokens && (!(all_equal || !variable_token_counts) || rows == bound),
+                    "Invalid MegaMoE protocol BS");
         TORCH_CHECK(
             wave_rows * static_cast<int64_t>(topk) * example.size(1) * 2 <= (Session::kMegaMoeCapacityLimit / 2),
             "Combine bank exceeds half the symmetric window");
         max_tokens = wave_rows;
     }
-    const uint32_t chunks = CeilDiv(bound, static_cast<uint32_t>(max_tokens));
+    const uint32_t chunks = wave_rows ? CeilDiv(bound, static_cast<uint32_t>(max_tokens)) : 1U;
     const uint32_t chunk_rows = CeilDiv(static_cast<uint32_t>(rows), chunks);
     const auto optimized_required =
         prefix ? Session::kMegaMoeCapacityLimit
@@ -349,8 +350,8 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
             tiling_.numMaxTokensPerRank, tiling_.maxOutputSize, is_a8w4, tiling_.sharedExpertNum,
             tiling_.dispatchRanksPerNode, platform_, route_weight_before_quant, variable_token_counts, is_a4w4,
             ll_channels, CeilDiv(bound, chunks), all_equal, false, prefix, wave_rows != 0);
-        workspace_bytes =
-            requires_optimized_ ? optimized.workspace_bytes : std::max(workspace_bytes, optimized.workspace_bytes);
+        const bool wave_only = ll || is_a4w4 || (optimized.tiling->compactWave && requires_optimized_);
+        workspace_bytes = wave_only ? optimized.workspace_bytes : std::max(workspace_bytes, optimized.workspace_bytes);
         if (chunks > 1) {
             auto& t = *optimized.tiling;
             // Size both unpermute slots for the longer chunk. Its batches also cover shorter tails.
@@ -461,6 +462,8 @@ int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, 
                             int64_t shared_intermediate, bool include_mte, bool is_a4w4, bool native_ll, bool banked)
 {
     const PlatformInfo platform = GetPlatformInfo();
+    TORCH_CHECK(!banked || (Is28Core(platform) && include_mte && is_a8w4 && !native_ll),
+                "Banked workspace requires a 28-core W4 Wave plan");
     int64_t max_bytes = 0;
     if (native_ll) {
         TORCH_CHECK(include_mte && !include_urma, "LL needs an independent workspace");

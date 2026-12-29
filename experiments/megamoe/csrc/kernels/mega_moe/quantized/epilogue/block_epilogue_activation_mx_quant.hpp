@@ -23,7 +23,9 @@
 #include "../../epilogue/activation/swigluoai_activation.hpp"
 #include "../../epilogue/block_epilogue_ub_layout.hpp"
 #include "../common/aiv1_activation_ub.hpp"
+#if DEEPEP_MEGAMOE_WAVE_28
 #include "../common/gmm1_async_completion.hpp"
+#endif
 #include "../../epilogue/quant/mx_quant_common.hpp"
 #include "../../epilogue/quant/mx_quant_compute_scale.hpp"
 #include "../../epilogue/quant/mxfp4_quant.hpp"
@@ -96,6 +98,7 @@ public:
             DataCopy(weightUb_, src, count * META_INFO_SIZE);
         }
     }
+#if DEEPEP_MEGAMOE_WAVE_28
     static constexpr bool kMergePair = !TopkWeightsPrefetch && !IsInterleaved_ && TileM == 128U && TileN == 256U &&
                                        IsSameType<DataTypeOut, fp8_e4m3fn_t>::value &&
                                        IsSameType<DataTypeIn, bfloat16_t>::value;
@@ -120,11 +123,13 @@ public:
         StoreQuantPair(data, scales, rows, m, n, pairOutput != 0U);
         Aiv1ActivationUb::Release();
     }
-
+#endif
+    // The routed FP4 tile is one row-major [gate128 | up128] FIX write.
     __aicore__ inline void QuantizeFp4Pair(uint32_t rows)
     {
         static_assert(IsInterleaved_ && TileN == 256U && IsSameType<DataTypeOut, fp4x2_e2m1_t>::value);
         auto* gate = reinterpret_cast<__ubuf__ bfloat16_t*>(l0cOutUbFirst_.GetPhyAddr());
+#if DEEPEP_MEGAMOE_WAVE_28
         if constexpr (!TopkWeightsPrefetch) {
             // Bound 8 * clamp^2 within the FP32 range. Weighted and unbounded
             // activations retain the original general-purpose path.
@@ -135,6 +140,7 @@ public:
                 return;
             }
         }
+#endif
         DeepInferSwiGluQuant<TopkWeightsPrefetch, true>(
             gate, gate + TileN / 2U, reinterpret_cast<__ubuf__ uint8_t*>(quantOutput_.GetPhyAddr()),
             reinterpret_cast<__ubuf__ int16_t*>(quantScaleOutput_.GetPhyAddr()), RouteWeights(), rows, TileN / 2U,
@@ -142,7 +148,17 @@ public:
     }
     __aicore__ inline void StoreFp4Pair(uint32_t rows, uint32_t m, uint32_t n)
     {
+#if DEEPEP_MEGAMOE_WAVE_28
         StoreQuantPair(quantOutput_, quantScaleOutput_, rows, m, n, false);
+#else
+        // StoreQuantOutput takes logical FP4 elements and applies the packing once.
+        const uint64_t offset = m * intermediateHiddenSize_ + n;
+        const uint64_t scaleOffset = m * intermediateHiddenScaleElements_ + n / MXFP_SCALE_GROUP_NUM;
+        SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID0>();
+        StoreQuantOutput(quantOutputGlobal_, quantOutput_, rows, offset, intermediateHiddenSize_, TileN / 2U);
+        StoreQuantScaleCompact(quantScaleGlobal_, quantScaleOutput_, rows, scaleOffset,
+                               intermediateHiddenScaleElements_, TileN / 2U);
+#endif
         SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID0>();
     }
     // 计算并写回一个激活/量化 tile，不包含流水通知。
@@ -153,7 +169,7 @@ public:
 
 private:
     using UbPointers = Detail::ActivationMxQuantUbPointers<DataTypeIn>;
-
+#if DEEPEP_MEGAMOE_WAVE_28
     __aicore__ inline void StoreQuantPair(LocalTensor<int8_t>& data, LocalTensor<int8_t>& scales, uint32_t rows,
                                           uint32_t m, uint32_t n, bool releaseInput)
     {
@@ -167,6 +183,7 @@ private:
         StoreQuantOutput(quantOutputGlobal_, data, rows, offset, intermediateHiddenSize_, cols);
         StoreQuantScaleCompact(quantScaleGlobal_, scales, rows, scaleOffset, intermediateHiddenScaleElements_, cols);
     }
+#endif
 
     __aicore__ inline __ubuf__ float* RouteWeights()
     {

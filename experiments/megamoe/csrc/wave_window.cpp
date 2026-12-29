@@ -4,6 +4,7 @@
 #include <torch/extension.h>
 #include <hccl/hccl_comm.h>
 #include <hccl/hccl_rank_graph.h>
+#include "host_utils.hpp"
 #include "urma_dual_path.hpp"
 #include "kernels/mega_moe/quantized/common/mega_moe_window_layout.hpp"
 
@@ -145,7 +146,7 @@ public:
                         (context_.world <= 8U || context_.world % 8U == 0U) && base != 0 &&
                         bytes >= Layout::bytes(hidden, topk),
                     "LL requires a complete window and either one host or full eight-rank hosts");
-        context_.use_clos = context_.world > 8U && !name.empty();
+        context_.use_clos = context_.world > 8U && (!Is28Core() || !name.empty());
         DirectUrmaContext::CheckAcl(aclrtMemset(reinterpret_cast<void*>(base), bytes, 0, Layout::Results),
                                     "clear LL directory and completion words");
         // The first invocation can use either result bank. A finite BF16

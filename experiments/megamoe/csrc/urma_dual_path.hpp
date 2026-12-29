@@ -8,6 +8,7 @@
 #include <hcomm/hcomm_channel.h>
 #include <hcomm/hcomm_res.h>
 #include <pybind11/pybind11.h>
+#include "host_utils.hpp"
 #include "shmem.h"
 
 #include <algorithm>
@@ -163,7 +164,7 @@ struct DirectUrmaContext {
     // - DEEPEP_MEGAMOE_URMA_CLOS=1: 6-port CLOS + optional hybrid Mesh multi-QP on EP4/EP8.
     static bool ProbeLocalPodTopology(int32_t& outLocalId, uint32_t& outBoardId, uint64_t& outHostHash,
                                       bool& outHasClos, EndpointDesc& outClosDesc,
-                                      std::unordered_map<int32_t, EndpointDesc>& outMeshDescs)
+                                      std::unordered_map<int32_t, EndpointDesc>& outMeshDescs, bool use28 = Is28Core())
     {
         outLocalId = -1;
         outBoardId = 0U;
@@ -177,9 +178,15 @@ struct DirectUrmaContext {
         uint32_t descNum = 0;
         if (HcommEndpointGetDescNum(devId, &descNum) != 0 || descNum == 0U) return false;
         std::vector<EndpointDesc> descs;
+        auto fetchDescs = [&]() {
+            descs.resize(descNum);
+            EndpointDescInit(descs.data(), descNum);
+            return HcommEndpointGetDescs(devId, &descNum, descs.data()) == 0;
+        };
+        if (!use28 && !fetchDescs()) return false;
 
         auto findHcommDesc = [&](const EidBytes& targetEid, EndpointDesc& outDesc) -> bool {
-            for (size_t i = 0; i < descs.size(); ++i) {
+            for (uint32_t i = 0U; i < descNum; ++i) {
                 if (descs[i].protocol == COMM_PROTOCOL_UBC_CTP && descs[i].commAddr.type == COMM_ADDR_TYPE_EID &&
                     std::memcmp(descs[i].commAddr.eid, targetEid.bytes, COMM_ADDR_EID_LEN) == 0) {
                     outDesc = descs[i];
@@ -194,13 +201,10 @@ struct DirectUrmaContext {
             auto machine = pybind11::module_::import("deep_ep._machine");
             const int32_t phys = machine.attr("physical_device")().cast<int32_t>();
             const uint32_t board = CachedBoardId(machine, phys);
-            const bool meshOnly = board == 0x27U;
+            const bool meshOnly = use28 && board == 0x27U;
             if (!meshOnly) {
                 if (board != 3U && board != 7U) return false;
-                descs.resize(descNum);
-                EndpointDescInit(descs.data(), descNum);
-                if (HcommEndpointGetDescs(devId, &descNum, descs.data()) != 0) return false;
-                descs.resize(descNum);
+                if (use28 && !fetchDescs()) return false;
             }
             outBoardId = board;
 
@@ -451,7 +455,8 @@ struct DirectUrmaContext {
         EndpointDesc closDesc{};
         EndpointDescInit(&closDesc, 1U);
         std::unordered_map<int32_t, EndpointDesc> meshDescs;
-        const bool probeOk = ProbeLocalPodTopology(localId, boardId, hostHash, hasClos, closDesc, meshDescs);
+        const bool use28 = Is28Core();
+        const bool probeOk = ProbeLocalPodTopology(localId, boardId, hostHash, hasClos, closDesc, meshDescs, use28);
 
         PeerProbe localProbe{};
         if (probeOk && meshDescs.size() <= kMaxMeshNeighbors) {
@@ -615,7 +620,7 @@ struct DirectUrmaContext {
                              hybridClosMesh ? 1 : 0);
             }
 
-            RegisterEndpoints(symmetric_address, symmetric_bytes, "mm_du_w");
+            RegisterEndpoints(symmetric_address, symmetric_bytes, "mm_du_w", use28);
             std::vector<PeerTarget> localTargets(world);
             for (uint32_t p = 0U; p < world; ++p) {
                 if (p == rank) continue;
@@ -671,19 +676,20 @@ struct DirectUrmaContext {
         }
     }
 
-    void RegisterEndpoints(uint64_t symmetric_address, uint64_t symmetric_bytes, const std::string& prefix)
+    void RegisterEndpoints(uint64_t symmetric_address, uint64_t symmetric_bytes, const std::string& prefix,
+                           bool use28 = Is28Core())
     {
         CommMem region{};
         region.type = COMM_MEM_TYPE_DEVICE;
         region.addr = reinterpret_cast<void*>(symmetric_address);
         region.size = symmetric_bytes;
+        // On a 28-core mesh peer endpoint indices can differ in width. Hcomm sizes
+        // its receive buffer from the local descriptor, so pad both ends equally.
+        const size_t width = use28 ? std::to_string(world).size() : 0;
         for (uint32_t idx = 0U; idx < static_cast<uint32_t>(endpoints.size()); ++idx) {
             auto& ep = endpoints[idx];
             CheckHcomm(static_cast<int>(HcommEndpointCreate(&ep.descriptor, &ep.handle)), "HcommEndpointCreate");
-            // Hcomm sizes the receive buffer from the local descriptor. Peer endpoint
-            // indices can differ, so keep their serialized memory tags equally long.
             std::string id = std::to_string(idx);
-            const size_t width = std::to_string(world).size();
             if (id.size() < width) id.insert(0, width - id.size(), '0');
             const std::string memTag = prefix + id;
             CheckHcomm(static_cast<int>(HcommMemReg(ep.handle, memTag.c_str(), &region, &ep.memory)), "HcommMemReg");

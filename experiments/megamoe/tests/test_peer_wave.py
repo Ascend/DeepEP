@@ -9,9 +9,10 @@ from api_test_support import quantized_backend as quantized_backend
 from deep_ep_experimental.megamoe import api, backend, ll_weights
 
 
-def test_reject_native_wheel_without_a4_postweight_sizing(monkeypatch):
+@pytest.mark.parametrize("protocol", [15, 16])
+def test_reject_native_wheel_without_core_selection(monkeypatch, protocol):
     monkeypatch.setattr(api, "require_native", lambda _: SimpleNamespace(create_megamoe_runtime=True))
-    monkeypatch.setitem(sys.modules, api.__package__ + "._C", SimpleNamespace(api_protocol=15))
+    monkeypatch.setitem(sys.modules, api.__package__ + "._C", SimpleNamespace(api_protocol=protocol))
     with pytest.raises(RuntimeError, match="versions differ"):
         api._extension.__wrapped__()
 
@@ -207,8 +208,14 @@ def test_ll_direct_requires_common_layer(backend, monkeypatch, peer_layers, dire
             raise RuntimeError("topology unavailable")
         return [1]
 
+    backend.ext._is_28_core = lambda: True
     backend.ext._ll_direct_layers = layers
     check_window(backend, monkeypatch, "fp4xfp4", 16, 384, 5120, 2304, 6, 1, False, False, peer_layers, direct)
+
+
+def test_ll_original_profile_skips_mesh_probe(backend, monkeypatch):
+    backend.ext._ll_direct_layers = lambda *args: pytest.fail("Unexpected topology probe")
+    check_window(backend, monkeypatch, "fp8xfp4", 16, 384, 5120, 2304, 6, 1, False, False)
 
 
 def check_window(
@@ -957,10 +964,79 @@ def test_ll_multilayer_capture_and_release(monkeypatch, packed, with_shared):
     ll_weights.streams(owner, b, shared, packed, True)
 
 
+@pytest.mark.parametrize("ep", [8, 16])
+@pytest.mark.parametrize(
+    "cores,capacity,override,pre,ep8,ep16",
+    [
+        (28, 2304, "auto", False, "urma", "mte"),
+        (28, 2816, "auto", False, "urma", "mte"),
+        (28, 3071, "auto", False, "urma", "mte"),
+        (28, 3072, "auto", False, "mte", "mte"),
+        (28, 3072, "urma", False, "urma", "urma"),
+        (28, 3584, "auto", False, "mte", "mte"),
+        (28, 4096, "auto", False, "mte", "mte"),
+        (28, 8192, "auto", False, "mte", "mte"),
+        (28, 16384, "auto", False, "mte", "mte"),
+        (28, 16384, "urma", False, "urma", "urma"),
+        (28, 16384, "auto", True, "urma", "urma"),
+        (32, 3072, "auto", False, "urma", "mte"),
+        (32, 4096, "auto", False, "urma", "mte"),
+        (32, 8192, "auto", False, "urma", "mte"),
+        (32, 16384, "auto", False, "urma", "urma"),
+    ],
+)
+def test_flash_prefill_backend(backend, monkeypatch, ep, cores, capacity, override, pre, ep8, ep16):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", override)
+    monkeypatch.setattr("deep_ep_experimental.megamoe.backend._board_supports_udma", lambda: True)
+    backend.ext._is_28_core = lambda: cores == 28
+    backend.ext.urma_shape_supported = lambda *args: True
+    group = api.StoreGroup(None, 0, ep, prefix="flash-prefill")
+    group.all_gather = lambda value, label: [value] * ep
+
+    def size(*args, **kwargs):
+        if args[6:7] == ("urma",):
+            return 8 << 20
+        if args[2] > 15900:
+            raise RuntimeError("Wave window exceeds symmetric heap capacity")
+        return 2 << 20
+
+    backend.ext.buffer_size = size
+    backend.ext._prefix_capacity = lambda *args: (1 << 30, 4096)
+    expected = ep8 if ep == 8 else ep16
+    buf = api.SymmBuffer(group, 384, capacity, 6, 5120, 2304, 1, route_weight_before_quant=pre)
+    try:
+        assert buf._session_backend == expected
+        assert bool(buf._urma_symm_bytes) == (expected == "urma")
+        buf.prepare(capacity)
+        assert buf._plan_key[1] == expected
+        if capacity == 16384 and expected == "mte":
+            assert buf._plan.plan_kwargs["wave_rows"] == 8192
+            assert buf._plan.plan_kwargs["prefix_capable"]
+            assert buf.symmetric_buffer_bytes == 1 << 30
+        buf.prepare(2048)
+        assert buf._plan_key[1] == ("urma" if override == "urma" else "mte")
+    finally:
+        buf.destroy()
+
+
+@pytest.mark.parametrize("mma", ["fp4xfp4", "fp8xfp4"])
+def test_original_profile_keeps_mte_limit(backend, monkeypatch, mma):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
+
+    def size(*args, **kwargs):
+        assert args[2] == 16384
+        raise RuntimeError("Wave window exceeds symmetric heap capacity")
+
+    backend.ext.buffer_size = size
+    with pytest.raises(RuntimeError, match="Wave window exceeds"):
+        api.SymmBuffer(backend.buffer.group, 16, 16384, 6, 5120, 2304, 1, mma)
+
+
 @pytest.mark.parametrize("mma", ["fp4xfp4", "fp8xfp4"])
 @pytest.mark.parametrize("capacity, expected", [(1025, [1025]), (2051, [2051, 1026]), (4097, [4097, 2049, 1025])])
 def test_wave_reuses_physical_window(backend, monkeypatch, mma, capacity, expected):
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
+    backend.ext._is_28_core = lambda: True
     sizes = []
 
     def size(*args, **kwargs):
@@ -991,6 +1067,7 @@ def test_wave_reuses_physical_window(backend, monkeypatch, mma, capacity, expect
 
 def test_wave_does_not_retry_invalid_configuration(backend, monkeypatch):
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
+    backend.ext._is_28_core = lambda: True
     calls = []
 
     def size(*args, **kwargs):
@@ -1044,6 +1121,7 @@ def test_ragged_protocol_rounding_respects_window_passes(window, maximum, expect
 @pytest.mark.parametrize("mma", ["fp4xfp4", "fp8xfp4"])
 def test_wave_combine_budget(backend, monkeypatch, capacity, rows, mma):
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
+    backend.ext._is_28_core = lambda: True
     requests = []
 
     def size(world, experts, n, k, h, *args, **kwargs):

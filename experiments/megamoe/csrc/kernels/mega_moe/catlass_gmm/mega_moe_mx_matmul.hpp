@@ -66,9 +66,13 @@ struct MxStageTileCopy : Base {
 
 // Adapter for the stage's tensor-API views. Slices already carry their byte
 // offsets; reconstruct TLA views with the parent strides, never compact a tile.
+#if DEEPEP_MEGAMOE_WAVE_28
 enum class SharedProjection { Default, GateUp, Down };
 
 template <class Config, bool NativeFP4 = false, SharedProjection Projection = SharedProjection::Default>
+#else
+template <class Config, bool NativeFP4 = false>
+#endif
 class CatlassMxMatmul {
     using A = typename Config::ElementAType;
     using B = typename Config::ElementBType;
@@ -85,15 +89,26 @@ class CatlassMxMatmul {
     using TileCopy = MxStageTileCopy<
         Catlass::Gemm::Tile::PackedMxTileCopyTla<Arch, A, Row, B, BLayout, SA, SALayout, SB, SBLayout, C, Row, void>,
         NativeFP4>;
+#if DEEPEP_MEGAMOE_WAVE_28
+    static constexpr bool UNIT_FLAG = true;
     static constexpr bool GATE_UP = Projection == SharedProjection::GateUp;
     static constexpr bool DOWN = Projection == SharedProjection::Down;
     static constexpr uint32_t TILE = 256U;
     static constexpr uint32_t TILE_M = GATE_UP ? TILE / 2U : TILE;
+#else
+    // Keep both double-buffered operands at the FP8 byte footprint. FP4
+    // processes twice as many K elements per transfer and loads longer scale strips.
+    static constexpr uint32_t TILE = 256U;
+    static constexpr uint32_t OPERANDS = 2U * (TILE + TILE) * TILE;
+    static constexpr uint32_t FP4_SCALES =
+        2U * TILE * (sizeof(SA) + sizeof(SB)) * (2U * TILE / Catlass::MX_SCALE_GROUP_NUM);
+#endif
 
 public:
     static_assert(!NativeFP4 || (!Config::IS_WEIGHT_NZ && Catlass::SizeOfBits<A>::value == 4U &&
                                  Catlass::SizeOfBits<B>::value == 4U),
                   "A4W4 requires packed ND tensors");
+#if DEEPEP_MEGAMOE_WAVE_28
     // The FP4 wave uses an M128 shared gate/up block and an M256 down
     // block. Increase K per FP8 load without changing the L0 instruction shape.
     static constexpr uint32_t L1K = NativeFP4 || GATE_UP ? 2U * TILE : (DOWN ? 384U : TILE);
@@ -107,9 +122,20 @@ public:
     static_assert(OPERANDS + SCALE_STRIPS * SCALE_BYTES <= Arch::L1_SIZE);
 
 private:
-    using Policy = Catlass::Gemm::MmadMx<Arch, true, SCALE_STRIPS, 1, false, 2, 2, 2, 2>;
+    using Policy = Catlass::Gemm::MmadMx<Arch, UNIT_FLAG, SCALE_STRIPS, 1, false, 2, 2, 2, 2>;
     using L1 = tla::Shape<tla::Int<TILE_M>, tla::Int<TILE>, tla::Int<L1K>>;
     using L0 = tla::Shape<tla::Int<TILE_M>, tla::Int<TILE>, tla::Int<L0K>>;
+#else
+    static_assert(!NativeFP4 || Arch::L1_SIZE >= OPERANDS + FP4_SCALES);
+    static constexpr uint32_t L1K = NativeFP4 ? 2U * TILE : TILE;
+    static constexpr uint32_t L0K = L1K / 2U;
+    static constexpr uint32_t SCALE_STRIPS = NativeFP4 ? (Arch::L1_SIZE - OPERANDS) / FP4_SCALES : 2U;
+
+private:
+    using Policy = Catlass::Gemm::MmadMx<Arch, !NativeFP4, SCALE_STRIPS, 1, false, 2, 2, 2, 2>;
+    using L1 = tla::Shape<tla::Int<TILE>, tla::Int<TILE>, tla::Int<L1K>>;
+    using L0 = tla::Shape<tla::Int<TILE>, tla::Int<TILE>, tla::Int<L0K>>;
+#endif
     using Block = Catlass::Gemm::Block::MegaMoeBlockMmadMx<Policy, L1, L0, A, B, C, void, TileCopy>;
     Catlass::Gemm::Block::MegaMoeResource resource_;
     Block block_;
@@ -139,9 +165,16 @@ public:
     __aicore__ inline CatlassMxMatmul() : block_(resource_) {}
     __aicore__ inline ~CatlassMxMatmul()
     {
+#if DEEPEP_MEGAMOE_WAVE_28
         // The MMAD unit flag protects L0C reuse. Drain the final write before releasing the context.
-        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
-        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+        if constexpr (UNIT_FLAG) {
+#else
+        // FP4 disables unit flags. Block drains FIX_M for every L0C slot.
+        if constexpr (!NativeFP4) {
+#endif
+            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+        }
     }
     __aicore__ inline void Init(const ProblemShape& shape, const BlockShape&, const L1Params&, bool, bool)
     {
@@ -150,8 +183,12 @@ public:
     }
 
     template <class TA, class TB, class TSA, class TSB, class TBias, class TC>
+#if DEEPEP_MEGAMOE_WAVE_28
     __aicore__ inline void operator()(TA& a, TB& b, TSA& sa, TSB& sb, TBias&, TC& c, const BlockShape& shape,
                                       uint32_t panelFlags = 0U)
+#else
+    __aicore__ inline void operator()(TA& a, TB& b, TSA& sa, TSB& sb, TBias&, TC& c, const BlockShape& shape)
+#endif
     {
         const uint32_t rows = AscendC::Std::get<0>(shape);
         const uint32_t cols = AscendC::Std::get<1>(shape);
@@ -170,22 +207,26 @@ public:
                                        rows * 256U);
             auto cv = tla::MakeTensor(ub, tla::MakeLayout<C, Row>(rows, 256U), Catlass::Arch::PositionUB{});
             auto ct = tla::GetTile(cv, tla::MakeCoord(0, 0), tla::MakeShape(rows, cols));
-            if constexpr (NativeFP4) {
+#if DEEPEP_MEGAMOE_WAVE_28
+            if constexpr (NativeFP4 && UNIT_FLAG) {
                 if (panelFlags) {
                     block_.template MmadWithResidentB<false>(at, bt, ct, sat, sbt, k, panelFlags);
                     return;
                 }
             }
+#endif
             block_(at, bt, ct, Catlass::GemmCoord{rows, cols, k}, sat, sbt);
         } else {
             auto cv = GlobalView<C>(c, tla::MakeLayout<C, Row>(rows, n_));
             auto ct = tla::GetTile(cv, tla::MakeCoord(0, 0), tla::MakeShape(rows, cols));
-            if constexpr (NativeFP4) {
+#if DEEPEP_MEGAMOE_WAVE_28
+            if constexpr (NativeFP4 && UNIT_FLAG) {
                 if (panelFlags) {
                     block_.template MmadWithResidentB<true>(at, bt, ct, sat, sbt, k, panelFlags);
                     return;
                 }
             }
+#endif
             block_(at, bt, ct, Catlass::GemmCoord{rows, cols, k}, sat, sbt);
         }
     }
