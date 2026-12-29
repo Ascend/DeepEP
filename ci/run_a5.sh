@@ -44,7 +44,7 @@ command -v g++ >/dev/null
 # reserves the corresponding devices and ports from non-CI workloads too.
 exec 9>"$DEEPEP_CI_LOCK"
 flock --exclusive --timeout 600 9
-trusted_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+runner_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ci_python="${DEEPEP_CI_PYTHON:-python3}"
 
 publish_shmem_sdk() (
@@ -56,8 +56,8 @@ publish_shmem_sdk() (
         fi
         rm -rf -- "$local_stage"
     ' EXIT
-    cp -a -- "$trusted_root/third-party/shmem/install/shmem/." "$local_stage/sdk"
-    "$ci_python" "$trusted_root/scripts/record_shmem_sdk.py" --sdk "$local_stage/sdk" --check
+    cp -a -- "$runner_root/third-party/shmem/install/shmem/." "$local_stage/sdk"
+    "$ci_python" "$runner_root/scripts/record_shmem_sdk.py" --sdk "$local_stage/sdk" --check
 
     if [[ -f "$SHMEM_ROOT/deepep-sdk.json" ]]; then
         mv -T -- "$SHMEM_ROOT" "$local_stage/previous"
@@ -70,12 +70,16 @@ publish_shmem_sdk() (
     mv -T -- "$local_stage/sdk" "$SHMEM_ROOT"
 )
 
-trusted_pin=$(env -u LD_LIBRARY_PATH -u LD_PRELOAD git -C "$trusted_root" rev-parse --verify HEAD:third-party/shmem)
+reference_ref=HEAD
+if [[ -n "${CI_PR:-}" && "$runner_root" -ef "$1" ]]; then
+    reference_ref="${CI_BASE_SHA:?Missing PR base revision}"
+fi
+reference_pin=$(env -u LD_LIBRARY_PATH -u LD_PRELOAD git -C "$runner_root" rev-parse --verify "$reference_ref:third-party/shmem")
 source_pin=$(env -u LD_LIBRARY_PATH -u LD_PRELOAD git -C "$1" rev-parse --verify HEAD:third-party/shmem)
-if [[ "$source_pin" == "$trusted_pin" ]]; then
-    printf '%s\n' 'Building the SHMEM SDK pinned by trusted CI'
-    env -u LD_LIBRARY_PATH -u LD_PRELOAD git -C "$trusted_root" submodule update --init --recursive -- third-party/shmem
-    "$ci_python" "$trusted_root/scripts/build_shmem.py" --rebuild
+if [[ "$source_pin" == "$reference_pin" ]]; then
+    printf '%s\n' 'Building the pinned SHMEM SDK'
+    env -u LD_LIBRARY_PATH -u LD_PRELOAD git -C "$runner_root" submodule update --init --recursive -- third-party/shmem
+    "$ci_python" "$runner_root/scripts/build_shmem.py" --rebuild
     mkdir -p -- "$(dirname -- "$SHMEM_ROOT")"
     publish_shmem_sdk
 else
@@ -89,9 +93,9 @@ if [[ "${CI_MODE:-}" == auto ]]; then
     export DEEPEP_BUILD_MEGAMOE=OFF
 else
     export DEEPEP_BUILD_MEGAMOE=ON
-    printf '%s\n' 'Checking out the CATLASS headers pinned by trusted CI'
-    env -u LD_LIBRARY_PATH -u LD_PRELOAD git -C "$trusted_root" submodule update --init -- third-party/catlass
-    export CATLASS_ROOT="$trusted_root/third-party/catlass"
+    printf '%s\n' 'Checking out the pinned CATLASS headers'
+    env -u LD_LIBRARY_PATH -u LD_PRELOAD git -C "$runner_root" submodule update --init -- third-party/catlass
+    export CATLASS_ROOT="$runner_root/third-party/catlass"
 fi
 unset PYTHONPATH PYTHONOPTIMIZE
-"$ci_python" "$trusted_root/ci/run_a5.py" --source "$1" --output "$2"
+"$ci_python" "$runner_root/ci/run_a5.py" --source "$1" --output "$2"
