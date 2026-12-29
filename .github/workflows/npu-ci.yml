@@ -87,6 +87,7 @@ jobs:
           CI_TRUSTED_SHA: ${{ github.workflow_sha }}
           CI_MODE: ${{ inputs.ci_mode }}
           CI_PR: ${{ inputs.pr_number }}
+          DEEPEP_CI_DIRECT_TEST_SOURCE: ${{ inputs.ci_mode == 'default' && 'pr' || 'trusted' }}
         shell: bash
         run: |
           if [[ "$CI_MODE" == auto ]]; then

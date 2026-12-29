@@ -480,7 +480,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
             with self.subTest(matrix=matrix), self.assertRaises(ValueError):
                 runner[matrix](3)
 
-    def run_default_failure(self, case, error, expected_error, message):
+    def run_default_failure(self, case, error, expected_error, message, *, use_pr_script=False):
         main = runner["main"]
         env = dict(
             CI_MODE="default",
@@ -494,7 +494,14 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         with tempfile.TemporaryDirectory() as location:
             root = Path(location)
             output = root / "out"
-            args = ["run_a5.py", "--source", str(root / "src"), "--output", str(output)]
+            source = root / "src"
+            args = ["run_a5.py", "--source", str(source), "--output", str(output)]
+            expected_script = ROOT / "ci/run_direct.py"
+            if use_pr_script:
+                env["DEEPEP_CI_DIRECT_TEST_SOURCE"] = "pr"
+                expected_script = source / "ci/run_direct.py"
+                expected_script.parent.mkdir(parents=True)
+                expected_script.write_text("# PR device test script\n")
 
             def run(command, *, log, **kwargs):
                 if log.name == "package.log":
@@ -508,6 +515,8 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
                         "build_info": info,
                     }
                     (package / "validation.json").write_text(json.dumps(data))
+                if "--machine-type" in command:
+                    self.assertEqual(command[command.index("--machine-type") - 1], expected_script)
                 if log.name.startswith("global_clos-"):
                     tokens = command[command.index("--tokens") + 1]
                     hidden = command[command.index("--hidden") + 1]
@@ -544,7 +553,11 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
     def test_direct_failure_keeps_later_results_but_fails_the_job(self):
         case = "mesh_pcie-dispatch-t32"
         stages = self.run_default_failure(
-            case, subprocess.CalledProcessError(1, "torchrun"), RuntimeError, f"Failed NPU cases: {case}$"
+            case,
+            subprocess.CalledProcessError(1, "torchrun"),
+            RuntimeError,
+            f"Failed NPU cases: {case}$",
+            use_pr_script=True,
         )
         self.assertEqual(stages[case], "failure")
         self.assertEqual(stages["global_clos-combine-t16384-h7168"], "success")
@@ -838,6 +851,9 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(source["with"]["fetch-depth"], "0")
         self.assertEqual(build["shell"], "bash")
         self.assertEqual(build["env"]["CI_MODE"], "${{ inputs.ci_mode }}")
+        self.assertEqual(
+            build["env"]["DEEPEP_CI_DIRECT_TEST_SOURCE"], "${{ inputs.ci_mode == 'default' && 'pr' || 'trusted' }}"
+        )
         self.assertIn('if [[ "$CI_MODE" == auto ]]', build["run"])
         self.assertIn("exec bash trusted-ci/ci/run_a5.sh", build["run"])
         self.assertIn("bash trusted-ci/ci/run_a5_container.sh", build["run"])

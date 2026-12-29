@@ -107,7 +107,7 @@ EP2 直接使用逻辑号 `2,3`。
 `deepep-sdk.json` 的安装目录放到 `$HOME/deepep-ci/shmem-sdks/<SHMEM 完整提交号>`。
 仅当 PR 与默认分支的 SHMEM 子模块提交不同时，CI 才使用该目录，不覆盖默认 SDK。
 CI 核对子模块提交、锁文件、SDK 清单和 wheel 构建记录，并在加载前检查头文件和库的哈希。
-缺少对应 SDK 时环境检查失败。工作流执行默认分支的 CI 脚本，首次启用这套流程须先将 CI 改动合入默认分支。
+缺少对应 SDK 时环境检查失败。工作流入口、运行器和门禁结果校验使用默认分支的版本。默认 `/run-npu-ci` 的 Direct 用例从构建 wheel 的同一个 PR 提交读取 `ci/run_direct.py`，由 `.github/workflows/npu-ci.yml` 中的 `DEEPEP_CI_DIRECT_TEST_SOURCE` 指定。工作流配置变更须先合入默认分支。
 
 由 runner 维护者在服务账号下执行 `install -d -m 0700 "$HOME/deepep-ci"`，
 然后编辑 `~/deepep-ci/runner.env`。例如账号为 `zzh` 时，配置文件为 `/home/zzh/deepep-ci/runner.env`。

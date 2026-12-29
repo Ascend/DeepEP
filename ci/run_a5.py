@@ -590,6 +590,14 @@ def main():
             report["status"] = "success"
             return
 
+        script_source = env.get("DEEPEP_CI_DIRECT_TEST_SOURCE", "trusted")
+        direct_script = (
+            source / "ci/run_direct.py" if script_source == "pr" else Path(__file__).with_name("run_direct.py")
+        )
+        if not direct_script.is_file():
+            raise FileNotFoundError(f"Missing Direct device test script: {direct_script}")
+        print(f"Direct device test script ({script_source}): {direct_script}", flush=True)
+
         torchrun = [
             python,
             "-m",
@@ -614,7 +622,7 @@ def main():
                 run(
                     [
                         *torchrun,
-                        Path(__file__).with_name("run_direct.py"),
+                        direct_script,
                         "--machine-type",
                         machine,
                         "--check",
