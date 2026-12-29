@@ -27,9 +27,13 @@ def build(root=ROOT, *, rebuild_shmem=False):
     cann_version(lock["cann_version"])
     env = dict(os.environ)
     env.setdefault("DEEPEP_NPU_ARCH", lock["target"])
-    env.setdefault("DEEPEP_BUILD_MEGAMOE", "ON")
-    env.setdefault("DEEPEP_MEGAMOE_TIMER", env["DEEPEP_BUILD_MEGAMOE"])
-    beta, timer = env["DEEPEP_BUILD_MEGAMOE"], env["DEEPEP_MEGAMOE_TIMER"]
+    latent = env.get("DEEPEP_BUILD_LATENT_MEGAMOE", "OFF")
+    env.setdefault("DEEPEP_BUILD_MEGAMOE", "OFF" if latent == "ON" else "ON")
+    mega = env["DEEPEP_BUILD_MEGAMOE"]
+    if mega not in ("ON", "OFF") or latent not in ("ON", "OFF"):
+        raise ValueError("MegaMoE and LatentMegaMoE build options must be ON/OFF")
+    beta = "ON" if "ON" in (mega, latent) else "OFF"
+    timer = env.setdefault("DEEPEP_MEGAMOE_TIMER", beta)
     if beta not in {"ON", "OFF"} or timer not in {"ON", "OFF"} or (beta == "OFF" and timer == "ON"):
         raise ValueError("Build options must be ON/OFF; timer requires MegaMoE")
     if env["DEEPEP_NPU_ARCH"] != lock["target"]:
@@ -94,7 +98,11 @@ def build(root=ROOT, *, rebuild_shmem=False):
     run([sys.executable, "-m", "pip", "install", "--force-reinstall", "--no-deps", str(wheels[0])])
     probe = "from deep_ep._native import require_native; require_native('build smoke')"
     if beta == "ON":
-        probe += "; import torch, torch_npu; import deep_ep_experimental.megamoe._C"
+        probe += "; import torch, torch_npu"
+        if mega == "ON":
+            probe += "; import deep_ep_experimental.megamoe._C"
+        if latent == "ON":
+            probe += "; import deep_ep_experimental.latent_megamoe._C"
     # -I 不从源码目录/PYTHONPATH 导入；这里只加载扩展，不分配 NPU 或启动通信。
     run([sys.executable, "-I", "-c", probe], cwd=wheel_dir)
     print(f"[BUILD] Installed: {wheels[0]}", flush=True)

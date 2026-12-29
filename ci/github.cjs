@@ -11,7 +11,7 @@ const standardChecks = {
     ['DeepEP / Mesh PCIe / Combine', /^mesh_pcie-combine-/],
     ['DeepEP / Global Clos / Dispatch', /^global_clos-dispatch-/],
     ['DeepEP / Global Clos / Combine', /^global_clos-combine-/],
-    ['DeepEP / MegaMoE', /^megamoe$/],
+    ['DeepEP / MegaMoE', /^(megamoe|latent-megamoe-w4a[48])$/],
   ],
 };
 const autoChecks = {
@@ -53,7 +53,7 @@ function expectedStages(world, mode) {
   const mte = [32, 257].flatMap(t => ops.map(op => `mesh_pcie-${op}-t${t}`));
   const udma = [8192, 16384].flatMap(t =>
     [2816, 6144, 7168].flatMap(h => ops.map(op => `global_clos-${op}-t${t}-h${h}`)));
-  return [...setup, ...mte, ...udma, 'megamoe'];
+  return [...setup, ...mte, ...udma, 'megamoe', 'latent-megamoe-w4a8', 'latent-megamoe-w4a4'];
 }
 
 function validateProgress(report, env) {
@@ -159,6 +159,16 @@ function validateMegaMoE(root, report) {
   }
 }
 
+function validateLatentMegaMoE(root, report, check) {
+  const accuracy = readReport(`${root}/${check}/accuracy.json`);
+  if (!Array.isArray(accuracy) || accuracy.length !== report.world ||
+      accuracy.some((item, rank) => item?.rank !== rank || item.mode !== check.split('-').at(-1) ||
+        item.passed !== true || item.counts_equal !== true || item.cumulative_counts_equal !== true ||
+        !Number.isInteger(item.checked_token_count) || item.checked_token_count < 1)) {
+    throw new Error(`Invalid LatentMegaMoE accuracy evidence for ${check}`);
+  }
+}
+
 async function validateArtifacts(root, report) {
   const directory = `${root}/package/dist`;
   const wheels = fs.readdirSync(directory).filter(name => name.endsWith('.whl'));
@@ -173,7 +183,8 @@ async function validateArtifacts(root, report) {
   }
   if (validation.wheel_sha256 !== report.wheel_sha256 ||
       validation.build_info?.source_sha256 !== report.source_sha256 || validation.runtime_ranks !== 0 ||
-      validation.build_info?.megamoe?.enabled !== (report.mode !== 'auto')) {
+      validation.build_info?.megamoe?.enabled !== (report.mode !== 'auto') ||
+      validation.build_info?.latent_megamoe?.enabled !== (report.mode !== 'auto')) {
     throw new Error('Package validation identity mismatch');
   }
 }
@@ -414,6 +425,7 @@ async function summarizeRun({ core, env, title, checkRevision }) {
         if (completed.get(check) !== 'success') continue;
         try {
           if (check === 'megamoe') validateMegaMoE(directory, report);
+          else if (check.startsWith('latent-megamoe-')) validateLatentMegaMoE(directory, report, check);
           else validateRanks(directory, report, check);
           verified.add(check);
         } catch (error) {

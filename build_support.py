@@ -71,6 +71,10 @@ def enabled(name, environment=None):
     return value in {"ON", "1", "TRUE"}
 
 
+def moe_enabled():
+    return os.environ.get("DEEPEP_BUILD_MEGAMOE") == "ON" or enabled("DEEPEP_BUILD_LATENT_MEGAMOE")
+
+
 def dispatch_jit_enabled(environment=None):
     env = os.environ if environment is None else environment
     mode = env.get("DEEPEP_DISPATCH_JIT", "OFF")
@@ -121,7 +125,7 @@ class CheckedInstallLib(install_lib):
                     raise RuntimeError(f"Stale DEEPEP_DISPATCH_JIT staging at {package}; rebuild before installing")
             if not dispatch_jit:
                 stale = ["jit"]
-                if os.environ.get("DEEPEP_BUILD_MEGAMOE", "OFF") != "ON":
+                if not moe_enabled():
                     stale += ["_kernel_src", ".libs/libshmem_device.a"]
                 for name in stale:
                     if (package / name).exists():
@@ -163,7 +167,7 @@ class CheckedInstallLib(install_lib):
 
 class SourceDistribution(sdist):
     def run(self):
-        if not dispatch_jit_enabled() and os.environ.get("DEEPEP_BUILD_MEGAMOE") != "ON":
+        if not dispatch_jit_enabled() and not moe_enabled():
             return super().run()
         for dependency, header in (("deep_jit", "deep_jit/backend/ascend/backend.hpp"), ("fmt", "fmt/format.h")):
             if not (ROOT / "third-party" / dependency / "include" / header).is_file():
@@ -202,6 +206,8 @@ def source_fingerprint(*, deepjit):
         "scripts",
         "tests",
         "benchmarks",
+        "experiments/common",
+        "experiments/latent_megamoe",
         "experiments/megamoe",
         "experiments/ep_gmm_fused",
         *(("third-party/deep_jit/include", "third-party/fmt/include") if deepjit else ()),
@@ -365,7 +371,7 @@ def build_configuration(environment=None):
     timer = env.get("DEEPEP_MEGAMOE_TIMER", "OFF")
     if megamoe not in {"ON", "OFF"} or timer not in {"ON", "OFF"}:
         raise RuntimeError("MegaMoE build options accept ON or OFF only")
-    megamoe_enabled = megamoe == "ON"
+    megamoe_enabled = megamoe == "ON" or enabled("DEEPEP_BUILD_LATENT_MEGAMOE", env)
     if timer == "ON" and not megamoe_enabled:
         raise RuntimeError("MegaMoE timer requires DEEPEP_BUILD_MEGAMOE=ON")
 
@@ -452,6 +458,8 @@ def build_configuration(environment=None):
             raise RuntimeError("MegaMoE CATLASS revision differs from dependencies.lock.json")
         result["CATLASS_ROOT"] = str(catlass.resolve())
         result["megamoe"].update(torch=framework["torch"], torch_npu=framework["torch_npu"], catlass=revision)
+    result["latent_megamoe"] = dict(result["megamoe"], enabled=enabled("DEEPEP_BUILD_LATENT_MEGAMOE", env))
+    result["megamoe"]["enabled"] = megamoe == "ON"
     result["compiler_sha256"] = hashlib.sha256(Path(compiler).read_bytes()).hexdigest()
     result["compiler_version_sha256"] = hashlib.sha256(compiler_version).hexdigest()
     print(f"Host C++ compiler: {compiler}", flush=True)
@@ -504,6 +512,8 @@ class VariantBuild(ConfiguredBuild):
         megamoe = os.environ.get("DEEPEP_BUILD_MEGAMOE", "OFF") == "ON"
         timer = os.environ.get("DEEPEP_MEGAMOE_TIMER", "OFF") == "ON"
         variant = "megamoe-timer" if megamoe and timer else ("megamoe" if megamoe else "core")
+        if enabled("DEEPEP_BUILD_LATENT_MEGAMOE"):
+            variant = "latent-" + variant + ("-timer" if timer and not megamoe else "")
         self.build_base = str(Path(self.build_base) / variant)
         super().finalize_options()
 
@@ -515,7 +525,7 @@ def bundle_kernel_sources(destination, configuration):
         raise RuntimeError(f"Refusing to replace linked kernel staging: {kernel_src}")
     if kernel_src.exists():
         shutil.rmtree(kernel_src)
-    megamoe = configuration["megamoe"]["enabled"]
+    megamoe = configuration["megamoe"]["enabled"] or configuration.get("latent_megamoe", {}).get("enabled", False)
     needs_sdk = configuration["dispatch_jit_enabled"] or megamoe
     shmem_source = Path(configuration["SHMEM_ROOT"])
     for relative, digest in configuration["shmem"]["sha256"].items():
@@ -542,9 +552,9 @@ def bundle_kernel_sources(destination, configuration):
     checked_run(
         [
             sys.executable,
-            ROOT / "experiments/megamoe/scripts/prepare_jit_headers.py",
+            ROOT / "experiments/common/scripts/prepare_jit_headers.py",
             "--csrc",
-            ROOT / "experiments/megamoe/csrc",
+            ROOT / "experiments/common/csrc",
             "--catlass",
             catlass,
             "--shmem",
@@ -668,8 +678,7 @@ class CMakeBuild(build_ext):
     def run(self):
         # Check before setuptools temporarily clears inplace during run().
         ep_gmm_fused = enabled("DEEPEP_BUILD_EP_GMM_FUSED")
-        megamoe = os.environ.get("DEEPEP_BUILD_MEGAMOE", "OFF") == "ON"
-        if (ep_gmm_fused or megamoe) and (self.inplace or self.editable_mode):
+        if (ep_gmm_fused or moe_enabled()) and (self.inplace or self.editable_mode):
             component = "EP_GMM_FUSED" if ep_gmm_fused else "MEGAMOE"
             raise RuntimeError(f"{component} requires a wheel; editable/inplace builds are not supported")
         self._publish_source_links = not (self.inplace or self.editable_mode)
@@ -707,6 +716,7 @@ class CMakeBuild(build_ext):
             f"-DCMAKE_CXX_COMPILER={configuration['compiler_path']}",
             f"-DASCEND_HOME_PATH={configuration['ASCEND_HOME_PATH']}",
             f"-DSHMEM_ROOT={configuration['SHMEM_ROOT']}",
+            f"-DDEEPEP_BUILD_LATENT_MEGAMOE={'ON' if configuration.get('latent_megamoe', {}).get('enabled') else 'OFF'}",
             f"-DDEEPEP_BUILD_MEGAMOE={'ON' if megamoe.get('enabled', False) else 'OFF'}",
             f"-DDEEPEP_MEGAMOE_TIMER={'ON' if megamoe.get('timer', False) else 'OFF'}",
             f"-DCATLASS_ROOT={configuration.get('CATLASS_ROOT', '')}",
@@ -777,4 +787,8 @@ class CMakeBuild(build_ext):
             )
         # Run only after every native artifact and its build identity is ready.
         if getattr(self, "_publish_source_links", not (self.inplace or self.editable_mode)):
-            publish_source_native(destination, dispatch_jit=dispatch_jit, megamoe=megamoe["enabled"])
+            publish_source_native(
+                destination,
+                dispatch_jit=dispatch_jit,
+                megamoe=megamoe["enabled"] or configuration.get("latent_megamoe", {}).get("enabled", False),
+            )

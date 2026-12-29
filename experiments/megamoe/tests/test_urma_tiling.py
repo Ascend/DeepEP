@@ -18,7 +18,7 @@ def test_urma_tiling(tmp_path):
         [
             compiler,
             "-std=c++17",
-            f"-iquote{tests.parent / 'csrc'}",
+            f"-iquote{tests.parents[1] / 'common/csrc'}",
             str(tests / "urma_tiling_test.cpp"),
             "-o",
             str(output),

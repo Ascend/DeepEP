@@ -81,10 +81,15 @@ class GateTests(unittest.TestCase):
             self.assertEqual(args[2], str(ROOT))
             return f"https://trusted.example/{Path(name).name}.git"
 
-        modes = (("ON", "OFF"), ("OFF", "ON"), ("ON", "ON"))
-        for (jit, megamoe), reused in product(modes, (False, True)):
+        modes = (("ON", "OFF", "OFF"), ("OFF", "ON", "OFF"), ("ON", "ON", "ON"), ("OFF", "OFF", "ON"))
+        for (jit, megamoe, latent), reused in product(modes, (False, True)):
             calls.clear()
-            env = {"PATH": "/usr/bin", "DEEPEP_DISPATCH_JIT": jit, "DEEPEP_BUILD_MEGAMOE": megamoe}
+            env = {
+                "PATH": "/usr/bin",
+                "DEEPEP_DISPATCH_JIT": jit,
+                "DEEPEP_BUILD_MEGAMOE": megamoe,
+                "DEEPEP_BUILD_LATENT_MEGAMOE": latent,
+            }
             with self.subTest(env=env, reused=reused), mock.patch.object(Path, "exists", return_value=reused):
                 with mock.patch.object(prepare.__globals__["subprocess"], "check_output", side_effect=git):
                     with mock.patch.dict(prepare.__globals__, run=mock.Mock()) as scope:
@@ -495,13 +500,25 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
             root = Path(location)
             output = root / "out"
             args = ["run_a5.py", "--source", str(root / "src"), "--output", str(output)]
+            latent_checks = []
 
             def run(command, *, log, **kwargs):
+                if log.parent.name.startswith("latent-megamoe-"):
+                    mode = command[command.index("--mode") + 1]
+                    compare = "--compare-megamoe" in command
+                    latent_checks.append((mode, compare))
+                    if not compare:
+                        self.assertEqual(command[command.index("--output-dir") + 1], log.parent)
                 if log.name == "package.log":
                     package = output / "package"
                     (package / "dist").mkdir(parents=True)
                     (package / "dist/test.whl").write_bytes(b"wheel")
-                    info = {"shmem": {"revision": "pin"}, "megamoe": {"enabled": True}, "source_sha256": "src"}
+                    info = {
+                        "shmem": {"revision": "pin"},
+                        "megamoe": {"enabled": True},
+                        "latent_megamoe": {"enabled": True},
+                        "source_sha256": "src",
+                    }
                     data = {
                         "wheel_sha256": hashlib.sha256(b"wheel").hexdigest(),
                         "runtime_ranks": 0,
@@ -520,6 +537,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
             with (
                 mock.patch.dict("os.environ", env, clear=True),
                 mock.patch("sys.argv", args),
+                mock.patch("sys.platform", "linux"),
                 mock.patch("builtins.print"),
                 mock.patch.object(subprocess, "check_output", return_value=env["CI_HEAD_SHA"]),
                 mock.patch.object(subprocess, "run", return_value=mock.Mock(returncode=0)),
@@ -539,20 +557,23 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
             report = json.loads((output / "result.json").read_text())
             self.assertEqual(report["status"], "failure")
             self.assertRegex(report["error"], message)
-            return {s["name"]: s["status"] for s in report["stages"]}
+            return {s["name"]: s["status"] for s in report["stages"]}, latent_checks
 
     def test_direct_failure_keeps_later_results_but_fails_the_job(self):
         case = "mesh_pcie-dispatch-t32"
-        stages = self.run_default_failure(
+        stages, latent_checks = self.run_default_failure(
             case, subprocess.CalledProcessError(1, "torchrun"), RuntimeError, f"Failed NPU cases: {case}$"
         )
         self.assertEqual(stages[case], "failure")
         self.assertEqual(stages["global_clos-combine-t16384-h7168"], "success")
         self.assertEqual(stages["megamoe"], "success")
+        self.assertCountEqual(latent_checks, [("w4a8", False), ("w4a8", True), ("w4a4", False)])
+        for precision in ("w4a8", "w4a4"):
+            self.assertEqual(stages[f"latent-megamoe-{precision}"], "success")
 
     def test_device_timeout_stops_after_retries_and_saves_partial_results(self):
         case = "global_clos-dispatch-t8192-h2816"
-        stages = self.run_default_failure(
+        stages, latent_checks = self.run_default_failure(
             case,
             subprocess.TimeoutExpired("torchrun", 1200),
             TimeoutError,
@@ -561,6 +582,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(stages["mesh_pcie-combine-t257"], "success")
         self.assertEqual(stages[case], "failure")
         self.assertEqual(list(stages)[-1], case)
+        self.assertFalse(latent_checks)
 
     def test_auto_uses_the_original_scripts_at_32_tokens(self):
         for world in (2, 4, 8):

@@ -121,29 +121,46 @@ def inspect_wheel(path, version=None, build_number=None, *, source=None):
                 or wheel["Build"] != build_number
             ):
                 raise RuntimeError("Wheel filename, build identity or metadata differs from requested version")
-        megamoe_enabled = info.get("megamoe", {}).get("enabled", False)
-        component = "deep_ep_experimental/megamoe/"
-        members = [n for n in names if n.startswith(component)]
-        if any(component in n and not n.startswith(component) for n in names):
-            raise RuntimeError("Wheel contains nested MegaMoE staging")
+        moe_components = {"megamoe": "MegaMoE", "latent_megamoe": "LatentMegaMoE"}
+        megamoe_enabled = any(info.get(name, {}).get("enabled", False) for name in moe_components)
+        shared = "deep_ep_experimental/common/"
         if megamoe_enabled:
             required = (
                 "__init__.py",
-                "api.py",
-                "_bf16.py",
-                "_autograd.py",
-                "benchmark.py",
-                "configs/smoke.json",
-                "libmegamoe_kernel.so",
+                "activation.py",
+                "validation.py",
+                "weight_layout.py",
+                "moe/__init__.py",
+                "moe/_engine.py",
+                "moe/_bf16.py",
+                "moe/_autograd.py",
+                "moe/weights.py",
+                "moe/backend.py",
+                "moe/benchmark.py",
+                "moe/configs/smoke.json",
+                "moe/timer/bf16/capture.py",
             )
-            libraries = [n for n in members if n.endswith(".so")]
-            extensions = [n for n in libraries if n.startswith(component + "_C.")]
-            if len(extensions) != 1 or any(component + n not in names for n in required):
-                raise RuntimeError("Incomplete MegaMoE wheel")
-            if len(libraries) != 2:
-                raise RuntimeError("MegaMoE wheel must contain exactly one Host extension and one device library")
-        elif members:
-            raise RuntimeError("MegaMoE payload in an OFF wheel; use a fresh build directory")
+            if any(shared + n not in names for n in required):
+                raise RuntimeError("Incomplete MegaMoE common package")
+        elif any(n.startswith(shared) for n in names):
+            raise RuntimeError("MegaMoE common payload in an OFF wheel")
+        for operator, label in moe_components.items():
+            component = f"deep_ep_experimental/{operator}/"
+            members = [n for n in names if n.startswith(component)]
+            if any(component in n and not n.startswith(component) for n in names):
+                raise RuntimeError(f"Wheel contains nested {label} staging")
+            if info.get(operator, {}).get("enabled", False):
+                required = ["__init__.py", "api.py", "validation.py", f"lib{operator}_kernel.so"]
+                if operator == "latent_megamoe":
+                    required.append("buffer.py")
+                libraries = [n for n in members if n.endswith(".so")]
+                extensions = [n for n in libraries if n.startswith(component + "_C.")]
+                if len(extensions) != 1 or any(component + n not in names for n in required):
+                    raise RuntimeError(f"Incomplete {label} wheel")
+                if len(libraries) != 2:
+                    raise RuntimeError(f"{label} wheel must contain exactly one Host extension and one device library")
+            elif members:
+                raise RuntimeError(f"{label} payload in an OFF wheel; use a fresh build directory")
         component = "deep_ep_experimental/ep_gmm_fused/"
         if any(component in n and not n.startswith(component) for n in names):
             raise RuntimeError("Wheel contains nested EP_GMM_FUSED staging artifacts")
@@ -361,7 +378,9 @@ def main():
     if dispatch_mode not in {"ON", "OFF"}:
         parser.error("DEEPEP_DISPATCH_JIT must be ON or OFF")
     dispatch_jit = dispatch_mode == "ON"
-    needs_deepjit = dispatch_jit or env.get("DEEPEP_BUILD_MEGAMOE") == "ON"
+    needs_deepjit = (
+        dispatch_jit or env.get("DEEPEP_BUILD_MEGAMOE") == "ON" or env.get("DEEPEP_BUILD_LATENT_MEGAMOE") == "ON"
+    )
     # Include the locked JIT headers in the sdist as well as the checkout build.
     if (
         needs_deepjit
@@ -521,17 +540,28 @@ def main():
             "assert not torch.npu.is_initialized(); print('Installed shared EP_GMM_FUSED runtime verified')"
         )
     run([python, "-I", "-c", probe], output, env, 120)
-    megamoe = info.get("megamoe", {})
-    if megamoe.get("enabled"):
-        probe_megamoe = (
-            "import pathlib,sys,torch,torch_npu; from deep_ep_experimental.megamoe.api import _extension; "
-            "m=_extension(); assert pathlib.Path(m.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()); "
-            "assert m.quantized_enabled and m.bf16_enabled; "
-            "assert callable(m.Plan.forward) and callable(m.BF16Plan.forward) and callable(m.BF16Plan.backward); "
-            f"assert m.timer_enabled is {megamoe['timer']!r}; "
-            "assert not torch.npu.is_initialized(); print('Installed MegaMoE extension verified')"
-        )
-        run([python, "-I", "-c", probe_megamoe], output, env, 120)
+    probes = ["import pathlib,sys,torch,torch_npu"]
+    for operator in ("megamoe", "latent_megamoe"):
+        component = info.get(operator, {})
+        if component.get("enabled"):
+            probes.extend(
+                [
+                    f"from deep_ep_experimental.{operator}.api import _extension",
+                    "m=_extension()",
+                    "assert pathlib.Path(m.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve())",
+                    "assert m.quantized_enabled and callable(m.Plan.forward)",
+                    (
+                        "assert not m.bf16_enabled and not hasattr(m, 'BF16Plan')"
+                        if operator == "latent_megamoe"
+                        else "assert m.bf16_enabled and callable(m.BF16Plan.forward) and callable(m.BF16Plan.backward)"
+                    ),
+                    f"assert m.timer_enabled is {component['timer']!r}",
+                    "assert not torch.npu.is_initialized()",
+                ]
+            )
+    if len(probes) > 1:
+        # Load both in one process to catch duplicate pybind type registration.
+        run([python, "-I", "-c", "; ".join(probes)], output, env, 120)
     # Copy tests, not the Python package: sys.path cannot select checkout code.
     shutil.copytree(source / "tests", output / "tests", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copytree(
@@ -543,8 +573,8 @@ def main():
     # Keep source-dependent checks runnable without putting the checkout on sys.path.
     for name in ("csrc", "scripts"):
         (output / name).symlink_to(source / name, target_is_directory=True)
-    (output / "experiments/megamoe").mkdir(parents=True)
-    (output / "experiments/megamoe/csrc").symlink_to(source / "experiments/megamoe/csrc", target_is_directory=True)
+    (output / "experiments/common").mkdir(parents=True)
+    (output / "experiments/common/csrc").symlink_to(source / "experiments/common/csrc", target_is_directory=True)
     run(
         [
             python,

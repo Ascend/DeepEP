@@ -71,7 +71,7 @@ def put_event(timer, raw, layout, name, index, start, end, *, m=384, tile_m=192,
 
 
 def test_schema_matches_device_header(timer):
-    header = (Path(__file__).resolve().parents[2] / "csrc/kernels/mega_moe/timer/ascend_timer.hpp").read_text(
+    header = (Path(__file__).resolve().parents[3] / "common/csrc/kernels/mega_moe/timer/ascend_timer.hpp").read_text(
         encoding="utf-8"
     )
     for enum, sentinel, expected in (

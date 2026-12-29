@@ -91,7 +91,9 @@ def make_plan(args):
     root = args.shared_code.resolve(strict=True)
     config_path = Path(args.config)
     if not config_path.is_file():
-        config_path = root / "experiments/megamoe/python/deep_ep_experimental/megamoe/configs" / (args.config + ".json")
+        config_path = (
+            root / "experiments/common/python/deep_ep_experimental/common/moe/configs" / (args.config + ".json")
+        )
     config = json.loads(config_path.read_text(encoding="utf-8"))
     if args.bs_values is not None:
         config["bs_values"] = [int(value) for value in args.bs_values.split(",")]
