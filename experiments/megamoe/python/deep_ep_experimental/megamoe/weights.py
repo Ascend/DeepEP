@@ -221,6 +221,9 @@ class PreparedWeights:
             raise ValueError("Both L1 and L2 must be TensorLists or both must be continuous tensors")
         self.shared = bool(shared)
         self.list_mode = g1 is not None
+        # Generation of the device-side expert pointer tables.  The table
+        # storage remains stable across updates while this value changes.
+        self._revision = 0
 
         if self.list_mode:
             if len(g1) != len(g2):
@@ -269,6 +272,11 @@ class PreparedWeights:
         self.l1 = WeightHandle(self, 0)
         self.l2 = WeightHandle(self, 1)
 
+    @property
+    def revision(self):
+        """Generation of the published expert pointer tables."""
+        return self._revision
+
     def _remember_storage(self):
         bases = set()
         ptrs = []
@@ -295,8 +303,20 @@ class PreparedWeights:
                             owner = getattr(t, "_megamoe_nz_owner", t)
                             ptrs.append((owner.untyped_storage().data_ptr(), t.data_ptr(), t._version))
         if tuple(ptrs) != self._snapshot:
-            raise ValueError("Prepared TensorList weights were modified or rebound in-place; prepare again")
+            raise ValueError(
+                "Prepared TensorList weights were modified or rebound in-place; "
+                "call update_experts() for EPLB changes or prepare_weights_for_mega_moe() again"
+            )
         return True
+
+    def pointer_table(self, mode: str):
+        """Return a stable device pointer table after validating its sources."""
+        if mode not in ("tiled", "fused", "planar"):
+            raise ValueError("mode must be tiled, fused or planar")
+        if not self.list_mode or self.is_bf16:
+            return None
+        self.check_versions()
+        return self._tables[mode]
 
     def _publish_tables(self):
         import torch
@@ -321,15 +341,29 @@ class PreparedWeights:
     def update_experts(self, indices, l1_list, l2_list, *, input_layout: str = "nd"):
         if not self.list_mode:
             raise ValueError("update_experts requires a TensorList owner")
+        try:
+            indices = tuple(int(idx) for idx in indices)
+        except (TypeError, ValueError) as exc:
+            raise TypeError("indices must be an iterable of integer expert IDs") from exc
+        if len(set(indices)) != len(indices):
+            raise ValueError("indices must not contain duplicates")
         g1, g2 = _expert_group(l1_list), _expert_group(l2_list)
         if g1 is None or g2 is None or len(g1) != len(g2) or len(g1) != len(indices):
             raise ValueError("Supply matching expert index and (weight, scale) lists")
+        # Prepare every replacement before publishing anything. This keeps an
+        # EPLB update atomic when one migrated expert has an invalid layout.
+        replacements = []
         for idx, e1, e2 in zip(indices, g1, g2):
             if not (0 <= idx < self.count):
                 raise ValueError(f"Expert index {idx} out of range [0, {self.count})")
-            self._records[idx] = _prepare_single_expert_record(e1, e2, shared=self.shared, input_layout=input_layout)
+            replacements.append((idx, _prepare_single_expert_record(
+                e1, e2, shared=self.shared, input_layout=input_layout
+            )))
+        for idx, record in replacements:
+            self._records[idx] = record
         self._publish_tables()
         self._remember_storage()
+        self._revision += 1
 
     def select_for_call(self, mode: str):
         """Return (pair1, pair2, table_or_None) for mode in ('tiled', 'fused', 'planar')."""

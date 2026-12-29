@@ -134,6 +134,15 @@ protected:
     TokenDispatchConfig tokenDispatchConfig_;
     SendMaskConfig sendMaskConfig_;
     QuantProcessConfig quantProcessConfig_;
+    bool directSharedInput_ = false;
+    __aicore__ inline bool OverlapSharedInput() const
+    {
+        // NativeSharedB uses no AIV weight producer here. AIC may start from external MXFP8
+        // tensors while AIV packs the separate dispatch window and clears the flag region.
+        return directSharedInput_ && sharedExpertNum_ == 1U && inputMode_ == InputPreparationMode::Aiv1RouteOverlap &&
+               k_ % 64U == 0U && commonConfig_.gmm1OutputDim % L1_TILE_N == 0U &&
+               commonConfig_.gmm1OutputDim <= 0xffffU;
+    }
     QuantTokenBufferConfig quantTokenBufferConfig_;
     AivJobContext waveCombineJob_{};
     TokenUnpermuteConfig tokenUnpermuteConfig_;
@@ -299,6 +308,21 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::Init(
     int32_t activationFlagSlotsPerExpert =
         static_cast<int32_t>(Ops::Base::CeilDiv(maxOutput, static_cast<int64_t>(L1_TILE_M_256))) * INT_CACHELINE;
     InitInputPrepareConfigs();
+    if constexpr (ENABLE_A8W4) {
+        // The packed dispatch row carries a copy of the original MXFP8 and scales. For a
+        // matching matrix layout the shared expert can read the two source tensors directly.
+        const uint64_t pointers =
+            reinterpret_cast<uint64_t>(params_.aGmAddr) | reinterpret_cast<uint64_t>(params_.inputScaleGmAddr);
+        directSharedInput_ =
+            sharedExpertNum_ > 0U && commonConfig_.tokenNum > W4A8_WAVE_MAX_TOKENS &&
+            params_.inputScaleGmAddr != nullptr && params_.aGmAddr != nullptr && pointers % ALIGN_32 == 0U &&
+            k_ % MXFP_DIVISOR_SIZE == 0U && quantProcessConfig_.payloadBytes == k_ &&
+            quantProcessConfig_.quantScaleNumAlignPerToken == k_ / MXFP_DIVISOR_SIZE * MXFP_MULTI_BASE_SIZE;
+        if (directSharedInput_) {
+            params_.workspaceInfo.sharedExpertInputDataPtr = params_.aGmAddr;
+            params_.workspaceInfo.sharedExpertInputScalePtr = params_.inputScaleGmAddr;
+        }
+    }
     tokenDispatchConfig_ = CreateTokenDispatchConfig(params_, quantProcessConfig_);
     InitSyncWorkspaceConfigs(dispatchFlagSlotsPerExpert, activationFlagSlotsPerExpert);
     InitGmmConfigs();
@@ -530,7 +554,14 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertGmm1
         }
     }
     EndSync(runtimeState.vecSetSyncCom, runtimeState.pingpongIdx);
+    // AIV0 slot zero is independent of AIV1's down-projection channel. Publish only after
+    // the AIV-wide input barrier and after the native shared prologue's B credits retire.
+    // This also pairs lanes with no assigned gate/up tiles.
+    if constexpr (ENABLE_A8W4 && g_coreType == AIV) {
+        if (OverlapSharedInput()) AscendC::CrossCoreSetFlag<4, PIPE_MTE3>(0U);
+    }
     if constexpr (ENABLE_A8W4 && g_coreType == AIC) {
+        if (OverlapSharedInput()) AscendC::CrossCoreWaitFlag<4, PIPE_FIX>(0U);
         // All shared outputs owned by this AIC are visible, including the zero-tile case.
         SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
         WriteGmByPassDCache(
@@ -748,7 +779,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
     if constexpr (g_coreType == AIV) {
         timer_.End(OptimizedAscendTimer::AIV_RESET);
     }
-    if (sharedExpertNum_ > 0) {
+    if (sharedExpertNum_ > 0 && !directSharedInput_) {
         PrepareSharedExpertInput<ActivationType, QuantScaleOutType, A_ELEMS_PER_BYTE>(
             aivJob_, commonConfig_, params_, quantProcessConfig_, sharedExpertPrepareScratch_);
     }
@@ -761,6 +792,15 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
 template <TemplateMegaMoeTypeClass>
 __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::WaitForLocalInput()
 {
+    if constexpr (ENABLE_A8W4) {
+        if (OverlapSharedInput()) {
+            if constexpr (g_coreType == AIV) {
+                PipeBarrier<PIPE_ALL>();
+                SyncAll<true>();
+            }
+            return;
+        }
+    }
     if constexpr (g_coreType == AIV) {
         PipeBarrier<PIPE_ALL>();
     } else {

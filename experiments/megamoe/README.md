@@ -48,6 +48,13 @@ def fp8_fp4_mega_moe(
 
 在测试或推理前调用 `w1, w2 = transform_weights_for_mega_moe(raw_w1, raw_w2)`，从原始 ND 权重准备输入。这一步不计入算子耗时。两种量化格式的原始布局如下。
 
+EPLB 迁移建议使用 TensorList 形式的 `PreparedWeights`。它在设备侧维护稳定的
+`[4, E]` 专家指针表。迁移专家时调用 `owner.update_experts(...)`，或调用
+`sym_buffer.update_experts(owner, ...)`。指针表本身不会换地址，MTE/URMA 路径可继续引用
+同一张表。`sym_buffer.update_experts` 会同步运行流并使旧 Graph 和 LL panel 失效，下一次
+LL 调用必须重新 warmup。不要在 Graph capture 期间更新权重，也不要直接原地修改已经准备好的
+TensorList 权重。
+
 | 权重 | W4A8，uint8，每字节打包两个 FP4 值 | W8A8，FP8 E4M3 | E8M0 scale |
 | --- | --- | --- | --- |
 | GMM1 | `[L,2I,H/2]` | `[L,2I,H]` | `[L,2I,H/64,2]` |
@@ -108,7 +115,7 @@ A8W4 后乘权时，LL 和普通 MTE 对中间激活使用不同的 FP8 缩放�
 
 `SymmBuffer` 沿用主干的 MTE 和 URMA Runtime。LL 是 MTE 内部的低时延执行路径，按实际输入、拓扑和资源自动选择。单机用 MTE 回传，多机可同时使用独占 UDMA 队列。EP4/8 沿用主干的大批量 URMA 选择条件。
 
-- 单机支持 2～8 个 rank，多机支持 2～8 个完整的 8 卡节点。按节点连续排列 rank，通过 `ranks_per_node` 或 torchrun 的 `LOCAL_WORLD_SIZE` 提供每机卡数。多机 LL 需要同序 HCCL 进程组和两条带宽比为 3∶1 的 CLOS 平面。计算侧需要 32 个 AIC 和 64 个 AIV。
+- 单机支持 2～8 个 rank，多机支持 2～8 个完整的 8 卡节点。按节点连续排列 rank，通过 `ranks_per_node` 或 torchrun 的 `LOCAL_WORLD_SIZE` 提供每机卡数。多机 LL 需要同序 HCCL 进程组。初始化时，若所有 rank 在同一拓扑层两两具备单跳 UB_MEM 链路，则自动使用 FullMesh 直连。否则沿用两条带宽比为 3∶1 的 CLOS 平面。计算侧按设备选择 28 个 AIC 和 56 个 AIV 或 32 个 AIC 和 64 个 AIV。
 - 路由专家均匀切分，总数不超过 1024，每卡 1～128 个，K 为 1～16，S 为 0 或 1。缓冲区容量为 1～1024，支持各 rank 使用不同本地 BS。每个 token 的有效路由专家不重复。
 - H 为 1024～8192 的 512 倍数，I 为 256～4096 的 128 倍数。BF16 归并帧满足 `2 * H * (K + S) <= 208 * 1024`。I 未按 256 对齐时，首次预热在私有权重副本中补齐 Gate、Up、Down 和量化尺度。调用方仍传原始 I。
 - LL 支持量化前乘权和 GMM2 后乘权的 A8W4、A4W4、标准 SwiGLU（可选正限幅）、缓冲区内的量化输入和同宽 A8W8 共享专家。权重可用连续的预处理张量或 A8W4 连续 `PreparedWeights`。TensorList、训练、软限幅和融合 RMSNorm 继续按各自能力选路。
@@ -117,7 +124,7 @@ A8W4 后乘权时，LL 和普通 MTE 对中间激活使用不同的 FP8 缩放�
 - LL 为每套活跃的路由和共享权重组合保留转换后的布局，会增加常驻显存。释放源张量后，对应的普通缓存自动释放。调用 `buffer.invalidate_ll_weights()` 会清空该 Buffer 所有层的普通缓存。在 `torch.inference_mode()` 下原地更新权重或 scale 后，所有 rank 必须同序执行此操作，再调用 `prepare(B)` 并重新预热。已捕获的图仍引用原有布局，更新权重后需要重新捕获。图使用的布局保留到 Buffer 销毁。
 - 双卡回归可运行 `torchrun --standalone --nproc-per-node=2 experiments/megamoe/tests/w4a4/ll_multilayer_smoke.py`，分别检查 A8W4 和 A4W4 两层交替回放与各层预热输出是否逐元素一致。
 - 普通 MTE 的 A4W4 支持 EP2～128、每卡 1～128 个专家、S0/S1、每卡容量 1～65536、H 为 1024～8192 的 256 倍数、I 为 256～4096 的 128 倍数。使用 `mma_type="fp4xfp4"`，按 `layout="a4w4_nd"` 准备权重，调用 `fp4_fp4_mega_moe`。
-- 65536 是输入行数上限。实际可用容量还受 1 GiB 对称通信窗口和工作区显存限制，取决于 H、TopK、专家数和乘权位置。普通 W4 在容量不超过 1024 时默认量化前乘权，超过 1024 时默认 GMM2 后乘权。各容量均默认支持变长。两项可独立选择。LL 的容量上限仍为 1024。
+- 65536 是输入行数上限。实际可用容量还受 1152 MiB MTE 对称通信窗口和工作区显存限制，取决于 H、TopK、专家数和乘权位置。普通 W4 在容量不超过 1024 时默认量化前乘权，超过 1024 时默认 GMM2 后乘权。各容量均默认支持变长。两项可独立选择。LL 的容量上限仍为 1024。
 
 **变长 W4 的协议和执行计划**
 
@@ -149,6 +156,35 @@ finally:
 - 省略 `modes` 时仍创建 A8W4、A4W4 和 A8W8。未选择的视图为 `None`。A8W8 只支持等长，变长后需在所有卡以相同 BS 调用 `owner.prepare` 才能恢复使用。等长时仍可轮换已准备的等长尺寸。
 
 仅更改 BS 或路由值时，普通变长 W4 buffer 可使用 `prepare(B, reuse_ll=True)`。只有所有 rank 都请求复用且此前均已选中 LL 才跳过下一次 LL 能力确认。更换输入存储、权重布局或融合操作时使用默认的 `prepare(B)` 并重新预热。原地更新权重仍须按上文调用 `invalidate_ll_weights()`。
+
+#### 同进程主模型和草稿模型
+
+主模型和草稿模型可以使用 `MegaMoESessions` 共用一个 SHMEM runtime，同时保留独立的专家数、TopK、容量、隐藏宽度和 W4 dtype。每个 session 独立调用 `prepare()` 和前向，调用顺序由应用保证。共享 runtime 的 session 使用同一 MTE 引擎和一条运行时流，调用会串行化，LL 或普通 MTE 由每个 session 按自己的容量和输入选择。
+
+```python
+from deep_ep_experimental.megamoe import MegaMoESessions
+
+owner = MegaMoESessions(group, [
+    dict(name="main", num_experts=384, num_max_tokens_per_rank=1024,
+         num_topk=6, hidden=5120, intermediate_hidden=2304,
+         num_shared_experts=1, mma_type="fp8xfp4"),
+    dict(name="draft", num_experts=128, num_max_tokens_per_rank=4096,
+         num_topk=4, hidden=5120, intermediate_hidden=2304,
+         num_shared_experts=1, mma_type="fp4xfp4"),
+])
+main = owner["main"]
+draft = owner["draft"]
+try:
+    main.prepare(main_bs)
+    draft.prepare(draft_bs)
+    # Call each session with its own transformed weights and routing tensors.
+finally:
+    owner.destroy()
+```
+
+两个 session 必须属于同一个 EP 进程组。专家数、TopK、容量和 dtype 可以不同，EP world size 和 rank 集合必须一致。当前接口共享 runtime 内存，不共享权重 panel、路由计数和执行计划。
+
+权重或 scale 原地更新后，所有 rank 必须按同一顺序调用 `session.invalidate_ll_weights()`，再调用 `prepare()` 并重新预热。该调用会同步运行时流、清理 LL panel 和已经捕获的 graph plan，避免 ACLGraph 继续读取旧的私有 LL 权重地址。
 
 普通 MTE Wave 的融合归并会一次搬入同一 token 的多条专家结果并在向量核内累加。允许屏蔽路由时，每个向量核检查自己负责的本地 ID。只要该分区有负编号，便使用能跳过无效槽的逐路由实现。显式固定模式跳过检查。
 

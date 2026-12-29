@@ -55,10 +55,17 @@ def test_a4_mte_window_has_independent_batch_and_byte_limits(native, pre):
         native.buffer_size(8, 48, 65536, 6, 5120, True, **options)
 
 
+@pytest.mark.parametrize("world", [8, 16])
+def test_w4_ordinary_windows_at_16k(native, world):
+    for fp4 in (False, True):
+        size = native.buffer_size(world, 384 // world, 16384, 6, 5120, True, is_a4w4=fp4)
+        assert 1 << 30 < size <= 1152 << 20
+
+
 def test_buffer_size_falls_back_to_legacy_within_capacity_limit(native):
-    assert native.buffer_size(8, 48, 15716, 6, 5120) == 1 << 30
-    assert native.buffer_size(8, 48, 15720, 6, 5120) == 1 << 30
+    assert native.buffer_size(8, 48, 17680, 6, 5120) == 1152 << 20
+    assert native.buffer_size(8, 48, 17684, 6, 5120) == 1152 << 20
     with pytest.raises(RuntimeError, match="optimized.*SHMEM"):
-        native.buffer_size(8, 48, 15720, 6, 5120, True)
+        native.buffer_size(8, 48, 17684, 6, 5120, True)
     with pytest.raises(RuntimeError, match="legacy.*SHMEM"):
-        native.buffer_size(8, 48, 15724, 6, 5120)
+        native.buffer_size(8, 48, 17692, 6, 5120)

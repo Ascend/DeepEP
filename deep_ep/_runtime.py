@@ -102,7 +102,7 @@ class Runtime:
         global _OWNERS
         native = require_native("Runtime.__init__")
         megamoe_backend = getattr(self, "_megamoe_backend", "mte")
-        max_capacity = ((32 << 30) if megamoe_backend == "urma" else (1 << 30)) if self._megamoe else (1 << 63) - 1
+        max_capacity = ((32 << 30) if megamoe_backend == "urma" else (1152 << 20)) if self._megamoe else (1 << 63) - 1
         integer("capacity", capacity, 2 << 20, max_capacity)
         if capacity % (2 << 20):
             raise ValueError("capacity must be aligned to 2 MiB")

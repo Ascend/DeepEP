@@ -114,15 +114,18 @@ list(APPEND megamoe_objects "${optimized_object}")
 
 # Compile each input precision once. Shape and group size are launch arguments.
 set(panel_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/quantized/mega_moe_panel.cpp")
+foreach(cores IN ITEMS 28 32)
 foreach(packed IN ITEMS 0 1)
-    set(panel_object "${CMAKE_CURRENT_BINARY_DIR}/wave_panel_${packed}.o")
+    set(panel_object "${CMAKE_CURRENT_BINARY_DIR}/wave_panel_${cores}_${packed}.o")
     add_custom_command(OUTPUT "${panel_object}"
         COMMAND "${BISHENG}" ${megamoe_device_flags} -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1
             --cce-disable-vf-stack-reserved-ubuf -mllvm -enable-hiipu-vf-loop-unroll
             -mllvm -cce-aicore-dcpreload-args=false
+            -DDEEPEP_PANEL_CORES=${cores} -DMegaMoePanel=MegaMoePanel${cores}
             -DDEEPEP_PANEL_FP4=${packed} -c "${panel_entry}" -o "${panel_object}"
         DEPENDS "${panel_entry}" ${panel_headers} ${megamoe_headers} VERBATIM)
     list(APPEND megamoe_objects "${panel_object}")
+endforeach()
 endforeach()
 
 set(clock_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/clock.cpp")

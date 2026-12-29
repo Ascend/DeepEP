@@ -18,6 +18,7 @@ struct Aiv1ResidentUbLayout {
         ActivationRows * ActivationColumns * 2U * 2U + ActivationRows * 32U + ActivationRows * ActivationColumns / 32U;
     static constexpr uint32_t CombineMetaRows = 256U;
     static constexpr uint32_t MetaWords = 8U;
+    static constexpr uint32_t RouteStep = 256U;
     uint64_t dispatchBase;
     uint64_t routeIndicesBase;
     uint64_t dispatchCopyBase;
@@ -73,12 +74,27 @@ MEGAMOE_UB_PLAN_INLINE Aiv1ResidentUbLayout MakeAiv1ResidentUbLayout(uint32_t hi
 }
 
 // Dispatch shares UB with the 128-row activation tile and the Combine ring.
+MEGAMOE_UB_PLAN_INLINE uint32_t RouteBatchCapacity(uint64_t bytes)
+{
+    constexpr uint32_t step = Aiv1ResidentUbLayout::RouteStep;
+    return bytes / (step * sizeof(int32_t)) * step;
+}
+
+template <typename Config>
+MEGAMOE_UB_PLAN_INLINE void LimitRouteBatch(Config& config, uint32_t limit, uint32_t tokens)
+{
+    if (limit < static_cast<uint32_t>(config.routeItemsPerBatch)) {
+        config.routeItemsPerBatch = static_cast<int32_t>(limit);
+        config.routeBatchCount = static_cast<int32_t>((tokens + limit - 1U) / limit);
+    }
+}
+
 // Preserve the slot count whenever a single aligned route batch still fits.
 template <typename Tiling>
 constexpr void FitAiv1Dispatch(Tiling& t, uint32_t ubBytes, int32_t minSlots, uint32_t combineSlots,
                                uint32_t elemsPerByte = 1U)
 {
-    constexpr uint32_t step = 256U;
+    constexpr uint32_t step = Aiv1ResidentUbLayout::RouteStep;
     const uint32_t limit = ubBytes < 256U * 1024U ? ubBytes : 256U * 1024U;
     auto& config = t.dispatchBufferConfig;
     for (int32_t slots = config.bufferCount; slots >= minSlots; --slots) {
@@ -86,12 +102,8 @@ constexpr void FitAiv1Dispatch(Tiling& t, uint32_t ubBytes, int32_t minSlots, ui
             MakeAiv1ResidentUbLayout(t.h, t.epWorldSize, t.moeExpertPerRank, step, slots, config.copyBufferBytes,
                                      combineSlots, elemsPerByte, RouteWeightCount(t));
         if (!layout.valid || layout.end > limit) continue;
-        const auto capacity = step + (limit - layout.end) / (step * sizeof(int32_t)) * step;
         config.bufferCount = slots;
-        if (capacity < static_cast<uint32_t>(config.routeItemsPerBatch)) {
-            config.routeItemsPerBatch = static_cast<int32_t>(capacity);
-            config.routeBatchCount = static_cast<int32_t>((t.numMaxTokensPerRank + capacity - 1U) / capacity);
-        }
+        LimitRouteBatch(config, step + RouteBatchCapacity(limit - layout.end), t.numMaxTokensPerRank);
         return;
     }
     // Leave unsupported layouts intact for the existing launch-time diagnostic.

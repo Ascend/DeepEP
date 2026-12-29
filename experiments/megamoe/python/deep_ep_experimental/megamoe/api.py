@@ -28,6 +28,25 @@ if TYPE_CHECKING:
 
 # Bound ordinary dynamic plans. Graphs and explicit retains own their lifetimes.
 _PLAN_CACHE_LIMIT = 128
+_TRANSFORM_EXPERT_CHUNK = 8
+_MAX_SHARED_SYMM_BYTES = 1152 << 20
+
+
+def _align(value, alignment=2 << 20):
+    return (int(value) + alignment - 1) // alignment * alignment
+
+
+def _tensor_version(tensor):
+    """Read a version counter without touching inference tensors unsafely."""
+    try:
+        if tensor.is_inference():
+            return None
+    except (AttributeError, RuntimeError):
+        return None
+    try:
+        return tensor._version
+    except RuntimeError:
+        return None
 
 
 class _PreparedProtocol(NamedTuple):
@@ -180,6 +199,23 @@ class SymmBuffer:
             modes,
         )
 
+    @staticmethod
+    def sessions(group, sessions, *, timeout=120, ranks_per_node=None):
+        """Create heterogeneous model views on one SHMEM runtime.
+
+        ``sessions`` is a sequence of dictionaries. Each dictionary has a
+        unique ``name`` and the normal ``SymmBuffer`` constructor arguments.
+        The views may use different expert counts, TopK, capacities, hidden
+        sizes, intermediate widths and W4 dtypes. They share only the SHMEM
+        runtime and are independently prepared and executed.
+
+        The owner must be destroyed collectively. Session calls are serialized
+        by the owner because the views share one runtime stream.
+        """
+        from .sessions import MegaMoESessions
+
+        return MegaMoESessions(group, sessions, timeout=timeout, ranks_per_node=ranks_per_node)
+
     def __init__(
         self,
         group: ProcessGroup | StoreGroup,
@@ -201,12 +237,20 @@ class SymmBuffer:
         save_dispatched_x: bool = True,
         route_weight_before_quant: bool | None = None,
         variable_token_counts: bool | None = None,
+        base=None,
     ):
         import torch
         import torch.distributed as dist
 
         if not isinstance(group, (StoreGroup, dist.ProcessGroup)):
             raise TypeError("Pass a StoreGroup or an initialized ProcessGroup explicitly")
+        if base is not None:
+            if not isinstance(base, SymmBuffer):
+                raise TypeError("base must be another SymmBuffer")
+            if base.group is not group:
+                raise ValueError("base must use the same process group")
+            if getattr(base, "_runtime", None) is None or base._runtime.closed:
+                raise ValueError("base SymmBuffer is closed")
         size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
         bf16 = mma_type == "bf16xbf16"
         mte_capable = True
@@ -495,6 +539,14 @@ class SymmBuffer:
         self._graph_plans = {}
         self._ll_panels = None
         self._ll_graph_panels = {}
+        # Raw ND routed weights supplied by model code are converted once per
+        # tensor identity before an LL launch.  Keep the converted pair alive
+        # for subsequent forwards and graph warmups.
+        self._ll_nd_weight_cache = {}
+        self._base_buffer = base
+        self._owns_runtime = base is None
+        self._session_offset = 0
+        self._session_span = _align(max(capacity, 1)) if 'capacity' in locals() else 0
         self.x = self.x_sf = self.topk_idx = self.topk_weights = None
         error = None
         try:
@@ -531,7 +583,17 @@ class SymmBuffer:
         if self._ll_view:
             # The owner will partition the symmetric window after collective sizing.
             return
-        self._runtime = _MegaRuntime(group, capacity, timeout, **runtime_kwargs)
+        if base is not None:
+            self._runtime = base._runtime
+            self._session_offset = _align(getattr(base, "_session_span", base._runtime.native.capacity))
+            self._session_span = _align(max(capacity, 1))
+            if self._session_offset + self._session_span > self._runtime.native.capacity:
+                raise ValueError(
+                    "base SymmBuffer has insufficient shared memory for the requested session"
+                )
+        else:
+            runtime_capacity = max(capacity, _MAX_SHARED_SYMM_BYTES)
+            self._runtime = _MegaRuntime(group, runtime_capacity, timeout, **runtime_kwargs)
         if use_ll:
             try:
                 self._bind_window()
@@ -584,21 +646,65 @@ class SymmBuffer:
         return panels
 
     def invalidate_ll_weights(self):
-        """Drop cached LL weight panels after an in-place weight or scale update.
+        """Invalidate LL weights and graph plans after a weight update.
 
         Inference-mode tensors do not expose a useful version counter. Call this
         method on every rank, in the same order, before the next warmup when any
-        routed or shared weight/scale tensor was modified in place.
+        routed or shared weight/scale tensor was modified in place. The call
+        synchronizes the MegaMoE stream and drops every graph plan that may
+        retain the old private panel addresses. A subsequent forward must run
+        a new collective prepare and LL warmup before graph capture or replay.
         """
         with self._lock:
+            self._runtime.ensure_alive()
+            self._runtime.stream.synchronize()
+            for plan in tuple(self._graph_plans.values()):
+                disable = getattr(plan, "disable_compute_replay", None)
+                if disable is not None:
+                    disable()
+            self._graph_plans.clear()
+            self._ll_graph_panels.clear()
+            self._plans_by_key.clear()
+            self._retained_plan_keys.clear()
+            self._plan = self._plan_bs = self._plan_key = None
+            self._prepared_protocol = None
+            self._mte_context = None
             self._ll_panels = None
+            self._ll_nd_weight_cache.clear()
             self._agreed_ll = None
             # Keep _wire_pair: the registered input tensors are unchanged by a
             # weight update, and clearing it would make every later forward
             # incompatible with LL until the window is rebound.
 
+    def update_experts(self, weights, indices, l1_list, l2_list, *, input_layout="nd"):
+        """Publish an EPLB expert update and retire plans using old weights.
+
+        ``weights`` accepts a ``PreparedWeights`` owner or either of its
+        ``WeightHandle`` objects. The device pointer-table allocation keeps
+        its address, so MTE and URMA calls can continue to reference it. Native
+        LL consumes dense panel tensors, so its cached panels and graph plans
+        are invalidated and must be warmed again before the next LL capture.
+
+        Call this method on every rank in the same order after EPLB has
+        produced the migrated expert tensors. Updates are forbidden during
+        graph capture.
+        """
+        from .weights import WeightHandle, PreparedWeights
+
+        owner = weights.owner if isinstance(weights, WeightHandle) else weights
+        if not isinstance(owner, PreparedWeights):
+            raise TypeError("weights must be a PreparedWeights owner or WeightHandle")
+        if owner._device != self._device:
+            raise ValueError("Prepared weights and SymmBuffer must use the same NPU")
+        with self._lock:
+            self._runtime.ensure_alive()
+            self._runtime.stream.synchronize()
+            owner.update_experts(indices, l1_list, l2_list, input_layout=input_layout)
+            self.invalidate_ll_weights()
+        return owner.revision
+
     def _bind_window(self, *, other=None):
-        """Publish the LL view only after every rank can use both planes."""
+        """Publish the LL view only after every rank agrees on the transport."""
         if not self._use_ll:
             return
         import torch
@@ -617,14 +723,24 @@ class SymmBuffer:
             collective_check(self.group, f"LL {name}", error, (name, *signature))
             return result
 
+        def gather(value, label):
+            if isinstance(self.group, StoreGroup):
+                return self.group.all_gather(value, label)
+            records = [None] * self.group.size()
+            dist.all_gather_object(records, value, group=self.group)
+            return records
+
+        def communicator():
+            pg = _matching_hccl(dist, self.group)
+            if pg is None:
+                raise RuntimeError("Multi-host LL needs an HCCL group with matching rank order and size")
+            name = pg._get_backend(torch.device("npu")).get_hccl_comm_name(pg.rank())
+            if not name:
+                raise RuntimeError("Missing HCCL communicator name")
+            return name
+
         def register():
             nonlocal lane
-            comm_name = ""
-            if self.group.size() > 8:
-                pg = _matching_hccl(dist, self.group)
-                if pg is None:
-                    raise RuntimeError("Multi-host LL needs an HCCL group with matching rank order and size")
-                comm_name = pg._get_backend(torch.device("npu")).get_hccl_comm_name(pg.rank())
             raw = require_native("MegaMoE").megamoe_workspace_address(self._runtime.native)
             lane = _extension()._WaveWindow(
                 raw + self._ll_heap_offset, self._mte_symm_bytes, packed, comm_name, self.hidden, self.num_topk
@@ -634,11 +750,7 @@ class SymmBuffer:
         def post():
             # StoreGroup accepts JSON control data only. No peer SHMEM read
             # or device barrier is needed to exchange EIDs and listen ports.
-            if isinstance(self.group, StoreGroup):
-                records = self.group.all_gather(target, "LL endpoints")
-            else:
-                records = [None] * self.group.size()
-                dist.all_gather_object(records, target, group=self.group)
+            records = gather(target, "LL endpoints")
             lane.post(bytes.fromhex("".join(records)), other)
 
         def finish():
@@ -649,6 +761,18 @@ class SymmBuffer:
 
         try:
             try:
+                comm_name = ""
+                if self.group.size() > 8:
+                    comm_name = phase("communicator", communicator)
+                    probe = getattr(_extension(), "_ll_direct_layers", None)
+                    try:
+                        layers = probe(comm_name, self.group.rank(), self.group.size()) if probe else []
+                    except RuntimeError:
+                        # A local probe failure must not strand other ranks in the layer exchange.
+                        layers = []
+                    # Only a common direct layer lets every rank skip CLOS registration.
+                    if set.intersection(*(set(ids) for ids in gather(layers, "LL direct layers"))):
+                        comm_name = ""
                 target = phase("register", register)
             except ValueError as exc:
                 # Registration is still local. All ranks saw the same failure
@@ -868,7 +992,22 @@ class SymmBuffer:
                 workspace_hint = previous.workspace_tensor
             runtime = self._runtime
             base_address = require_native("MegaMoE").megamoe_workspace_address(runtime.native)
-            if fallback:
+            if getattr(self, "_session_owner", None) is not None:
+                # Heterogeneous sessions share one MTE runtime. Their whole
+                # address ranges are disjoint, including the ordinary-MTE
+                # fallback region.
+                session_base = base_address + self._session_offset
+                if fallback:
+                    symm_addr = session_base + self._mte_symm_bytes
+                    symm_bytes = self._fallback_bytes
+                    plan_max_tokens = self.num_max_tokens_per_rank
+                else:
+                    symm_addr = session_base
+                    symm_bytes = self._mte_symm_bytes
+                    plan_max_tokens = min(
+                        self.num_max_tokens_per_rank, getattr(self, "_mte_max_tokens", self.num_max_tokens_per_rank)
+                    )
+            elif fallback:
                 symm_addr = base_address + self._mte_symm_bytes
                 symm_bytes = self._fallback_bytes
                 plan_max_tokens = self.num_max_tokens_per_rank
@@ -1257,13 +1396,15 @@ class SymmBuffer:
         if hasattr(self, "_graph_plans"):
             self._graph_plans.clear()
         self._unbind_window()
-        if not self._ll_view:
+        if self._owns_runtime and not self._ll_view:
             self._runtime.close()
         self._shared_workspace = None
         self._fallback_workspace = None
         self._mte_context = None
         self._ll_panels = None
         self._ll_graph_panels = {}
+        if hasattr(self, "_ll_nd_weight_cache"):
+            self._ll_nd_weight_cache.clear()
         self.x = self.x_sf = self.x_fp4 = self.x_fp4_sf = self.topk_idx = self.topk_weights = None
 
     def __del__(self):
@@ -1291,7 +1432,7 @@ class _RoutedWeightPair(tuple):
         value._planar = planar
         value.tiled = tiled
         value.fused = fused
-        value._versions = tuple(t._version for t in value.tensors())
+        value._versions = tuple(_tensor_version(t) for t in value.tensors())
         value._allow_legacy_fallback = allow_legacy_fallback
         value._legacy_layouts = None
         return value
@@ -1300,7 +1441,7 @@ class _RoutedWeightPair(tuple):
         return (*self, *(self._planar or ()))
 
     def select(self, fused):
-        if tuple(t._version for t in self.tensors()) != self._versions:
+        if tuple(_tensor_version(t) for t in self.tensors()) != self._versions:
             raise ValueError("Prepared routed weights/scales were modified in-place; transform raw ND weights again")
         if self.fused is None or fused == self.fused:
             return tuple(self)
@@ -1503,8 +1644,15 @@ def transform_weights_for_mega_moe(
             _native_nd_pair(l1_weights, shared, pair_gate_up=not shared),
             _native_nd_pair(l2_weights, shared),
         )
-    if layout not in ("auto", "tiled", "legacy") or type(keep_planar) is not bool:
-        raise ValueError("layout must be auto, tiled, legacy or a4w4_nd and keep_planar must be bool")
+    ll_layout = layout in ("a4w4_ll", "a8w4_ll")
+    ll_packed = layout == "a4w4_ll"
+    if layout not in ("auto", "tiled", "legacy", "a4w4_ll", "a8w4_ll") or type(keep_planar) is not bool:
+        raise ValueError("layout must be auto, tiled, legacy, a4w4_nd, a4w4_ll or a8w4_ll and keep_planar must be bool")
+    if ll_layout:
+        if shared:
+            raise ValueError("LL preconversion currently applies to routed weights only")
+        layout = "tiled"
+        keep_planar = False
     integer("legacy_batch_size", legacy_batch_size, 1, 65536)
     from .weights import _expert_group, prepare_weights_for_mega_moe
 
@@ -1582,6 +1730,16 @@ def transform_weights_for_mega_moe(
                 fused = tiled or legacy_fused
                 if is_gmm1 and weight.shape[1] % 256:
                     raise ValueError("Routed FP4 GMM1 requires gate/up widths divisible by 128")
+                if tiled and layout == "tiled" and not keep_planar and weight.shape[0] > _TRANSFORM_EXPERT_CHUNK:
+                    transformed.append(
+                        _transform_tiled_fp4_chunks(
+                            weight,
+                            scale,
+                            is_gmm1=is_gmm1,
+                            fused=fused,
+                        )
+                    )
+                    continue
                 with torch.inference_mode(False):
                     alternate = None
                     raw_nd_weight = weight
@@ -1636,12 +1794,95 @@ def transform_weights_for_mega_moe(
             weight = torch_npu.npu_format_cast(weight, 29)
             _check_shared_fp8_weight_format(weight, name)
         transformed.append((weight, scale))
+    if ll_layout:
+        # Materialize the LL issue order once at load time. The returned
+        # routed pairs point directly at those panels, so forward and EPLB do
+        # not allocate or retain a second private _ll_panels copy.
+        from .ll_weights import streams
+
+        class _PreconvertOwner:
+            num_shared_experts = 0
+
+        routed = (transformed[0][0], transformed[1][0], transformed[0][1], transformed[1][1])
+        all_panels = streams(
+            _PreconvertOwner(), routed, (None, None, None, None), ll_packed, False, cache_result=False
+        )
+        panels = all_panels[0]
+        first = _RoutedWeightPair((panels[0], panels[2]), tiled=True, fused=True)
+        second = _RoutedWeightPair((panels[1], panels[3]), tiled=True, fused=False)
+        first._preconverted_ll = all_panels
+        second._preconverted_ll = all_panels
+        transformed = [first, second]
     if shared and transformed[0][0].dtype != transformed[1][0].dtype:
         raise TypeError("Shared L1 and L2 weights must use the same dtype")
     if squeeze_2d_shared:
         # Preserve 3D [1, N, K] NZ storage so both 2D and 3D shared callers work zero-copy.
         return tuple(transformed)
     return tuple(transformed)
+
+
+def _transform_tiled_fp4_chunks(weight, scale, *, is_gmm1, fused):
+    """Convert tiled routed FP4 weights in bounded expert chunks.
+
+    The final tensors still have the same layout and shape as the one-shot
+    path. Only the temporary interleave, tile-pack and NZ-cast buffers are
+    bounded by ``_TRANSFORM_EXPERT_CHUNK`` experts, which avoids retaining
+    several full-layer copies during model loading.
+    """
+    import torch
+    import torch_npu
+
+    # Allocate the final tensors once.  Keeping converted chunks in a Python
+    # list and calling torch.cat would retain the complete chunk list while a
+    # second full-size destination is allocated by cat.
+    # An NZ tensor cannot be sliced as a writable destination on Ascend 950.
+    # Fill a contiguous ND staging tensor chunk by chunk, then perform one
+    # whole-tensor format cast.  This keeps the temporary conversion bounded
+    # and avoids the unsupported NZ-view copy.
+    result_nd = torch.empty(weight.shape, dtype=weight.dtype, device=weight.device)
+    fallback_chunks = None
+    result_scale = torch.empty_like(scale)
+    for begin in range(0, weight.shape[0], _TRANSFORM_EXPERT_CHUNK):
+        end = min(begin + _TRANSFORM_EXPERT_CHUNK, weight.shape[0])
+        chunk_weight = weight[begin:end]
+        chunk_scale = scale[begin:end]
+        if is_gmm1 and fused:
+            chunk_weight = _interleave_gate_up_128(chunk_weight)
+            chunk_scale = _interleave_gate_up_128(chunk_scale.view(torch.uint8)).view(scale.dtype)
+        chunk_scale = _pack_weight_scale_blocks(chunk_scale)
+        chunk_weight = _cast_fp4_nz(_tilepack_fp4_for_nz_cast(chunk_weight))
+        _check_fp4_weight_format(chunk_weight, "routed FP4 chunk")
+        chunk_weight_nd = (
+            torch_npu.npu_format_cast(chunk_weight, 2)
+            if weight.device.type == "npu"
+            else chunk_weight.contiguous()
+        )
+        try:
+            result_nd[begin:end].copy_(chunk_weight_nd)
+        except RuntimeError as exc:
+            if "internal format" not in str(exc):
+                raise
+            # Some Ascend950 CANN revisions reject non-zero-offset writes to
+            # internal-format tensors. Keep a bounded fallback for those
+            # revisions while newer runtimes use the preallocated path.
+            if fallback_chunks is None:
+                fallback_chunks = []
+            fallback_chunks.append(chunk_weight)
+        result_scale[begin:end].copy_(chunk_scale)
+        del chunk_weight, chunk_weight_nd, chunk_scale
+    if fallback_chunks is not None:
+        del result_nd
+        result_weight = torch.cat(fallback_chunks, dim=0)
+        del fallback_chunks
+    else:
+        result_weight = _cast_fp4_nz(result_nd)
+        del result_nd
+    _check_fp4_weight_format(result_weight, "routed FP4 result")
+    return _RoutedWeightPair(
+        (result_weight, result_scale),
+        tiled=True,
+        fused=fused if is_gmm1 else None,
+    )
 
 
 def mega_moe(
@@ -1685,6 +1926,64 @@ def mega_moe(
     )
 
 
+def _prepare_raw_nd_for_ll(buffer, l1_weights, l2_weights, native_a4):
+    """Convert direct model-side ND routed weights for an LL launch.
+
+    The public forward APIs historically required callers to invoke
+    ``transform_weights_for_mega_moe`` first.  Model integrations commonly
+    retain only the native ND tensors, so perform that conversion lazily when
+    the buffer has an LL window.  The converted pair is cached by tensor
+    identity and version, keeping the source ND tensors as the ownership
+    boundary while avoiding a conversion on every token batch.
+    """
+    from .weights import WeightHandle
+
+    if isinstance(l1_weights, WeightHandle) or isinstance(l2_weights, WeightHandle):
+        return l1_weights, l2_weights
+    if native_a4 and isinstance(l1_weights, _NativeGateUpPair) and isinstance(l2_weights, _NativeNDPair):
+        return l1_weights, l2_weights
+    if not native_a4 and isinstance(l1_weights, _RoutedWeightPair) and isinstance(l2_weights, _RoutedWeightPair):
+        return l1_weights, l2_weights
+
+    import torch
+    import torch_npu
+
+    try:
+        w1, s1 = _pair(l1_weights, "l1_weights")
+        w2, s2 = _pair(l2_weights, "l2_weights")
+    except (TypeError, ValueError):
+        return l1_weights, l2_weights
+    if not all(isinstance(value, torch.Tensor) for value in (w1, s1, w2, s2)):
+        return l1_weights, l2_weights
+    if w1.ndim != 3 or w2.ndim != 3 or s1 is None or s2 is None:
+        return l1_weights, l2_weights
+    if w1.device != w2.device or s1.device != w1.device or s2.device != w1.device:
+        return l1_weights, l2_weights
+    if w1.dtype not in (torch.uint8, torch.int8) or w2.dtype not in (torch.uint8, torch.int8):
+        return l1_weights, l2_weights
+    # Native A4W4 and LL A8W4 both take raw ND format 2 as their input.
+    if torch_npu.get_npu_format(w1) != 2 or torch_npu.get_npu_format(w2) != 2:
+        return l1_weights, l2_weights
+
+    key = tuple(
+        (id(tensor), _tensor_version(tensor)) for tensor in (w1, s1, w2, s2)
+    ) + (native_a4,)
+    cache = getattr(buffer, "_ll_nd_weight_cache", None)
+    if cache is None:
+        cache = buffer._ll_nd_weight_cache = {}
+    converted = cache.get(key)
+    if converted is None:
+        converted = transform_weights_for_mega_moe(
+            (w1, s1),
+            (w2, s2),
+            shared=False,
+            keep_planar=False,
+            layout="a4w4_nd" if native_a4 else "tiled",
+        )
+        cache[key] = converted
+    return converted
+
+
 def _run(
     x,
     topk_idx,
@@ -1723,6 +2022,10 @@ def _run(
 
     b = sym_buffer
     ll = getattr(b, "uses_ll", False)
+    preconverted_ll = getattr(l1_weights, "_preconverted_ll", None)
+    if ll:
+        if preconverted_ll is None:
+            l1_weights, l2_weights = _prepare_raw_nd_for_ll(b, l1_weights, l2_weights, native_a4)
     if soft_clamp and (activation_clamp is None or native_a4):
         raise ValueError("Soft SwiGLU needs an A8W4 plan and a positive limit")
     if rms_weight is not None:
@@ -1915,7 +2218,7 @@ def _run(
             raise TypeError("URMA topk_idx must be int32 or int64")
     elif topk_idx.dtype != torch.int32:
         raise TypeError("topk_idx must be int32; convert explicitly before timing")
-    if w1.dtype == torch.uint8 and not native_a4:
+    if w1.dtype == torch.uint8 and not native_a4 and preconverted_ll is None:
         _check_fp4_weight_format(w1, "l1_weights")
         _check_fp4_weight_format(w2, "l2_weights")
 
@@ -1991,7 +2294,13 @@ def _run(
                     and view[1] is not None
                     and (view[0].data_ptr(), view[1].data_ptr()) == b._wire_pair
                 )
-                panels = b._ll_streams(compatible, (w1, w2, s1, s2), shared, native_a4, capturing, legacy=legacy)
+                if preconverted_ll is not None:
+                    if not compatible:
+                        raise ValueError("Preconverted LL weights are incompatible with this buffer call")
+                    b._agreed_ll = True
+                    panels = preconverted_ll
+                else:
+                    panels = b._ll_streams(compatible, (w1, w2, s1, s2), shared, native_a4, capturing, legacy=legacy)
                 if panels is None:
                     # A fallback must not inherit LL channel or graph state.
                     ll = False

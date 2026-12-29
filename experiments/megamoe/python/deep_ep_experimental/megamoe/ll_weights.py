@@ -40,7 +40,7 @@ def _pair_fp4_vectors_(nz):
         packet.copy_(torch.stack((even, odd), dim=-1).reshape(-1, 256).to(torch.uint8))
 
 
-def streams(owner, routed, shared, packed, capturing):
+def streams(owner, routed, shared, packed, capturing, *, cache_result=True):
     import torch
     import torch_npu
 
@@ -48,8 +48,10 @@ def streams(owner, routed, shared, packed, capturing):
 
     has_shared = bool(owner.num_shared_experts)
     inputs = (*routed, *shared) if has_shared else routed
-    versions = tuple(None if x.is_inference() else x._version for x in inputs)
-    cache = getattr(owner, "_ll_panels", None)
+    from .api import _tensor_version
+
+    versions = tuple(_tensor_version(x) for x in inputs)
+    cache = getattr(owner, "_ll_panels", None) if cache_result else None
     key = (packed, *map(id, inputs))
     cached = cache.get(key) if cache is not None else None
     if cached is not None:
@@ -113,7 +115,8 @@ def streams(owner, routed, shared, packed, capturing):
         return u, v, su, sv
 
     result = (layer(routed, False), layer(shared, True) if has_shared else shared)
-    if cache is None:
+    if cache_result and cache is None:
         owner._ll_panels = cache = _LayerPanels()
-    cache.store(key, inputs, versions, result)
+    if cache_result:
+        cache.store(key, inputs, versions, result)
     return result
