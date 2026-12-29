@@ -12,6 +12,7 @@ import math
 import numbers
 import os
 import threading
+import weakref
 from typing import TYPE_CHECKING, NamedTuple
 
 from deep_ep._runtime import Runtime, integer, warn_unclosed
@@ -65,6 +66,46 @@ def _matching_hccl(dist, group):
     if pg is None or dist.get_backend(pg) != "hccl" or pg.rank() != group.rank() or pg.size() != group.size():
         return None
     return pg
+
+
+def _workspace_peers(view):
+    peers = getattr(view, "_workspace_peers", None)
+    if peers is None:
+        peers = weakref.WeakSet((view,))
+        view._workspace_peers = peers
+    return tuple(peers)
+
+
+def _publish_workspace(peers, workspace):
+    peers = tuple(peers)
+    shared = weakref.WeakSet(peers)
+    for view in peers:
+        view._workspace_peers = shared
+        view._shared_workspace = workspace
+
+
+def _grow_workspace(view, needed):
+    """Grow one serial workspace and invalidate plans that point at the old tensor."""
+    import torch
+
+    peers = _workspace_peers(view)
+    current = max((p._shared_workspace.numel() for p in peers if p._shared_workspace is not None), default=0)
+    if current >= needed:
+        return next(
+            (
+                p._shared_workspace
+                for p in peers
+                if p._shared_workspace is not None and p._shared_workspace.numel() >= needed
+            ),
+            None,
+        )
+    if any(p._graph_plans or p._retained_plan_keys for p in peers):
+        return None
+    workspace = torch.empty((needed,), dtype=torch.uint8, device=view._device)
+    for peer in peers:
+        peer._drop_workspace_plans(peer._shared_workspace)
+    _publish_workspace(peers, workspace)
+    return workspace
 
 
 class _MegaRuntime(Runtime):
@@ -138,6 +179,8 @@ class SymmBuffer:
     _ll_view = False
     _ll_heap_offset = 0
     _wave_rows = 0
+    _workspace_size = 0
+    _workspace_peers = None
 
     @staticmethod
     def mixed_ll(
@@ -645,6 +688,7 @@ class SymmBuffer:
                         self._shared_workspace = torch.empty((ws_bytes,), dtype=torch.uint8, device=self._device)
                         if base is not None:
                             base._shared_workspace = self._shared_workspace
+                self._workspace_size = ws_bytes
         except Exception as failure:
             error = str(failure)
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
@@ -657,6 +701,15 @@ class SymmBuffer:
             return
         if base is not None:
             self._runtime = base._runtime
+            peers = _workspace_peers(base) + (self,)
+            needed = max(getattr(base, "_workspace_size", 0), self._workspace_size)
+            if needed:
+                workspace = _grow_workspace(base, needed)
+                if workspace is None:
+                    raise RuntimeError("Cannot grow a shared workspace while a captured or retained plan is alive")
+                _publish_workspace(peers, workspace)
+                base._workspace_size = needed
+                self._workspace_size = needed
             if use_ll:
                 offset = base._ll_heap_end
                 self._ll_heap_offset = offset
@@ -1024,9 +1077,12 @@ class SymmBuffer:
                     )
                 )
                 if needed_shared_ws > 0 and (workspace_hint is None or workspace_hint.numel() < needed_shared_ws):
-                    import torch
+                    workspace_hint = _grow_workspace(self, needed_shared_ws)
+                    if workspace_hint is None:
+                        import torch
 
-                    workspace_hint = torch.empty((needed_shared_ws,), dtype=torch.uint8, device=self._device)
+                        workspace_hint = torch.empty((needed_shared_ws,), dtype=torch.uint8, device=self._device)
+                    self._workspace_size = max(self._workspace_size, needed_shared_ws)
             if workspace_hint is None and previous is not None and self._plan_key not in self._retained_plan_keys:
                 workspace_hint = previous.workspace_tensor
             runtime = self._runtime
@@ -1232,6 +1288,20 @@ class SymmBuffer:
                     del self._plans_by_key[k]
             self._graph_plans[id(self._plan)] = self._plan
             self._retained_plan_keys.add(self._plan_key)
+
+    def _drop_workspace_plans(self, workspace, keep=None):
+        """Drop cached plans that still point at a workspace being replaced."""
+        if workspace is None:
+            return
+        if self._shared_workspace is workspace:
+            self._shared_workspace = None
+        if self._fallback_workspace is workspace:
+            self._fallback_workspace = None
+        for key, plan in list(self._plans_by_key.items()):
+            if plan is not keep and getattr(plan, "workspace_tensor", None) is workspace:
+                del self._plans_by_key[key]
+        if self._plan is not keep and getattr(self._plan, "workspace_tensor", None) is workspace:
+            self._plan = self._plan_bs = self._plan_key = None
 
     def enable_compute_replay(self):
         """Replay local expert compute using a priming forward's dispatch data."""

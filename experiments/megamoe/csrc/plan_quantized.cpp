@@ -30,6 +30,11 @@ namespace {
 // the AscendC system workspace, and a 50 MiB reserve.
 constexpr int64_t kReservedWorkspaceBytes = 50LL * 1024LL * 1024LL;
 
+constexpr bool RequiresOptimizedMte(bool is_a4w4, bool ll, bool segmented, bool preweighted, bool variable)
+{
+    return is_a4w4 || ll || segmented || preweighted || variable;
+}
+
 void CheckLlWindow(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden, int64_t shared)
 {
     using MegaMoePanel::Window;
@@ -327,8 +332,8 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     TORCH_CHECK(!variable_token_counts || is_a8w4 || is_a4w4, "variable_token_counts requires A8W4 or A4W4");
     // A small aligned shape prefers Wave but still accepts legacy layouts
     // (including FP4 shared experts) on fixed, post-weighted MTE plans.
-    requires_optimized_ =
-        wave_rows || prefix || local_rank >= 0 || ll || is_a4w4 || route_weight_before_quant || variable_token_counts;
+    requires_optimized_ = local_rank >= 0 || RequiresOptimizedMte(is_a4w4, ll, wave_rows || prefix,
+                                                                  route_weight_before_quant, variable_token_counts);
     const bool optimized_shape = !is_a8w4 || example.size(1) % 256 == 0;
     TORCH_CHECK(!requires_optimized_ || optimized_shape, "This MegaMoE mode requires a supported optimized shape");
     if (local_rank >= 0) {
@@ -485,8 +490,9 @@ int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, 
                                                tiling.maxOutputSize, is_a8w4, tiling.sharedExpertNum,
                                                tiling.dispatchRanksPerNode, platform, route_weight_before_quant,
                                                variable_token_counts, is_a4w4, native_ll, 0, false, true, 0, banked);
-            mte_ws = (banked || native_ll || is_a4w4) ? optimized.workspace_bytes
-                                                      : std::max(mte_ws, optimized.workspace_bytes);
+            const bool optimized_only =
+                RequiresOptimizedMte(is_a4w4, native_ll, banked, route_weight_before_quant, variable_token_counts);
+            mte_ws = optimized_only ? optimized.workspace_bytes : std::max(mte_ws, optimized.workspace_bytes);
         }
         const int64_t reserve = static_cast<int64_t>(platform.system_workspace) + kReservedWorkspaceBytes;
         max_bytes = std::max(max_bytes, mte_ws + reserve);

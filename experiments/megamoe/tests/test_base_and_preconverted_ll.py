@@ -2,6 +2,7 @@
 
 import contextlib
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -447,6 +448,45 @@ def test_base_downgrades_dual_urma_child_to_mte_instead_of_colliding(env, monkey
     assert target._shared_workspace is draft._shared_workspace
     draft.destroy()
     target.destroy()
+
+
+def test_base_and_child_share_the_larger_workspace_before_prepare(env, monkeypatch):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
+    # The fake extension makes the child require a larger temporary tensor than
+    # its already-constructed base.  No forward has run when the child attaches.
+    extension = api._extension()
+    monkeypatch.setattr(
+        api,
+        "_extension",
+        lambda: SimpleNamespace(
+            **{
+                **extension.__dict__,
+                "max_workspace_bytes": lambda *args, **kwargs: int(args[5]) * 1024,
+            }
+        ),
+    )
+    group = env.Group(size=8, rank=0)
+    options = dict(num_shared_experts=0, mma_type="fp4xfp4", ranks_per_node=8, route_weight_before_quant=True)
+    main = api.SymmBuffer(group, 16, 64, 2, 1024, 512, **options)
+    draft = api.SymmBuffer(group, 16, 128, 2, 1024, 512, base=main, **options)
+    try:
+        assert main._shared_workspace is draft._shared_workspace
+        assert main._shared_workspace.numel() >= draft._workspace_size
+        assert main._workspace_size == draft._workspace_size
+        main.prepare(64)
+        draft.prepare(128)
+        assert main._plan.workspace_tensor is draft._plan.workspace_tensor
+    finally:
+        draft.destroy()
+        main.destroy()
+
+
+def test_workspace_reservation_uses_optimized_contract_for_preweighted_w4():
+    source = Path(__file__).resolve().parents[1] / "csrc" / "plan_quantized.cpp"
+    text = source.read_text(encoding="utf8")
+    assert "RequiresOptimizedMte" in text
+    assert "route_weight_before_quant, variable_token_counts" in text
+    assert "optimized_only ? optimized.workspace_bytes" in text
 
 
 @pytest.mark.parametrize("mma_type,layout", [("fp4xfp4", "a4w4_ll"), ("fp8xfp4", "a8w4_ll")])
