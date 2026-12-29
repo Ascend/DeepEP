@@ -19,6 +19,9 @@
 #include "mega_moe_count_arrival.hpp"
 #ifdef DEEPEP_MEGAMOE_ROCE
 #include "kernels/mega_moe_ep32/stage/mega_moe_gateway_readiness.hpp"
+#ifdef DEEPEP_EP32_BALANCED_PACKTAIL
+#include "kernels/mega_moe/stage/mega_moe_send_mask.hpp"
+#endif
 #include "kernels/mega_moe_ep32/stage/mega_moe_route_histogram.hpp"
 #endif
 
@@ -117,6 +120,10 @@ struct DispatchRow {
 
 #endif
 struct DispatchCopyProgress {
+#ifdef DEEPEP_EP32_BALANCED_PACKTAIL
+    uint32_t headExpert = 20U;
+    uint32_t headRank = 32U;
+#endif
 #ifdef DEEPEP_EP32_NATIVE
     uint32_t pushRank = 32U;
     DispatchRow rows[2]{};
@@ -500,7 +507,24 @@ __aicore__ inline void IssueDispatchRow(const TokenDispatchConfig& context, cons
 #ifdef DEEPEP_EP32_NATIVE
     if (progress.pushRank < 32U) return PumpPushedRows(context, params, scratch, progress, &row);
 #endif
+#ifdef DEEPEP_EP32_BALANCED_PACKTAIL
+    const bool offHost = winRankAddr[row.source] == nullptr;
+    const bool pushed = offHost ? (progress.headExpert < EP32_REMOTE_HEAD &&
+                                   row.source != HierarchicalGateway(progress.headRank))
+                                : (progress.headExpert < EP32_LOCAL_HEAD && row.source != progress.headRank);
+    if (pushed) {
+        payload = HeadBase(params.peermemInfo, row.source);
+        packetPayload = payload;
+        // This is a local inbox written via peer MTE. Its nine independent
+        // packet epochs must be acquired, even if the gateway already advertised full.
+        LocalTensor<int32_t> tails(TPosition::VECCALC, params.tilingData->roceScratchUbOffset +
+                                   HIERARCHICAL_ROCE_UB_BYTES, (HEAD_PACKETS + 1U) * 8U);
+        AcquireRoutePackets(payload + static_cast<uint32_t>(row.route) / 8U * HEAD_ROW,
+                            HEAD_PACKETS, params.tilingData->hierarchicalSequence, tails);
+    } else if (UseHierarchicalRoce(params.tilingData) && winRankAddr[row.source] == nullptr) {
+#else
     if (UseHierarchicalRoce(params.tilingData) && winRankAddr[row.source] == nullptr) {
+#endif
         const uint64_t relayOffset = params.peermemInfo.relayPayloadPtr - params.peermemInfo.rankSyncInWorldPtr;
         payload = winRankAddr[HierarchicalGateway(row.source)] + relayOffset;
         packetPayload = payload;
@@ -647,7 +671,7 @@ __aicore__ inline uint32_t ReadyDispatchRows(const TokenDispatchConfig& context,
                                              const DispatchProbeRow* rows, uint32_t n)
 {
     uint32_t acquired = 0U;
-#ifdef DEEPEP_EP32_DIRECT96
+#if defined(DEEPEP_EP32_DIRECT96) || defined(DEEPEP_EP32_BALANCED_PACKTAIL)
     bool laneHit = false;
 #endif
     for (uint32_t j = 0; j < n; ++j) {
@@ -661,12 +685,23 @@ __aicore__ inline uint32_t ReadyDispatchRows(const TokenDispatchConfig& context,
         if (scratch.gatewayReady & (1U << slot)) {
             acquired |= 1U << j;
         }
-#ifdef DEEPEP_EP32_DIRECT96
+#if defined(DEEPEP_EP32_DIRECT96) || defined(DEEPEP_EP32_BALANCED_PACKTAIL)
+#ifdef DEEPEP_EP32_BALANCED_PACKTAIL
+        else {
+#else
         else if (scratch.laneHints) {
+#endif
             const uint32_t token = static_cast<uint32_t>(row.route) / params.tilingData->topK;
             auto* lanes = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.gatewayPayloadReadyPtr +
                                                            slot * HIERARCHICAL_FLAG_BYTES + GATEWAY_LANE_OFFSET);
-            if (static_cast<uint32_t>(ReadGmByPassDCache(lanes + token % HIERARCHICAL_DISPATCH_QPS)) ==
+            if (static_cast<uint32_t>(ReadGmByPassDCache(lanes +
+#ifdef DEEPEP_EP32_BALANCED_PACKTAIL
+                // Exact inverse of [floor(bs*l/Q),floor(bs*(l+1)/Q)).
+                (((token + 1U) * HIERARCHICAL_DISPATCH_QPS - 1U) / params.tilingData->bs)
+#else
+                token % HIERARCHICAL_DISPATCH_QPS
+#endif
+                )) ==
                 params.tilingData->hierarchicalSequence) {
                 acquired |= 1U << j;
                 laneHit = true;  // Never promote a lane proof to gatewayReady or a reader ACK.
@@ -677,7 +712,7 @@ __aicore__ inline uint32_t ReadyDispatchRows(const TokenDispatchConfig& context,
 #if defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
     const uint32_t pending = ((1U << n) - 1U) & ~acquired;
     if (!pending) {
-#ifdef DEEPEP_EP32_DIRECT96
+#if defined(DEEPEP_EP32_DIRECT96) || defined(DEEPEP_EP32_BALANCED_PACKTAIL)
         // Mixed probes already acquire at the V -> S -> MTE2 handoff below.
         if (laneHit) SyncFuncStatic<HardEvent::S_MTE2, MEGAMOE_ROCE_EVENT_ID>();
 #endif
@@ -794,6 +829,10 @@ __aicore__ inline int32_t DispatchRankTokens(const TokenDispatchConfig& context,
     const uint32_t capacity = static_cast<uint32_t>(context.bufferConfig.routeItemsPerBatch);
     int32_t processed = 0;
     const int32_t rowCount = segmentMatchOrdinalEnd - segmentMatchOrdinalBegin;
+#ifdef DEEPEP_EP32_BALANCED_PACKTAIL
+    progress.headExpert = localExpertId;
+    progress.headRank = common.rankId;
+#endif
 #ifdef DEEPEP_MEGAMOE_ROCE
 #ifdef DEEPEP_EP32_NATIVE
     if (localExpertId < NativePushedExperts(common.moeExpertPerRank)) progress.pushRank = common.rankId;
@@ -801,7 +840,12 @@ __aicore__ inline int32_t DispatchRankTokens(const TokenDispatchConfig& context,
 #else
     constexpr bool pull = true;
 #endif
+#ifdef DEEPEP_EP32_BALANCED_PACKTAIL
+    if (pull && UseHierarchicalRoce(params.tilingData) && !winRankAddr[remoteRankIdx] &&
+        (localExpertId >= EP32_REMOTE_HEAD || remoteRankIdx == HierarchicalGateway(common.rankId))) {
+#else
     if (pull && UseHierarchicalRoce(params.tilingData) && !winRankAddr[remoteRankIdx]) {
+#endif
         ObserveDispatchGateway(params, remoteRankIdx, scratch);
         if (!(scratch.gatewayReady & (1U << (remoteRankIdx % HIERARCHICAL_RANKS_PER_HOST)))) {
             batch.deferred[batch.deferredSources++] = {remoteRankIdx, segmentMatchOrdinalBegin,

@@ -268,8 +268,8 @@ bool Plan::bf16_decode_active(uint32_t bs) const
 
 Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
            int64_t max_tokens, int64_t shared_experts, int64_t ranks_per_node,
-           uint64_t symmetric_address, int64_t symmetric_bytes, int64_t private_offset, uint32_t domain, Plan* base)
-    : tiling_storage_(std::make_unique<Ep32TilingData>())
+           uint64_t symmetric_address, int64_t symmetric_bytes, int64_t private_offset, uint32_t domain, Plan* base, bool balanced_packtail)
+    : tiling_storage_(std::make_unique<Ep32TilingData>()), balanced_packtail_(balanced_packtail)
 {
     auto& tiling_ = *tiling_storage_;
     TORCH_CHECK(c10_npu::getCurrentNPUStream().device_index() == example.get_device(),
@@ -302,6 +302,16 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     int64_t controls, payload;
     MegaMoeImpl::LayoutArena(world, experts, max_tokens, topk, example.size(1), ranks_per_node, domain,
                              private_offset, symmetric_bytes, tiling_.arena, controls, payload);
+    TORCH_CHECK(!base || !base->balanced_packtail_, "Balanced PackTail requires a dedicated root");
+    if (balanced_packtail_) {
+        TORCH_CHECK(!base && !domain && !private_offset && max_tokens == 512 && experts == 20 && topk == 8 &&
+                    example.size(1) == 4096 && intermediate == 1536 && !shared_experts &&
+                    example.scalar_type() == torch::kInt8 && platform_.block_dim == 28 && platform_.ub >= 248U * 1024U,
+                    "Balanced PackTail requires an E640 S0 INT8 root with 28 AIC and 248 KiB UB");
+        // LayoutArena right-aligns its payload. Account for the inbox on the left
+        // without shifting any offsets or changing the public tiling ABI.
+        payload += kPackTailInboxBytes;
+    }
     TORCH_CHECK(domain < 64 && private_offset >= 0 && private_offset % 512 == 0 &&
                 private_offset + controls <= symmetric_bytes - payload, "Invalid EP32 view allocation");
     static_assert(sizeof(Ep32TilingData) == 368, "MegaMoE tiling ABI changed");
@@ -483,7 +493,7 @@ void Plan::launch(megamoe::MteLaunchArgs& args, const torch::Tensor& x, const c1
                              bs <= MegaMoeImpl::W4A8_SMALL_BATCH_MAX_TOKENS, int64_ids, tiled, cumulative,
                              {experts, topk, static_cast<uint32_t>(h), hidden / 2U, tiling_.sharedExpertNum,
                               !liquid && args.x_scales != nullptr, plan, liquid, static_cast<uint32_t>(bs),
-                              packTail, liquid && args.x_scales != nullptr});
+                              packTail, liquid && args.x_scales != nullptr, balanced_packtail_});
     c10_npu::NPUCachingAllocator::recordStream(workspace_.storage().data_ptr(), stream);
     c10_npu::NPUCachingAllocator::recordStream(context.storage().data_ptr(), stream);
 }

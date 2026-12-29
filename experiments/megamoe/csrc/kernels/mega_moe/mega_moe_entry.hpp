@@ -6,6 +6,13 @@
 // read the same packed parameter block through MegaMoeArgs so both launches
 // share one ABI, exactly like the LL dispatch entry.
 #pragma once
+#ifdef DEEPEP_EP32_BALANCED_PACKTAIL
+#define EP32_LOCAL_HEAD 0U
+#define EP32_REMOTE_HEAD 4U
+#if !defined(DEEPEP_EP32_TOKEN_INT8) || !defined(DEEPEP_EP32_INT64_IDS) || !defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
+#error "Balanced PackTail requires EP32 HNS 1825, per-token INT8 and INT64 routes"
+#endif
+#endif
 #ifdef DEEPEP_EP32_PACKTAIL
 #define DEEPEP_EP32_PACK_GROUP 1
 #if defined(DEEPEP_EP32_TOKEN_INT8) && defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)

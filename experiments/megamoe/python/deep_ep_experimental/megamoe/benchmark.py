@@ -353,9 +353,12 @@ def run(args, config, group):
         raise ValueError("MTE shared width must match routed width")
     if getattr(args, "dual_reference", False) and args.mode != "accuracy":
         raise ValueError("--dual-reference requires --mode accuracy")
+    # The PackTail validation above guarantees the ref-balanced route contract.
+    balanced_packtail = packtail and args.input == "int8"
     buffer = SymmBuffer(
         group,
-        num_max_tokens_per_rank=max(config["bs_values"]),
+        num_max_tokens_per_rank=512 if balanced_packtail else max(config["bs_values"]),
+        balanced_packtail=balanced_packtail,
         mma_type="int8xint4" if liquid else "fp8xfp4",
         ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
         **{k: v for k, v in model.items() if k not in ("shared_intermediate_hidden", "shared_output_rounding", "activation_clamp")},

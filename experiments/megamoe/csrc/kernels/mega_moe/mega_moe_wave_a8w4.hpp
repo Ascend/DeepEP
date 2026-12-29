@@ -419,6 +419,10 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunGmm1
     uint32_t tokenStartIndexInExpert, uint32_t sliceTokenCount, uint32_t gmm1TilesPerMGroup)
 {
     uint32_t problemTileCount = GetMGroupCountForRows(sliceTokenCount, GMM1_TILE_M) * gmm1TilesPerMGroup;
+#ifdef DEEPEP_EP32_BALANCED_PACKTAIL
+    const auto& actJob = gmmExecutionConfig_.blockJob;
+    const uint32_t actTile = (actJob.jobIndex + actJob.totalJobs - startBlockIdx) % actJob.totalJobs;
+#endif
     if (HandleWaveProblemWithoutWork(problemTileCount, gmmExecutionConfig_.blockJob, startBlockIdx)) {
         return;
     }
@@ -446,6 +450,35 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunGmm1
     if constexpr (g_coreType == AIV) {
         if (GetSubBlockIdx() == 0U) {
             timer_.EndSpan(AscendTimer::AIV_GMM1_PROLOGUE);
+#ifdef DEEPEP_EP32_BALANCED_PACKTAIL
+            // EP32 S0: each of 12 gate/up tiles has exactly one AIC/AIV0 owner.
+            if (actTile < problemTileCount) {
+                if (problemTileCount != 12U || actJob.totalJobs != 28U || sliceTokenCount > 256U ||
+                    gmmAddrInfo.routedConsumed || !gmmAddrInfo.gmmToEpilogueFlag) trap();
+                // Producer::drain issued every weight store. Retire the four local
+                // banks before the epilogue uses the same UB and event ID 0.
+                // Keep the intercore B slots (8..9) and their cursor untouched.
+                for (uint32_t bank=0; bank<4U; ++bank) {
+                    Liquid::Packed::take<PIPE_V,PIPE_MTE2>(bank);
+                    Liquid::Packed::take<PIPE_MTE3,PIPE_V>(bank);
+                }
+                {
+                    DEEPEP_MEGAMOE_TIMER_WAIT_SCOPE actWait(gmmAddrInfo.timer, AscendTimer::AIV_SWIGLU_WAIT);
+                    WaitUntilGmFlagAtLeast(gmmAddrInfo.gmmToEpilogueFlag, ++gmm1TileReadySequence);
+                }
+                PipeBarrier<PIPE_ALL>();
+                RunReadyGmm1ActivationTileA8W4<QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType,
+                    QuantScaleOutType, GMM1_TILE_M, TopkWeightsPrefetch, FuseGateUp>(
+                    epilogueOp_, sliceProblemShape, gmmAddrInfo, actJob, actTile,
+                    static_cast<uint32_t>(state.globalTokenStartIndex)+tokenStartIndexInExpert,
+                    AscendTimer::AIV_SWIGLU, params_.tilingData->bf16Decode, false);
+                PipeBarrier<PIPE_ALL>();
+                for (uint32_t bank=0; bank<4U; ++bank) {
+                    Liquid::Packed::give<PIPE_V,PIPE_MTE2>(bank);
+                    Liquid::Packed::give<PIPE_MTE3,PIPE_V>(bank);
+                }
+            }
+#endif
         }
     }
     timer_.ClearSlice();
@@ -890,7 +923,11 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     bool readersDone = dispatch.expertIdx >= dispatchEnd;
     if (early && readersDone) PublishCoreClosure(params_, countWorkspace_.blockIdx, false);
 #endif
+#ifdef DEEPEP_EP32_BALANCED_PACKTAIL
+    bool hasActivation = false;  // S0 PACKTAIL: activation now belongs to AIV0.
+#else
     bool hasActivation = NextAivSlice(activation, true);
+#endif
     bool hasCombine = NextAivSlice(combine, false);
     SharedActivationCursor shared{};
 #ifdef DEEPEP_MEGAMOE_ROCE
@@ -1246,7 +1283,12 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     // 两阶段各自跨专家、跨 Wave 轮转。GMM1 从物理核 0 正向分配，
     // GMM2 的逻辑核号反转，从物理核 blockNum-1 反向分配。
     uint32_t gmm1StartBlockIdx = 0U;
+#ifdef DEEPEP_EP32_BALANCED_PACKTAIL
+    // Reduce the overlap of adjacent experts' activation and weight owners from 12 to 8.
+    uint32_t gmm2StartBlockIdx = 8U;
+#else
     uint32_t gmm2StartBlockIdx = 0U;
+#endif
 
     const uint32_t gmm1TilesPerMGroup =
         Ops::Base::CeilDiv(commonConfig_.gmm1OutputDim / ACTIVATION_N_HALF, static_cast<uint32_t>(GMM1_TASK_N));

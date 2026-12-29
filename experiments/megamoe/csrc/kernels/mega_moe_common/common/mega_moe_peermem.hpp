@@ -75,7 +75,7 @@ constexpr uint32_t BF16_DECODE_MAX_TOKENS = 144U;
 constexpr uint32_t BF16_DECODE_AICS = 28U;
 constexpr uint32_t DISPATCH_PROBE_ROWS = 8U;  // One delivery bitmap byte per window.
 constexpr uint32_t HIERARCHICAL_FLAG_BYTES = 512U;
-#ifdef DEEPEP_EP32_DIRECT96
+#if defined(DEEPEP_EP32_DIRECT96) || defined(DEEPEP_EP32_BALANCED_PACKTAIL)
 constexpr uint32_t GATEWAY_LANE_OFFSET = 32U;
 static_assert(GATEWAY_LANE_OFFSET + HIERARCHICAL_DISPATCH_QPS * sizeof(uint32_t) <= HIERARCHICAL_FLAG_BYTES);
 #endif
@@ -874,6 +874,44 @@ struct PeermemInfo {
 };
 
 #if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
+#ifdef DEEPEP_EP32_BALANCED_PACKTAIL
+// One [source][token] inbox per rank directly before arena.route. The host
+// accounts for this region in both the root allocation and the view budget.
+constexpr uint32_t HEAD_PACKETS = 9U;
+constexpr uint32_t HEAD_ROW = HEAD_PACKETS * RAIL_PACKET_BYTES;
+constexpr uint32_t HEAD_CAP = 512U;
+constexpr uint32_t HEAD_BYTES = 32U * HEAD_CAP * HEAD_ROW;
+static_assert(HEAD_BYTES == 72U * 1024U * 1024U);
+__aicore__ inline uint64_t HeadOffset(const PeermemInfo& m, uint32_t source)
+{
+    return static_cast<uint64_t>(m.maskRecvPtr - m.rankSyncInWorldPtr) - HEAD_BYTES +
+           static_cast<uint64_t>(source) * HEAD_CAP * HEAD_ROW;
+}
+__aicore__ inline GM_ADDR HeadBase(const PeermemInfo& m, uint32_t source)
+{
+    return m.rankSyncInWorldPtr + HeadOffset(m, source);
+}
+// Same peer may own more than one selected expert. Publish the row once.
+__aicore__ inline uint32_t HeadPeer(uint32_t id, uint32_t first, uint32_t cutoff)
+{
+    const uint32_t peer = id / 20U;
+    return peer - first < 16U && id % 20U < cutoff ? (1U << (peer & 15U)) : 0U;
+}
+__aicore__ inline void FanOutHead(const PeermemInfo& m, uint32_t source, uint32_t here, uint32_t token,
+                                  AscendC::LocalTensor<uint8_t> row, uint32_t peers, GM_ADDR* windows)
+{
+    peers &= ~(1U << (here & 15U));
+    const uint64_t start = HeadOffset(m, source) + token * HEAD_ROW;
+    while (peers) {
+        const uint32_t dst = (here & 16U) + __builtin_ctz(peers);
+        peers &= peers - 1U;
+        AscendC::GlobalTensor<uint8_t> target;
+        target.SetGlobalBuffer(windows[dst] + start);
+        AscendC::DataCopy(target, row, HEAD_ROW);
+    }
+}
+
+#endif
 __aicore__ inline __gm__ int32_t* HierarchicalSignalAddress(const PeermemInfo& info, HierarchicalSignal signal)
 {
     return reinterpret_cast<__gm__ int32_t*>(info.hierarchicalControlPtr + HierarchicalSignalOffset(signal));

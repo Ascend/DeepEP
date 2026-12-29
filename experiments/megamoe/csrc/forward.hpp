@@ -24,7 +24,7 @@ public:
     Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world, int64_t max_tokens,
          bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts, uint64_t symmetric_address,
          int64_t symmetric_bytes, const std::string& backend = "mte", int64_t topk_weights_type = 0,
-         int64_t private_offset = 0, uint32_t domain = 0, Plan* base_plan = nullptr);
+         int64_t private_offset = 0, uint32_t domain = 0, Plan* base_plan = nullptr, bool balanced_packtail = false);
     ~Plan();
 
     std::tuple<torch::Tensor, torch::Tensor> forward(

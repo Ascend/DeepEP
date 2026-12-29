@@ -147,6 +147,9 @@ protected:
 #endif
     HostClosureCursor hostClosure_{};
     uint32_t confirmedPayloadLanes_ = 0U;
+#ifdef DEEPEP_EP32_BALANCED_PACKTAIL
+    bool laneNoticeSent_ = false;
+#endif
 #if defined(DEEPEP_EP32_NATIVE) && defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
     bool ackPosted_ = false;
 #ifdef DEEPEP_EP32_DIRECT96
@@ -242,6 +245,9 @@ protected:
 #endif
 #endif
         bool* partial = nullptr;
+#ifdef DEEPEP_EP32_BALANCED_PACKTAIL
+        partial = &laneNoticeSent_;
+#endif
 #ifdef DEEPEP_EP32_DIRECT96
         if (tokenDispatchScratch_.laneHints) partial = &partialSent_;
 #endif
@@ -1636,6 +1642,14 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
             } else
                 ForwardPriority(commonConfig_, params_, g_winRankAddr_, blockIdx_);
         }
+    }
+#endif
+#ifdef DEEPEP_EP32_BALANCED_PACKTAIL
+    // All peer SQ owners have already posted before this rank-local barrier.
+    // Forward on AIV1 before its first Dispatch. Never take over a sender's CQ.
+    if constexpr (g_coreType == AIV) {
+        if (GetSubBlockIdx() == 1U)
+            ForwardHead(commonConfig_, params_, blockIdx_, sendMaskConfig_);
     }
 #endif
     if (UseHierarchicalRoce(params_.tilingData)) {

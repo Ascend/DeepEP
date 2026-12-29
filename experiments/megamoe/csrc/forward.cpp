@@ -584,7 +584,7 @@ struct UrmaWorkspace {
 Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
            uint64_t symmetric_address, int64_t symmetric_bytes, const std::string& backend, int64_t topk_weights_type,
-           int64_t private_offset, uint32_t domain, Plan* base_plan)
+           int64_t private_offset, uint32_t domain, Plan* base_plan, bool balanced_packtail)
     : backend_(backend == "urma" ? Backend::Urma : Backend::Mte),
       topk_weights_type_(topk_weights_type),
       ffts_(ffts),
@@ -617,12 +617,13 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
         TORCH_CHECK(shared_experts >= 0 && shared_experts <= 8 && (is_a8w4 || shared_experts == 0),
                     "Plan shared experts require W4A8, with count in [0,8]");
     }
+    TORCH_CHECK(!balanced_packtail || backend == "ep32", "Balanced PackTail requires EP32");
     if (backend == "ep32") {
         TORCH_CHECK(world == 32 && ranks_per_node == 16 && max_tokens <= 512 && is_a8w4 && topk_weights_type == 0,
                     "Invalid hierarchical EP32 plan");
         ep32_ = std::make_unique<megamoe_ep32::Plan>(example, intermediate, topk, experts, world, max_tokens,
             shared_experts, ranks_per_node, symmetric_address, symmetric_bytes, private_offset, domain,
-            base_plan ? base_plan->ep32_.get() : nullptr);
+            base_plan ? base_plan->ep32_.get() : nullptr, balanced_packtail);
         return;
     }
     const auto required = buffer_size(world, experts, max_tokens, topk, example.size(1), backend, topk_weights_type);

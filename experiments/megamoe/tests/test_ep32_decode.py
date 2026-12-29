@@ -223,6 +223,30 @@ int main() {
     Ep32Geometry token{20,8,4096,1536,0,false,{},true,512,true,true};
     assert(launch_ep32_jit(28,248*1024,nullptr,{data},false,true,false,false,token)=="mega_moe_ep32_i8_token");
     assert(has("EP32_TOKEN_INT8") && has("EP32_PACKTAIL") && !has("EP32_NATIVE"));
+    assert(!has("DEEPEP_EP32_BALANCED_PACKTAIL"));
+    token.balancedPackTail = true;
+    std::string single_schedule;
+    for (unsigned b : {448U,512U}) {
+        token.batch = b;
+        for (bool stats : {false,true}) {
+            launch_ep32_jit(28,248*1024,nullptr,{data},false,true,false,stats,token);
+            assert(has("DEEPEP_EP32_BALANCED_PACKTAIL") && has("EP32_TOKEN_INT8"));
+            assert(has("EP32_ACCUMULATE")==stats);
+            if (!stats) {
+                if (single_schedule.empty()) single_schedule=code;
+                assert(single_schedule==code);
+            }
+        }
+    }
+    for (unsigned b : {447U,448U}) {
+        token.batch=b;
+        bool rejected=false;
+        try {
+            launch_ep32_jit(28,248*1024,nullptr,{data},false,b!=448,false,false,token);
+        } catch (const std::invalid_argument&) { rejected=true; }
+        assert(rejected);
+    }
+    token.balancedPackTail=false;
     token.tokenInt8=false;
     assert(launch_ep32_jit(28,248*1024,nullptr,{data},false,true,false,false,token)=="mega_moe_ep32_packtail");
     assert(!has("EP32_TOKEN_INT8"));

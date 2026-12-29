@@ -1015,6 +1015,39 @@ def test_liquid_rejects_incompatible_buffer_before_allocating(backend, monkeypat
     assert not backend.events
 
 
+def test_balanced_packtail_inbox(backend, monkeypatch):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "ep32")
+    ext, core = backend.ext, api.require_native("MegaMoE")
+    for field in ("combine_reduce_version", "combine_qps", "dispatch_qps", "dispatch_workers"):
+        setattr(ext, field, 1)
+        setattr(core, "megamoe_" + field, 1)
+    monkeypatch.setattr(api, "require_native", lambda _: core)
+    monkeypatch.setattr(api.SymmBuffer, "_sync_ep32", lambda *a, **kw: None)
+    ext.ep32_protocol = 1
+    ext._ep32_fixed_batch = lambda *args: 0
+    ext._ep32_native_bytes = lambda *args: 0
+    ext._ep32_layout = lambda *args: (2 << 20, 128, 1024)
+    ext.packtail_inbox_bytes = 72 << 20
+    ext.Plan = lambda *args, **kw: SimpleNamespace(native_enabled=False, options=kw)
+    group = backend.group_type(32)
+    def create(**kw):
+        return api.SymmBuffer(group, 640, 512, 8, 4096, 1536, mma_type="int8xint4", **kw)
+
+    normal = create()
+    assert normal.num_bytes == 2 << 20
+    assert "balanced_packtail" not in normal._plan.options
+    normal.destroy()
+    b = create(balanced_packtail=True)
+    assert b.num_bytes == 74 << 20
+    assert b._arena[0] == (0, 128, (72 << 20) + 1024)
+    assert b._plan.options["balanced_packtail"]
+    with pytest.raises(ValueError, match="dedicated"):
+        create(base=b)
+    b.destroy()
+    with pytest.raises(ValueError, match="dedicated"):
+        create(balanced_packtail=True, num_shared_experts=1)
+
+
 def test_packtail_buffered_input(backend, monkeypatch):
     from deep_ep_experimental.megamoe.liquid_quant import LiquidProjections, int8_int4_mega_moe
     b = api.SymmBuffer.__new__(api.SymmBuffer)
