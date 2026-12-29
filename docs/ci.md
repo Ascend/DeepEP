@@ -97,9 +97,9 @@ EP2 直接使用逻辑号 `2,3`。
 - `requirements-build.txt` 和 `requirements-dev.txt` 中固定版本依赖；
 - 可访问 `.gitmodules` 中的 SHMEM、CATLASS 源码仓和 SHMEM 构建所需的依赖源；CANN 安装需包含 MegaMoE 用到的 Tensor API 头文件。
 
-作业使用预装的 CANN 和 Python 环境。取得机器锁后，从可信 CI 检出的源码初始化 SHMEM 子模块，
+作业使用预装的 CANN 和 Python 环境。取得机器锁后，从运行设备用例的检出目录初始化 SHMEM 子模块，
 调用 `scripts/build_shmem.py --rebuild` 构建锁定提交并生成 `deepep-sdk.json`。
-作业将校验通过的 SDK 放到 `SHMEM_ROOT`。默认作业从可信 checkout 初始化固定版本的 CATLASS 头文件，
+作业将校验通过的 SDK 放到 `SHMEM_ROOT`。默认作业初始化固定版本的 CATLASS 头文件，
 并用启用 MegaMoE 的同一个 wheel 跑两种 Direct 后端和 MegaMoE。Mesh+Clos HT 使用基础 wheel。设备 timer 和 EpGmmFused 均关闭。
 离线环境可配置完整 wheelhouse，包含构建、测试依赖及传递依赖。
 
@@ -107,7 +107,7 @@ EP2 直接使用逻辑号 `2,3`。
 `deepep-sdk.json` 的安装目录放到 `$HOME/deepep-ci/shmem-sdks/<SHMEM 完整提交号>`。
 仅当 PR 与默认分支的 SHMEM 子模块提交不同时，CI 才使用该目录，不覆盖默认 SDK。
 CI 核对子模块提交、锁文件、SDK 清单和 wheel 构建记录，并在加载前检查头文件和库的哈希。
-缺少对应 SDK 时环境检查失败。工作流入口、运行器和门禁结果校验使用默认分支的版本。默认 `/run-npu-ci` 的 Direct 用例从构建 wheel 的同一个 PR 提交读取 `ci/run_direct.py`，由 `.github/workflows/npu-ci.yml` 中的 `DEEPEP_CI_DIRECT_TEST_SOURCE` 指定。工作流配置变更须先合入默认分支。
+缺少对应 SDK 时环境检查失败。PR 的 NPU 设备任务按 `.github/workflows/npu-ci.yml` 检出 `source/`，从同一个 PR 提交运行设备脚本、构建 wheel 和执行用例。工作流定义和门禁结果校验使用默认分支的版本。工作流配置变更须先合入默认分支。
 
 由 runner 维护者在服务账号下执行 `install -d -m 0700 "$HOME/deepep-ci"`，
 然后编辑 `~/deepep-ci/runner.env`。例如账号为 `zzh` 时，配置文件为 `/home/zzh/deepep-ci/runner.env`。

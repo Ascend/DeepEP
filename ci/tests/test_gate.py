@@ -197,8 +197,8 @@ int aclrtGetDeviceInfo(int device, aclDeviceInfo attr, int64_t* value) {
             config.parent.mkdir()
             config.write_text("DEEPEP_CI_DEVICES=6,7\n")
             (root / "source").mkdir()
-            launcher = root / "trusted-ci/ci/run_a5.sh"
-            launcher.parent.mkdir(parents=True)
+            launcher = root / "source/ci/run_a5.sh"
+            launcher.parent.mkdir()
             launcher.write_text(
                 'source "$HOME/deepep-ci/runner.env"\necho "$DEEPEP_CI_ASSIGNED_DEVICES $DEEPEP_CI_DEVICES"\n'
                 'mkdir -p "$2/default/mesh_pcie-dispatch-t32"\n'
@@ -208,9 +208,10 @@ int aclrtGetDeviceInfo(int device, aclDeviceInfo attr, int64_t* value) {
                 [
                     "bash",
                     "-c",
-                    'mktemp() { mkdir "$HOME/work" && echo "$HOME/work"; }; source "$1"',
+                    'mktemp() { mkdir "$HOME/work" && echo "$HOME/work"; }; source "$1" "$2"',
                     "test",
                     ROOT / "ci/run_a5_container.sh",
+                    "source",
                 ],
                 cwd=root,
                 env=dict(
@@ -250,7 +251,7 @@ int aclrtGetDeviceInfo(int device, aclDeviceInfo attr, int64_t* value) {
                         "bash",
                         "-c",
                         'mktemp() { mkdir -p -m 700 "$HOME/tmp/deepep.test" && '
-                        'echo "$HOME/tmp/deepep.test"; }; source "$1"',
+                        'echo "$HOME/tmp/deepep.test"; }; script=$1; shift; source "$script"',
                         "test",
                         ROOT / "ci/run_a5_container.sh",
                     ],
@@ -480,7 +481,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
             with self.subTest(matrix=matrix), self.assertRaises(ValueError):
                 runner[matrix](3)
 
-    def run_default_failure(self, case, error, expected_error, message, *, use_pr_script=False):
+    def run_default_failure(self, case, error, expected_error, message):
         main = runner["main"]
         env = dict(
             CI_MODE="default",
@@ -494,14 +495,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         with tempfile.TemporaryDirectory() as location:
             root = Path(location)
             output = root / "out"
-            source = root / "src"
-            args = ["run_a5.py", "--source", str(source), "--output", str(output)]
-            expected_script = ROOT / "ci/run_direct.py"
-            if use_pr_script:
-                env["DEEPEP_CI_DIRECT_TEST_SOURCE"] = "pr"
-                expected_script = source / "ci/run_direct.py"
-                expected_script.parent.mkdir(parents=True)
-                expected_script.write_text("# PR device test script\n")
+            args = ["run_a5.py", "--source", str(root / "src"), "--output", str(output)]
 
             def run(command, *, log, **kwargs):
                 if log.name == "package.log":
@@ -516,7 +510,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
                     }
                     (package / "validation.json").write_text(json.dumps(data))
                 if "--machine-type" in command:
-                    self.assertEqual(command[command.index("--machine-type") - 1], expected_script)
+                    self.assertEqual(command[command.index("--machine-type") - 1], ROOT / "ci/run_direct.py")
                 if log.name.startswith("global_clos-"):
                     tokens = command[command.index("--tokens") + 1]
                     hidden = command[command.index("--hidden") + 1]
@@ -553,11 +547,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
     def test_direct_failure_keeps_later_results_but_fails_the_job(self):
         case = "mesh_pcie-dispatch-t32"
         stages = self.run_default_failure(
-            case,
-            subprocess.CalledProcessError(1, "torchrun"),
-            RuntimeError,
-            f"Failed NPU cases: {case}$",
-            use_pr_script=True,
+            case, subprocess.CalledProcessError(1, "torchrun"), RuntimeError, f"Failed NPU cases: {case}$"
         )
         self.assertEqual(stages[case], "failure")
         self.assertEqual(stages["global_clos-combine-t16384-h7168"], "success")
@@ -843,20 +833,16 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
             f"${{{{ fromJSON(inputs.ci_mode == 'auto' && '{auto_labels}' || '{default_labels}') }}}}",
         )
         self.assertEqual(a5["container"], f"${{{{ inputs.ci_mode != 'auto' && '{MESH_PCIE_IMAGE}' || '' }}}}")
-        trusted, source, build, upload = a5["steps"]
-        self.assertEqual(trusted["with"]["path"], "trusted-ci")
+        source, build, upload = a5["steps"]
         self.assertEqual(source["with"]["path"], "source")
         self.assertEqual(source["with"]["repository"], "${{ needs.prepare.outputs.head_repo }}")
         self.assertEqual(source["with"]["ref"], "${{ needs.prepare.outputs.head_sha }}")
         self.assertEqual(source["with"]["fetch-depth"], "0")
         self.assertEqual(build["shell"], "bash")
         self.assertEqual(build["env"]["CI_MODE"], "${{ inputs.ci_mode }}")
-        self.assertEqual(
-            build["env"]["DEEPEP_CI_DIRECT_TEST_SOURCE"], "${{ inputs.ci_mode == 'default' && 'pr' || 'trusted' }}"
-        )
         self.assertIn('if [[ "$CI_MODE" == auto ]]', build["run"])
-        self.assertIn("exec bash trusted-ci/ci/run_a5.sh", build["run"])
-        self.assertIn("bash trusted-ci/ci/run_a5_container.sh", build["run"])
+        self.assertIn("exec bash source/ci/run_a5.sh", build["run"])
+        self.assertIn("bash source/ci/run_a5_container.sh source", build["run"])
         attempt = "deepep-${{ github.run_id }}-${{ github.run_attempt }}"
         self.assertEqual(upload["if"], "always()")
         self.assertEqual(upload["env"]["REPORTS"], "${{ inputs.ci_mode == 'auto' && runner.temp || '.' }}/" + attempt)
