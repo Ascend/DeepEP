@@ -16,13 +16,13 @@ _NATIVE_LOCK = Lock()
 
 def _load_package_shmem_libs() -> ModuleType:
     # Both native modules resolve the same SDK SONAME. Never ship a second SDK.
-    from deep_ep._native import require_native
+    from ascend_deepep._native import require_native
 
     return require_native("Direct backend SHMEM dependency")
 
 
 def load_native_module() -> ModuleType:
-    """Load and return ``deep_ep._clos_C`` on first native API use."""
+    """Load and return ``ascend_deepep._clos_C`` on first native API use."""
 
     global _NATIVE_MODULE
     if _NATIVE_MODULE is not None:
@@ -38,9 +38,11 @@ def load_native_module() -> ModuleType:
         try:
             importlib.import_module("torch_npu")
         except ImportError as exc:
-            raise ImportError("torch_npu must be installed and loadable before using deep_ep native APIs") from exc
+            raise ImportError(
+                "torch_npu must be installed and loadable before using ascend_deepep native APIs"
+            ) from exc
 
-        module = importlib.import_module("deep_ep._clos_C")
+        module = importlib.import_module("ascend_deepep._clos_C")
         if dispatch_jit_enabled(module) != dispatch_jit_enabled(core):
             raise ImportError("Direct and core extensions were built with different Dispatch JIT modes")
         if getattr(module, "shmem_dynamic_meta", False) != getattr(core, "shmem_dynamic_meta", False):

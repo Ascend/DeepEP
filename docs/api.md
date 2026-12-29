@@ -5,7 +5,7 @@ Modified by Joyce_An 2026
 
 # API 与运行时
 
-`deep_ep.ElasticBuffer` 提供 V2 dispatch/combine。高吞吐（HT）和低时延（LL）使用相同方法，输入、权重、布局及路径选择见 [Elastic 接口](elastic.md)。本页说明核心 `deep_ep` 的公共对象、初始化、资源生命周期和兼容范围。MegaMoE 的 `SymmBuffer/StoreGroup` 和 EpGmmFused 的 UDMA 域使用独立接口，分别见 [MegaMoE](../experiments/megamoe/README.md)与 [EpGmmFused](../experiments/ep_gmm_fused/README.md)。
+`ascend_deepep.ElasticBuffer` 提供 V2 dispatch/combine。高吞吐（HT）和低时延（LL）使用相同方法，输入、权重、布局及路径选择见 [Elastic 接口](elastic.md)。本页说明核心 `ascend_deepep` 的公共对象、初始化、资源生命周期和兼容范围。MegaMoE 的 `SymmBuffer/StoreGroup` 和 EpGmmFused 的 UDMA 域使用独立接口，分别见 [MegaMoE](../experiments/megamoe/README.md)与 [EpGmmFused](../experiments/ep_gmm_fused/README.md)。
 
 下文初始化方式与算子参数限制描述 Mesh+Clos 路径；公共对象表注明后端差异。新增 Clos V1/V2、自动选择和使用方式见
 [机型后端说明](machine_backends.md)，不能把 Mesh+Clos 的限制套到 Clos 路径。
@@ -14,18 +14,18 @@ Modified by Joyce_An 2026
 
 | 对象 | 导入路径 | 用途 |
 | --- | --- | --- |
-| `ElasticBuffer`、`EPHandle` | `deep_ep`、`deep_ep.buffers`、`deep_ep.buffers.elastic` | V2 通信资源、dispatch/combine 及配对路由信息 |
-| `Buffer` | `deep_ep`、`deep_ep.buffers`、`deep_ep.buffers.legacy` | 按机型选择 V1 后端；Clos/CARD 支持高吞吐 dispatch/combine，Mesh+Clos 仅支持资源构造、通信流、事件与销毁 |
-| `Config` | `deep_ep` | Clos V1 的核数、分块配置与容量查询，默认 32 AIV；不表示 Mesh+Clos 已支持 V1 通信 |
-| `EventHandle`、`EventOverlap` | `deep_ep`、`deep_ep.utils`、`deep_ep.utils.event` | 记录 NPU 事件、建立流依赖和保留相关 Tensor |
-| `permute`、`unpermute`、`PermuteHandle` | `deep_ep` | 本地专家展开、聚合与可复用映射，不要求构造 Buffer 或初始化通信组 |
+| `ElasticBuffer`、`EPHandle` | `ascend_deepep`、`ascend_deepep.buffers`、`ascend_deepep.buffers.elastic` | V2 通信资源、dispatch/combine 及配对路由信息 |
+| `Buffer` | `ascend_deepep`、`ascend_deepep.buffers`、`ascend_deepep.buffers.legacy` | 按机型选择 V1 后端；Clos/CARD 支持高吞吐 dispatch/combine，Mesh+Clos 仅支持资源构造、通信流、事件与销毁 |
+| `Config` | `ascend_deepep` | Clos V1 的核数、分块配置与容量查询，默认 32 AIV；不表示 Mesh+Clos 已支持 V1 通信 |
+| `EventHandle`、`EventOverlap` | `ascend_deepep`、`ascend_deepep.utils`、`ascend_deepep.utils.event` | 记录 NPU 事件、建立流依赖和保留相关 Tensor |
+| `permute`、`unpermute`、`PermuteHandle` | `ascend_deepep` | 本地专家展开、聚合与可复用映射，不要求构造 Buffer 或初始化通信组 |
 
-同一对象的不同导入路径指向同一个类。普通 `import deep_ep` 不加载 Torch、torch_npu 或原生扩展；通信运行时调用按需加载当前安装目录的扩展并校验 SHMEM 库身份。普通导入成功不表示运行环境、算法或设备验证通过。
+同一对象的不同导入路径指向同一个类。普通 `import ascend_deepep` 不加载 Torch、torch_npu 或原生扩展；通信运行时调用按需加载当前安装目录的扩展并校验 SHMEM 库身份。普通导入成功不表示运行环境、算法或设备验证通过。
 
 ### 公共事件与后端兼容
 
-Mesh+Clos 和 CLOS 共用 `deep_ep.EventHandle`、`deep_ep.EventOverlap`。旧的
-`deep_ep.backends.direct.event` 路径仅转发相同的类，返回事件也可使用公共类型进行检查。
+Mesh+Clos 和 CLOS 共用 `ascend_deepep.EventHandle`、`ascend_deepep.EventOverlap`。旧的
+`ascend_deepep.backends.direct.event` 路径仅转发相同的类，返回事件也可使用公共类型进行检查。
 `EventHandle()` 记录当前流；`EventHandle(stream)` 记录指定的同设备 NPU 流。
 事件操作只加载 Torch/torch_npu，不要求加载某个通信后端的原生扩展。
 
@@ -48,7 +48,7 @@ Host/kernel 及其动态库依赖，可以独立于 SHMEM 和通信流调用。`
 ```python
 import torch
 import torch_npu
-from deep_ep import permute, unpermute
+from ascend_deepep import permute, unpermute
 
 torch.npu.set_device(0)
 x = torch.ones((3, 2816), device="npu", dtype=torch.bfloat16)
@@ -143,10 +143,10 @@ Global Clos / Mesh+PCIe 的 V2 `ElasticBuffer` 接受 `fused_layout_notify=False
 
 ```python
 MiB = 1024 * 1024
-cached_buffer = deep_ep.Buffer(
+cached_buffer = ascend_deepep.Buffer(
     ep_group, 64 * MiB, 0, machine_type="global_clos", explicitly_destroy=True,
 )
-buffer = deep_ep.Buffer(
+buffer = ascend_deepep.Buffer(
     ep_group, 128 * MiB, 0, machine_type="global_clos", explicitly_destroy=True,
 )
 # cached_buffer 及其未消费的 handle 仍可继续执行 cached dispatch / combine。

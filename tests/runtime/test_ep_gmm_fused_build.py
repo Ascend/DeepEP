@@ -44,7 +44,7 @@ def test_source_metadata_location_follows_component_flag(tmp_path, monkeypatch, 
         monkeypatch.setenv("DEEPEP_BUILD_EP_GMM_FUSED", ep_gmm_fused)
     for name in ("setup.py", "build_support.py", "VERSION"):
         shutil.copy2(ROOT / name, tmp_path / name)
-    packages = ["deep_ep"]
+    packages = ["ascend_deepep"]
     if ep_gmm_fused == "ON":
         packages += [
             "experiments/ep_gmm_fused/python/deep_ep_experimental",
@@ -133,7 +133,7 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
         monkeypatch.delenv("CMAKE_BUILD_PARALLEL_LEVEL", raising=False)
     else:
         monkeypatch.setenv("CMAKE_BUILD_PARALLEL_LEVEL", cmake_jobs)
-    ext = Extension("deep_ep._C", sources=[])
+    ext = Extension("ascend_deepep._C", sources=[])
     command = build.CMakeBuild(Distribution({"ext_modules": [ext]}))
     command.ensure_finalized()
     command.build_temp = str(tmp_path / "temp")
@@ -216,7 +216,7 @@ def test_editable_restriction_only_applies_to_component(build, monkeypatch, ep_g
     from setuptools import Distribution, Extension
 
     monkeypatch.setenv("DEEPEP_BUILD_EP_GMM_FUSED", "ON" if ep_gmm_fused else "OFF")
-    command = build.CMakeBuild(Distribution({"ext_modules": [Extension("deep_ep._C", sources=[])]}))
+    command = build.CMakeBuild(Distribution({"ext_modules": [Extension("ascend_deepep._C", sources=[])]}))
     command.ensure_finalized()
     if option:
         setattr(command, option, True)
@@ -269,7 +269,7 @@ def test_build_directories_preserve_core_defaults_and_explicit_paths(build, monk
 def packaging_source(tmp_path):
     for name in ("setup.py", "build_support.py", "VERSION", "pyproject.toml"):
         shutil.copy2(ROOT / name, tmp_path / name)
-    for directory in ("deep_ep", "ascend_deepep", "experiments/ep_gmm_fused/python"):
+    for directory in ("ascend_deepep", "experiments/ep_gmm_fused/python"):
         shutil.copytree(ROOT / directory, tmp_path / directory, ignore=shutil.ignore_patterns("__pycache__"))
     return tmp_path
 
@@ -294,7 +294,9 @@ def test_switching_component_and_lineinfo_produces_clean_wheels(packaging_source
         assert any(n.startswith(component) for n in names) is (enabled == "ON")
         assert not any(component in n and not n.startswith(component) for n in names)
         assert not any("ep-gmm-fused-shared" in n for n in names)
-        assert [n for n in names if n.startswith("ascend_deepep/")] == ["ascend_deepep/__init__.py"]
+        assert "ascend_deepep/__init__.py" in names
+        assert "ascend_deepep/buffers/elastic.py" in names
+        assert not any(n == "deep_ep.py" or n.startswith("deep_ep/") for n in names)
 
 
 @pytest.mark.parametrize("prefix", ["ep-gmm-fused-shared", "ep-gmm-fused-shared-lineinfo", ""])
@@ -313,23 +315,31 @@ def test_old_or_explicitly_reused_staging_cannot_leak_into_core_wheel(packaging_
 
 
 @pytest.mark.parametrize(
-    "filename", ["__init__.py", "buffer.py", "utils/__init__.py", "lib/libascend_deepep_kernels.so"]
+    "directory,filename",
+    [
+        ("ascend_deepep", "__init__.py"),
+        ("ascend_deepep", "buffer.py"),
+        ("ascend_deepep", "utils/__init__.py"),
+        ("ascend_deepep", "lib/libascend_deepep_kernels.so"),
+        ("deep_ep", "__init__.py"),
+    ],
 )
-def test_old_implementation_cannot_leak_from_reused_build_staging(packaging_source, filename):
+def test_old_implementation_cannot_leak_from_reused_build_staging(packaging_source, directory, filename):
     result = run_packaging(packaging_source, "OFF", "OFF", "build_py")
     assert result.returncode == 0, result.stderr
     staging = next((packaging_source / "build").glob("lib*"))
-    stale = staging / "ascend_deepep" / filename
+    stale = staging / directory / filename
     stale.parent.mkdir(parents=True, exist_ok=True)
     stale.write_text("# Obsolete compatibility package from a previous build.\n")
     result = run_packaging(packaging_source, "OFF", "OFF", "bdist_wheel", "--skip-build")
     assert result.returncode != 0
-    assert "Obsolete ascend_deepep package" in result.stderr
+    assert f"Obsolete {directory} package" in result.stderr
     assert stale.is_file()
     assert not list((packaging_source / "dist").glob("*.whl"))
 
 
-def test_compatibility_imports_from_packaged_files_outside_checkout(packaging_source):
+@pytest.mark.parametrize("first", ["ascend_deepep", "deep_ep"])
+def test_packaged_imports_coexist_with_an_independent_deep_ep_namespace(packaging_source, first):
     result = run_packaging(packaging_source, "OFF", "OFF", "build_py")
     assert result.returncode == 0, result.stderr
     result = run_packaging(packaging_source, "OFF", "OFF", "bdist_wheel", "--skip-build")
@@ -337,23 +347,29 @@ def test_compatibility_imports_from_packaged_files_outside_checkout(packaging_so
     installed = packaging_source / "isolated-package"
     with zipfile.ZipFile(next((packaging_source / "dist").glob("*.whl"))) as archive:
         archive.extractall(installed)
+    foreign = installed / "deep_ep"
+    foreign.mkdir()
+    (foreign / "__init__.py").write_text("class ElasticBuffer:\n    pass\n", encoding="utf-8")
     code = """
 import importlib
 import sys
 sys.path.insert(0, sys.argv[1])
-import ascend_deepep, deep_ep
+importlib.import_module(sys.argv[2])
+import ascend_deepep
+import deep_ep
 from ascend_deepep.buffer import Buffer
 from ascend_deepep.elastic import ElasticBuffer
 from ascend_deepep.config import Config
 from ascend_deepep.event import EventHandle
-assert Buffer is ascend_deepep.Buffer is deep_ep.Buffer
-assert ElasticBuffer is ascend_deepep.ElasticBuffer is deep_ep.ElasticBuffer
-assert Config is ascend_deepep.Config is deep_ep.Config
-assert EventHandle is deep_ep.EventHandle
+assert Buffer is ascend_deepep.Buffer
+assert ElasticBuffer is ascend_deepep.ElasticBuffer
+assert ElasticBuffer is not deep_ep.ElasticBuffer
+assert Config is ascend_deepep.Config
+assert EventHandle is ascend_deepep.EventHandle
 for name in ('token_layout', 'resources', 'dtypes', 'utils'):
     module = importlib.import_module('ascend_deepep.' + name)
     assert module is getattr(ascend_deepep, name)
-assert 'torch' not in sys.modules and 'deep_ep._C' not in sys.modules
+assert 'torch' not in sys.modules and 'ascend_deepep._C' not in sys.modules
 assert ascend_deepep.__file__.startswith(sys.argv[1])
 assert deep_ep.__file__.startswith(sys.argv[1])
 from types import ModuleType
@@ -366,10 +382,10 @@ from ascend_deepep.token_layout import PermuteHandle
 from ascend_deepep.resources import Handle, Slot, SlotState
 assert align_up(33, 32) == 64
 for name in ('topk_idx_t', 'PermuteHandle', 'Handle', 'Slot', 'SlotState'):
-    assert globals()[name] is getattr(deep_ep, name)
+    assert globals()[name] is getattr(ascend_deepep, name)
 """
     result = subprocess.run(
-        [sys.executable, "-I", "-c", code, str(installed)],
+        [sys.executable, "-I", "-c", code, str(installed), first],
         cwd=packaging_source,
         capture_output=True,
         text=True,
@@ -503,10 +519,10 @@ def test_disabled_component_check_leaves_other_experiments_alone(tmp_path, compo
     validator = load(ROOT / "scripts/validate_package.py")
     wheel = tmp_path / "test.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
-        archive.writestr("deep_ep/_C.fake.so", b"test")
-        archive.writestr("deep_ep/deepseek-deepep.LICENSE", b"test")
+        archive.writestr("ascend_deepep/_C.fake.so", b"test")
+        archive.writestr("ascend_deepep/deepseek-deepep.LICENSE", b"test")
         archive.writestr(
-            "deep_ep/_build_info.json",
+            "ascend_deepep/_build_info.json",
             json.dumps({"communication_operations": [], "shmem_runtime": shmem_wheel_payload(archive)}),
         )
         archive.writestr("deep_ep_experimental/__init__.py", "")

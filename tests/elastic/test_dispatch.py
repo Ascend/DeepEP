@@ -438,18 +438,18 @@ def check_handle(handle, golden, rank, routes, experts):
 def _import_installed_deep_ep():
     # Launching from the checkout or inheriting PYTHONPATH must not shadow the wheel.
     locations = list(dict.fromkeys(sysconfig.get_path(name) for name in ("purelib", "platlib")))
-    spec = PathFinder.find_spec("deep_ep", locations)
+    spec = PathFinder.find_spec("ascend_deepep", locations)
     if spec is None or spec.origin is None:
         raise RuntimeError(
-            f"deep_ep is not installed in {sys.executable}; "
+            f"ascend_deepep is not installed in {sys.executable}; "
             "run python -m pip install --no-build-isolation --no-deps . first"
         )
     expected = Path(spec.origin).resolve()
     sys.path.insert(0, str(Path(spec.origin).parent.parent))
-    package = importlib.import_module("deep_ep")
+    package = importlib.import_module("ascend_deepep")
     actual = Path(package.__file__).resolve()
     if actual != expected:
-        raise RuntimeError(f"deep_ep was already loaded from {actual}; expected installed package {expected}")
+        raise RuntimeError(f"ascend_deepep was already loaded from {actual}; expected installed package {expected}")
     return package
 
 
@@ -593,9 +593,9 @@ def _host_elastic_buffer(monkeypatch, *, jit_enabled=True):
     from threading import RLock
     from types import SimpleNamespace
     import pytest
-    from deep_ep import ElasticBuffer, _jit
-    from deep_ep.backends.mesh_clos import elastic
-    from deep_ep.utils import event
+    from ascend_deepep import ElasticBuffer, _jit
+    from ascend_deepep.backends.mesh_clos import elastic
+    from ascend_deepep.utils import event
 
     torch = pytest.importorskip("torch")
     calls = Counter()
@@ -717,7 +717,7 @@ def _host_elastic_buffer(monkeypatch, *, jit_enabled=True):
 
 def test_inference_dispatch_combine_and_cached_host_work(monkeypatch):
     import pytest
-    from deep_ep.backends.mesh_clos.elastic import _PERSISTENT
+    from ascend_deepep.backends.mesh_clos.elastic import _PERSISTENT
 
     torch = pytest.importorskip("torch")
     buffer, tensor, calls = _host_elastic_buffer(monkeypatch)
@@ -761,7 +761,7 @@ def test_aot_ht_checks_cross_host_routes_without_jit_preflight(monkeypatch):
     runtime.group, runtime.ht_route_check_pending = object(), True
     runtime.native.check_ht_routes = lambda: calls.update(["route"])
     monkeypatch.setenv("DEEPEP_DISPATCH_JIT", "ON")
-    monkeypatch.setitem(sys.modules, "deep_ep._jit", None)
+    monkeypatch.setitem(sys.modules, "ascend_deepep._jit", None)
     monkeypatch.setattr(dist, "get_backend", lambda _: "gloo")
 
     def gather(peers, local, group):
@@ -809,7 +809,7 @@ def test_warm_fresh_errors_stay_local_without_debug(monkeypatch):
 
 def test_dispatch_benchmark_flags_and_restore(monkeypatch):
     import pytest
-    from deep_ep.backends.mesh_clos import elastic
+    from ascend_deepep.backends.mesh_clos import elastic
 
     torch = pytest.importorskip("torch")
     buffer, tensor, _ = _host_elastic_buffer(monkeypatch)
@@ -933,7 +933,7 @@ def test_ep8_combine_weights_use_mte(monkeypatch):
 
 def test_ep8_combine_weights_require_native_support(monkeypatch):
     import pytest
-    from deep_ep.backends.mesh_clos import elastic
+    from ascend_deepep.backends.mesh_clos import elastic
 
     torch = pytest.importorskip("torch")
     buffer, tensor, calls = _host_elastic_buffer(monkeypatch)
@@ -1087,7 +1087,7 @@ int main()
 def test_collective_check_copies_one_summary(monkeypatch):
     from types import SimpleNamespace
     import pytest
-    from deep_ep.backends.mesh_clos.elastic import _collective_check
+    from ascend_deepep.backends.mesh_clos.elastic import _collective_check
 
     torch = pytest.importorskip("torch")
     import torch.distributed as dist
@@ -1127,7 +1127,7 @@ def _gloo_preflight_worker(rank, store_path):
     import pytest
     import torch
     import torch.distributed as dist
-    from deep_ep.backends.mesh_clos.elastic import _collective_check
+    from ascend_deepep.backends.mesh_clos.elastic import _collective_check
 
     dist.init_process_group("gloo", init_method=store_path, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     try:
@@ -1213,7 +1213,7 @@ def _gloo_preflight_worker(rank, store_path):
             with pytest.raises(ValueError, match=r"Dispatch preflight failed on ranks \[1\]"):
                 buffer.dispatch(x, topk_idx=indices, num_experts=2, do_cpu_sync=False if rank else None)
             assert calls["notify"] == 0
-            from deep_ep import _jit
+            from ascend_deepep import _jit
 
             runtime.debug_collectives = False
             # Simulate first use on a new Runtime with an existing process cache.
@@ -1457,7 +1457,7 @@ def test_dispatch_destination_initialization():
     import ast
     from types import SimpleNamespace
 
-    from deep_ep.backends.mesh_clos import elastic
+    from ascend_deepep.backends.mesh_clos import elastic
 
     path = Path(elastic.__file__)
     tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -1495,7 +1495,7 @@ def test_dispatch_destination_initialization():
 
 def test_dispatch_regions_and_encoding_bounds():
     import pytest
-    from deep_ep.buffers._elastic_layout import dispatch_layout, workspace_layout
+    from ascend_deepep.buffers._elastic_layout import dispatch_layout, workspace_layout
 
     for world in (2, 8, 16, 64, 128, 256):
         for fp8 in (False, True):
@@ -1686,8 +1686,8 @@ def profile_operator(args, rank, scenario, invoke, validate, build_info, log, *,
 def notify_profile_call(buffer, handle, experts):
     """Prepare the existing native Notify entry independently of payload dispatch."""
     import torch
-    from deep_ep._native import require_native
-    from deep_ep._runtime import runtime_of
+    from ascend_deepep._native import require_native
+    from ascend_deepep._runtime import runtime_of
 
     runtime = runtime_of(buffer)
     native = require_native("notify profiling")
@@ -1776,12 +1776,12 @@ def worker(local_rank, args):
     rank, world = _worker_identity(local_rank, args)
     log = _progress_logger("dispatch", rank)
     log(f"worker.begin route={args.route} seed={args.seed}; import installed package")
-    deep_ep = _import_installed_deep_ep()
+    ascend_deepep = _import_installed_deep_ep()
     import torch
     import torch_npu  # noqa: F401
-    from deep_ep.buffers._elastic_layout import dispatch_layout
+    from ascend_deepep.buffers._elastic_layout import dispatch_layout
 
-    info = json.loads(Path(deep_ep.__file__).with_name("_build_info.json").read_text())
+    info = json.loads(Path(ascend_deepep.__file__).with_name("_build_info.json").read_text())
     if "elastic-dispatch-expanded-v1" not in info.get("capabilities", []):
         raise RuntimeError("Installed wheel does not contain payload dispatch")
     if "elastic-notify-metadata-v7" not in info.get("capabilities", []):
@@ -1820,7 +1820,7 @@ def worker(local_rank, args):
         for fp8 in dtypes
     )
     log(f"buffer.init.begin bytes={capacity}")
-    buffer = deep_ep.ElasticBuffer(
+    buffer = ascend_deepep.ElasticBuffer(
         rank=rank,
         world_size=world,
         num_bytes=capacity,
@@ -2095,8 +2095,8 @@ def test_installed_import_ignores_checkout_and_pythonpath(tmp_path):
     installed = tmp_path / "site-packages"
     checkout = tmp_path / "checkout"
     for root, marker in ((installed, "installed"), (checkout, "source")):
-        (root / "deep_ep").mkdir(parents=True)
-        (root / "deep_ep/__init__.py").write_text(f"marker = {marker!r}\n", encoding="utf-8")
+        (root / "ascend_deepep").mkdir(parents=True)
+        (root / "ascend_deepep/__init__.py").write_text(f"marker = {marker!r}\n", encoding="utf-8")
     # A separate process keeps pytest's already-imported source package intact.
     script = """
 import runpy, sys, sysconfig
@@ -2104,8 +2104,8 @@ namespace = runpy.run_path(sys.argv[1])
 sysconfig.get_path = lambda name: sys.argv[2]
 mode = sys.argv[3]
 if mode == "cached":
-    import deep_ep
-    assert deep_ep.marker == "source"
+    import ascend_deepep
+    assert ascend_deepep.marker == "source"
 try:
     package = namespace["_import_installed_deep_ep"]()
 except RuntimeError as error:
@@ -2652,7 +2652,7 @@ def test_scale_worker_shards_and_native_inbox(tmp_path):
     import shutil
     import subprocess
     import pytest
-    from deep_ep.buffers._elastic_layout import dispatch_layout
+    from ascend_deepep.buffers._elastic_layout import dispatch_layout
 
     compiler = shutil.which("g++") or shutil.which("clang++")
     if not compiler:

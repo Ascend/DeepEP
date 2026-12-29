@@ -16,8 +16,8 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch_npu  # noqa: F401
 
-from deep_ep import EventHandle, EventOverlap
-from deep_ep.backends.direct import Buffer, Config, ElasticBuffer
+from ascend_deepep import EventHandle, EventOverlap
+from ascend_deepep.backends.direct import Buffer, Config, ElasticBuffer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import common as golden
@@ -28,8 +28,8 @@ def buffer_entrypoints(args, group):
         return Buffer, ElasticBuffer, {"transport": args.transport or "udma"}
     if args.transport is not None:
         raise ValueError("--public-auto selects the engine from topology; omit --transport")
-    from deep_ep import Buffer as PublicBuffer, ElasticBuffer as PublicElasticBuffer
-    from deep_ep._machine import select
+    from ascend_deepep import Buffer as PublicBuffer, ElasticBuffer as PublicElasticBuffer
+    from ascend_deepep._machine import select
 
     if args.public_clos:
         return PublicBuffer, PublicElasticBuffer, {"machine_type": "global_clos"}
@@ -49,7 +49,7 @@ def wait(result):
 
 
 def check_cached_weight_replay(buffer, handle, x, weights, ref, args):
-    from deep_ep.backends.direct._native import load_native_module
+    from ascend_deepep.backends.direct._native import load_native_module
 
     static_x = x.clone()
     static_weights = weights.clone()

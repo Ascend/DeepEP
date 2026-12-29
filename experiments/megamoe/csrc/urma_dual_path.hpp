@@ -193,7 +193,7 @@ struct DirectUrmaContext {
 
         try {
             pybind11::gil_scoped_acquire gil;
-            auto machine = pybind11::module_::import("deep_ep._machine");
+            auto machine = pybind11::module_::import("ascend_deepep._machine");
             const int32_t phys = machine.attr("physical_device")().cast<int32_t>();
             const uint32_t board = CachedBoardId(machine, phys);
             if (board != 3U && board != 7U) return false;

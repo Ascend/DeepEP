@@ -10,7 +10,7 @@ Ascend950 上的两个 BF16 通算融合算子：`alltoallv_gmm`（AllToAllV →
 
 本目录包含内核、Host、Python API 和设备验证工具。根构建按 `DEEPEP_BUILD_EP_GMM_FUSED`
 选择完整实验单元。Linux/CANN 原生构建、
-Ascend950 精度、性能和流水采集仍需实机验收。核心 `deep_ep` 的 V2 expanded dispatch/combine
+Ascend950 精度、性能和流水采集仍需实机验收。核心 `ascend_deepep` 的 V2 expanded dispatch/combine
 支持范围见 [Elastic 文档](../../docs/elastic.md)。
 
 ```text
@@ -76,14 +76,14 @@ SHMEM 沿用主线 [dependencies.lock.json](../../dependencies.lock.json) 固定
 
 仅开启本模块时，`DEEPEP_LINEINFO=ON` 默认选择 RelWithDebInfo 以支持指令 PC/源码映射；
 显式设置 `DEEPEP_BUILD_TYPE` 时以该设置为准。关闭本模块时忽略 `DEEPEP_LINEINFO`。
-`DEEPEP_BUILD_EP_GMM_FUSED=ON` 将 `deep_ep._C` 和 `deep_ep_experimental.ep_gmm_fused._C` 打入同一 wheel；
+`DEEPEP_BUILD_EP_GMM_FUSED=ON` 将 `ascend_deepep._C` 和 `deep_ep_experimental.ep_gmm_fused._C` 打入同一 wheel；
 默认 OFF 仅包含核心包，沿用主线构建目录。本模块及其 lineinfo 构建默认使用独立暂存目录，避免旧模块混入核心构建。
 显式指定的 `--build-lib`、`--build-platlib` 和 `--build-temp` 保持原值；切换构建模式时应为其选择不同目录。
 打包时会检查旧版嵌套暂存目录和显式复用目录中的实验产物；若提示 `Stale EP_GMM_FUSED staging`，
 将报错指出的暂存根目录移到构建树之外，再重新编译打包。检查不自动删除缓存。
 并发由 `CMAKE_BUILD_PARALLEL_LEVEL` 控制，范围 1–64，默认 4；仅开启本模块时兼容 `MAX_JOBS`。
 原生实验只支持 wheel 安装，不支持 editable/inplace；关闭本模块时不施加此限制。工具链变更后使用新 build 目录。
-加载时使用主线 `deep_ep._native` 核对实际 SHMEM 库身份。两个扩展可在同一进程加载，
+加载时使用主线 `ascend_deepep._native` 核对实际 SHMEM 库身份。两个扩展可在同一进程加载，
 但 MTE 和 UDMA 共享单进程 owner，必须先显式销毁前一个通信域，才能创建下一个。
 主线 MTE/MTE+UDMA 入口与 EP_GMM_FUSED UDMA 工厂共用 `Session`，分别保留各自的 bootstrap、QP 和工作区配置。
 

@@ -248,7 +248,7 @@ def git_identity():
         golden=file_identity(REPO / "tests/clos/common.py"),
         sources=[
             file_identity(p)
-            for folder in ("deep_ep", "csrc", "kernels", "include", "benchmarks")
+            for folder in ("ascend_deepep", "csrc", "kernels", "include", "benchmarks")
             for p in sorted((REPO / folder).rglob("*"))
             if p.is_file() and p.suffix in (".py", ".cpp", ".h")
         ],
@@ -256,7 +256,7 @@ def git_identity():
 
 
 def loaded_identity():
-    from deep_ep.backends import direct as clos
+    from ascend_deepep.backends import direct as clos
     import torch
     import torch_npu
 
@@ -268,7 +268,7 @@ def loaded_identity():
             and ".so" in parts[-1]
             and any(
                 tag in parts[-1]
-                for tag in ("deep_ep", "deepep", "shmem", "libascendcl", "libruntime", "libhcomm", "libhccl")
+                for tag in ("ascend_deepep", "deepep", "shmem", "libascendcl", "libruntime", "libhcomm", "libhccl")
             )
         ):
             path = Path(parts[-1])
@@ -387,8 +387,8 @@ def worker(args):
     import torch
     import torch.distributed as dist
     import torch_npu  # noqa: F401
-    from deep_ep.backends.global_clos import ElasticBuffer
-    from deep_ep import topk_idx_t
+    from ascend_deepep.backends.global_clos import ElasticBuffer
+    from ascend_deepep import topk_idx_t
     import common as golden
     import profiling
 
@@ -442,7 +442,7 @@ def worker(args):
         )
         # Local operators default to the supported device core count, not the
         # communication core count. Save it for live parsing and saved reports.
-        from deep_ep.backends.direct.config import _MAX_NUM_AIV
+        from ascend_deepep.backends.direct.config import _MAX_NUM_AIV
 
         args.permute_aiv = args.unpermute_aiv = min(buffer.num_device_aiv, _MAX_NUM_AIV)
         args.effective_udma_config = effective_udma_config(
@@ -1151,7 +1151,7 @@ def launch(args, *, entrypoint=None):
         args.output = args.output / f"node{args.node_rank}"
     args.output.mkdir(parents=True, exist_ok=False)
     import torch
-    from deep_ep import topk_idx_t
+    from ascend_deepep import topk_idx_t
 
     cases = [
         dict(name=f"{dtype}_expand{expand}_aiv{aiv}", dtype=dtype, expand=expand, aiv=aiv)

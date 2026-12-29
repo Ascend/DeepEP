@@ -14,7 +14,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-import deep_ep
+import ascend_deepep
 
 from benchmarks._backend import BackendUnavailable, resolve_backend
 from benchmarks._config import (
@@ -580,7 +580,7 @@ from benchmarks.bench_ep import main
 raise SystemExit(main(sys.argv[1:]))
 """
     result = subprocess.run(
-        [sys.executable, "-S", "-c", code, str(Path(deep_ep.__file__).resolve().parent.parent)]
+        [sys.executable, "-S", "-c", code, str(Path(ascend_deepep.__file__).resolve().parent.parent)]
         + ([] if mode == "run" else [mode]),
         cwd=ROOT,
         capture_output=True,

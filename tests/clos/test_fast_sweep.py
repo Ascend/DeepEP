@@ -354,19 +354,19 @@ def test_full_runner_reuses_one_buffer_across_aiv_and_modes(tmp_path, monkeypatc
     dist.TCPStore = lambda *a, **kw: object()
     torch.distributed = dist
     names = [
-        "deep_ep",
-        "deep_ep.backends",
-        "deep_ep.backends.direct",
-        "deep_ep.backends.direct.buffer",
-        "deep_ep.backends.direct.elastic",
-        "deep_ep.backends.direct.dtypes",
+        "ascend_deepep",
+        "ascend_deepep.backends",
+        "ascend_deepep.backends.direct",
+        "ascend_deepep.backends.direct.buffer",
+        "ascend_deepep.backends.direct.elastic",
+        "ascend_deepep.backends.direct.dtypes",
         "torch_npu",
     ]
     for name in names:
         monkeypatch.setitem(sys.modules, name, ModuleType(name))
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "torch.distributed", dist)
-    elastic = sys.modules["deep_ep.backends.direct.elastic"]
+    elastic = sys.modules["ascend_deepep.backends.direct.elastic"]
     elastic.ElasticBuffer = Buffer
     elastic.__file__ = str(tmp_path / "elastic.py")
     (tmp_path / "elastic.py").write_text("# fake")
@@ -375,7 +375,7 @@ def test_full_runner_reuses_one_buffer_across_aiv_and_modes(tmp_path, monkeypatc
     (tmp_path / "libdeepep_clos_kernels.so").write_bytes(b"fake")
     (tmp_path / ".libs").mkdir()
     (tmp_path / ".libs/libshmem.so").write_bytes(b"fake")
-    sys.modules["deep_ep.backends.direct.dtypes"].topk_idx_t = "int64"
+    sys.modules["ascend_deepep.backends.direct.dtypes"].topk_idx_t = "int64"
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: SimpleNamespace(origin=str(native)))
     monkeypatch.setattr(sweep, "StoreGroup", lambda *a: group)
     monkeypatch.setattr(sweep, "configure", lambda b, c: configured.append((b, c)))

@@ -177,7 +177,7 @@ def test_ll_prepared_weight_layout(backend, monkeypatch, table):
 
 
 def test_store_group_public_configuration_and_prepare_without_process_group(backend, monkeypatch):
-    from deep_ep._store import StoreGroup
+    from ascend_deepep._store import StoreGroup
 
     stages = []
     group = StoreGroup(None, 0, 2, prefix="api-test")

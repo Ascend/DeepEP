@@ -10,8 +10,8 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-from deep_ep import _machine
-from deep_ep._compat import keyword_aliases
+from ascend_deepep import _machine
+from ascend_deepep._compat import keyword_aliases
 
 
 def topology(kind="clos"):
@@ -181,9 +181,9 @@ def test_existing_default_rootinfo_never_falls_back_to_board(monkeypatch, defaul
 @pytest.mark.parametrize("api", ["Buffer", "ElasticBuffer"])
 @pytest.mark.parametrize("board", [0x46, 0x48])
 def test_public_auto_without_rootinfo_selects_clos_udma(monkeypatch, default_rootinfo, api, board):
-    import deep_ep
+    import ascend_deepep
 
-    entry = getattr(deep_ep, api)
+    entry = getattr(ascend_deepep, api)
     monkeypatch.setattr(sys.modules[entry.__module__], "require_native", lambda _: None)
     monkeypatch.setattr(_machine, "physical_device", lambda: 13)
     monkeypatch.setattr(_machine, "board_id", lambda _: board)
@@ -193,7 +193,9 @@ def test_public_auto_without_rootinfo_selects_clos_udma(monkeypatch, default_roo
         def __init__(self, *args, **kwargs):
             calls.append((args, kwargs))
 
-    monkeypatch.setitem(sys.modules, "deep_ep.backends.global_clos", SimpleNamespace(buffer_class=lambda _: Backend))
+    monkeypatch.setitem(
+        sys.modules, "ascend_deepep.backends.global_clos", SimpleNamespace(buffer_class=lambda _: Backend)
+    )
     instance = entry(None)
     assert instance.machine_type == "global_clos"
     assert instance.machine_selection["source"] == "dcmi_board_rule"
@@ -223,7 +225,7 @@ def test_backend_is_selected_once_and_constructor_defaults_are_preserved(monkeyp
     monkeypatch.setattr(_machine, "detect", lambda path: calls.append(path) or {"machine_type": "mesh_clos"})
 
     class ElasticBuffer(metaclass=_machine.MachineSelector):
-        from deep_ep._compat import public_keywords
+        from ascend_deepep._compat import public_keywords
 
         def __init__(self, group, num_device_timeout_secs=7):
             self.timeout = num_device_timeout_secs
@@ -238,13 +240,13 @@ def test_backend_is_selected_once_and_constructor_defaults_are_preserved(monkeyp
     assert len(calls) == 1
     assert instance.machine_type == "mesh_clos"
     monkeypatch.setitem(
-        sys.modules, "deep_ep.backends.direct.api", SimpleNamespace(buffer_class=lambda _: ElasticBuffer)
+        sys.modules, "ascend_deepep.backends.direct.api", SimpleNamespace(buffer_class=lambda _: ElasticBuffer)
     )
     assert isinstance(instance, ElasticBuffer)
 
 
 def test_operation_aliases_do_not_inspect_signatures_on_each_call(monkeypatch):
-    from deep_ep import _compat
+    from ascend_deepep import _compat
 
     call = keyword_aliases(lambda a=32: a, {"num_sms": "a"})
     monkeypatch.setattr(_compat.inspect, "signature", lambda _: pytest.fail("hot-path reflection"))
@@ -332,7 +334,7 @@ def test_machine_cli_checks_expectation_without_overriding(tmp_path, expected, c
 
 def test_machine_cli_installed_path_does_not_import_package(monkeypatch, tmp_path):
     script = machine_script()
-    package = tmp_path / "deep_ep"
+    package = tmp_path / "ascend_deepep"
     package.mkdir()
     (package / "__init__.py").write_text("raise AssertionError('package must not execute')\n")
     (package / "_machine.py").write_bytes(Path(_machine.__file__).read_bytes())
@@ -351,7 +353,7 @@ def test_machine_cli_has_no_framework_runtime_or_shmem_import(tmp_path):
 import ctypes, importlib.abc, runpy, sys
 class Block(importlib.abc.MetaPathFinder):
     def find_spec(self, name, path=None, target=None):
-        if name.split('.')[0] in ('torch', 'torch_npu', 'deep_ep', 'ascend_deepep'):
+        if name.split('.')[0] in ('torch', 'torch_npu', 'ascend_deepep'):
             raise AssertionError('unexpected package import: ' + name)
 sys.meta_path.insert(0, Block())
 def forbidden(*args, **kwargs):

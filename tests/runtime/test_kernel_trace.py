@@ -669,7 +669,7 @@ class MetadataNative:
 
 
 def load_trace_module():
-    installed = importlib.util.find_spec("deep_ep.utils.kernel_trace")
+    installed = importlib.util.find_spec("ascend_deepep.utils.kernel_trace")
     spec = importlib.util.spec_from_file_location("trace_metadata_test", installed.origin)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -1520,9 +1520,9 @@ def npu_worker(args):
     import torch
     import torch.distributed as dist
     import torch_npu  # noqa: F401
-    import deep_ep
-    from deep_ep.backends.global_clos import ElasticBuffer
-    from deep_ep.utils.kernel_trace import KernelTrace, _recorder_enabled
+    import ascend_deepep
+    from ascend_deepep.backends.global_clos import ElasticBuffer
+    from ascend_deepep.utils.kernel_trace import KernelTrace, _recorder_enabled
 
     sys.path.insert(0, str(ROOT / "tests/clos"))
     import common as golden
@@ -1551,8 +1551,8 @@ def npu_worker(args):
     weights_cpu = golden._make_weights(rank, args)
     x, idx, weights = source.to("npu"), routes[rank].to("npu"), weights_cpu.to("npu")
     if legacy_buffer:
-        from deep_ep.backends.direct import Config
-        from deep_ep.backends.global_clos import Buffer
+        from ascend_deepep.backends.direct import Config
+        from ascend_deepep.backends.global_clos import Buffer
 
         num_experts = args.ep_size * args.experts_per_rank
         cached_x = golden._make_dispatch_x(rank, args, delta=1).to("npu")
@@ -1714,7 +1714,7 @@ def npu_worker(args):
         rank=rank,
         api_version=api_version,
         pid=os.getpid(),
-        wheel=deep_ep.__file__,
+        wheel=ascend_deepep.__file__,
         init_ns=init_ns,
         timings_ns=timings,
         recv_rows=owned.size(0),

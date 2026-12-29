@@ -19,7 +19,7 @@ Modified by Joyce_An 2026
 
 ---
 
-**DeepEP V2 昇腾版。** Prefill 与 Decode 共用 `deep_ep.ElasticBuffer` 接口，通过 `dispatch()` 和 `combine()` 完成 token 分发与结果归并。
+**DeepEP V2 昇腾版。** Prefill 与 Decode 共用 `ascend_deepep.ElasticBuffer` 接口，通过 `dispatch()` 和 `combine()` 完成 token 分发与结果归并。
 
 ### 新增特性
 
@@ -41,7 +41,7 @@ DeepEP V2 提供 token 分发与归并接口。MegaMoE 将分发、专家计算�
 
 ```text
 DeepEP/
-├── deep_ep/
+├── ascend_deepep/
 │   ├── buffers/             # Python 接口
 │   └── utils/               # 事件与公共工具
 ├── csrc/
@@ -121,7 +121,7 @@ export DEEPEP_DISPATCH_JIT=ON
 ```
 
 两种模式使用相同的自动拓扑选择逻辑。切回 AOT 时，执行 `unset DEEPEP_DISPATCH_JIT` 并重新构建安装。
-发行包名为 `ascend-deepep`，Python 导入名为 `deep_ep`。Wheel 打包和多机安装见[构建指南](docs/build.md)。
+发行包名为 `ascend-deepep`，Python 导入名为 `ascend_deepep`。Wheel 打包和多机安装见[构建指南](docs/build.md)。
 
 ### 安装 MegaMoE
 
@@ -139,7 +139,7 @@ bash experiments/megamoe/scripts/build.sh
 
 | 场景 | 接口 |
 | --- | --- |
-| DeepEP Prefill / Decode | `deep_ep.ElasticBuffer.dispatch()` / `combine()` |
+| DeepEP Prefill / Decode | `ascend_deepep.ElasticBuffer.dispatch()` / `combine()` |
 | MegaMoE Prefill / Decode（实验性） | `deep_ep_experimental.megamoe.fp8_fp4_mega_moe()` |
 | MegaMoE BF16 推理与训练（实验性） | `deep_ep_experimental.megamoe.bf16_mega_moe()` |
 
@@ -152,7 +152,7 @@ Prefill 与 Decode 共用 `ElasticBuffer.dispatch()` / `combine()`。在支持�
 低时延使用 8 GiB 工作区，高吞吐由 Buffer 自动估算容量。
 
 ```python
-from deep_ep import ElasticBuffer
+from ascend_deepep import ElasticBuffer
 
 max_tokens_per_rank = 256
 num_experts = 384

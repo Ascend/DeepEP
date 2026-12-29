@@ -8,25 +8,25 @@ import sys
 
 import pytest
 
-import deep_ep
-from deep_ep.backends.mesh_clos import buffer as pod_v1, elastic as pod_v2
+import ascend_deepep
+from ascend_deepep.backends.mesh_clos import buffer as pod_v1, elastic as pod_v2
 
 
 def test_public_entries_and_legacy_identity():
-    from deep_ep.buffer import Buffer
-    from deep_ep.buffers import Buffer as PackageBuffer
-    from deep_ep.buffers.legacy import Buffer as LegacyBuffer
-    from deep_ep.buffers.elastic import ElasticBuffer
+    from ascend_deepep.buffer import Buffer
+    from ascend_deepep.buffers import Buffer as PackageBuffer
+    from ascend_deepep.buffers.legacy import Buffer as LegacyBuffer
+    from ascend_deepep.buffers.elastic import ElasticBuffer
 
-    assert Buffer is PackageBuffer is LegacyBuffer is deep_ep.Buffer
-    assert ElasticBuffer is deep_ep.ElasticBuffer
-    assert Buffer.__module__ == "deep_ep.buffer"
-    assert ElasticBuffer.__module__ == "deep_ep.buffers.elastic"
+    assert Buffer is PackageBuffer is LegacyBuffer is ascend_deepep.Buffer
+    assert ElasticBuffer is ascend_deepep.ElasticBuffer
+    assert Buffer.__module__ == "ascend_deepep.buffer"
+    assert ElasticBuffer.__module__ == "ascend_deepep.buffers.elastic"
 
 
 @pytest.mark.parametrize("name", ["dispatch", "combine", "destroy"])
 @pytest.mark.parametrize(
-    "public,backend", [(deep_ep.Buffer, pod_v1.Buffer), (deep_ep.ElasticBuffer, pod_v2.ElasticBuffer)]
+    "public,backend", [(ascend_deepep.Buffer, pod_v1.Buffer), (ascend_deepep.ElasticBuffer, pod_v2.ElasticBuffer)]
 )
 def test_pod_operations_are_inherited_without_per_call_routing(public, backend, name):
     assert getattr(public, name) is getattr(backend, name)
@@ -35,20 +35,21 @@ def test_pod_operations_are_inherited_without_per_call_routing(public, backend, 
 def test_all_backend_packages_are_in_distribution():
     from setuptools import find_packages
 
-    root = Path(deep_ep.__file__).resolve().parents[1]
+    root = Path(ascend_deepep.__file__).resolve().parents[1]
     packages = set(find_packages(where=root))
     assert {
-        "deep_ep.backends",
-        "deep_ep.backends.mesh_clos",
-        "deep_ep.backends.direct",
-        "deep_ep.backends.mesh_pcie",
-        "deep_ep.backends.global_clos",
+        "ascend_deepep.backends",
+        "ascend_deepep.backends.mesh_clos",
+        "ascend_deepep.backends.direct",
+        "ascend_deepep.backends.mesh_pcie",
+        "ascend_deepep.backends.global_clos",
     } <= packages
-    assert {name for name in packages if name.startswith("ascend_deepep")} == {"ascend_deepep"}
+    assert "ascend_deepep" in packages
+    assert not any(name == "deep_ep" or name.startswith("deep_ep.") for name in packages)
     assert not (root / "ascend_deepep/lib").exists()
 
 
-@pytest.mark.parametrize("first", ["deep_ep", "deep_ep.backends.direct"])
+@pytest.mark.parametrize("first", ["ascend_deepep", "ascend_deepep.backends.direct"])
 def test_public_and_backend_imports_do_not_require_removed_package(first):
     pytest.importorskip("torch")
     code = f"""
@@ -57,21 +58,21 @@ import importlib.abc
 import sys
 class RejectRemovedPackage(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname == "ascend_deepep" or fullname.startswith("ascend_deepep."):
+        if fullname == "deep_ep" or fullname.startswith("deep_ep."):
             raise AssertionError("imported removed package: " + fullname)
 sys.meta_path.insert(0, RejectRemovedPackage())
 importlib.import_module({first!r})
-import deep_ep
-from deep_ep.backends.direct import api as _clos_adapter
-from deep_ep.backends import direct as clos
+import ascend_deepep
+from ascend_deepep.backends.direct import api as _clos_adapter
+from ascend_deepep.backends import direct as clos
 for name in ("buffer", "elastic", "config", "_native", "event", "resources", "dtypes", "utils"):
-    importlib.import_module("deep_ep.backends.direct." + name)
+    importlib.import_module("ascend_deepep.backends.direct." + name)
 assert issubclass(_clos_adapter.Buffer, clos.Buffer)
 assert issubclass(_clos_adapter.ElasticBuffer, clos.ElasticBuffer)
-assert deep_ep.PermuteHandle is clos.PermuteHandle
-assert deep_ep.Config(num_sms=32).num_sms == 32
-assert isinstance(object.__new__(clos.EPHandle), deep_ep.EPHandle)
-assert not any(n == "ascend_deepep" or n.startswith("ascend_deepep.") for n in sys.modules)
+assert ascend_deepep.PermuteHandle is clos.PermuteHandle
+assert ascend_deepep.Config(num_sms=32).num_sms == 32
+assert isinstance(object.__new__(clos.EPHandle), ascend_deepep.EPHandle)
+assert not any(n == "deep_ep" or n.startswith("deep_ep.") for n in sys.modules)
 """
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -79,8 +80,8 @@ assert not any(n == "ascend_deepep" or n.startswith("ascend_deepep.") for n in s
 
 def test_clos_adapter_operations_still_use_migrated_functions():
     pytest.importorskip("torch")
-    from deep_ep.backends.direct import api as _clos_adapter
-    from deep_ep.backends.direct import buffer, elastic
+    from ascend_deepep.backends.direct import api as _clos_adapter
+    from ascend_deepep.backends.direct import buffer, elastic
 
     for adapter, implementation in (
         (_clos_adapter.Buffer, buffer.Buffer),
@@ -92,6 +93,6 @@ def test_clos_adapter_operations_still_use_migrated_functions():
 
 
 def test_old_pod_layout_import_is_same_module():
-    old = importlib.import_module("deep_ep.buffers._elastic_layout")
-    new = importlib.import_module("deep_ep.backends.mesh_clos._elastic_layout")
+    old = importlib.import_module("ascend_deepep.buffers._elastic_layout")
+    new = importlib.import_module("ascend_deepep.backends.mesh_clos._elastic_layout")
     assert old is new

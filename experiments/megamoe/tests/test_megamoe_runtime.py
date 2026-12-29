@@ -7,8 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from deep_ep import _runtime
-from deep_ep._store import StoreGroup
+from ascend_deepep import _runtime
+from ascend_deepep._store import StoreGroup
 from deep_ep_experimental.megamoe.api import _MegaRuntime
 
 

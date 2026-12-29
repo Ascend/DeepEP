@@ -25,7 +25,7 @@ from ..reference.streaming import ReferenceStore, check_streaming
 
 def environment(torch, torch_npu, package):
     import numpy as np
-    import deep_ep
+    import ascend_deepep
 
     package_dir = Path(package.__file__).resolve().parent
     native = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in package_dir.glob("_C*.so")}
@@ -47,7 +47,7 @@ def environment(torch, torch_npu, package):
         },
         "torch_npu": torch_npu.__version__,
         "package_file": str(Path(package.__file__).resolve()),
-        "runtime_package_file": str(Path(deep_ep.__file__).resolve()),
+        "runtime_package_file": str(Path(ascend_deepep.__file__).resolve()),
         "package_version": importlib.metadata.version("ascend-deepep"),
         "catccos_commit": package.CATCCOS_COMMIT,
         "shmem_commit": package.SHMEM_COMMIT,

@@ -41,8 +41,8 @@ def test_build_variants_have_disjoint_python_and_native_outputs(monkeypatch):
 
 def wheel(tmp_path, enabled, payload, ep_gmm_fused=False, *, omit=None, extra=None):
     entries = {
-        "deep_ep/_C.fake.so": b"not-an-executable",
-        "deep_ep/_build_info.json": json.dumps(
+        "ascend_deepep/_C.fake.so": b"not-an-executable",
+        "ascend_deepep/_build_info.json": json.dumps(
             {
                 "communication_operations": [],
                 "megamoe": {"enabled": enabled},
@@ -80,11 +80,11 @@ def wheel(tmp_path, enabled, payload, ep_gmm_fused=False, *, omit=None, extra=No
     runtime = {}
     for name in ("libshmem.so", "libshmem_utils.so", "aclshmem_bootstrap_config_store.so", "aclshmem_bootstrap_uid.so"):
         data = name.encode()
-        entries["deep_ep/.libs/" + name] = data
+        entries["ascend_deepep/.libs/" + name] = data
         runtime[name] = hashlib.sha256(data).hexdigest()
-    info = json.loads(entries["deep_ep/_build_info.json"])
+    info = json.loads(entries["ascend_deepep/_build_info.json"])
     info["shmem_runtime"] = runtime
-    entries["deep_ep/_build_info.json"] = json.dumps(info).encode()
+    entries["ascend_deepep/_build_info.json"] = json.dumps(info).encode()
     entries["test.dist-info/licenses/cann.LICENSE"] = b"fixture"
     if omit is not None:
         del entries["deep_ep_experimental/megamoe/" + omit]
@@ -101,6 +101,13 @@ def wheel(tmp_path, enabled, payload, ep_gmm_fused=False, *, omit=None, extra=No
 def test_wheel_expected_payload(tmp_path, enabled, payload):
     validate = load(ROOT / "scripts/validate_package.py")
     assert validate.inspect_wheel(wheel(tmp_path, enabled, payload))["megamoe"]["enabled"] == enabled
+
+
+@pytest.mark.parametrize("extra", ["deep_ep.py", "deep_ep/__init__.py"])
+def test_wheel_rejects_retired_import_namespace(tmp_path, extra):
+    validate = load(ROOT / "scripts/validate_package.py")
+    with pytest.raises(RuntimeError, match="retired deep_ep import namespace"):
+        validate.inspect_wheel(wheel(tmp_path, False, False, extra=extra))
 
 
 @pytest.mark.parametrize("missing", ["_C.fake.so", "_bf16.py", "_autograd.py", "benchmark.py", "libmegamoe_kernel.so"])
@@ -136,7 +143,7 @@ def test_component_switches_preserve_python_packages(tmp_path):
     # Exercise actual setuptools staging and wheel assembly without CANN compilation.
     for name in ("setup.py", "build_support.py", "VERSION", "pyproject.toml"):
         shutil.copy2(ROOT / name, tmp_path / name)
-    for name in ("deep_ep", "experiments/megamoe/python", "experiments/ep_gmm_fused/python"):
+    for name in ("ascend_deepep", "experiments/megamoe/python", "experiments/ep_gmm_fused/python"):
         shutil.copytree(ROOT / name, tmp_path / name, ignore=shutil.ignore_patterns("__pycache__"))
     configurations = [
         (True, False, False),

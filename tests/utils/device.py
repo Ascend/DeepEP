@@ -90,19 +90,21 @@ def cast_from_fp8(torch, x):
 
 @contextmanager
 def buffer_for(session, case, api):
-    import deep_ep
+    import ascend_deepep
 
     _, group, _ = session
     if api == "legacy":
         configs = [
-            deep_ep.Buffer.get_dispatch_config(case.world_size),
-            deep_ep.Buffer.get_combine_config(case.world_size),
+            ascend_deepep.Buffer.get_dispatch_config(case.world_size),
+            ascend_deepep.Buffer.get_combine_config(case.world_size),
         ]
         scaleup = max(c.get_scaleup_buffer_size_hint(case.hidden * 2, case.world_size) for c in configs)
         scaleout = max(c.get_scaleout_buffer_size_hint(case.hidden * 2, case.world_size) for c in configs)
-        buffer = deep_ep.Buffer(group, num_scaleup_bytes=scaleup, num_scaleout_bytes=scaleout, explicitly_destroy=True)
+        buffer = ascend_deepep.Buffer(
+            group, num_scaleup_bytes=scaleup, num_scaleout_bytes=scaleout, explicitly_destroy=True
+        )
     else:
-        buffer = deep_ep.ElasticBuffer(
+        buffer = ascend_deepep.ElasticBuffer(
             group,
             num_max_tokens_per_rank=max(map(len, case.x)),
             hidden=case.hidden,
@@ -117,7 +119,7 @@ def buffer_for(session, case, api):
 
 
 def launch_dispatch(session, buffer, case, api, expanded, *, handle=None):
-    import deep_ep
+    import ascend_deepep
 
     torch, _, launch = session
     rank = launch.rank
@@ -128,7 +130,7 @@ def launch_dispatch(session, buffer, case, api, expanded, *, handle=None):
         if api != "elastic":
             raise AssertionError("FP8 qualification is currently scoped to the upstream V2 path")
         x = cast_to_fp8(torch, x)
-    index_dtype = getattr(deep_ep, "topk_idx_t", torch.int64)
+    index_dtype = getattr(ascend_deepep, "topk_idx_t", torch.int64)
     idx = tensor(torch, case.routes[rank], (n, case.topk), index_dtype, device)
     weights = None if case.weights is None else tensor(torch, case.weights[rank], (n, case.topk), torch.float32, device)
     if api == "legacy":

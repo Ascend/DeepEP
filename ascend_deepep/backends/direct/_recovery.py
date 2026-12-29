@@ -98,7 +98,7 @@ def _rebuild_stage(group, size, name):
 
 
 def _rebuild(buffer, group):
-    from deep_ep._backend_lock import LOCK
+    from ascend_deepep._backend_lock import LOCK
     from .buffer import _share_shmem_uid, _use_comm_stream
 
     size = buffer.num_ranks

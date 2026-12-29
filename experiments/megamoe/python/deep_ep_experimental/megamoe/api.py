@@ -14,9 +14,9 @@ import os
 import threading
 from typing import TYPE_CHECKING, NamedTuple
 
-from deep_ep._runtime import Runtime, integer, warn_unclosed
-from deep_ep._native import npu_api, require_native
-from deep_ep._store import StoreGroup
+from ascend_deepep._runtime import Runtime, integer, warn_unclosed
+from ascend_deepep._native import npu_api, require_native
+from ascend_deepep._store import StoreGroup
 from .validation import check_routing, collective_check
 
 if TYPE_CHECKING:
@@ -52,9 +52,11 @@ def _extension():
     if getattr(extension, "jit_enabled", False):
         import os
         from pathlib import Path
-        import deep_ep
+        import ascend_deepep
 
-        extension.init_megamoe_jit(str(Path(deep_ep.__file__).resolve().parent), os.environ.get("ASCEND_HOME_PATH", ""))
+        extension.init_megamoe_jit(
+            str(Path(ascend_deepep.__file__).resolve().parent), os.environ.get("ASCEND_HOME_PATH", "")
+        )
     return extension
 
 

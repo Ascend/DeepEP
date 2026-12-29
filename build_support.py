@@ -113,7 +113,13 @@ class CheckedInstallLib(install_lib):
         dispatch_jit = dispatch_jit_enabled()
         for directory in (self.build_dir, self.install_dir):
             root = Path(directory)
-            package = root / "deep_ep"
+            package = root / "ascend_deepep"
+            for name in ("deep_ep", "deep_ep.py"):
+                former_package = root / name
+                if former_package.exists():
+                    raise RuntimeError(
+                        f"Obsolete {name} package at {former_package}; use a clean build/install directory"
+                    )
             metadata = package / "_build_info.json"
             if metadata.is_file():
                 info = json.loads(metadata.read_text(encoding="utf-8"))
@@ -131,25 +137,26 @@ class CheckedInstallLib(install_lib):
             # Renamed internal implementations must not survive in a reused
             # wheel staging directory alongside the canonical topology packages.
             for old in ("backends/clos", "backends/pod", "_clos_adapter.py", "_card_adapter.py"):
-                obsolete = root / "deep_ep" / old
+                obsolete = root / "ascend_deepep" / old
                 files = obsolete.rglob("*") if obsolete.is_dir() else (obsolete,)
                 if any(path.is_file() and "__pycache__" not in path.parts for path in files):
                     raise RuntimeError(
                         f"Obsolete backend implementation at {obsolete}. "
                         "Use a clean build/install directory for the topology package layout."
                     )
-            compatibility = root / "ascend_deepep"
-            # Only ship the forwarding files from this source tree, never an
-            # old implementation or its native libraries left in build staging.
-            for path in compatibility.rglob("*"):
-                if not path.is_file() or "__pycache__" in path.parts:
+            # Reject Python files left in staging by the previous compatibility package.
+            for path in package.rglob("*.py"):
+                relative = path.relative_to(package)
+                if relative.parts[0] in {"jit", "_kernel_src"}:
                     continue
-                source = ROOT / "ascend_deepep" / path.relative_to(compatibility)
+                source = ROOT / "ascend_deepep" / relative
                 if not source.is_file() or path.read_bytes() != source.read_bytes():
                     raise RuntimeError(
                         f"Obsolete ascend_deepep package file at {path}. "
-                        "Use a clean build/install directory; only the current compatibility aliases are supported."
+                        "Use a clean build/install directory for the current package layout."
                     )
+            if (package / "lib").exists():
+                raise RuntimeError(f"Obsolete ascend_deepep package directory at {package / 'lib'}")
             for component in root.glob("**/deep_ep_experimental/ep_gmm_fused"):
                 relative = component.relative_to(root).as_posix()
                 if not component_enabled or relative != "deep_ep_experimental/ep_gmm_fused":
@@ -196,7 +203,7 @@ def source_fingerprint(*, deepjit):
         )
     ]
     for name in (
-        "deep_ep",
+        "ascend_deepep",
         "csrc",
         "cmake",
         "scripts",
@@ -211,8 +218,8 @@ def source_fingerprint(*, deepjit):
             for path in (ROOT / name).rglob("*")
             if (path.suffix in {".sh", ".py", ".cpp", ".hpp", ".h", ".cmake", ".json"} or path.name == "CMakeLists.txt")
             and path.name != "_build_info.json"
-            and not path.is_relative_to(ROOT / "deep_ep/jit")
-            and not path.is_relative_to(ROOT / "deep_ep/_kernel_src")
+            and not path.is_relative_to(ROOT / "ascend_deepep/jit")
+            and not path.is_relative_to(ROOT / "ascend_deepep/_kernel_src")
         )
     digest = hashlib.sha256()
     for path in sorted(files):
@@ -604,7 +611,7 @@ def publish_source_native(destination, *, dispatch_jit=True, megamoe=False):
     overwritten by a later build. Switch all existing links through one anchor.
     This does not run when installing a prebuilt wheel.
     """
-    package = ROOT / "deep_ep"
+    package = ROOT / "ascend_deepep"
     suffix = sysconfig.get_config_var("EXT_SUFFIX")
     names = [
         "_C" + suffix,

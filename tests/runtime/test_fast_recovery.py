@@ -96,8 +96,8 @@ int main() {
 def make_buffer(monkeypatch, request):
     """Use the public constructors and lifecycle with CPU stand-ins for device calls."""
     dist = pytest.importorskip("torch.distributed")
-    from deep_ep.backends.direct import api, buffer, elastic
-    from deep_ep.utils import kernel_trace
+    from ascend_deepep.backends.direct import api, buffer, elastic
+    from ascend_deepep.utils import kernel_trace
 
     def new_runtime(*args):
         runtime = Mock()
@@ -149,7 +149,7 @@ def make_buffer(monkeypatch, request):
 
 @pytest.mark.parametrize("failures", [0, 1, 2])
 def test_constructor_rollback(make_buffer, monkeypatch, failures):
-    from deep_ep.backends.direct import buffer
+    from ascend_deepep.backends.direct import buffer
 
     native, retained = Mock(), []
     monkeypatch.setattr(buffer, "_ORPHANED_NATIVE_RESOURCES", retained)
@@ -178,7 +178,7 @@ def test_constructor_rollback(make_buffer, monkeypatch, failures):
 
 @pytest.mark.parametrize("stage", ["generation", "ready", "failed", "freeze_error"])
 def test_constructor_lost_exchange(make_buffer, monkeypatch, stage):
-    from deep_ep.backends.direct import buffer
+    from ascend_deepep.backends.direct import buffer
 
     native, retained = Mock(), []
     monkeypatch.setattr(buffer, "_ORPHANED_NATIVE_RESOURCES", retained)
@@ -215,7 +215,7 @@ def test_constructor_lost_exchange(make_buffer, monkeypatch, stage):
 
 
 def test_recovery_is_opt_in(make_buffer):
-    from deep_ep.errors import NotifyWaitAborted
+    from ascend_deepep.errors import NotifyWaitAborted
 
     default = make_buffer()
     assert not default.enable_fast_recovery
@@ -243,8 +243,8 @@ def test_recovery_is_opt_in(make_buffer):
 
 def test_freeze_during_submission(make_buffer, monkeypatch):
     """A freeze after Python admission must still cancel native ticket issuance."""
-    from deep_ep.backends.direct import buffer, elastic
-    from deep_ep.errors import NotifyWaitAborted
+    from ascend_deepep.backends.direct import buffer, elastic
+    from ascend_deepep.errors import NotifyWaitAborted
 
     def submit(*args):
         buf.abort_host_wait()
@@ -282,7 +282,7 @@ def test_freeze_during_submission(make_buffer, monkeypatch):
     [{"rank": 2}, {"size": 8}, {"generation": 8}, {"recovery_id": 2}, {"completed_seq": 4}, {"order_digest": -1}],
 )
 def test_unsafe_vote_overrides_a_gap(change):
-    from deep_ep.backends.direct._recovery import _recovery_decision
+    from ascend_deepep.backends.direct._recovery import _recovery_decision
 
     votes = [
         dict(rank=i, size=4, generation=7, recovery_id=1, submitted_seq=3, completed_seq=3, order_digest=11, capacity=0)
@@ -296,7 +296,7 @@ def test_unsafe_vote_overrides_a_gap(change):
 
 def test_control_group(monkeypatch):
     dist = pytest.importorskip("torch.distributed")
-    from deep_ep.backends.direct._recovery import _resolve_control_group
+    from ascend_deepep.backends.direct._recovery import _resolve_control_group
 
     buf = SimpleNamespace(group=object(), num_ranks=4)
     control = object()
@@ -320,7 +320,7 @@ def test_refusal_stays_frozen(make_buffer, monkeypatch, error):
     buf = make_buffer(enable_fast_recovery=True)
     native = buf._native
     if error in ("record", "async_setup"):
-        from deep_ep.backends.direct import buffer, elastic
+        from ascend_deepep.backends.direct import buffer, elastic
 
         backend = buffer if isinstance(buf, buffer.Buffer) else elastic
         owner = object()
@@ -393,7 +393,7 @@ def _collect_votes(monkeypatch, buf, *, change=None, on_stage=None, peer_capacit
 @pytest.mark.parametrize("gap", [False, True])
 @pytest.mark.parametrize("fail_cleanup", [False, True])
 def test_wait_failure_uses_progress_vote(make_buffer, monkeypatch, gap, fail_cleanup):
-    from deep_ep.backends.direct import buffer, elastic
+    from ascend_deepep.backends.direct import buffer, elastic
 
     buf = make_buffer(enable_fast_recovery=True)
     backend = buffer if isinstance(buf, buffer.Buffer) else elastic
@@ -434,7 +434,7 @@ def test_wait_failure_uses_progress_vote(make_buffer, monkeypatch, gap, fail_cle
 @pytest.mark.parametrize("make_buffer", ["ElasticBuffer"], indirect=True)
 @pytest.mark.parametrize("error", ["record", "wait"])
 def test_barrier_event_failure(make_buffer, monkeypatch, error):
-    from deep_ep.backends.direct import elastic
+    from ascend_deepep.backends.direct import elastic
 
     buf = make_buffer(enable_fast_recovery=True)
     failed, event = RuntimeError("barrier event failed"), Mock()
@@ -481,7 +481,7 @@ def test_first_dispatch_capacity(make_buffer, monkeypatch, gap, local, peer):
 @pytest.mark.parametrize("completed, change", [(3, None), (2, None), (3, (3, 2, 77)), (3, (3, 3, 78)), (3, (4, 4, 77))])
 def test_resume_in_place(make_buffer, monkeypatch, completed, change):
     """A local or peer gap, or divergent history, requires rebuilding the runtime."""
-    from deep_ep.backends.direct import buffer, elastic
+    from ascend_deepep.backends.direct import buffer, elastic
 
     buf = make_buffer(enable_fast_recovery=True, trace=True)
     exchanges = Mock(wraps=buffer._bootstrap_all_gather)
@@ -543,7 +543,7 @@ def test_resume_in_place(make_buffer, monkeypatch, completed, change):
 
 
 def test_rebuild_explicit_endpoint_skips_uid(make_buffer, monkeypatch):
-    from deep_ep.backends.direct import buffer
+    from ascend_deepep.backends.direct import buffer
 
     buf = make_buffer(enable_fast_recovery=True, shmem_ip_port="tcp://127.0.0.1:19091")
     _collect_votes(monkeypatch, buf, change=(3, 2, 77))
@@ -580,7 +580,7 @@ _FAILURES = (
 )
 def test_failed_rebuild(make_buffer, monkeypatch, failure):
     """Do not wait on rejected submissions or free a possibly active runtime."""
-    from deep_ep.backends.direct import buffer
+    from ascend_deepep.backends.direct import buffer
 
     buf = make_buffer(enable_fast_recovery=True, trace=True, use_1g_huge_pages=failure == "huge_pages")
     uid = buffer.load_native_module().get_shmem_unique_id

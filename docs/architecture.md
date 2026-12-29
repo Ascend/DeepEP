@@ -10,9 +10,9 @@ DeepEP 的 Python 接口负责参数、路由 handle 与框架流依赖；C++ Ho
 ## 调用链
 
 ```text
-deep_ep.ElasticBuffer
-    → deep_ep/buffers/elastic.py
-    → deep_ep._C（csrc/bindings/module.cpp）
+ascend_deepep.ElasticBuffer
+    → ascend_deepep/buffers/elastic.py
+    → ascend_deepep._C（csrc/bindings/module.cpp）
     → csrc/ops/{notify,dispatch,combine,low_latency}.cpp
     → csrc/kernels/ 中的对应 kernel
 
@@ -25,12 +25,12 @@ Python Runtime → C++ Session → SHMEM / CANN
 
 | 路径 | 职责 |
 | --- | --- |
-| `deep_ep/__init__.py` | 公开对象导出 |
-| `deep_ep/buffers/elastic.py`、`_elastic_layout.py` | V2 参数校验、HT/LL 选择、容量计算、返回组织 |
-| `deep_ep/buffers/legacy.py`、`deep_ep/_config.py` | V1 资源入口及兼容签名 |
-| `deep_ep/_native.py` | 原生扩展延迟加载与 SDK 身份校验 |
-| `deep_ep/_runtime.py` | 进程级资源 owner、框架通信流和进程组协调 |
-| `deep_ep/utils/event.py` | NPU 事件、流等待与 Tensor 引用管理 |
+| `ascend_deepep/__init__.py` | 公开对象导出 |
+| `ascend_deepep/buffers/elastic.py`、`_elastic_layout.py` | V2 参数校验、HT/LL 选择、容量计算、返回组织 |
+| `ascend_deepep/buffers/legacy.py`、`ascend_deepep/_config.py` | V1 资源入口及兼容签名 |
+| `ascend_deepep/_native.py` | 原生扩展延迟加载与 SDK 身份校验 |
+| `ascend_deepep/_runtime.py` | 进程级资源 owner、框架通信流和进程组协调 |
+| `ascend_deepep/utils/event.py` | NPU 事件、流等待与 Tensor 引用管理 |
 | `csrc/bindings/module.cpp` | Python/C++ 注册入口 |
 | `csrc/runtime/session.hpp/.cpp` | SHMEM 初始化、对称工作区、屏障与销毁 |
 | `csrc/ops/` | Notify、HT 和 LL 的 Host 封装 |

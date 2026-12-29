@@ -230,7 +230,7 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>, torch::Tensor, torch::Te
     allocator.Record({topk_idx});
     CheckNpuContiguous(topk_idx, "topk_idx");
     TORCH_CHECK(topk_idx.dim() == 2, "topk_idx must have shape [num_tokens, num_topk]");
-    TORCH_CHECK(topk_idx.scalar_type() == kTopkIdxScalarType, "topk_idx must have dtype deep_ep.topk_idx_t");
+    TORCH_CHECK(topk_idx.scalar_type() == kTopkIdxScalarType, "topk_idx must have dtype ascend_deepep.topk_idx_t");
     TORCH_CHECK(num_experts > 0, "num_experts must be greater than zero");
     TORCH_CHECK(world_size > 0, "world_size must be greater than zero");
     TORCH_CHECK(num_experts % world_size == 0, "num_experts must be divisible by world_size");
@@ -416,7 +416,7 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     if (topk_idx.has_value()) {
         TORCH_CHECK(topk_idx->dim() == 2, "topk_idx must have shape [num_tokens, num_topk]");
         TORCH_CHECK(topk_idx->size(0) == x.size(0), "topk_idx and x must have the same num_tokens");
-        TORCH_CHECK(topk_idx->scalar_type() == kTopkIdxScalarType, "topk_idx must have dtype deep_ep.topk_idx_t");
+        TORCH_CHECK(topk_idx->scalar_type() == kTopkIdxScalarType, "topk_idx must have dtype ascend_deepep.topk_idx_t");
     }
     if (topk_weights.has_value()) {
         TORCH_CHECK(topk_idx.has_value(), "topk_weights requires topk_idx");

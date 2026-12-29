@@ -20,7 +20,7 @@ BACKENDS = ("megamoe", "bigop", "mc")
 
 def kernel_rounds(directory, iterations, paired_steps=False):
     """Union of device task intervals per profiler step; includes compute and communication."""
-    from deep_ep._timer import merge_intervals
+    from ascend_deepep._timer import merge_intervals
 
     steps = {}
     devices = set()

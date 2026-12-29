@@ -15,8 +15,8 @@ import torch
 import torch.distributed as dist
 import torch_npu  # noqa: F401
 
-from deep_ep import Buffer, ElasticBuffer, EventHandle, EventOverlap
-from deep_ep._native import require_native
+from ascend_deepep import Buffer, ElasticBuffer, EventHandle, EventOverlap
+from ascend_deepep._native import require_native
 
 
 def expect(error, action):

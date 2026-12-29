@@ -11,8 +11,8 @@ import math
 import torch
 from ._autograd import BF16Function
 
-from deep_ep._native import require_native
-from deep_ep._runtime import integer
+from ascend_deepep._native import require_native
+from ascend_deepep._runtime import integer
 
 
 @dataclass(frozen=True)

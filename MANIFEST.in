@@ -18,12 +18,14 @@ recursive-include third-party/deep_jit *.hpp *.h *.cmake CMakeLists.txt LICENSE*
 recursive-include third-party/fmt *.hpp *.h *.cc *.cmake CMakeLists.txt LICENSE* *.md
 prune third-party/shmem
 prune third-party/catlass
-prune deep_ep/.native-build
-prune deep_ep/.libs
-recursive-exclude deep_ep *.so *.so.*
-exclude deep_ep/_build_info.json
-prune deep_ep/jit
-prune deep_ep/_kernel_src
+prune ascend_deepep/.native-build
+prune deep_ep
+exclude deep_ep.py
+prune ascend_deepep/.libs
+recursive-exclude ascend_deepep *.so *.so.*
+exclude ascend_deepep/_build_info.json
+prune ascend_deepep/jit
+prune ascend_deepep/_kernel_src
 recursive-include experiments/megamoe *.sh *.py *.cpp *.hpp *.h *.cmake CMakeLists.txt *.json *.md *.txt *.LICENSE
 include experiments/__init__.py
 include experiments/ep_gmm_fused/tests/requirements.txt

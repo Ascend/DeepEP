@@ -8,11 +8,11 @@ MTE/UDMA、fresh/cached、FP8/BF16、permute/unpermute 以及资源接口。
 Mesh+PCIe（`mesh_pcie`，当前适配 board `0x6c`）使用 Direct 的 MTE kernel，
 Global Clos（`global_clos`）使用 Direct 的 UDMA kernel，不复制公共实现或 SHMEM。
 
-V1 的统一入口为 `deep_ep/buffer.py`，V2 的统一入口为
-`deep_ep/buffers/elastic.py`。拓扑入口和公共实现目录如下：
+V1 的统一入口为 `ascend_deepep/buffer.py`，V2 的统一入口为
+`ascend_deepep/buffers/elastic.py`。拓扑入口和公共实现目录如下：
 
 ```text
-deep_ep/backends/
+ascend_deepep/backends/
 ├── mesh_pcie/       # Mesh+PCIe：同机和远端映射检查，选择 MTE
 ├── mesh_clos/       # Mesh+Clos：域内 Full Mesh，域间 Clos
 ├── global_clos/     # Global Clos：选择 UDMA
@@ -23,15 +23,15 @@ deep_ep/backends/
 表示按 EP peer 直接组织通信，不表示物理直连，也不是第四种 `machine_type`。
 Mesh+PCIe 当前仍要求已适配的四卡 Mesh 产品、同机 EP 和有效的远端内存映射；
 名称调整不扩大硬件支持范围。构造时选择一次后端，
-后续 dispatch/combine 直接调用对应实现。Python 公开入口统一为 `deep_ep`；
-V1 的 `deep_ep.buffers.legacy` 仅保留兼容导入，不存放另一份算子实现。
+后续 dispatch/combine 直接调用对应实现。Python 公开入口统一为 `ascend_deepep`；
+V1 的 `ascend_deepep.buffers.legacy` 仅保留兼容导入，不存放另一份算子实现。
 
 旧的 `ascend_deepep` 及其 `buffer`、`elastic`、`config`、`event` 等公开子模块
 作为兼容入口转发到同一套实现，构造 Buffer 时仍自动选择机型。兼容映射集中在
 `ascend_deepep/__init__.py`，旧子模块动态注册，访问导出对象时才加载对应实现，
 不再为每个旧路径保留单独的转发文件。兼容入口不包含
 另一份原生库，也不恢复已移除的参数。安装时同一 Python 环境只保留一种 DeepEP
-发行包；官方 DeepEP 与本仓共享 `deep_ep` 导入名，应使用独立环境。
+发行包；官方 DeepEP 与本仓共享 `ascend_deepep` 导入名，应使用独立环境。
 
 公开 Config 默认使用 32 AIV。Clos V1 未传 Config 时使用 `set_num_sms` 设置的
 当前核数，初始值为 32；V2 fresh dispatch 的默认核数为 32，cached dispatch 和
@@ -76,7 +76,7 @@ python -u scripts/check_machine.py --physical-devices 0 1 2 3 4 5 6 7 \
 在调用方设置当前 NPU 后构造 Buffer。两个类均接受：
 
 ```python
-buffer = deep_ep.ElasticBuffer(
+buffer = ascend_deepep.ElasticBuffer(
     group=ep_group,
     num_max_tokens_per_rank=8192,
     hidden=6144,
@@ -87,7 +87,7 @@ buffer = deep_ep.ElasticBuffer(
 print(buffer.machine_type, buffer.machine_selection)
 ```
 
-公开 `deep_ep.Buffer` / `deep_ep.ElasticBuffer` 的通信引擎由机型决定：
+公开 `ascend_deepep.Buffer` / `ascend_deepep.ElasticBuffer` 的通信引擎由机型决定：
 
 | `machine_type` | 物理拓扑 | 当前通信实现 |
 | --- | --- | --- |
@@ -158,11 +158,11 @@ A、B、A、A 上，两个字段依次为 `[3, 1]` 和 `(0, 1, 0, 0)`。同机�
 显式选择 Clos 的 V1 示例：
 
 ```python
-config = deep_ep.Config(num_sms=32)
+config = ascend_deepep.Config(num_sms=32)
 num_bytes = config.get_nvl_buffer_size_hint(
     6144 * 2, ep_group.size(), 8192, num_topk=8, use_fp8_dispatch=False, machine_type="global_clos",
 )
-buffer = deep_ep.Buffer(
+buffer = ascend_deepep.Buffer(
     ep_group, num_nvl_bytes=num_bytes, explicitly_destroy=True,
     machine_type="global_clos",
 )
@@ -258,7 +258,7 @@ V1 Buffer 和 V2 ElasticBuffer 均支持 `machine_type="mesh_pcie"`。自动识�
 当前适配只支持同机 EP ProcessGroup/MPI communicator。
 
 ```python
-buffer = deep_ep.ElasticBuffer(
+buffer = ascend_deepep.ElasticBuffer(
     group=ep_group,
     num_max_tokens_per_rank=8192, hidden=6144, num_topk=8,
     machine_type="mesh_pcie", explicitly_destroy=True,
@@ -338,8 +338,8 @@ hidden、负零/NaN 位模式，以及 fresh/cached permute 跨核数复用映�
 ## 生命周期
 
 同一进程不能并存 Mesh+Clos 和 Direct SHMEM 会话。初始化和销毁共用一把锁，原生层检查 SDK
-状态，防止覆盖另一后端的 QP 和 heap 配置。业务使用 `deep_ep.Buffer` 或 `deep_ep.ElasticBuffer`。
-`benchmarks/clos/` 的带宽入口固定选择 Global Clos，后端测试也可直接导入 `deep_ep.backends.direct`。
+状态，防止覆盖另一后端的 QP 和 heap 配置。业务使用 `ascend_deepep.Buffer` 或 `ascend_deepep.ElasticBuffer`。
+`benchmarks/clos/` 的带宽入口固定选择 Global Clos，后端测试也可直接导入 `ascend_deepep.backends.direct`。
 
 健康 EP 组按相同顺序完成通信和集合销毁。计划内重建使用 `new_buf = buf.reinitialize()`，
 原对象销毁后按原参数创建新对象。调用前须等待所有 Host 和设备任务结束，并停止使用旧工作区。

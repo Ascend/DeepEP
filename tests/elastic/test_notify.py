@@ -471,18 +471,18 @@ def check_notify_outputs(outputs, golden, rank, routes, experts):
 def _import_installed_deep_ep():
     # Launching from the checkout or inheriting PYTHONPATH must not shadow the wheel.
     locations = list(dict.fromkeys(sysconfig.get_path(name) for name in ("purelib", "platlib")))
-    spec = PathFinder.find_spec("deep_ep", locations)
+    spec = PathFinder.find_spec("ascend_deepep", locations)
     if spec is None or spec.origin is None:
         raise RuntimeError(
-            f"deep_ep is not installed in {sys.executable}; "
+            f"ascend_deepep is not installed in {sys.executable}; "
             "run python -m pip install --no-build-isolation --no-deps . first"
         )
     expected = Path(spec.origin).resolve()
     sys.path.insert(0, str(Path(spec.origin).parent.parent))
-    package = importlib.import_module("deep_ep")
+    package = importlib.import_module("ascend_deepep")
     actual = Path(package.__file__).resolve()
     if actual != expected:
-        raise RuntimeError(f"deep_ep was already loaded from {actual}; expected installed package {expected}")
+        raise RuntimeError(f"ascend_deepep was already loaded from {actual}; expected installed package {expected}")
     return package
 
 
@@ -912,7 +912,7 @@ def profile_operator(args, rank, scenario, invoke, validate, build_info, log):
 def profile_notify(args, rank, scenario, invoke, validate, info, log, *, stream=None):
     """Profile the clean kernel, then collect exactly one separate diagnostic call."""
     import torch
-    from deep_ep._native import require_native
+    from ascend_deepep._native import require_native
 
     view = runpy.run_path(str(Path(__file__).with_name("notify_profile.py")))
     native = require_native("Notify diagnostics")
@@ -952,13 +952,13 @@ def notify_only_worker(local_rank, args):
     """Run all Notify cases with one process group and symmetric heap."""
     rank, world = _worker_identity(local_rank, args)
     log = _progress_logger("notify", rank)
-    deep_ep = _import_installed_deep_ep()
+    ascend_deepep = _import_installed_deep_ep()
     import torch
     import torch_npu  # noqa: F401
-    from deep_ep._native import require_native
-    from deep_ep._runtime import runtime_of
+    from ascend_deepep._native import require_native
+    from ascend_deepep._runtime import runtime_of
 
-    info = json.loads(Path(deep_ep.__file__).with_name("_build_info.json").read_text())
+    info = json.loads(Path(ascend_deepep.__file__).with_name("_build_info.json").read_text())
     native = require_native("Notify-only validation")
     cases = _cases["from_args"](args)
     specifications = [
@@ -983,7 +983,7 @@ def notify_only_worker(local_rank, args):
     capacity = 2 * ((workspace + (2 << 20) - 1) // (2 << 20) * (2 << 20))
     log(f"buffer.init.begin bytes={capacity} cases={len(cases)} dispatch_plan=0")
     started = time.monotonic()
-    buffer = deep_ep.ElasticBuffer(
+    buffer = ascend_deepep.ElasticBuffer(
         rank=rank,
         world_size=world,
         num_bytes=capacity,
@@ -1125,7 +1125,7 @@ def run_notify_case(runtime, native, args, specification, rank, world, info, log
 def test_native_notify_combine_only_layout():
     """Host-only layout check when a compiled wheel is available; no NPU allocation."""
     import pytest
-    from deep_ep._native import require_native
+    from ascend_deepep._native import require_native
 
     try:
         native = require_native("Notify layout check")
@@ -1899,7 +1899,7 @@ def test_trace_notify_profile_is_outside_clean_capture(monkeypatch, tmp_path, co
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
     monkeypatch.setitem(
         sys.modules,
-        "deep_ep._native",
+        "ascend_deepep._native",
         SimpleNamespace(
             require_native=lambda _: SimpleNamespace(
                 notify_profile_layout=lambda selected: (_trace_VIEW["VERSION"], selected, 64)
@@ -2014,8 +2014,8 @@ def test_notify_batch_reuses_one_buffer_and_cleans_up(tmp_path, monkeypatch, fai
         notify_layout=lambda rank, world, tokens, *a, **kw: dict(workspace_bytes=tokens * 1024, tensors={}),
         notify_check_mapping=lambda _: events.append("mapping"),
     )
-    monkeypatch.setitem(sys.modules, "deep_ep._native", SimpleNamespace(require_native=lambda _: native))
-    monkeypatch.setitem(sys.modules, "deep_ep._runtime", SimpleNamespace(runtime_of=lambda _: runtime))
+    monkeypatch.setitem(sys.modules, "ascend_deepep._native", SimpleNamespace(require_native=lambda _: native))
+    monkeypatch.setitem(sys.modules, "ascend_deepep._runtime", SimpleNamespace(runtime_of=lambda _: runtime))
     (tmp_path / "_build_info.json").write_text('{"source_sha256":"test"}')
 
     class Buffer:

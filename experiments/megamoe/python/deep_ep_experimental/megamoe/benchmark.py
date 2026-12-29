@@ -384,7 +384,7 @@ def run(args, config, group):
         weight_storage=policy["weight_storage"],
         clock_align=bool(args.clock_align),
         created_utc=datetime.now(timezone.utc).isoformat(),
-        build=json.loads(files("deep_ep").joinpath("_build_info.json").read_text()),
+        build=json.loads(files("ascend_deepep").joinpath("_build_info.json").read_text()),
     )
     # Keep the request available for diagnosis even if setup or a later batch fails.
     manifest_path = rank_dir / "manifest.json"

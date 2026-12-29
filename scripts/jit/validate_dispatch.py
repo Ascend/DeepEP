@@ -29,7 +29,7 @@ def check_all_ranks(dist, world, validate):
 
 def select_jit_backend(group):
     """Keep this Mesh+Clos kernel qualification behind upstream topology checks."""
-    from deep_ep._machine import select
+    from ascend_deepep._machine import select
 
     selection = select(group=group)
     if selection["machine_type"] != "mesh_clos":
@@ -109,12 +109,12 @@ def worker(local_rank, args):
 def _worker(local_rank, args):
     rank, world = oracle._worker_identity(local_rank, args)
     cases = load_cases(args)
-    deep_ep = oracle._import_installed_deep_ep()
+    ascend_deepep = oracle._import_installed_deep_ep()
     import torch
     import torch_npu
     import torch.distributed as dist
-    from deep_ep._native import require_native
-    from deep_ep.buffers._elastic_layout import dispatch_layout
+    from ascend_deepep._native import require_native
+    from ascend_deepep.buffers._elastic_layout import dispatch_layout
 
     torch.npu.set_device(local_rank)
     torch.npu.init()
@@ -144,7 +144,7 @@ def _worker(local_rank, args):
     output_dir.mkdir(parents=True, exist_ok=False)
     all_cases = []
     for index, case in enumerate(cases):
-        result = _run_case(torch, dist, deep_ep, native, dispatch_layout, rank, world, case, index, args.timing)
+        result = _run_case(torch, dist, ascend_deepep, native, dispatch_layout, rank, world, case, index, args.timing)
 
         previous = all_cases[-1]["cache"] if all_cases else None
         check_all_ranks(dist, world, lambda: validate_cache_record(result["cache"], previous))
@@ -167,7 +167,7 @@ def _worker(local_rank, args):
         )
 
 
-def _run_case(torch, dist, deep_ep, native, dispatch_layout, rank, world, case, index, timing):
+def _run_case(torch, dist, ascend_deepep, native, dispatch_layout, rank, world, case, index, timing):
     tokens, hidden, topk, experts = (case[name] for name in ("tokens", "hidden", "topk", "experts"))
     fp8 = case["dtype"] == "fp8"
     routes = oracle.make_routes(world, tokens, topk, experts, 0, case["route"], seed=case["seed"])
@@ -180,7 +180,7 @@ def _run_case(torch, dist, deep_ep, native, dispatch_layout, rank, world, case, 
         * dispatch_layout(world, tokens, topk, experts, rows, fp8, weights=case["weights"], hidden=hidden)["num_bytes"]
     )
     start = perf_counter()
-    buffer = deep_ep.ElasticBuffer(
+    buffer = ascend_deepep.ElasticBuffer(
         group=dist.group.WORLD,
         num_bytes=capacity,
         num_max_tokens_per_rank=tokens,
@@ -250,7 +250,7 @@ def _run_case(torch, dist, deep_ep, native, dispatch_layout, rank, world, case, 
         # Observe the program prepared by the real Dispatch, before releasing its Buffer.
         def inspect_cache():
             if timing:
-                from deep_ep._jit import prepare
+                from ascend_deepep._jit import prepare
 
                 start = perf_counter()
                 for _ in range(100):

@@ -2,7 +2,7 @@ import pytest
 
 pytest.importorskip("torch")
 
-from deep_ep.backends.direct.udma_policy import UdmaPolicy, resolve_udma_policy
+from ascend_deepep.backends.direct.udma_policy import UdmaPolicy, resolve_udma_policy
 
 
 @pytest.mark.parametrize("aiv", [0, 16, 32, 64])

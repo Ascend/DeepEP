@@ -1,6 +1,6 @@
 # 快速恢复
 
-> **注意** 当前仅支持 Global Clos 后端的 V1 `deep_ep.Buffer` 和 V2 `deep_ep.ElasticBuffer`。
+> **注意** 当前仅支持 Global Clos 后端的 V1 `ascend_deepep.Buffer` 和 V2 `ascend_deepep.ElasticBuffer`。
 
 收到停止请求后，先取消等待并隔离旧访问，再根据 EP 成员是否变化选择恢复方式。
 
@@ -21,9 +21,9 @@ token 调度、分段发送、流水 combine、计算流 barrier 或直接调用
 运行以下 V2 示例前，请在各进程中设置当前 NPU 并创建 `ep_group`。按模型调整容量、hidden 和 TopK。
 
 ```python
-import deep_ep
+import ascend_deepep
 
-buf = deep_ep.ElasticBuffer(
+buf = ascend_deepep.ElasticBuffer(
     group=ep_group, machine_type="global_clos",
     num_max_tokens_per_rank=8192, hidden=6144, num_topk=8,
     enable_fast_recovery=True, explicitly_destroy=True,
@@ -33,7 +33,7 @@ buf = deep_ep.ElasticBuffer(
 ## 停止与隔离
 
 1. 各存活 rank 停止提交新任务，在停止回调中调用 `buf.abort_host_wait()`，再等待旧 Host 调用退出。
-   仅在收到停止请求时，将 `deep_ep.NotifyWaitAborted` 视为正常取消。
+   仅在收到停止请求时，将 `ascend_deepep.NotifyWaitAborted` 视为正常取消。
 2. 训练程序通过独立于旧 SHMEM 域的控制通道协调各 rank，确认本地任务和远端 DMA 均不会再访问旧实例。
    仅凭 `stop_device()` 返回无法确认隔离完成。若无法确认，保持业务暂停并协调进程重启。
 

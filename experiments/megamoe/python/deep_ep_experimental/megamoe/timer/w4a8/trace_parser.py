@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 from statistics import median
 
-from deep_ep._timer import event_family, merge_intervals, write_summary
+from ascend_deepep._timer import event_family, merge_intervals, write_summary
 
 from .protocol import CYCLE_TO_US
 

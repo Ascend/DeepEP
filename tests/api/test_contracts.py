@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-import deep_ep
+import ascend_deepep
 
 
 BASELINE = json.loads(Path(__file__).with_name("api_contract.json").read_text(encoding="utf-8"))
@@ -25,29 +25,29 @@ METHODS = [
 def test_public_exports_and_type_identity():
     # The offline contract covers communication objects; the local operators
     # are project extensions and do not require a communication runtime.
-    assert deep_ep.__all__ == BASELINE["exports"] + ["permute", "unpermute"]
-    from deep_ep import token_layout
+    assert ascend_deepep.__all__ == BASELINE["exports"] + ["permute", "unpermute"]
+    from ascend_deepep import token_layout
 
-    assert deep_ep.permute is token_layout.permute
-    assert deep_ep.unpermute is token_layout.unpermute
+    assert ascend_deepep.permute is token_layout.permute
+    assert ascend_deepep.unpermute is token_layout.unpermute
     for name, spec in BASELINE["objects"].items():
-        assert getattr(deep_ep, name) is getattr(importlib.import_module(spec["module"]), name)
-    from deep_ep.buffers import Buffer, ElasticBuffer, EPHandle
-    from deep_ep.utils import EventHandle, EventOverlap
+        assert getattr(ascend_deepep, name) is getattr(importlib.import_module(spec["module"]), name)
+    from ascend_deepep.buffers import Buffer, ElasticBuffer, EPHandle
+    from ascend_deepep.utils import EventHandle, EventOverlap
 
     assert (Buffer, ElasticBuffer, EPHandle) == (
-        deep_ep.Buffer,
-        deep_ep.ElasticBuffer,
-        deep_ep.EPHandle,
+        ascend_deepep.Buffer,
+        ascend_deepep.ElasticBuffer,
+        ascend_deepep.EPHandle,
     )
-    assert (EventHandle, EventOverlap) == (deep_ep.EventHandle, deep_ep.EventOverlap)
+    assert (EventHandle, EventOverlap) == (ascend_deepep.EventHandle, ascend_deepep.EventOverlap)
 
 
 @pytest.mark.parametrize("name,spec", BASELINE["objects"].items())
 def test_public_methods_have_no_undeclared_aliases(name, spec):
     public = {
         key
-        for key, value in inspect.getmembers(getattr(deep_ep, name))
+        for key, value in inspect.getmembers(getattr(ascend_deepep, name))
         if not key.startswith("_") and (callable(value) or isinstance(value, staticmethod))
     }
     assert public == {key for key in spec["methods"] if not key.startswith("_")}
@@ -61,7 +61,7 @@ def test_signature_matches_project_contract(name, method, spec):
             parameter = next(p for p in expected if p["name"] == deviation["parameter"])
             assert parameter["default"] == deviation["upstream_default"]
             parameter["default"] = deviation["project_default"]
-    cls = getattr(deep_ep, name)
+    cls = getattr(ascend_deepep, name)
     actual = []
     for parameter in inspect.signature(getattr(cls, method)).parameters.values():
         value = {"name": parameter.name, "kind": parameter.kind.name}
@@ -93,21 +93,21 @@ def test_snapshot_pins_sources_and_partial_implementation():
 
 def test_no_variadic_escape_hatch_for_unknown_arguments():
     with pytest.raises(TypeError, match="unexpected keyword"):
-        deep_ep.ElasticBuffer.dispatch(object(), object(), made_up_option=True)
+        ascend_deepep.ElasticBuffer.dispatch(object(), object(), made_up_option=True)
     with pytest.raises(TypeError, match="missing"):
-        deep_ep.ElasticBuffer.combine(object(), object())
+        ascend_deepep.ElasticBuffer.combine(object(), object())
 
 
 @pytest.mark.parametrize(
     "operation,old,new",
     [
-        (deep_ep.Config, "num_max_rdma_chunked_send_tokens", "num_max_scaleout_chunked_send_tokens"),
-        (deep_ep.Config, "num_max_rdma_chunked_recv_tokens", "num_max_scaleout_chunked_recv_tokens"),
-        (deep_ep.Buffer, "num_rdma_bytes", "num_scaleout_bytes"),
-        (deep_ep.Buffer, "allow_nvlink_for_low_latency_mode", "allow_memory_transport_for_low_latency_mode"),
-        (deep_ep.Buffer, "allow_mnnvl", "allow_multinode_memory_transport"),
-        (deep_ep.Buffer.dispatch, "num_tokens_per_rdma_rank", "num_tokens_per_scaleout_rank"),
-        (deep_ep.ElasticBuffer.get_theoretical_num_compute_units, "rdma_gbs", "scaleout_gbs"),
+        (ascend_deepep.Config, "num_max_rdma_chunked_send_tokens", "num_max_scaleout_chunked_send_tokens"),
+        (ascend_deepep.Config, "num_max_rdma_chunked_recv_tokens", "num_max_scaleout_chunked_recv_tokens"),
+        (ascend_deepep.Buffer, "num_rdma_bytes", "num_scaleout_bytes"),
+        (ascend_deepep.Buffer, "allow_nvlink_for_low_latency_mode", "allow_memory_transport_for_low_latency_mode"),
+        (ascend_deepep.Buffer, "allow_mnnvl", "allow_multinode_memory_transport"),
+        (ascend_deepep.Buffer.dispatch, "num_tokens_per_rdma_rank", "num_tokens_per_scaleout_rank"),
+        (ascend_deepep.ElasticBuffer.get_theoretical_num_compute_units, "rdma_gbs", "scaleout_gbs"),
     ],
 )
 def test_signature_publishes_upstream_name_not_compatibility_alias(operation, old, new):
@@ -121,8 +121,8 @@ def test_signature_publishes_upstream_name_not_compatibility_alias(operation, ol
 @pytest.mark.parametrize(
     "cls,old,new",
     [
-        (deep_ep.Config, "get_rdma_buffer_size_hint", "get_scaleout_buffer_size_hint"),
-        (deep_ep.Buffer, "get_low_latency_rdma_size_hint", "get_low_latency_scaleout_size_hint"),
+        (ascend_deepep.Config, "get_rdma_buffer_size_hint", "get_scaleout_buffer_size_hint"),
+        (ascend_deepep.Buffer, "get_low_latency_rdma_size_hint", "get_low_latency_scaleout_size_hint"),
     ],
 )
 def test_size_hint_aliases_are_the_same_operation(cls, old, new):
@@ -146,14 +146,14 @@ def test_v2_caller_shapes_bind_without_executing(cached, mode):
         arguments["topk_idx"] = object()
     if mode is not None:
         arguments["do_expand"] = mode
-    bound = inspect.signature(deep_ep.ElasticBuffer.dispatch).bind(object(), **arguments)
+    bound = inspect.signature(ascend_deepep.ElasticBuffer.dispatch).bind(object(), **arguments)
     bound.apply_defaults()
     assert bound.arguments["do_expand"] is mode
     assert bound.arguments["allocate_on_comm_stream"] is True
 
 
 def test_v2_output_and_event_annotations_remain_documented():
-    dispatch = str(inspect.signature(deep_ep.ElasticBuffer.dispatch).return_annotation)
-    combine = str(inspect.signature(deep_ep.ElasticBuffer.combine).return_annotation)
+    dispatch = str(inspect.signature(ascend_deepep.ElasticBuffer.dispatch).return_annotation)
+    combine = str(inspect.signature(ascend_deepep.ElasticBuffer.combine).return_annotation)
     assert "EPHandle" in dispatch and "EventOverlap" in dispatch
     assert "EventOverlap" in combine

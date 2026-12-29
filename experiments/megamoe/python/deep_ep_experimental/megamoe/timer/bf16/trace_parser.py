@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 import sys
 
-from deep_ep._timer import core_info, merge_intervals, validate_event_lane, write_summary
+from ascend_deepep._timer import core_info, merge_intervals, validate_event_lane, write_summary
 
 from . import protocol as p
 

@@ -119,7 +119,7 @@ def replay_saved_state(inputs, trace, device, planes, limit):
 
 
 def runtime_identity():
-    from deep_ep._native import require_native
+    from ascend_deepep._native import require_native
 
     require_native("MegaMoE MXFP8 diagnostics")
 
@@ -133,13 +133,15 @@ def runtime_identity():
         "torch": torch.__version__,
         "native_libraries": {
             name: fingerprint(importlib.import_module(name).__file__)
-            for name in ("deep_ep._C", "deep_ep_experimental.megamoe._C")
+            for name in ("ascend_deepep._C", "deep_ep_experimental.megamoe._C")
         },
         "kernel_library": fingerprint(
             Path(importlib.import_module("deep_ep_experimental.megamoe").__file__).parent / "libmegamoe_kernel.so"
         ),
         "build_info": json.loads(
-            (Path(importlib.import_module("deep_ep").__file__).parent / "_build_info.json").read_text(encoding="utf-8")
+            (Path(importlib.import_module("ascend_deepep").__file__).parent / "_build_info.json").read_text(
+                encoding="utf-8"
+            )
         ),
         "test_sources": {
             name: fingerprint(Path(__file__).with_name(name))

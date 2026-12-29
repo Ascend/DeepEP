@@ -28,16 +28,16 @@ from pathlib import Path
 import pytest
 import torch, torch_npu
 assert not torch.npu.is_initialized(), 'Framework import already initialized an NPU'
-import deep_ep
+import ascend_deepep
 import sys
-assert 'deep_ep._C' not in sys.modules, 'DeepEP import eagerly loaded the native extension'
-directory = Path(deep_ep.__file__).resolve().parent
+assert 'ascend_deepep._C' not in sys.modules, 'DeepEP import eagerly loaded the native extension'
+directory = Path(ascend_deepep.__file__).resolve().parent
 native_present = any((directory / ('_C' + suffix)).is_file() for suffix in EXTENSION_SUFFIXES)
 # Without a constructed Buffer, this calls the inherited Mesh+Clos entry points;
 # it does not select a Direct backend or exercise communication.
 checks = (
-    (deep_ep.Buffer.dispatch, NotImplementedError, 'Buffer.dispatch is not implemented in DeepEP.'),
-    (deep_ep.ElasticBuffer.dispatch,
+    (ascend_deepep.Buffer.dispatch, NotImplementedError, 'Buffer.dispatch is not implemented in DeepEP.'),
+    (ascend_deepep.ElasticBuffer.dispatch,
      RuntimeError if native_present else NotImplementedError,
      'Buffer runtime was not initialized' if native_present
      else 'ElasticBuffer.dispatch is not implemented in DeepEP.'),
@@ -48,11 +48,11 @@ for operation, error_type, message in checks:
     assert type(caught.value) is error_type
     assert str(caught.value).startswith(message), str(caught.value)
     assert not torch.npu.is_initialized(), 'An uninitialized call initialized an NPU'
-assert deep_ep.Config().num_compute_units == 32
+assert ascend_deepep.Config().num_compute_units == 32
 assert not torch.npu.is_initialized(), 'DeepEP declarations initialized an NPU'
 print(json.dumps({'torch': torch.__version__, 'torch_npu': torch_npu.__version__,
                   'native_present': native_present, 'npu_initialized': torch.npu.is_initialized(),
-                  'deep_ep': deep_ep.__file__}))
+                  'ascend_deepep': ascend_deepep.__file__}))
 """
     environment = dict(os.environ, PYTHONPATH=str(root), PYTHONNOUSERSITE="1")
     result = subprocess.run(

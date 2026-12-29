@@ -91,7 +91,7 @@ def test_install_rejects_renamed_backend_staging(build, tmp_path, monkeypatch, o
     command = build.CheckedInstallLib(Distribution())
     command.build_dir = str(tmp_path / "build")
     command.install_dir = str(tmp_path / "install")
-    obsolete = Path(getattr(command, side)) / "deep_ep" / old
+    obsolete = Path(getattr(command, side)) / "ascend_deepep" / old
     obsolete.parent.mkdir(parents=True)
     obsolete.write_text("stale implementation")
     monkeypatch.setattr(build.install_lib, "install", lambda _: pytest.fail("must reject before copying files"))
@@ -116,7 +116,7 @@ def test_native_topology_manifest_and_direct_source_paths():
     }
     assert entries["mesh_pcie"]["transport"] == "mte"
     assert entries["global_clos"]["transport"] == "udma"
-    assert entries["mesh_pcie"]["module"] == entries["global_clos"]["module"] == "deep_ep._clos_C"
+    assert entries["mesh_pcie"]["module"] == entries["global_clos"]["module"] == "ascend_deepep._clos_C"
     for backend in ("mesh_pcie", "global_clos"):
         assert entries[backend]["device_jit"] == {"schema": 2, "scope": "dispatch", "source_root": "jit/direct"}
         assert entries[backend]["device_library"] == "libdeepep_clos_kernels.so"
@@ -360,11 +360,11 @@ def test_sdist_requires_deepjit_only_for_runtime_compilation(build, tmp_path, mo
     "members,error",
     [
         ({}, "native extension"),
-        ({"deep_ep/_C.fake.so": b"test"}, "build identity"),
+        ({"ascend_deepep/_C.fake.so": b"test"}, "build identity"),
         (
             {
-                "deep_ep/_C.fake.so": b"test",
-                "deep_ep/_build_info.json": b"{}",
+                "ascend_deepep/_C.fake.so": b"test",
+                "ascend_deepep/_build_info.json": b"{}",
                 "tests/x.py": b"",
             },
             "Unexpected",
@@ -430,10 +430,10 @@ def test_elastic_wheel_requires_device_library(tmp_path, capability, shmem_wheel
     for device_library in (False, True):
         wheel = tmp_path / f"elastic-{device_library}.whl"
         with zipfile.ZipFile(wheel, "w") as archive:
-            archive.writestr("deep_ep/_C.fake.so", b"test")
-            archive.writestr("deep_ep/deepseek-deepep.LICENSE", b"test")
+            archive.writestr("ascend_deepep/_C.fake.so", b"test")
+            archive.writestr("ascend_deepep/deepseek-deepep.LICENSE", b"test")
             archive.writestr(
-                "deep_ep/_build_info.json",
+                "ascend_deepep/_build_info.json",
                 json.dumps(
                     {
                         "communication_operations": operations,
@@ -443,7 +443,7 @@ def test_elastic_wheel_requires_device_library(tmp_path, capability, shmem_wheel
                 ),
             )
             if device_library:
-                archive.writestr("deep_ep/libdeepep_kernels.so", b"test")
+                archive.writestr("ascend_deepep/libdeepep_kernels.so", b"test")
         if device_library:
             assert validator.inspect_wheel(wheel)["communication_operations"] == operations
         else:
@@ -452,7 +452,7 @@ def test_elastic_wheel_requires_device_library(tmp_path, capability, shmem_wheel
 
 
 @pytest.mark.parametrize(
-    "missing", [None, "deep_ep/libdeepep_kernels.so", "deep_ep_experimental/megamoe/libmegamoe_kernel.so"]
+    "missing", [None, "ascend_deepep/libdeepep_kernels.so", "deep_ep_experimental/megamoe/libmegamoe_kernel.so"]
 )
 def test_combined_elastic_megamoe_wheel_requires_both_payloads(tmp_path, missing, shmem_wheel_payload):
     validator = load(ROOT / "scripts/validate_package.py")
@@ -462,9 +462,9 @@ def test_combined_elastic_megamoe_wheel_requires_both_payloads(tmp_path, missing
         "communication_operations": ["ElasticBuffer.dispatch", "ElasticBuffer.combine"],
     }
     members = {
-        "deep_ep/_C.fake.so",
-        "deep_ep/libdeepep_kernels.so",
-        "deep_ep/deepseek-deepep.LICENSE",
+        "ascend_deepep/_C.fake.so",
+        "ascend_deepep/libdeepep_kernels.so",
+        "ascend_deepep/deepseek-deepep.LICENSE",
         "deep_ep_experimental/megamoe/__init__.py",
         "deep_ep_experimental/megamoe/api.py",
         "deep_ep_experimental/megamoe/_bf16.py",
@@ -478,7 +478,7 @@ def test_combined_elastic_megamoe_wheel_requires_both_payloads(tmp_path, missing
     wheel = tmp_path / "combined.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
         info["shmem_runtime"] = shmem_wheel_payload(archive)
-        archive.writestr("deep_ep/_build_info.json", json.dumps(info))
+        archive.writestr("ascend_deepep/_build_info.json", json.dumps(info))
         for name in sorted(members - {missing}):
             archive.writestr(name, b"fixture")
     if missing is None:
@@ -564,7 +564,7 @@ def test_dispatch_build_requires_framework_and_vendored_sources(build, monkeypat
 @pytest.fixture
 def source_native(build, monkeypatch, tmp_path):
     source = tmp_path / "checkout"
-    package = source / "deep_ep"
+    package = source / "ascend_deepep"
     package.mkdir(parents=True)
     probe = package / "probe"
     try:
@@ -721,7 +721,7 @@ def test_aot_skip_build_rejects_stale_jit_staging(build, monkeypatch, tmp_path, 
     command = build.CheckedInstallLib(Distribution())
     command.build_dir = str(tmp_path / "build")
     command.install_dir = str(tmp_path / "install")
-    path = Path(getattr(command, side)) / "deep_ep" / stale
+    path = Path(getattr(command, side)) / "ascend_deepep" / stale
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({"dispatch_jit_enabled": True}))
     with pytest.raises(RuntimeError, match="Stale .*JIT staging"):
@@ -736,7 +736,7 @@ def test_skip_build_install_preserves_direct_aot_library(build, monkeypatch, tmp
     command = build.CheckedInstallLib(Distribution())
     command.build_dir = str(tmp_path / "build")
     command.install_dir = str(tmp_path / "install")
-    required = Path(getattr(command, side)) / "deep_ep/libdeepep_clos_kernels.so"
+    required = Path(getattr(command, side)) / "ascend_deepep/libdeepep_clos_kernels.so"
     required.parent.mkdir(parents=True)
     required.write_bytes(b"non-Dispatch AOT library")
     calls = []
@@ -810,12 +810,12 @@ def test_direct_jit_wheel_requires_complete_source_closure(build, tmp_path, shme
         manifest.pop(missing)
     wheel = tmp_path / "direct-jit.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
-        archive.writestr("deep_ep/_C.fake.so", b"Host fixture")
-        archive.writestr("deep_ep/libdeepep_kernels.so", b"Mesh AOT library")
+        archive.writestr("ascend_deepep/_C.fake.so", b"Host fixture")
+        archive.writestr("ascend_deepep/libdeepep_kernels.so", b"Mesh AOT library")
         if fault != "missing_host":
-            archive.writestr("deep_ep/_clos_C.fake.so", b"Direct Host fixture")
+            archive.writestr("ascend_deepep/_clos_C.fake.so", b"Direct Host fixture")
         if fault != "missing_library":
-            archive.writestr("deep_ep/libdeepep_clos_kernels.so", b"non-Dispatch AOT library")
+            archive.writestr("ascend_deepep/libdeepep_clos_kernels.so", b"non-Dispatch AOT library")
         archive.writestr("licenses/deepseek-deepep.LICENSE", b"license")
         info["shmem_runtime"] = shmem_wheel_payload(archive)
         dynamic = fault in ("dynamic", "missing_archive")
@@ -823,14 +823,16 @@ def test_direct_jit_wheel_requires_complete_source_closure(build, tmp_path, shme
         info["shmem"] = {"metadata_mode": "dynamic" if dynamic else "fixed", "sha256": hashes}
         for name in ("include/shmem.h", "src/device/gm2gm/shmemi_device_cc.h"):
             hashes[name] = hashlib.sha256(b"header").hexdigest()
-            archive.writestr("deep_ep/_kernel_src/shmem/" + name, b"corrupt" if fault == "sdk_header" else b"header")
+            archive.writestr(
+                "ascend_deepep/_kernel_src/shmem/" + name, b"corrupt" if fault == "sdk_header" else b"header"
+            )
         if dynamic:
             hashes["lib/libshmem_device.a"] = hashlib.sha256(b"device").hexdigest()
             if fault != "missing_archive":
-                archive.writestr("deep_ep/.libs/libshmem_device.a", b"device")
-        archive.writestr("deep_ep/_build_info.json", json.dumps(info))
+                archive.writestr("ascend_deepep/.libs/libshmem_device.a", b"device")
+        archive.writestr("ascend_deepep/_build_info.json", json.dumps(info))
         for name, data in sources.items():
-            archive.writestr("deep_ep/jit/" + name, data)
+            archive.writestr("ascend_deepep/jit/" + name, data)
     if fault not in (None, "dynamic"):
         with pytest.raises(RuntimeError, match="JIT|Direct.*(?:extension|library)"):
             validator.inspect_wheel(wheel)
@@ -851,22 +853,22 @@ def test_aot_wheel_excludes_dispatch_jit(tmp_path, shmem_wheel_payload, fault):
         info["dispatch_jit_enabled"] = True
     wheel = tmp_path / "aot.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
-        archive.writestr("deep_ep/_C.fake.so", b"Mesh Host")
-        archive.writestr("deep_ep/_clos_C.fake.so", b"Direct Host")
+        archive.writestr("ascend_deepep/_C.fake.so", b"Mesh Host")
+        archive.writestr("ascend_deepep/_clos_C.fake.so", b"Direct Host")
         archive.writestr("licenses/deepseek-deepep.LICENSE", b"license")
         if fault != "mesh":
-            archive.writestr("deep_ep/libdeepep_kernels.so", b"Mesh AOT")
+            archive.writestr("ascend_deepep/libdeepep_kernels.so", b"Mesh AOT")
         if fault != "direct":
-            archive.writestr("deep_ep/libdeepep_clos_kernels.so", b"Direct AOT")
+            archive.writestr("ascend_deepep/libdeepep_clos_kernels.so", b"Direct AOT")
         stale = {
             "jit": "jit/DeepJIT.LICENSE",
             "sdk": "_kernel_src/shmem/include/shmem.h",
             "archive": ".libs/libshmem_device.a",
         }
         if fault in stale:
-            archive.writestr("deep_ep/" + stale[fault], b"stale")
+            archive.writestr("ascend_deepep/" + stale[fault], b"stale")
         info["shmem_runtime"] = shmem_wheel_payload(archive)
-        archive.writestr("deep_ep/_build_info.json", json.dumps(info))
+        archive.writestr("ascend_deepep/_build_info.json", json.dumps(info))
     if fault:
         with pytest.raises(RuntimeError, match="JIT|Device library"):
             validator.inspect_wheel(wheel)
@@ -944,16 +946,16 @@ def test_wheel_shmem_runtime_integrity(tmp_path, shmem_wheel_payload, fault):
     wheel = tmp_path / "bundle.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
         hashes = shmem_wheel_payload(archive)
-        archive.writestr("deep_ep/_C.fake.so", "fixture")
+        archive.writestr("ascend_deepep/_C.fake.so", "fixture")
         archive.writestr("licenses/deepseek-deepep.LICENSE", "fixture")
         if fault == "manifest":
             hashes.pop("libshmem.so")
         archive.writestr(
-            "deep_ep/_build_info.json", json.dumps({"communication_operations": [], "shmem_runtime": hashes})
+            "ascend_deepep/_build_info.json", json.dumps({"communication_operations": [], "shmem_runtime": hashes})
         )
     with zipfile.ZipFile(wheel) as archive:
         members = {name: archive.read(name) for name in archive.namelist()}
-    target = "deep_ep/.libs/libshmem_utils.so"
+    target = "ascend_deepep/.libs/libshmem_utils.so"
     if fault == "missing":
         members.pop(target)
     elif fault == "checksum":
@@ -961,7 +963,7 @@ def test_wheel_shmem_runtime_integrity(tmp_path, shmem_wheel_payload, fault):
     elif fault == "license":
         members.pop("licenses/cann.LICENSE")
     elif fault == "extra":
-        members["deep_ep/.libs/old.so"] = b"old SDK"
+        members["ascend_deepep/.libs/old.so"] = b"old SDK"
     with zipfile.ZipFile(wheel, "w") as archive:
         for name, data in members.items():
             archive.writestr(name, data)
@@ -1075,7 +1077,7 @@ def test_packaging_uses_cmake_capabilities_and_removes_old_library(
     monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", "ON" if beta else "OFF")
     monkeypatch.setenv("DEEPEP_BUILD_EP_GMM_FUSED", "OFF")
     monkeypatch.setenv("CMAKE_BUILD_PARALLEL_LEVEL", "6")
-    ext = Extension("deep_ep._C", sources=[])
+    ext = Extension("ascend_deepep._C", sources=[])
     command = build.CMakeBuild(Distribution({"ext_modules": [ext]}))
     command.ensure_finalized()
     command.build_temp = str(tmp_path / "temp")

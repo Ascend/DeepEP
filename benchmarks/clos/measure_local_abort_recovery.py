@@ -127,7 +127,7 @@ def main():
     import torch
     import torch.distributed as dist
     import test_multi_buffer as checks
-    from deep_ep import ElasticBuffer
+    from ascend_deepep import ElasticBuffer
 
     rank = int(os.environ["RANK"])
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))

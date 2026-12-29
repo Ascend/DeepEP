@@ -38,8 +38,8 @@ def _initialize(module, library_root):
     header = root / "jit/direct/common/types.h"
     if not header.is_file() or hashlib.sha256(header.read_bytes()).hexdigest() != module.direct_jit_types_sha256:
         raise RuntimeError("Direct JIT tiling header does not match the Host extension; rebuild the package")
-    from deep_ep import _jit as shared
-    from deep_ep._native import require_native
+    from ascend_deepep import _jit as shared
+    from ascend_deepep._native import require_native
 
     # The core loader owns the single bundled SHMEM runtime.
     native = require_native("Direct JIT SHMEM dependency")

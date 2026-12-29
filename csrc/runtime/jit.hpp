@@ -47,7 +47,7 @@ inline void initialize(const std::string& library_root, const std::vector<std::s
 // The caller holds mutex: DeepJIT parser/memory-cache accesses are serialized.
 inline ContextState& current_state()
 {
-    if (!configuration) throw std::runtime_error("DeepEP JIT must be initialized through deep_ep");
+    if (!configuration) throw std::runtime_error("DeepEP JIT must be initialized through ascend_deepep");
     aclrtContext context = nullptr;
     DJ_ACL_CHECK(aclrtGetCurrentContext(&context));
     DJ_HOST_ASSERT(context != nullptr, "Dispatch JIT requires an active ACL context");

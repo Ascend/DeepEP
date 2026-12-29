@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from deep_ep import _machine
+from ascend_deepep import _machine
 
 
 @pytest.fixture
@@ -50,10 +50,10 @@ def test_cross_host_mesh_pcie_is_rejected(monkeypatch, ep_group, automatic, host
 
 @pytest.mark.parametrize("api_name", ["Buffer", "ElasticBuffer"])
 def test_cross_host_mesh_pcie_fails_before_backend_construction(monkeypatch, ep_group, api_name):
-    import deep_ep
-    from deep_ep import buffer as legacy
-    from deep_ep.backends import global_clos, mesh_pcie
-    from deep_ep.buffers import elastic
+    import ascend_deepep
+    from ascend_deepep import buffer as legacy
+    from ascend_deepep.backends import global_clos, mesh_pcie
+    from ascend_deepep.buffers import elastic
 
     def unexpected(*args, **kwargs):
         pytest.fail("attempted backend construction for a cross-host EP group")
@@ -62,7 +62,7 @@ def test_cross_host_mesh_pcie_fails_before_backend_construction(monkeypatch, ep_
     monkeypatch.setattr(elastic, "require_native", lambda _: None)
     monkeypatch.setattr(global_clos, "buffer_class", unexpected)
     monkeypatch.setattr(mesh_pcie, "buffer_class", unexpected)
-    public = getattr(deep_ep, api_name)
+    public = getattr(ascend_deepep, api_name)
     monkeypatch.setattr(public.__bases__[0], "__init__", unexpected)
     with pytest.raises(ValueError, match="cross-host EP"):
         public(ep_group("AAAABBBB"), machine_type="mesh_pcie")
@@ -70,7 +70,7 @@ def test_cross_host_mesh_pcie_fails_before_backend_construction(monkeypatch, ep_
 
 @pytest.mark.parametrize("mode,board", [("auto", 0x03), ("auto", 0x07), ("mesh_clos", None), ("pod", None)])
 def test_cross_host_pod_uses_mesh_elastic_buffer(monkeypatch, ep_group, mode, board):
-    import deep_ep
+    import ascend_deepep
 
     group = ep_group("A" * 8 + "B" * 8)
     probes, calls = [], []
@@ -81,7 +81,7 @@ def test_cross_host_pod_uses_mesh_elastic_buffer(monkeypatch, ep_group, mode, bo
         probes.append("detect")
         return {"machine_type": "mesh_clos", "source": "dcmi_board_rule", "physical_device": 5, "board": board}
 
-    public = deep_ep.ElasticBuffer
+    public = ascend_deepep.ElasticBuffer
     monkeypatch.setattr(sys.modules[public.__module__], "require_native", lambda _: None)
     monkeypatch.setattr(_machine, "detect", detect)
     monkeypatch.setattr(_machine, "physical_device", lambda: pytest.fail("unexpected physical device query"))
@@ -123,10 +123,10 @@ def test_cross_host_pod_keeps_backend_for_any_rank_order(monkeypatch, ep_group, 
 @pytest.mark.parametrize("api_name", ["Buffer", "ElasticBuffer"])
 @pytest.mark.parametrize("hosts,counts", [("AAAABBBB", [4, 4]), ("AABC", [2, 1, 1])])
 def test_cross_host_global_clos_constructs_udma_backend(monkeypatch, ep_group, api_name, hosts, counts):
-    import deep_ep
-    from deep_ep.backends import global_clos
+    import ascend_deepep
+    from ascend_deepep.backends import global_clos
 
-    public = getattr(deep_ep, api_name)
+    public = getattr(ascend_deepep, api_name)
     group = ep_group(hosts)
     monkeypatch.setattr(sys.modules[public.__module__], "require_native", lambda _: None)
     monkeypatch.setattr(_machine, "detect", lambda _: {"machine_type": "global_clos", "source": "rootinfo"})
@@ -150,15 +150,15 @@ def test_cross_host_global_clos_constructs_udma_backend(monkeypatch, ep_group, a
 
 @pytest.mark.parametrize("hosts", [("A", "A", "B", "B"), (None,) * 4, ("A", "A", "B", None)])
 def test_global_clos_does_not_require_an_extra_host_collective(monkeypatch, ep_group, hosts):
-    import deep_ep
-    from deep_ep.backends import global_clos
+    import ascend_deepep
+    from ascend_deepep.backends import global_clos
 
     group = ep_group(hosts)
     gather = Mock(wraps=_machine.gather_records)
     identity = Mock(side_effect=OSError("boot ID unavailable")) if hosts[0] is None else Mock(return_value=hosts[0])
     monkeypatch.setattr(_machine, "host_identity", identity)
     monkeypatch.setattr(_machine, "gather_records", gather)
-    monkeypatch.setattr(sys.modules[deep_ep.ElasticBuffer.__module__], "require_native", lambda _: None)
+    monkeypatch.setattr(sys.modules[ascend_deepep.ElasticBuffer.__module__], "require_native", lambda _: None)
 
     class Backend:
         def __init__(self, group, transport):
@@ -166,7 +166,7 @@ def test_global_clos_does_not_require_an_extra_host_collective(monkeypatch, ep_g
             assert _machine.placement_hosts(group) == ()
 
     monkeypatch.setattr(global_clos, "buffer_class", lambda _: Backend)
-    buffer = deep_ep.ElasticBuffer(group, machine_type="global_clos")
+    buffer = ascend_deepep.ElasticBuffer(group, machine_type="global_clos")
     if None in hosts:
         assert "cross_host" not in buffer.machine_selection
     else:
@@ -177,10 +177,10 @@ def test_global_clos_does_not_require_an_extra_host_collective(monkeypatch, ep_g
 
 
 def test_nested_construction_restores_placement_after_error(monkeypatch):
-    import deep_ep
+    import ascend_deepep
 
     outer, inner = object(), object()
-    public = deep_ep.ElasticBuffer
+    public = ascend_deepep.ElasticBuffer
     monkeypatch.setattr(sys.modules[public.__module__], "require_native", lambda _: None)
 
     def gather(group, record):
@@ -219,23 +219,23 @@ def test_host_query_error_is_exchanged(monkeypatch):
 
 
 def test_explicit_rank_world_without_ep_group_keeps_upstream_init(monkeypatch):
-    import deep_ep
-    from deep_ep.buffers import elastic
+    import ascend_deepep
+    from ascend_deepep.buffers import elastic
 
     calls = []
     monkeypatch.setattr(elastic, "require_native", lambda _: None)
     monkeypatch.setattr(_machine, "host_identity", lambda: pytest.fail("unexpected host lookup"))
     monkeypatch.setattr(_machine, "gather_records", lambda *_: pytest.fail("unexpected EP collective"))
-    monkeypatch.setattr(deep_ep.ElasticBuffer.__bases__[0], "__init__", lambda self, **kw: calls.append(kw))
-    buffer = deep_ep.ElasticBuffer(rank=0, world_size=8, machine_type="mesh_clos")
+    monkeypatch.setattr(ascend_deepep.ElasticBuffer.__bases__[0], "__init__", lambda self, **kw: calls.append(kw))
+    buffer = ascend_deepep.ElasticBuffer(rank=0, world_size=8, machine_type="mesh_clos")
     assert calls == [{"rank": 0, "world_size": 8}]
     assert buffer.machine_selection == {"machine_type": "mesh_clos", "source": "explicit"}
 
 
 def test_cross_host_mesh_v1_preserves_resource_constructor(monkeypatch, ep_group):
-    import deep_ep
-    from deep_ep import buffer as legacy
-    from deep_ep.backends.mesh_clos import buffer as mesh
+    import ascend_deepep
+    from ascend_deepep import buffer as legacy
+    from ascend_deepep.backends.mesh_clos import buffer as mesh
 
     group = ep_group("AB")
     runtime = Mock()
@@ -244,11 +244,11 @@ def test_cross_host_mesh_v1_preserves_resource_constructor(monkeypatch, ep_group
     monkeypatch.setattr(mesh, "require_native", lambda _: None)
     monkeypatch.setattr(mesh, "Runtime", runtime)
 
-    buf = deep_ep.Buffer(group, machine_type="mesh_clos", num_scaleup_bytes=4 << 20, explicitly_destroy=True)
+    buf = ascend_deepep.Buffer(group, machine_type="mesh_clos", num_scaleup_bytes=4 << 20, explicitly_destroy=True)
     assert buf.machine_selection["cross_host"] is True
     assert buf.machine_selection["rank_hosts"] == (0, 1)
     with pytest.raises(NotImplementedError, match="single-domain MTE"):
-        deep_ep.Buffer(None, comm=group, machine_type="mesh_clos", explicitly_destroy=True)
+        ascend_deepep.Buffer(None, comm=group, machine_type="mesh_clos", explicitly_destroy=True)
     runtime.assert_called_once_with(group, 4 << 20)
 
 
@@ -270,9 +270,9 @@ def test_mesh_runtime_uses_ep_rank_order(
     pytest.importorskip("torch")
     import torch.distributed as dist
     from types import SimpleNamespace
-    import deep_ep
-    from deep_ep import _runtime
-    from deep_ep.backends.mesh_clos import elastic
+    import ascend_deepep
+    from ascend_deepep import _runtime
+    from ascend_deepep.backends.mesh_clos import elastic
 
     group = ep_group(host_layout)
     monkeypatch.setattr(_machine, "detect", lambda _: {"machine_type": "mesh_clos", "source": "test"})
@@ -294,7 +294,7 @@ def test_mesh_runtime_uses_ep_rank_order(
         Runtime=runtime,
         create_combine_runtime=combine,
     )
-    for module in (sys.modules[deep_ep.ElasticBuffer.__module__], elastic, _runtime):
+    for module in (sys.modules[ascend_deepep.ElasticBuffer.__module__], elastic, _runtime):
         monkeypatch.setattr(module, "require_native", lambda _: native)
     monkeypatch.setattr(_runtime, "rank_and_world", lambda *args: (0, world))
     monkeypatch.setattr(_runtime, "endpoint", lambda: "tcp://127.0.0.1:18181")
@@ -311,13 +311,13 @@ def test_mesh_runtime_uses_ep_rank_order(
     if route_error:
         # Rank 0 must call abort_initialization() when rank 15 reports an error, even if its own checks passed.
         with pytest.raises(RuntimeError, match=f"EP rank 15: {route_error}") as raised:
-            deep_ep.ElasticBuffer(**args)
+            ascend_deepep.ElasticBuffer(**args)
         if abort.side_effect:
             assert "SHMEM cleanup failed" in raised.value.__notes__[0]
         abort.assert_called_once()
         close.assert_not_called()
     else:
-        buffer = deep_ep.ElasticBuffer(**args)
+        buffer = ascend_deepep.ElasticBuffer(**args)
         assert buffer.machine_type == "mesh_clos"
         assert buffer._runtime.ht_route_check_pending == (host_layout != "AAAA" and not combine_only)
         buffer.destroy()

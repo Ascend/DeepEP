@@ -39,8 +39,8 @@ python scripts/build_shmem.py
 本入口按锁定版本和上游默认配置构建 SHMEM。
 
 Python sdist/wheel 不携带这两个子模块源码；从 sdist 构建时需设置上述两个外部路径（基础 OFF 构建不需要 CATLASS）。
-wheel 携带构建所用 SDK 的四个 SHMEM 运行库，位于 `deep_ep/.libs/`，适用上述 `cann.LICENSE`；
-实际 SDK 提交及库哈希记录于 `deep_ep/_build_info.json`。CANN 和驱动由部署环境提供，安装后无需额外配置 SHMEM 路径。
+wheel 携带构建所用 SDK 的四个 SHMEM 运行库，位于 `ascend_deepep/.libs/`，适用上述 `cann.LICENSE`；
+实际 SDK 提交及库哈希记录于 `ascend_deepep/_build_info.json`。CANN 和驱动由部署环境提供，安装后无需额外配置 SHMEM 路径。
 完整编译命令见 [构建说明](../docs/build.md) 与 [MegaMoE README](../experiments/megamoe/README.md)。
 
 ## EpGmmFused 依赖

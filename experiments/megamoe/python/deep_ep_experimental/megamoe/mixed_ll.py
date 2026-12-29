@@ -1,6 +1,6 @@
 """Serial precision changes on a single DeepEP work stream."""
 
-from deep_ep._runtime import integer
+from ascend_deepep._runtime import integer
 from . import api
 from .validation import collective_check
 
