@@ -5,18 +5,18 @@ from types import SimpleNamespace
 
 import pytest
 
-from deep_ep import _machine
+from ascend_deepep import _machine
 
 
 @pytest.fixture
 def public_runtime(monkeypatch, api):
     dist = pytest.importorskip("torch.distributed")
-    import deep_ep
-    from deep_ep.backends import mesh_pcie as _card_adapter
-    from deep_ep import buffer as legacy
-    from deep_ep.buffers import elastic
-    from deep_ep.backends.direct import buffer as source_v1, elastic as source_v2
-    from deep_ep.utils import kernel_trace
+    import ascend_deepep
+    from ascend_deepep.backends import mesh_pcie as _card_adapter
+    from ascend_deepep import buffer as legacy
+    from ascend_deepep.buffers import elastic
+    from ascend_deepep.backends.direct import buffer as source_v1, elastic as source_v2
+    from ascend_deepep.utils import kernel_trace
 
     calls = []
     group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
@@ -95,7 +95,7 @@ def public_runtime(monkeypatch, api):
         monkeypatch.setattr(module, "get_global_comm_stream", lambda: SimpleNamespace(synchronize=lambda: None))
     monkeypatch.setattr(source_v2, "_validate_group_consensus", lambda *args: None)
     monkeypatch.setattr(source_v2.ElasticBuffer, "barrier", lambda *args, **kw: calls.append(("barrier",)))
-    return deep_ep, group, calls
+    return ascend_deepep, group, calls
 
 
 @pytest.mark.parametrize("api", ["Buffer", "ElasticBuffer"])

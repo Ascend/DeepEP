@@ -7,7 +7,7 @@ Modified by Joyce_An 2026
 
 wheel 包含 Host 运行时、已编译的 Notify 和 Combine，以及所选模式的 Dispatch。输入和执行约束见 [Elastic 接口](elastic.md)，资源与事件见 [API 指南](api.md)。
 MegaMoE 和 EpGmmFused 各有一个可选构建开关。启用 MegaMoE 后，推理与训练一起构建。
-包名为 `ascend-deepep`，导入名仍为 `deep_ep`；不要与其他提供 `deep_ep` 的包装在同一环境。
+发行包名为 `ascend-deepep`，Python 主导入名为 `ascend_deepep`。从旧版本迁移时，将项目中的 `import deep_ep` 和 `from deep_ep import ...` 改为 `ascend_deepep`。新版 wheel 将 `deep_ep` 顶层包留给其他发行包。与其他 NPU 库在同一进程使用时，还需在匹配的 Torch、torch_npu 和 CANN 环境下验证原生加载与通信初始化。
 
 ## Dispatch 构建模式
 
@@ -44,9 +44,9 @@ unset DEEPEP_DISPATCH_JIT
 python - <<'PY'
 import json
 from pathlib import Path
-import deep_ep
+import ascend_deepep
 
-info = Path(deep_ep.__file__).with_name("_build_info.json")
+info = Path(ascend_deepep.__file__).with_name("_build_info.json")
 print(json.loads(info.read_text())["dispatch_jit_enabled"])
 PY
 ```
@@ -70,7 +70,7 @@ DeepEP wheel。切回固定模式时执行 `python scripts/build_shmem.py --rebu
 
 DeepEP 根据安装头文件自动选择编译方式，不需要额外定义 `ACLSHMEM_DYNAMIC_META`。
 动态模式会在首次原生后端使用时、创建 Buffer 前加载两个主要 kernel 库，并保持模块驻留；
-普通 `import deep_ep` 仍不加载驱动或设备库。应用中的其他 SHMEM 算子也必须在第一次
+普通 `import ascend_deepep` 仍不加载驱动或设备库。应用中的其他 SHMEM 算子也必须在第一次
 SHMEM 初始化前加载，且使用同模式的 SDK 编译。运行时须提供 `aclrtGetSymbolAddress`，
 同时满足本仓 CANN/芯片要求。此次接入范围不包含可选 MegaMoE。
 
@@ -189,9 +189,9 @@ python scripts/record_shmem_sdk.py --sdk "$SHMEM_ROOT" \
 不同工具链、SDK、Python 环境和构建模式使用不同指纹目录；源码哈希仅用于标识产物，
 修改 Python、测试或单个 kernel 不切换整个构建目录。`DEEPEP_BUILD_MEGAMOE` 默认 OFF；
 ON 的构建与使用方式见 [MegaMoE 文档](../experiments/megamoe/README.md)。
-安装产物没有构建机绝对 RPATH。`deep_ep/.libs/` 携带 `libshmem.so`、`libshmem_utils.so`、
+安装产物没有构建机绝对 RPATH。`ascend_deepep/.libs/` 携带 `libshmem.so`、`libshmem_utils.so`、
 `aclshmem_bootstrap_config_store.so` 和 `aclshmem_bootstrap_uid.so`，哈希记录在 `_build_info.json` 中。
-启用 Dispatch JIT 或 MegaMoE 时，wheel 还包含 `deep_ep/_kernel_src/shmem/` 中的 SDK 头文件，动态模式下另含 `deep_ep/.libs/libshmem_device.a`。
+启用 Dispatch JIT 或 MegaMoE 时，wheel 还包含 `ascend_deepep/_kernel_src/shmem/` 中的 SDK 头文件，动态模式下另含 `ascend_deepep/.libs/libshmem_device.a`。
 V1/V2 首次加载原生扩展时先校验并加载包内 SHMEM 运行库。Dispatch JIT 初始化时另行核对 SDK 头文件和动态模式所需的设备归档。
 安装后只需加载匹配的 CANN 环境，不需要设置 `SHMEM_ROOT` 或向 `LD_LIBRARY_PATH` 添加 SHMEM 路径。
 `SHMEM_ROOT` 仅用于构建时选择 SDK，不能覆盖已安装 wheel 的运行库。
@@ -227,7 +227,7 @@ python -m pip install -v --force-reinstall --no-build-isolation --no-deps .
 ```
 
 这条命令会编译 Host 和 Device、生成 wheel 并安装到当前 Python 环境。
-在本地源码目录构建时，还会自动为 `deep_ep/` 准备原生扩展、设备库、SHMEM 运行库目录和构建信息的软链接，
+在本地源码目录构建时，还会自动为 `ascend_deepep/` 准备原生扩展、设备库、SHMEM 运行库目录和构建信息的软链接，
 无需额外执行开发安装命令，也不修改 `PYTHONPATH`。从仓库根目录启动、或 `PYTHONPATH` 含仓库路径/空项时，
 源码包可以加载同一次构建的完整产物。软链接经 `.native-build` 指向 `build/source-native/` 中的独立副本，
 全部产物准备完成后切换；不会借用其他安装包的扩展，也不会覆盖手工放置的普通文件或非本流程管理的链接。

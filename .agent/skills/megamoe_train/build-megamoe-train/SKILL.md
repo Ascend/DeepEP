@@ -85,7 +85,7 @@ export CATLASS_ROOT="$PWD/third-party/catlass"
 
 已有与当前锁文件匹配的 SDK 时，设置其实际 `SHMEM_ROOT` 并复用，跳过 SHMEM 构建；CATLASS 也可通过 `CATLASS_ROOT` 指向固定版本源码。准备脚本拒绝覆盖已有构建时，不把 `--rebuild` 当作默认重试步骤。
 
-`SHMEM_ROOT` 只选择构建 SDK。完整 wheel 将其运行库放入 `deep_ep/.libs`，并记录哈希；安装后根加载器校验并使用包内运行库，不从外部 SDK 回退加载。
+`SHMEM_ROOT` 只选择构建 SDK。完整 wheel 将其运行库放入 `ascend_deepep/.libs`，并记录哈希；安装后根加载器校验并使用包内运行库，不从外部 SDK 回退加载。
 
 离线环境需要完整的仓库、子模块及构建依赖；普通源码 ZIP 不能替代 SHMEM 构建所需的 Git 子模块身份。使用用户提供的离线 wheel 目录安装 Python 构建工具：
 
@@ -172,14 +172,14 @@ import sys
 
 import torch
 import torch_npu
-import deep_ep
-from deep_ep._native import require_native
+import ascend_deepep
+from ascend_deepep._native import require_native
 
 core_native = require_native("MegaMoE installation check")
 from deep_ep_experimental.megamoe import SymmBuffer, bf16_mega_moe, fp8_fp4_mega_moe
 from deep_ep_experimental.megamoe import _C as megamoe_native
 
-info = json.loads((Path(deep_ep.__file__).parent / "_build_info.json").read_text())
+info = json.loads((Path(ascend_deepep.__file__).parent / "_build_info.json").read_text())
 assert info["megamoe"]["enabled"]
 print("Python:", sys.executable)
 print("Core extension:", core_native.__file__)

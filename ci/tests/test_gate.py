@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -53,6 +54,51 @@ class GateTests(unittest.TestCase):
                     prepare(Path("/ci/source"), Path("/ci/output"), env)
                     git.assert_not_called()
                     scope["run"].assert_not_called()
+
+    @unittest.skipUnless(shutil.which("bash") and os.name == "posix", "Requires Linux shell tools")
+    def test_pr_container_builds_changed_shmem_pin_in_job_directory(self):
+        with tempfile.TemporaryDirectory() as location:
+            root = Path(location)
+            source = root / "source"
+            (source / "ci").mkdir(parents=True)
+            launcher = source / "ci/run_a5.sh"
+            shutil.copyfile(ROOT / "ci/run_a5.sh", launcher)
+            config = root / "deepep-ci/runner.env"
+            config.parent.mkdir()
+            config.write_text(
+                "DEEPEP_CI_DEVICES=0,1 DEEPEP_CI_MASTER_PORT=19090 DEEPEP_CI_SHMEM_PORT=19091\n"
+                'SHMEM_ROOT="$HOME/shared" ASCEND_HOME_PATH="$HOME/cann" DEEPEP_CI_LOCK="$HOME/lock"\n'
+                'DEEPEP_CI_PYTHON="$HOME/bin/ci-python"\n'
+            )
+            tools = root / "bin"
+            tools.mkdir()
+            scripts = {
+                "g++": "exit 0",
+                "git": 'case "$*" in *base:third-party/shmem) printf "%040d\\n" 1;; '
+                '*HEAD:third-party/shmem) printf "%040d\\n" 2;; *"submodule update"*) :;; *) exit 1;; esac',
+                "ci-python": 'case "$1" in */build_shmem.py) sdk="$HOME/source/third-party/shmem/install/shmem"; '
+                'mkdir -p "$sdk"; echo built > "$sdk/deepep-sdk.json";; '
+                '*/record_shmem_sdk.py) test -f "$3/deepep-sdk.json";; '
+                '*/run_a5.py) printf "%s\\n" "$SHMEM_ROOT";; *) exit 1;; esac',
+            }
+            for name, code in scripts.items():
+                executable = tools / name
+                executable.write_text(f"#!/bin/bash\n{code}\n")
+                executable.chmod(0o700)
+            env = dict(os.environ, HOME=location, PATH=f"{tools}{os.pathsep}{os.environ['PATH']}", CI_PR="101")
+            env.update(CI_BASE_SHA="base", CI_MODE="auto")
+            command = ["bash", str(launcher), str(source), str(root / "results")]
+            host = subprocess.check_output(command, env=env, text=True).splitlines()
+            self.assertEqual(host[-1], str(root / "deepep-ci/shmem-sdks" / f"{2:040d}"))
+            self.assertFalse((source / "third-party/shmem/install").exists())
+
+            sdk = root / "container/shmem-sdk"
+            container = subprocess.check_output(
+                command, env=dict(env, CI_MODE="default", DEEPEP_CI_PR_SHMEM_ROOT=str(sdk)), text=True
+            ).splitlines()
+            self.assertEqual(container[-1], str(sdk))
+            self.assertEqual((sdk / "deepep-sdk.json").read_text(), "built\n")
+            self.assertFalse((root / "shared").exists())
 
     def test_jit_dependencies_use_trusted_urls_and_pr_gitlinks(self):
         prepare = runner["prepare_jit_dependencies"]
@@ -200,6 +246,7 @@ int aclrtGetDeviceInfo(int device, aclDeviceInfo attr, int64_t* value) {
             launcher = root / "source/ci/run_a5.sh"
             launcher.parent.mkdir()
             launcher.write_text(
+                'test "$DEEPEP_CI_PR_SHMEM_ROOT" = "$DEEPEP_CI_WORK/shmem-sdk" || exit 1\n'
                 'source "$HOME/deepep-ci/runner.env"\necho "$DEEPEP_CI_ASSIGNED_DEVICES $DEEPEP_CI_DEVICES"\n'
                 'mkdir -p "$2/default/mesh_pcie-dispatch-t32"\n'
                 'echo "{}" > "$2/default/mesh_pcie-dispatch-t32/rank-0.json"\n'

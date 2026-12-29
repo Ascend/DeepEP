@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from deep_ep import _machine
+from ascend_deepep import _machine
 
 
 def card_topology():
@@ -88,9 +88,9 @@ def test_card_without_rootinfo_uses_board_rule(monkeypatch):
 @pytest.fixture
 def card(monkeypatch):
     pytest.importorskip("torch")
-    from deep_ep import buffer as legacy
-    from deep_ep.backends import mesh_pcie as _card_adapter
-    from deep_ep.buffers import elastic
+    from ascend_deepep import buffer as legacy
+    from ascend_deepep.backends import mesh_pcie as _card_adapter
+    from ascend_deepep.buffers import elastic
 
     monkeypatch.setattr(legacy, "require_native", lambda _: None)
     monkeypatch.setattr(elastic, "require_native", lambda _: None)
@@ -113,40 +113,40 @@ def test_host_identity_requires_valid_boot_id(monkeypatch, value):
 
 
 def test_card_selection_preserves_constructor_options(card, monkeypatch):
-    import deep_ep
+    import ascend_deepep
 
     group = object()
     constructor = Mock(return_value=SimpleNamespace())
     monkeypatch.setattr(card, "buffer_class", lambda _: constructor)
-    deep_ep.ElasticBuffer(group, machine_type="mesh_pcie", udma_schedule="peer", num_bytes=123456)
+    ascend_deepep.ElasticBuffer(group, machine_type="mesh_pcie", udma_schedule="peer", num_bytes=123456)
     constructor.assert_called_once_with(group, transport="mte", udma_schedule="peer", num_bytes=123456)
 
 
 def test_incompatible_schedule_rejected_collectively(card):
-    import deep_ep
+    import ascend_deepep
 
     with pytest.raises(RuntimeError, match="selection failed collectively.*UDMA token schedule"):
-        deep_ep.ElasticBuffer(object(), machine_type="mesh_pcie", udma_schedule="token")
+        ascend_deepep.ElasticBuffer(object(), machine_type="mesh_pcie", udma_schedule="token")
 
 
 def test_card_requires_same_host_and_group(card, monkeypatch):
-    import deep_ep
+    import ascend_deepep
 
     with pytest.raises(ValueError, match="requires an EP"):
-        deep_ep.Buffer(None, machine_type="mesh_pcie")
+        ascend_deepep.Buffer(None, machine_type="mesh_pcie")
     monkeypatch.setattr(_machine, "gather_records", lambda _, record: [record, {**record, "host": "another-host"}])
     with pytest.raises(ValueError, match="cross-host EP.*mesh_pcie"):
-        deep_ep.Buffer(object(), machine_type="mesh_pcie")
+        ascend_deepep.Buffer(object(), machine_type="mesh_pcie")
     monkeypatch.setattr(_machine, "gather_records", lambda _, record: [record, {**record, "error": "boot ID missing"}])
     with pytest.raises(RuntimeError, match="boot ID missing"):
-        deep_ep.Buffer(object(), machine_type="mesh_pcie")
+        ascend_deepep.Buffer(object(), machine_type="mesh_pcie")
 
 
 @pytest.mark.parametrize("kind", ["Buffer", "ElasticBuffer"])
 @pytest.mark.parametrize("fault", [None, "local", "remote", "query", "old_library"])
 def test_public_card_construction_checks_before_device_barrier(kind, fault, card, monkeypatch):
-    import deep_ep
-    from deep_ep.backends.direct import buffer as source_v1, elastic as source_v2
+    import ascend_deepep
+    from ascend_deepep.backends.direct import buffer as source_v1, elastic as source_v2
 
     calls = []
     group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
@@ -181,7 +181,7 @@ def test_public_card_construction_checks_before_device_barrier(kind, fault, card
     monkeypatch.setattr(source_v2.ElasticBuffer, "barrier", lambda *args, **kw: calls.append("device_barrier"))
     if fault == "remote":
         monkeypatch.setattr(card, "gather_records", lambda _, errors: [errors, ["peer 0 workspace unmapped"]])
-    public = getattr(deep_ep, kind)
+    public = getattr(ascend_deepep, kind)
     kwargs = {"machine_type": "mesh_pcie", "num_bytes": 128 * 1024 * 1024}
     if fault:
         with pytest.raises(RuntimeError, match="mapping check failed collectively"):
@@ -198,8 +198,8 @@ def test_public_card_construction_checks_before_device_barrier(kind, fault, card
 
 def test_v2_card_hint_uses_migrated_layout(monkeypatch):
     pytest.importorskip("torch")
-    from deep_ep.buffers import elastic
-    from deep_ep.backends.direct import api as _clos_adapter
+    from ascend_deepep.buffers import elastic
+    from ascend_deepep.backends.direct import api as _clos_adapter
 
     monkeypatch.setattr(elastic, "require_native", lambda _: None)
     monkeypatch.setattr(_clos_adapter.ElasticBuffer, "get_buffer_size_hint", lambda *args: 123456)

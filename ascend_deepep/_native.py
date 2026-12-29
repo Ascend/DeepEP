@@ -1,7 +1,7 @@
 # Copyright (c) 2026, Lu Lu
 # Modified by lishaoxun 2026
 
-"""Lazy native loading. Importing deep_ep never imports a framework or driver."""
+"""Lazy native loading. Importing ascend_deepep never imports a framework or driver."""
 
 import importlib
 import importlib.util
@@ -134,13 +134,13 @@ def dispatch_jit_enabled(module):
 
 @lru_cache(maxsize=1)
 def _load_native():
-    spec = importlib.util.find_spec("deep_ep._C")
+    spec = importlib.util.find_spec("ascend_deepep._C")
     if spec is None:
         raise ImportError("Native extension file exists but cannot be resolved")
     # A source build exposes its own native files through package-local links.
     # Check the importing directory, not the target of the extension symlink.
     if not spec.origin or Path(spec.origin).parent.resolve() != Path(__file__).resolve().parent:
-        raise ImportError("Native extension must belong to this deep_ep installation")
+        raise ImportError("Native extension must belong to this ascend_deepep installation")
     directory = Path(__file__).resolve().parent
     info = json.loads((directory / "_build_info.json").read_text(encoding="utf-8"))
     bundle = _load_bundled_shmem(directory, info)
@@ -150,12 +150,12 @@ def _load_native():
         importlib.import_module("torch")
         importlib.import_module("torch_npu")
     except ImportError as exc:
-        raise ImportError("Loading deep_ep._C requires matching torch and torch_npu installations") from exc
+        raise ImportError("Loading ascend_deepep._C requires matching torch and torch_npu installations") from exc
     try:
-        module = importlib.import_module("deep_ep._C")
+        module = importlib.import_module("ascend_deepep._C")
     except ImportError as exc:
         raise ImportError(
-            "Cannot load deep_ep._C; check the matching CANN environment and DeepEP installation"
+            "Cannot load ascend_deepep._C; check the matching CANN environment and DeepEP installation"
         ) from exc
     if module.runtime_protocol != 1:
         raise ImportError("Unsupported DeepEP runtime protocol")

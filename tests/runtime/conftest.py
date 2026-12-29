@@ -9,7 +9,7 @@ import pytest
 
 @pytest.fixture
 def jit_package(monkeypatch, tmp_path):
-    from deep_ep import _jit
+    from ascend_deepep import _jit
 
     cann, root = tmp_path / "cann", tmp_path / "package"
     sdk = root / "_kernel_src/shmem"

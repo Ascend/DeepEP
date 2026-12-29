@@ -8,7 +8,7 @@ import pytest
 
 def _worker(rank, store):
     import torch.distributed as dist
-    from deep_ep.backends.direct import buffer, elastic, _jit
+    from ascend_deepep.backends.direct import buffer, elastic, _jit
 
     dist.init_process_group("gloo", init_method=store, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     calls = {"uid": 0, "constructor": 0, "class_lookup": 0}
@@ -126,7 +126,7 @@ def test_direct_jit_failure_admission_with_real_cpu_group(run_gloo_pair):
 
 def test_direct_constructors_block_capture_before_jit_or_bootstrap(monkeypatch):
     torch = pytest.importorskip("torch")
-    from deep_ep.backends.direct import buffer, elastic
+    from ascend_deepep.backends.direct import buffer, elastic
 
     monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: True), raising=False)
     for cls in (buffer.Buffer, elastic.ElasticBuffer):

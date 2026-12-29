@@ -253,7 +253,7 @@ def test_helpers_import_without_optional_dependencies():
 import sys
 class RejectOptional:
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] in ('torch', 'torch_npu', 'numpy', 'mpi4py', 'deep_ep'):
+        if fullname.split('.')[0] in ('torch', 'torch_npu', 'numpy', 'mpi4py', 'ascend_deepep'):
             raise RuntimeError('Unexpected backend dependency: ' + fullname)
 sys.meta_path.insert(0, RejectOptional())
 from tests.utils import cases, checks, reference, envs, device

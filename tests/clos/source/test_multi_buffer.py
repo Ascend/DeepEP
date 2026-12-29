@@ -21,8 +21,8 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch_npu  # noqa: F401
 
-from deep_ep import Buffer, ElasticBuffer
-from deep_ep.backends.direct import Config
+from ascend_deepep import Buffer, ElasticBuffer
+from ascend_deepep.backends.direct import Config
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import common as golden

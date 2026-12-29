@@ -27,11 +27,11 @@ def wait_completion(event):
 
 
 def installed_native():
-    import deep_ep
-    from deep_ep._native import require_native
+    import ascend_deepep
+    from ascend_deepep._native import require_native
 
     roots = [Path(sysconfig.get_path(name)).resolve() for name in ("purelib", "platlib")]
-    package = Path(deep_ep.__file__).resolve().parent
+    package = Path(ascend_deepep.__file__).resolve().parent
     if not any(package.is_relative_to(root) for root in roots):
         raise RuntimeError("Native roundtrip requires an installed wheel, not a source/editable import")
     metadata = package / "_build_info.json"
@@ -48,7 +48,7 @@ def installed_native():
     native = require_native("V1 roundtrip")
     if Path(native.__file__).resolve().parent != package:
         raise RuntimeError("Native extension and package identity differ")
-    return deep_ep, hashlib.sha256(data).hexdigest()
+    return ascend_deepep, hashlib.sha256(data).hexdigest()
 
 
 @dataclass

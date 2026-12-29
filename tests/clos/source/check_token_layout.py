@@ -10,7 +10,7 @@ import os
 import torch
 import torch_npu  # noqa: F401
 
-from deep_ep import unpermute, permute
+from ascend_deepep import unpermute, permute
 
 
 def reference(x, mapping, weights):

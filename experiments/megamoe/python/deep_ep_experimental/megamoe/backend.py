@@ -27,7 +27,7 @@ def get_backend_override() -> str | None:
 
 def _board_supports_udma() -> bool:
     try:
-        from deep_ep._machine import board_id, physical_device
+        from ascend_deepep._machine import board_id, physical_device
 
         product = board_id(physical_device())
     except Exception:

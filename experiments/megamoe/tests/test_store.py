@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from deep_ep._store import StoreGroup
+from ascend_deepep._store import StoreGroup
 
 
 class MemoryStore:
@@ -210,7 +210,7 @@ def test_torchrun_workers_reuse_agent_store_without_process_group(tmp_path):
 import sys
 sys.path.insert(0, {root!r})
 import torch.distributed as dist
-from deep_ep._store import StoreGroup
+from ascend_deepep._store import StoreGroup
 def forbidden(*args, **kwargs):
     raise AssertionError('ProcessGroup must not be created')
 dist.init_process_group = forbidden

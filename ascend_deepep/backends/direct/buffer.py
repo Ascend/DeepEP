@@ -8,17 +8,17 @@ from contextlib import contextmanager, nullcontext
 from threading import RLock
 from typing import Any, List, Optional, Tuple, Union
 
-from deep_ep._backend_lock import LOCK as _BOOTSTRAP_LOCK
-from deep_ep._native import dispatch_jit_enabled
-from deep_ep.utils.api_statistics import initialize_api_statistics, record_native
+from ascend_deepep._backend_lock import LOCK as _BOOTSTRAP_LOCK
+from ascend_deepep._native import dispatch_jit_enabled
+from ascend_deepep.utils.api_statistics import initialize_api_statistics, record_native
 
-from deep_ep.errors import NotifyWaitAborted
+from ascend_deepep.errors import NotifyWaitAborted
 
 from ._native import get_native_class, load_native_module
 from ._lifecycle import BufferLifecycle, exclusive, raise_if_notify_aborted, remember_init
 from .config import Config, _MAX_NUM_AIV
 from .event import EventHandle, EventOverlap
-from deep_ep.token_layout import PermuteHandle
+from ascend_deepep.token_layout import PermuteHandle
 from .resources import Handle, Slot, SlotState
 from .udma_policy import resolve_udma_policy, validate_manual_config
 

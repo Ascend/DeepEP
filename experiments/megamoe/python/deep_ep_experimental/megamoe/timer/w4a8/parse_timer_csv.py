@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 import sys
 
-from deep_ep._timer import core_info, validate_event_lane
+from ascend_deepep._timer import core_info, validate_event_lane
 
 from .protocol import CYCLE_TO_US, FIXED_NAMES, LAYOUT, MAX_DYNAMIC_ITER, N_CORE_COUNT, layout_for_size, task_metadata
 

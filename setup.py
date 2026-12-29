@@ -27,7 +27,7 @@ MEGAMOE = "experiments/megamoe/python"
 dispatch_jit = dispatch_jit_enabled()
 megamoe_enabled = os.environ.get("DEEPEP_BUILD_MEGAMOE", "OFF") == "ON"
 ep_gmm_fused = enabled("DEEPEP_BUILD_EP_GMM_FUSED")
-packages = find_packages(include=["deep_ep", "deep_ep.*", "ascend_deepep"])
+packages = find_packages(include=["ascend_deepep", "ascend_deepep.*"])
 package_dir = {}
 cmdclass = {
     "build": ConfiguredBuild,
@@ -61,7 +61,7 @@ setup(
         "deep_ep_experimental.ep_gmm_fused": ["NOTICE.md", "upstream.json"],
         "deep_ep_experimental.megamoe": ["*.so", "configs/*.json"],
     },
-    ext_modules=[Extension("deep_ep._C", sources=[])],
+    ext_modules=[Extension("ascend_deepep._C", sources=[])],
     cmdclass=cmdclass,
     zip_safe=False,
 )

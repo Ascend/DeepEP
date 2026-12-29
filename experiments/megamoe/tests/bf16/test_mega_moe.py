@@ -833,7 +833,7 @@ def runtime_identity():
     except PackageNotFoundError:
         pass
     for label, name in (
-        ("deep_ep._C", "deep_ep._C"),
+        ("ascend_deepep._C", "ascend_deepep._C"),
         ("megamoe._C", "deep_ep_experimental.megamoe._C"),
     ):
         try:
@@ -858,7 +858,7 @@ def runtime_identity():
             identity["revision"] = value
     if identity["revision"] is None:
         try:
-            info = json.loads((Path(sys.modules["deep_ep"].__file__).parent / "_build_info.json").read_text())
+            info = json.loads((Path(sys.modules["ascend_deepep"].__file__).parent / "_build_info.json").read_text())
         except (KeyError, OSError, ValueError):
             info = {}
         for key in ("revision", "source_revision", "git_revision", "commit"):
@@ -872,12 +872,12 @@ def runtime_identity():
 
 def installed_root():
     locations = list(dict.fromkeys(sysconfig.get_path(name) for name in ("purelib", "platlib")))
-    spec = PathFinder.find_spec("deep_ep", locations)
+    spec = PathFinder.find_spec("ascend_deepep", locations)
     hint = "Build with DEEPEP_BUILD_MEGAMOE=ON and install its wheel in this Python environment."
     if spec is None or spec.origin is None:
-        raise RuntimeError(f"No installed deep_ep package for {sys.executable}. {hint}")
+        raise RuntimeError(f"No installed ascend_deepep package for {sys.executable}. {hint}")
     root = Path(spec.origin).resolve().parent.parent
-    for name in ("deep_ep", "deep_ep_experimental", "deep_ep_experimental.megamoe"):
+    for name in ("ascend_deepep", "deep_ep_experimental", "deep_ep_experimental.megamoe"):
         directory = root.joinpath(*name.split("."))
         if not (directory / "__init__.py").is_file():
             raise RuntimeError(f"Missing installed package {directory}. {hint}")
@@ -887,7 +887,7 @@ def installed_root():
             raise RuntimeError(f"Missing installed native extension {name}._C. {hint}")
     for name, module in tuple(sys.modules.items()):
         top = name.partition(".")[0]
-        if top in ("deep_ep", "deep_ep_experimental"):
+        if top in ("ascend_deepep", "deep_ep_experimental"):
             origin = getattr(module, "__file__", None)
             if origin is None or not Path(origin).resolve().is_relative_to(root / top):
                 raise RuntimeError(
@@ -1074,7 +1074,7 @@ def prepare_worker(local_rank, args, rank, world, phase_seconds):
     with phase("device_setup"):
         torch.npu.set_device(local_rank)
         installed_root()
-        from deep_ep._native import require_native
+        from ascend_deepep._native import require_native
 
         require_native("MegaMoE BF16 precision validation")
         importlib.import_module("deep_ep_experimental.megamoe._C")

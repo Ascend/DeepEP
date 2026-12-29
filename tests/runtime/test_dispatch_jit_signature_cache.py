@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from deep_ep import _jit as jit
+from ascend_deepep import _jit as jit
 
 
 def legacy_signature(roots):

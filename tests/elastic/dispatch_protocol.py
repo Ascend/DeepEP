@@ -29,11 +29,11 @@ def validate_layouts(python_layout, native_layout, location):
 
 
 def installed_dispatch_info():
-    import deep_ep
-    from deep_ep.buffers._elastic_layout import dispatch_layout
-    from deep_ep._native import require_native
+    import ascend_deepep
+    from ascend_deepep.buffers._elastic_layout import dispatch_layout
+    from ascend_deepep._native import require_native
 
-    location = str(Path(deep_ep.__file__).resolve())
+    location = str(Path(ascend_deepep.__file__).resolve())
     # Pure host layout queries; no device selection, allocation or SHMEM init.
     # Check Python first so an old wheel gets an actionable error even if its
     # native extension cannot load in the current SDK environment.

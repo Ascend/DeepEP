@@ -12,20 +12,20 @@ import sys
 
 def load_selector(implementation):
     if implementation == "source":
-        path = Path(__file__).resolve().parents[1] / "deep_ep" / "_machine.py"
+        path = Path(__file__).resolve().parents[1] / "ascend_deepep" / "_machine.py"
     else:
-        # Resolve the active Python installation without executing deep_ep.__init__.
-        spec = PathFinder.find_spec("deep_ep")
+        # Resolve the active Python installation without executing ascend_deepep.__init__.
+        spec = PathFinder.find_spec("ascend_deepep")
         if spec is None or not spec.origin:
             raise RuntimeError(
-                "deep_ep is not installed in this Python; use --implementation source for a source check"
+                "ascend_deepep is not installed in this Python; use --implementation source for a source check"
             )
         path = Path(spec.origin).resolve().with_name("_machine.py")
     if not path.is_file():
         raise RuntimeError(f"No machine selector at {path}; check the active Python installation")
     spec = importlib.util.spec_from_file_location("_deepep_machine_check", path)
     selector = importlib.util.module_from_spec(spec)
-    # Standalone import: _machine uses a CPU lock and does not import deep_ep/Torch.
+    # Standalone import: _machine uses a CPU lock and does not import ascend_deepep/Torch.
     spec.loader.exec_module(selector)
     if not callable(getattr(selector, "detect_physical", None)):
         raise RuntimeError(

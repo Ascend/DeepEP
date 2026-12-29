@@ -113,7 +113,7 @@ Permute(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<to
         TORCH_CHECK(topk_idx->dim() == 2 && topk_idx->size(0) == x.size(0),
                     "topk_idx must have shape [num_recv_tokens, num_topk]");
         TORCH_CHECK(topk_idx->scalar_type() == c10::CppTypeToScalarType<ascend_deepep::topk_idx_t>::value,
-                    "topk_idx must have dtype deep_ep.topk_idx_t");
+                    "topk_idx must have dtype ascend_deepep.topk_idx_t");
         num_topk = topk_idx->size(1);
         num_local_experts = static_cast<int64_t>(num_tokens_per_expert.size());
         TORCH_CHECK(num_local_experts > 0, "num_tokens_per_expert must not be empty");

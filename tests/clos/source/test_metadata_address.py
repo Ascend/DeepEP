@@ -92,12 +92,12 @@ def run_rank(rank, args):
         import torch
         import torch.distributed as dist
         import torch_npu  # noqa: F401
-        import deep_ep
+        import ascend_deepep
 
         device = args.first_device + rank
         os.environ.update(RANK=str(rank), LOCAL_RANK=str(device), WORLD_SIZE=str(args.ep_size))
         torch.npu.set_device(device)
-        info = json.loads((Path(deep_ep.__file__).parent / "_build_info.json").read_text())
+        info = json.loads((Path(ascend_deepep.__file__).parent / "_build_info.json").read_text())
         report["build_info"] = info
         actual = info.get("shmem", {}).get("metadata_mode", "fixed")
         if actual != args.metadata_mode:
@@ -109,11 +109,13 @@ def run_rank(rank, args):
             world_size=args.ep_size,
             timeout=timedelta(seconds=args.timeout),
         )
-        size = deep_ep.ElasticBuffer.get_buffer_size_hint(dist.group.WORLD, 128, 2816, 8, machine_type="global_clos")
+        size = ascend_deepep.ElasticBuffer.get_buffer_size_hint(
+            dist.group.WORLD, 128, 2816, 8, machine_type="global_clos"
+        )
         report["stage"] = "buffer_init"
         save_report(args, report)
         try:
-            owner = deep_ep.ElasticBuffer(
+            owner = ascend_deepep.ElasticBuffer(
                 dist.group.WORLD,
                 size,
                 hidden=2816,

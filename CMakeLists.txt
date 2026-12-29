@@ -92,16 +92,16 @@ set(_capabilities [=[
   "communication_operations": ["ElasticBuffer.dispatch", "ElasticBuffer.combine"],
   "machine_backends": {
     "mesh_clos": {
-      "module": "deep_ep._C", "device_library": "libdeepep_kernels.so",
+      "module": "ascend_deepep._C", "device_library": "libdeepep_kernels.so",
       "device_jit": {"schema": 1, "scope": "dispatch", "source_root": "jit/kernels/dispatch"}
     },
     "mesh_pcie": {
-      "module": "deep_ep._clos_C", "device_library": "libdeepep_clos_kernels.so",
+      "module": "ascend_deepep._clos_C", "device_library": "libdeepep_clos_kernels.so",
       "device_jit": {"schema": 2, "scope": "dispatch", "source_root": "jit/direct"},
       "interfaces": ["Buffer", "ElasticBuffer"], "transport": "mte", "topk_index_bits": 64
     },
     "global_clos": {
-      "module": "deep_ep._clos_C", "device_library": "libdeepep_clos_kernels.so",
+      "module": "ascend_deepep._clos_C", "device_library": "libdeepep_clos_kernels.so",
       "device_jit": {"schema": 2, "scope": "dispatch", "source_root": "jit/direct"},
       "interfaces": ["Buffer", "ElasticBuffer"],
       "transport": "udma", "topk_index_bits": 64

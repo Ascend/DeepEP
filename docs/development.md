@@ -9,7 +9,7 @@ Modified by Joyce_An 2026
 
 ## 定位与修改实现
 
-从 `deep_ep/buffers/elastic.py` 的公开方法进入，经 `csrc/bindings/module.cpp` 定位 `csrc/ops` Host 封装和 `csrc/kernels` 实现。资源由 Python Runtime 与 `csrc/runtime/session` 管理，事件位于 `deep_ep/utils/event.py`。
+从 `ascend_deepep/buffers/elastic.py` 的公开方法进入，经 `csrc/bindings/module.cpp` 定位 `csrc/ops` Host 封装和 `csrc/kernels` 实现。资源由 Python Runtime 与 `csrc/runtime/session` 管理，事件位于 `ascend_deepep/utils/event.py`。
 
 新增或修改算子时，同步检查 Python 参数、Host 校验、tiling/工作区、kernel 参数、绑定、构建清单及能力声明。核心 EP 的 Device 源文件登记在 `cmake/device/CMakeLists.txt`，Host 源文件和绑定由根工程编译；不需要为每个算子建立独立 Python 构建器。
 

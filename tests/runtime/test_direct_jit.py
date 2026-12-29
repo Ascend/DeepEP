@@ -8,14 +8,14 @@ import pytest
 
 @pytest.fixture
 def jit():
-    from deep_ep.backends.direct import _jit
+    from ascend_deepep.backends.direct import _jit
 
     return _jit
 
 
 @pytest.fixture
 def environment(jit_package, monkeypatch, jit):
-    from deep_ep import _jit as shared, _native
+    from ascend_deepep import _jit as shared, _native
 
     root, _, cann, core, _ = jit_package
     (cann / "asc/include/adv_api").mkdir(parents=True)

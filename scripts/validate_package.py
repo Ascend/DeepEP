@@ -88,7 +88,7 @@ def stage_dated_source(source, destination, version):
             skipped.update(name for name in names if name.endswith(".egg-info"))
         elif Path(directory) == source / "third-party":
             skipped.update({"shmem", "catlass", "catccos"})
-        elif Path(directory) == source / "deep_ep":
+        elif Path(directory) == source / "ascend_deepep":
             skipped.update({".native-build", ".libs", "jit", "_kernel_src", "_build_info.json"})
             skipped.update(name for name in names if name.endswith(".so"))
         return skipped
@@ -101,15 +101,17 @@ def stage_dated_source(source, destination, version):
 def inspect_wheel(path, version=None, build_number=None, *, source=None):
     with zipfile.ZipFile(path) as archive:
         names = archive.namelist()
-        if len([n for n in names if n.startswith("deep_ep/_C.") and n.endswith(".so")]) != 1:
+        if any(n == "deep_ep.py" or n.startswith("deep_ep/") for n in names):
+            raise RuntimeError("Wheel contains the retired deep_ep import namespace")
+        if len([n for n in names if n.startswith("ascend_deepep/_C.") and n.endswith(".so")]) != 1:
             raise RuntimeError("Wheel must contain exactly one native extension")
-        if "deep_ep/_build_info.json" not in names:
+        if "ascend_deepep/_build_info.json" not in names:
             raise RuntimeError("Missing build identity")
         if any(n.startswith(("tests/", "benchmarks/", "csrc/")) for n in names):
             raise RuntimeError("Unexpected package content")
         if len([n for n in names if n.endswith("deepseek-deepep.LICENSE")]) != 1:
             raise RuntimeError("Wheel must include the adopted API's third-party license")
-        info = json.loads(archive.read("deep_ep/_build_info.json"))
+        info = json.loads(archive.read("ascend_deepep/_build_info.json"))
         if version is not None:
             stem = f"ascend_deepep-{version}"
             metadata = message_from_bytes(archive.read(f"{stem}.dist-info/METADATA"))
@@ -180,9 +182,9 @@ def inspect_wheel(path, version=None, build_number=None, *, source=None):
             "elastic-combine-expanded-v3",
         }
         if kernel_capabilities.intersection(info.get("capabilities", [])):
-            if "deep_ep/libdeepep_kernels.so" not in names:
+            if "ascend_deepep/libdeepep_kernels.so" not in names:
                 raise RuntimeError("Kernel capabilities require their packaged Device library")
-        if "deep_ep/libdeepep_notify.so" in names:
+        if "ascend_deepep/libdeepep_notify.so" in names:
             raise RuntimeError("Wheel contains a stale libdeepep_notify.so; rebuild the package")
         backends = info.get("machine_backends", {})
         # Old wheels predate the explicit switch. New builds must agree with
@@ -194,21 +196,21 @@ def inspect_wheel(path, version=None, build_number=None, *, source=None):
         ):
             raise RuntimeError("Dispatch JIT mode differs from the build metadata")
         if not jit and (
-            "dispatch_jit" in info or "jit_sources" in info or any(n.startswith("deep_ep/jit/") for n in names)
+            "dispatch_jit" in info or "jit_sources" in info or any(n.startswith("ascend_deepep/jit/") for n in names)
         ):
             raise RuntimeError("Stale Dispatch JIT payload in an AOT wheel")
         direct_backends = [backends.get(name, {}) for name in ("mesh_pcie", "global_clos")]
         if jit or "dispatch_jit_enabled" in info:
             if (
-                "deep_ep/libdeepep_kernels.so" not in names
+                "ascend_deepep/libdeepep_kernels.so" not in names
                 or backends.get("mesh_clos", {}).get("device_library") != "libdeepep_kernels.so"
             ):
                 raise RuntimeError("Mesh operators require their packaged Device library")
-            if "deep_ep/libdeepep_clos_kernels.so" not in names or any(
+            if "ascend_deepep/libdeepep_clos_kernels.so" not in names or any(
                 entry.get("device_library") != "libdeepep_clos_kernels.so" for entry in direct_backends
             ):
                 raise RuntimeError("Direct AOT operators require their packaged Device library")
-            if len([n for n in names if n.startswith("deep_ep/_clos_C.") and n.endswith(".so")]) != 1:
+            if len([n for n in names if n.startswith("ascend_deepep/_clos_C.") and n.endswith(".so")]) != 1:
                 raise RuntimeError("Direct requires exactly one Host extension")
         if jit:
             mesh = {"schema": 1, "scope": "dispatch", "source_root": "jit/kernels/dispatch"}
@@ -222,7 +224,7 @@ def inspect_wheel(path, version=None, build_number=None, *, source=None):
             sources = info.get("jit_sources")
             if not isinstance(sources, dict) or set(sources) != expected:
                 raise RuntimeError("Device JIT sources differ from the build manifest")
-            check_payload(archive, "deep_ep/jit/", sources)
+            check_payload(archive, "ascend_deepep/jit/", sources)
         needs_sdk = jit or (megamoe_enabled and "dispatch_jit_enabled" in info)
         if needs_sdk:
             sdk = info.get("shmem", {})
@@ -231,8 +233,8 @@ def inspect_wheel(path, version=None, build_number=None, *, source=None):
             }
             if not {"include/shmem.h", "src/device/gm2gm/shmemi_device_cc.h"} <= headers.keys():
                 raise RuntimeError("Missing SHMEM JIT headers")
-            check_payload(archive, "deep_ep/_kernel_src/shmem/", headers)
-        elif not megamoe_enabled and any(n.startswith("deep_ep/_kernel_src/") for n in names):
+            check_payload(archive, "ascend_deepep/_kernel_src/shmem/", headers)
+        elif not megamoe_enabled and any(n.startswith("ascend_deepep/_kernel_src/") for n in names):
             raise RuntimeError("Stale JIT SDK in an AOT wheel")
         operations = info.get("communication_operations")
         known = {
@@ -264,7 +266,7 @@ def inspect_wheel(path, version=None, build_number=None, *, source=None):
                 raise RuntimeError("JIT SHMEM SDK differs from the bundled runtime")
             if sdk.get("metadata_mode") == "dynamic":
                 runtime = {**runtime, "libshmem_device.a": sdk["sha256"].get("lib/libshmem_device.a")}
-        check_payload(archive, "deep_ep/.libs/", runtime)
+        check_payload(archive, "ascend_deepep/.libs/", runtime)
         return info
 
 
@@ -469,12 +471,12 @@ def main():
         original_files = {
             name: original.read(name)
             for name in original.namelist()
-            if name.startswith(("deep_ep/", "deep_ep_experimental/")) and ".so" not in Path(name).suffixes
+            if name.startswith(("ascend_deepep/", "deep_ep_experimental/")) and ".so" not in Path(name).suffixes
         }
         reconstructed_files = {
             name: reconstructed.read(name)
             for name in reconstructed.namelist()
-            if name.startswith(("deep_ep/", "deep_ep_experimental/")) and ".so" not in Path(name).suffixes
+            if name.startswith(("ascend_deepep/", "deep_ep_experimental/")) and ".so" not in Path(name).suffixes
         }
         if original_files != reconstructed_files:
             raise RuntimeError("sdist rebuild changed installed Python/metadata content")
@@ -494,19 +496,19 @@ def main():
     )
     env.pop("SHMEM_ROOT", None)
     probe = (
-        "import pathlib,sys,json; import deep_ep; from deep_ep._native import require_native; "
-        "root=pathlib.Path(sys.prefix).resolve(); p=pathlib.Path(deep_ep.__file__).resolve(); "
+        "import pathlib,sys,json; import ascend_deepep; from ascend_deepep._native import require_native; "
+        "root=pathlib.Path(sys.prefix).resolve(); p=pathlib.Path(ascend_deepep.__file__).resolve(); "
         "assert p.is_relative_to(root), 'Package shadowed by another installation'; "
         "import torch,torch_npu; m=require_native('installation check'); "
         "assert pathlib.Path(m.__file__).resolve().is_relative_to(root); "
-        "from deep_ep.backends.direct._native import load_native_module; direct=load_native_module(); "
+        "from ascend_deepep.backends.direct._native import load_native_module; direct=load_native_module(); "
         "assert pathlib.Path(direct.__file__).resolve().is_relative_to(root); "
         f"assert m.dispatch_jit_enabled is direct.dispatch_jit_enabled is {dispatch_jit!r}; "
     )
     if version:
         probe += f"from importlib.metadata import version; assert version('ascend-deepep') == {version!r}; "
     if dispatch_jit:
-        probe += "from deep_ep import _jit; _jit.initialize(m,p.parent); "
+        probe += "from ascend_deepep import _jit; _jit.initialize(m,p.parent); "
     probe += "assert not torch.npu.is_initialized(); print('Installed native package verified')"
     if info.get("ep_gmm_fused", {}).get("enabled", False):
         # Both extensions must coexist and load exactly the same external SDK.

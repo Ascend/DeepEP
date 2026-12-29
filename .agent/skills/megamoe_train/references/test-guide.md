@@ -196,7 +196,7 @@ baseline 需要一条可复用的 HCCL 子组（协调组是 Gloo），建不出
   "revision": null,                          // 构建时的源码 commit；wheel 未记录时为 null
   "wheel": {"name": "ascend-deepep", "version": "0.1.0.dev5"},
   "libraries": {
-    "deep_ep._C":            {"path": "/…/deep_ep/_C…so", "sha256": "…"},
+    "ascend_deepep._C":            {"path": "/…/ascend_deepep/_C…so", "sha256": "…"},
     "megamoe._C":      {"path": "/…/megamoe/_C…so", "sha256": "…"},
     "megamoe_kernel":  {"path": "/…/libmegamoe_kernel.so", "sha256": "…"}
   }

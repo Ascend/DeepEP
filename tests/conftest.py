@@ -23,7 +23,7 @@ def shmem_wheel_payload():
         hashes = {}
         for name in names:
             data = name.encode()
-            archive.writestr("deep_ep/.libs/" + name, data)
+            archive.writestr("ascend_deepep/.libs/" + name, data)
             hashes[name] = hashlib.sha256(data).hexdigest()
         archive.writestr("licenses/cann.LICENSE", "fixture")
         return hashes

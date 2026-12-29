@@ -29,7 +29,7 @@ def load_installed_ep_gmm_fused():
 
     directories = {
         name: Path(installed.locate_file(name.replace(".", "/"))).resolve()
-        for name in ("deep_ep", "deep_ep_experimental", "deep_ep_experimental.ep_gmm_fused")
+        for name in ("ascend_deepep", "deep_ep_experimental", "deep_ep_experimental.ep_gmm_fused")
     }
     for name, directory in directories.items():
         if not (directory / "__init__.py").is_file():

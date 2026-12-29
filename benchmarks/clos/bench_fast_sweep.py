@@ -247,7 +247,7 @@ class StoreGroup:
 
 
 def configure(buffer, config):
-    from deep_ep.backends.direct.config import Config
+    from ascend_deepep.backends.direct.config import Config
 
     order = ORDERS.index(config["order"])
     group_peers = 0
@@ -486,8 +486,8 @@ def main():
     import torch
     import torch_npu
     import torch.distributed as dist
-    from deep_ep.backends.direct.elastic import ElasticBuffer
-    from deep_ep.backends.direct import buffer as buffer_module, elastic as elastic_module
+    from ascend_deepep.backends.direct.elastic import ElasticBuffer
+    from ascend_deepep.backends.direct import buffer as buffer_module, elastic as elastic_module
 
     rank, world, device = (int(os.environ[k]) for k in ("RANK", "WORLD_SIZE", "LOCAL_RANK"))
     if world != args.ep_size:
@@ -521,7 +521,7 @@ def main():
     group.agree(plans)
     import importlib.util
 
-    native = Path(importlib.util.find_spec("deep_ep._clos_C").origin)
+    native = Path(importlib.util.find_spec("ascend_deepep._clos_C").origin)
     identity_paths = [
         Path(__file__),
         Path(__file__).with_name("stage_metrics.py"),
@@ -595,7 +595,7 @@ def main():
             ranked = (routes // (args.experts // world)).sort(dim=1).values
             send_rows = int((ranked[:, 1:] != ranked[:, :-1]).sum()) + t
             x = torch.randn((t, h), generator=gen, dtype=torch.bfloat16).npu()
-            from deep_ep.backends.direct.dtypes import topk_idx_t
+            from ascend_deepep.backends.direct.dtypes import topk_idx_t
 
             idx = routes.to(dtype=topk_idx_t, device="npu")
             weighted = "combine_weighted" in plan["operations"]
