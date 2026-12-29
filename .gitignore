@@ -27,11 +27,11 @@ compile_commands.json
 *.dll
 *.pyd
 *.whl
-/deep_ep/.native-build
-/deep_ep/.libs
-/deep_ep/jit
-/deep_ep/_kernel_src
-/deep_ep/_build_info.json
+/ascend_deepep/.native-build
+/ascend_deepep/.libs
+/ascend_deepep/jit
+/ascend_deepep/_kernel_src
+/ascend_deepep/_build_info.json
 
 # Machine-local configuration and reports
 /github-auth/

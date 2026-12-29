@@ -160,8 +160,8 @@
   },
   "objects": {
     "Buffer": {
-      "module": "deep_ep.buffer",
-      "source": "deep_ep/buffer.py",
+      "module": "ascend_deepep.buffer",
+      "source": "ascend_deepep/buffer.py",
       "methods": {
         "__init__": {
           "kind": "method",
@@ -640,8 +640,8 @@
       }
     },
     "EPHandle": {
-      "module": "deep_ep.buffers.elastic",
-      "source": "deep_ep/buffers/elastic.py",
+      "module": "ascend_deepep.buffers.elastic",
+      "source": "ascend_deepep/buffers/elastic.py",
       "methods": {
         "__init__": {
           "kind": "method",
@@ -724,8 +724,8 @@
       }
     },
     "ElasticBuffer": {
-      "module": "deep_ep.buffers.elastic",
-      "source": "deep_ep/buffers/elastic.py",
+      "module": "ascend_deepep.buffers.elastic",
+      "source": "ascend_deepep/buffers/elastic.py",
       "methods": {
         "__init__": {
           "kind": "method",
@@ -1232,8 +1232,8 @@
       }
     },
     "EventOverlap": {
-      "module": "deep_ep.utils.event",
-      "source": "deep_ep/utils/event.py",
+      "module": "ascend_deepep.utils.event",
+      "source": "ascend_deepep/utils/event.py",
       "methods": {
         "__init__": {
           "kind": "method",
@@ -1340,7 +1340,7 @@
       }
     },
     "Config": {
-      "module": "deep_ep._config",
+      "module": "ascend_deepep._config",
       "source": "csrc/legacy/buffer.hpp",
       "methods": {
         "__init__": {
@@ -1498,7 +1498,7 @@
       }
     },
     "EventHandle": {
-      "module": "deep_ep.utils.event",
+      "module": "ascend_deepep.utils.event",
       "source": "csrc/legacy/buffer.hpp",
       "methods": {
         "__init__": {

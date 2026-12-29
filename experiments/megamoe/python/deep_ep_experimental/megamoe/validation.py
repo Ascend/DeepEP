@@ -4,7 +4,7 @@
 """Explicit host-side preflight, never a hidden scan in the kernel hot path."""
 
 import math
-from deep_ep._store import StoreGroup
+from ascend_deepep._store import StoreGroup
 
 
 def check_routing(indices, weights, num_experts, num_topk, *, allow_invalid=False):

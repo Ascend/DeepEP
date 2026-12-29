@@ -186,7 +186,7 @@ class Config:
             raise TypeError("use_fp8_dispatch must be a bool")
         transport = None
         if machine_type is not None:
-            from deep_ep._machine import _TRANSPORT_BY_MACHINE, select
+            from ascend_deepep._machine import _TRANSPORT_BY_MACHINE, select
 
             machine = select(machine_type)["machine_type"]
             if machine not in _TRANSPORT_BY_MACHINE:

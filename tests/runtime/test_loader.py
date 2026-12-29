@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from deep_ep import _native
+from ascend_deepep import _native
 
 
 def test_dynamic_preload_reuses_handles_after_partial_failure(monkeypatch, tmp_path):
@@ -124,7 +124,7 @@ def test_native_loader_identity(monkeypatch, tmp_path, fault, dynamic):
                 _native._load_native()
         else:
             assert _native._load_native() is module
-            assert imports == ["torch", "torch_npu", "deep_ep._C"]
+            assert imports == ["torch", "torch_npu", "ascend_deepep._C"]
     finally:
         _native._load_native.cache_clear()
 

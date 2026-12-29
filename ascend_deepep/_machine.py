@@ -355,7 +355,11 @@ class MachineSelector(type):
         return signature.replace(parameters=list(signature.parameters.values())[1:])
 
     def __instancecheck__(cls, instance):
-        for name in ("deep_ep.backends.direct.api", "deep_ep.backends.global_clos", "deep_ep.backends.mesh_pcie"):
+        for name in (
+            "ascend_deepep.backends.direct.api",
+            "ascend_deepep.backends.global_clos",
+            "ascend_deepep.backends.mesh_pcie",
+        ):
             module = sys.modules.get(name)
             if module is not None and type(instance) is module.buffer_class(cls.__name__):
                 return True
@@ -364,7 +368,7 @@ class MachineSelector(type):
 
 class HandleSelector(type):
     def __instancecheck__(cls, instance):
-        module = sys.modules.get("deep_ep.backends.direct.elastic")
+        module = sys.modules.get("ascend_deepep.backends.direct.elastic")
         if module is not None and isinstance(instance, module.EPHandle):
             return True
         return super().__instancecheck__(instance)

@@ -6,7 +6,7 @@ Modified by zhu-mingzhe71 2026
 # EP_GMM_FUSED 验证工程
 
 从仓库根运行。设备 worker 会排除当前仓库的两个包源码路径，
-从当前 Python 环境的同一份 `ascend-deepep` wheel 加载 `deep_ep` 和 `deep_ep_experimental.ep_gmm_fused`。
+从当前 Python 环境的同一份 `ascend-deepep` wheel 加载 `ascend_deepep` 和 `deep_ep_experimental.ep_gmm_fused`。
 无需切换工作目录或创建临时软链接。该规则对 accuracy、bench 和 profile 一致生效。
 缺少 wheel、原生扩展或已缓存其他来源的包时，在 HCCL 初始化前明确报错，不回退到源码。
 报告同时记录 `runtime_package_file`、`package_file`、包/依赖版本、设备、seed 和配置。

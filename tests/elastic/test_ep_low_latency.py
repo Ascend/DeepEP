@@ -742,7 +742,7 @@ def run_case(buffer, args, rank, world, m, mode):
 
     mapped = {line.split()[-1] for line in Path("/proc/self/maps").read_text().splitlines() if len(line.split()) >= 6}
     classes = [
-        [p for p in mapped if "/deep_ep/_C." in p and p.endswith(".so")],
+        [p for p in mapped if "/ascend_deepep/_C." in p and p.endswith(".so")],
         [p for p in mapped if p.endswith("/libdeepep_kernels.so")],
         [p for p in mapped if p.endswith("/libshmem.so")],
         [p for p in mapped if p.endswith("/aclshmem_bootstrap_config_store.so")],
@@ -865,10 +865,10 @@ def worker(local_rank, args):
     torch.npu.set_device(local_rank)
     torch.set_num_threads(1)
     helpers = runpy.run_path(str(Path(__file__).with_name("test_dispatch.py")))
-    deep_ep = helpers["_import_installed_deep_ep"]()
+    ascend_deepep = helpers["_import_installed_deep_ep"]()
     if rank == 0:
-        print(f"[LL ST] Python: {sys.executable}; installed package: {deep_ep.__file__}", flush=True)
-    from deep_ep._native import require_native
+        print(f"[LL ST] Python: {sys.executable}; installed package: {ascend_deepep.__file__}", flush=True)
+    from ascend_deepep._native import require_native
 
     native = require_native("LL ST")
     if not callable(getattr(native, "dispatch_low_latency", None)):
@@ -919,7 +919,7 @@ def worker(local_rank, args):
             return trace_call(
                 case,
                 "buffer.create",
-                deep_ep.ElasticBuffer,
+                ascend_deepep.ElasticBuffer,
                 **identity_args,
                 num_bytes=args.num_bytes,
                 num_max_tokens_per_rank=m,
@@ -973,7 +973,7 @@ def worker(local_rank, args):
                 "case_count": len(cases),
                 "result_count": len(results),
                 "config": vars(args),
-                "package": deep_ep.__file__,
+                "package": ascend_deepep.__file__,
                 "measurement": "torch_npu profiler kernel tasks; per-rank statistics and slowest rank mean",
                 "alignment": "separate dispatch/combine captures: all_reduce + exp padding; Gloo combine uses completion boundaries",
                 "results": results,

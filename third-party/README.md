@@ -6,7 +6,7 @@
 
 | 目录 | 用途 | 固定提交 |
 | --- | --- | --- |
-| `shmem/` | 基础包和 MegaMoE 共用的通信 SDK | `5dd4c3710b5a272f97ca18240472e1fe50635c7a` |
+| `shmem/` | 基础包和 MegaMoE 共用的通信 SDK | `f0eab21fc8c43279df1ffffc13fb50693c7f838d` |
 | `catlass/` | MegaMoE 编译时使用的模板头文件，不单独编译动态库 | `2b4bd7cbf7e67ebab23d7d5a99d472c83f90d9a1` |
 
 来源见根 [.gitmodules](../.gitmodules)，版本约束见 [dependencies.lock.json](../dependencies.lock.json)。
@@ -39,8 +39,8 @@ python scripts/build_shmem.py
 本入口按锁定版本和上游默认配置构建 SHMEM。
 
 Python sdist/wheel 不携带这两个子模块源码；从 sdist 构建时需设置上述两个外部路径（基础 OFF 构建不需要 CATLASS）。
-wheel 携带构建所用 SDK 的四个 SHMEM 运行库，位于 `deep_ep/.libs/`，适用上述 `cann.LICENSE`；
-实际 SDK 提交及库哈希记录于 `deep_ep/_build_info.json`。CANN 和驱动由部署环境提供，安装后无需额外配置 SHMEM 路径。
+wheel 携带构建所用 SDK 的四个 SHMEM 运行库，位于 `ascend_deepep/.libs/`，适用上述 `cann.LICENSE`；
+实际 SDK 提交及库哈希记录于 `ascend_deepep/_build_info.json`。CANN 和驱动由部署环境提供，安装后无需额外配置 SHMEM 路径。
 完整编译命令见 [构建说明](../docs/build.md) 与 [MegaMoE README](../experiments/megamoe/README.md)。
 
 ## EpGmmFused 依赖

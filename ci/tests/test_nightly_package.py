@@ -53,7 +53,7 @@ class DatedPackageTests(unittest.TestCase):
 
     def test_both_wheels_use_the_selected_channel_and_build_tag(self):
         main = validator["main"]
-        for relative in ("build/stale", "deep_ep/jit/stale", "third-party/deep_jit/include/header.hpp"):
+        for relative in ("build/stale", "ascend_deepep/jit/stale", "third-party/deep_jit/include/header.hpp"):
             path = self.source / relative
             path.parent.mkdir(parents=True)
             path.touch()
@@ -81,7 +81,7 @@ class DatedPackageTests(unittest.TestCase):
                     build_source = command[-1]
                     self.assertEqual(build_source != self.source, channel is not None)
                     self.assertEqual((build_source / "build/stale").exists(), channel is None)
-                    self.assertEqual((build_source / "deep_ep/jit/stale").exists(), channel is None)
+                    self.assertEqual((build_source / "ascend_deepep/jit/stale").exists(), channel is None)
                     self.assertTrue((build_source / "third-party/deep_jit/include/header.hpp").is_file())
                     (output / "dist").mkdir()
                     (output / "dist/test.whl").touch()
@@ -132,9 +132,9 @@ class DatedPackageTests(unittest.TestCase):
         ):
             path = self.root / f"{stem}{tag}-cp312-cp312-linux_x86_64.whl"
             with zipfile.ZipFile(path, "w") as archive:
-                archive.writestr("deep_ep/_C.fake.so", b"")
+                archive.writestr("ascend_deepep/_C.fake.so", b"")
                 archive.writestr("licenses/deepseek-deepep.LICENSE", b"")
-                archive.writestr("deep_ep/_build_info.json", json.dumps({"source_version": native}))
+                archive.writestr("ascend_deepep/_build_info.json", json.dumps({"source_version": native}))
                 archive.writestr(f"{stem}.dist-info/METADATA", f"Version: {metadata}\n")
                 archive.writestr(f"{stem}.dist-info/WHEEL", f"Build: {build}\n" if build else "")
             with (

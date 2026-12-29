@@ -43,7 +43,7 @@ def resolve_backend(config):
     importing torch_npu, initializing NPU/HCCL/SHMEM or allocating buffers.
     create_benchmark(config_dict) runs only after this gate.
     """
-    native = import_module("deep_ep._native")
+    native = import_module("ascend_deepep._native")
     describe = getattr(native, "describe_benchmark", None)
     factory = getattr(native, "create_benchmark", None)
     if not callable(describe) or not callable(factory):

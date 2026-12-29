@@ -5,15 +5,15 @@ from types import SimpleNamespace
 
 import pytest
 
-import deep_ep
-from deep_ep import _compat, _machine
-from deep_ep.backends.mesh_clos import elastic, buffer as legacy
+import ascend_deepep
+from ascend_deepep import _compat, _machine
+from ascend_deepep.backends.mesh_clos import elastic, buffer as legacy
 
 
 @pytest.fixture(autouse=True)
 def public_native_gate(monkeypatch):
-    from deep_ep import buffer
-    from deep_ep.buffers import elastic as public_elastic
+    from ascend_deepep import buffer
+    from ascend_deepep.buffers import elastic as public_elastic
 
     monkeypatch.setattr(buffer, "require_native", lambda _: None)
     monkeypatch.setattr(public_elastic, "require_native", lambda _: None)
@@ -81,7 +81,7 @@ def test_pod_constructors_forward_identical_values(monkeypatch, api, style):
         if style == "positional":
             args.extend([capacity, 0, 0, 0, 0, False, False, True, True, True, 3, 0, 300, 100])
             options.pop("num_bytes")
-    instance = getattr(deep_ep, api)(*args, **options)
+    instance = getattr(ascend_deepep, api)(*args, **options)
     assert instance.machine_type == "mesh_clos" and len(calls) == 1
     assert calls[0][0][:2] == (group, capacity)
     if api == "ElasticBuffer":
@@ -104,7 +104,7 @@ def test_constructor_conflicts_fail_before_native_initialization(monkeypatch, ap
     monkeypatch.setattr(module, "warn_unclosed", lambda _: None)
     monkeypatch.setattr(module, "Runtime", lambda *a, **kw: pytest.fail("conflict reached native runtime"))
     with pytest.raises(TypeError, match="conflicting"):
-        getattr(deep_ep, api)(None, machine_type="mesh_clos", **kwargs)
+        getattr(ascend_deepep, api)(None, machine_type="mesh_clos", **kwargs)
 
 
 @pytest.mark.parametrize("method", ["get_theoretical_num_sms", "get_theoretical_num_compute_units"])
@@ -114,11 +114,11 @@ def test_constructor_conflicts_fail_before_native_initialization(monkeypatch, ap
 )
 def test_pod_estimator_still_rejects_unsupported_operation(method, kwargs):
     with pytest.raises(NotImplementedError, match="get_theoretical_num_compute_units"):
-        getattr(deep_ep.ElasticBuffer, method)(object(), 256, 8, **kwargs)
+        getattr(ascend_deepep.ElasticBuffer, method)(object(), 256, 8, **kwargs)
 
 
 def test_handle_core_alias_does_not_rescale_or_diverge():
-    handle = object.__new__(deep_ep.EPHandle)
+    handle = object.__new__(ascend_deepep.EPHandle)
     handle.num_compute_units = 32
     assert handle.num_sms == 32
     handle.num_sms = 64
@@ -127,9 +127,9 @@ def test_handle_core_alias_does_not_rescale_or_diverge():
 
 def test_clos_aliases_preserve_aiv_count_and_hint():
     pytest.importorskip("torch")
-    upstream = deep_ep.Config(num_sms=32)
-    platform = deep_ep.Config(num_compute_units=32)
+    upstream = ascend_deepep.Config(num_sms=32)
+    platform = ascend_deepep.Config(num_compute_units=32)
     assert upstream.num_aiv == platform.num_aiv == upstream.num_sms == 32
     assert upstream.get_nvl_buffer_size_hint(12288, 16, 129) == platform.get_scaleup_buffer_size_hint(12288, 16, 129)
     with pytest.raises(TypeError, match="conflicting|multiple values"):
-        deep_ep.Config(32, num_compute_units=64)
+        ascend_deepep.Config(32, num_compute_units=64)

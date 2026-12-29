@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from deep_ep.backends.direct import buffer, elastic
+from ascend_deepep.backends.direct import buffer, elastic
 
 
 @pytest.fixture

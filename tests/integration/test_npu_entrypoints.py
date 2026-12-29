@@ -199,17 +199,17 @@ def test_native_adapter_calls_public_api_and_waits():
 )
 def test_installed_native_preflight(monkeypatch, tmp_path, installed, operations, expected):
     site = tmp_path / "site"
-    package = (site if installed else tmp_path / "checkout") / "deep_ep"
+    package = (site if installed else tmp_path / "checkout") / "ascend_deepep"
     package.mkdir(parents=True)
     (package / "_build_info.json").write_text(
         json.dumps({"communication_operations": operations}),
         encoding="utf-8",
     )
     module = SimpleNamespace(__file__=str(package / "__init__.py"))
-    monkeypatch.setitem(sys.modules, "deep_ep", module)
+    monkeypatch.setitem(sys.modules, "ascend_deepep", module)
     monkeypatch.setitem(
         sys.modules,
-        "deep_ep._native",
+        "ascend_deepep._native",
         SimpleNamespace(require_native=lambda name: SimpleNamespace(__file__=str(package / "_C.so"))),
     )
     monkeypatch.setattr("sysconfig.get_path", lambda name: str(site))
@@ -238,7 +238,7 @@ def test_outer_launcher_runs_every_case_once_without_install(monkeypatch, launch
     def fake_launch(command, *, cwd, env, timeout):
         jobs.append(command)
         assert "pip" not in command and "PYTHONPATH" not in env
-        assert not (cwd / "deep_ep").exists()
+        assert not (cwd / "ascend_deepep").exists()
         name = command[command.index("--case") + 1]
         names = launcher.CASE_NAMES if name == "all" else (name,)
         directory = Path(command[-1])
@@ -276,9 +276,9 @@ def test_wheel_capability_schema(tmp_path, operations, accepted, shmem_wheel_pay
     validator = load_script("validate_package")
     path = tmp_path / "test.whl"
     with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("deep_ep/_C.fake.so", b"fixture")
+        archive.writestr("ascend_deepep/_C.fake.so", b"fixture")
         archive.writestr(
-            "deep_ep/_build_info.json",
+            "ascend_deepep/_build_info.json",
             json.dumps({"communication_operations": operations, "shmem_runtime": shmem_wheel_payload(archive)}),
         )
         archive.writestr("licenses/deepseek-deepep.LICENSE", "fixture")
