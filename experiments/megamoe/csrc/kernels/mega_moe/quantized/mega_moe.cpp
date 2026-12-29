@@ -67,33 +67,70 @@ __schedmode__(1) __global__
         tiling.isPerExpertWeightTensor = tiling.sharedWeightList = false;
     }
     const auto traceBuffer = RoutedOnly ? nullptr : timer;
-    if constexpr (IsA4W4) {
-        MegaMoeOptimizedImpl::MegaMoeA4W4Wave<Preweight> op;
-        op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
-                shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-                workspace, &tiling, nullptr, shared_x, shared_sf, traceBuffer);
-        op.Process();
-    } else if constexpr (IsA8W4) {
-        MegaMoeOptimizedImpl::MegaMoeA8W4Wave<bfloat16_t, bfloat16_t, float, fp4x2_e2m1_t, kDispatchE4M3, true,
-                                              Preweight>
-            op;
-        op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
-                shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-                workspace, &tiling, nullptr, traceBuffer);
-        op.SetComputeReplay(!RoutedOnly && compute_replay);
-        op.Process();
-    } else {
-        MegaMoeOptimizedImpl::MegaMoeA8W8Wave<bfloat16_t, bfloat16_t, float, fp8_e4m3fn_t, kDispatchE4M3> op;
-        op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2, x_scales,
-                shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y, expert_token_nums,
-                workspace, &tiling, nullptr);
-        op.Process();
+    // The peer window and workspace are reused only after all local cores have
+    // finished consuming the previous chunk. All ranks take the same number of steps.
+    const uint32_t rows = tiling.bs;
+    const uint32_t bound = tiling.protocolBs;
+    const uint32_t capacity = tiling.numMaxTokensPerRank;
+    const uint32_t chunks = (bound + capacity - 1U) / capacity;
+    for (uint32_t part = 0; part < chunks; ++part) {
+        if (chunks > 1U) {
+            const uint32_t begin = part * rows / chunks;
+            // At the row limit, chunks * rows can equal 2^32.
+            const uint32_t end = part + 1U == chunks ? rows : (part + 1U) * rows / chunks;
+            tiling.bs = end - begin;
+            tiling.protocolBs = (bound + chunks - 1U) / chunks;
+            tiling.accumulateCounts = part != 0U;
+            // All senders choose the destination bank from the common pass index.
+            // Delay reduction only when the local row geometry remains unchanged.
+            tiling.combineState = part & 1U;
+            if (!tiling.rmsWeight && tiling.sharedExpertNum <= 1U && rows % chunks == 0U) {
+                if (part) tiling.combineState |= MegaMoeOptimizedTilingData::ConsumePrevious;
+                if (part + 1U < chunks) tiling.combineState |= MegaMoeOptimizedTilingData::DeferCurrent;
+            }
+        }
+        if constexpr (IsA4W4) {
+            MegaMoeOptimizedImpl::MegaMoeA4W4Wave<Preweight> op;
+            op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2,
+                    x_scales, shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y,
+                    expert_token_nums, workspace, &tiling, nullptr, shared_x, shared_sf, traceBuffer);
+            op.Process();
+        } else if constexpr (IsA8W4) {
+            MegaMoeOptimizedImpl::MegaMoeA8W4Wave<bfloat16_t, bfloat16_t, float, fp4x2_e2m1_t, kDispatchE4M3, true,
+                                                  Preweight>
+                op;
+            op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2,
+                    x_scales, shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y,
+                    expert_token_nums, workspace, &tiling, nullptr, traceBuffer);
+            op.SetComputeReplay(!RoutedOnly && compute_replay);
+            op.Process();
+        } else {
+            MegaMoeOptimizedImpl::MegaMoeA8W8Wave<bfloat16_t, bfloat16_t, float, fp8_e4m3fn_t, kDispatchE4M3> op;
+            op.Init(context, x, topk_ids, topk_weights, weight1, weight2, nullptr, weight_scales1, weight_scales2,
+                    x_scales, shared_weight1, shared_weight2, shared_weight_scales1, shared_weight_scales2, y,
+                    expert_token_nums, workspace, &tiling, nullptr);
+            op.Process();
+        }
+
+        if (part + 1U == chunks) break;
+        AscendC::PipeBarrier<PIPE_ALL>();
+        AscendC::SyncAll<false>();
+        const uint32_t elements = tiling.bs * tiling.h;
+        x += IsA4W4 ? elements / 2U : (x_scales ? elements : elements * 2U);
+        if (x_scales) x_scales += elements / 32U;
+        if constexpr (IsA4W4) {
+            shared_x += elements;
+            shared_sf += elements / 32U;
+        }
+        topk_ids += tiling.bs * tiling.topK * sizeof(int32_t);
+        topk_weights += tiling.bs * tiling.topK * sizeof(float);
+        y += elements * sizeof(bfloat16_t);
     }
 #endif
 }
 
 // Keep profiling and production variants on the same launch ABI.
-template <bool Packed, bool Trace, bool Preweight>
+template <unsigned Cores, bool Packed, bool Trace, bool Preweight>
 void LaunchPanelKernel(uint32_t blocks, uint32_t ub, void* stream, const MegaMoeOptimizedTilingData& t, uint64_t ffts,
                        uint8_t** io);
 
@@ -101,10 +138,17 @@ template <bool Packed, bool Preweight>
 static void LaunchPanel(uint32_t blocks, uint32_t ub, void* stream, const MegaMoeOptimizedTilingData& t, uint64_t ffts,
                         uint8_t** io)
 {
-    if (io[16])
-        LaunchPanelKernel<Packed, true, Preweight>(blocks, ub, stream, t, ffts, io);
-    else
-        LaunchPanelKernel<Packed, false, Preweight>(blocks, ub, stream, t, ffts, io);
+    if (blocks == 28) {
+        if (io[16])
+            LaunchPanelKernel<28, Packed, true, Preweight>(blocks, ub, stream, t, ffts, io);
+        else
+            LaunchPanelKernel<28, Packed, false, Preweight>(blocks, ub, stream, t, ffts, io);
+    } else {
+        if (io[16])
+            LaunchPanelKernel<32, Packed, true, Preweight>(blocks, ub, stream, t, ffts, io);
+        else
+            LaunchPanelKernel<32, Packed, false, Preweight>(blocks, ub, stream, t, ffts, io);
+    }
 }
 
 extern "C" __attribute__((visibility("default"))) void mega_moe_optimized_kernel_do(

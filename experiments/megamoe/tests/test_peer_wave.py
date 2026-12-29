@@ -196,6 +196,24 @@ def test_extended_shapes_support_registered_ll(peer, mma, h, inner, k, experts, 
 @pytest.mark.parametrize("variable", [False, True])
 @pytest.mark.parametrize("pre", [False, True])
 def test_ll_window_geometry(peer, backend, monkeypatch, mma, world, experts, h, inner, k, shared, variable, pre):
+    check_window(backend, monkeypatch, mma, world, experts, h, inner, k, shared, variable, pre)
+
+
+@pytest.mark.parametrize("peer_layers,direct", [([1, 2], True), ([3], False), ([], False), (None, False)])
+def test_ll_direct_requires_common_layer(backend, monkeypatch, peer_layers, direct):
+    def layers(name, rank, size):
+        assert (name, rank, size) == ("ep64", 0, 16)
+        if peer_layers is None:
+            raise RuntimeError("topology unavailable")
+        return [1]
+
+    backend.ext._ll_direct_layers = layers
+    check_window(backend, monkeypatch, "fp4xfp4", 16, 384, 5120, 2304, 6, 1, False, False, peer_layers, direct)
+
+
+def check_window(
+    backend, monkeypatch, mma, world, experts, h, inner, k, shared, variable, pre, peer_layers=None, direct=False
+):
     # Exercise the public constructor, including the native registration ABI.
     dist, ext = backend.dist, backend.ext
     ext.ll_device_supported = lambda: True
@@ -205,7 +223,14 @@ def test_ll_window_geometry(peer, backend, monkeypatch, mma, world, experts, h, 
     dist.get_world_size = lambda group: group.size()
     dist.is_initialized = lambda: world > 8
     dist.get_backend = lambda group: "hccl"
-    dist.all_gather_object = lambda rows, value, **kw: rows.__setitem__(slice(None), [value] * len(rows))
+
+    def all_gather(rows, value, **kw):
+        rows[:] = [value] * len(rows)
+        if value == [1] and peer_layers is not None:
+            rows[-1] = peer_layers
+
+    dist.all_gather_object = all_gather
+    clos = world > 8 and not direct
     backend.buffer._runtime.stream.synchronize = lambda: None
     ext.buffer_size = lambda *args, **kwargs: 2 << 20
     packed = mma == "fp4xfp4"
@@ -214,8 +239,8 @@ def test_ll_window_geometry(peer, backend, monkeypatch, mma, world, experts, h, 
     def window(*args):
         calls.append(args)
         return SimpleNamespace(
-            channels=42 if world > 8 else 1,
-            target=lambda: b"1" if world > 8 else b"",
+            channels=42 if clos else 1,
+            target=lambda: b"1" if clos else b"",
             post=lambda *args: None,
             finish=lambda: None,
             input=lambda data, scale: data,
@@ -238,8 +263,8 @@ def test_ll_window_geometry(peer, backend, monkeypatch, mma, world, experts, h, 
         variable_token_counts=variable,
     )
     try:
-        assert calls == [(4096, 2 << 20, packed, "ep64" if world > 8 else "", h, k)]
-        assert buf._session_backend == "mte" and buf.uses_ll and buf._ll_channels == (42 if world > 8 else 1)
+        assert calls == [(4096, 2 << 20, packed, "ep64" if clos else "", h, k)]
+        assert buf._session_backend == "mte" and buf.uses_ll and buf._ll_channels == (42 if clos else 1)
         assert buf.topk_idx.shape == (32, k)
         assert (buf.x_fp4_sf if packed else buf.x_sf).shape == (32, h // 32)
     finally:
@@ -930,3 +955,112 @@ def test_ll_multilayer_capture_and_release(monkeypatch, packed, with_shared):
     gc.collect()
     assert source() is None and panel() is None
     ll_weights.streams(owner, b, shared, packed, True)
+
+
+@pytest.mark.parametrize("mma", ["fp4xfp4", "fp8xfp4"])
+@pytest.mark.parametrize("capacity, expected", [(1025, [1025]), (2051, [2051, 1026]), (4097, [4097, 2049, 1025])])
+def test_wave_reuses_physical_window(backend, monkeypatch, mma, capacity, expected):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
+    sizes = []
+
+    def size(*args, **kwargs):
+        sizes.append(args[2])
+        if args[2] > 2048:
+            if mma == "fp4xfp4":
+                raise RuntimeError("Wave window exceeds symmetric heap capacity")
+            raise RuntimeError("MegaMoE legacy SHMEM needs 2097153 bytes, limit is 2097152")
+        return 2 << 20
+
+    backend.ext.buffer_size = size
+    buf = api.SymmBuffer(
+        backend.buffer.group, 16, capacity, 6, 1024, 256, 1, mma, ranks_per_node=2, route_weight_before_quant=False
+    )
+    try:
+        assert sizes == expected
+        assert buf.num_max_tokens_per_rank == capacity
+        assert buf.x.shape[0] == capacity
+        buf.prepare(capacity)
+        assert buf._plan.bs == capacity
+        assert buf._plan.plan_kwargs.get("wave_rows", capacity) == expected[-1]
+        if len(sizes) > 1:
+            with pytest.raises(RuntimeError, match="retaining all dispatched"):
+                buf.enable_compute_replay()
+    finally:
+        buf.destroy()
+
+
+def test_wave_does_not_retry_invalid_configuration(backend, monkeypatch):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
+    calls = []
+
+    def size(*args, **kwargs):
+        calls.append(args[2])
+        raise RuntimeError("invalid geometry")
+
+    backend.ext.buffer_size = size
+    with pytest.raises(RuntimeError, match="invalid geometry"):
+        api.SymmBuffer(
+            backend.buffer.group,
+            16,
+            4097,
+            6,
+            1024,
+            256,
+            1,
+            "fp4xfp4",
+            ranks_per_node=2,
+            route_weight_before_quant=False,
+        )
+    assert calls == [4097]
+
+
+@pytest.mark.parametrize(
+    "window,maximum,expected",
+    [
+        (0, 8193, 16384),
+        (8193, 8192, 8192),
+        (8193, 8193, 8193),
+        (8193, 8194, 16384),
+        (8193, 16385, 16386),
+        (8193, 16387, 24579),
+    ],
+)
+def test_ragged_protocol_rounding_respects_window_passes(window, maximum, expected):
+    view = SimpleNamespace(
+        num_max_tokens_per_rank=32769,
+        _wave_rows=window,
+        _prepare_gather=lambda *args: (maximum, False, (maximum + 3) // 2, False),
+    )
+    protocol, keep = api.SymmBuffer._negotiate_protocol(view, None, 3)
+    assert not keep and protocol.bound == expected
+    assert protocol.local_bs == 3 and protocol.max_bs == maximum
+    assert protocol.mean_bs == (maximum + 3) // 2
+
+
+@pytest.mark.parametrize(
+    "capacity,rows",
+    [(4096, 4096), (4369, 4369), (4370, 4370), (8738, 8738), (8739, 8739), (9000, 9000), (16384, 8192), (16385, 8193)],
+)
+@pytest.mark.parametrize("mma", ["fp4xfp4", "fp8xfp4"])
+def test_wave_combine_budget(backend, monkeypatch, capacity, rows, mma):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
+    requests = []
+
+    def size(world, experts, n, k, h, *args, **kwargs):
+        banks = 2 if kwargs.get("double_combine") else 1
+        requests.append((n, banks))
+        if n > 15900:
+            raise RuntimeError("Wave window exceeds symmetric heap capacity")
+        assert n * h * k * 2 * banks <= 1 << 30
+        return 2 << 20
+
+    backend.ext.buffer_size = size
+    b = api.SymmBuffer(
+        backend.buffer.group, 16, capacity, 6, 5120, 2304, 1, mma, ranks_per_node=2, route_weight_before_quant=False
+    )
+    try:
+        assert requests == ([(capacity, 1), (rows, 2)] if rows < capacity else [(capacity, 1)])
+        assert b.num_max_tokens_per_rank == capacity
+        assert b._wave_rows == (rows if rows < capacity else 0)
+    finally:
+        b.destroy()

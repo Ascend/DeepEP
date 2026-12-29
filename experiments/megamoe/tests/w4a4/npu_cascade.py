@@ -203,7 +203,6 @@ class Batch:
     weights: np.ndarray
     histogram: np.ndarray
     local_counts: np.ndarray
-    ctp_rows: int
 
 
 # EP32 reproductions preserve the global token count. Other sizes alternate
@@ -313,7 +312,7 @@ def routed_batch(group, bs, experts, x8, x4, ids, probs):
     histogram = np.bincount(ids[ids >= 0], minlength=experts)
     counts = np.asarray(group.all_gather(histogram.tolist(), f"route histogram BS={bs}"))
     local = counts.reshape(world, world, -1)[:, rank, :]
-    return Batch(x8, x4, ids, probs, counts, local.sum(axis=0), expected_ctp_rows(local, rank))
+    return Batch(x8, x4, ids, probs, counts, local.sum(axis=0))
 
 
 def route_cases(group, config, batches):
@@ -412,7 +411,11 @@ def forward(view, mode, batch, weights, clamp, *, preflight=True, counter=None, 
     backend = view.last_launched_backend
     ll = view.last_launched_ll
     rows = int(view.ctp_rows) if ll else 0
-    expected = batch.ctp_rows if ll else 0
+    expected = 0
+    if ll and view.flash_schedule["ctp_planes"]:
+        rank, world = view.group.rank(), view.group.size()
+        incoming = batch.histogram.reshape(world, world, -1)[:, rank, :]
+        expected = expected_ctp_rows(incoming, rank, view.flash_schedule["aic_num"])
     correct_path = backend in ("mte_optimized", "mte_legacy") or (mode == "a8w4" and backend == "urma")
     if ll:
         correct_path = mode != "a8w8" and backend == "mte_optimized"

@@ -56,6 +56,9 @@ struct GMMAddrInfo {
     OptimizedAscendTimerDevice* timer = nullptr;
     // 仅非量化、非prefetch的routed Wave启用；GM计数此时表示issued而非completed。
     bool gmm1AsyncCompletion = false;
+    bool activationInUb = false;
+    uint32_t pairOutput = 0U;
+    uint32_t activationGmTiles = 0U;
     bool a4TileEvents = false;
     bool a4SplitRows = false;
     // 完整专家行数，不是当前wave/slice的M；0表示未知，缓存策略保持默认。

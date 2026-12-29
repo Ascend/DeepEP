@@ -181,7 +181,7 @@ __aicore__ inline void ComputeExpertCountTables(LocalTensor<int32_t> countTensor
 }
 
 __aicore__ inline WorkRange TilingByJobContext(uint32_t totalLen, uint32_t jobIndex, uint32_t totalJobs,
-                                               uint32_t align = ALIGN_32)
+                                               uint32_t align = ALIGN_32_BYTES)
 {
     if (totalJobs == 0U || jobIndex >= totalJobs) {
         return {};
@@ -368,7 +368,8 @@ __aicore__ inline void EndSync(int32_t vecSetSyncCom, uint16_t pingpongIdx = 0)
     }
 }
 
-__aicore__ inline void TilingByCore(int32_t totalLen, int32_t& coreLen, int32_t& coreOffset, int32_t align = ALIGN_32)
+__aicore__ inline void TilingByCore(int32_t totalLen, int32_t& coreLen, int32_t& coreOffset,
+                                    int32_t align = ALIGN_32_BYTES)
 {
     int32_t coreIdx = GetBlockIdx();
     int32_t coreNum = GetBlockNum() * 2;

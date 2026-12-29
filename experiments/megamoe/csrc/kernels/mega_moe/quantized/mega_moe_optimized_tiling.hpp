@@ -167,8 +167,15 @@ struct MegaMoeOptimizedTilingData {
     int64_t combineQuantMode;
     float clampLimit;
     uint8_t groupedMatmulMode;
+    bool accumulateCounts{false};
+    uint8_t combineBanks{1};
+    uint8_t combineState{0};
+    static constexpr uint8_t SecondBank = 1U;
+    static constexpr uint8_t ConsumePrevious = 2U;
+    static constexpr uint8_t DeferCurrent = 4U;
     int64_t topoType;
     uint32_t sharedExpertNum;  // 独立 dense 路径的共享专家数，不进入 topK/SendMask expert id 空间
+    uint32_t combinePrefixTokens{0};  // Reuse Dispatch tail after all ranks have drained their input reads.
 
     // 每个 MoE 专家固定预留的 GMM2 -> Combine 同步 slot 数。
     uint64_t combineSyncSlotCountPerExpert;

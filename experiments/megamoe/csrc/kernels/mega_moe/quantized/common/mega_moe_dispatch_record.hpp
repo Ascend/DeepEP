@@ -4,6 +4,7 @@
 #define DEEPEP_OPTIMIZED_MEGA_MOE_DISPATCH_RECORD_HPP
 
 #include <cstdint>
+#include "mega_moe_constants.hpp"
 
 namespace MegaMoeOptimizedImpl {
 
@@ -23,6 +24,33 @@ struct QuantProcessConfig {
 #else
 #define MEGAMOE_RECORD_INLINE constexpr inline
 #endif
+
+// One private Wave metadata word per row. The source token is local to
+// this pass. Wave accepts up to 65536 tokens and forward checks topK <= 32.
+namespace CombineImpl {
+struct CombineTokenRoute {
+    uint32_t dstRankId;
+    uint32_t tokenIdx;
+    uint32_t topkIdx;
+};
+
+constexpr uint32_t RankBits = 10U;
+constexpr uint32_t SlotBits = 5U;
+constexpr uint32_t TokenShift = RankBits + SlotBits;
+static_assert(HCCL_MAX_RANK_SIZE <= (1U << RankBits));
+static_assert(W4A8_PAIRED_GATE_UP_MAX_TOKENS <= (1U << (31U - TokenShift)));
+
+MEGAMOE_RECORD_INLINE int32_t EncodeRoute(uint32_t rank, uint32_t token, uint32_t slot)
+{
+    return static_cast<int32_t>((token << TokenShift) | (slot << RankBits) | rank);
+}
+
+MEGAMOE_RECORD_INLINE CombineTokenRoute DecodeRoute(uint32_t word)
+{
+    return {word & ((1U << RankBits) - 1U), word >> TokenShift, (word >> RankBits) & ((1U << SlotBits) - 1U)};
+}
+}  // namespace CombineImpl
+
 template <class Tiling>
 MEGAMOE_RECORD_INLINE uint32_t RouteWeightCount(const Tiling& t)
 {

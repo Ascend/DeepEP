@@ -61,7 +61,8 @@ __aicore__ inline void Gmm1AicMmadTileToUbGeneric(BlockMmad& blockMmad, const Co
                                                   TensorScaleB& gmScaleB, TensorBias& gmBias,
                                                   const ActualShape& actualShape, uint32_t nLoc, uint32_t kLoc,
                                                   TensorA& gmBlockA, TensorScaleA& gmBlockScaleA,
-                                                  TensorC& l0cOutUbFirst, TensorC& l0cOutUbSecond, uint16_t pingpongIdx)
+                                                  TensorC& l0cOutUbFirst, TensorC& l0cOutUbSecond, uint16_t pingpongIdx,
+                                                  uint32_t panelFlags)
 {
     typename BlockMmad::BlockShape singleShape{Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape),
                                                Get<K_VALUE>(actualShape), 0};
@@ -74,7 +75,7 @@ __aicore__ inline void Gmm1AicMmadTileToUbGeneric(BlockMmad& blockMmad, const Co
         auto tensorUb = pingpongIdx == 0U ? l0cOutUbFirst : l0cOutUbSecond;
         auto tensorBlockUb =
             tensorUb.Slice(Te::MakeCoord(0, 0), Te::MakeShape(Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
-        blockMmad(gmBlockA, gmBlockB, gmBlockScaleA, gmBlockScaleB, gmBias, tensorBlockUb, singleShape);
+        blockMmad(gmBlockA, gmBlockB, gmBlockScaleA, gmBlockScaleB, gmBias, tensorBlockUb, singleShape, panelFlags);
     } else {
         auto tensorBlockUbFirst = l0cOutUbFirst.Slice(
             Te::MakeCoord(0, 0), Te::MakeShape(Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
@@ -111,8 +112,12 @@ __aicore__ inline void Gmm1AicMmadGeneric(WorkSet& workSet, const GMMAddrInfo& g
     auto l0cOutUbSecond = Te::MakeTensor(Te::MakeMemPtr<Te::Location::UB, ElementC>(ubOffsetSecond), ubLayout);
 
     uint32_t lastWaveWaited = static_cast<uint32_t>(-1);
+    Fp4WeightPanel panel;
+    if constexpr (IsGmm1Interleaved) {
+        panel.Init<false>(config, startLoopIdx);
+    }
     for (uint32_t loopIdx = startLoopIdx; loopIdx < tileNum; loopIdx += config.blockNum) {
-        auto blockCoord = workSet.scheduler.GetBlockCoord(loopIdx);
+        auto blockCoord = panel.Next(workSet.scheduler, loopIdx);
         auto actualShape = workSet.scheduler.GetBlockShape(blockCoord);
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
@@ -144,7 +149,8 @@ __aicore__ inline void Gmm1AicMmadGeneric(WorkSet& workSet, const GMMAddrInfo& g
 
         Gmm1AicMmadTileToUbGeneric<BlockMmad, IsGmm1Interleaved>(
             blockMmad, config, workSet.gmB, workSet.gmScaleB, workSet.gmBias, actualShape, nLoc, kLoc, gmBlockA,
-            gmBlockScaleA, l0cOutUbFirst, l0cOutUbSecond, pingPong ? pingpongIdx : 0U);
+            gmBlockScaleA, l0cOutUbFirst, l0cOutUbSecond, pingPong ? pingpongIdx : 0U,
+            panel.Hint(loopIdx, nLoc, config.blockNum));
 
         if constexpr (pingPong) {
             NotifyVector(pingpongIdx);
@@ -217,8 +223,12 @@ __aicore__ inline void Gmm1Aiv0EpilogueGeneric(WorkSet& workSet, const GMMAddrIn
                                                uint32_t startLoopIdx, uint32_t tileNum,
                                                ActivationQuantOp& activationQuantOp, uint16_t& pingpongIdx)
 {
+    Fp4WeightPanel panel;
+    if constexpr (IsGmm1Interleaved) {
+        panel.Init<false>(config, startLoopIdx);
+    }
     for (uint32_t loopIdx = startLoopIdx; loopIdx < tileNum; loopIdx += config.blockNum) {
-        auto blockCoord = workSet.scheduler.GetBlockCoord(loopIdx);
+        auto blockCoord = panel.Next(workSet.scheduler, loopIdx);
         auto actualShape = workSet.scheduler.GetBlockShape(blockCoord);
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
@@ -235,9 +245,9 @@ __aicore__ inline void Gmm1Aiv0EpilogueGeneric(WorkSet& workSet, const GMMAddrIn
                 mLoc += first;
             }
         }
-        OptimizedAscendTimerTileScope tile(gmmAddrInfo.timer, stage, mLoc, nLoc, rows);
         if constexpr (KernelConfig::IS_A4W4) {
             WaitForCube();
+            if (gmmAddrInfo.timer) SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID2>();
             if constexpr (ActivationQuantOp::kPreweight) {
                 // The cube has observed dispatch readiness. Forward that dependency
                 // from PIPE_V before MTE2 reads the routing weights in the same rows.
@@ -245,19 +255,28 @@ __aicore__ inline void Gmm1Aiv0EpilogueGeneric(WorkSet& workSet, const GMMAddrIn
                 activationQuantOp.LoadRouteWeights(gmmAddrInfo.metaInfoGlobal, mLoc, rows);
                 SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID2>();
             }
-            AscendC::SetCtrlSpr<60, 60>(0);
-            activationQuantOp.QuantizeFp4Pair(rows);
-            NotifyCube();
+            {
+                OptimizedAscendTimerTileScope tile(gmmAddrInfo.timer, stage, mLoc, nLoc, rows);
+                AscendC::SetCtrlSpr<60, 60>(0);
+                activationQuantOp.QuantizeFp4Pair(rows);
+                NotifyCube();
+                if (gmmAddrInfo.timer) SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID2>();
+            }
+            OptimizedAscendTimerTileScope store(gmmAddrInfo.timer, OptimizedAscendTimer::AIV_GMM1_PROLOGUE, mLoc, nLoc,
+                                                rows);
             activationQuantOp.StoreFp4Pair(rows, mLoc, nLoc / ACTIVATION_N_HALF);
             NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo.activationToGmm2Flag, mLoc / L1_TILE_M_256);
         } else if constexpr (IsGmm1Interleaved) {
             WaitForCube(pingpongIdx);
+            OptimizedAscendTimerTileScope tile(gmmAddrInfo.timer, stage, mLoc, nLoc, rows);
             Gmm1Aiv0InterleavedEpilogueTileGeneric<IsWaveFlagGrained>(config, activationQuantOp, gmmAddrInfo,
                                                                       actualShape, mLoc, nLoc, pingpongIdx);
             NotifyCube(pingpongIdx);
             pingpongIdx = 1U - pingpongIdx;
         } else {
             WaitForCube();
+            if (gmmAddrInfo.timer) SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID2>();
+            OptimizedAscendTimerTileScope tile(gmmAddrInfo.timer, stage, mLoc, nLoc, rows);
             Gmm1Aiv0EpilogueTileGeneric<IsWaveFlagGrained>(config, activationQuantOp, gmmAddrInfo, actualShape, mLoc,
                                                            nLoc);
             NotifyCube();
@@ -342,8 +361,12 @@ __aicore__ inline void RunGmm1Generic(
     bool allowWeightL2Bypass = false)
 {
     static_assert(!IsShared || !Preweight, "Shared experts have no routing weights");
+    // Only the packed wave uses M128 for the shared activation.
+    constexpr auto projection = IsShared && !IsWeightNZ && Gmm1TileM == L1_TILE_M_128
+                                    ? GmmKernel::SharedProjection::GateUp
+                                    : GmmKernel::SharedProjection::Default;
     using GmmConfig = GmmKernel::Config<false, ElementA, ElementB, ElementC, ElementMxScaleA, ElementMxScaleB,
-                                        IsWeightNZ, IsShared, IsGmm1Interleaved, IsWaveFlagGrained>;
+                                        IsWeightNZ, IsShared, IsGmm1Interleaved, IsWaveFlagGrained, false, projection>;
     auto config = GmmConfig::BuildGmm1ProblemConfig(problemShape, blockJob, Gmm1TileM);
 
     GmmKernel::BlockScheduler scheduler({config.m, config.schedulerN, config.k},

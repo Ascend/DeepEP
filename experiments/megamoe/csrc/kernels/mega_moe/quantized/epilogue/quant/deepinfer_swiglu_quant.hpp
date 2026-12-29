@@ -10,6 +10,117 @@
 #include <c_api/asc_simd.h>
 
 namespace MegaMoeOptimizedImpl {
+// The unweighted Wave epilogue has a bounded FP32 result and 128 columns.
+// Shift by 3 exponents before jamming. Even the smallest meaningful midpoint
+// (0.25 * 2^-127) is then normal, so exponent subtraction is valid for every
+// nonzero E2M1 code. Smaller magnitudes still round to signed zero.
+__simd_vf__ inline void QuantizeMxFp4Compact128(__ubuf__ bfloat16_t* gateInput, __ubuf__ bfloat16_t* upInput,
+                                                __ubuf__ uint8_t* output, __ubuf__ uint32_t* scales, uint32_t rows,
+                                                float clamp)
+{
+    const vector_bool lanes = asc_create_mask_b16(PAT_ALL);
+    const vector_bool pairMask = asc_create_mask_b32(PAT_VL64);
+    vector_uint16_t zeros, magMask, exponentMask, group;
+    asc_duplicate_scalar(zeros, 0U);
+    asc_duplicate_scalar(magMask, 0x7fffU);
+    asc_duplicate_scalar(exponentMask, 0x7f80U);
+    vector_int16_t ids;
+    asc_arange(ids, 0);
+    asc_shiftright_scalar(group, reinterpret_cast<vector_uint16_t&>(ids), 5, lanes);
+    vector_uint32_t sfIndex;
+    asc_duplicate_scalar(sfIndex, 0x06040200U);
+    for (uint32_t row = 0; row < rows; ++row) {
+        vector_bfloat16_t gateBf16, upBf16;
+        vector_float gate[2], up[2], value[2];
+        asc_loadalign_postupdate(gateBf16, gateInput, 256);
+        asc_loadalign_postupdate(upBf16, upInput, 256);
+        asc_intlv(reinterpret_cast<vector_uint16_t&>(gate[0]), reinterpret_cast<vector_uint16_t&>(gate[1]), zeros,
+                  reinterpret_cast<vector_uint16_t&>(gateBf16));
+        asc_intlv(reinterpret_cast<vector_uint16_t&>(up[0]), reinterpret_cast<vector_uint16_t&>(up[1]), zeros,
+                  reinterpret_cast<vector_uint16_t&>(upBf16));
+#pragma unroll
+        for (uint32_t p = 0; p < 2U; ++p) {
+            asc_min_scalar(gate[p], gate[p], clamp, pairMask);
+            asc_min_scalar(up[p], up[p], clamp, pairMask);
+            asc_max_scalar(up[p], up[p], -clamp, pairMask);
+            asc_exp_sub(value[p], reinterpret_cast<vector_float&>(zeros), gate[p], pairMask);
+        }
+#pragma unroll
+        for (uint32_t p = 0; p < 2U; ++p) {
+            asc_add_scalar(value[p], value[p], 1.0f, pairMask);
+            asc_div(value[p], gate[p], value[p], pairMask);
+            asc_mul(value[p], value[p], up[p], pairMask);
+            asc_mul_scalar(value[p], value[p], 8.0f, pairMask);
+        }
+
+        // All 7.25 * 2^k transitions and E2M1 midpoints have an even high half.
+        // Jam discarded bits into the low bit to preserve equality and side.
+        vector_uint16_t tail, head, mag, sign;
+        asc_deintlv(tail, head, reinterpret_cast<vector_uint16_t&>(value[0]),
+                    reinterpret_cast<vector_uint16_t&>(value[1]));
+        asc_min_scalar(tail, tail, 1, lanes);
+        asc_or(head, head, tail, lanes);
+        asc_and(mag, head, magMask, lanes);
+        asc_xor(sign, head, mag, lanes);
+
+        // Reduce consecutive 16-lane blocks and pair their maxima for MX32.
+        vector_uint16_t blocks, even, odd, peak, scale, expanded;
+        asc_reduce_max_datablock(blocks, mag, lanes);
+        asc_deintlv(even, odd, blocks, blocks);
+        asc_max(peak, even, odd, lanes);
+        vector_bool normal, finite;
+        asc_ge_scalar(normal, peak, 0x0368U, lanes);
+        asc_lt_scalar(finite, peak, 0x7f80U, lanes);
+        asc_add_scalar(scale, peak, 0xfd97U, lanes);  // -(0xe8 + (3 << 7) + 1)
+        asc_and(scale, scale, exponentMask, lanes);
+        asc_select(scale, scale, zeros, normal);
+        asc_select(scale, scale, exponentMask, finite);
+        asc_gather(expanded, scale, group);
+
+        vector_uint16_t exponents;
+        vector_uint8_t packedScale;
+        asc_shiftright_scalar(exponents, scale, 7, lanes);
+        asc_gather(packedScale, reinterpret_cast<vector_uint8_t&>(exponents),
+                   reinterpret_cast<vector_uint8_t&>(sfIndex));
+        asc_storealign_1st(scales + row, reinterpret_cast<vector_uint32_t&>(packedScale), 0);
+
+        vector_int16_t norm;
+        asc_sub(norm, reinterpret_cast<vector_int16_t&>(mag), reinterpret_cast<vector_int16_t&>(expanded), lanes);
+        asc_add_scalar(norm, norm, 0x3e00, lanes);  // (127 - 3) << 7
+        asc_max_scalar(norm, norm, 0, lanes);
+        asc_min_scalar(norm, norm, 0x40c0, lanes);  // 6.0
+        asc_or(head, reinterpret_cast<vector_uint16_t&>(norm), sign, lanes);
+        asc_lt_scalar(finite, expanded, 0x7f80U, lanes);
+        asc_select(head, head, zeros, finite);
+        vector_fp4x2_e2m1_t out;
+        asc_bfloat162e2m1x2_rn(out, reinterpret_cast<vector_bfloat16_t&>(head), lanes);
+        asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(output + row * 64U),
+                                    reinterpret_cast<vector_uint32_t&>(out), pairMask);
+    }
+}
+
+__simd_callee__ inline void PrepareMxFp4(vector_float& x, vector_uint32_t& peak, vector_uint32_t& exponentMask,
+                                         vector_uint32_t& invBias, vector_bool mask)
+{
+    vector_uint32_t scale, inverse, zero;
+    vector_bool normal, finite;
+    asc_duplicate_scalar(zero, 0U);
+    asc_lt_scalar(finite, peak, 0x7f800000U, mask);
+    // FP4 scale transitions occur at 7.25 times a power of two.
+    // Work on the positive FP32 bit pattern to preserve the threshold tie.
+    asc_ge_scalar(normal, peak, 0x01e80000U, mask);
+    asc_add_scalar(scale, peak, 0U - 0x00e80001U, mask);
+    asc_and(scale, scale, exponentMask, mask);
+    asc_select(peak, scale, zero, normal);
+    asc_select(peak, peak, exponentMask, finite);
+    asc_sub(inverse, invBias, peak, mask);
+
+    asc_mul(x, x, reinterpret_cast<vector_float&>(inverse), mask);
+    asc_min_scalar(x, x, 6.0F, mask);
+    asc_max_scalar(x, x, -6.0F, mask);
+    asc_select(reinterpret_cast<vector_uint32_t&>(x), reinterpret_cast<vector_uint32_t&>(x), zero, finite);
+}
+
 // Convert one pair of 32-lane groups. On each E2M1 interval, adding a
 // power of two gives an FP32 ULP of 0.5, 1 or 2. The low bits of the sum
 // are already the nearest-even integer. Add the interval's code origin
@@ -164,7 +275,7 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
                 const bool valid = pair < 2U || dstRow < rows;
                 vector_uint32_t bits[2];
                 asc_abs(reinterpret_cast<vector_float&>(bits[0]), value[pair], pairMask);
-                if constexpr (Paired) {
+                if constexpr (Paired || (PackedFp4 && !PanelLayout)) {
                     asc_reduce_max(bits[1], bits[0], upperMask);
                 } else {
                     asc_gather(bits[1], bits[0], highGroup);
@@ -175,7 +286,11 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
                 asc_duplicate(bits[1], bits[1], pairMask);
                 asc_select(bits[0], bits[0], bits[1], groupMask);
                 if constexpr (PackedFp4) {
-                    EncodeMxFp4(codes[pair], value[pair], bits[0], exponentMask, invBias, pairMask);
+                    if constexpr (!PanelLayout) {
+                        PrepareMxFp4(value[pair], bits[0], exponentMask, invBias, pairMask);
+                    } else {
+                        EncodeMxFp4(codes[pair], value[pair], bits[0], exponentMask, invBias, pairMask);
+                    }
                 } else {
                     // ceil_pow2(max(amax,1e-4)/448)，不能仅取BF16最大指数再减8。
                     asc_max_scalar(bits[0], bits[0], 0x38d1b717u, pairMask);
@@ -205,7 +320,20 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
                     PanelLayout ? half * 128U + dstRow : row * (outputStride / 64U) + col / 64U + pair;
                 if (valid) asc_storealign_1st(scales + index, reinterpret_cast<vector_int16_t&>(packed), 0);
             }
-            if constexpr (PackedFp4) {
+            if constexpr (PackedFp4 && !PanelLayout) {
+                const vector_bool lanes = asc_create_mask_b16(PAT_ALL);
+                vector_uint16_t tail, head;
+                asc_deintlv(tail, head, reinterpret_cast<vector_uint16_t&>(value[0]),
+                            reinterpret_cast<vector_uint16_t&>(value[1]));
+                // A sticky low bit preserves the FP32 side of every E2M1 rounding midpoint.
+                asc_min_scalar(tail, tail, 1, lanes);
+                asc_or(head, head, tail, lanes);
+                vector_fp4x2_e2m1_t out;
+                asc_bfloat162e2m1x2_rn(out, reinterpret_cast<vector_bfloat16_t&>(head), lanes);
+                asc_storealign_pack_quarter(
+                    reinterpret_cast<__ubuf__ uint32_t*>(output + (row * outputStride + col) / 2U),
+                    reinterpret_cast<vector_uint32_t&>(out), pairMask);
+            } else if constexpr (PackedFp4) {
                 // One contiguous 64-byte store for 128 columns. The low nibble
                 // holds the even element, the high nibble the odd element.
                 vector_uint32_t even, odd;

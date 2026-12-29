@@ -151,7 +151,7 @@ struct PeermemSizeParams {
  *   同步区 + route 接收区 + 对齐的 count 区 + rail 区 + 量化 token 区 + combine 区。
  * host 侧 tiling 用它校验用户传入的 cclBufferSize，不再各自手写一份布局公式。
  */
-HOST_DEVICE int64_t CalcPeermemLeastSize(const PeermemSizeParams& params)
+HOST_DEVICE int64_t CalcPeermemLeastSize(const PeermemSizeParams& params, uint32_t banks = 1U)
 {
     const int64_t routeIndexAlignSize =
         Ops::Base::CeilAlign(params.numMaxTokensPerRank * static_cast<int64_t>(sizeof(int32_t)), ALIGN_32);
@@ -167,7 +167,7 @@ HOST_DEVICE int64_t CalcPeermemLeastSize(const PeermemSizeParams& params)
     int64_t combineSendSize =
         Ops::Base::CeilAlign(params.numMaxTokensPerRank * params.topK * combineTokenBytes, ALIGN_512);
     return PEERMEM_DATA_OFFSET + routeRecvSize + expertCountRecvSize + railBytes + quantTokenScaleSize +
-           combineSendSize;
+           combineSendSize * banks;
 }
 
 // Keep the same window offsets across launches sharing a SymmBuffer.
@@ -207,6 +207,12 @@ struct PeermemInfo {
             offset += Ops::Base::CeilAlign(static_cast<int64_t>(tilingData->numMaxTokensPerRank) * tokenScaleBytes,
                                            ALIGN_512);
         }
+        if (tilingData->combineState & MegaMoeOptimizedTilingData::SecondBank) {
+            offset += static_cast<int64_t>(tilingData->numMaxTokensPerRank) * tilingData->topK * tilingData->h * 2;
+        }
+        // The deferred prefix and directly delivered suffix form one contiguous
+        // BF16 array. Until input drain, only the suffix may be written.
+        offset -= int64_t(tilingData->combinePrefixTokens) * tilingData->topK * tilingData->h * 2;
         combineSendPtr = base + offset;
     }
 };

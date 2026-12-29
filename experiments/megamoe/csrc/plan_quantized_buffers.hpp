@@ -134,7 +134,9 @@ void SetUnpermuteConfigs(Tiling& t, uint32_t ub)
     const bool tail_full = tail == full;
     t.unpermuteFullTokenChunkCoreCount = tail_full ? active : active - 1U;
     t.unpermuteConfigForFullTokenChunk = UnpermuteConfig<Config>(t, full, ub);
-    t.unpermuteConfigForTailTokenChunk = tail_full ? Config{} : UnpermuteConfig<Config>(t, tail, ub);
+    // Striped reduction can give work to lanes beyond the last contiguous chunk.
+    t.unpermuteConfigForTailTokenChunk =
+        tail_full ? t.unpermuteConfigForFullTokenChunk : UnpermuteConfig<Config>(t, tail, ub);
 }
 
 }  // namespace
