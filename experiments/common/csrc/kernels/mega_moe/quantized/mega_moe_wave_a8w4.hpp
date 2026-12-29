@@ -65,15 +65,15 @@ private:
     using MegaMoeBase::mGroupsPerWave_;
     using MegaMoeBase::moeWeightTensorListAddrs_;
     using MegaMoeBase::params_;
+#ifdef DEEPEP_LATENT_MEGAMOE
     __aicore__ inline uint32_t RoutedLag() const
     {
-#ifdef DEEPEP_LATENT_MEGAMOE
         if (params_.projection && params_.projection->mx.experts && this->routesPrepared_) {
             return Latent::WaveLag(commonConfig_.tokenNum);
         }
-#endif
         return static_cast<uint32_t>(UseGmm2WaveLag(commonConfig_.tokenNum));
     }
+#endif
     using MegaMoeBase::RunGmm2CombineForExpert;
     using MegaMoeBase::syncWorkspaceLayout_;
     using MegaMoeBase::timer_;
@@ -453,21 +453,33 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     Aiv1ActivationUb::Init();
     uint64_t dispatchWave = 0U;
     bool preferCombine = false;
+#ifdef DEEPEP_LATENT_MEGAMOE
     const uint32_t lag = RoutedLag();
+#endif
     while (hasActivation || activationPending_ || hasCombine || !shared.done || dispatchAsync_.pending ||
            dispatch.expertIdx < commonConfig_.moeExpertPerRank || hasCompletion) {
         bool progressed = RetireActivation();
         // 此时 AIC 已通过该 Wave 全部输入 ready；保留原激活/Dispatch/Combine 的轮转公平性。
         // FIX队列里排在该GMM2之前的GMM1必须已安排消费，避免Scalar等待FULL反过来堵住EMPTY归还。
         // 非lag先消费同wave；lag先消费下一wave。更后面的激活不属于该完成事件的前置依赖。
+#ifdef DEEPEP_LATENT_MEGAMOE
         const bool priorActivation = hasActivation && activation.wave <= completion.wave + lag;
+#else
+        const bool priorActivation =
+            hasActivation &&
+            activation.wave <= completion.wave + static_cast<uint64_t>(UseGmm2WaveLag(commonConfig_.tokenNum));
+#endif
         if (hasCompletion && !priorActivation && TryReceiveGmm2Completion(completion, completedSequence)) {
             hasCompletion = NextGmm2CompletionSlice(completion);
             progressed = true;
         }
+#ifdef DEEPEP_LATENT_MEGAMOE
         // Never wait on a FULL slot behind an unconsumed GMM2 FIX event.
         if (hasActivation && (lag <= 1U || !hasCompletion || activation.wave <= completion.wave + lag) &&
             TryRunReadyActivation(activation, readySequence)) {
+#else
+        if (hasActivation && TryRunReadyActivation(activation, readySequence)) {
+#endif
             activation.nextTile += gmmExecutionConfig_.blockJob.totalJobs;
             if (activation.nextTile >= activation.tileCount) {
                 hasActivation = NextAivSlice(activation, AivTaskKind::Activation);

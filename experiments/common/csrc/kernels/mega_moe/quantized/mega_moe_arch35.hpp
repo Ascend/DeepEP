@@ -143,18 +143,23 @@ protected:
     MoeStageCommonConfig commonConfig_{};
 
     // Routed dispatch, Combine and unpermute always retain their original D.
+#ifdef DEEPEP_LATENT_MEGAMOE
     __aicore__ inline MoeStageCommonConfig SharedConfig() const
     {
         auto config = commonConfig_;
-#ifdef DEEPEP_LATENT_MEGAMOE
         if (params_.projection && params_.projection->mx.experts) {
             config.tokenHiddenDim = params_.projection->hidden;
             config.gmm1OutputDim = 2U * params_.projection->mx.intermediate;
             config.sharedExpertNum = sharedExpertNum_;
         }
-#endif
         return config;
     }
+#else
+    __aicore__ inline const MoeStageCommonConfig& SharedConfig() const
+    {
+        return commonConfig_;
+    }
+#endif
     GmmExecutionConfig gmmExecutionConfig_{};
     BlockWorkspaceContext countWorkspace_{};
     MoeSyncWorkspaceLayout syncWorkspaceLayout_{};
@@ -672,9 +677,20 @@ template <TemplateMegaMoeTypeClass>
 __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertTail()
 {
     if constexpr (ENABLE_A8W4) {
+#ifdef DEEPEP_LATENT_MEGAMOE
         MegaMoeTail::Run<SharedCompletion>(
             [&]() __aicore__ { WaitForAllCoreFlags(params_.workspaceInfo.flagSharedActivationDonePtr, blockNum_); },
             [&]() __aicore__ { ProcessSharedExpertGmm2(); });
+#else
+        if constexpr (g_coreType == AIC) {
+            // Drain the deferred routed wave before consuming shared activation from any AIV1.
+            SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
+            WaitForAllCoreFlags(params_.workspaceInfo.flagSharedActivationDonePtr, blockNum_);
+        }
+        // Non-quantized AIV0 enters the weight prologue directly after the previous
+        // prologue drains. Existing AIC/AIV0 credits protect L1 reuse without a GM gate.
+        ProcessSharedExpertGmm2();
+#endif
     }
 }
 
