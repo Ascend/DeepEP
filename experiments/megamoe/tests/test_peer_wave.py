@@ -756,7 +756,7 @@ def test_mixed_draft_inherits_other_dimensions(mixed, key, value):
         {"num_topk": 5},
         {"hidden": 1025},
         {"modes": ("a4w4", "a4w4")},
-        {"hiden": 1536},
+        {"hidden_size": 1536},
     ],
 )
 def test_mixed_invalid_draft_rejected_before_runtime(mixed, monkeypatch, draft):
