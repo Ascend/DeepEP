@@ -22,7 +22,7 @@ ep_gmm_fused/
 ```
 
 SHMEM 的初始化、内部对称工作区和销毁复用根 `csrc/runtime/session.hpp/.cpp` 的可选 UDMA 入口。
-本模块借用固定 `400 MiB + 4 KiB` 工作区，负责算子布局和实际执行流同步。产品包不依赖测试目录。
+本模块借用固定 `512 MiB + 4 KiB` 工作区，负责算子布局和实际执行流同步。产品包不依赖测试目录。
 
 ## 构建
 
@@ -156,12 +156,12 @@ destroy_udma_group()
 
 ## 张量与路由约定
 
-- EP size 1–8；BF16 contiguous NPU 输入；每卡权重 `[local_experts, K, N]`。
+- EP size 为 1–128 的 2 的幂；BF16 contiguous NPU 输入；每卡权重 `[local_experts, K, N]`。
 - `local_counts` 长度 `expert_num`，按目标 EP rank、目标 local expert 排列。
 - `received_counts` 长度相同，按源 EP rank、当前 rank 的 local expert 排列。
 - 正向输入 `[M,K]` 按全局专家排列，每 rank 的 M 相同；结果按 local expert、源 rank 排列。
 - 逆向输入使用正向结果的排列，结果恢复源 rank 的全局专家顺序；本地输入/输出行数可不同。
-- 正向最多 64 个本地专家，逆向最多 32 个；输入 M 必须大于 0。
+- 正向最多 64 个本地专家；逆向 EP≤8 最多 32 个，EP>8 最多 64 个；输入 M 必须大于 0。
 - 路由可传 host 整数列表、CPU int64、NPU int64。host 路径每次包含 H2D；性能用例默认 NPU。
 - 正向可 `received_rows=` 避免 count D2H，可 `output_all_to_allv=True` 返回 `(result, dispatched)`。
 - 两算子均支持 `out=`；正向导出还支持 `all_to_allv_out=`。异步结果需按 NPU stream 规则消费。

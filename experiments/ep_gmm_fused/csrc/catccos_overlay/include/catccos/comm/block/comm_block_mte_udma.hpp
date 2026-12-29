@@ -47,9 +47,8 @@ public:
         localComm.FinalizeBlockLoop();
     }
 
-    /// Complete this worker's pending copies before a software signal without
-    /// closing the local MTE event loop. In SHMEM 1.6.0 a generic fence only
-    /// drains local pipes/cache, so UDMA must first be completed by its owner.
+    /// Complete pending UDMA requests for the corresponding peer before publishing
+    /// a software signal. The schedule serializes each peer's requests before quiet.
     CATLASS_DEVICE
     void CompleteForSignal()
     {
