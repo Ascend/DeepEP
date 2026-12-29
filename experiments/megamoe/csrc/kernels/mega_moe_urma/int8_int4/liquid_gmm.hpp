@@ -1173,7 +1173,7 @@ __global__ __aicore__ void LiquidGmm(__gm__ int8_t* x, __gm__ uint8_t* packed, _
 }  // namespace liquid256::gmm
 
 // 为分组矩阵乘选择对应的设备实例并提交到指定流。
-extern "C" void liquid_gmm(void* stream, int8_t* x, uint8_t* packed, uint8_t* params, int64_t* ends, int32_t* dot,
+static void liquid_gmm(void* stream, int8_t* x, uint8_t* packed, uint8_t* params, int64_t* ends, int32_t* dot,
                            int experts, int n, int k LIQUID_TRACE_HOST_PARAM)
 {
     if (experts == 40) {

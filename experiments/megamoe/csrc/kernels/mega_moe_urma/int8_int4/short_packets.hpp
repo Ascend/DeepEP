@@ -6,11 +6,10 @@
 #include <type_traits>
 #include "liquid.hpp"
 #include "liquid_gmm.hpp"
-#include "exchange.hpp"
 
 namespace liquid256 {
 // 小批量时，把每行浮点输入压成 8 位整数，并给每行留一个还原数值用的比例。
-extern "C" void liquid_short_input_quant(void* stream, bfloat16_t* x, float* smooth, int8_t* q, float* s, int rows,
+static void liquid_short_input_quant(void* stream, bfloat16_t* x, float* smooth, int8_t* q, float* s, int rows,
                                          int width LIQUID_TRACE_HOST_PARAM)
 {
     // 先把浮点输入压成整数，按短包约定为每行保存一个比例。
@@ -1068,7 +1067,7 @@ __schedmode__(1) __global__ __aicore__
 #endif
 }
 // 按本次输入的实际行数选择对应的计算程序，避免多算空行。
-extern "C" void liquid_short_forward(void* stream, int8_t* rx, uint8_t* w1, uint8_t* p1, int64_t* ends, int32_t* dot,
+static void liquid_short_forward(void* stream, int8_t* rx, uint8_t* w1, uint8_t* p1, int64_t* ends, int32_t* dot,
                                      float* c1, float* sx, int32_t* experts, float* smooth, int8_t* qa, float* sa,
                                      int32_t* completion, uint8_t* base, int8_t* input, float* inputScale,
                                      int32_t* stats, int32_t* map, uint8_t* w2, uint8_t* p2, float* c2, int32_t* ids,

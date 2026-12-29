@@ -6,6 +6,7 @@
 import os
 import sys
 import time
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -13,6 +14,8 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from deep_ep_experimental.megamoe import IntWeightSpec, SymmBuffer, mega_moe
+from deep_ep_experimental.megamoe.validation import check_int4_batch, check_int4_config, check_routing
 from deep_ep_experimental.megamoe.reference import (
     dequantize_input,
     error_metrics,
@@ -285,3 +288,89 @@ if __name__ == "__main__":
     ep = int(sys.argv[1]) if len(sys.argv) > 1 else 8
     iters = int(sys.argv[2]) if len(sys.argv) > 2 else 200
     mp.spawn(_worker, args=(ep, 29851, 29852, iters), nprocs=ep, join=True)
+
+
+def test_batch_ranges_and_capacity():
+    """静态计划覆盖所有批量，且不能超过创建时的容量。"""
+    for bs in range(1, 513):
+        check_int4_batch(bs, bs)
+        with pytest.raises(ValueError, match="capacity"):
+            check_int4_batch(bs, bs - 1)
+    for invalid in (None, True, 1.0, 0, 513):
+        with pytest.raises(ValueError, match="BS"):
+            check_int4_batch(invalid, 512)
+
+
+def test_static_schedule(monkeypatch):
+    """在分配设备资源前检查调度类型和两层分组大小。"""
+    dist = torch.distributed
+    group = Mock(spec=dist.ProcessGroup)
+    group.size.return_value = 16
+    monkeypatch.setattr(dist, "get_backend", lambda group: "hccl")
+    spec = (IntWeightSpec.liquid64(0, "in"), IntWeightSpec.liquid64(0, "out"))
+    args = (group, 384, 512, 8, 3840, 1280)
+    check_int4_config(*args, spec, "static")
+    for schedule in ("eager", "grouped", "urma"):
+        with pytest.raises(ValueError, match="static"):
+            check_int4_config(*args, spec, schedule)
+    with pytest.raises(ValueError, match="LiquidQuant"):
+        check_int4_config(*args, (IntWeightSpec(), IntWeightSpec()), "static")
+
+
+def test_integer_buffer_and_mask_contract():
+    """整数前向要求屏蔽路由的权重为零，浮点路径仍允许丢弃对应权重。"""
+    ids = [[0, -1, -1]]
+    check_routing(ids, [[1.0, 0.0, 0.0]], 384, 3, allow_mask=True, zero_mask=True)
+    with pytest.raises(ValueError, match="zero weight"):
+        check_routing(ids, [[1.0, 0.5, 0.0]], 384, 3, allow_mask=True, zero_mask=True)
+    check_routing(ids, [[1.0, 0.5, 0.0]], 384, 3, allow_mask=True)
+
+
+@pytest.mark.parametrize("setting, expected", [(None, "joint"), ("0", "0"), ("1", "1"), ("joint", "joint")])
+def test_int4_single_launch_and_capacity(monkeypatch, setting, expected):
+    """同一缓冲区反复跨越分组 GET 边界，每次只调用一次前向并复用所有工作地址。"""
+    from deep_ep_experimental.megamoe import _runtime, api, backend, validation
+
+    if setting is None:
+        monkeypatch.delenv("DEEPEP_EP16_FIXPIPE", raising=False)
+    else:
+        monkeypatch.setenv("DEEPEP_EP16_FIXPIPE", setting)
+    monkeypatch.delenv("DEEPEP_MEGAMOE_RESOURCE_MODE", raising=False)
+    group = Mock(spec=dist.ProcessGroup)
+    group.size.return_value = 16
+    group.rank.return_value = 0
+    monkeypatch.setattr(dist, "get_backend", lambda group: "hccl")
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 16)
+    monkeypatch.setattr(backend, "select_backend", Mock(return_value="urma"))
+    monkeypatch.setattr(api, "collective_check", Mock())
+    monkeypatch.setattr(validation, "collective_check", Mock())
+    monkeypatch.setattr(validation, "check_int4_forward", lambda buf, data, *args: data.size(0))
+    monkeypatch.setattr(api, "npu_api", Mock())
+    monkeypatch.setattr(api, "require_native", Mock())
+    monkeypatch.setattr(api, "_MegaRuntime", Mock())
+    monkeypatch.setattr(torch, "device", Mock(return_value=torch.device("cpu")))
+    npu = Mock()
+    npu.is_current_stream_capturing.return_value = False
+    monkeypatch.setattr("deep_ep._native.npu_api", lambda: npu)
+    launch = Mock()
+    monkeypatch.setattr(_runtime, "_int4_forward", Mock(return_value=launch))
+    spec = (IntWeightSpec.liquid64(0, "in"), IntWeightSpec.liquid64(0, "out"))
+    buf = SymmBuffer(group, 384, 64, 8, 3840, 1280, mma_type="int8xint4", quant_spec=spec)
+    try:
+        assert buf.ep16_fixpipe == expected
+        assert expected in api.collective_check.call_args_list[0].args[3]
+        slots = 64 * 8
+        assert api._MegaRuntime.call_args.args[1] >= 4096 + 16 * 384 * 4 + 17 * slots * (3840 + 4)
+        workspace = buf._plan
+        addresses = [value.data_ptr() for value in workspace.tensors]
+        w1, w2 = Mock(), Mock()
+        for count, bs in enumerate((1, 59, 60, 64, 8), 1):
+            out = torch.empty((bs, 3840), dtype=torch.bfloat16)
+            mega_moe((buf.x[:bs], buf.x_sf[:bs]), buf.topk_idx[:bs], buf.topk_weights[:bs], w1, w2, buf, out=out)
+            assert launch.call_count == count
+            assert launch.call_args.args[-5:] == (0, bs, 64, 24, bs >= 60)
+            assert buf._plan is workspace
+            assert [value.data_ptr() for value in workspace.tensors] == addresses
+        assert (expected, False) in workspace.kernels
+    finally:
+        buf.destroy()

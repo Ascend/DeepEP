@@ -123,19 +123,6 @@ __global__ __aicore__ void LiquidQuantRow(__gm__ bfloat16_t* input, __gm__ const
 #endif
 }
 
-// 按矩阵宽度选择静态量化内核，输出每行的编码和比例。
-extern "C" void liquid_static_quant(void* stream, bfloat16_t* x, float* smooth, int8_t* q, float* s, int rows,
-                                    int width LIQUID_TRACE_HOST_PARAM)
-{
-    if (width == 3840) {
-        // 根据模型的输入宽度启动逐行量化，每条输入只生成一个缩放系数。
-        LiquidQuantRow<3840><<<blocks, nullptr, stream>>>(x, smooth, q, s, rows LIQUID_TRACE_ARG);
-    } else {
-        // 根据模型的输入宽度启动逐行量化，每条输入只生成一个缩放系数。
-        LiquidQuantRow<4096><<<blocks, nullptr, stream>>>(x, smooth, q, s, rows LIQUID_TRACE_ARG);
-    }
-}
-
 namespace row_quant {
 #ifdef __DAV_C310_VEC__
 using namespace AscendC::Reg;
@@ -877,7 +864,7 @@ __global__ __aicore__ void LiquidProjection(__gm__ int32_t* dot, __gm__ float* c
 }  // namespace row_quant
 
 // 第一层需要用平滑系数调整中间结果，第二层直接把结果压缩到回传位置。
-extern "C" void liquid_static_epilogue(void* stream, int32_t* dot, float* channels, float* rowScales,
+static void liquid_static_epilogue(void* stream, int32_t* dot, float* channels, float* rowScales,
                                        int32_t* expertIds, int64_t* ends, float* smooth, int8_t* q, float* s,
                                        int32_t* destinations, int local, int width LIQUID_TRACE_HOST_PARAM)
 {

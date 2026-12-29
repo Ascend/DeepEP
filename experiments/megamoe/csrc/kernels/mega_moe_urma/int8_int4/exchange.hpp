@@ -25,12 +25,6 @@ __host__ __aicore__ constexpr inline int StandaloneSlots(int local)
     return (groupK == 64 ? 16 : 24) * 8;
 }
 
-// 向 Python 调度器返回设备侧使用的槽位阈值，避免两端分别判断批量大小。
-extern "C" int liquid_standalone_slots(int local)
-{
-    // 让主机按设备上相同的规则判断这批输入能否走短批流程。
-    return StandaloneSlots(local);
-}
 
 // 每条输入会选中八个专家。发送卡只把目标卡负责的那些专家的累计行数发给它。
 // 前三个专家的输入优先交付。第一层计算这些行时，接收卡可以同时读取后面专家的数据。
@@ -524,7 +518,7 @@ extern "C" __global__ __aicore__ void LiquidSend(__gm__ uint8_t* base, __gm__ in
 }  // namespace liquid256
 
 // 在当前流提交独立通信内核，按方向传入分发或回传的量化数据。
-extern "C" void liquid_send(void* stream, uint8_t* base, int32_t* ends, uint8_t* codes, uint8_t* scales, int rank,
+static void liquid_send(void* stream, uint8_t* base, int32_t* ends, uint8_t* codes, uint8_t* scales, int rank,
                             int slots, int width, int local, int capacitySlots, int returning LIQUID_TRACE_HOST_PARAM)
 {
     liquid256::Wire w{rank, slots, width, local, capacitySlots};
@@ -1257,7 +1251,7 @@ __schedmode__(1) __global__ __aicore__
 }
 
 // 浮点输入走这个入口，一次完成按通道调整、逐行量化、建表和打包。
-extern "C" void liquid_route_pack(void* stream, int32_t* ids, int32_t* inverse, int32_t* ends, bfloat16_t* x,
+static void liquid_route_pack(void* stream, int32_t* ids, int32_t* inverse, int32_t* ends, bfloat16_t* x,
                                   float* smooth, int8_t* packed, float* packedScale, int experts, int slots,
                                   int width LIQUID_TRACE_HOST_PARAM)
 {
@@ -1267,7 +1261,7 @@ extern "C" void liquid_route_pack(void* stream, int32_t* ids, int32_t* inverse, 
 }
 
 // 已经量化的输入走这个入口，沿用每行的比例。指定共享区时，打包过程中还会发送首批数据。
-extern "C" void liquid_route_pack_int8(void* stream, int32_t* ids, int32_t* inverse, int32_t* ends, int8_t* x,
+static void liquid_route_pack_int8(void* stream, int32_t* ids, int32_t* inverse, int32_t* ends, int8_t* x,
                                        float* scales, int8_t* packed, float* packedScale, int experts, int slots,
                                        int width, uint8_t* base, int rank, int32_t* weights LIQUID_TRACE_HOST_PARAM)
 {
@@ -1677,7 +1671,7 @@ extern "C" __global__ __aicore__ void LiquidMove(__gm__ uint8_t* base, __gm__ ui
 }  // namespace liquid256
 
 // 启动接收侧建表，可在建表时直接收集小批量输入。
-extern "C" void liquid_map(void* stream, uint8_t* base, int32_t* ends, int64_t* groups, int32_t* index, int32_t* expert,
+static void liquid_map(void* stream, uint8_t* base, int32_t* ends, int64_t* groups, int32_t* index, int32_t* expert,
                            int32_t* stats, uint32_t* localQ, float* localS, uint32_t* dstQ, float* dstS, int rank,
                            int slots, int width, int local, int capacitySlots, int merged LIQUID_TRACE_HOST_PARAM)
 {
@@ -1688,7 +1682,7 @@ extern "C" void liquid_map(void* stream, uint8_t* base, int32_t* ends, int64_t* 
 }
 
 // 把收集输入行的任务提交到当前执行流。
-extern "C" void liquid_move(void* stream, uint8_t* base, uint32_t* srcQ, float* srcS, uint32_t* dstQ, float* dstS,
+static void liquid_move(void* stream, uint8_t* base, uint32_t* srcQ, float* srcS, uint32_t* dstQ, float* dstS,
                             int32_t* ends, int64_t* groups, int32_t* index, int rank, int slots, int width, int local,
                             int capacitySlots LIQUID_TRACE_HOST_PARAM)
 {
@@ -1882,7 +1876,7 @@ extern "C" __schedmode__(1) __global__ __aicore__
 }
 
 // 把第二层的结果压成整数并发回来源卡，稍后由来源卡单独启动求和。
-extern "C" void liquid_return(void* stream, uint8_t* base, int32_t* dot, float* channels, float* rowScales,
+static void liquid_return(void* stream, uint8_t* base, int32_t* dot, float* channels, float* rowScales,
                               int32_t* expertIds, int64_t* groups, int32_t* destinations, int8_t* codes, float* scales,
                               int rank, int slots, int width, int local, int capacitySlots,
                               int merged LIQUID_TRACE_HOST_PARAM)
@@ -2556,7 +2550,7 @@ extern "C" __schedmode__(1) __global__ __aicore__
 }
 
 // 一起启动结果回传和加权求和。根据之前保存的行号，把输出放回输入原来的位置。
-extern "C" void liquid_combine_return(void* stream, uint8_t* base, int32_t* dot, float* channels, float* rowScales,
+static void liquid_combine_return(void* stream, uint8_t* base, int32_t* dot, float* channels, float* rowScales,
                                       int32_t* expertIds, int64_t* groups, int32_t* destinations, int8_t* codes,
                                       float* scales, int32_t* inverse, int32_t* ends, float* weights, bfloat16_t* y,
                                       int32_t* ids, int rank, int slots, int width, int local, int capacitySlots,
@@ -2656,7 +2650,7 @@ extern "C" __global__ __aicore__ void LiquidCombine(__gm__ uint8_t* base, __gm__
 }  // namespace liquid256
 
 // 单独启动加权求和，把各个专家的结果合并后按输入原来的顺序写回。
-extern "C" void liquid_combine(void* stream, uint8_t* base, int8_t* localQ, float* localScale, int32_t* inverse,
+static void liquid_combine(void* stream, uint8_t* base, int8_t* localQ, float* localScale, int32_t* inverse,
                                int32_t* ends, float* weights, bfloat16_t* y, int rank, int slots, int width, int local,
                                int capacitySlots LIQUID_TRACE_HOST_PARAM)
 {
@@ -4083,7 +4077,7 @@ __schedmode__(1) __global__ __aicore__
 // 输入少时直接算完这一批，输入多时分批计算，算当前批的同时提前读下一批。
 // 提前读两批数据时，分开排队可以让先到的一批先开算。
 // 旧版通信库可能只给每张卡一条队列，所以启动前要查清实际可用的数量。
-extern "C" void liquid_gmm_activation(void* stream, int8_t* x, uint8_t* packed, uint8_t* params, int64_t* ends,
+static void liquid_gmm_activation(void* stream, int8_t* x, uint8_t* packed, uint8_t* params, int64_t* ends,
                                       int32_t* dot, float* channels, float* rowScales, int32_t* expertIds,
                                       float* smooth, int8_t* codes, float* scales, int32_t* completion, uint8_t* base,
                                       int32_t* prefix, uint32_t* localQ, float* localS, int8_t* txQ, float* txS,
@@ -4132,3 +4126,127 @@ extern "C" void liquid_gmm_activation(void* stream, int8_t* x, uint8_t* packed, 
             localS, txQ, txS, index, down, downParams, downChannels, completion, wire LIQUID_TRACE_ARG);
     }
 }
+
+#if DEEPEP_LIQUID_GROUP_K == 64
+#include "short_packets.hpp"
+#endif
+
+namespace liquid256 {
+// 每个地址都指向初始化时按最大批量申请的设备空间。顺序与 _Int4Workspace 一致。
+// 实际行数由本次调用决定，切换批量时不能移动对称区中的回传边界。
+struct ForwardWorkspace {
+    int32_t* inverse;
+    int32_t* ends;
+    int8_t* packed;
+    float* packedScale;
+    int64_t* groups;
+    int32_t* index;
+    int32_t* expertIds;
+    int32_t* completion;
+    int8_t* rx;
+    float* rxScale;
+    int8_t* tx;
+    float* txScale;
+    int8_t* activation;
+    float* activationScale;
+    int32_t* dot;
+};
+
+// Python 只提交一次前向。主机在调用者的流上按原顺序发射设备任务，图捕获也复用这条路径。
+extern "C" void liquid_forward(void* stream, uint8_t* base, const ForwardWorkspace* workspace,
+                               void* input, float* inputScale, int32_t* ids, float* weights,
+                               uint8_t* w1, uint8_t* params1, float* channels1, float* smooth1,
+                               uint8_t* w2, uint8_t* params2, float* channels2, float* smooth2,
+                               bfloat16_t* output, int32_t* stats, int rank, int bs, int capacity, int local,
+                               int merged LIQUID_TRACE_HOST_PARAM)
+{
+    const auto& ws = *workspace;
+    const int slots = bs * 8;
+    const int capacitySlots = capacity * 8;
+    const int width = local == 24 ? 3840 : 4096;
+    const int experts = 16 * local;
+    auto* codes = static_cast<int8_t*>(input);
+#if DEEPEP_LIQUID_GROUP_K == 64
+    if (local == 24 && slots <= StandaloneSlots(local)) {
+        // 浮点输入先在本地压缩。短包随后一次完成输入分发、两层计算和回传规约。
+        if (!inputScale) {
+            codes = ws.packed;
+            inputScale = ws.packedScale;
+            liquid_short_input_quant(stream, static_cast<bfloat16_t*>(input), smooth1, codes, inputScale,
+                                     bs, width LIQUID_TRACE_ARG);
+        }
+        gmm::liquid_short_forward(stream, ws.rx, w1, params1, ws.groups, ws.dot, channels1, ws.rxScale,
+                                  ws.expertIds, smooth2, ws.activation, ws.activationScale, ws.completion,
+                                  base, codes, inputScale, stats, ws.index, w2, params2, channels2, ids, weights,
+                                  output, rank, slots, capacitySlots LIQUID_TRACE_ARG);
+        return;
+    }
+#endif
+    // 分组 GET 直接从对称区取数。其余路径将本地打包的数据作为独立发送任务的输入。
+    auto* packed = ws.packed;
+    if (merged) {
+        packed = reinterpret_cast<int8_t*>(base + 4096 + 16 * experts * sizeof(int32_t) + rank * slots * width);
+    }
+    if (inputScale) {
+        row_quant::liquid_route_pack_int8(stream, ids, ws.inverse, ws.ends, codes, inputScale, packed,
+                                          ws.packedScale, experts, slots, width, merged ? base : nullptr, rank,
+                                          reinterpret_cast<int32_t*>(weights) LIQUID_TRACE_ARG);
+    } else {
+        row_quant::liquid_route_pack(stream, ids, ws.inverse, ws.ends, static_cast<bfloat16_t*>(input), smooth1,
+                                     packed, ws.packedScale, experts, slots, width LIQUID_TRACE_ARG);
+    }
+
+    const bool gatherInMap = bs <= 8;
+    auto* localQ = reinterpret_cast<uint32_t*>(packed);
+    auto* rx = reinterpret_cast<uint32_t*>(ws.rx);
+    if (!merged) {
+        // 先发送本卡数据，再建立回传位置表。小批量在建表时直接取齐输入。
+        liquid_send(stream, base, ws.ends, reinterpret_cast<uint8_t*>(packed), reinterpret_cast<uint8_t*>(ws.packedScale),
+                    rank, slots, width, local, capacitySlots, false LIQUID_TRACE_ARG);
+        liquid_map(stream, base, ws.ends, ws.groups, ws.index, ws.expertIds, stats, localQ, ws.packedScale,
+                   gatherInMap ? rx : nullptr, gatherInMap ? ws.rxScale : nullptr,
+                   rank, slots, width, local, capacitySlots, false LIQUID_TRACE_ARG);
+    }
+
+    const bool gatherInMix = slots > StandaloneSlots(local);
+    if (gatherInMix || gatherInMap) {
+        // 联合加权按固定的 16 位路由编号定位输入比例、激活比例和权重。
+        auto* sa = jointMode ? ws.rxScale + maxRoutes : ws.activationScale;
+        liquid_gmm_activation(stream, ws.rx, w1, params1, ws.groups, ws.dot, channels1, ws.rxScale,
+                              ws.expertIds, smooth2, ws.activation, sa, gatherInMap ? ws.completion : stats,
+                              base, ws.ends, localQ, ws.packedScale, ws.tx, ws.txScale, ws.index,
+                              w2, params2, channels2, rank, slots, width, local, capacitySlots, merged LIQUID_TRACE_ARG);
+        if (merged) {
+            // 计算过程中已经发送的结果可以提前归并，收尾阶段只需补齐剩余行。
+            liquid_combine_return(stream, base, ws.dot, channels2, sa, ws.expertIds, ws.groups, ws.index,
+                                  ws.tx, ws.txScale, ws.inverse, ws.ends, weights, output, ids,
+                                  rank, slots, width, local, capacitySlots, true LIQUID_TRACE_ARG);
+            return;
+        }
+        if (gatherInMix) {
+            // 大批量独立分发路径在这里完成最后一批结果的量化和发送。
+            liquid_return(stream, base, ws.dot, channels2, sa, ws.expertIds, ws.groups, ws.index,
+                          ws.tx, ws.txScale, rank, slots, width, local, capacitySlots, false LIQUID_TRACE_ARG);
+        }
+    } else {
+        // case4 和 G256 的中小批量先按专家收集输入，再复用同一块点积空间执行两层矩阵乘。
+        const int intermediate = local == 24 ? 1280 : 1536;
+        liquid_move(stream, base, localQ, ws.packedScale, rx, ws.rxScale, ws.ends, ws.groups, ws.index,
+                    rank, slots, width, local, capacitySlots LIQUID_TRACE_ARG);
+        liquid_gmm(stream, ws.rx, w1, params1, ws.groups, ws.dot, local, 2 * intermediate, width LIQUID_TRACE_ARG);
+        liquid_static_epilogue(stream, ws.dot, channels1, ws.rxScale, ws.expertIds, ws.groups, smooth2,
+                               ws.activation, ws.activationScale, nullptr, local, intermediate LIQUID_TRACE_ARG);
+        liquid_gmm(stream, ws.activation, w2, params2, ws.groups, ws.dot, local, width, intermediate LIQUID_TRACE_ARG);
+        liquid_static_epilogue(stream, ws.dot, channels2, ws.activationScale, ws.expertIds, ws.groups, nullptr,
+                               ws.tx, ws.txScale, ws.index, local, width LIQUID_TRACE_ARG);
+    }
+    if (!gatherInMix) {
+        // 小批量计算已把量化结果写到发送顺序对应的位置，直接按卡回传。
+        liquid_send(stream, base, ws.ends, reinterpret_cast<uint8_t*>(ws.tx), reinterpret_cast<uint8_t*>(ws.txScale),
+                    rank, slots, width, local, capacitySlots, true LIQUID_TRACE_ARG);
+    }
+    // 按原始 TopK 位置加权，依次累加得到 BF16 输出。
+    liquid_combine(stream, base, ws.tx, ws.txScale, ws.inverse, ws.ends, weights, output,
+                   rank, slots, width, local, capacitySlots LIQUID_TRACE_ARG);
+}
+}  // namespace liquid256
