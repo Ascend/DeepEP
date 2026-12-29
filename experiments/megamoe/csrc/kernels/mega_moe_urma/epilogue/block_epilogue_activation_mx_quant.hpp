@@ -78,10 +78,18 @@ public:
     // 计算并写回一个激活/量化 tile，不包含流水通知。
     __aicore__ inline void operator()(const BlockShape& blockShape, const BlockCoord& blockCoord,
                                       uint16_t pingpongIdx = 0);
+    // Asynchronous non-blocking split for Helper Dual-AIV: enqueues PIPE_V + PIPE_MTE3
+    // stores and arms MTE3_S(0) without stalling PIPE_S or PIPE_MTE2. Caller must call
+    // WaitAsync() before signaling activationDone or starting the next SubmitAsync().
+    __aicore__ inline void SubmitAsync(const BlockShape& blockShape, const BlockCoord& blockCoord,
+                                       uint16_t pingpongIdx = 0);
+    __aicore__ inline void WaitAsync();
     __aicore__ inline void UpdateGlobalAddr(const BlockCoord& baseOffset);
     __aicore__ inline void UpdateNextProblem(const ProblemShape& problemShape);
 
 private:
+    __aicore__ inline void StoreActivationTile(const BlockShape& blockShape, const BlockCoord& blockCoord,
+                                               uint16_t pingpongIdx);
     using UbPointers = Detail::ActivationMxQuantUbPointers<DataTypeIn>;
 
     __aicore__ inline void RunMxQuantTile(const UbPointers& ubPointers, uint16_t validRowCount,
@@ -393,16 +401,12 @@ template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t 
           bool IsInterleaved_, bool SeparateSwiGluSigmoid_>
 __aicore__ inline void
 BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeightsPrefetch, IsInterleaved_,
-                               SeparateSwiGluSigmoid_>::operator()(const BlockShape& blockShape,
-                                                                   const BlockCoord& blockCoord, uint16_t pingpongIdx)
+                               SeparateSwiGluSigmoid_>::StoreActivationTile(const BlockShape& blockShape,
+                                                                            const BlockCoord& blockCoord,
+                                                                            uint16_t pingpongIdx)
 {
-    uint32_t tileRowCount = Get<M_VALUE>(blockShape);     // 128
-    uint32_t tileColumnCount = Get<N_VALUE>(blockShape);  // 256
-
-    if (tileRowCount == 0) {
-        return;
-    }
-
+    const uint32_t tileRowCount = Get<M_VALUE>(blockShape);
+    const uint32_t tileColumnCount = Get<N_VALUE>(blockShape);
     uint64_t yOffset = Get<Y_IDX>(blockCoord);
     uint64_t yScaleOffset = Get<Y_SCALE_IDX>(blockCoord);
     __ubuf__ DataTypeIn* secondInputBase = nullptr;
@@ -442,9 +446,40 @@ BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeig
         StoreQuantScaleCompact(quantScaleGlobal_, quantScaleOutput_, tileRowCount, yScaleOffset,
                                intermediateHiddenScaleElements_, tileColumnCount);
     }
+}
+
+template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t TileN, bool TopkWeightsPrefetch,
+          bool IsInterleaved_, bool SeparateSwiGluSigmoid_>
+__aicore__ inline void
+BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeightsPrefetch, IsInterleaved_,
+                               SeparateSwiGluSigmoid_>::operator()(const BlockShape& blockShape,
+                                                                   const BlockCoord& blockCoord, uint16_t pingpongIdx)
+{
+    if (Get<M_VALUE>(blockShape) == 0) return;
+    StoreActivationTile(blockShape, blockCoord, pingpongIdx);
     SetFlag<HardEvent::MTE3_V>(0);
     WaitFlag<HardEvent::MTE3_V>(0);
     SetFlag<HardEvent::MTE3_S>(0);
+    WaitFlag<HardEvent::MTE3_S>(0);
+}
+
+template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t TileN, bool TopkWeightsPrefetch,
+          bool IsInterleaved_, bool SeparateSwiGluSigmoid_>
+__aicore__ inline void
+BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeightsPrefetch, IsInterleaved_,
+                               SeparateSwiGluSigmoid_>::SubmitAsync(const BlockShape& blockShape,
+                                                                    const BlockCoord& blockCoord, uint16_t pingpongIdx)
+{
+    if (Get<M_VALUE>(blockShape) != 0) StoreActivationTile(blockShape, blockCoord, pingpongIdx);
+    // Even an empty submission must pair with WaitAsync().
+    SetFlag<HardEvent::MTE3_S>(0);
+}
+
+template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t TileN, bool TopkWeightsPrefetch,
+          bool IsInterleaved_, bool SeparateSwiGluSigmoid_>
+__aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_, TileM, TileN, TopkWeightsPrefetch,
+                                                      IsInterleaved_, SeparateSwiGluSigmoid_>::WaitAsync()
+{
     WaitFlag<HardEvent::MTE3_S>(0);
 }
 

@@ -5,7 +5,6 @@
 
 import os
 import sys
-import time
 
 import numpy as np
 import pytest
@@ -140,6 +139,10 @@ def _worker(rank: int, world: int, shmem_port: int, gloo_port: int, iters: int):
             hidden=H,
             intermediate_hidden=intermediate,
             num_shared_experts=num_shared,
+            # Match the post-GMM2 weighting used by _cpu_golden_rank.
+            route_weight_before_quant=False,
+            variable_token_counts=True,
+            ranks_per_node=world,
         )
         shared_raw = None
         shared_bf16_np = None
@@ -189,7 +192,6 @@ def _worker(rank: int, world: int, shmem_port: int, gloo_port: int, iters: int):
         routes = _make_masked_routes(BS, K, E, seed + 100 + rank, rank_modes[rank])
         buf.topk_idx = torch.from_numpy(routes).to(device=device, dtype=id_dtype)
 
-        t0 = time.time()
         bs_table = [1, 7, 17, 31, 33, 63, 64, 95, 127, 128, 129, 191, 200, 255, BS, 13]
         stats = torch.zeros((local_e,), dtype=torch.int32, device=device)
         last_bs = BS
@@ -204,6 +206,7 @@ def _worker(rank: int, world: int, shmem_port: int, gloo_port: int, iters: int):
                 last_bs = cur_bs
             else:
                 fp8_fp4_mega_moe(y[:cur_bs], l1, l2, buf, x=xv, **shared_kwargs)
+            assert buf.last_launched_backend == "urma", f"Expected urma, got {buf.last_launched_backend}"
         torch_npu.npu.synchronize()
 
         got = y[:last_bs].float().cpu().numpy()
@@ -251,7 +254,7 @@ def _worker(rank: int, world: int, shmem_port: int, gloo_port: int, iters: int):
         if rank == 0:
             print(
                 f"[URMA_VAR_BS EP{world} {name:30s}] iters={iters} | r0_bs={last_bs} | counts=OK | "
-                f"{time.time() - t0:.1f}s | max_rel_rmse={max(all_rmse):.6f} | PASS",
+                f"max_rel_rmse={max(all_rmse):.6f} | PASS",
                 flush=True,
             )
 
