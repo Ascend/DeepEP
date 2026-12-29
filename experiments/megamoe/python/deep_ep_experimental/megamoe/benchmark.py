@@ -154,6 +154,23 @@ def accuracy(
     return group.all_gather(report, f"accuracy reports BS={bs}")
 
 
+def _device_communication(paths):
+    """Summarize the rank-agreed path for each batch, including LL fallbacks."""
+    modes = set()
+    for ll, backend in paths:
+        if ll and backend == "mte_optimized":
+            modes.add("ll")
+        elif not ll and backend in ("mte_optimized", "mte_legacy"):
+            modes.add("shmem_mte")
+        elif not ll and backend == "urma":
+            modes.add("urma")
+        else:
+            raise ValueError(f"Unknown MegaMoE execution path: backend={backend!r}, ll={ll!r}")
+    if not modes:
+        raise ValueError("Missing MegaMoE execution paths")
+    return next(iter(modes)) if len(modes) == 1 else "mixed"
+
+
 def _needs_hccl(policy, world, per_host, capacity):
     """Only provision the cross-host communicator. SymmBuffer chooses the execution path."""
     from .backend import ll_eligible
@@ -284,6 +301,7 @@ def main():
 def run(args, config, group):
     import torch
     from .api import SymmBuffer, fp4_fp4_mega_moe, fp8_fp4_mega_moe, transform_weights_for_mega_moe
+    from .backend import get_backend_override
     from .clock import ClockGate, summarize_aligned
     from .golden import contract
     from .reference import quantize_deepgemm, rms_weight_data
@@ -355,7 +373,8 @@ def run(args, config, group):
         local_rank=int(os.environ["LOCAL_RANK"]),
         timer_ranks=timer_ranks,
         host_coordination="tcpstore",
-        device_communication="auto",
+        requested_backend=get_backend_override() or "auto",
+        device_communication=None,
         api=forward.__name__,
         numerical_contract=policy["numerical_contract"],  # Requested mode; each BS records the actual path.
         route_weight_before_quant=pre,
@@ -367,7 +386,9 @@ def run(args, config, group):
         created_utc=datetime.now(timezone.utc).isoformat(),
         build=json.loads(files("deep_ep").joinpath("_build_info.json").read_text()),
     )
-    (rank_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    # Keep the request available for diagnosis even if setup or a later batch fails.
+    manifest_path = rank_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     model = config["model"]
     if hccl:
         torch.distributed.init_process_group("hccl")
@@ -430,6 +451,7 @@ def run(args, config, group):
             layout=layout,
         )
         shared_kwargs = dict(shared_l1_weights=shared[0], shared_l2_weights=shared[1])
+    executed_paths = []
     for bs in config["bs_values"]:
         case = rank_dir / f"bs_{bs}"
         case.mkdir()
@@ -651,7 +673,16 @@ def run(args, config, group):
                     write_breakdown([r for r in records if r is not None], timer_dir, f"BS={bs}")
             del timer
         del prefix
-        group.barrier(f"case complete BS={bs}")
+        completed = group.all_gather(
+            (bool(buffer.last_launched_ll), buffer.last_launched_backend), f"case complete BS={bs}"
+        )
+        if completed != paths:
+            raise RuntimeError(f"Execution path changed after warmup for BS={bs}")
+        executed_paths.append(completed[0])
+    manifest["device_communication"] = _device_communication(executed_paths)
+    updated = manifest_path.with_suffix(".json.tmp")
+    updated.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    updated.replace(manifest_path)
     group.barrier("before SHMEM teardown")
     buffer.destroy()
     if hccl:

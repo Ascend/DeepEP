@@ -288,6 +288,50 @@ def test_prepare_negotiates_ragged_protocol(backend, monkeypatch):
     assert recorded["all_equal"] is False
 
 
+def test_urma_prepare_switches_on_peer_batch_changes(backend, monkeypatch):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "auto")
+    monkeypatch.setattr("deep_ep_experimental.megamoe.backend._board_supports_udma", lambda: True)
+    backend.ext.urma_shape_supported = lambda *args: True
+    group = api.StoreGroup(None, 0, 4, prefix="urma-prepare")
+    peer_bs, fail = 1984, False
+
+    def gather(value, stage):
+        if stage == "check:prepare":
+            return [value] + [(None, peer_bs, False)] * 3
+        if fail and stage == "check:prepare complete":
+            return [value, ("allocation failed", None), value, value]
+        return [value] * 4
+
+    group.all_gather = gather
+    buf = api.SymmBuffer(group, 384, 4096, 6, 5120, 2304, num_shared_experts=1, variable_token_counts=True)
+    try:
+        # Rank 0 stays at the EP4 threshold while the other three ranks move across it.
+        buf.prepare(2048)
+        first = buf._plan
+        assert buf._prepared_protocol.mean_bs == 2000
+        assert buf._plan_key[1] == "mte" and first.plan_kwargs["protocol_bs"] == 2048
+
+        peer_bs, fail = 2112, True
+        with pytest.raises(ValueError, match="allocation failed"):
+            buf.prepare(2048)
+        assert buf._prepared_protocol.mean_bs == 2000 and buf._plan is first
+
+        fail = False
+        buf.prepare(2048)
+        assert buf._prepared_protocol.mean_bs == 2096 and buf._prepared_protocol.bound == 4096
+        assert buf._plan.plan_kwargs["backend"] == "urma"
+        buf._prepare(2048)
+        assert buf._plan_key[1] == "urma"
+
+        peer_bs = 1984
+        buf.prepare(2048)
+        assert buf._prepared_protocol.mean_bs == 2000 and buf._plan is first
+        buf._prepare(2048)
+        assert buf._plan is first
+    finally:
+        buf.destroy()
+
+
 def test_variable_protocol_is_bound_to_last_collective(backend, monkeypatch):
     b = api.SymmBuffer(backend.buffer.group, 4, 1024, 2, 1024, 256)
     peer_bs = 32

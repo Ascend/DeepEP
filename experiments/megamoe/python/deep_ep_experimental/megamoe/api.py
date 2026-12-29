@@ -35,6 +35,7 @@ class _PreparedProtocol(NamedTuple):
     bound: int
     all_equal: bool
     max_bs: int
+    mean_bs: int
 
 
 @lru_cache(maxsize=1)
@@ -299,7 +300,9 @@ class SymmBuffer:
                 if not mte_capable and not urma_ok:
                     if hidden < 1024 or intermediate_hidden > 4096:
                         raise ValueError("Shape outside MTE bounds [H>=1024, I<=4096] and unsupported by URMA")
-                session_backend = select_session_backend(ext_probe, *shape)
+                session_backend = select_session_backend(
+                    ext_probe, *shape, require_optimized=route_weight_before_quant or variable_token_counts
+                )
                 if self._ll_view or activation == "swiglu_soft_clamp":
                     if not mte_capable:
                         raise ValueError("The requested transport requires a native MTE plan")
@@ -783,10 +786,12 @@ class SymmBuffer:
             return prepare_plan(self, bs, "swiglu", limit, 0.0, save_type)
         if capturing is None:
             capturing = self._stream_is_capturing()
+        if not collective:
+            prepared = self._prepared_protocol
         if call_backend is None:
             from .backend import select_call_backend
 
-            call_backend = select_call_backend(self, bs)
+            call_backend = select_call_backend(self, bs, prepared=prepared)
         if call_backend == "urma":
             import os
 
@@ -794,8 +799,6 @@ class SymmBuffer:
             if raw_urma_clos not in ("", "0", "1") or (raw_urma_clos == "1") != getattr(self, "_urma_clos", False):
                 raise ValueError("DEEPEP_MEGAMOE_URMA_CLOS changed after SymmBuffer initialization")
         protocol = None
-        if not collective:
-            prepared = self._prepared_protocol
         if self._ll_view and prepared is not None and not prepared.all_equal and self.mma_type == "fp8xfp8":
             raise ValueError("Mixed A8W8 requires equal BS. Call owner.prepare on all ranks with the same BS")
         if self._ll_view and self.variable_token_counts and (prepared is None or prepared.all_equal):
@@ -945,7 +948,7 @@ class SymmBuffer:
         if capturing:
             self._graph_plans[id(self._plan)] = self._plan
 
-    def _prepare_gather(self, error, bs: int, reuse_ll: bool) -> tuple[int, bool, bool]:
+    def _prepare_gather(self, error, bs: int, reuse_ll: bool) -> tuple[int, bool, int, bool]:
         """Report prepare failures and negotiate one protocol bound in one collective.
 
         prepare() is already collective and off the hot path, so ragged calls can
@@ -967,17 +970,16 @@ class SymmBuffer:
             raise ValueError("MegaMoE prepare failed: " + "; ".join(failures))
         sizes = [int(value[1]) for value in peers]
         maximum = max(sizes)
-        equal = min(sizes) == maximum
-        return maximum, equal, all(value[2] for value in peers)
+        return maximum, min(sizes) == maximum, sum(sizes) // len(sizes), all(value[2] for value in peers)
 
     def _negotiate_protocol(self, error, bs, reuse_ll=False):
-        maximum, equal, keep_ll = self._prepare_gather(error, bs, reuse_ll)
+        maximum, equal, mean, keep_ll = self._prepare_gather(error, bs, reuse_ll)
         bound = maximum
         if not equal:
             # A power-of-two receive bound preserves the LL (64) and
             # Wave (256) cutoffs. The actual token rows are untouched.
             bound = min(self.num_max_tokens_per_rank, 1 << (maximum - 1).bit_length())
-        return _PreparedProtocol(bs, bound, equal, maximum), keep_ll
+        return _PreparedProtocol(bs, bound, equal, maximum, mean), keep_ll
 
     def _commit_prepared(self, candidate, prepared, keep_ll=False):
         if candidate is not None:
@@ -1013,7 +1015,7 @@ class SymmBuffer:
             else:
                 collective_check(self.group, "prepare", error, signature)
                 if self._ll_view and self.variable_token_counts:
-                    prepared = _PreparedProtocol(bs, bs, True, bs)
+                    prepared = _PreparedProtocol(bs, bs, True, bs, bs)
             candidate = None
             try:
                 runtime = self._runtime
@@ -1141,7 +1143,7 @@ class SymmBuffer:
             backend = (
                 self._plan_key[1]
                 if self._plan_key is not None and self._plan_bs == target_bs
-                else select_call_backend(self, target_bs)
+                else select_call_backend(self, target_bs, prepared=self._prepared_protocol)
             )
             return ext.allocate_timer(self.x, backend=backend)
         return torch.zeros(ext.timer_numel, dtype=torch.int64, device=self._device)
@@ -1824,7 +1826,9 @@ def _run(
         shared_probe_dtype = _unpack_shared(shared_l1_weights, "shared_l1_weights")[0].dtype
 
     replay_active = bool(b._plan is not None and getattr(b._plan, "compute_replay_enabled", False))
-    call_backend = select_call_backend(b, data.shape[0], shared_dtype=shared_probe_dtype, compute_replay=replay_active)
+    call_backend = select_call_backend(
+        b, data.shape[0], shared_dtype=shared_probe_dtype, compute_replay=replay_active, prepared=b._prepared_protocol
+    )
     if soft_clamp or rms_weight is not None:
         if replay_active or not b._mte_capable or data.shape[0] > b._mte_max_tokens:
             raise ValueError("The requested epilogue requires a complete Wave forward")
