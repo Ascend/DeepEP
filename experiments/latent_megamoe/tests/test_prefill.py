@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from verify_prefill import BATCHES, E, K, chunks, routes
+from verify_prefill import BATCHES, E, K, chunks, router_reference, routes
 
 
 @pytest.mark.parametrize("world", (8, 32))
@@ -33,3 +33,16 @@ def test_prefill_tail():
     assert chunks(8193, 8192) == [(0, 8192), (8192, 8193)]
     with pytest.raises(ValueError):
         chunks(16384, 16384)
+
+
+def test_router_reference_bias_and_ties():
+    x = torch.ones(1, 1)
+    gate = torch.zeros(E, 1)
+    gate[0] = 1
+    bias = torch.zeros(E)
+    bias[-1] = 1
+    ids, weights = router_reference(x, gate, bias)
+    assert ids.tolist() == [[E - 1, *range(K - 1)]]
+    raw = torch.full((1, K), 0.5)
+    raw[0, 1] = torch.sigmoid(torch.tensor(1.0))
+    torch.testing.assert_close(weights, raw / raw.sum())

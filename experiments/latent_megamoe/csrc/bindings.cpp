@@ -116,6 +116,11 @@ void BindSharedMx(deepep::megamoe::ForwardProjection& projection, const torch::T
 PYBIND11_MODULE(_C, m)
 {
     BindMegaMoE(m);
+    m.def("_bind_router", [](deepep::megamoe::ForwardProjection& p, torch::Tensor gate, torch::Tensor bias) {
+        TORCH_CHECK(gate.defined() && bias.defined(), "Invalid Kimi router");
+        p.gate = std::move(gate);
+        p.bias = std::move(bias);
+    });
     m.def("shared_mx", &SharedMx, "Full-width MXFP8 shared FFN with FP8 or packed FP4 weights");
     m.def("bind_shared_mx", &BindSharedMx, "Bind shared MXFP8 resources without launching a kernel");
 }

@@ -17,6 +17,13 @@ for mode in w4a4 w4a8; do
 done
 ```
 
+验证融合 Router 和 Top16 时，每次调用最多处理 8192 行。以下命令用 CPU 的 FP32 矩阵乘法、Sigmoid 和稳定排序计算参考路由，逐行检查专家编号、归一化权重和专家计数，再与使用参考路由的串联输出比较。加上 `--profile` 可采集包含 Router 和 Top16 的设备耗时。
+
+```bash
+EP=8 OUTPUT_DIR="$PWD/benchmark-runs/latent/ep8/router" bash experiments/latent_megamoe/tests/run_prefill.sh \
+    --mode w4a4 --fused-router --batches 1 17 560 8192
+```
+
 EP32 采用连续编号。节点 0 启动 rank 0～7，节点 3 启动 rank 24～31。将示例中的地址替换为节点 0 的可达 IPv4，在四台机器分别将 NODE_RANK 设为 0、1、2、3 后启动。保证两个端口均可用，节点间的 MTE 和 SHMEM 通信已配置。
 
 ```bash

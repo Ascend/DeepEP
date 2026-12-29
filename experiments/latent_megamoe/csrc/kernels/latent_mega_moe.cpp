@@ -17,6 +17,7 @@
 #include <stdexcept>
 #if defined(__NPU_DEVICE__)
 #include "latent_projection.hpp"
+#include "latent_router.hpp"
 #include "mega_moe_wave_a8w8.hpp"
 #include "mega_moe_wave_a8w4.hpp"
 #include "common/shared_ffn_stages.hpp"
@@ -41,6 +42,9 @@ __schedmode__(1) __global__
 #if defined(__NPU_DEVICE__)
     InitSocState();
     util_set_ffts_config(ffts_addr);
+    if constexpr (!IsA8W4) {
+        Latent::Router::Run(projection, topk_ids, topk_weights);
+    }
     if constexpr (!IsA8W4 && g_coreType == AIV) {
         if (projection.mx.experts) {
             auto* flags = reinterpret_cast<__gm__ int32_t*>(projection.mx.flags);

@@ -2,7 +2,7 @@
 
 [Python API](docs/python_api.md) · [调用方式](docs/python_api.md#call) · [必选参数](docs/python_api.md#required) · [可选参数](docs/python_api.md#optional) · [双卡示例](docs/python_api.md#examples)
 
-`fp8_fp4_latent_mega_moe` 从 Buffer 读取 TopK 路由。路由分支先降维，再执行专家计算和归并，按需执行 RMSNorm 后升维。共享专家直接使用原始输入，输出在升维后相加。函数将结果写入 `y` 并返回 `None`。
+`fp8_fp4_latent_mega_moe` 默认从 Buffer 读取 TopK 路由。Kimi 3.2 形状的 A4W4 也可传入 `router_weight` 和 `router_bias`，在同一内核中[计算 Router 和 Top16](docs/python_api.md#fused-router)。路由分支先降维，再执行专家计算和归并，按需执行 RMSNorm 后升维。共享专家直接使用原始输入，输出在升维后相加。函数将结果写入 `y` 并返回 `None`。
 
 ## 精度选择
 

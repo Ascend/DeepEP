@@ -1,4 +1,4 @@
-"""Kimi latent MoE forward. Router and TopK belong to the caller."""
+"""Kimi latent MoE forward. Accept supplied routes or compute sigmoid TopK in the A4W4 kernel."""
 
 import math
 
@@ -129,6 +129,8 @@ def _forward(
     fast_math=True,
     recipe=(1, 1, 32),
     timer=None,
+    router_weight=None,
+    router_bias=None,
 ):
     b = sym_buffer
     if not isinstance(b, LatentSymmBuffer) or b.mma_type != kind:
@@ -179,12 +181,39 @@ def _forward(
     with b._lock:
         b._validate_routes(bs)
         inputs = [t for label, t, _ in tensors if label != "y"]
-        inputs.extend((b.topk_idx, b.topk_weights, l1_weights, l2_weights, timer))
+        inputs.extend((l1_weights, l2_weights, timer))
+        routing = router_weight is not None
+        if not routing and router_bias is not None:
+            raise ValueError("Router options require router_weight")
+        if routing:
+            if (
+                kind != "fp4xfp4" or (h, d, b.num_experts, b.num_topk) != (4352, 2048, 576, 16)
+                or bs > 8192 or b.variable_token_counts or not _can_fuse(b, x, routed_expert_norm)
+            ):
+                raise ValueError("Fused routing requires MTE A4W4, H4352, D2048, E576, K16 and 1..8192 rows")
+            if not hasattr(_extension(), "_bind_router"):
+                raise RuntimeError("Rebuild the LatentMegaMoE extension for fused routing")
+            import torch_npu
+
+            for label, t, dtype, shape in (
+                ("router_weight", router_weight, torch.bfloat16, (576, 4352)),
+                ("router_bias", router_bias, torch.float32, (576,)),
+            ):
+                if (
+                    not isinstance(t, torch.Tensor) or t.shape != shape or t.device != b._device
+                    or t.dtype != dtype or t.requires_grad or not t.is_contiguous() or torch_npu.get_npu_format(t) != 2
+                ):
+                    raise ValueError(f"{label} must be a contiguous frozen ND {dtype} tensor of shape {shape}")
+                inputs.append(t)
         inputs.extend((routed_expert_down_proj, routed_expert_up_proj))
         inputs.extend(shared_args)
         bases = set(_storage_bases(inputs))
         if shared_owner is not None:
             bases.update(shared_owner.storage_bases)
+        route_bases = set(_storage_bases((b.topk_idx, b.topk_weights)))
+        if routing and (len(route_bases) != 2 or bases & route_bases):
+            raise ValueError("Router output buffers must not alias each other or any input")
+        bases.update(route_bases)
         output = y.untyped_storage().data_ptr()
         if output in bases:
             raise ValueError("y must not alias any input or timer")
@@ -214,9 +243,12 @@ def _forward(
         if fused:
 
             def project(shared_output):
-                return _extension()._Projection(
+                result = _extension()._Projection(
                     x, routed_expert_down_proj, routed_expert_up_proj, y, routed_expert_norm, shared_output, eps
                 )
+                if routing:
+                    _extension()._bind_router(result, router_weight, router_bias)
+                return result
 
             shared_bound = False
 
@@ -280,8 +312,14 @@ def fp8_fp4_latent_mega_moe(
     routed_expert_norm=None,
     rms_norm_eps=None,
     timer=None,
+    router_weight=None,
+    router_bias=None,
 ):
-    """Quantized SwiGLU with A4W4 or A8W4 routed layers, selected by the buffer."""
+    """Run latent SwiGLU. Omitting router_weight consumes precomputed routes.
+
+    With BF16 router_weight[576,4352] and FP32 router_bias[576], the A4W4 kernel
+    overwrites the active route rows with the selected experts and normalized weights.
+    """
     if not isinstance(sym_buffer, LatentSymmBuffer) or sym_buffer.mma_type not in ("fp8xfp4", "fp4xfp4"):
         raise TypeError("Expected a quantized LatentSymmBuffer")
     _forward(sym_buffer.mma_type, **locals())
@@ -294,6 +332,8 @@ def latent_mega_moe(x, topk_idx, topk_weights, l1_weights, l2_weights, sym_buffe
     b = sym_buffer
     if not isinstance(b, LatentSymmBuffer):
         raise TypeError("Expected a LatentSymmBuffer")
+    if kwargs.get("router_weight") is not None:
+        raise ValueError("Use fp8_fp4_latent_mega_moe for fused routing instead of supplying explicit routes")
     y = torch.empty_like(x) if out is None else out
     counts = torch.zeros(b.num_experts // b.group.size(), dtype=torch.int32, device=x.device)
     with b._lock:

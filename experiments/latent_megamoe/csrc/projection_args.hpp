@@ -16,5 +16,6 @@ struct ProjectionArgs {
     float eps;
     LatentSharedArgs mx;
     uint64_t downScale, upScale, quant, quantScale;
+    uint64_t routerGate, routerBias;
 };
-static_assert(sizeof(ProjectionArgs) == 168);
+static_assert(sizeof(ProjectionArgs) == 184);

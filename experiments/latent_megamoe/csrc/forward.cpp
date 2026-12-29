@@ -187,6 +187,17 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     const auto stream = c10_npu::getCurrentNPUStream();
     auto ptr = [](const torch::Tensor& tensor) { return static_cast<uint8_t*>(tensor.data_ptr()); };
     auto opt = [&](const c10::optional<torch::Tensor>& tensor) { return tensor ? ptr(*tensor) : nullptr; };
+    if (projection && projection->gate.defined()) {
+        TORCH_CHECK(is_a4w4 && !use_optimized && tiling_.topK == 16 &&
+                        tiling_.moeExpertPerRank * tiling_.epWorldSize == 576 &&
+                        projection->input.size(0) == tiling_.bs,
+                    "Kimi router requires MTE A4W4, 576 experts, TopK 16 and fixed rank lengths");
+        at::assert_no_overlap(topk_ids, topk_weights);
+        for (const auto* t : {&projection->input, &projection->gate, &projection->bias, &projection->output}) {
+            at::assert_no_overlap(topk_ids, *t);
+            at::assert_no_overlap(topk_weights, *t);
+        }
+    }
     if (projection && projection->mx.experts) {
         const auto& mx = projection->mx;
         const bool optimized_shared = use_optimized && is_a8w4 && !optimized_tiling_->variableTokenCounts &&

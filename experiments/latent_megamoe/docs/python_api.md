@@ -4,7 +4,7 @@
 
 ## fp8_fp4_latent_mega_moe
 
-执行量化路由专家的前向推理。函数从 `sym_buffer` 读取 TopK 路由，将结果写入调用方提供的 `y`，返回 `None`。
+执行量化路由专家的前向推理。函数默认从 `sym_buffer` 读取 TopK 路由，也可启用[融合路由](#fused-router)，将结果写入调用方提供的 `y`，返回 `None`。
 
 | 路由精度 | 状态 | `sym_buffer.mma_type` | GMM1 激活 / 权重 | GMM2 激活 / 权重 |
 |---|---|---|---|---|
@@ -46,6 +46,8 @@ fp8_fp4_latent_mega_moe(
     routed_expert_norm=None,
     rms_norm_eps=None,
     timer=None,
+    router_weight=None,
+    router_bias=None,
 )
 ```
 
@@ -71,7 +73,7 @@ fp8_fp4_latent_mega_moe(
 | `l2_weights` | `tuple` 或 `WeightHandle` | FP4，逻辑形状 `[L, D, I]` | 路由专家第二层权重及 scale，将激活结果从 I 维投影回 D 维。与第一层使用相同的量化精度和专家顺序。 |
 | `routed_expert_down_proj` | `tuple[torch.Tensor, torch.Tensor]` | E4M3 `[D, H]`，E8M0 `[D, H/64, 2]` | **仅限关键字**。降维的权重与 scale，所有路由专家共用。 |
 | `routed_expert_up_proj` | `tuple[torch.Tensor, torch.Tensor]` | E4M3 `[H, D]`，E8M0 `[H, D/64, 2]` | **仅限关键字**。升维的权重与 scale，输入为归并并按需归一化的结果。 |
-| `sym_buffer` | `LatentSymmBuffer` | 通信与计算资源 | 指定路由精度、容量和专家配置。调用前填好 `topk_idx[:B]` 和 `topk_weights[:B]`。 |
+| `sym_buffer` | `LatentSymmBuffer` | 通信与计算资源 | 指定路由精度、容量和专家配置。默认由调用方填好 `topk_idx[:B]` 和 `topk_weights[:B]`，启用融合路由后由内核覆盖这两段。 |
 
 <a id="optional"></a>
 
@@ -86,6 +88,8 @@ fp8_fp4_latent_mega_moe(
 | `activation` | `str` | `None` | 省略时使用 Buffer 的激活配置。量化推理仅支持 `"swiglu"`。 |
 | `activation_clamp` | `float` | `None` | SwiGLU 截断阈值。默认不截断。传入可用 FP32 表示的有限正数 a 时，先计算 `g = min(g, a)` 和 `u = clip(u, -a, a)`，再计算 `silu(g) * u`。A4W4 的 MTE 路径支持此参数。A8W4 在 MTE 上需要优化内核。 |
 | `fast_math` | `bool` | `True` | 沿用 MegaMoE 的快速数学运算选项。省略或传 `True` 时使用内核默认算法。当前 Python 层只校验该值，不向内核传递开关。传 `False` 会抛出 `ValueError`，无法切换到高精度模式。路由量化精度由 `sym_buffer.mma_type` 决定。 |
+| `router_weight` | `torch.Tensor` | `None` | **仅限关键字**。BF16 `[576, 4352]`。同时提供 `router_bias` 启用融合路由。 |
+| `router_bias` | `torch.Tensor` | `None` | **仅限关键字**。FP32 `[576]`，仅用于选择专家。无偏置时传全零张量。 |
 | `routed_expert_norm` | `torch.Tensor` | `None` | **仅限关键字**。RMSNorm 逐通道权重 γ，连续 BF16 `[D]`。传入后在 TopK 归并与升维之间执行归一化。不能用标量代替。 |
 | `rms_norm_eps` | `float` | `None` | **仅限关键字**。RMSNorm 稳定项 ε，标量。传 `None` 时实际取 `1e-5`。显式值必须有限且大于 0。仅传 ε 不会启用归一化。 |
 | `timer` | `torch.Tensor` | `None` | **仅限关键字**。仅用于开启计时构建后的 A8W4 路由诊断，使用 Buffer 分配的专用计时张量。A4W4 必须为 `None`。 |
@@ -108,9 +112,17 @@ fp8_fp4_latent_mega_moe(
 
 直接传入权重对，无需调用专家权重转换函数。旧版 BF16 单张量会触发 `ValueError`。下面的 `projection_pair` 示例展示如何在推理前准备权重。串联路径也执行 MXFP8 量化和 A8W8 矩阵乘法。
 
+<a id="fused-router"></a>
+
+## Kimi 3.2 融合路由
+
+在上面的调用中加入 `router_weight=gate, router_bias=bias`。两个张量均为连续、冻结的 ND 张量。使用 MTE A4W4 推理、融合投影、固定各卡行数、H=4352、D=2048、E=576、K=16。每次调用支持 1 至 8192 行，超出时所有 rank 按相同顺序分片。更新扩展时一起重编主机库和设备库。
+
+对每一行，内核以 FP32 累加 `x @ gate.T`，计算 `s = sigmoid(logits)`。按 `s + bias` 降序选择 16 个专家，分数相同时优先较小编号。取未加偏置的 `s`，除以所选 16 项的和（下限 1e-20）。不启用额外的路由缩放。每次调用覆盖当前行的 INT32 编号和 FP32 权重，需要保留时请在复用 Buffer 前复制。路由存储不可与输入、输出或彼此重叠。显式传入路由的 `latent_mega_moe` 不接受融合路由参数。
+
 ## 计算顺序
 
-1. 调用方在原始输入上计算 Router 和 TopK，并将专家编号与权重写入 Buffer。算子不重新归一化路由权重。
+1. 默认直接使用 Buffer 中的专家编号和权重，不重新归一化。启用融合路由时，内核在原始 H 维输入上计算 Top16，写入 Buffer 后再进行路由分发。
 2. 路由分支把 `x` 动态量化为 MXFP8，与降维权重做 A8W8 矩阵乘法，得到 BF16 的 D 维结果，再按路由精度量化并分发到对应专家。每个专家依次执行第一层矩阵乘法、SwiGLU 和第二层矩阵乘法。A4W4 将降维输出和 SwiGLU 输出分别量化为 MXFP4，作为 GMM1 和 GMM2 的输入。
 3. 默认在 GMM2 后对专家输出加权。启用 A8W4 的 `route_weight_before_quant=True` 时，先将权重乘到 SwiGLU 输出，再做第二次量化，归并时不重复加权。源 rank 归并结果，得到 BF16 张量 `z[B, D]`。若传入 γ，按行以 FP32 计算 `z * rsqrt(mean(z²) + ε) * γ`，再转为 BF16。
 4. 将归并或归一化后的 BF16 结果动态量化为 MXFP8，与升维权重做 A8W8 矩阵乘法，得到 H 维 BF16 输出。共享专家直接处理原始 `x`，其结果只在升维后相加。最终结果写入 `y`，不额外添加残差。

@@ -17,5 +17,6 @@ struct ForwardProjection {
     torch::Tensor quantScale = torch::empty({input.numel() / 32}, input.options().dtype(torch::kUInt8));
     LatentSharedArgs mx{};
     std::vector<torch::Tensor> sharedStorage;
+    torch::Tensor gate, bias;
 };
 }  // namespace deepep::megamoe

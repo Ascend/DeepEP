@@ -33,6 +33,9 @@ inline ProjectionArgs PrepareProjection(const ForwardProjection* p, const torch:
         at::assert_no_overlap(p->output, t);
         c10_npu::NPUCachingAllocator::recordStream(t.storage().data_ptr(), stream);
     }
+    if (p->gate.defined()) {
+        TORCH_CHECK(h == 4352 && d == 2048 && m <= 8192, "Expected Kimi H4352 D2048 and at most 8192 rows");
+    }
     return {address(p->input, {m, h}),
             address(p->down.first, {d, h}, c10::ScalarType::Float8_e4m3fn),
             p->norm ? address(*p->norm, {d}) : 0,
@@ -47,6 +50,8 @@ inline ProjectionArgs PrepareProjection(const ForwardProjection* p, const torch:
             address(p->down.second, {d, h / 64, 2}, c10::ScalarType::Float8_e8m0fnu),
             address(p->up.second, {h, d / 64, 2}, c10::ScalarType::Float8_e8m0fnu),
             address(p->quant, {m * h}, torch::kUInt8),
-            address(p->quantScale, {m * h / 32}, torch::kUInt8)};
+            address(p->quantScale, {m * h / 32}, torch::kUInt8),
+            p->gate.defined() ? address(p->gate, {576, h}) : 0,
+            p->gate.defined() ? address(p->bias, {576}, torch::kFloat32) : 0};
 }
 }  // namespace deepep::megamoe

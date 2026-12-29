@@ -1,4 +1,4 @@
-"""Kimi prefill, synthetic balanced inputs. Compare fused MTE to the composed forward for every row."""
+"""Kimi prefill, synthetic inputs. Compare fused MTE to the composed forward for every row."""
 
 import argparse
 import hashlib
@@ -31,6 +31,25 @@ def routes(rank, world, batch):
     n, rem = divmod(batch * K * world, E)
     counts = n + (torch.arange(rank * local, (rank + 1) * local) < rem).int()
     return ids, weights, counts
+
+
+def router_reference(x, gate, bias):
+    scores = torch.sigmoid(x.float() @ gate.float().T)
+    ids = torch.argsort(scores + bias, dim=1, descending=True, stable=True)[:, :K]
+    weights = scores.gather(1, ids)
+    return ids.int().contiguous(), weights / weights.sum(1, keepdim=True).clamp_min(1e-20)
+
+
+def router_inputs(rank, batch):
+    # Exactly representable dot products exercise ties without rank changes from GEMM rounding.
+    def signs(shape, seed):
+        gen = torch.Generator().manual_seed(seed)
+        return torch.randint(2, shape, generator=gen).bfloat16().mul_(2).sub_(1)
+
+    x = signs((batch, H), 333 + rank)
+    gate = signs((E, H), 1743) / 256
+    bias = (torch.arange(E) % 64).float() * 1e-5
+    return x, gate, bias
 
 
 def weights(rank, world, mode, capacity):
@@ -86,9 +105,17 @@ def run_case(buf, group, params, batch, args):
     rank, world = group.rank(), group.size()
     spans = chunks(batch, buf.num_max_tokens_per_rank)
     w1, w2, kwargs = params
-    ids, prob, counts = routes(rank, world, batch)
-    idx, prob = ids.npu(), prob.npu()
-    x = torch.randn((batch, H), generator=torch.Generator().manual_seed(333 + rank), dtype=torch.bfloat16).npu()
+    router = {}
+    if args.fused_router:
+        x, gate, bias = router_inputs(rank, batch)
+        ids, prob = router_reference(x, gate, bias)
+        hist = torch.bincount(ids.flatten(), minlength=E)
+        counts = torch.tensor(group.all_gather(hist.tolist(), f"routes-{batch}")).sum(0).view(world, -1)[rank].int()
+        router = dict(router_weight=gate.npu(), router_bias=bias.npu())
+    else:
+        ids, prob, counts = routes(rank, world, batch)
+        x = torch.randn((batch, H), generator=torch.Generator().manual_seed(333 + rank), dtype=torch.bfloat16)
+    idx, prob, x = ids.npu(), prob.npu(), x.npu()
     y = torch.empty_like(x)
 
     def bind(start, end):
@@ -102,12 +129,18 @@ def run_case(buf, group, params, batch, args):
         if start == 0 or end - start != spans[0][1]:
             buf.prepare(end - start)
 
-    def forward(out, stats=None):
+    if router:
+        # Do not leave the expected routes in the output slots.
+        buf.topk_idx[:batch].copy_((idx + 1) % E)
+        buf.topk_weights[:batch].zero_()
+
+    def forward(out, stats=None, *, explicit=False):
         for start, end in spans:
             if len(spans) > 1:
                 bind(start, end)
             lm.fp8_fp4_latent_mega_moe(
-                out[start:end], w1, w2, buf, x=x[start:end], cumulative_local_expert_recv_stats=stats, **kwargs
+                out[start:end], w1, w2, buf, x=x[start:end], cumulative_local_expert_recv_stats=stats,
+                **kwargs, **({} if explicit else router)
             )
         return out
 
@@ -130,13 +163,18 @@ def run_case(buf, group, params, batch, args):
     fused = buf.last_projection_fused
     shared = buf.last_shared_fused
     backend = buf.last_launched_backend
+    ids_match = weight_error = None
+    if router:
+        ids_match = torch.equal(buf.topk_idx[:batch].cpu(), ids)
+        weight_error = (buf.topk_weights[:batch] - prob).abs().max().item()
+        bind(0, batch)
     exact = True
     rmse = 0.0
     if not args.profile:
         other = torch.empty_like(y)
         reference_stats = torch.zeros_like(stats)
         with patch.object(api, "_can_fuse", return_value=False):
-            forward(other, reference_stats)
+            forward(other, reference_stats, explicit=True)
         torch.npu.synchronize()
         if buf.last_projection_fused or buf.last_shared_fused:
             raise AssertionError("Composed control unexpectedly used fusion")
@@ -151,6 +189,8 @@ def run_case(buf, group, params, batch, args):
     expected = "mte_mxfp4" if args.mode == "w4a4" else "mte_optimized"
     schedule_ok = backend == expected and (shared or args.baseline)
     passed = finite and counts_ok and fused and schedule_ok and rmse < 0.005
+    if args.fused_router:
+        passed &= ids_match and weight_error < 1e-6
     if not args.profile:
         passed &= repeat_rmse < 0.005
     report = dict(
@@ -168,6 +208,8 @@ def run_case(buf, group, params, batch, args):
         exact=None if args.profile else exact,
         relative_rmse=None if args.profile or not math.isfinite(rmse) else rmse,
         repeat_relative_rmse=None if args.profile or not math.isfinite(repeat_rmse) else repeat_rmse,
+        router_ids_match=ids_match,
+        router_max_weight_error=weight_error,
         passed=passed,
     )
     reports = group.all_gather(report, f"results-{batch}")
@@ -197,7 +239,10 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--baseline", action="store_true", help="Allow independent shared FFN in the old build")
     parser.add_argument("--profile", action="store_true", help="Requires megamoe-perf queued_profile on PYTHONPATH")
+    parser.add_argument("--fused-router", action="store_true", help="Check in-kernel sigmoid Top16 against CPU routes")
     args = parser.parse_args()
+    if args.fused_router and (args.mode != "w4a4" or max(args.batches) > args.chunk_rows):
+        parser.error("--fused-router requires w4a4 and one launch per batch (use --batches 17 560 8192)")
     if any(b <= 0 or b > 65536 for b in args.batches) or not 1 <= args.chunk_rows <= 8192:
         parser.error("Invalid batch or chunk size")
     import torch.distributed as dist
