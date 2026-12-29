@@ -22,9 +22,10 @@ PYBIND11_MODULE(_C, module)
     module.attr("api_protocol") = 16;
     deepep::megamoe::BindWaveWindow(module);
     deepep::megamoe::BindClock(module);
+    module.def("_ll_aic_count", []() { return deepep::megamoe::GetPlatformInfo().aic; });
     module.def("ll_device_supported", []() {
         const auto p = deepep::megamoe::GetPlatformInfo();
-        return p.aic == 32 && p.aiv == 64 && p.block_dim == 32;
+        return (p.aic == 28 || p.aic == 32) && p.aiv == 2 * p.aic && p.block_dim == p.aic;
     });
     module.attr("quantized_enabled") = true;
     module.attr("jit_enabled") = true;

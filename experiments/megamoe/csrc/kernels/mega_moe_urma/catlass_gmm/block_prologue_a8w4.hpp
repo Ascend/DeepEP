@@ -529,8 +529,8 @@ public:
         const uint32_t vlen = AscendC::GetVecLen();
         const uint32_t halfV = vlen >> 1;
         const uint32_t totalIters = static_cast<uint32_t>(params.loopKNum) * params.innerLoopNum;
-        const uint32_t quads = totalIters >> 2U;
-        const uint32_t rem = totalIters & 3U;
+        const uint16_t quads = static_cast<uint16_t>(totalIters >> 2U);
+        const uint16_t rem = static_cast<uint16_t>(totalIters & 3U);
         __ubuf__ uint8_t* src = reinterpret_cast<__ubuf__ uint8_t*>(params.weightInUbAddr);
         __ubuf__ uint8_t* dst = reinterpret_cast<__ubuf__ uint8_t*>(params.weightOutUbAddr);
 
@@ -558,7 +558,7 @@ public:
         __ubuf__ uint8_t* d2 = dst + 2U * vlen;
         __ubuf__ uint8_t* d3 = dst + 3U * vlen;
 
-        for (uint32_t i = 0U; i < quads; ++i) {
+        for (uint16_t i = 0U; i < quads; ++i) {
             AscendC::Reg::AddrReg aIn = AscendC::Reg::CreateAddrReg<uint8_t>(0, 0, i, 2U * vlen);
             AscendC::Reg::AddrReg aOut = AscendC::Reg::CreateAddrReg<uint8_t>(0, 0, i, 4U * vlen);
             AscendC::Reg::LoadAlign<uint8_t, AscendC::Reg::LoadDist::DIST_US_B8>(
@@ -597,7 +597,7 @@ public:
         if (rem > 0U) {
             __ubuf__ uint8_t* srcTail = src + quads * 2U * vlen;
             __ubuf__ uint8_t* dstTail = dst + quads * 4U * vlen;
-            for (uint32_t r = 0U; r < rem; ++r) {
+            for (uint16_t r = 0U; r < rem; ++r) {
                 AscendC::Reg::AddrReg aIn = AscendC::Reg::CreateAddrReg<uint8_t>(0, 0, r, halfV);
                 AscendC::Reg::AddrReg aOut = AscendC::Reg::CreateAddrReg<uint8_t>(0, 0, r, vlen);
                 AscendC::Reg::LoadAlign<uint8_t, AscendC::Reg::LoadDist::DIST_US_B8>(

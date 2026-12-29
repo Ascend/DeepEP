@@ -264,7 +264,7 @@ HOST_DEVICE int64_t CalcDispatchMaskAlignSizeBy(int64_t numMaxTokensPerRank, int
     int64_t sendTotalNum = numMaxTokensPerRank * topK;
     int64_t alignedRouteCount = Ops::Base::CeilAlign(sendTotalNum * static_cast<int64_t>(sizeof(int32_t)), ALIGN_256) /
                                 static_cast<int64_t>(sizeof(int32_t));
-    return Ops::Base::CeilAlign(alignedRouteCount / 8, ALIGN_32);
+    return Ops::Base::CeilAlign(alignedRouteCount / 8, ALIGN_32_BYTES);
 }
 
 HOST_DEVICE int64_t CalcDispatchMaskAlignSize(const MegaMoeTilingData* tilingData)
@@ -278,7 +278,7 @@ HOST_DEVICE int64_t CalcDispatchMaskAlignSize(const MegaMoeTilingData* tilingDat
 HOST_DEVICE int64_t CalcDispatchRouteIndexAlignSize(const MegaMoeTilingData* tilingData)
 {
     return Ops::Base::CeilAlign(
-        static_cast<int64_t>(tilingData->numMaxTokensPerRank) * static_cast<int64_t>(sizeof(int32_t)), ALIGN_32);
+        static_cast<int64_t>(tilingData->numMaxTokensPerRank) * static_cast<int64_t>(sizeof(int32_t)), ALIGN_32_BYTES);
 }
 
 // compact route 接收区不再携带槽尾 count；count 继续使用下方独立连续表。
@@ -289,7 +289,7 @@ HOST_DEVICE int64_t CalcRouteIndexRecvSize(int64_t routeIndexAlignSize, int64_t 
 
 HOST_DEVICE int64_t CalcMaskRecvSize(int64_t maskAlignSize, int64_t moeExpertPerRank, int64_t epWorldSize)
 {
-    int64_t maskSlotSize = maskAlignSize + ALIGN_32;
+    int64_t maskSlotSize = maskAlignSize + ALIGN_32_BYTES;
     return Ops::Base::CeilAlign(moeExpertPerRank * epWorldSize * maskSlotSize, ALIGN_512);
 }
 
@@ -303,7 +303,7 @@ HOST_DEVICE int64_t CalcExpertCountRecvSize(int64_t moeExpertPerRank, int64_t ep
 // 同一 owner 发给同一目标卡的 count 连续写入，不再逐专家跨步写 4B。
 HOST_DEVICE int64_t CalcMteExpertCountRankStride(int64_t moeExpertPerRank)
 {
-    return Ops::Base::CeilAlign(moeExpertPerRank, static_cast<int64_t>(ALIGN_32 / sizeof(int32_t)));
+    return Ops::Base::CeilAlign(moeExpertPerRank, static_cast<int64_t>(ALIGN_32_BYTES / sizeof(int32_t)));
 }
 
 HOST_DEVICE int64_t CalcMteExpertCountRecvSize(int64_t moeExpertPerRank, int64_t epWorldSize)
@@ -368,13 +368,13 @@ HOST_DEVICE int64_t CalcGatewayCombineReadyUbBytes(const MegaMoeTilingData* t)
 {
     // Sparse snapshots keep the original top-k row positions. The last 32B
     // hold one ready mask, read by Scalar only after the VF has finished.
-    return t->topK * (CalcGatewayCombinePacketRowBytes(t->h) / RAIL_PACKET_BYTES) * ALIGN_32 + ALIGN_32;
+    return t->topK * (CalcGatewayCombinePacketRowBytes(t->h) / RAIL_PACKET_BYTES) * ALIGN_32_BYTES + ALIGN_32_BYTES;
 }
 
 HOST_DEVICE int64_t CalcGatewayCombineReduceUbBytes(const MegaMoeTilingData* t)
 {
     const int64_t reduceBytes = CalcGatewayCombineInputUbRowBytes(t) * 2U + CalcGatewayCombineSumUbBytes(t) +
-                                Ops::Base::CeilAlign(static_cast<int64_t>(t->topK) * 4, ALIGN_32);
+                                Ops::Base::CeilAlign(static_cast<int64_t>(t->topK) * 4, ALIGN_32_BYTES);
     const int64_t readyBytes = CalcGatewayCombineReadyUbBytes(t);
     // Readiness and reduction run sequentially in the same drained main UB.
     return reduceBytes > readyBytes ? reduceBytes : readyBytes;
@@ -488,16 +488,16 @@ HOST_DEVICE uint32_t CalcSendMaskExpertCapacity(const MegaMoeTilingData* t, uint
 // 单 token 的量化记录字节数 = 量化数据 + mx scale（prefetch 场景再拼 topk 权重），按 32B 对齐。
 HOST_DEVICE int64_t CalcQuantTokenScaleBytes(int64_t h, uint32_t elemsPerByte, int64_t topK, bool topkWeightsPrefetch)
 {
-    uint32_t mxScaleNum = Ops::Base::CeilDiv(static_cast<uint32_t>(h), static_cast<uint32_t>(ALIGN_32));
+    uint32_t mxScaleNum = Ops::Base::CeilDiv(static_cast<uint32_t>(h), static_cast<uint32_t>(ALIGN_32_BYTES));
     uint32_t dataBytes =
         Ops::Base::CeilAlign(static_cast<uint32_t>(h) / elemsPerByte, static_cast<uint32_t>(ALIGN_256)) *
         static_cast<uint32_t>(sizeof(int8_t));
     uint32_t scaleBytes = mxScaleNum * static_cast<uint32_t>(sizeof(int8_t));
-    uint32_t tokenScaleBytes = Ops::Base::CeilAlign(dataBytes + scaleBytes, static_cast<uint32_t>(ALIGN_32));
+    uint32_t tokenScaleBytes = Ops::Base::CeilAlign(dataBytes + scaleBytes, static_cast<uint32_t>(ALIGN_32_BYTES));
     if (topkWeightsPrefetch) {
         uint32_t weightBytes = Ops::Base::CeilAlign(static_cast<uint32_t>(topK) * static_cast<uint32_t>(sizeof(float)),
-                                                    static_cast<uint32_t>(ALIGN_32));
-        tokenScaleBytes = Ops::Base::CeilAlign(tokenScaleBytes + weightBytes, static_cast<uint32_t>(ALIGN_32));
+                                                    static_cast<uint32_t>(ALIGN_32_BYTES));
+        tokenScaleBytes = Ops::Base::CeilAlign(tokenScaleBytes + weightBytes, static_cast<uint32_t>(ALIGN_32_BYTES));
     }
     return static_cast<int64_t>(tokenScaleBytes);
 }
@@ -511,7 +511,7 @@ HOST_DEVICE int64_t CalcCombineTokenBytes(int64_t h, int64_t yDtypeSize, bool is
     int64_t tokenStorageBytes = Ops::Base::CeilAlign(h, ALIGN_256);
     int64_t scaleCount = Ops::Base::CeilDiv(h, static_cast<int64_t>(MXFP_SCALE_GROUP_NUM));
     int64_t storedScaleBytes = Ops::Base::CeilAlign(scaleCount, static_cast<int64_t>(MXFP_MULTI_BASE_SIZE));
-    return Ops::Base::CeilAlign(tokenStorageBytes + storedScaleBytes, ALIGN_32);
+    return Ops::Base::CeilAlign(tokenStorageBytes + storedScaleBytes, ALIGN_32_BYTES);
 }
 
 // 计算窗口总大小的入参（供 host 侧 tiling 校验 cclBufferSize 使用）。
@@ -546,7 +546,7 @@ HOST_DEVICE int64_t CalcPeermemLeastSize(const PeermemSizeParams& params)
     if (params.topoType == TOPO_TYPE_MTE) {
 #endif
         int64_t routeIndexAlignSize =
-            Ops::Base::CeilAlign(params.numMaxTokensPerRank * static_cast<int64_t>(sizeof(int32_t)), ALIGN_32);
+            Ops::Base::CeilAlign(params.numMaxTokensPerRank * static_cast<int64_t>(sizeof(int32_t)), ALIGN_32_BYTES);
         routeRecvSize = CalcRouteIndexRecvSize(routeIndexAlignSize, params.moeExpertPerRank, params.epWorldSize);
     } else {
         int64_t maskAlignSize = CalcDispatchMaskAlignSizeBy(params.numMaxTokensPerRank, params.topK);

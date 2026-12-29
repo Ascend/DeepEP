@@ -11,7 +11,7 @@
 #include <stdexcept>
 #include <cstdint>
 
-template <bool Four, bool Trace, bool SingleOwner, bool Preweight, bool Variable>
+template <unsigned Cores, bool Four, bool Trace, bool SingleOwner, bool Preweight, bool Variable>
 __global__ __mix__(1, 2) void mega_moe_panel_kernel(GM_ADDR context, GM_ADDR input, GM_ADDR sf, GM_ADDR ids,
                                                     GM_ADDR gates, GM_ADDR w1, GM_ADDR w2, GM_ADDR s1, GM_ADDR s2,
                                                     GM_ADDR shared1, GM_ADDR shared2, GM_ADDR exp1, GM_ADDR exp2,
@@ -23,7 +23,7 @@ __global__ __mix__(1, 2) void mega_moe_panel_kernel(GM_ADDR context, GM_ADDR inp
 #if defined(__NPU_DEVICE__)
     static_assert(Four == MegaMoePanel::Packed);
     // The directory format is common to all ranks. A full directory can
-    // serve a short local batch when another rank has more than 64 tokens.
+    // serve a short local batch when the common bound exceeds the AIV count.
     using MegaMoePanel::Window;
     __builtin_assume(bs > 0U && bs <= Window::Rows);
     if constexpr (SingleOwner)
@@ -71,14 +71,14 @@ __global__ __mix__(1, 2) void mega_moe_panel_kernel(GM_ADDR context, GM_ADDR inp
 template <bool Four, bool Trace, bool SingleOwner, bool Preweight, bool Variable>
 static void LaunchOwners(void* stream, const MegaMoeOptimizedTilingData& t, uint64_t ffts, uint8_t** io)
 {
-    mega_moe_panel_kernel<Four, Trace, SingleOwner, Preweight, Variable>
+    mega_moe_panel_kernel<DEEPEP_PANEL_CORES, Four, Trace, SingleOwner, Preweight, Variable>
         <<<MegaMoePanel::Window::MatrixCores, 0, stream>>>(
             io[0], Four ? io[17] : io[1], Four ? io[18] : io[2], io[3], io[4], io[5], io[6], io[7], io[8], io[9],
             io[10], io[11], io[12], io[13], io[14], io[15], io[16], t.bs, t.clampLimit, t.peerChannels, ffts, t.h,
             t.hiddenDim / 2U, t.topK, t.moeExpertPerRank, t.sharedExpertNum, t.epWorldSize);
 }
 
-template <bool Four, bool Trace, bool Preweight>
+template <unsigned Cores, bool Four, bool Trace, bool Preweight>
 void LaunchPanelKernel(uint32_t blocks, uint32_t, void* stream, const MegaMoeOptimizedTilingData& t, uint64_t ffts,
                        uint8_t** io)
 {
@@ -102,11 +102,15 @@ void LaunchPanelKernel(uint32_t blocks, uint32_t, void* stream, const MegaMoeOpt
         LaunchOwners<Four, Trace, false, Preweight, false>(stream, t, ffts, io);
 }
 
-template void LaunchPanelKernel<DEEPEP_PANEL_FP4, true, true>(uint32_t, uint32_t, void*,
-                                                              const MegaMoeOptimizedTilingData&, uint64_t, uint8_t**);
-template void LaunchPanelKernel<DEEPEP_PANEL_FP4, false, true>(uint32_t, uint32_t, void*,
-                                                               const MegaMoeOptimizedTilingData&, uint64_t, uint8_t**);
-template void LaunchPanelKernel<DEEPEP_PANEL_FP4, true, false>(uint32_t, uint32_t, void*,
-                                                               const MegaMoeOptimizedTilingData&, uint64_t, uint8_t**);
-template void LaunchPanelKernel<DEEPEP_PANEL_FP4, false, false>(uint32_t, uint32_t, void*,
-                                                                const MegaMoeOptimizedTilingData&, uint64_t, uint8_t**);
+template void LaunchPanelKernel<DEEPEP_PANEL_CORES, DEEPEP_PANEL_FP4, true, true>(uint32_t, uint32_t, void*,
+                                                                                  const MegaMoeOptimizedTilingData&,
+                                                                                  uint64_t, uint8_t**);
+template void LaunchPanelKernel<DEEPEP_PANEL_CORES, DEEPEP_PANEL_FP4, false, true>(uint32_t, uint32_t, void*,
+                                                                                   const MegaMoeOptimizedTilingData&,
+                                                                                   uint64_t, uint8_t**);
+template void LaunchPanelKernel<DEEPEP_PANEL_CORES, DEEPEP_PANEL_FP4, true, false>(uint32_t, uint32_t, void*,
+                                                                                   const MegaMoeOptimizedTilingData&,
+                                                                                   uint64_t, uint8_t**);
+template void LaunchPanelKernel<DEEPEP_PANEL_CORES, DEEPEP_PANEL_FP4, false, false>(uint32_t, uint32_t, void*,
+                                                                                    const MegaMoeOptimizedTilingData&,
+                                                                                    uint64_t, uint8_t**);
