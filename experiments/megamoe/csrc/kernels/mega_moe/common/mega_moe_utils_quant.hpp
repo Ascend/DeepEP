@@ -82,6 +82,62 @@ __simd_callee__ inline void InclusivePrefixSumInt32(__ubuf__ int32_t* values, ui
 
     AscendC::Reg::Arange(laneIndexReg, 0);
     AscendC::Reg::Duplicate(carryReg, 0, fullMask);
+    // One vector per expert for any 64-lane-aligned table. Source-lane
+    // permutations are independent of the model's expert count. Retain the
+    // general partial-vector path for a non-aligned tail.
+    if (ELEMENTS_PER_VECTOR == 64U && elementCount != 0U && elementCount % ELEMENTS_PER_VECTOR == 0U) {
+        AscendC::Reg::RegTensor<int32_t> idx1;
+        AscendC::Reg::MaskReg mask1;
+        AscendC::Reg::Adds(idx1, laneIndexReg, -1, fullMask);
+        AscendC::Reg::Maxs(idx1, idx1, 0, fullMask);
+        AscendC::Reg::Compares<int32_t, AscendC::CMPMODE::GE>(mask1, laneIndexReg, 1, fullMask);
+        AscendC::Reg::RegTensor<int32_t> idx2;
+        AscendC::Reg::MaskReg mask2;
+        AscendC::Reg::Adds(idx2, laneIndexReg, -2, fullMask);
+        AscendC::Reg::Maxs(idx2, idx2, 0, fullMask);
+        AscendC::Reg::Compares<int32_t, AscendC::CMPMODE::GE>(mask2, laneIndexReg, 2, fullMask);
+        AscendC::Reg::RegTensor<int32_t> idx4;
+        AscendC::Reg::MaskReg mask4;
+        AscendC::Reg::Adds(idx4, laneIndexReg, -4, fullMask);
+        AscendC::Reg::Maxs(idx4, idx4, 0, fullMask);
+        AscendC::Reg::Compares<int32_t, AscendC::CMPMODE::GE>(mask4, laneIndexReg, 4, fullMask);
+        AscendC::Reg::RegTensor<int32_t> idx8;
+        AscendC::Reg::MaskReg mask8;
+        AscendC::Reg::Adds(idx8, laneIndexReg, -8, fullMask);
+        AscendC::Reg::Maxs(idx8, idx8, 0, fullMask);
+        AscendC::Reg::Compares<int32_t, AscendC::CMPMODE::GE>(mask8, laneIndexReg, 8, fullMask);
+        AscendC::Reg::RegTensor<int32_t> idx16;
+        AscendC::Reg::MaskReg mask16;
+        AscendC::Reg::Adds(idx16, laneIndexReg, -16, fullMask);
+        AscendC::Reg::Maxs(idx16, idx16, 0, fullMask);
+        AscendC::Reg::Compares<int32_t, AscendC::CMPMODE::GE>(mask16, laneIndexReg, 16, fullMask);
+        AscendC::Reg::RegTensor<int32_t> idx32;
+        AscendC::Reg::MaskReg mask32;
+        AscendC::Reg::Adds(idx32, laneIndexReg, -32, fullMask);
+        AscendC::Reg::Maxs(idx32, idx32, 0, fullMask);
+        AscendC::Reg::Compares<int32_t, AscendC::CMPMODE::GE>(mask32, laneIndexReg, 32, fullMask);
+        AscendC::Reg::Duplicate(shiftedIndexReg, 63, fullMask);
+        for (uint32_t off = 0; off < elementCount; off += 64U) {
+            AscendC::Reg::LoadAlign(prefixReg, values + off);
+            AscendC::Reg::Gather(shiftedReg, prefixReg, reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(idx1));
+            AscendC::Reg::Add<int32_t, AscendC::Reg::MaskMergeMode::MERGING>(prefixReg, prefixReg, shiftedReg, mask1);
+            AscendC::Reg::Gather(shiftedReg, prefixReg, reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(idx2));
+            AscendC::Reg::Add<int32_t, AscendC::Reg::MaskMergeMode::MERGING>(prefixReg, prefixReg, shiftedReg, mask2);
+            AscendC::Reg::Gather(shiftedReg, prefixReg, reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(idx4));
+            AscendC::Reg::Add<int32_t, AscendC::Reg::MaskMergeMode::MERGING>(prefixReg, prefixReg, shiftedReg, mask4);
+            AscendC::Reg::Gather(shiftedReg, prefixReg, reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(idx8));
+            AscendC::Reg::Add<int32_t, AscendC::Reg::MaskMergeMode::MERGING>(prefixReg, prefixReg, shiftedReg, mask8);
+            AscendC::Reg::Gather(shiftedReg, prefixReg, reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(idx16));
+            AscendC::Reg::Add<int32_t, AscendC::Reg::MaskMergeMode::MERGING>(prefixReg, prefixReg, shiftedReg, mask16);
+            AscendC::Reg::Gather(shiftedReg, prefixReg, reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(idx32));
+            AscendC::Reg::Add<int32_t, AscendC::Reg::MaskMergeMode::MERGING>(prefixReg, prefixReg, shiftedReg, mask32);
+            AscendC::Reg::Add<int32_t, AscendC::Reg::MaskMergeMode::MERGING>(prefixReg, prefixReg, carryReg, fullMask);
+            AscendC::Reg::StoreAlign(values + off, prefixReg, fullMask);
+            AscendC::Reg::Gather(carryReg, prefixReg,
+                                 reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(shiftedIndexReg));
+        }
+        return;
+    }
     for (uint32_t vectorOffset = 0U; vectorOffset < elementCount; vectorOffset += ELEMENTS_PER_VECTOR) {
         uint32_t validCount = elementCount - vectorOffset;
         validCount = validCount < ELEMENTS_PER_VECTOR ? validCount : ELEMENTS_PER_VECTOR;

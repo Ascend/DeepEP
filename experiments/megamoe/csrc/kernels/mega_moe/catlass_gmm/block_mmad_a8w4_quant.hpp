@@ -380,6 +380,8 @@ public:
             }
         }
         uint32_t nL1Actual = nBlockActual;
+        const bool nativeLayout = !PackedWeight && nativeB != nullptr && nativeN != 0U && nativeN % 32U == 0U &&
+                                  nativeCol <= nativeN && nL1Actual <= nativeN - nativeCol && kBlockActual % 32U == 0U;
 
         auto layoutInL0C = tla::MakeLayoutL0C(mL1Actual, nL1Actual);
         auto tensorL0C = tla::MakeTensor(l0CTensorList[l0CListId], layoutInL0C, Arch::PositionL0C{});
@@ -467,7 +469,7 @@ public:
             // Slots 0/1 and 2/3 are double-buffered even for N tails.
             // The first two B events remain reserved for MX scales.
             // The initial cross-core empty credits are drained by Vector::End.
-            if (!PackedWeight && nativeB != nullptr) {
+            if (nativeLayout) {
                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[2U + (l1BListId >> 1U)]);
             }
 #if DEEPEP_MEGAMOE_WAVE_28
@@ -482,7 +484,7 @@ public:
                     l1BTensorList[slot], tla::MakeLayout<ElementB, LayoutTagL1B>(kb, columns), Arch::PositionL1{});
                 // Only an incomplete 64-K MX group needs MTE2 padding after AIV0's store.
                 // Aligned blocks wait on MTE1, leaving MTE2 free to prefetch A/scales.
-                if (!PackedWeight && nativeB != nullptr) {
+                if (nativeLayout && kL1Actual % 32U == 0U) {
                     // NZ panels are 32 bytes wide in K. All selected K
                     // sizes divide 64. Each block is a dense column run.
                     AscendC::GlobalTensor<ElementB> weight;
@@ -651,7 +653,7 @@ public:
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId]);
                 l1AListId = (l1AListId + 1) % L1A_STAGES;
             }
-            if (!PackedWeight && nativeB != nullptr) {
+            if (nativeLayout) {
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[2U + (l1BListId >> 1U)]);
                 l1BListId = (l1BListId + 2U) % L1B_STAGES;
             } else {

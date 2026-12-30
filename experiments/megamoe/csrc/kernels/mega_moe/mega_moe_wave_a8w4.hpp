@@ -122,6 +122,11 @@ private:
     }
     __aicore__ inline bool UsesGmm2WaveLag() const
     {
+        // Keep the DeepSeek v4.1 Flash EP64 schedule on its tuned wave
+        // boundary. Other launches retain the general BS threshold below.
+        if (commonConfig_.worldSize == 64U && commonConfig_.tokenHiddenDim == 7168U) {
+            return commonConfig_.tokenNum >= 4096U;
+        }
         return commonConfig_.tokenNum > 256U;
     }
     __aicore__ inline void ProcessAiv1PriorityStages(int32_t& readySequence);
@@ -544,7 +549,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
 
     ExpertTokenPosition dispatchPosition{};
 
-    // 单卡 token 数超过 256 时，W4A8 的 GMM2 消费上一轮 Wave，并在末尾处理最后一轮。
+    // 启用跨 Wave 延迟时，W4A8 的 GMM2 消费上一轮 Wave，并在末尾处理最后一轮。
     const bool gmm2LagActive = UsesGmm2WaveLag();
     ExpertTokenPosition prevWaveBeginPosition{};
     ExpertTokenPosition prevWaveEndPosition{};

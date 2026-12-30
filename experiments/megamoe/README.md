@@ -407,6 +407,7 @@ python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --
 | 参数 | 默认 / 作用 |
 | --- | --- |
 | `--mode perf\|accuracy` | 默认 perf 执行性能测试；accuracy 检查全量输出和专家计数 |
+| `--measure-timer` | 性能模式下全部 EP rank 执行关、开、开、关四组打点对照。每组预热 10 轮、采样 30 轮。每轮清 L2、设备侧对齐，只统计 MegaMoE kernel。先取当轮最慢 rank，再统计 P50/P95/P99。 |
 | `--input fp8\|bf16` | 默认 fp8；只改变输入类型，权重仍为 FP4 |
 | `--config NAME或路径` | 默认 `deepseek_v4_pro`；可传模型 JSON 路径 |
 | `--bs-values 96,4096` | 覆盖 JSON 中 BS 列表；每个 BS 单独启动 |
@@ -422,6 +423,31 @@ python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --
 | `--skip-build / --wheel 路径` | 复用已安装身份匹配的唯一 wheel / 指定共享 wheel；不再编译，但仍向各机安装 |
 | `--prepare-only / --plan` | 只部署并检查 / 只预览 |
 | `--timeout 秒` | 每阶段、每 BS 默认7200秒 |
+
+使用 `--mode perf --measure-timer` 后，`bs_<BS>/rank_<rank>/bs_<BS>/timer_samples.json` 保存逐轮耗时（µs），rank 0 同目录下的 `timer_pair.json` 保存分位数和 P50 开销。开销按 `100 × (timer1 P50 / timer0 P50 − 1)` 计算。默认另存 ranks 0～7 的一次独立流水。`--no-timer` 可关闭该次导出。
+
+#### EP64 Flash 回归
+
+`deepseek_v4_1_flash_ep64_e6` 和 `deepseek_v4_1_flash_ep64_e7` 分别使用 384、448 个路由专家。
+两者均为 H=5120、I=2304、TopK=6、路由 A8W4、1 个 A8W8 共享专家，每卡 BS 为 32、64、128、256、512、1024。
+沿用上面的八机配置，在仓库根目录先检查精度，再测性能。设置 `--plan` 可只查看启动计划。
+
+```bash
+launcher=experiments/megamoe/scripts/batch_launch.py
+for model in deepseek_v4_1_flash_ep64_e6 deepseek_v4_1_flash_ep64_e7; do
+    args=(--hosts-file "$HOSTS_FILE" --ep-size 64 --config "$model" --input fp8 --routing balanced)
+    python "$launcher" "${args[@]}" --mode accuracy --no-timer || exit 1
+    python "$launcher" "${args[@]}" --mode perf --measure-timer --skip-build || exit 1
+done
+```
+
+检查 Pro 调度边界时，使用共享专家配置，覆盖 BS 256/257 和 4095/4096。
+若需覆盖非均衡路由，可加 `--routing random`。不带 `--measure-timer` 的性能测试沿用原有统计口径。
+
+```bash
+python experiments/megamoe/scripts/batch_launch.py --hosts-file "$HOSTS_FILE" --ep-size 64 \
+    --config deepseek_v4_pro_shared1 --bs-values 96,256,257,512,4095,4096 --mode accuracy --no-timer
+```
 
 `balanced` 路由按全局 `[token, top-k]` 顺序轮转目标 rank，再轮转卡内 expert。
 精度使用相同路由生成 CPU Golden。修改算子或包内 Python 后，需要重新构建安装，
@@ -551,6 +577,40 @@ python -m deep_ep_experimental.megamoe.timer /实际结果目录/bs_96/bs_96/tim
 ```
 
 所有 BS 执行成功后，终端输出 `[DONE] all nodes completed`；执行或报告校验失败时返回非零退出码。
+
+### 四机共享环境验证准备
+
+后四机的 host 文件使用 `experiments/megamoe/hosts_last4.json`。该文件属于本地环境配置，已加入忽略列表，不随代码包提交。四机对应 EP32，每台机器使用 8 个 rank。验证前先确认四台机器均为空闲、NPU 健康状态正常，并确认 MLG 会话没有占用同一组端口或输出目录。
+
+先执行计划检查，不会连接机器，也不会创建远端进程：
+
+```bash
+python experiments/megamoe/scripts/batch_launch.py \
+  --hosts-file experiments/megamoe/hosts_last4.json \
+  --ep-size 32 --config deepseek_v4_pro_shared1 \
+  --bs-values 32,64,128,256,257,512,1024 \
+  --mode accuracy --no-timer --plan
+```
+
+环境空闲后按下面顺序执行。每轮使用新的 `benchmark-runs/` 输出目录，避免和 MLG 会话互相覆盖：
+
+```bash
+# EP32 独立参考正确性
+python experiments/megamoe/scripts/batch_launch.py \
+  --hosts-file experiments/megamoe/hosts_last4.json \
+  --ep-size 32 --config deepseek_v4_pro_shared1 \
+  --bs-values 32,64,128,256,257,512,1024 \
+  --mode accuracy --no-timer
+
+# EP32 W4A8 性能，保留 BS257 作为跨阈值样本
+python experiments/megamoe/scripts/batch_launch.py \
+  --hosts-file experiments/megamoe/hosts_last4.json \
+  --ep-size 32 --config deepseek_v4_pro_shared1 \
+  --bs-values 32,64,128,256,257,512,1024 \
+  --mode perf --no-timer
+```
+
+当前交接状态只记录准备项。已知 `141.61.94.111` 存在 NPU6 硬件告警，`141.61.94.139` 仍有 MLG 进程，不能将四机任务标记为可运行。`141.61.94.143` 和 `141.61.94.147` 没有发现运行中的 NPU 进程。四机完整验证需等告警和占用状态清除后再启动，期间不终止 MLG 会话。
 
 <a name="bf16测试"></a>
 
