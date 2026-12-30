@@ -205,6 +205,7 @@ class SymmBuffer:
         save_dispatched_x: bool = True,
         route_weight_before_quant: bool | None = None,
         variable_token_counts: bool | None = None,
+        base: SymmBuffer | None = None,
     ):
         import torch
         import torch.distributed as dist
@@ -212,7 +213,7 @@ class SymmBuffer:
         if not isinstance(group, (StoreGroup, dist.ProcessGroup)):
             raise TypeError("Pass a StoreGroup or an initialized ProcessGroup explicitly")
         size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
-        bf16 = mma_type == "bf16xbf16"
+        is_bf16 = mma_type == "bf16xbf16"
         mte_capable = True
         urma_capable = False
         urma_clos = False
@@ -228,15 +229,15 @@ class SymmBuffer:
         # Cached plans for older local sizes must never select the wire format.
         self._prepared_protocol = None
         try:
-            integer("num_experts", num_experts, 1, 2048 if bf16 else 16384)
-            integer("num_max_tokens_per_rank", num_max_tokens_per_rank, 1, 16384 if bf16 else 65536)
+            integer("num_experts", num_experts, 1, 2048 if is_bf16 else 16384)
+            integer("num_max_tokens_per_rank", num_max_tokens_per_rank, 1, 16384 if is_bf16 else 65536)
             integer("num_topk", num_topk, 1, min(32, num_experts))
-            integer("hidden", hidden, 256 if bf16 else 256, 131072 if bf16 else 8192)
-            integer("intermediate_hidden", intermediate_hidden, 256, 131072 if bf16 else 16384)
+            integer("hidden", hidden, 256, 131072 if is_bf16 else 8192)
+            integer("intermediate_hidden", intermediate_hidden, 256, 131072 if is_bf16 else 16384)
             integer("num_shared_experts", num_shared_experts, 0, 8)
-            integer("world_size", size, 2, 1024 if bf16 else 128)
+            integer("world_size", size, 2, 1024 if is_bf16 else 128)
             integer("ranks_per_node", ranks_per_node, 0, size)
-            integer("timeout", timeout, 1, 3600 if bf16 else 300)
+            integer("timeout", timeout, 1, 3600 if is_bf16 else 300)
             if activation not in ("swiglu", "swiglu_soft_clamp") or mma_type not in {
                 "fp8xfp4",
                 "fp4xfp4",
@@ -272,7 +273,7 @@ class SymmBuffer:
                 mma_type,
                 num_shared_experts,
             )
-            if not bf16:
+            if not is_bf16:
                 self._use_28_core = _extension()._is_28_core()
             if activation == "swiglu" and mma_type in ("fp8xfp4", "fp4xfp4"):
                 local = ranks_per_node or int(os.environ.get("LOCAL_WORLD_SIZE") or 0)
@@ -292,7 +293,7 @@ class SymmBuffer:
                 ) and (size <= 8 or _matching_hccl(dist, group) is not None)
                 if use_ll:
                     ranks_per_node = local
-            if bf16:
+            if is_bf16:
                 if hidden % 256 or intermediate_hidden % 256:
                     raise ValueError("hidden must be divisible by 256; intermediate_hidden by 256")
             elif not use_ll:
@@ -340,8 +341,9 @@ class SymmBuffer:
                 raise ValueError("Variable token counts require A8W4 or A4W4")
             if route_weight_before_quant and mma_type not in ("fp8xfp4", "fp4xfp4"):
                 raise ValueError("Pre-quantization route weighting requires W4")
-            if num_experts % size or num_experts // size > (32 if bf16 else 128):
-                raise ValueError(f"Experts must divide EP, with at most {32 if bf16 else 128} local experts")
+            max_local_experts = 32 if is_bf16 else 128
+            if num_experts % size or num_experts // size > max_local_experts:
+                raise ValueError(f"Experts must divide EP, with at most {max_local_experts} local experts")
             if (
                 type(need_grad) is not bool
                 or type(debug_collectives) is not bool
@@ -350,7 +352,7 @@ class SymmBuffer:
                 raise TypeError("need_grad, debug_collectives and save_dispatched_x must be bool")
             if gmm1_save_type not in {"bf16", "none", "mxfp8"}:
                 raise ValueError("gmm1_save_type must be bf16, none or mxfp8")
-            if bf16:
+            if is_bf16:
                 if max_recv_tokens is None and not need_grad:
                     max_recv_tokens = _extension()._inference_max_recv_tokens(
                         num_max_tokens_per_rank, size, num_topk, num_experts // size
@@ -360,6 +362,42 @@ class SymmBuffer:
                 raise ValueError("Training and receive-capacity settings require bf16xbf16")
             if ranks_per_node and size % ranks_per_node:
                 raise ValueError("ranks_per_node must divide EP (contiguous node-major ranks)")
+            if base is not None:
+                if self._ll_view:
+                    raise ValueError("base cannot be combined with mixed_ll views")
+                if not isinstance(base, SymmBuffer) or base._ll_view:
+                    raise TypeError("base must be a primary MegaMoE SymmBuffer")
+                base._runtime.ensure_alive()
+                base_size = base.group.size() if isinstance(base.group, StoreGroup) else dist.get_world_size(base.group)
+                base_rank = base.group.rank() if isinstance(base.group, StoreGroup) else dist.get_rank(base.group)
+                cur_rank = group.rank() if isinstance(group, StoreGroup) else dist.get_rank(group)
+                if base_size != size or base_rank != cur_rank:
+                    raise ValueError("base SymmBuffer must match this EP group rank and world size")
+                # BF16 and quantized buffers initialize different runtimes. A8W4 and A4W4 can share one.
+                base_is_bf16 = base.mma_type == "bf16xbf16"
+                if base_is_bf16 != is_bf16:
+                    raise ValueError("base SymmBuffer precision family must match (quantized vs bf16)")
+                if use_ll and not base.uses_ll:
+                    raise ValueError("LL SymmBuffer with base= requires a base SymmBuffer with LL enabled")
+                if not is_bf16 and not use_ll:
+                    if base._session_backend == "mte" and session_backend == "urma":
+                        if not mte_capable:
+                            raise ValueError("Cannot attach a URMA-only SymmBuffer to an MTE base SymmBuffer")
+                        session_backend = "mte"
+                        urma_capable = False
+                    elif base._urma_capable and urma_capable:
+                        # Two URMA views sharing the same symmetric URMA heap offset
+                        # deadlock on device because their URMA plan metadata collides.
+                        if mte_capable:
+                            session_backend = "mte"
+                            urma_capable = False
+                        else:
+                            raise ValueError(
+                                "Cannot attach a URMA-only SymmBuffer to a URMA base SymmBuffer "
+                                "sharing the same URMA window"
+                            )
+                    if base.uses_ll:
+                        raise ValueError("Non-LL SymmBuffer cannot attach to an LL-only base SymmBuffer")
         except (TypeError, ValueError, ImportError, RuntimeError) as failure:
             error = str(failure)
         # 在进入 SHMEM 之前共同校验布局，不能各 rank 各自选择通信偏移。
@@ -389,13 +427,15 @@ class SymmBuffer:
         )
         if self._ll_view:
             config += ("mixed_ll",)
+        if base is not None:
+            config += ("base", base._session_backend, base.uses_ll)
         collective_check(group, "configuration", error, config)
         ext = _extension()
         mte_symm_bytes = 0
         urma_symm_bytes = 0
         mte_max_tokens = num_max_tokens_per_rank
         prefix_ws = 0
-        if bf16:
+        if is_bf16:
             if not getattr(ext, "bf16_enabled", False):
                 raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
             capacity = int(
@@ -512,14 +552,25 @@ class SymmBuffer:
             # In auto mode an ordinary forward may still be requested with
             # external input, RMSNorm or a different weight layout. Keep its
             # symmetric address range disjoint from the LL epoch words.
-            if use_ll and not self._ll_view and mte_config_supported(*shape):
+            if use_ll and not self._ll_view and base is None and mte_config_supported(*shape):
                 fallback_bytes = int(
                     ext.buffer_size(
                         size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden, True, **a4_size
                     )
                 )
-            capacity = mte_symm_bytes + urma_symm_bytes + fallback_bytes
-        self._lock = threading.Lock()
+            if use_ll and not self._ll_view and base is None:
+                # Reserve headroom for either Wave fallback or one child LL view
+                # (e.g. DSpark draft) sharing this runtime via base=.
+                ll_spare = min(mte_symm_bytes, max(0, (1152 << 20) - mte_symm_bytes))
+                extra_bytes = max(fallback_bytes, ll_spare)
+                capacity = mte_symm_bytes + urma_symm_bytes + extra_bytes
+            else:
+                capacity = mte_symm_bytes + urma_symm_bytes + fallback_bytes
+        self._owns_runtime = base is None and not self._ll_view
+        self._shared_base = base
+        self._ll_heap_end = mte_symm_bytes if (use_ll and base is None and not self._ll_view) else 0
+        self._urma_heap_offset = base._mte_symm_bytes if base is not None else mte_symm_bytes
+        self._lock = base._lock if base is not None else threading.Lock()
         self._device = torch.device(f"npu:{npu_api().current_device()}")
         self._plan = self._plan_bs = None
         self._plans_by_key = OrderedDict()
@@ -561,8 +612,28 @@ class SymmBuffer:
         self.x = self.x_sf = self.topk_idx = self.topk_weights = None
         error = None
         try:
+            if base is not None:
+                base_cap = int(base._runtime.native.capacity)
+                if is_bf16:
+                    if capacity > base_cap:
+                        raise ValueError(f"base SymmBuffer capacity {base_cap} < required {capacity}")
+                elif use_ll:
+                    if base._ll_heap_end + mte_symm_bytes > base_cap:
+                        raise ValueError(
+                            f"base SymmBuffer has insufficient LL headroom: "
+                            f"{base._ll_heap_end} + {mte_symm_bytes} > {base_cap}"
+                        )
+                else:
+                    if mte_capable and mte_symm_bytes > base._mte_symm_bytes:
+                        raise ValueError(
+                            f"base SymmBuffer MTE window {base._mte_symm_bytes} < required {mte_symm_bytes}"
+                        )
+                    if urma_capable and urma_symm_bytes > base._urma_symm_bytes:
+                        raise ValueError(
+                            f"base SymmBuffer URMA window {base._urma_symm_bytes} < required {urma_symm_bytes}"
+                        )
             self.allocate_inputs()
-            if not bf16 and not urma_capable and hasattr(ext, "max_workspace_bytes"):
+            if not is_bf16 and not urma_capable and hasattr(ext, "max_workspace_bytes"):
                 ws_bytes = int(
                     ext.max_workspace_bytes(
                         hidden,
@@ -585,16 +656,37 @@ class SymmBuffer:
                 )
                 ws_bytes = max(ws_bytes, prefix_ws)
                 if ws_bytes > 0:
-                    self._shared_workspace = torch.empty((ws_bytes,), dtype=torch.uint8, device=self._device)
+                    base_ws = None if base is None else base._shared_workspace
+                    if base_ws is not None and base_ws.numel() >= ws_bytes:
+                        self._shared_workspace = base_ws
+                    else:
+                        self._shared_workspace = torch.empty((ws_bytes,), dtype=torch.uint8, device=self._device)
+                        if base is not None:
+                            base._shared_workspace = self._shared_workspace
         except Exception as failure:
             error = str(failure)
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
         collective_check(group, "input allocation", error, bool(prefix_ws) if self._wave_rows else None)
-        runtime_kwargs = dict(bf16=bf16, debug_collectives=debug_collectives)
+        runtime_kwargs = dict(bf16=is_bf16, debug_collectives=debug_collectives)
         if session_backend != "mte":
             runtime_kwargs["backend"] = session_backend
         if self._ll_view:
             # The owner will partition the symmetric window after collective sizing.
+            return
+        if base is not None:
+            self._runtime = base._runtime
+            if use_ll:
+                offset = base._ll_heap_end
+                self._ll_heap_offset = offset
+                try:
+                    self._bind_window(other=base._registered)
+                except BaseException:
+                    self._clear_layer_resources()
+                    raise
+                base._ll_heap_end = offset + mte_symm_bytes
+                # Disable base fallback if this child LL window overlaps base's fallback range.
+                if base._fallback_bytes and offset < base._mte_symm_bytes + base._fallback_bytes:
+                    base._fallback_bytes = 0
             return
         self._runtime = _MegaRuntime(group, capacity, timeout, **runtime_kwargs)
         if use_ll:
@@ -603,7 +695,7 @@ class SymmBuffer:
             except BaseException:
                 self._clear_layer_resources()
                 raise
-        if bf16:
+        if is_bf16:
             self._runtime.barrier()
 
     def _ll_streams(self, compatible, routed, shared, packed, capturing, *, legacy=False):
@@ -918,9 +1010,15 @@ class SymmBuffer:
             ext = _extension()
             # Size Wave lazily on the first LL fallback. Its receive buffers
             # can exceed even the maximum LL scratch, regardless of local BS.
-            workspace_hint = self._fallback_workspace if fallback else self._shared_workspace
+            shared_ws = self._shared_workspace
+            if self._shared_base is not None:
+                base_ws = self._shared_base._shared_workspace
+                if base_ws is not None and (shared_ws is None or base_ws.numel() > shared_ws.numel()):
+                    shared_ws = base_ws
+                    self._shared_workspace = base_ws
+            workspace_hint = self._fallback_workspace if fallback else shared_ws
             if fallback and workspace_hint is None:
-                workspace_hint = self._shared_workspace
+                workspace_hint = shared_ws
             if (
                 (self._urma_capable or (fallback and self._fallback_workspace is None))
                 and call_backend == "mte"
@@ -958,7 +1056,7 @@ class SymmBuffer:
                 symm_bytes = self._fallback_bytes
                 plan_max_tokens = self.num_max_tokens_per_rank
             elif call_backend == "urma":
-                symm_addr = base_address + self._mte_symm_bytes
+                symm_addr = base_address + getattr(self, "_urma_heap_offset", self._mte_symm_bytes)
                 symm_bytes = self._urma_symm_bytes
                 plan_max_tokens = self.num_max_tokens_per_rank
             else:
@@ -1017,6 +1115,11 @@ class SymmBuffer:
                 and (self._shared_workspace is None or plan_ws.numel() > self._shared_workspace.numel())
             ):
                 self._shared_workspace = plan_ws
+                if self._shared_base is not None and (
+                    self._shared_base._shared_workspace is None
+                    or plan_ws.numel() > self._shared_base._shared_workspace.numel()
+                ):
+                    self._shared_base._shared_workspace = plan_ws
             if call_backend == "mte" and not fallback and self._mte_context is None and hasattr(plan, "context_tensor"):
                 self._mte_context = plan.context_tensor
             self._cache_plan(plan_key, plan)
@@ -1137,6 +1240,8 @@ class SymmBuffer:
             if retained_ws is not None:
                 if self._shared_workspace is retained_ws:
                     self._shared_workspace = None
+                if self._shared_base is not None and self._shared_base._shared_workspace is retained_ws:
+                    self._shared_base._shared_workspace = None
                 if self._fallback_workspace is retained_ws:
                     self._fallback_workspace = None
                 for k in [
@@ -1177,7 +1282,9 @@ class SymmBuffer:
 
     @property
     def symmetric_buffer_bytes(self) -> int:
-        return self._mte_symm_bytes if self._ll_view else self._runtime.native.capacity
+        if self._ll_view or not getattr(self, "_owns_runtime", True):
+            return self._mte_symm_bytes
+        return self._runtime.native.capacity
 
     @property
     def last_launched_backend(self) -> str:
@@ -1351,7 +1458,7 @@ class SymmBuffer:
         if hasattr(self, "_graph_plans"):
             self._graph_plans.clear()
         self._unbind_window()
-        if not self._ll_view:
+        if getattr(self, "_owns_runtime", not self._ll_view):
             self._runtime.close()
         self._shared_workspace = None
         self._fallback_workspace = None
@@ -1479,14 +1586,32 @@ def _tilepack_fp4_for_nz_cast(weight):
     experts, columns, half_k = weight.shape
     if columns % 256 or half_k % 32:
         raise ValueError("FP4 tile-packing requires N divisible by 256 and K divisible by 64")
-    source = weight.reshape((experts, columns // 256, 2, 128, half_k))
-    blocks = []
-    for begin in range(0, half_k, 256):
-        width = min(256, half_k - begin)
-        tile = source[..., begin : begin + width].reshape((experts, columns // 256, 2, 128, width // 16, 16))
-        blocks.append(tile.permute(0, 1, 2, 4, 3, 5).contiguous().reshape((experts, columns // 256, 256 * width)))
-    physical = torch.cat(blocks, dim=2)
-    return physical.reshape((experts, half_k // 16, columns, 16)).permute(0, 2, 1, 3).contiguous().reshape(weight.shape)
+
+    def pack_chunk(chunk):
+        c_experts = chunk.shape[0]
+        source = chunk.reshape((c_experts, columns // 256, 2, 128, half_k))
+        blocks = []
+        for begin in range(0, half_k, 256):
+            width = min(256, half_k - begin)
+            tile = source[..., begin : begin + width].reshape((c_experts, columns // 256, 2, 128, width // 16, 16))
+            blocks.append(tile.permute(0, 1, 2, 4, 3, 5).contiguous().reshape((c_experts, columns // 256, 256 * width)))
+        physical = torch.cat(blocks, dim=2)
+        return (
+            physical.reshape((c_experts, half_k // 16, columns, 16))
+            .permute(0, 2, 1, 3)
+            .contiguous()
+            .reshape(chunk.shape)
+        )
+
+    chunk_size = 8
+    real_torch = hasattr(torch, "Tensor") and isinstance(getattr(torch, "Tensor", None), type)
+    if real_torch and experts > chunk_size and hasattr(weight, "copy_"):
+        out = torch.empty_like(weight)
+        for start in range(0, experts, chunk_size):
+            end = min(experts, start + chunk_size)
+            out[start:end].copy_(pack_chunk(weight[start:end]))
+        return out
+    return pack_chunk(weight)
 
 
 def _untile_fp4_weight(weight):
@@ -1527,6 +1652,17 @@ class _NativeNDPair(tuple):
 
 class _NativeGateUpPair(_NativeNDPair):
     """Routed GMM1 weight and exponent rows alternate in groups of 128."""
+
+
+class _LLWeightPair(tuple):
+    """Pre-converted per-expert LL panel projection (no private cache copy; safe for in-place EPLB)."""
+
+    def __new__(cls, pair, *, packed: bool | None, shared: bool, is_gmm1: bool):
+        value = super().__new__(cls, pair)
+        value.packed = packed
+        value.shared = shared
+        value.is_gmm1 = is_gmm1
+        return value
 
 
 def _native_nd_pair(pair, shared, *, pair_gate_up=False):
@@ -1597,8 +1733,66 @@ def transform_weights_for_mega_moe(
             _native_nd_pair(l1_weights, shared, pair_gate_up=not shared),
             _native_nd_pair(l2_weights, shared),
         )
+    if layout in ("a4w4_ll", "a8w4_ll", "ll"):
+        if activation != "swiglu":
+            raise ValueError("Pre-converted LL layouts require hard-clamped SwiGLU")
+        from .ll_weights import transform_raw_nd_to_ll
+
+        w1_raw, s1_raw = _pair(l1_weights, "l1_weights")
+        w2_raw, s2_raw = _pair(l2_weights, "l2_weights")
+        if w1_raw.ndim == 2 and w2_raw.ndim == 2:
+            shared = True
+            l1_weights = (w1_raw.unsqueeze(0), s1_raw.unsqueeze(0))
+            l2_weights = (w2_raw.unsqueeze(0), s2_raw.unsqueeze(0))
+        norm = []
+        for name, value in (("l1_weights", l1_weights), ("l2_weights", l2_weights)):
+            weight, scale = _pair(value, name)
+            if weight.device.type != "npu" or scale.device != weight.device:
+                raise ValueError("Move weights and scales to the same NPU before preparing")
+            if weight.ndim != 3:
+                raise ValueError(f"{name}: weights must be [E,N,K] or packed [E,N,K/2]")
+            if weight.dtype == torch.int8:
+                weight = weight.view(torch.uint8)
+            expected_dtype = torch.float8_e4m3fn if shared else torch.uint8
+            if weight.dtype != expected_dtype:
+                raise TypeError(
+                    f"{name}: LL layout requires {'FP8 E4M3 shared' if shared else 'packed FP4 routed'} weights"
+                )
+            if torch_npu.get_npu_format(weight) in (29, 50, 51):
+                raise ValueError(f"{name}: prepare LL layout from raw ND weights, not already converted NZ weights")
+            if not weight.is_contiguous():
+                weight = weight.contiguous()
+            k = weight.shape[-1] * (1 if shared else 2)
+            if k % 64:
+                raise ValueError(f"{name}: K must be divisible by 64")
+            expected = (*weight.shape[:2], k // 64, 2)
+            int16_dtype = getattr(torch, "int16", object())
+            int32_dtype = getattr(torch, "int32", object())
+            if scale.dtype == int16_dtype and tuple(scale.shape) == (*weight.shape[:2], k // 64):
+                scale = scale.contiguous().view(torch.uint8).view(torch.float8_e8m0fnu).reshape(expected)
+            elif scale.dtype == int32_dtype and tuple(scale.shape) == (*weight.shape[:2], k // 128) and k % 128 == 0:
+                scale = scale.contiguous().view(torch.uint8).view(torch.float8_e8m0fnu).reshape(expected)
+            elif tuple(scale.shape) == (*weight.shape[:2], k // 32) and scale.dtype in (
+                torch.uint8,
+                torch.float8_e8m0fnu,
+            ):
+                scale = scale.contiguous().view(torch.uint8).view(torch.float8_e8m0fnu).reshape(expected)
+            if scale.dtype != torch.float8_e8m0fnu or tuple(scale.shape) != expected:
+                raise ValueError(f"{name}: expected E8M0 scales {expected} or raw packed int16/int32")
+            if scale.ndim == 4 and scale.is_contiguous() and torch_npu.get_npu_format(scale) == 0:
+                scale = torch_npu.npu_format_cast(scale.view(torch.uint8), 2).view(torch.float8_e8m0fnu)
+            norm.append((weight, scale.contiguous()))
+        packed = layout == "a4w4_ll"
+        u_pair, v_pair = transform_raw_nd_to_ll(norm[0], norm[1], packed=packed, shared=shared)
+        tag_packed = None if shared else packed
+        return (
+            _LLWeightPair(u_pair, packed=tag_packed, shared=shared, is_gmm1=True),
+            _LLWeightPair(v_pair, packed=tag_packed, shared=shared, is_gmm1=False),
+        )
     if layout not in ("auto", "tiled", "legacy") or type(keep_planar) is not bool:
-        raise ValueError("layout must be auto, tiled, legacy or a4w4_nd and keep_planar must be bool")
+        raise ValueError(
+            "layout must be auto, tiled, legacy, a4w4_nd, a4w4_ll, a8w4_ll or ll and keep_planar must be bool"
+        )
     integer("legacy_batch_size", legacy_batch_size, 1, 65536)
     from .weights import _expert_group, prepare_weights_for_mega_moe
 
@@ -1838,7 +2032,36 @@ def _run(
         rms_weight = rms_weight.float()
     if native_a4 != (getattr(b, "mma_type", None) == "fp4xfp4"):
         raise ValueError("Use fp4_fp4_mega_moe with an fp4xfp4 buffer")
-    if native_a4:
+    prepacked_ll = isinstance(l1_weights, _LLWeightPair) or isinstance(l2_weights, _LLWeightPair)
+    if prepacked_ll:
+        if (
+            not isinstance(l1_weights, _LLWeightPair)
+            or not isinstance(l2_weights, _LLWeightPair)
+            or l1_weights.shared
+            or l2_weights.shared
+            or not l1_weights.is_gmm1
+            or l2_weights.is_gmm1
+            or l1_weights.packed != native_a4
+            or l2_weights.packed != native_a4
+        ):
+            raise ValueError("Pre-converted LL routed weights must match buffer precision and (l1, l2) roles")
+        if shared_l1_weights is not None or shared_l2_weights is not None:
+            if (
+                not isinstance(shared_l1_weights, _LLWeightPair)
+                or not isinstance(shared_l2_weights, _LLWeightPair)
+                or not shared_l1_weights.shared
+                or not shared_l2_weights.shared
+                or not shared_l1_weights.is_gmm1
+                or shared_l2_weights.is_gmm1
+            ):
+                raise ValueError("Pre-converted LL routed weights require pre-converted LL shared weights")
+        if not ll or rms_weight is not None or soft_clamp:
+            raise ValueError(
+                "Pre-converted LL weights require an LL-enabled SymmBuffer without Wave fallback epilogues"
+            )
+    elif isinstance(shared_l1_weights, _LLWeightPair) or isinstance(shared_l2_weights, _LLWeightPair):
+        raise ValueError("Pre-converted LL shared weights require pre-converted LL routed weights")
+    if native_a4 and not prepacked_ll:
         if not isinstance(l1_weights, _NativeGateUpPair):
             raise ValueError(
                 "Prepare routed A4W4 GMM1 from planar weights and scales with this wheel's "
@@ -1940,7 +2163,7 @@ def _run(
     else:
         w1, s1 = _pair(l1_weights, "l1_weights")
         w2, s2 = _pair(l2_weights, "l2_weights")
-        if w1.dtype == torch.uint8 and not native_a4:
+        if w1.dtype == torch.uint8 and not native_a4 and not prepacked_ll:
             tiled = isinstance(l1_weights, _RoutedWeightPair) and l1_weights.tiled
             if tiled != (isinstance(l2_weights, _RoutedWeightPair) and l2_weights.tiled):
                 raise ValueError("Prepare both routed FP4 projections with the same layout")
@@ -1978,7 +2201,8 @@ def _run(
         shared = (sw1, sw2, ss1, ss2)
 
     expected_experts = 1 if routed_table is not None else b.num_experts // b.group.size()
-    expected = (expected_experts, b.intermediate_hidden * 2)
+    expected_n = b.intermediate_hidden * 2 + (256 if prepacked_ll and b.intermediate_hidden % 256 else 0)
+    expected = (expected_experts, expected_n)
     if tuple(w1.shape[:2]) != expected or tuple(topk_idx.shape) != (data.shape[0], b.num_topk):
         raise ValueError("Weight/routing shapes do not match the buffer configuration")
     expected_shared = 1 if shared_table is not None else b.num_shared_experts
@@ -2011,7 +2235,7 @@ def _run(
             raise TypeError("URMA topk_idx must be int32 or int64")
     elif topk_idx.dtype != torch.int32:
         raise TypeError("topk_idx must be int32; convert explicitly before timing")
-    if w1.dtype == torch.uint8 and not native_a4:
+    if w1.dtype == torch.uint8 and not native_a4 and not prepacked_ll:
         _check_fp4_weight_format(w1, "l1_weights")
         _check_fp4_weight_format(w2, "l2_weights")
 
@@ -2023,7 +2247,10 @@ def _run(
         sw1, sw2 = shared[:2]
         if sw1.dtype != sw2.dtype:
             raise TypeError("Shared L1 and L2 weights must use the same dtype")
-        if native_a4:
+        if prepacked_ll:
+            if sw1.dtype != torch.float8_e4m3fn:
+                raise TypeError("Pre-converted LL shared weights require FP8 E4M3")
+        elif native_a4:
             if sw1.dtype != torch.float8_e4m3fn:
                 raise TypeError("Native A4W4 requires A8W8 shared experts")
         elif real_torch and sw1.dtype == torch.bfloat16:
@@ -2071,13 +2298,18 @@ def _run(
         runtime.stream.wait_stream(caller)
         # 同一 owner 的调用串行进入专属流，禁止不同流覆盖仍在使用的对称空间。
         with npu_api().stream(runtime.stream):
-            legacy = not urma and b.mma_type == "fp8xfp4" and (not tiled or shared_probe_dtype == torch.uint8)
+            legacy = (
+                not urma
+                and not prepacked_ll
+                and b.mma_type == "fp8xfp4"
+                and (not tiled or shared_probe_dtype == torch.uint8)
+            )
             if ll:
                 view = (b.x_fp4, b.x_fp4_sf) if native_a4 else (data, scales)
                 # Continuous WeightHandles expose the same tensors as direct pairs.
                 # LL packs every expert, so a TensorList's first entry is insufficient.
                 compatible = (
-                    (native_a4 or tiled)
+                    (native_a4 or tiled or prepacked_ll)
                     and routed_table is None
                     and shared_table is None
                     and not replay_active
@@ -2087,10 +2319,16 @@ def _run(
                     and view[1] is not None
                     and (view[0].data_ptr(), view[1].data_ptr()) == b._wire_pair
                 )
-                panels = b._ll_streams(compatible, (w1, w2, s1, s2), shared, native_a4, capturing, legacy=legacy)
-                if panels is None:
-                    # A fallback must not inherit LL channel or graph state.
-                    ll = False
+                if prepacked_ll:
+                    if not compatible or urma:
+                        raise ValueError("Pre-converted LL weights require registered LL inputs and no fallback")
+                    b._agreed_ll = True
+                    panels = ((w1, w2, s1, s2), shared)
+                else:
+                    panels = b._ll_streams(compatible, (w1, w2, s1, s2), shared, native_a4, capturing, legacy=legacy)
+                    if panels is None:
+                        # A fallback must not inherit LL channel or graph state.
+                        ll = False
             urma_shared_mode = 1 if shared_is_bf16 else (2 if shared_is_nz else 0)
             force_s0_mte = (not urma) and shared_is_bf16
             call_shared_i = int(shared[0].shape[1]) // 2 if urma and shared[0] is not None else 0
@@ -2155,7 +2393,7 @@ def _run(
                 ):
                     (w1, s1), (w2, s2), routed_table = routed_owner.select_for_call("fused" if fused else "planar")
                     tiled = False
-                use_optimized = optimized and (native_a4 or tiled or w1.dtype == torch.float8_e4m3fn)
+                use_optimized = optimized and (native_a4 or tiled or prepacked_ll or w1.dtype == torch.float8_e4m3fn)
                 call_shared = (None, None, None, None) if force_s0_mte else shared
                 if ll and (
                     not use_optimized
@@ -2221,7 +2459,7 @@ def _run(
                 cumulative_stats.add_(result[1])
                 cumulative_stats.record_stream(runtime.stream)
         if capturing:
-            if ll:
+            if ll and not prepacked_ll:
                 # Graph replay reads the converted tensors by address, even
                 # after eager weights are replaced or explicitly invalidated.
                 b._ll_graph_panels[id(panels)] = panels
