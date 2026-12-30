@@ -461,7 +461,11 @@ Payload 和 Top-K 保持各自的通道分工。Scale 合并适用于 Fresh、�
 Top-K 打包优先在 UB 中容纳整个 Channel，超出容量时分块收集，同一组仍合并发送。
 双 worker 的 Payload 继续交错发送。每个 worker 独立打包并提交自己半段的 Top-K，末通道为空时也会提交之前的有效行。
 `scale_gather_path` 记录 FP8 打包来源。`helper` 表示由辅助核收集，`sender_batch` 表示发送核将有数据的
-peer 合并到一次 SIMT 调用。未打包或旧版未提供时留空。`packed_scale_wqes` 只统计发送请求。
+peer 合并到一次 SIMT 调用。V1/V2 的 Fresh、Cached 和带权 Cached 共用此路径。
+`summary.csv` 和 `dispatch_diagnostics.csv` 的 `scale_gather_impl` 记录实际选用的搬运方式。
+Scale 列步长为 1、列数及行步长均为偶数，且输入、SHMEM 打包区和本卡输出的起始地址均按 8 字节对齐时，
+`flat_uint2` 在每个 Channel 内展平并按 8 字节搬运，其他布局使用 `scalar`。本卡拷贝复用该选择。
+各 rank 的选择不同时汇总为 `mixed`，未打包或旧版未提供时留空。`packed_scale_wqes` 只统计发送请求。
 FP8 Scale 在同一物理 SQ 内批量提交，切换 SQ、达到 32 条或完成 Scale 阶段时提交剩余请求。
 观察 `metadata_flushes` 可比较提交次数。
 本卡 Payload 每次加载至多 256 个有效索引，复用行缓冲之后的空闲 UB。空间不足和 Token 调度保留逐行读取。

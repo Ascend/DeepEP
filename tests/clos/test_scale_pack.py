@@ -671,7 +671,10 @@ def test_peer_scale_pack_preserves_bits_strides_and_empty_channels(tmp_path, clo
 #include <cassert>
 #include <cstdint>
 #include <vector>
+#include "ops/dispatch_channel_metadata.h"
 #include "kernels/dispatch/dispatch_diagnostics.h"
+using ascend_deepep::ops::CanGatherScalePairs;
+typedef uint32_t uint2 __attribute__((vector_size(8), may_alias));
 #define __simt_callee__
 #define __simt_vf__
 #define __launch_bounds__(...)
@@ -691,12 +694,30 @@ namespace __asc_simt_vf {
         + kernel
         + r"""
 int main() {
+    // Lane 1 starts the second row on the flat path, but stays in row 0 on scalar fallback.
+    alignas(8) uint32_t source[] = {11, 12, 13, 14}, target[4]{};
+    const int32_t ids[] = {1, 0};
+    const auto src_addr = uintptr_t(source), dst_addr = uintptr_t(target);
+    assert(CanGatherScalePairs(src_addr, dst_addr, dst_addr, 2, 2, 1));
+    assert(!CanGatherScalePairs(src_addr + 4, dst_addr, dst_addr, 2, 2, 1));
+    assert(!CanGatherScalePairs(src_addr, dst_addr + 4, dst_addr, 2, 2, 1));
+    assert(!CanGatherScalePairs(src_addr, dst_addr, dst_addr + 4, 2, 2, 1));
+    threadIdx.x = 1;
+    CopyDispatchSelfScalesVf(source, target, ids, 2, 2, 2, 2, 1, 1);
+    assert(!target[0] && !target[1] && target[2] == 11 && target[3] == 12);
+    CopyDispatchSelfScalesVf(source + 1, target, ids + 1, 1, 1, 2, 2, 1, 0);
+    assert(!target[0] && target[1] == 13);
+    const int32_t bad[] = {0, 2};
+    CopyDispatchSelfScalesVf(source, target, bad, 2, 2, 2, 2, 1, 1);
+    assert(__asc_simt_vf::trapped);
+    __asc_simt_vf::trapped = false;
+
     struct Strides { uint64_t token, scale; };
     for (uint32_t tokens : {0U, 1U, 37U, 257U})
     for (uint32_t channels : {2U, 8U, 32U})
     for (uint32_t workers : {1U, 2U, 3U, 48U})
-    for (uint32_t scales : {22U, 48U, 56U})
-    for (auto strides : {Strides{scales, 1}, Strides{1, tokens},
+    for (uint32_t scales : {2U, 22U, 23U, 48U, 56U})
+    for (auto strides : {Strides{scales, 1}, Strides{scales + 2, 1}, Strides{1, tokens},
                          Strides{scales + 3, 1}, Strides{1, tokens + 5},
                          Strides{0, 1}, Strides{scales + 3, 0}}) {
         mask_reads = reports = 0;
@@ -730,10 +751,13 @@ int main() {
             batch.insert(batch.end(), {p, offset});
             for (uint32_t c = 0; c < channels; ++c) cached[offset + c] = prefix[p * channels + c];
         }
+        const auto use_pairs = CanGatherScalePairs(uintptr_t(input.data()), uintptr_t(output.data()),
+                                                   dst_addr, scales, ts, ss);
+        assert(use_pairs == (ss == 1 && scales % 2 == 0 && ts % 2 == 0));
         auto pack_batch = [&](uint32_t first, uint32_t limit) {
             for (threadIdx.x = 0; threadIdx.x < kDispatchScalePackThreads; ++threadIdx.x)
                 PackDispatchScaleBatchVf(input.data(), output.data(), plan.data(), cached.data(), batch.data(),
-                    batch.size() / 2, rank, channels, stride, tokens, scales, ts, ss, first, limit);
+                    batch.size() / 2, rank, channels, stride, tokens, scales, ts, ss, first, limit, use_pairs);
         };
         // Reuse the same plan and outputs with different input bits. Exercise
         // both the helper partition and the peer/channel sender partition.
@@ -744,7 +768,7 @@ int main() {
             auto pack = [&](uint32_t first, uint32_t end, uint32_t step) {
                 for (threadIdx.x = 0; threadIdx.x < kDispatchScalePackThreads; ++threadIdx.x)
                     PackDispatchPeerScalesVf(input.data(), output.data(), plan.data(), prefix.data(),
-                        rank, channels, stride, tokens, scales, ts, ss, first, end, step);
+                        rank, channels, stride, tokens, scales, ts, ss, first, end, step, use_pairs);
             };
             const uint32_t producers = sender_owned ? (workers == 1 ? 1 : 2) : workers;
             for (uint32_t worker = 0; worker < producers; ++worker) {
@@ -761,7 +785,7 @@ int main() {
                 if (!count) continue;
                 for (threadIdx.x = 0; threadIdx.x < kDispatchScalePackThreads; ++threadIdx.x)
                     CopyDispatchSelfScalesVf(input.data(), self_output.data() + (1 + begin) * scales,
-                        plan.data() + task * stride, count, tokens, scales, ts, ss);
+                        plan.data() + task * stride, count, tokens, scales, ts, ss, use_pairs);
             }
             for (uint32_t p = 0; p < world; ++p) {
                 uint32_t row = 0;
@@ -797,12 +821,12 @@ int main() {
             plan[channels * stride] = tokens;
             threadIdx.x = 0;
             PackDispatchPeerScalesVf(input.data(), output.data(), plan.data(), prefix.data(),
-                rank, channels, stride, tokens, scales, ts, ss, channels, channels + 1, 1);
+                rank, channels, stride, tokens, scales, ts, ss, channels, channels + 1, 1, use_pairs);
             assert(__asc_simt_vf::trapped && mask_reads == logging && reports == logging);
             __asc_simt_vf::trapped = false;
             prefix[channels] = tokens + 1;
             PackDispatchPeerScalesVf(input.data(), output.data(), plan.data(), prefix.data(),
-                rank, channels, stride, tokens, scales, ts, ss, channels, channels + 1, 1);
+                rank, channels, stride, tokens, scales, ts, ss, channels, channels + 1, 1, use_pairs);
             assert(__asc_simt_vf::trapped && mask_reads == 2 * logging && reports == 2 * logging);
             __asc_simt_vf::trapped = false;
         }
@@ -812,7 +836,7 @@ int main() {
     uint32_t src[] = {17, 19}, dst[4]{};
     int32_t indices[] = {0, 1, 0}, ends[] = {0, 2};
     threadIdx.x = 0;
-    PackDispatchPeerScalesVf(src, dst, indices, ends, 0, 1, 1, 2, 1, 1, 1, 1, 2, 1);
+    PackDispatchPeerScalesVf(src, dst, indices, ends, 0, 1, 1, 2, 1, 1, 1, 1, 2, 1, 0);
     assert(__asc_simt_vf::trapped == bool(DEEPEP_CLOS_DEBUG));
     assert(dst[2] == (DEEPEP_CLOS_DEBUG ? 0U : 19U));
 }

@@ -348,7 +348,7 @@ __aicore__ inline void DispatchPeerScales(
         AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID5);
         asc_vf_call<PackDispatchScaleBatchVf>(dim3(kDispatchScalePackThreads), scales, packed, plan,
             channel_rows, batch, count, td.rank, td.num_channels, plan_stride, td.num_tokens, td.num_scales,
-            td.scale_token_stride, td.scale_hidden_stride, begin, end);
+            td.scale_token_stride, td.scale_hidden_stride, begin, end, td.scale_gather_uint2);
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
     }

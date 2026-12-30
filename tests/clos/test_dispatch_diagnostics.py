@@ -106,6 +106,7 @@ def test_packed_scale_wqes_per_sample(bench, tmp_path, workers, scales):
             metadata_tile_tokens=None if op == "cached-dispatch" else 512,
             packed_scale_workers=workers,
             scale_gather_path=gather,
+            scale_gather_impl="flat_uint2" if workers else None,
             sends_src_idx=False,
             sends_topk_idx=op == "dispatch",
         )
@@ -120,6 +121,7 @@ def test_packed_scale_wqes_per_sample(bench, tmp_path, workers, scales):
     rows = summarize()
     assert {r["packed_scale_workers"] for r in rows} == {workers}
     assert {r["scale_gather_path"] for r in rows} == {gather}
+    assert {r["scale_gather_impl"] for r in rows} == {"flat_uint2" if workers else None}
     assert all(r["metadata_tile_tokens"] == ops[r["op"]]["metadata_tile_tokens"] for r in rows)
     assert all(r["sends_topk_idx"] == (r["op"] == "dispatch") for r in rows)
     totals = {(r["op"], r["metric"]): r["mean_per_rank_sum"] for r in rows}

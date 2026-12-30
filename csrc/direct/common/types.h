@@ -75,7 +75,7 @@ struct alignas(8) DispatchLayoutTilingData {
     FIELD(uint32_t, num_output_tokens)                                                            \
     FIELD(uint32_t, needs_notify_entry_barrier)                                                   \
     FIELD(uint32_t, needs_x_scales_pack)                                                          \
-    FIELD(uint32_t, reserved)                                                                     \
+    FIELD(uint32_t, scale_gather_uint2)                                                           \
     FIELD(uint64_t, scale_token_stride)                                                           \
     FIELD(uint64_t, scale_hidden_stride)                                                          \
     FIELD(uint64_t, notify_workspace_offset)                                                      \

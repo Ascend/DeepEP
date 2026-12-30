@@ -389,7 +389,7 @@ __aicore__ inline void DispatchMetadata(
                 reinterpret_cast<const __gm__ uint32_t*>(scales),
                 reinterpret_cast<__gm__ uint32_t*>(recv_scales) + uint64_t(row) * td.num_scales,
                 reinterpret_cast<const __gm__ int32_t*>(plan) + list_base, count, td.num_tokens, td.num_scales,
-                td.scale_token_stride, td.scale_hidden_stride);
+                td.scale_token_stride, td.scale_hidden_stride, td.scale_gather_uint2);
             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
             AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
         }

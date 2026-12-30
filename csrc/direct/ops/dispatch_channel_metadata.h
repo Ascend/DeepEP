@@ -26,8 +26,17 @@ inline unsigned& LastDispatchOverlapOptions()
     static thread_local unsigned options = 0;
     return options;
 }
+// Every packed peer and self destination starts at a whole row. An even
+// number of words keeps all channel offsets aligned for a uint2 transfer.
+inline constexpr bool CanGatherScalePairs(uint64_t src, uint64_t packed, uint64_t self, uint32_t scales,
+                                          uint64_t token_stride, uint64_t scale_stride)
+{
+    return scale_stride == 1 && (scales & 1U) == 0 && (token_stride & 1U) == 0 &&
+           ((src | packed | self) & 7U) == 0;
+}
+
 // Bits 0..3: cached weight packing in SHMEM, direct output, omitted TopK, fresh packing in SHMEM.
-// Bits 4 and 5 report packed peer scales and a dedicated scale helper group.
+// Bits 4..6: packed peer scales, dedicated scale helpers, flat uint2 gather (including self).
 inline unsigned& LastDispatchMetadataOptions()
 {
     static thread_local unsigned options = 0;

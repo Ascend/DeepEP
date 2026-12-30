@@ -157,7 +157,7 @@ __aicore__ inline void DispatchUdmaKernelImpl(
             reinterpret_cast<const __gm__ int32_t*>(channel_prefix_matrix),
             tiling.rank, tiling.num_channels, (channel_tokens + 7U) / 8U * 8U,
             tiling.num_tokens, tiling.num_scales, tiling.scale_token_stride, tiling.scale_hidden_stride,
-            worker, tiling.world_size * tiling.num_channels, workers);
+            worker, tiling.world_size * tiling.num_channels, workers, tiling.scale_gather_uint2);
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID5);
         ascend_deepep::udma::StorePackedScaleReady(resource, tiling, uint32_t(core_idx), 1U);

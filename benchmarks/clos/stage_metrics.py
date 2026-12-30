@@ -880,6 +880,7 @@ def summarize(records):
                 metadata_tile_tokens=data.get("metadata_tile_tokens"),
                 packed_scale_workers=data.get("packed_scale_workers"),
                 scale_gather_path=data.get("scale_gather_path"),
+                scale_gather_impl=data.get("scale_gather_impl"),
                 sends_src_idx=data.get("sends_src_idx", op == "dispatch"),
                 sends_topk_idx=data.get("sends_topk_idx", op in ("dispatch", "cached-dispatch-weighted")),
                 **data["bytes"],
@@ -923,6 +924,7 @@ def summarize(records):
         storage = {row["metadata_pack_storage"] for row in local}
         scale_workers = {row["packed_scale_workers"] for row in local}
         gathers = {row["scale_gather_path"] for row in local}
+        gather_impls = {row["scale_gather_impl"] for row in local}
         job = dict(
             rank="all",
             op=op,
@@ -931,6 +933,7 @@ def summarize(records):
             metadata_tile_tokens=tiles.pop() if len(tiles) == 1 else "mixed",
             packed_scale_workers=scale_workers.pop() if len(scale_workers) == 1 else "mixed",
             scale_gather_path=gathers.pop() if len(gathers) == 1 else "mixed",
+            scale_gather_impl=gather_impls.pop() if len(gather_impls) == 1 else "mixed",
             sends_src_idx=src_modes.pop(),
             sends_topk_idx=index_modes.pop(),
             metadata_pack_storage=storage.pop() if len(storage) == 1 else "mixed",

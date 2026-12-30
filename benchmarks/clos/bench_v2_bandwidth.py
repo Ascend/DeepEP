@@ -513,6 +513,7 @@ def measure_operators(
         metadata_tile_tokens = None
         packed_scale_workers = None
         scale_gather_path = None
+        scale_gather_impl = None
         sends_topk_idx = op in ("dispatch", "cached-dispatch-weighted")
         if op in dispatch_diagnostics.OPS:
             native = load_native_module()
@@ -540,6 +541,8 @@ def measure_operators(
                 packed_scale_workers = launch[2] if options & (1 << 4) else 0
                 if metadata_version >= 8 and packed_scale_workers:
                     scale_gather_path = "helper" if options & (1 << 5) else "sender_batch"
+                    if metadata_version >= 9:
+                        scale_gather_impl = "flat_uint2" if options & (1 << 6) else "scalar"
             if channel_metadata:
                 read_tile = getattr(native, "last_dispatch_channel_metadata_tile_tokens", None)
                 if read_tile is not None:
@@ -566,6 +569,7 @@ def measure_operators(
             metadata_tile_tokens=metadata_tile_tokens,
             packed_scale_workers=packed_scale_workers,
             scale_gather_path=scale_gather_path,
+            scale_gather_impl=scale_gather_impl,
             caller_us=caller,
             bytes=byte_ledger(
                 counts,
@@ -1252,7 +1256,8 @@ def report(root):
             if row.get("metric") == "packed_scale_wqes" and row.get("packed_scale_workers") is not None:
                 print(
                     f"{row['case']} / {row['op']} / packed_scale_wqes mean_per_rank={row['mean_per_rank_sum']:.1f} "
-                    f"packed_scale_workers={row['packed_scale_workers']} scale_gather_path={row.get('scale_gather_path')}"
+                    f"packed_scale_workers={row['packed_scale_workers']} scale_gather_path={row.get('scale_gather_path')} "
+                    f"scale_gather_impl={row.get('scale_gather_impl')}"
                 )
             if row.get("metric") in ("metadata_wqes", "metadata_flushes"):
                 print(

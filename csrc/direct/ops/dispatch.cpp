@@ -1064,6 +1064,13 @@ DispatchResult Dispatch(
         {topk_weights ? &recv_topk_weights.emplace() : nullptr, {num_recv_tokens, num_topk}, weight_options},
         {omit_src_idx ? nullptr : &recv_src_idx.emplace(), {cached_mode ? 0 : num_recv_tokens}, int_options},
     });
+    if (packed_scales) {
+        tiling.scale_gather_uint2 = CanGatherScalePairs(
+            reinterpret_cast<uint64_t>(x_scales->data_ptr()), tiling.packed_peer_scales,
+            reinterpret_cast<uint64_t>(recv_x_scales->data_ptr()), tiling.num_scales,
+            tiling.scale_token_stride, tiling.scale_hidden_stride);
+        LastDispatchMetadataOptions() |= tiling.scale_gather_uint2 << 6U;
+    }
     if (tiling.channel_metadata) {
         if (!cached_mode && recv_src_idx)
             tiling.metadata_src_output = reinterpret_cast<uint64_t>(recv_src_idx->data_ptr());

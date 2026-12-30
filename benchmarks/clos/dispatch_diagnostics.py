@@ -298,6 +298,8 @@ def summarize(case, records, rank_dir, *, routes=None):
         scale_workers = workers.pop() if len(workers) == 1 else "mixed"
         gathers = {record["operators"][op].get("scale_gather_path") for record in records}
         gather_path = gathers.pop() if len(gathers) == 1 else "mixed"
+        impls = {record["operators"][op].get("scale_gather_impl") for record in records}
+        gather_impl = impls.pop() if len(impls) == 1 else "mixed"
         for key, data in metrics.items():
             n = len(data)
             if not n:
@@ -317,6 +319,7 @@ def summarize(case, records, rank_dir, *, routes=None):
                     metadata_tile_tokens=tile_tokens,
                     packed_scale_workers=scale_workers,
                     scale_gather_path=gather_path,
+                    scale_gather_impl=gather_impl,
                     sends_src_idx=records[0]["operators"][op].get("sends_src_idx", op == "dispatch"),
                     sends_topk_idx=records[0]["operators"][op].get("sends_topk_idx", op != "cached-dispatch"),
                     metric=key,

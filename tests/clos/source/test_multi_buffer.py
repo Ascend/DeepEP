@@ -37,13 +37,14 @@ def wait(result):
 
 def submit_dispatch(buffer, args, rank, delta, handle=None, reuse_bytes=0, *, weighted=True):
     x = golden._make_dispatch_x(rank, args, delta)
-    # Mix row- and column-contiguous sources in the same Fresh and Cached calls.
-    if args.dtype == "fp8" and rank % 2:
+    # Flip the input layout on handle reuse: Cached must select from its own scales.
+    column = bool(rank % 2) != (handle is not None)
+    if args.dtype == "fp8" and column:
         x = x[0], x[1].T.contiguous().T
     x = golden._to_npu(x)
     if args.dtype == "fp8" and min(x[1].shape) > 1:
         rows, cols = x[1].shape
-        assert x[1].stride() == ((1, rows) if rank % 2 else (cols, 1))
+        assert x[1].stride() == ((1, rows) if column else (cols, 1))
     kwargs = dict(allocate_on_comm_stream=args.allocate_on_comm_stream)
     if args.api == "v1":
         kwargs.update(config=Config(args.num_aiv), async_finish=True)
@@ -56,12 +57,20 @@ def submit_dispatch(buffer, args, rank, delta, handle=None, reuse_bytes=0, *, we
         assert native.clos_sender_pipeline_version >= 7, "rebuild the Clos extension for whole-channel dispatch"
         _, peers, workers, _, _, cores, whole = native.last_dispatch_launch()
         assert whole == 1, "peer dispatch used source-token tiles"
-        assert native.dispatch_channel_metadata_version >= 8, "rebuild for grouped TopK and Scale gathering"
+        assert native.dispatch_channel_metadata_version >= 9, "rebuild for uint2 Scale gathering"
         # Eager, independently allocated inputs on both ranks' scale layouts are eligible.
         if args.dtype == "fp8" and 0 < x[1].numel() * x[1].element_size() < 1 << 32:
             assert native.clos_sender_pipeline_version >= 8, "rebuild the Clos extension for grouped scales"
             flags = native.last_dispatch_metadata_options()
             assert flags & (1 << 4), "FP8 did not pack peer scales"
+            scales = x[1]
+            pairs = (
+                scales.stride(1) == 1
+                and scales.size(1) % 2 == 0
+                and scales.stride(0) % 2 == 0
+                and scales.data_ptr() % 8 == 0
+            )
+            assert bool(flags & (1 << 6)) == pairs, "wrong FP8 Scale gather for current input"
             # Helper flags need one aligned 512-byte record per AIV in the unused self slice.
             size = x[1].numel() * x[1].element_size()
             senders = workers * ((args.ep_size - 1 + peers - 1) // peers)

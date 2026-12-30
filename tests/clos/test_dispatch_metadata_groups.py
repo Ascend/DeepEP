@@ -43,7 +43,8 @@ constexpr void WaitPackedScaleReady(const DispatchTilingData& td, uint32_t, uint
 template<class VF>
 constexpr void asc_vf_call(unsigned threads, const uint32_t*, uint32_t* packed, const int32_t*, const int32_t*,
                            const uint32_t* batch, unsigned count, unsigned, unsigned channels, unsigned, unsigned,
-                           unsigned, uint64_t, uint64_t, unsigned first, unsigned end) {
+                           unsigned, uint64_t, uint64_t, unsigned first, unsigned end, unsigned pairs) {
+    if (!pairs) throw "missing scale gather selection";
     if (threads != 128 || !count || first >= end || packed[0]++) throw "invalid scale batch";
     for (unsigned i = 0; i < count; ++i) {
         const unsigned peer = batch[2 * i];
@@ -196,7 +197,7 @@ constexpr bool scale_ranges(unsigned channels, unsigned workers, bool helpers) {
     DispatchTilingData t{};
     t.num_channels = channels; t.udma_workers_per_peer = workers;
     t.world_size = 512; t.udma_peers_per_worker = 32; t.block_dim = workers * 16 + 26;
-    t.num_tokens = 16384; t.num_scales = 22; t.scale_element_bytes = 4;
+    t.num_tokens = 16384; t.num_scales = 22; t.scale_element_bytes = 4; t.scale_gather_uint2 = 1;
     int32_t bases[512]{}, ends[2 * 64]{};
     bases[511] = 101; bases[1] = 23;
     for (unsigned p = 0; p < 2; ++p)
