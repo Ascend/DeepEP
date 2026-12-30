@@ -15,11 +15,6 @@ inline void DispatchBf16Forward(uint32_t block_dim, void* stream, uint8_t* conte
                                 uint8_t* timer, uint8_t* replica_descriptor)
 {
     using namespace MegaMoeBF16Impl;
-#ifdef DEEPEP_MEGAMOE_BF16_DEV
-    mega_moe_bf16_forward<float, kSaveBf16><<<block_dim, nullptr, stream>>>(
-        context, x, topk_ids, topk_weights, weight1, weight2, y, expert_token_nums, training_saved_state,
-        dispatch_output, forward_transient_workspace, timer, replica_descriptor, tiling);
-#else
     if (tiling.topkWeightType == 1U) {
         switch (tiling.savedGateUpMode) {
             case kSaveNone:
@@ -62,7 +57,6 @@ inline void DispatchBf16Forward(uint32_t block_dim, void* stream, uint8_t* conte
                 break;
         }
     }
-#endif
 }
 
 }  // namespace

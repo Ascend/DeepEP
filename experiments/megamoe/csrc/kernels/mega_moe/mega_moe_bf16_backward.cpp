@@ -15,12 +15,6 @@ inline void DispatchBf16Backward(uint32_t block_dim, void* stream, uint8_t* cont
                                  const MegaMoeBf16TilingData& tiling, uint8_t* timer, uint8_t* physical_map,
                                  uint64_t balance_offset, uint32_t home_experts)
 {
-#ifdef DEEPEP_MEGAMOE_BF16_DEV
-    mega_moe_bf16_backward<float><<<block_dim, nullptr, stream>>>(
-        context, grad_y, topk_weights, weight1, weight2, grad_x, grad_topk_weights, grad_weight1, grad_weight2,
-        training_saved_state, dispatch_output, backward_workspace, timer, physical_map, balance_offset, home_experts,
-        tiling);
-#else
     if (tiling.topkWeightType == 1U) {
         mega_moe_bf16_backward<float><<<block_dim, nullptr, stream>>>(
             context, grad_y, topk_weights, weight1, weight2, grad_x, grad_topk_weights, grad_weight1, grad_weight2,
@@ -32,7 +26,6 @@ inline void DispatchBf16Backward(uint32_t block_dim, void* stream, uint8_t* cont
                                        dispatch_output, backward_workspace, &tiling, timer, physical_map,
                                        balance_offset, home_experts);
     }
-#endif
 }
 
 }  // namespace

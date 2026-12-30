@@ -29,10 +29,6 @@ if(DEEPEP_MEGAMOE_TIMER_DETAIL)
     endif()
     list(APPEND megamoe_definitions DEEPEP_MEGAMOE_TIMER_DETAIL=1)
 endif()
-option(DEEPEP_MEGAMOE_BF16_DEV "Compile only the primary BF16 forward (fp32/bf16/transW) variant for fast iteration" OFF)
-if(DEEPEP_MEGAMOE_BF16_DEV)
-    list(APPEND megamoe_definitions DEEPEP_MEGAMOE_BF16_DEV=1)
-endif()
 
 set(quantized_include_dirs
     "${PROJECT_SOURCE_DIR}"
@@ -135,16 +131,16 @@ if(build_inference)
     endif()
 endif()
 if(build_bf16_train)
-    list(APPEND megamoe_entries mega_moe_bf16_forward mega_moe_bf16_backward mega_moe_balance)
-    if(NOT DEEPEP_MEGAMOE_BF16_DEV)
-        list(APPEND megamoe_entries
-            mega_moe_bf16_forward_fp32_none
-            mega_moe_bf16_forward_fp32_mxfp8
-            mega_moe_bf16_forward_bf16_bf16
-            mega_moe_bf16_forward_bf16_none
-            mega_moe_bf16_forward_bf16_mxfp8
-            mega_moe_bf16_backward_bf16)
-    endif()
+    list(APPEND megamoe_entries
+        mega_moe_bf16_forward
+        mega_moe_bf16_forward_fp32_none
+        mega_moe_bf16_forward_fp32_mxfp8
+        mega_moe_bf16_forward_bf16_bf16
+        mega_moe_bf16_forward_bf16_none
+        mega_moe_bf16_forward_bf16_mxfp8
+        mega_moe_bf16_backward
+        mega_moe_bf16_backward_bf16
+        mega_moe_balance)
     list(APPEND megamoe_host_sources csrc/plan_bf16.cpp csrc/forward.cpp csrc/backward.cpp)
 endif()
 
