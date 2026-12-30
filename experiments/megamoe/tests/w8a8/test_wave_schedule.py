@@ -148,4 +148,4 @@ def test_g2_sequence_slot_isolation():
         db_lines = {(3 * experts + e) * vcores + w for e in range(experts) for w in range(vcores)}
         assert g2_lines.isdisjoint(db_lines), (experts, len(g2_lines & db_lines))
     # Verify a.pipeline zeroing matches backward.cpp has_replay_flags.
-    assert "const bool hasReplayFlags = shared || (SaveMode() == kSaveNone && a.replaySourceX);" in source
+    assert "const bool hasReplayFlags = shared || replayByExpert || (SaveMode() == kSaveNone && a.replaySourceX);" in source

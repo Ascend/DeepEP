@@ -386,6 +386,7 @@ struct GradientTiles {
             const uint32_t id = table.ids.Get(i);
             if (ReadGmByPassDCache(Flags(id / slots, id % slots, matrix) + index) != epoch) return false;
         }
+        DataSyncBarrier<MemDsbT::ALL>();
         return true;
     }
 

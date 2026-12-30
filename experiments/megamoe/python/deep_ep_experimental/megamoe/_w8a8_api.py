@@ -52,7 +52,10 @@ def _flexbal_direct_home(owner):
     # Direct home weights cover both saved Gate/Up and compact FlexBal recompute
     # (which retains only the guest W1 slots per call plus direct home W1).
     return (
-        (owner.fuse_shared_and_redispatch or (owner.num_shared_experts == 0 and not owner.save_dispatched_x))
+        (
+            owner.fuse_shared_and_redispatch
+            or (getattr(owner, "num_shared_experts", 1) == 0 and not getattr(owner, "save_dispatched_x", True))
+        )
         and owner.gmm1_save_type in ("bf16", "mxfp8", "none")
         and not owner.flexbal_owner_push
         and not owner.dispatch_bf16

@@ -672,7 +672,7 @@ class W8A8Function(torch.autograd.Function):
             )
             shared_fast_ok = (
                 (ctx.shared_mx and owner.fuse_shared_and_redispatch and ctx.shared_backward is None)
-                if owner.num_shared_experts > 0
+                if getattr(owner, "num_shared_experts", 1) > 0
                 else (sw1 is None and ctx.shared_backward is None)
             )
             flexbal_fast_path = bool(

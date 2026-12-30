@@ -539,7 +539,8 @@ int main()
     const BackwardWorkspaceLayout saved(4, 24576, 7168, 6144, 4, MegaMoeBF16Impl::kSaveBf16, 64);
     assert(saved.dzOffset == 24576ULL * 7168U * sizeof(uint16_t));
     assert(saved.stagedReadyOffset != 0);
-    assert(saved.totalBytes - saved.stagedReadyOffset == (24576 / 128 + 4) * 64);
+    assert(saved.ownerAssistOffset - saved.stagedReadyOffset == (24576 / 128 + 4) * 64);
+    assert(saved.totalBytes > saved.ownerAssistOffset);
     using namespace MegaMoeBF16Impl;
     static_assert(UseBackwardStagedWave(kSaveBf16, 2048) && UseBackwardStagedWave(kSaveMxFp8, 2080));
     static_assert(UseBackwardStagedWave(kSaveBf16, 16384) && UseBackwardStagedWave(kSaveMxFp8, 16384));
@@ -649,7 +650,8 @@ int main()
             assert(layout.dzOffset % 512 == 0 && layout.hpOffset % 512 == 0 && layout.dpOffset % 512 == 0);
             assert(layout.dhpReadyOffset < layout.dzReadyOffset && layout.dzReadyOffset < layout.dxReadyOffset);
             if (layout.stagedReadyOffset) {
-                assert(layout.totalBytes == layout.stagedReadyOffset + ((capacity + 127) / 128 + 4) * 64);
+                assert(layout.ownerAssistOffset == layout.stagedReadyOffset + ((capacity + 127) / 128 + 4) * 64);
+                assert(layout.totalBytes > layout.ownerAssistOffset);
             }
         }
     }

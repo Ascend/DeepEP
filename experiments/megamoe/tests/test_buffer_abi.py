@@ -64,7 +64,7 @@ def test_unbalanced_configuration_collective_keeps_its_abi(backend, monkeypatch)
             "bf16",
             None,
             False,
-            True,
+            False,
             "bf16",
             False,
             "mxfp8",
