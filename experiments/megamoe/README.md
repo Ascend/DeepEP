@@ -5,6 +5,29 @@ Modified by Joyce_An 2026
 
 # MegaMoE
 
+## Main and draft workspace reuse
+
+When route_weight_before_quant=True or variable_token_counts=True, A8W4
+and A4W4 use the optimized MTE workspace contract. The reservation query and
+the constructed plan use the same contract, so the legacy full-intermediate
+workspace is not reserved for an optimized-only invocation.
+
+SymmBuffer with base=target shares a serial quantized workspace between the
+target and draft views. The owner grows the shared tensor before either view
+prepares a plan and invalidates cached plans that point at a replaced tensor.
+Captured or explicitly retained plans block a growth that could invalidate
+their addresses. Inputs, weights, plans, communication windows and LL
+completion state remain per-view. Calls must remain serialized on the owner
+stream.
+
+The host regression for these rules is covered by
+tests/test_base_and_preconverted_ll.py. Run the full CPU suite with
+pytest -q experiments/megamoe/tests --ignore=experiments/megamoe/tests/test_launch.py.
+For an Ascend device, use the existing W4 single-op harness after building
+the MegaMoE extension. Record the selected backend, last_launched_ll,
+workspace bytes, output digest and the relative L2 error against the
+independent BF16 reference.
+
 MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。三条路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。 构建和多机批量测试脚本位于 [scripts/](scripts/)。
 
 | 路径 | `mma_type` | 公开接口 | 共享专家 |
