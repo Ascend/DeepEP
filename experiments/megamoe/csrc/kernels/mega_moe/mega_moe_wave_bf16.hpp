@@ -69,7 +69,7 @@ public:
     {
         params_.replicaDescriptor = descriptor;
     }
-    template <uint32_t SaveMode, bool TransW>
+    template <uint32_t SaveMode>
     __aicore__ inline void ProcessWithSaveMode();
     __aicore__ inline void InitForwardWorkspace(GM_ADDR transientWorkspaceGM);
 
@@ -137,8 +137,10 @@ private:
         return TrainingUdmaQueueForOwner(blockIdx_, rankId_, worldSize_,
                                          params_.tilingData->dispatchRanksPerNode, blockNum_);
     }
-    template <uint32_t SaveMode, bool TransW>
+    template <uint32_t SaveMode>
     __aicore__ inline void ProcessWave(TPipe& firstPipe);
+    template <bool TransW>
+    __aicore__ inline void RunAicWaves(const WaveRange& first);
     __aicore__ inline void FinishForward(int64_t oriOverflowMode);
     __aicore__ inline void PrepareDispatchInputs(TPipe& pipe);
     __aicore__ inline void FirstBuffInit(TPipe* tPipe);
@@ -377,9 +379,26 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ResetWorkSpaceFlagList()
 {
     if constexpr (g_coreType == AIV) {
         const MegaMoeBF16Impl::Wave::ReadyLayout ready(maxOutputSize_, expertPerRank_, scratch_.slotRows != 0);
-        auto* words = reinterpret_cast<__gm__ int32_t*>(waveReadyBase_);
-        for (uint64_t word = aivCoreIdx_; word < ready.outputOffset / sizeof(int32_t); word += blockAivNum_)
-            WriteGmByPassDCache(words + word, 0);
+        const uint64_t totalWords = ready.outputOffset / sizeof(int32_t);
+        constexpr uint32_t kZeroWords = TOPK_WEIGHT_COPY_BUFFER_BYTES / sizeof(int32_t);
+        constexpr uint64_t kWordsPerBlock = 32U / sizeof(int32_t);
+        const uint64_t perCore =
+            MegaMoeBF16Impl::AlignUp((totalWords + blockAivNum_ - 1U) / blockAivNum_, kWordsPerBlock);
+        const uint64_t first = static_cast<uint64_t>(aivCoreIdx_) * perCore;
+        const uint64_t end = first + perCore < totalWords ? first + perCore : totalWords;
+        if (first < end) {
+            LocalTensor<int32_t> zero = TopkWeightCopyBuf_.Get<int32_t>();
+            Duplicate(zero, int32_t{0}, kZeroWords);
+            SyncFunc<AscendC::HardEvent::V_MTE3>();
+            GlobalTensor<int32_t> gm;
+            gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(waveReadyBase_));
+            for (uint64_t at = first; at < end; at += kZeroWords) {
+                const uint32_t chunk = static_cast<uint32_t>(end - at < kZeroWords ? end - at : kZeroWords);
+                DataCopy(gm[at], zero, chunk);
+            }
+            SyncFunc<AscendC::HardEvent::MTE3_S>();
+            DataSyncBarrier<MemDsbT::DDR>();
+        }
     }
 }
 
@@ -711,22 +730,28 @@ template <typename TopkWeightT>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ResetTokenPerExpert()
 {
     MegaMoeTrainTimerFixedScope timerReset(timer_, MegaMoeTrainTimer::AIV_RESET);
-    if (aivCoreIdx_ != blockAivNum_ - 1) {
-        return;
-    }
     const uint64_t countElements =
         static_cast<uint64_t>(worldSize_) *
         Ops::Base::CeilAlign(static_cast<uint32_t>(worldSize_ * expertPerRank_), static_cast<uint32_t>(ALIGN_128));
+    constexpr uint64_t kWordsPerBlock = 32U / sizeof(int32_t);
+    const uint64_t perCore =
+        MegaMoeBF16Impl::AlignUp((countElements + blockAivNum_ - 1U) / blockAivNum_, kWordsPerBlock);
+    const uint64_t first = static_cast<uint64_t>(aivCoreIdx_) * perCore;
+    const uint64_t end = first + perCore < countElements ? first + perCore : countElements;
+    if (first >= end) {
+        return;
+    }
     constexpr uint32_t chunkElements =
         MegaMoeBF16Impl::ForwardDispatchUbLayout::kCountResetChunkBytes / sizeof(int32_t);
-    const uint32_t zeroElements = countElements < chunkElements ? static_cast<uint32_t>(countElements) : chunkElements;
+    const uint64_t mine = end - first;
+    const uint32_t zeroElements = mine < chunkElements ? static_cast<uint32_t>(mine) : chunkElements;
     SyncFunc<AscendC::HardEvent::MTE3_V>();
     LocalTensor<int32_t> tmp{AscendC::TPosition::VECIN, 0, zeroElements};
     Duplicate(tmp, 0, zeroElements);
     SyncFunc<AscendC::HardEvent::V_MTE3>();
-    for (uint64_t offset = 0; offset < countElements; offset += chunkElements) {
+    for (uint64_t offset = first; offset < end; offset += chunkElements) {
         const uint32_t elements =
-            countElements - offset < chunkElements ? static_cast<uint32_t>(countElements - offset) : chunkElements;
+            end - offset < chunkElements ? static_cast<uint32_t>(end - offset) : chunkElements;
         DataCopy(tokenPerExpertWin_[offset], tmp, elements);
     }
     // Unpermute reuses UB address zero after the existing all-core barrier.
@@ -778,37 +803,24 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::Process()
 {
     using namespace MegaMoeBF16Impl;
 #ifdef DEEPEP_MEGAMOE_BF16_DEV
-    ProcessWithSaveMode<kSaveBf16, true>();
+    ProcessWithSaveMode<kSaveBf16>();
 #else
-    const bool transW = params_.tilingData->transW;
     switch (params_.tilingData->savedGateUpMode) {
         case kSaveNone:
-            if (transW) {
-                ProcessWithSaveMode<kSaveNone, true>();
-            } else {
-                ProcessWithSaveMode<kSaveNone, false>();
-            }
+            ProcessWithSaveMode<kSaveNone>();
             break;
         case kSaveBf16:
-            if (transW) {
-                ProcessWithSaveMode<kSaveBf16, true>();
-            } else {
-                ProcessWithSaveMode<kSaveBf16, false>();
-            }
+            ProcessWithSaveMode<kSaveBf16>();
             break;
         default:
-            if (transW) {
-                ProcessWithSaveMode<kSaveMxFp8, true>();
-            } else {
-                ProcessWithSaveMode<kSaveMxFp8, false>();
-            }
+            ProcessWithSaveMode<kSaveMxFp8>();
             break;
     }
 #endif
 }
 
 template <typename TopkWeightT>
-template <uint32_t SaveMode, bool TransW>
+template <uint32_t SaveMode>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWithSaveMode()
 {
     // A fresh collective planner has retired prior users of the shared window.
@@ -926,7 +938,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWithSaveMode()
     } else {
         SyncAll<false>();
     }
-    ProcessWave<SaveMode, TransW>(firstPipe);
+    ProcessWave<SaveMode>(firstPipe);
     FinishForward(oriOverflowMode);
 }
 
@@ -1468,12 +1480,11 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CombineSlice(const WaveS
 }
 
 template <typename TopkWeightT>
-template <uint32_t SaveMode, bool TransW>
+template <uint32_t SaveMode>
 __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& firstPipe)
 {
     int combineDrainIndex = -1;
     using namespace MegaMoeBF16Impl::Wave;
-    using Matmul = MegaMoeBF16ForwardCatlassImpl::WaveMatmul<TransW>;
     using Epilogue =
         MegaMoeBF16Impl::BlockEpilogueSwigluForwardBF16<MegaMoeBF16ForwardCatlassImpl::WaveEpilogueTileShape,
                                                         TopkWeightT, SaveMode == MegaMoeBF16Impl::kSaveMxFp8>;
@@ -1580,7 +1591,11 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                        downWeights.Step(bf16WinRankAddr, params_.bGmAddr, params_.b2GmAddr,
                                         params_.tilingData->replicaWeightOffset) || advanced;
             };
-            if (params_.tilingData->shared.w1 || weightWorkers != 0U) progressWeights();
+            if (params_.tilingData->shared.w1 || weightWorkers != 0U) {
+                progressWeights();
+                // While AIC overlaps shared ForwardDown, frontload one more W1 owner-push burst.
+                if (weightWorkers == 0U && push.PendingW1()) progressWeights();
+            }
             for (uint32_t i = 0; i < 2 && dispatch.valid; ++i) {
                 DispatchWave(dispatch);
                 dispatch = NextWaveRange(dispatch.end);
@@ -1663,6 +1678,14 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID6);
             WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID7);
         } else {
+            // Overlap shared SwiGLU activation at wave entry while AIV1 prefills Wave 0/1
+            // and AIC runs shared ForwardDown, eliminating tail serialization in FinishForward.
+            const auto& shared = params_.tilingData->shared;
+            if (shared.w1) {
+                if (timer_) timer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
+                MegaMoeSharedBF16::ForwardActivation(shared, blockIdx_, timer_);
+                PipeBarrier<PIPE_ALL>();
+            }
             // AIV0 is dedicated to SwiGLU compute (zero HCCS contention);
             // AIV1 handles both W1 and W2 replica stripe copies fine-grained alongside Dispatch/Combine.
             GateUpCompletion::InitConsumer();
@@ -1687,40 +1710,55 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::ProcessWave(TPipe& first
                 SwigluWave<SaveMode>(current, epilogue, startBlock, sequence);
                 current = NextWaveRange(current.end);
             }
-            const auto& shared = params_.tilingData->shared;
-            if (shared.w1) {
-                // Routed epilogues and W2 copies must retire before reusing their UB.
-                PipeBarrier<PIPE_ALL>();
-                if (timer_) timer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
-                MegaMoeSharedBF16::ForwardActivation(shared, blockIdx_, timer_);
-            }
         }
     } else if constexpr (g_coreType == AscendC::AIC) {
-        Matmul matmul;
-        auto current = first;
-        WaveRange pending{};
-        uint32_t gateStart = 0, downStart = 0, sequence = 0;
-        int32_t issued = 0;
-        const bool lag = UseGmm2Lag(m_);
-        while (current.valid) {
-            Gmm1Wave<TransW>(current, matmul, gateStart, sequence);
-            if (lag) {
-                if (pending.valid) Gmm2Wave<TransW>(pending, matmul, downStart, issued);
-                pending = current;
-            } else {
-                Gmm2Wave<TransW>(current, matmul, downStart, issued);
-            }
-            current = NextWaveRange(current.end);
+        const auto& shared = params_.tilingData->shared;
+        if (shared.w1) {
+            if (timer_) timer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
+            MegaMoeSharedBF16::ForwardDown(shared, timer_);
         }
-        if (lag && pending.valid) Gmm2Wave<TransW>(pending, matmul, downStart, issued);
-        GateUpCompletion::Drain();
-        Gmm2AivCompletion::Drain(GetTPipePtr()->FetchEventID(HardEvent::FIX_S));
+#ifdef DEEPEP_MEGAMOE_BF16_DEV
+        RunAicWaves<true>(first);
+#else
+        if (params_.tilingData->transW) {
+            RunAicWaves<true>(first);
+        } else {
+            RunAicWaves<false>(first);
+        }
+#endif
     }
     PipeBarrier<PIPE_ALL>();
     if (timer_ != nullptr) timer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
     if (timer_ != nullptr && combineDrainIndex >= 0) {
         timer_->EndPassiveInterval(MegaMoeTrainTimer::AIV_COMBINE, combineDrainIndex);
     }
+}
+
+template <typename TopkWeightT>
+template <bool TransW>
+__aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::RunAicWaves(const WaveRange& first)
+{
+    using namespace MegaMoeBF16Impl::Wave;
+    using Matmul = MegaMoeBF16ForwardCatlassImpl::WaveMatmul<TransW>;
+    Matmul matmul;
+    auto current = first;
+    WaveRange pending{};
+    uint32_t gateStart = 0, downStart = 0, sequence = 0;
+    int32_t issued = 0;
+    const bool lag = UseGmm2Lag(m_);
+    while (current.valid) {
+        Gmm1Wave<TransW>(current, matmul, gateStart, sequence);
+        if (lag) {
+            if (pending.valid) Gmm2Wave<TransW>(pending, matmul, downStart, issued);
+            pending = current;
+        } else {
+            Gmm2Wave<TransW>(current, matmul, downStart, issued);
+        }
+        current = NextWaveRange(current.end);
+    }
+    if (lag && pending.valid) Gmm2Wave<TransW>(pending, matmul, downStart, issued);
+    GateUpCompletion::Drain();
+    Gmm2AivCompletion::Drain(GetTPipePtr()->FetchEventID(HardEvent::FIX_S));
 }
 // Each AIV1 owns complete destination cache lines, including p fragments from different Waves.
 template <typename TopkWeightT>
@@ -1787,9 +1825,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::FinishForward(int64_t or
         // soon as it leaves this barrier without racing a slower peer.
         CrossRankSyncInWorldSize();
     } else if constexpr (g_coreType == AscendC::AIC) {
-        // Routed Combine can finish independently while shared Down publishes rows to Unpermute.
-        const auto& shared = params_.tilingData->shared;
-        if (shared.w1) MegaMoeSharedBF16::ForwardDown(shared, timer_);
+        // Shared ForwardDown already overlapped with initial Wave 0/1 Dispatch in ProcessWave.
     }
     SetCtrlSpr<kBf16OverflowModeBit, kBf16OverflowModeBit>(oriOverflowMode);
 }

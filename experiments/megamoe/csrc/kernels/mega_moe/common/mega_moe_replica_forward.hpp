@@ -487,11 +487,14 @@ public:
     __aicore__ inline bool Step(GM_ADDR localWindow, GM_ADDR weight1, GM_ADDR weight2)
     {
         if (!Pending()) return false;
-        auto& cursor = w1_.Pending() ? w1_ : w2_;
         if (inFlight_) {
-            retireReplica(cursor);
-            return true;
+            auto& active = w1_.Pending() ? w1_ : w2_;
+            retireReplica(active);
+            // Immediately issue the next stripe so the weight UDMA QP stays
+            // continuously in flight behind the next DispatchWave / CombineSlice.
+            if (!Pending()) return true;
         }
+        auto& cursor = w1_.Pending() ? w1_ : w2_;
         // Home weights are already resident. Do not consume one dispatch
         // opportunity per local slot before posting the first replica stripe.
         cursor.SkipHome(desc_.home);
