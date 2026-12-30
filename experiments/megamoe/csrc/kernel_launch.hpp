@@ -6,6 +6,7 @@
 
 namespace MegaMoeUrma {
 struct Arguments;
+struct Int4Arguments;
 }
 namespace deepep::megamoe {
 enum class Backend : uint8_t { Mte, Urma };
@@ -21,6 +22,8 @@ struct MteLaunchArgs {
     const uint8_t* tiling = nullptr;
     uint64_t ffts = 0;
 };
+void launch_int4(void* stream, const MegaMoeUrma::Int4Arguments& args,
+                 int group_k, int fixpipe, int trace_stages);
 void launch_kernel(Backend backend, uint32_t block_dim, uint32_t ub_bytes, void* stream, const MteLaunchArgs& mte,
                    const MegaMoeUrma::Arguments* urma);
 }  // namespace deepep::megamoe

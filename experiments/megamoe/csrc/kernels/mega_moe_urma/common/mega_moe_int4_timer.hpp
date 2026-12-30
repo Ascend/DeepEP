@@ -18,7 +18,6 @@ constexpr int streamMaxRows = 12 * 15;
 #include <c_api/asc_simd.h>
 
 #define LIQUID_TRACE_PARAM , __gm__ int64_t* trace
-#define LIQUID_TRACE_HOST_PARAM , int64_t* trace
 #define LIQUID_TRACE_ARG , trace
 #define LIQUID_TRACE_SCOPE(stage, lane) liquid256::TraceSpan timer(trace, stage, lane)
 #define LIQUID_TRACE_MARK(index) timer.mark(index)
@@ -143,7 +142,6 @@ struct TraceSpan {
 }  // namespace liquid256
 #else
 #define LIQUID_TRACE_PARAM
-#define LIQUID_TRACE_HOST_PARAM
 #define LIQUID_TRACE_ARG
 #define LIQUID_TRACE_SCOPE(stage, lane)
 #define LIQUID_TRACE_MARK(index)

@@ -3,12 +3,7 @@
 
 #include "jit/mega_moe_jit.hpp"
 
-#include <cerrno>
 #include <cstdlib>
-#include <dlfcn.h>
-#include <spawn.h>
-#include <sys/wait.h>
-#include <system_error>
 #include <array>
 #include <cstring>
 #include <filesystem>
@@ -26,6 +21,7 @@
 #include "kernels/mega_moe_common/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe_common/mega_moe_tiling.hpp"
 #include "kernels/mega_moe_urma/mega_moe_urma_tiling.hpp"
+#include "kernels/mega_moe_urma/mega_moe_int4_tiling.hpp"
 
 #ifndef DEEPEP_MEGAMOE_PI_ON_CHIP
 #error "DEEPEP_MEGAMOE_PI_ON_CHIP must be forwarded from the SHMEM SDK identity"
@@ -49,55 +45,6 @@ using LaunchOptions = deep_jit::ascend::LaunchOptions;
 deep_jit::LazyInit<deep_jit::Runtime<deep_jit::Ascend>> mte_jit(nullptr);
 deep_jit::LazyInit<deep_jit::Runtime<deep_jit::Ascend>> urma_jit(nullptr);
 bool mega_jit_ready = false;
-
-// 一次前向会在同一条流上启动多种核。沿用 DeepJIT 的源码依赖、编译选项、
-// 内存和磁盘缓存，只把单核目标文件的编译和加载改成带主机入口的共享库。
-struct Int4Backend : deep_jit::Ascend {
-    using Ascend::Ascend;
-
-    struct Kernel {
-        std::shared_ptr<void> library;
-        Int4Forward forward;
-    };
-
-    // 使用独立参数启动编译器，让包含空格的安装路径也能正确传递。
-    void compile(const std::string& source, const fs::path& dir, const deep_jit::Env&,
-                 const deep_jit::Config& config, const CompilerOptions& options) const
-    {
-        deep_jit::write_file_sync(dir / "kernel.asc", source);
-        deep_jit::write_file_sync(dir / "exports.map", "{ global: liquid_forward; local: *; };");
-        auto flags = options.get_bisheng_flags();
-        flags.insert(flags.begin(), toolkit.bisheng.string());
-        for (const auto& path : config.include_dirs) flags.push_back("-I" + path.string());
-        flags.insert(flags.end(), {"-Wl,--version-script=" + (dir / "exports.map").string(),
-                                   (dir / "kernel.asc").string(), "-o", (dir / "kernel.so").string()});
-        std::vector<char*> argv;
-        for (auto& arg : flags) argv.push_back(arg.data());
-        argv.push_back(nullptr);
-        pid_t pid;
-        const int error = posix_spawn(&pid, argv[0], nullptr, nullptr, argv.data(), environ);
-        if (error) throw std::system_error(error, std::generic_category(), "Cannot launch bisheng");
-        int status = 0;
-        while (waitpid(pid, &status, 0) < 0) {
-            if (errno != EINTR) throw std::system_error(errno, std::generic_category(), "Cannot wait for bisheng");
-        }
-        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-            throw std::runtime_error("MegaMoE INT4 compilation failed");
-    }
-
-    // 缓存持有动态库，图回放期间入口和已注册的设备核始终有效。
-    static std::shared_ptr<Kernel> load(const fs::path& dir, const deep_jit::Env&)
-    {
-        auto kernel = std::make_shared<Kernel>();
-        void* handle = dlopen((dir / "kernel.so").c_str(), RTLD_NOW | RTLD_LOCAL);
-        if (!handle) throw std::runtime_error(dlerror());
-        kernel->library.reset(handle, dlclose);
-        kernel->forward = reinterpret_cast<Int4Forward>(dlsym(handle, "liquid_forward"));
-        if (!kernel->forward) throw std::runtime_error("Missing MegaMoE liquid_forward");
-        return kernel;
-    }
-};
-deep_jit::LazyInit<deep_jit::Runtime<Int4Backend>> int4_jit(nullptr);
 
 void AppendInclude(const fs::path& path, std::vector<fs::path>& directories)
 {
@@ -333,6 +280,25 @@ std::string UrmaSource(bool shared, const std::string& spec)
     return source;
 }
 
+// 和原生 URMA 一样，每份设备源码只导出一个入口。阶段类型和分组参数在编译期展开。
+std::string Int4Source(const Int4Stage& stage, int group_k, int fixpipe, int trace_stages)
+{
+    std::string source = "#define DEEPEP_LIQUID_GROUP_K " + std::to_string(group_k) + "\n";
+    source += "#define DEEPEP_EP16_FIXPIPE_MODE " + std::to_string(fixpipe) + "\n";
+    if (trace_stages) source += "#define DEEPEP_LIQUID_TRACE 1\n";
+    if (trace_stages == 24) source += "#define DEEPEP_LIQUID_TRACE_DETAIL 1\n";
+    source += "#include <kernels/mega_moe_urma/mega_moe_int4_entry.hpp>\n"
+              "extern \"C\" ";
+    if (stage.ordered) source += "__schedmode__(1) ";
+    source += stage.blocks == MegaMoeUrma::kAic ? "__global__ __mix__(1, 2) void " : "__global__ __vector__ void ";
+    source += std::string(stage.name) + "(MegaMoeUrma::Int4Arguments args)\n{\n"
+              "    MegaMoeUrma::Int4Arguments local = args;\n"
+              "    util_set_ffts_config(local.ffts);\n"
+              "    MegaMoeInt4Entry::Run<MegaMoeInt4Entry::Stage::" + stage.name + ", " +
+              std::to_string(stage.variant) + ">(local);\n}\n";
+    return source;
+}
+
 }  // namespace
 
 void init_mega_moe_jit(const std::string& package_root, const std::string& ascend_home)
@@ -350,27 +316,7 @@ void init_mega_moe_jit(const std::string& package_root, const std::string& ascen
         [mte_config] { return std::make_shared<deep_jit::Runtime<deep_jit::Ascend>>(mte_config); });
     urma_jit = deep_jit::LazyInit<deep_jit::Runtime<deep_jit::Ascend>>(
         [urma_config] { return std::make_shared<deep_jit::Runtime<deep_jit::Ascend>>(urma_config); });
-    int4_jit = deep_jit::LazyInit<deep_jit::Runtime<Int4Backend>>(
-        [urma_config] { return std::make_shared<deep_jit::Runtime<Int4Backend>>(urma_config); });
     mega_jit_ready = true;
-}
-
-// 每个分组大小、Fixpipe 模式和打点精度只编译一次。批量变化直接复用同一入口。
-Int4Forward compile_int4_jit(int group_k, int fixpipe, int trace_stages)
-{
-    EnsureMegaJit();
-    deep_jit::ascend::CompilerOptions options;
-    options.bisheng_flags = std::vector<std::string>{
-        "-std=c++17", "-ffp-contract=off", "-fPIC", "-shared", "-DDEEPEP_MEGAMOE_URMA=1",
-        "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=" + std::to_string(DEEPEP_MEGAMOE_PI_ON_CHIP),
-        "-DDEEPEP_LIQUID_GROUP_K=" + std::to_string(group_k),
-        "-DDEEPEP_EP16_FIXPIPE_MODE=" + std::to_string(fixpipe)};
-    if (trace_stages) options.extra_bisheng_flags.emplace_back("-DDEEPEP_LIQUID_TRACE=1");
-    if (trace_stages == 24) options.extra_bisheng_flags.emplace_back("-DDEEPEP_LIQUID_TRACE_DETAIL=1");
-    auto kernel = int4_jit->compile("mega_moe_urma_int4",
-        "#include <kernels/mega_moe_urma/int8_int4/mega_moe_int4_entry.hpp>\n", options);
-    if (!kernel) throw std::runtime_error("INT4 forward requires JIT execution");
-    return kernel->forward;
 }
 
 void launch_mega_moe_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, const MteLaunchArgs& args)
@@ -505,6 +451,31 @@ void launch_mega_moe_urma_jit(uint32_t block_dim, uint32_t ub_bytes, void* strea
     const std::string variant = shared ? "mega_moe_urma_shared" : "mega_moe_urma_routed";
     auto kernel = CompiledKernel(variant, UrmaSource(shared, UrmaSpec(args->config)), true);
     urma_jit->launch(kernel, MegaLaunchOptions(block_dim, ub_bytes, stream), *args);
+}
+
+// 先备齐本次前向的所有设备核，再依次提交，避免在通信已经开始后编译下一阶段。
+void launch_mega_moe_int4_jit(void* stream, const MegaMoeUrma::Int4Arguments& args,
+                             const std::vector<Int4Stage>& stages, int group_k, int fixpipe, int trace_stages)
+{
+    EnsureMegaJit();
+    deep_jit::ascend::CompilerOptions options;
+    // 保留整数内核的浮点舍入和流水同步方式，编译、加载、缓存与启动均走原生 URMA。
+    options.bisheng_flags = std::vector<std::string>{
+        "--cce-aicore-only", "--cce-auto-infer-kernel-type=false", "-std=c++17", "-ffp-contract=off",
+        "-DDEEPEP_MEGAMOE_URMA=1", "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=" + std::to_string(DEEPEP_MEGAMOE_PI_ON_CHIP)};
+    std::vector<std::shared_ptr<Kernel>> kernels;
+    kernels.reserve(stages.size());
+    for (const auto& stage : stages) {
+        kernels.push_back(urma_jit->compile(stage.name, Int4Source(stage, group_k, fixpipe, trace_stages), options));
+    }
+    // 整数内核编译时已分配片上缓冲区。再次申请动态 UB 会使两者之和超过单核上限。
+    LaunchOptions launch;
+    launch.stream = static_cast<aclrtStream>(stream);
+    launch.num_ubuf_bytes = 0;
+    for (size_t i = 0; i < stages.size(); ++i) {
+        launch.num_blocks = stages[i].blocks;
+        urma_jit->launch(kernels[i], launch, args);
+    }
 }
 
 }  // namespace deepep::megamoe

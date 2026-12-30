@@ -4,8 +4,7 @@
 #include "forward.hpp"
 #include "csrc_ep32/forward.hpp"
 #include "kernel_launch.hpp"
-#include "jit/mega_moe_jit.hpp"
-#include "kernels/mega_moe_urma/int8_int4/mega_moe_int4_tiling.hpp"
+#include "kernels/mega_moe_urma/mega_moe_int4_tiling.hpp"
 #include "urma_dual_path.hpp"
 
 #include <algorithm>
@@ -591,7 +590,7 @@ struct Int4Plan {
     bool grouped;
     int fixpipe;
     int rank;
-    Int4Forward kernels[2][3]{};  // 普通或 Fixpipe，分别对应无打点、标准打点和详细打点。
+    bool split_reads;
 
     // 收发、激活和点积同时在流水中使用，各自保留独立的对齐地址。
     Int4Plan(const torch::Tensor& example, int64_t capacity, int64_t local, int64_t intermediate, Int4Config config)
@@ -627,9 +626,9 @@ struct Int4Plan {
         reserve(ws.activation, rows * intermediate);
         reserve(ws.activationScale, rows);
         reserve(ws.dot, rows * hidden);
-        // 先完成普通推理所需的编译，再让所有卡一起进入前向。
-        kernels[0][0] = compile_int4_jit(group_k, 0, 0);
-        if (fixpipe && capacity * 8 >= 15 * 32) kernels[1][0] = compile_int4_jit(group_k, fixpipe, 0);
+        // 建链完成后只查询一次实际队列数。支持三条队列时，让相邻两组 GET 分开排队。
+        uint32_t queues = 0;
+        split_reads = grouped && aclshmemx_get_qp_num(ACLSHMEM_DATA_OP_UDMA, &queues) == 0 && queues >= 3;
     }
 
     // 输入行数足以容纳 15 个对端的路由头时，直接在计算阶段分组读取输入。
@@ -656,9 +655,8 @@ struct Int4Plan {
         const int i = args.local == 24 ? 1280 : 1536;
         bind(std::get<0>(weights), 2 * i, h, args.params1, args.smooth1, args.channels1);
         bind(std::get<1>(weights), h, i, args.params2, args.smooth2, args.channels2);
-        auto& forward = kernels[mode != 0][stages / 12];
-        if (!forward) forward = compile_int4_jit(group_k, mode, stages);
-        forward(c10_npu::getCurrentNPUStream().stream(), args);
+        args.splitReads = args.merged && split_reads;
+        launch_int4(c10_npu::getCurrentNPUStream().stream(), args, group_k, mode, stages);
     }
 };
 
@@ -845,6 +843,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         args.bs = bs;
         args.capacity = max_tokens_;
         args.local = experts_;
+        args.ffts = ffts_;
         int4_->launch(args, *int4_weights, timer ? timer->size(0) : 0);
         return {*out, cumulative.value_or(torch::Tensor{})};
     }

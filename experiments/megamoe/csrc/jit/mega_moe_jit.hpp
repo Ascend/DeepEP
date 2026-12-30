@@ -10,6 +10,7 @@
 #include "csrc_ep32/direct96.hpp"
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace MegaMoeUrma {
 struct Arguments;
@@ -35,9 +36,15 @@ struct Ep32Geometry {
 std::string launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, const MteLaunchArgs& args,
                      bool small_batch, bool int64_ids, bool tiled, bool cumulative,
                      const Ep32Geometry& geometry);
-// 每个整数前向由多个内核共同完成，使用同一份编译结果和一条流。
-using Int4Forward = void (*)(void*, const MegaMoeUrma::Int4Arguments&);
-Int4Forward compile_int4_jit(int group_k, int fixpipe, int trace_stages);
+// 一次前向包含多个独立的设备任务。variant 表示该阶段需要在编译时确定的参数。
+struct Int4Stage {
+    const char* name;
+    uint32_t blocks;
+    int variant = 0;
+    bool ordered = false;
+};
+void launch_mega_moe_int4_jit(void* stream, const MegaMoeUrma::Int4Arguments& args,
+                             const std::vector<Int4Stage>& stages, int group_k, int fixpipe, int trace_stages);
 void launch_mega_moe_urma_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream,
                               const MegaMoeUrma::Arguments* args);
 
