@@ -7,8 +7,8 @@ import os
 from contextlib import contextmanager, nullcontext
 from typing import Any, List, Optional, Tuple, Union
 
-from deep_ep.errors import NotifyWaitAborted
-from deep_ep.utils.api_statistics import initialize_api_statistics, record_native
+from ascend_deepep.errors import NotifyWaitAborted
+from ascend_deepep.utils.api_statistics import initialize_api_statistics, record_native
 
 from ._native import get_native_class, load_native_module
 from ._lifecycle import BufferLifecycle, exclusive, raise_if_notify_aborted, remember_init
@@ -1704,7 +1704,7 @@ def _validate_dispatch_tensors(
     if not isinstance(topk_idx, torch.Tensor) or topk_idx.dim() != 2:
         raise TypeError("topk_idx must be a 2D torch.Tensor")
     if topk_idx.dtype != topk_idx_t:
-        raise TypeError("topk_idx must have dtype deep_ep.topk_idx_t")
+        raise TypeError("topk_idx must have dtype ascend_deepep.topk_idx_t")
     if not topk_idx.is_contiguous():
         raise ValueError("topk_idx must be contiguous")
     if topk_idx.size(0) != x.size(0):

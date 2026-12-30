@@ -92,7 +92,7 @@ def build(root=ROOT, *, rebuild_shmem=False):
     if len(wheels) != 1:
         raise RuntimeError(f"Expected exactly one ascend-deepep wheel in {wheel_dir}, found {len(wheels)}")
     run([sys.executable, "-m", "pip", "install", "--force-reinstall", "--no-deps", str(wheels[0])])
-    probe = "from deep_ep._native import require_native; require_native('build smoke')"
+    probe = "from ascend_deepep._native import require_native; require_native('build smoke')"
     if beta == "ON":
         probe += "; import torch, torch_npu; import deep_ep_experimental.megamoe._C"
     # -I 不从源码目录/PYTHONPATH 导入；这里只加载扩展，不分配 NPU 或启动通信。

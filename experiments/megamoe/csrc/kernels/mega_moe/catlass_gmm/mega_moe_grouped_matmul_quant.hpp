@@ -39,6 +39,13 @@ __aicore__ inline constexpr uint64_t ReusedActivationReadAddress(uint64_t addres
     return (address & mask) | (static_cast<uint64_t>(asc_load_l2_cache_mode::NORMAL_LAST_VICTIM) << shift);
 }
 
+#if DEEPEP_MEGAMOE_WAVE_28
+// Use the same MMAD/prologue type on both sides of the GMM1/GMM2 handoff.
+template <class Base, bool AivWriteback>
+struct OutputTileCopy : Base {
+    template <class TensorC>
+    struct CopyL0CToDst {
+#else
 template <class Base>
 struct SharedGmm2AivTileCopy : Base {
     template <class TensorC>
@@ -47,15 +54,29 @@ struct SharedGmm2AivTileCopy : Base {
             float scale = 1.0F;
         } params;
 
+#endif
         template <class TensorL0C>
         __aicore__ inline void operator()(const TensorC& dst, const TensorL0C& src, uint8_t unitFlag = 0)
         {
+#if DEEPEP_MEGAMOE_WAVE_28
+            if constexpr (AivWriteback || TensorC::position == AscendC::TPosition::VECCALC) {
+                Catlass::Gemm::Tile::CopyL0CToUBTla<Catlass::Arch::Ascend950, TensorL0C, TensorC,
+                                                    Catlass::Gemm::Tile::CopyL0CToUBMode::NO_SPLIT,
+                                                    Catlass::Gemm::Tile::ScaleGranularity::NO_QUANT, false>
+                    copy;
+                copy(dst, src, true, unitFlag);
+            } else {
+                typename Base::template CopyL0CToDst<TensorC> copy;
+                copy(dst, src, unitFlag);
+            }
+#else
             // Shared weights are native FP8, so FIX only converts the accumulator to BF16.
             Catlass::Gemm::Tile::CopyL0CToUBTla<Catlass::Arch::Ascend950, TensorL0C, TensorC,
                                                 Catlass::Gemm::Tile::CopyL0CToUBMode::NO_SPLIT,
                                                 Catlass::Gemm::Tile::ScaleGranularity::NO_QUANT, false>
                 copy;
             copy(dst, src, true, unitFlag);
+#endif
         }
     };
 };
@@ -74,7 +95,11 @@ class A8W4MatmulPipeline {
     using SA = typename C::ElementMxScaleAType;
     using SB = typename C::ElementMxScaleBType;
     using Arch = Catlass::Arch::Ascend950;
+#if DEEPEP_MEGAMOE_WAVE_28
+    using Buffers = WeightBufferPlan<PACKED_WEIGHT>;
+#else
     using Buffers = A8W4BufferPlan;
+#endif
     using LayoutA = CatlassGroupedMatmulLayouts::LayoutA;
     using LayoutB = CatlassGroupedMatmulLayouts::LayoutB<PACKED_WEIGHT, true>;
     using LayoutC = CatlassGroupedMatmulLayouts::LayoutC;
@@ -85,11 +110,21 @@ class A8W4MatmulPipeline {
     using L0 = tla::Shape<tla::Int<256>, tla::Int<256>, tla::Int<128>>;
     using ScaleALayout = decltype(tla::MakeMxScaleLayout<SA, LayoutScaleA, false>(uint32_t{}, uint32_t{}));
     using ScaleBLayout = decltype(tla::MakeMxScaleLayout<SB, LayoutScaleB, true>(uint32_t{}, uint32_t{}));
+#if DEEPEP_MEGAMOE_WAVE_28
+    static constexpr auto outputScale = Buffers::Compact ? Catlass::Gemm::Tile::ScaleGranularity::NO_QUANT
+                                                         : Catlass::Gemm::Tile::ScaleGranularity::PER_TENSOR;
+    using GmTileCopy = Catlass::Gemm::Tile::PackedMxA8W4TileCopyTla<Arch, A, LayoutA, W, LayoutB, A, LayoutDequantizedB,
+                                                                    SA, ScaleALayout, SB, ScaleBLayout, Out, LayoutC,
+                                                                    void, false, outputScale>;
+    using TileCopy = std::conditional_t<AivWriteback || (Buffers::Compact && PACKED_WEIGHT),
+                                        OutputTileCopy<GmTileCopy, AivWriteback>, GmTileCopy>;
+#else
     using GmTileCopy =
         Catlass::Gemm::Tile::PackedMxA8W4TileCopyTla<Arch, A, LayoutA, W, LayoutB, A, LayoutDequantizedB, SA,
                                                      ScaleALayout, SB, ScaleBLayout, Out, LayoutC, void, false,
                                                      Catlass::Gemm::Tile::ScaleGranularity::PER_TENSOR>;
     using TileCopy = std::conditional_t<AivWriteback, SharedGmm2AivTileCopy<GmTileCopy>, GmTileCopy>;
+#endif
     using Policy = Catlass::Gemm::MmadA8W4Mx<Arch, true, false, 8, 1, Buffers::AStages, Buffers::BStages, 2, 2>;
     using Mmad =
         Catlass::Gemm::Block::MegaMoeOptimizedBlockMmadA8W4<Policy, L1, L0, A, A, Out, void, TileCopy, PACKED_WEIGHT>;
@@ -103,7 +138,11 @@ class A8W4MatmulPipeline {
         __aicore__ inline void Begin()
         {
             this->Activate();
+#if DEEPEP_MEGAMOE_WAVE_28
+            for (uint16_t i = 0; i < Buffers::BCredits; ++i) {
+#else
             for (uint16_t i = 0; i < Buffers::BStages; ++i) {
+#endif
                 AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(Buffers::BEmpty + i);
             }
         }
@@ -138,7 +177,11 @@ class A8W4MatmulPipeline {
         __aicore__ inline void End(bool /*outputDrained*/, OptimizedAscendTimerDevice* /*timer*/)
         {
             // Consume the final free-buffer tokens before another slice reuses the flags/L1.
+#if DEEPEP_MEGAMOE_WAVE_28
+            for (uint16_t i = 0; i < Buffers::BCredits; ++i) {
+#else
             for (uint16_t i = 0; i < Buffers::BStages; ++i) {
+#endif
                 AscendC::CrossCoreWaitFlag<4, PIPE_MTE3>(Buffers::BEmpty + i);
             }
             op.Deactivate();
@@ -156,6 +199,18 @@ class A8W4MatmulPipeline {
     GM_ADDR output_ = nullptr;
     bool active_ = false;
     bool blockedWeightScales_ = false;
+#if DEEPEP_MEGAMOE_WAVE_28
+    bool activationInUb_ = false;
+    uint32_t previousPanel_ = ~0U;
+
+    // Clear the hit on every expert, slice, or GMM1/GMM2 handoff.
+    __aicore__ inline bool UpdatePanel(bool hold = false, uint32_t weightN = 0U)
+    {
+        const bool hit = hold && previousPanel_ == weightN;
+        previousPanel_ = hold ? weightN : ~0U;
+        return hit;
+    }
+#endif
     uint32_t expertTokenCount_ = 0U;
     OptimizedAscendTimerDevice* timer_ = nullptr;
 
@@ -193,6 +248,9 @@ public:
         } else {
             block_.op.MovePipelineTo(next.block_.op);
         }
+#if DEEPEP_MEGAMOE_WAVE_28
+        next.UpdatePanel();
+#endif
         next.active_ = true;
         active_ = false;
     }
@@ -212,6 +270,12 @@ public:
 
     // Construct fixed buffer views once, without touching shared hardware events.
     __aicore__ inline A8W4MatmulPipeline() : block_(resource_) {}
+#if DEEPEP_MEGAMOE_WAVE_28
+    __aicore__ inline void SetActivationInUb(bool enable)
+    {
+        activationInUb_ = enable;
+    }
+#endif
     __aicore__ inline A8W4MatmulPipeline(const Config& config, const GMMAddrInfo& addr, GM_ADDR output)
         : A8W4MatmulPipeline()
     {
@@ -237,6 +301,9 @@ public:
                           std::is_same_v<SA, typename Next::ElementMxScaleAType> &&
                           std::is_same_v<SB, typename Next::ElementMxScaleBType>,
                       "Cannot change GMM element types");
+#if DEEPEP_MEGAMOE_WAVE_28
+        UpdatePanel();
+#endif
         config_.m = config.m;
         expertTokenCount_ = addr.expertTokenCount;
         timer_ = addr.timer;
@@ -267,6 +334,9 @@ public:
             if constexpr (g_coreType == AscendC::AIC) {
                 if (timer_ != nullptr) index = timer_->BeginBoundary(event);
             }
+#if DEEPEP_MEGAMOE_WAVE_28
+            UpdatePanel();
+#endif
             block_.Begin();
             if constexpr (g_coreType == AscendC::AIC) {
                 if (timer_ != nullptr) timer_->EndBoundary(event, index);
@@ -299,8 +369,14 @@ protected:
     __aicore__ inline bool NativeSharedB() const
     {
         // NZ loads need complete MX groups and a representable DMA stride.
+#if DEEPEP_MEGAMOE_WAVE_28
+        return (!IsGmm2 || (Buffers::Compact && config_.m > W4A8_WAVE_MAX_TOKENS)) && C::IS_SHARED &&
+               std::is_same_v<W, __fp8e4m3> && !AivWriteback && config_.k % 64U == 0 && config_.n % 256U == 0 &&
+               config_.n <= 0xffffU;
+#else
         return !IsGmm2 && C::IS_SHARED && std::is_same_v<W, __fp8e4m3> && !AivWriteback && config_.k % 64U == 0 &&
                config_.n % 256U == 0 && config_.n <= 0xffffU;
+#endif
     }
     template <class InputReady = Catlass::EmptyClass>
     __aicore__ inline void ComputeProjection(uint32_t m, uint32_t weightN, uint32_t rows, uint32_t cols,
@@ -318,6 +394,21 @@ protected:
         auto tileA = tla::GetTile(a, tla::MakeCoord(m, 0), tla::MakeShape(rows, config_.k));
         auto tileSA = tla::GetTile(sa, tla::MakeCoord(m, 0), tla::MakeShape(rows, config_.scaleK));
         auto compute = [&](auto& tileSB) __aicore__ {
+#if DEEPEP_MEGAMOE_WAVE_28
+            if constexpr (AivWriteback || (Buffers::Compact && PACKED_WEIGHT && !IsGmm2)) {
+                if (AivWriteback || activationInUb_) {
+                    AscendC::LocalTensor<Out> ub(AscendC::TPosition::VECCALC, 0U, rows * L1_TILE_N);
+                    auto ubC = tla::MakeTensor(ub, tla::MakeLayout<Out, LayoutC>(rows, L1_TILE_N),
+                                               Catlass::Arch::PositionUB{});
+                    auto tileC = tla::GetTile(ubC, tla::MakeCoord(0, 0), tla::MakeShape(rows, cols));
+                    block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB, config_.m < 256U,
+                           Catlass::EmptyClass{}, inputReady, NativeSharedB() ? addr_.bGlobal : nullptr, config_.n,
+                           weightN);
+                    return;
+                }
+            }
+            if constexpr (!AivWriteback) {
+#else
             if constexpr (AivWriteback) {
                 AscendC::LocalTensor<Out> ub(AscendC::TPosition::VECCALC, 0U, rows * L1_TILE_N);
                 auto ubC =
@@ -327,6 +418,7 @@ protected:
                        Catlass::EmptyClass{}, inputReady, NativeSharedB() ? addr_.bGlobal : nullptr, config_.n,
                        weightN);
             } else {
+#endif
                 auto tileC = tla::GetTile(c, tla::MakeCoord(m, outputN), tla::MakeShape(rows, cols));
                 block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB, config_.m < 256U,
                        Catlass::EmptyClass{}, inputReady, NativeSharedB() ? addr_.bGlobal : nullptr, config_.n,
@@ -357,7 +449,12 @@ protected:
         }
         auto b = tla::MakeTensor(weight, block_.params.layoutPrologueB, Catlass::Arch::PositionGM{});
         auto tileB = tla::GetTile(b, tla::MakeCoord(0, weightN), tla::MakeShape(config_.k, cols));
+#if DEEPEP_MEGAMOE_WAVE_28
+        const bool hit = UpdatePanel(PACKED_WEIGHT && Buffers::CanHoldB(rows, cols, config_.k), weightN);
+        block_.op(tileB, Catlass::GemmCoord{rows, cols, config_.k}, block_.params, config_.m < 256U, weightN, hit);
+#else
         block_.op(tileB, Catlass::GemmCoord{rows, cols, config_.k}, block_.params, config_.m < 256U, weightN);
+#endif
     }
 };
 
@@ -377,6 +474,9 @@ public:
     __aicore__ inline CatlassGmm1() = default;
     using Pipeline::Begin;
     using Pipeline::End;
+#if DEEPEP_MEGAMOE_WAVE_28
+    using Pipeline::SetActivationInUb;
+#endif
     __aicore__ inline Pipeline& PipelineRef()
     {
         return *this;

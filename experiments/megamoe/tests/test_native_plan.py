@@ -55,6 +55,16 @@ def test_a4_mte_window_has_independent_batch_and_byte_limits(native, pre):
         native.buffer_size(8, 48, 65536, 6, 5120, True, **options)
 
 
+@pytest.mark.parametrize("world", [8, 16])
+def test_w4_ordinary_windows_at_16k(native, world):
+    for fp4 in (False, True):
+        # The low-level query describes one physical window. SymmBuffer retries at half capacity.
+        with pytest.raises(RuntimeError, match="symmetric heap capacity|SHMEM needs"):
+            native.buffer_size(world, 384 // world, 16384, 6, 5120, True, is_a4w4=fp4)
+        size = native.buffer_size(world, 384 // world, 8192, 6, 5120, True, is_a4w4=fp4)
+        assert 0 < size <= 1 << 30
+
+
 def test_buffer_size_falls_back_to_legacy_within_capacity_limit(native):
     assert native.buffer_size(8, 48, 15716, 6, 5120) == 1 << 30
     assert native.buffer_size(8, 48, 15720, 6, 5120) == 1 << 30
@@ -62,3 +72,17 @@ def test_buffer_size_falls_back_to_legacy_within_capacity_limit(native):
         native.buffer_size(8, 48, 15720, 6, 5120, True)
     with pytest.raises(RuntimeError, match="legacy.*SHMEM"):
         native.buffer_size(8, 48, 15724, 6, 5120)
+
+
+@pytest.mark.parametrize("fp4", [False, True])
+def test_banked_wave_sizing(native, fp4):
+    def size(rows, dual):
+        return native.buffer_size(8, 48, rows, 6, 5120, True, is_a4w4=fp4, double_combine=dual)
+
+    assert size(4096, True) - size(4096, False) == 240 << 20
+    assert 0 < size(4369, True) < size(8192, True) <= 1 << 30
+    # Both banks alone fit. Routes and Dispatch make this shape too large.
+    with pytest.raises(RuntimeError, match="symmetric heap capacity|SHMEM needs"):
+        size(8738, True)
+    with pytest.raises(RuntimeError, match="banked Wave"):
+        size(8739, True)

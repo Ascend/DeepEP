@@ -10,7 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from deep_ep import _jit as jit
+from ascend_deepep import _jit as jit
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -127,7 +127,7 @@ def test_prepare_propagates_native_capacity_or_compile_failure(monkeypatch, mess
 
 @pytest.mark.parametrize("machine_type", ["mesh_clos", "global_clos", "mesh_pcie"])
 def test_validator_qualifies_only_the_selected_jit_backend(monkeypatch, machine_type):
-    from deep_ep import _machine
+    from ascend_deepep import _machine
     from scripts.jit.validate_dispatch import select_jit_backend
 
     group, observed = object(), []

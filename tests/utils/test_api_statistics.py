@@ -13,8 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from deep_ep.utils import api_statistics as api_statistics_module
-from deep_ep.utils.api_statistics import ApiStatistics
+from ascend_deepep.utils import api_statistics as api_statistics_module
+from ascend_deepep.utils.api_statistics import ApiStatistics
 
 
 @pytest.fixture
@@ -149,7 +149,7 @@ def test_record_native_preserves_return_value_when_statistics_fails(tmp_path):
 import sys
 import types
 sys.modules['fcntl'] = types.SimpleNamespace(LOCK_EX=1, LOCK_UN=2, flock=lambda *args: None)
-from deep_ep.utils import api_statistics as module
+from ascend_deepep.utils import api_statistics as module
 module.ApiStatistics.record = lambda *args: 1 / 0
 module.initialize_api_statistics()
 assert module.record_native('intranode_combine', lambda value: value + 1, 41) == 42
@@ -165,7 +165,7 @@ def test_record_native_preserves_business_exception(tmp_path):
 import sys
 import types
 sys.modules['fcntl'] = types.SimpleNamespace(LOCK_EX=1, LOCK_UN=2, flock=lambda *args: None)
-from deep_ep.utils import api_statistics as module
+from ascend_deepep.utils import api_statistics as module
 module.initialize_api_statistics()
 
 def fail():
@@ -413,7 +413,7 @@ import warnings
 
 warnings.simplefilter('error', RuntimeWarning)
 sys.modules['fcntl'] = types.SimpleNamespace(LOCK_EX=1, LOCK_UN=2, LOCK_NB=4, flock=lambda *args: None)
-from deep_ep.utils.api_statistics import ApiStatistics
+from ascend_deepep.utils.api_statistics import ApiStatistics
 
 statistics = ApiStatistics()
 statistics.record('intranode_dispatch', 7)
@@ -452,7 +452,7 @@ multiprocessing.get_context = forbidden_get_context
 sys.modules["fcntl"] = types.SimpleNamespace(
     LOCK_EX=1, LOCK_UN=2, flock=lambda *args: None
 )
-from deep_ep.utils import api_statistics as module
+from ascend_deepep.utils import api_statistics as module
 
 if hasattr(module, "os_name"):
     module.os_name = "posix"

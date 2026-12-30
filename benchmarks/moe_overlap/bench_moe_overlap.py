@@ -28,9 +28,9 @@ try:
     import torch_npu
     import torch
     import torch.distributed as dist
-    import deep_ep
+    import ascend_deepep
 except ModuleNotFoundError as exc:
-    if exc.name not in {"torch", "torch_npu", "deep_ep"}:
+    if exc.name not in {"torch", "torch_npu", "ascend_deepep"}:
         raise
     RUNTIME_ERROR = exc
 else:
@@ -143,7 +143,7 @@ def run_benchmark(config, out, *, case="layer"):
         with compute_stream_limit(config.compute_vector_cores) as limits:
             if limits is not None:
                 report["compute_stream_limit"] = limits
-            adapter = DeepEPAdapter(config, dist.group.WORLD, deep_ep)
+            adapter = DeepEPAdapter(config, dist.group.WORLD, ascend_deepep)
             try:
                 with torch.no_grad():
                     run_measurements(config, adapter, report, dest)
@@ -294,7 +294,7 @@ def collect_environment(local_rank):
         torch=torch.__version__,
         torch_npu=getattr(torch_npu, "__version__", "unknown"),
         device=torch.npu.get_device_name(local_rank),
-        deepep_path=str(Path(deep_ep.__file__).resolve().parent),
+        deepep_path=str(Path(ascend_deepep.__file__).resolve().parent),
     )
 
 

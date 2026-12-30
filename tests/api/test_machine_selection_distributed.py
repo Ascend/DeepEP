@@ -9,7 +9,7 @@ import pytest
 
 
 def _check_cross_host_global_clos(rank, group):
-    from deep_ep import _machine
+    from ascend_deepep import _machine
 
     valid_path = f"/test/rank-{rank}.json"
     invalid_path = "/test/invalid.json"
@@ -51,7 +51,7 @@ def _check_cross_host_global_clos(rank, group):
 
 def _selection_worker(rank, store, result_dir):
     import torch.distributed as dist
-    from deep_ep import _machine
+    from ascend_deepep import _machine
 
     dist.init_process_group("gloo", init_method=store, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     results = []
@@ -96,11 +96,11 @@ def _selection_worker(rank, store, result_dir):
                 dist.destroy_process_group(solo)
         results.append("placement_scoped_to_ep_group")
         results.append("cross_host_global_clos_selected")
-        import deep_ep
-        from deep_ep import buffer as legacy
-        from deep_ep.buffers import elastic
-        from deep_ep.backends.direct import api as _clos_adapter
-        from deep_ep.backends import mesh_pcie as _card_adapter
+        import ascend_deepep
+        from ascend_deepep import buffer as legacy
+        from ascend_deepep.buffers import elastic
+        from ascend_deepep.backends.direct import api as _clos_adapter
+        from ascend_deepep.backends import mesh_pcie as _card_adapter
 
         # Rank-local legacy arguments must not change the chosen engine or the
         # order of topology collectives. Constructors are CPU-only doubles.
@@ -116,7 +116,7 @@ def _selection_worker(rank, store, result_dir):
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(_clos_adapter, "buffer_class", lambda _: Engine)
             patch.setattr(_card_adapter, "buffer_class", lambda _: Engine)
-            for api in (deep_ep.Buffer, deep_ep.ElasticBuffer):
+            for api in (ascend_deepep.Buffer, ascend_deepep.ElasticBuffer):
                 patch.setattr(api.__bases__[0], "__init__", pod_initialize)
                 for kind in ("auto", "mesh_clos", "global_clos", "mesh_pcie"):
                     for old_value in (None, "auto", "mte", "udma", "invalid"):
@@ -133,7 +133,7 @@ def _selection_worker(rank, store, result_dir):
                     api(group, machine_type="mesh_pcie", udma_schedule="token" if rank == 0 else "peer")
             patch.setattr(_machine, "host_identity", lambda: f"host-{rank}")
             with pytest.raises(ValueError, match="cross-host EP.*mesh_pcie"):
-                deep_ep.ElasticBuffer(group, machine_type="mesh_pcie")
+                ascend_deepep.ElasticBuffer(group, machine_type="mesh_pcie")
         assert _machine.select("mesh_clos", group)["machine_type"] == "mesh_clos"
         results.append("legacy_transport_ignored_collectively")
         from types import SimpleNamespace
@@ -199,7 +199,7 @@ def test_two_rank_gloo_selection(tmp_path):
 def test_real_mpi_communicator_selection(monkeypatch):
     pytest.importorskip("torch.distributed")
     mpi = pytest.importorskip("mpi4py.MPI")
-    from deep_ep import _machine
+    from ascend_deepep import _machine
 
     monkeypatch.setattr(_machine, "host_identity", lambda: "same-host")
     for kind in ("mesh_clos", "global_clos", "mesh_pcie"):

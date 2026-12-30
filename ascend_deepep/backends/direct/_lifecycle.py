@@ -4,8 +4,8 @@ from contextlib import suppress
 from functools import wraps
 from threading import RLock
 
-from deep_ep._backend_lock import LOCK as _BOOTSTRAP_LOCK
-from deep_ep.errors import NotifyWaitAborted
+from ascend_deepep._backend_lock import LOCK as _BOOTSTRAP_LOCK
+from ascend_deepep.errors import NotifyWaitAborted
 
 
 def remember_init(method):

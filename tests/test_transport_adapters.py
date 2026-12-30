@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import deep_ep
+import ascend_deepep
 from tests.utils import device
 
 
@@ -54,7 +54,7 @@ def test_generalized_legacy_adapter_uses_domain_names(monkeypatch, rank):
         def destroy(self):
             calls.append("destroy")
 
-    monkeypatch.setattr(deep_ep, "Buffer", Buffer)
+    monkeypatch.setattr(ascend_deepep, "Buffer", Buffer)
     monkeypatch.setattr(device, "tensor", lambda torch, values, shape, dtype, device: SimpleNamespace(dtype=dtype))
     case = SimpleNamespace(
         world_size=2,
@@ -67,7 +67,7 @@ def test_generalized_legacy_adapter_uses_domain_names(monkeypatch, rank):
         weights=(((1.0,),), ((1.0,),)),
     )
     torch = SimpleNamespace(bfloat16="bf16", int64="int64", float32="fp32")
-    monkeypatch.setattr(deep_ep, "topk_idx_t", torch.int64, raising=False)
+    monkeypatch.setattr(ascend_deepep, "topk_idx_t", torch.int64, raising=False)
     session = (torch, "group", SimpleNamespace(rank=rank, local_rank=rank))
     with device.buffer_for(session, case, "legacy") as buffer:
         received = device.launch_dispatch(session, buffer, case, "legacy", False)

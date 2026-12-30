@@ -8,7 +8,7 @@ from .config import Config
 from .dtypes import topk_idx_t
 from .elastic import EPHandle, ElasticBuffer
 from .event import EventHandle, EventOverlap
-from deep_ep.token_layout import PermuteHandle
+from ascend_deepep.token_layout import PermuteHandle
 from .resources import Handle, Slot, SlotState
 
 

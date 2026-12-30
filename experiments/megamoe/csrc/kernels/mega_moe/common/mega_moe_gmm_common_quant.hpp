@@ -21,8 +21,151 @@ using namespace AscendC;
 namespace GmmKernel {
 
 using MegaMoeImpl::GmmKernel::BlockScheduler;
-
+#if DEEPEP_MEGAMOE_WAVE_28
+using MegaMoeImpl::GmmKernel::SharedProjection;
 constexpr uint32_t L1_TILE_K = 256U;
+#endif
+
+#if DEEPEP_MEGAMOE_WAVE_28
+constexpr bool OptimizeSharedProjection = true;
+
+// Prefix sum for a balanced contiguous assignment with one extra tile on the first lanes.
+__aicore__ inline uint32_t FirstPanelTile(uint32_t lane, uint32_t turns, uint32_t extra)
+{
+    return lane * turns + (lane < extra ? lane : extra);
+}
+
+// Keep each core's round-robin iteration count and assign it a contiguous run
+// of M groups for the same weight panel. Coordinates agree on AIC, AIV0 and AIV1.
+template <bool Enabled>
+class WeightLocalScheduler : public BlockScheduler {
+public:
+    CATLASS_DEVICE WeightLocalScheduler(const ProblemShape& shape, const Params& params, uint32_t jobs)
+        : BlockScheduler(shape, params), jobs_(jobs)
+    {
+        if constexpr (Enabled) {
+            tileM_ = AscendC::Std::get<0>(params.tileShape);
+            tileN_ = AscendC::Std::get<1>(params.tileShape);
+            rows_ = (AscendC::Std::get<0>(shape) + tileM_ - 1U) / tileM_;
+        }
+    }
+
+    CATLASS_DEVICE BlockCoord GetBlockCoord(uint32_t index)
+    {
+        if constexpr (Enabled) {
+            const uint32_t count = GetTileNum();
+            if (count > jobs_ && rows_ > 1U) {
+                const uint32_t first = index % jobs_;
+                const uint32_t round = index / jobs_;
+                const uint32_t extra = count % jobs_;
+                const uint32_t linear = FirstPanelTile(first, count / jobs_, extra) + round;
+                return {(linear % rows_) * tileM_, (linear / rows_) * tileN_, 0};
+            }
+        }
+        return BlockScheduler::GetBlockCoord(index);
+    }
+
+private:
+    uint32_t jobs_, tileM_, tileN_, rows_;
+};
+
+// Assign consecutive M tiles of a weight column to the same core.
+// Within a column, order the owners by their issue rounds.
+// This keeps a reusable weight panel while advancing through ready rows first.
+struct Fp4WeightPanel {
+    uint32_t full = 0U, rows = 0U, step = 0U, owner = 0U, turns = 0U, extra = 0U;
+    uint32_t col = 0U, offset = 0U, prior = static_cast<uint32_t>(-1);
+    uint32_t left = 0U, head = 0U, right = 0U, tail = 0U;
+
+    __aicore__ inline void Decode(uint32_t pos, uint32_t& lane, uint32_t& rem) const
+    {
+        const uint32_t base = extra * (turns + 1U);
+        if (pos < base) {
+            lane = pos / (turns + 1U);
+            rem = pos - lane * (turns + 1U);
+        } else {
+            const uint32_t q = (pos - base) / turns;
+            lane = extra + q;
+            rem = pos - base - q * turns;
+        }
+    }
+
+    template <bool Down, class Problem>
+    __aicore__ inline void Init(const Problem& p, uint32_t lane)
+    {
+        using KC = typename Problem::KernelConfig;
+        if constexpr (KC::IS_A4W4 && !KC::IS_SHARED && Problem::IS_WAVE_FLAG_GRAINED) {
+            using Panel = Catlass::Gemm::Block::MegaMoeFp4PanelLayout<Down, Catlass::Arch::Ascend950::L1_SIZE>;
+            if (p.tileM != 256U || !p.k || p.k > Panel::MaxK || p.k % 256U || p.schedulerN != p.n || !p.n ||
+                p.n % 256U || p.scaleK != p.k / 32U)
+                return;
+            rows = p.m / 256U;
+            const uint32_t count = rows * (p.n / 256U);
+            // Reordering pays off only if each core can process at least two full tiles.
+            if (!p.blockNum || count / 2U < p.blockNum) return;
+            full = count;
+            turns = count / p.blockNum;
+            extra = count - p.blockNum * turns;
+            // The low-numbered short owners are first in line for the next
+            // projection. Reverse their assignment, retaining per-core counts.
+            owner = lane < extra ? lane : extra + (p.blockNum - 1U - lane);
+            const uint32_t first = FirstPanelTile(owner, turns, extra);
+            col = first / rows;
+            offset = first - col * rows;
+        }
+    }
+
+    template <class Scheduler>
+    __aicore__ inline auto Next(Scheduler& scheduler, uint32_t index)
+    {
+        using Coord = decltype(scheduler.GetBlockCoord(index));
+        if (!full) return scheduler.GetBlockCoord(index);
+        if (index >= full) {
+            return Coord{static_cast<int64_t>(rows) * 256, static_cast<int64_t>(index - full) * 256, 0};
+        }
+        if (!step || !offset) {
+            Decode(col * rows, left, head);
+            Decode((col + 1U) * rows, right, tail);
+        }
+        // Count positions in [col * rows, (col + 1) * rows) whose
+        // (local round, owner) pair is smaller than ours.
+        const bool reverse = owner >= extra;
+        const uint32_t before = step + static_cast<uint32_t>(left < (reverse ? extra : owner));
+        const uint32_t after = step + static_cast<uint32_t>(reverse && right > owner);
+        const uint32_t earlier =
+            reverse ? ((left < extra ? extra - left : 0U) + (right > owner ? right - owner - 1U : 0U)) : owner - left;
+        const uint32_t row =
+            (right - left) * step + earlier + (tail < after ? tail : after) - (head < before ? head : before);
+        Coord coord{static_cast<int64_t>(row) * 256, static_cast<int64_t>(col) * 256, 0};
+        ++step;
+        if (++offset == rows) {
+            offset = 0U;
+            ++col;
+        }
+        return coord;
+    }
+
+    __aicore__ inline uint32_t Hint(uint32_t index, uint32_t column, uint32_t stride)
+    {
+        if (index >= full) return 0U;
+        using Flags = Catlass::Gemm::Block::MegaMoePanelFlags;
+        const bool first = prior == static_cast<uint32_t>(-1);
+        const uint32_t state =
+            column == prior ? Flags::Reuse : (first ? Flags::Load : (Flags::Load | Flags::SameLayout));
+        prior = column;
+        return state | (full - index <= stride ? Flags::Last : 0U);
+    }
+};
+
+template <bool Local, typename Problem>
+__aicore__ inline auto MakeTileScheduler(const Problem& p, uint32_t n, uint32_t tileN)
+{
+    const BlockScheduler::Params params{Te::MakeCoord(static_cast<int64_t>(p.tileM), static_cast<int64_t>(tileN))};
+    return WeightLocalScheduler<Local>({p.m, n, p.k}, params, p.blockNum);
+}
+#else
+constexpr uint32_t L1_TILE_K = 256U;
+#endif
 
 // 根据数据类型路径选择对应的 BlockMmad 实现。
 template <bool IsA8W4, typename C>
@@ -30,7 +173,11 @@ struct BlockMmadSelector;
 
 template <typename C>
 struct BlockMmadSelector<false, C> {
+#if DEEPEP_MEGAMOE_WAVE_28
+    using type = MegaMoeImpl::GmmKernel::CatlassMxMatmul<C, C::IS_A4W4, C::SHARED_PROJECTION>;
+#else
     using type = MegaMoeImpl::GmmKernel::CatlassMxMatmul<C, C::IS_A4W4>;
+#endif
 };
 
 // A8W4 execution uses CatlassGmm1/Gmm2 directly; only tiling metadata is shared.
@@ -49,8 +196,17 @@ struct BlockMmadSelector<true, C> {
 // 汇总 GMM1/GMM2 在不同量化路径下共用的类型、shape 和 layout 配置。
 template <bool IsA8W4, typename ElementA, typename ElementB, typename ElementC, typename ElementMxScaleA,
           typename ElementMxScaleB, bool IsWeightNZ = false, bool IsShared = false, bool IsGmm1Interleaved = false,
+#if DEEPEP_MEGAMOE_WAVE_28
+          bool IsWaveFlagGrained = false, bool FuseGateUp = false,
+          SharedProjection Projection = SharedProjection::Default>
+#else
           bool IsWaveFlagGrained = false, bool FuseGateUp = false>
+#endif
 struct Config {
+#if DEEPEP_MEGAMOE_WAVE_28
+    static constexpr SharedProjection SHARED_PROJECTION =
+        OptimizeSharedProjection ? Projection : SharedProjection::Default;
+#endif
     static_assert(!FuseGateUp || (IsA8W4 && !IsShared && !IsGmm1Interleaved),
                   "Fused gate/up is restricted to routed local W4A8");
     static constexpr bool IS_SHARED = IsShared;

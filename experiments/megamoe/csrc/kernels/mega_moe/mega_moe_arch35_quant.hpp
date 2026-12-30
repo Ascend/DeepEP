@@ -27,7 +27,9 @@
 #include "stage/mega_moe_gmm1_activation_quant.hpp"
 #include "stage/mega_moe_gmm2_combine_quant.hpp"
 #include "stage/mega_moe_unpermute_quant.hpp"
+#if !DEEPEP_MEGAMOE_WAVE_28
 #include "stage/mega_moe_wave_rms.hpp"
+#endif
 #include "mc2_common/quantize_functions.hpp"
 
 namespace MegaMoeOptimizedImpl {
@@ -72,7 +74,9 @@ public:
 
 private:
     using SendMaskBufferConfig = MegaMoeSendMaskBufferConfig;
+#if !DEEPEP_MEGAMOE_WAVE_28
     using UnpermuteBufferConfig = MegaMoeUnpermuteBufferConfig;
+#endif
 
     __aicore__ inline void InitInputPrepareConfigs();
     __aicore__ inline void InitSyncWorkspaceConfigs(int32_t dispatchFlagSlotsPerExpert,
@@ -85,7 +89,9 @@ protected:
     __aicore__ inline void SendAndQuantBuffInit();
     __aicore__ inline void DispatchBuffInit();
     __aicore__ inline void InitQuantTokenBufferConfig();
+#if !DEEPEP_MEGAMOE_WAVE_28
     __aicore__ inline UnpermuteBufferConfig InitTokenUnpermuteBuffers();
+#endif
     __aicore__ inline void ProcessInputPreparationStage();
     __aicore__ inline void WaitForLocalInput();
     __aicore__ inline void ProcessInputRouteHandshake();
@@ -134,6 +140,17 @@ protected:
     TokenDispatchConfig tokenDispatchConfig_;
     SendMaskConfig sendMaskConfig_;
     QuantProcessConfig quantProcessConfig_;
+#if DEEPEP_MEGAMOE_WAVE_28
+    bool directSharedInput_ = false;
+    __aicore__ inline bool OverlapSharedInput() const
+    {
+        // NativeSharedB uses no AIV weight producer here. AIC may start from external MXFP8
+        // tensors while AIV packs the separate dispatch window and clears the flag region.
+        return directSharedInput_ && sharedExpertNum_ == 1U && inputMode_ == InputPreparationMode::Aiv1RouteOverlap &&
+               k_ % 64U == 0U && commonConfig_.gmm1OutputDim % L1_TILE_N == 0U &&
+               commonConfig_.gmm1OutputDim <= 0xffffU;
+    }
+#endif
     QuantTokenBufferConfig quantTokenBufferConfig_;
     AivJobContext waveCombineJob_{};
     TokenUnpermuteConfig tokenUnpermuteConfig_;
@@ -275,6 +292,12 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::Init(
     params_.expertTokenNumsOutGmAddr = expertTokenNumsOut;
     params_.probsGmAddr = topkWeights;
     params_.workspaceInfo = WorkspaceInfo(workspaceGM, tilingData);
+#if DEEPEP_MEGAMOE_WAVE_28
+    if (tilingData->combineState & MegaMoeOptimizedTilingData::DeferCurrent) {
+        // Preserve this pass's single shared output while the next pass reuses workspace.
+        params_.workspaceInfo.sharedExpertResultPtr = yOut;
+    }
+#endif
     params_.peermemInfo = PeermemInfo(g_winRankAddr_[rankId_], tilingData, A_ELEMS_PER_BYTE);
     params_.tilingData = tilingData;
     epilogueOp_.Init({.yGmAddr = params_.workspaceInfo.activationQuantDataPtr,
@@ -299,6 +322,23 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::Init(
     int32_t activationFlagSlotsPerExpert =
         static_cast<int32_t>(Ops::Base::CeilDiv(maxOutput, static_cast<int64_t>(L1_TILE_M_256))) * INT_CACHELINE;
     InitInputPrepareConfigs();
+#if DEEPEP_MEGAMOE_WAVE_28
+    if constexpr (ENABLE_A8W4) {
+        // The packed dispatch row carries a copy of the original MXFP8 and scales. For a
+        // matching matrix layout the shared expert can read the two source tensors directly.
+        const uint64_t pointers =
+            reinterpret_cast<uint64_t>(params_.aGmAddr) | reinterpret_cast<uint64_t>(params_.inputScaleGmAddr);
+        directSharedInput_ =
+            sharedExpertNum_ > 0U && commonConfig_.tokenNum > W4A8_WAVE_MAX_TOKENS &&
+            params_.inputScaleGmAddr != nullptr && params_.aGmAddr != nullptr && pointers % ALIGN_32 == 0U &&
+            k_ % MXFP_DIVISOR_SIZE == 0U && quantProcessConfig_.payloadBytes == k_ &&
+            quantProcessConfig_.quantScaleNumAlignPerToken == k_ / MXFP_DIVISOR_SIZE * MXFP_MULTI_BASE_SIZE;
+        if (directSharedInput_) {
+            params_.workspaceInfo.sharedExpertInputDataPtr = params_.aGmAddr;
+            params_.workspaceInfo.sharedExpertInputScalePtr = params_.inputScaleGmAddr;
+        }
+    }
+#endif
     tokenDispatchConfig_ = CreateTokenDispatchConfig(params_, quantProcessConfig_);
     InitSyncWorkspaceConfigs(dispatchFlagSlotsPerExpert, activationFlagSlotsPerExpert);
     InitGmmConfigs();
@@ -480,6 +520,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::SendAndQuantBuffInit()
         LocalTensor<int32_t>(TPosition::VECCALC, sendCntAccAddr, sendCntAccSize / sizeof(int32_t));
 }
 
+#if !DEEPEP_MEGAMOE_WAVE_28
 // 在普通模板内构造 Unpermute 使用的 UB 视图，并返回当前 AIV 对应的 buffer 配置。
 template <TemplateMegaMoeTypeClass>
 __aicore__ inline typename MegaMoe<TemplateMegaMoeTypeFunc>::UnpermuteBufferConfig
@@ -488,7 +529,7 @@ MegaMoe<TemplateMegaMoeTypeFunc>::InitTokenUnpermuteBuffers()
     return CreateTokenUnpermuteBuffers<TopkWeightsType, COMBINE_NO_QUANT>(
         tokenUnpermuteConfig_, commonConfig_.tokenHiddenDim, tokenUnpermuteScratch_);
 }
-
+#endif
 template <TemplateMegaMoeTypeClass>
 __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertGmm1(int32_t& gmm1TileReadySequence)
 {
@@ -530,7 +571,18 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertGmm1
         }
     }
     EndSync(runtimeState.vecSetSyncCom, runtimeState.pingpongIdx);
+#if DEEPEP_MEGAMOE_WAVE_28
+    // AIV0 slot zero is independent of AIV1's down-projection channel. Publish only after
+    // the AIV-wide input barrier and after the native shared prologue's B credits retire.
+    // This also pairs lanes with no assigned gate/up tiles.
+    if constexpr (ENABLE_A8W4 && g_coreType == AIV) {
+        if (OverlapSharedInput()) AscendC::CrossCoreSetFlag<4, PIPE_MTE3>(0U);
+    }
     if constexpr (ENABLE_A8W4 && g_coreType == AIC) {
+        if (OverlapSharedInput()) AscendC::CrossCoreWaitFlag<4, PIPE_FIX>(0U);
+#else
+    if constexpr (ENABLE_A8W4 && g_coreType == AIC) {
+#endif
         // All shared outputs owned by this AIC are visible, including the zero-tile case.
         SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
         WriteGmByPassDCache(
@@ -748,7 +800,11 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
     if constexpr (g_coreType == AIV) {
         timer_.End(OptimizedAscendTimer::AIV_RESET);
     }
+#if DEEPEP_MEGAMOE_WAVE_28
+    if (sharedExpertNum_ > 0 && !directSharedInput_) {
+#else
     if (sharedExpertNum_ > 0) {
+#endif
         PrepareSharedExpertInput<ActivationType, QuantScaleOutType, A_ELEMS_PER_BYTE>(
             aivJob_, commonConfig_, params_, quantProcessConfig_, sharedExpertPrepareScratch_);
     }
@@ -761,6 +817,17 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessInputPreparation
 template <TemplateMegaMoeTypeClass>
 __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::WaitForLocalInput()
 {
+#if DEEPEP_MEGAMOE_WAVE_28
+    if constexpr (ENABLE_A8W4) {
+        if (OverlapSharedInput()) {
+            if constexpr (g_coreType == AIV) {
+                PipeBarrier<PIPE_ALL>();
+                SyncAll<true>();
+            }
+            return;
+        }
+    }
+#endif
     if constexpr (g_coreType == AIV) {
         PipeBarrier<PIPE_ALL>();
     } else {
@@ -816,8 +883,13 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessOutputStage()
     if constexpr (g_coreType == AIV) {
         timer_.Start(OptimizedAscendTimer::AIV_EXPORT_SYNC);
         ExportCompactExpertTokenCounts(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
+#if DEEPEP_MEGAMOE_WAVE_28
+        PrepareWaveOutput<TopkWeightsType, Preweight, GMM1_TILE_M>(tokenUnpermuteConfig_, commonConfig_, params_,
+                                                                   tokenUnpermuteScratch_);
+#else
         PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
+#endif
         timer_.End(OptimizedAscendTimer::AIV_EXPORT_SYNC);
     }
     if (sharedExpertNum_ > 0U && !ENABLE_A8W4) {
@@ -828,6 +900,10 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessOutputStage()
 
     // 阶段 5：所有 rank 完成 Combine 结果发送后，AIV 执行输出聚合。
     if constexpr (g_coreType == AIV) {
+#if DEEPEP_MEGAMOE_WAVE_28
+        FinishWaveOutput<TopkWeightsType, Preweight, GMM1_TILE_M>(tokenUnpermuteConfig_, commonConfig_, params_,
+                                                                  tokenUnpermuteScratch_, exceptionDump_, timer_);
+#else
         exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::CROSS_RANK_SYNC_OUTPUT);
         timer_.Start(OptimizedAscendTimer::AIV_FINAL_CROSS_RANK_WAIT);
         CrossRankSyncInWorldSize(params_.peermemInfo.rankSyncInWorldPtr, rankId_, worldSize_, aivJob_);
@@ -839,6 +915,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessOutputStage()
             tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig);
         FinishWaveRms(tokenUnpermuteConfig_, commonConfig_, params_);
         timer_.End(OptimizedAscendTimer::AIV_UNPERMUTE);
+#endif
     }
 }
 

@@ -30,11 +30,17 @@ EOF
 fi
 
 reports="$GITHUB_WORKSPACE/deepep-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+runner_checkout="${1:-trusted-ci}"
 # The runner rejects external symlinks when syncing files from the job pod.
 # Keep checkouts, SDK and venv in the container and return only regular report files.
 DEEPEP_CI_WORK="$(mktemp -d /tmp/deepep.XXXXXXXX)"
 export DEEPEP_CI_WORK
-cp -a trusted-ci source "$DEEPEP_CI_WORK/"
+cp -a source "$DEEPEP_CI_WORK/"
+if [[ "$runner_checkout" == source ]]; then
+    export DEEPEP_CI_PR_SHMEM_ROOT="$DEEPEP_CI_WORK/shmem-sdk"
+else
+    cp -a "$runner_checkout" "$DEEPEP_CI_WORK/"
+fi
 cd "$DEEPEP_CI_WORK"
 if [[ "${DEEPEP_CI_DAILY_CANN:-false}" == true ]]; then
     # The installer can fail before run_a5.sh creates the results directory.
@@ -45,10 +51,10 @@ if [[ "${DEEPEP_CI_DAILY_CANN:-false}" == true ]]; then
         daily_parent=/opt
     fi
     export DEEPEP_CI_DAILY_ROOT="$daily_parent/${DEEPEP_CI_WORK##*/}"
-    python3 trusted-ci/ci/install_daily_cann.py "$DEEPEP_CI_DAILY_ROOT" 2>&1 | tee "$reports/daily-cann.log"
+    python3 "$runner_checkout/ci/install_daily_cann.py" "$DEEPEP_CI_DAILY_ROOT" 2>&1 | tee "$reports/daily-cann.log"
 fi
 status=0
-bash trusted-ci/ci/run_a5.sh "$PWD/source" "$PWD/results" || status=$?
+bash "$runner_checkout/ci/run_a5.sh" "$PWD/source" "$PWD/results" || status=$?
 if [[ -d results ]]; then
     mkdir -p "$reports"
     cd results

@@ -17,7 +17,7 @@ def entry(monkeypatch):
     )
     namespace = {"Buffer": object(), "ElasticBuffer": object()}
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
-    package, selector = ModuleType("deep_ep"), ModuleType("deep_ep._machine")
+    package, selector = ModuleType("ascend_deepep"), ModuleType("ascend_deepep._machine")
     package.Buffer, package.ElasticBuffer = object(), object()
     calls = []
 
@@ -26,8 +26,8 @@ def entry(monkeypatch):
         return {"machine_type": selector.kind, "source": "rootinfo"}
 
     selector.kind, selector.select = "global_clos", select
-    monkeypatch.setitem(sys.modules, "deep_ep", package)
-    monkeypatch.setitem(sys.modules, "deep_ep._machine", selector)
+    monkeypatch.setitem(sys.modules, "ascend_deepep", package)
+    monkeypatch.setitem(sys.modules, "ascend_deepep._machine", selector)
     return namespace, package, selector, calls
 
 

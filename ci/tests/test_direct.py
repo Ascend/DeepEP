@@ -38,7 +38,7 @@ class DirectTests(unittest.TestCase):
         self.create.side_effect = create_buffer
         self.buffer.dispatch.side_effect = lambda x, **kw: (x, mock.Mock(), kw["topk_weights"], None, mock.Mock())
         self.buffer.combine.side_effect = lambda x, handle, **kw: (x, kw["topk_weights"], mock.Mock())
-        modules = {"torch": torch, "torch.distributed": self.dist, "torch_npu": mock.Mock(), "deep_ep": package}
+        modules = {"torch": torch, "torch.distributed": self.dist, "torch_npu": mock.Mock(), "ascend_deepep": package}
         argv = [
             str(RUNNER),
             "--machine-type",

@@ -41,7 +41,7 @@ public:
          bool variable_token_counts = false, c10::optional<torch::Tensor> workspace_hint = c10::nullopt,
          const std::string& backend = "mte", c10::optional<torch::Tensor> context_hint = c10::nullopt,
          int64_t shared_intermediate = 0, bool is_a4w4 = false, uint64_t ll_channels = 0, uint32_t protocol_bs = 0,
-         bool all_equal = false);
+         bool all_equal = false, uint32_t wave_rows = 0, bool prefix_capable = false);
     ~Plan();
 
     std::tuple<torch::Tensor, torch::Tensor> forward(
@@ -124,13 +124,18 @@ private:
 
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
                     bool require_optimized = false, const std::string& backend = "mte",
-                    bool route_weight_before_quant = false, bool is_a4w4 = false, bool native_ll = false);
+                    bool route_weight_before_quant = false, bool is_a4w4 = false, bool native_ll = false,
+                    bool double_combine = false);
+
+std::tuple<int64_t, int64_t> prefix_capacity(uint32_t world, uint32_t experts, uint32_t tokens, uint32_t topk,
+                                             uint32_t hidden, uint32_t intermediate, uint32_t bank_rows, bool is_a4w4,
+                                             bool preweighted);
 
 int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
                             int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node,
                             bool route_weight_before_quant = false, bool variable_token_counts = false,
                             bool include_urma = false, int64_t shared_intermediate = 0, bool include_mte = true,
-                            bool is_a4w4 = false, bool native_ll = false);
+                            bool is_a4w4 = false, bool native_ll = false, bool banked = false);
 
 torch::Tensor allocate_timer(torch::Tensor example, const std::string& backend = "mte");
 

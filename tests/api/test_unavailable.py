@@ -12,12 +12,12 @@ import sys
 
 import pytest
 
-import deep_ep
+import ascend_deepep
 from importlib.machinery import EXTENSION_SUFFIXES
 
 
-ROOT = Path(deep_ep.__file__).resolve().parent.parent
-INSTALLED_NATIVE = any((ROOT / "deep_ep" / ("_C" + suffix)).is_file() for suffix in EXTENSION_SUFFIXES)
+ROOT = Path(ascend_deepep.__file__).resolve().parent.parent
+INSTALLED_NATIVE = any((ROOT / "ascend_deepep" / ("_C" + suffix)).is_file() for suffix in EXTENSION_SUFFIXES)
 RUNTIME_METHODS = {
     "Buffer.__init__",
     "Buffer.destroy",
@@ -60,7 +60,7 @@ class Uninspectable:
 def test_reserved_qp_budget_does_not_enable_an_algorithm(method, num_qps):
     if INSTALLED_NATIVE and method in ("dispatch", "combine"):
         pytest.skip("Installed notify parameter rejection is covered by notify tests")
-    operation = getattr(deep_ep.ElasticBuffer, method)
+    operation = getattr(ascend_deepep.ElasticBuffer, method)
     args = [Uninspectable(), Uninspectable()]
     if method == "combine":
         args.append(Uninspectable())
@@ -72,7 +72,7 @@ def test_reserved_qp_budget_does_not_enable_an_algorithm(method, num_qps):
 def test_every_declared_operation_fails_before_touching_inputs(name, method):
     if name.startswith("Event") or (INSTALLED_NATIVE and f"{name}.{method}" in RUNTIME_METHODS):
         pytest.skip("Implemented runtime operation covered by runtime tests")
-    operation = getattr(getattr(deep_ep, name), method)
+    operation = getattr(getattr(ascend_deepep, name), method)
     args = [
         Uninspectable()
         for p in inspect.signature(operation).parameters.values()
@@ -99,7 +99,7 @@ def test_constructors_cannot_create_usable_objects(name):
         }
     ):
         pytest.skip("Implemented runtime constructor covered by runtime tests")
-    cls = getattr(deep_ep, name)
+    cls = getattr(ascend_deepep, name)
     args = [Uninspectable() for p in inspect.signature(cls).parameters.values() if p.default is inspect.Parameter.empty]
     with pytest.raises(NotImplementedError, match=f"{name}.__init__"):
         cls(*args)
@@ -126,14 +126,14 @@ def test_imports_and_failure_paths_do_not_load_framework_or_native_runtime():
 import importlib.abc, sys
 class BlockFramework(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] in {'torch', 'torch_npu', 'numpy', 'mpi4py'} or fullname == 'deep_ep._C':
+        if fullname.split('.')[0] in {'torch', 'torch_npu', 'numpy', 'mpi4py'} or fullname == 'ascend_deepep._C':
             raise AssertionError('Unexpected optional dependency import: ' + fullname)
 sys.meta_path.insert(0, BlockFramework())
-import deep_ep
-from deep_ep.buffers.legacy import Buffer
-from deep_ep.buffers.elastic import ElasticBuffer, EPHandle
-from deep_ep.utils.event import EventHandle, EventOverlap
-assert all(getattr(deep_ep, name) is not None for name in deep_ep.__all__)
+import ascend_deepep
+from ascend_deepep.buffers.legacy import Buffer
+from ascend_deepep.buffers.elastic import ElasticBuffer, EPHandle
+from ascend_deepep.utils.event import EventHandle, EventOverlap
+assert all(getattr(ascend_deepep, name) is not None for name in ascend_deepep.__all__)
 for operation in (lambda: Buffer(None), lambda: ElasticBuffer(None), Buffer.capture,
                   ElasticBuffer.capture):
     try:
@@ -141,7 +141,7 @@ for operation in (lambda: Buffer(None), lambda: ElasticBuffer(None), Buffer.capt
     except NotImplementedError:
         continue
     raise AssertionError('Stub unexpectedly succeeded')
-assert 'deep_ep._C' not in sys.modules
+assert 'ascend_deepep._C' not in sys.modules
 assert 'torch' not in sys.modules
 """
     )
@@ -150,7 +150,7 @@ assert 'torch' not in sys.modules
 def test_fake_event_does_not_gain_completion_or_context_manager_success():
     if INSTALLED_NATIVE:
         pytest.skip("Installed events are covered by runtime tests")
-    event = object.__new__(deep_ep.EventOverlap)
+    event = object.__new__(ascend_deepep.EventOverlap)
     with pytest.raises(AttributeError):
         event.current_stream_wait(release_handle=True)
     with pytest.raises(AttributeError):

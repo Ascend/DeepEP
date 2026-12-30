@@ -15,7 +15,7 @@ from typing import Iterator, Optional
 
 import torch
 
-from deep_ep._native import require_native
+from ascend_deepep._native import require_native
 
 
 @dataclass(frozen=True)

@@ -263,10 +263,11 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     }
     const bool launch_flag = use_optimized ? compute_replay_ : shared_weight_fp8;
     if (use_optimized) {
-        mega_moe_optimized_kernel_do(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x),
-                                     opt(x_scales), ptr(topk_ids), ptr(topk_weights), w1_ptr, w2_ptr, s1_ptr, s2_ptr,
-                                     sw1_ptr, sw2_ptr, ss1_ptr, ss2_ptr, ptr(y), ptr(expert_tokens), ptr(workspace_),
-                                     opt(timer), tiling, ffts_, launch_flag, opt(x_fp4), opt(x_fp4_sf));
+        const auto launch = Is28Core(platform_) ? mega_moe_optimized_kernel_do_28 : mega_moe_optimized_kernel_do;
+        launch(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x), opt(x_scales),
+               ptr(topk_ids), ptr(topk_weights), w1_ptr, w2_ptr, s1_ptr, s2_ptr, sw1_ptr, sw2_ptr, ss1_ptr, ss2_ptr,
+               ptr(y), ptr(expert_tokens), ptr(workspace_), opt(timer), tiling, ffts_, launch_flag, opt(x_fp4),
+               opt(x_fp4_sf));
     } else {
         mega_moe_kernel_do(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x),
                            opt(x_scales), ptr(topk_ids), ptr(topk_weights), w1_ptr, w2_ptr, s1_ptr, s2_ptr, sw1_ptr,

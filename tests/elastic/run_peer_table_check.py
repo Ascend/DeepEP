@@ -42,17 +42,17 @@ def worker(local_rank, args):
     log = helper["_progress_logger"]("peer-table", rank)
     generation = None
     try:
-        deep_ep = helper["_import_installed_deep_ep"]()
+        ascend_deepep = helper["_import_installed_deep_ep"]()
         import torch
         import torch_npu  # noqa: F401
-        from deep_ep.buffers._elastic_layout import dispatch_layout
+        from ascend_deepep.buffers._elastic_layout import dispatch_layout
 
         log("installed.aggregate_protocol " + json.dumps(installed_dispatch_info()))
         torch.set_num_threads(1)
         torch.npu.set_device(local_rank)
         peer_table = args.backend == "peer-table"
         fp8 = args.dtype == "fp8"
-        info = json.loads(Path(deep_ep.__file__).with_name("_build_info.json").read_text())
+        info = json.loads(Path(ascend_deepep.__file__).with_name("_build_info.json").read_text())
         assert "elastic-dispatch-expanded-v1" in info["capabilities"]
         # Independent expert-major reference. Row ordering: expert, source,
         # token, top-k slot; no device Notify metadata enters this oracle.
@@ -85,8 +85,8 @@ def worker(local_rank, args):
             log(f"bootstrap.gate.begin pid={os.getpid()}")
             _init_store = bootstrap_gate(rank, world, args.master_addr, args.master_port)
             log("bootstrap.gate.done")
-        log(f"init.begin pid={os.getpid()} capacity={capacity} installed={deep_ep.__file__}")
-        buffer = deep_ep.ElasticBuffer(
+        log(f"init.begin pid={os.getpid()} capacity={capacity} installed={ascend_deepep.__file__}")
+        buffer = ascend_deepep.ElasticBuffer(
             rank=rank,
             world_size=world,
             num_bytes=capacity,

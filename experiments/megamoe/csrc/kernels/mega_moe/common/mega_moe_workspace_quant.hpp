@@ -20,6 +20,32 @@ constexpr int64_t SIZE_INT_32 = 4U;
 constexpr int64_t SIZE_BF_16 = 2U;
 
 struct WorkspaceInfo {
+#if DEEPEP_MEGAMOE_HAS_COMPACT_LAYOUT
+    // Keep routes, counters and ready flags in logical order. Only the bulky
+    // routed tensors use circular storage. Each lane owns its current binding.
+    static constexpr uint32_t WaveSlots = 32;
+    uint32_t slotRows{0};
+    int64_t waveRowDelta{0};
+    GM_ADDR waveReleased{nullptr};
+    GM_ADDR prefixValid{nullptr};
+    GM_ADDR prefixData{nullptr};
+
+    HOST_DEVICE int64_t PayloadDelta(uint64_t wave, uint64_t first) const
+    {
+        return slotRows ? int64_t(wave % WaveSlots) * slotRows - int64_t(first) : 0;
+    }
+
+    HOST_DEVICE void BindPayload(uint64_t wave, uint64_t first)
+    {
+        waveRowDelta = PayloadDelta(wave, first);
+    }
+
+    HOST_DEVICE uint64_t PayloadRow(uint64_t logical) const
+    {
+        return static_cast<uint64_t>(int64_t(logical) + waveRowDelta);
+    }
+#endif
+
     GM_ADDR dispatchRevDataPtr;
     GM_ADDR dispatchRevScalePtr;
     GM_ADDR activationQuantDataPtr;
@@ -65,24 +91,41 @@ private:
     {
         workspaceSize = 0;
         const int64_t packing = tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4 ? 2 : 1;
+#if DEEPEP_MEGAMOE_HAS_COMPACT_LAYOUT
+        int64_t payloadRows = tilingData->maxOutputSize;
+        // Keep the full layout for LL, replayable routed-only A8 and
+        // non-row Combine. The storage budget is independent of local BS.
+        const auto& t = *tilingData;
+        const bool rows =
+            (t.groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 && (t.sharedExpertNum || t.combineBanks > 1U)) ||
+            (packing == 2 && (t.a4Schedule & 2U) != 0U);
+        const int64_t waveRows = int64_t(t.mGroupsPerWave) * L1_TILE_M_256;
+        if (t.compactWave && rows && waveRows && payloadRows >= (WaveSlots + 1) * waveRows) {
+            slotRows = static_cast<uint32_t>(waveRows);
+            payloadRows = WaveSlots * waveRows;
+        }
+#define DEEPEP_WAVE_PAYLOAD_ROWS payloadRows
+#else
+#define DEEPEP_WAVE_PAYLOAD_ROWS tilingData->maxOutputSize
+#endif
         dispatchRevDataPtr = base;
         workspaceSize +=
-            Ops::Base::CeilAlign(SIZE_INT_8 * tilingData->maxOutputSize * tilingData->h / packing, ALIGN_512);
+            Ops::Base::CeilAlign(SIZE_INT_8 * DEEPEP_WAVE_PAYLOAD_ROWS * tilingData->h / packing, ALIGN_512);
         dispatchRevScalePtr = base + workspaceSize;
 
         int64_t dispatchScaleElementsPerToken =
             Ops::Base::CeilDiv(static_cast<int64_t>(tilingData->h), static_cast<int64_t>(MXFP_DIVISOR_SIZE)) *
             MXFP_MULTI_BASE_SIZE;
         workspaceSize +=
-            Ops::Base::CeilAlign(SIZE_INT_8 * tilingData->maxOutputSize * dispatchScaleElementsPerToken, ALIGN_512);
+            Ops::Base::CeilAlign(SIZE_INT_8 * DEEPEP_WAVE_PAYLOAD_ROWS * dispatchScaleElementsPerToken, ALIGN_512);
 
         activationQuantDataPtr = base + workspaceSize;
         workspaceSize += Ops::Base::CeilAlign(
-            SIZE_INT_8 * tilingData->maxOutputSize * tilingData->hiddenDim / ACTIVATION_N_HALF / packing, ALIGN_512);
+            SIZE_INT_8 * DEEPEP_WAVE_PAYLOAD_ROWS * tilingData->hiddenDim / ACTIVATION_N_HALF / packing, ALIGN_512);
 
         activationQuantScalePtr = base + workspaceSize;
         workspaceSize += Ops::Base::CeilAlign(
-            SIZE_INT_8 * tilingData->maxOutputSize * tilingData->hiddenDim / ACTIVATION_N_HALF / MXFP_SCALE_GROUP_NUM,
+            SIZE_INT_8 * DEEPEP_WAVE_PAYLOAD_ROWS * tilingData->hiddenDim / ACTIVATION_N_HALF / MXFP_SCALE_GROUP_NUM,
             ALIGN_512);
 
         expertRevTokenNumsPtr = base + workspaceSize;
@@ -170,7 +213,30 @@ private:
             flagSharedActivationDonePtr = base + workspaceSize;
             workspaceSize += static_cast<int64_t>(tilingData->aicNum) * INT_CACHELINE * SIZE_INT_32;
         }
+#if DEEPEP_MEGAMOE_HAS_COMPACT_LAYOUT
+        if (slotRows) {
+            // Fast lanes may retire multiple waves ahead. Never recycle the
+            // release counter along with its data slot.
+            waveReleased = base + workspaceSize;
+            const int64_t groups = maxWavesPerExpert + moeExpertCount;
+            const int64_t waves = Ops::Base::CeilDiv(groups, int64_t(t.mGroupsPerWave));
+            workspaceSize += waves * INT_CACHELINE * SIZE_INT_32;
+        }
+        // A sender can own every slot for every source. Keep valid bits in
+        // the normal per-launch reset range, including empty and ragged routes.
+        const int64_t prefixRows = t.compactWave ? int64_t(t.combinePrefixTokens) * t.topK * t.epWorldSize : 0;
+        if (prefixRows) {
+            prefixValid = base + workspaceSize;
+            workspaceSize += Ops::Base::CeilAlign(prefixRows * SIZE_INT_32, ALIGN_512);
+        }
         flagResetElementCount = (workspaceSize - flagRegionBeginOffset) / SIZE_INT_32;
+        if (prefixRows) {
+            prefixData = base + workspaceSize;
+            workspaceSize += prefixRows * t.h * SIZE_BF_16;
+        }
+#else
+        flagResetElementCount = (workspaceSize - flagRegionBeginOffset) / SIZE_INT_32;
+#endif
 
         // W4 Dispatch 跨激活保留 cumsum；Activation 会覆盖对应 UB，
         // 因此需要逐物理 block 的 GM 备份。A8W8 的 cumsum 常驻 AIV1 UB 并按 wave 连续推进，不需要该备份。
@@ -187,16 +253,17 @@ private:
                              tilingData->aicNum;
         }
         if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4) {
-            // gmm1MmadRes：GMM1 matmul 输出，布局为 maxOutputSize × hiddenDim 个 BF16。
+            // gmm1MmadRes：GMM1 matmul 输出，布局为 DEEPEP_WAVE_PAYLOAD_ROWS × hiddenDim 个 BF16。
             gmm1MmadResPtr = base + workspaceSize;
-            workspaceSize += SIZE_BF_16 * tilingData->maxOutputSize * tilingData->hiddenDim;
+            workspaceSize += SIZE_BF_16 * DEEPEP_WAVE_PAYLOAD_ROWS * tilingData->hiddenDim;
         }
         {
             if (useMteWaveCombine) {
                 workspaceSize = Ops::Base::CeilAlign(workspaceSize, static_cast<int64_t>(ALIGN_512));
             }
             gmm2MmadResPtr = base + workspaceSize;
-            const int64_t gmm2OutputBytes = SIZE_BF_16 * tilingData->maxOutputSize * tilingData->h;
+            const int64_t gmm2OutputBytes = SIZE_BF_16 * DEEPEP_WAVE_PAYLOAD_ROWS * tilingData->h;
+#undef DEEPEP_WAVE_PAYLOAD_ROWS
             workspaceSize += useMteWaveCombine ? Ops::Base::CeilAlign(gmm2OutputBytes, static_cast<int64_t>(ALIGN_512))
                                                : gmm2OutputBytes;
         }

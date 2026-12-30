@@ -10,7 +10,7 @@ Modified by Joyce_An 2026
 ## 代码范围与职责
 
 - 保持与已固定上游版本对应的 V1/V2 公开接口契约。
-- Python 封装放在 `deep_ep/`，原生实现放在 `csrc/`，MegaMoE 融合实现位于 `experiments/megamoe/`。
+- Python 封装放在 `ascend_deepep/`，原生实现放在 `csrc/`，MegaMoE 融合实现位于 `experiments/megamoe/`。
 - 单个 Kernel 的辅助代码与实现放在一起；有明确的使用方和测试后，再提取共享设备组件。
 - 依赖版本由根构建统一解析，并记录实际选用的版本及环境。
 

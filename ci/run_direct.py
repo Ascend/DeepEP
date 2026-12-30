@@ -12,7 +12,7 @@ import torch
 import torch.distributed as dist
 import torch_npu  # noqa: F401
 
-import deep_ep
+import ascend_deepep
 
 # The CLI names the expected backend. A5 must discover Mesh PCIe automatically.
 _BACKENDS = {
@@ -48,7 +48,7 @@ def run_check(check, tokens, hidden, machine_type):
 
     checks = 0
     for fp8 in (False, True):
-        buffer = deep_ep.ElasticBuffer(
+        buffer = ascend_deepep.ElasticBuffer(
             group=dist.group.WORLD,
             num_max_tokens_per_rank=tokens,
             hidden=hidden,
@@ -143,7 +143,7 @@ def main():
         torch.npu.synchronize()
     finally:
         dist.destroy_process_group()
-    build = json.loads(files("deep_ep").joinpath("_build_info.json").read_text(encoding="utf-8"))
+    build = json.loads(files("ascend_deepep").joinpath("_build_info.json").read_text(encoding="utf-8"))
     report = dict(
         rank=rank,
         world_size=world,

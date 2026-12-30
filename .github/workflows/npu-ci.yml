@@ -66,12 +66,6 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Check out trusted CI
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: trusted-ci
-          persist-credentials: false
       - name: Check out exact PR revision
         uses: actions/checkout@v6
         with:
@@ -90,9 +84,9 @@ jobs:
         shell: bash
         run: |
           if [[ "$CI_MODE" == auto ]]; then
-            exec bash trusted-ci/ci/run_a5.sh "$GITHUB_WORKSPACE/source" "$RUNNER_TEMP/deepep-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            exec bash source/ci/run_a5.sh "$GITHUB_WORKSPACE/source" "$RUNNER_TEMP/deepep-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           fi
-          bash trusted-ci/ci/run_a5_container.sh
+          bash source/ci/run_a5_container.sh source
       - name: Preserve reports and logs
         if: always()
         uses: actions/upload-artifact@v6

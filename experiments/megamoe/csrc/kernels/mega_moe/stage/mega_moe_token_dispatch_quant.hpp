@@ -10,6 +10,9 @@
  * 保留 Prefill 的规则配额快路径；本累计版索引由Scalar直读GM，token环跨peer/任务复用。
  */
 
+#if DEEPEP_MEGAMOE_WAVE_28
+#include "../common/mega_moe_dispatch_record.hpp"
+#endif
 #include "../common/mega_moe_utils_quant.hpp"
 #include "../common/mega_moe_peer_rows.hpp"
 #include "mega_moe_token_quant_quant.hpp"
@@ -127,7 +130,7 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     DataCopy(copyTmpTensor, remoteRankGlobalTensor[remoteCopyOffset], context.quantTokenScaleAlignBytes);
     SetFlag<AscendC::HardEvent::MTE2_MTE3>(eventId);
 
-    // 与DS相同，DMA进行时由Scalar直接写路由metadata；保留原256B/row ABI，单独隔离协议收益。
+    // Keep the eight-word row stride and the independent weight at WEIGHT_INDEX.
     // 该行只有一个owner；真正发布ready前会等待payload写出并执行DDR barrier。
     const int32_t topkSlot = topkIndex % static_cast<int32_t>(params.tilingData->topK);
     if constexpr (TopkWeightsPrefetch) {
@@ -135,9 +138,13 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     }
     auto route = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr) +
                  static_cast<uint64_t>(copyIdx) * INT32_PER_256B;
+#if DEEPEP_MEGAMOE_WAVE_28
+    WriteGmByPassDCache(route, CombineImpl::EncodeRoute(remoteRankIdx, tokenIndex, topkSlot));
+#else
     WriteGmByPassDCache(route + RANK_ID, remoteRankIdx);
     WriteGmByPassDCache(route + TOKEN_ID, tokenIndex);
     WriteGmByPassDCache(route + TOPK_INDEX, topkSlot);
+#endif
 }
 
 // copyIdx 是 workspace 绝对行号；待写行可能来自上一个 peer，不能再读取已复用的 route-index 缓冲。
@@ -157,8 +164,7 @@ __aicore__ inline void StoreDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     LocalTensor<ActivationType> tokenScaleBuffer = GetDispatchCopyBuffer(context, scratch, bufferIdx);
     if constexpr (TopkWeightsPrefetch) {
         // payload与权重随同一个MTE2完成；Scalar读UB前需要自己的完成边界。
-        // 注意：Fetch 刚通过 WriteGmByPassDCache 写出 TOPK_INDEX，尚未经过 DSB_DDR，
-        // 不可立即 ReadGmByPassDCache 回读同一 GM 地址，应直接读取同槽 UB 缓存的 topkSlot。
+        // The route word has not crossed DSB_DDR yet. Read the slot from the matching UB entry.
         SetFlag<HardEvent::MTE2_S>(eventId);
         WaitFlag<HardEvent::MTE2_S>(eventId);
         auto metadata = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr) +
@@ -171,10 +177,18 @@ __aicore__ inline void StoreDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     LocalTensor<QuantScaleType> scaleBuffer =
         tokenScaleBuffer[context.quantTokenAlignBytes].template ReinterpretCast<QuantScaleType>();
 
+#if DEEPEP_MEGAMOE_WAVE_28
+    const auto payload = params.workspaceInfo.PayloadRow(copyIdx);
+    DataCopyPad(tokenRevGlobalTensor[payload * scratch.revTokenElemCnt], tokenScaleBuffer,
+                {1, static_cast<uint16_t>(scratch.revTokenElemCnt * sizeof(ActivationType)), 0U, 0U, 0U});
+    DataCopyPad(scaleRevGlobalTensor[payload * scratch.revScaleElemCnt], scaleBuffer,
+                {1, static_cast<uint16_t>(scratch.revScaleElemCnt * sizeof(QuantScaleType)), 0U, 0U, 0U});
+#else
     DataCopyPad(tokenRevGlobalTensor[copyIdx * scratch.revTokenElemCnt], tokenScaleBuffer,
                 {1, static_cast<uint16_t>(scratch.revTokenElemCnt * sizeof(ActivationType)), 0U, 0U, 0U});
     DataCopyPad(scaleRevGlobalTensor[copyIdx * scratch.revScaleElemCnt], scaleBuffer,
                 {1, static_cast<uint16_t>(scratch.revScaleElemCnt * sizeof(QuantScaleType)), 0U, 0U, 0U});
+#endif
     SetFlag<AscendC::HardEvent::MTE3_MTE2>(eventId);
 }
 
@@ -840,8 +854,15 @@ __aicore__ inline void ExportCompactExpertTokenCounts(const MoeStageCommonConfig
 
     GlobalTensor<int32_t> expertTokenNumsOut;
     expertTokenNumsOut.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertTokenNumsOutGmAddr));
+#if DEEPEP_MEGAMOE_WAVE_28
+    const bool accumulate = params.tilingData->accumulateCounts;
+    if (accumulate) SetAtomicAdd<int32_t>();
+#endif
     DataCopyPad(expertTokenNumsOut, scratch.expertTokenNumsOutTensor,
                 {1U, common.moeExpertPerRank * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U});
+#if DEEPEP_MEGAMOE_WAVE_28
+    if (accumulate) SetAtomicNone();
+#endif
     SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID2>();
 }
 

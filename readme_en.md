@@ -29,7 +29,7 @@ The HT/LL/MegaMoE descriptions below apply to the Mesh+Clos backend.
 
 ---
 
-**DeepEP V2 on Ascend.** Prefill and decode share the `deep_ep.ElasticBuffer` interface and its `dispatch()` / `combine()` operations.
+**DeepEP V2 on Ascend.** Prefill and decode share the `ascend_deepep.ElasticBuffer` interface and its `dispatch()` / `combine()` operations.
 
 ### New features
 
@@ -51,7 +51,7 @@ DeepEP V2 provides token dispatch and combine operations. MegaMoE fuses dispatch
 
 ```text
 DeepEP/
-├── deep_ep/
+├── ascend_deepep/
 │   ├── buffers/             # Python interfaces
 │   └── utils/               # Events and shared utilities
 ├── csrc/
@@ -132,7 +132,7 @@ export DEEPEP_DISPATCH_JIT=ON
 ```
 
 Both modes use the same automatic topology selection. To return to AOT, run `unset DEEPEP_DISPATCH_JIT`, rebuild and reinstall.
-The package name is `ascend-deepep`; the Python import is `deep_ep`. See the [build guide](docs/build.md) for wheel packaging and multi-node installation.
+The package name is `ascend-deepep`; the Python import is `ascend_deepep`. See the [build guide](docs/build.md) for wheel packaging and multi-node installation.
 
 ### Install MegaMoE
 
@@ -150,7 +150,7 @@ The script prepares the dependencies and installs a MegaMoE wheel with W4A8, W8A
 
 | Workload | Interface |
 | --- | --- |
-| DeepEP prefill / decode | `deep_ep.ElasticBuffer.dispatch()` / `combine()` |
+| DeepEP prefill / decode | `ascend_deepep.ElasticBuffer.dispatch()` / `combine()` |
 | MegaMoE prefill / decode (experimental) | `deep_ep_experimental.megamoe.fp8_fp4_mega_moe()` |
 | MegaMoE BF16 inference and training (experimental) | `deep_ep_experimental.megamoe.bf16_mega_moe()` |
 
@@ -163,7 +163,7 @@ The `ElasticBuffer` BF16 example below assumes that the NPU device, SHMEM endpoi
 Low latency uses an 8 GiB workspace; for high throughput, the buffer estimates the capacity automatically.
 
 ```python
-from deep_ep import ElasticBuffer
+from ascend_deepep import ElasticBuffer
 
 max_tokens_per_rank = 256
 num_experts = 384

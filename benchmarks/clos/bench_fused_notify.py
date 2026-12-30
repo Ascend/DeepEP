@@ -145,10 +145,10 @@ def main():
     import torch
     import torch_npu
     import torch.distributed as dist
-    from deep_ep.backends.direct.elastic import ElasticBuffer
-    from deep_ep.backends.direct import buffer as bm, elastic as em
-    from deep_ep.backends.direct.dtypes import topk_idx_t
-    from deep_ep.backends.direct._native import load_native_module
+    from ascend_deepep.backends.direct.elastic import ElasticBuffer
+    from ascend_deepep.backends.direct import buffer as bm, elastic as em
+    from ascend_deepep.backends.direct.dtypes import topk_idx_t
+    from ascend_deepep.backends.direct._native import load_native_module
     from bench_fast_sweep import StoreGroup
     from stage_metrics import L2CacheFlush, prepare_v2_sample
 

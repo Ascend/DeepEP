@@ -40,7 +40,7 @@ def interface_for(host, interfaces):
 
 def wheel_info(path):
     with zipfile.ZipFile(path) as wheel:
-        return json.loads(wheel.read("deep_ep/_build_info.json"))
+        return json.loads(wheel.read("ascend_deepep/_build_info.json"))
 
 
 def existing_wheel(root, installed):
@@ -168,10 +168,10 @@ def main(argv=None):
         target = run_dir / f"node_{rank}_verify.json"
         code = """import json, sys, torch, torch_npu
 from importlib.resources import files
-from deep_ep._native import require_native
+from ascend_deepep._native import require_native
 require_native("cluster preflight")
 import deep_ep_experimental.megamoe._C
-info = json.loads(files("deep_ep").joinpath("_build_info.json").read_text())
+info = json.loads(files("ascend_deepep").joinpath("_build_info.json").read_text())
 with open(sys.argv[1], "w") as f:
     json.dump(dict(build=info, torch=torch.__version__, torch_npu=torch_npu.__version__,
                    python=list(sys.version_info[:2])), f)

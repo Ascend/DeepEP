@@ -11,18 +11,18 @@ from types import SimpleNamespace
 
 import pytest
 
-import deep_ep
-from deep_ep import _runtime
-from deep_ep.utils import event as events
+import ascend_deepep
+from ascend_deepep import _runtime
+from ascend_deepep.utils import event as events
 
 
 @pytest.fixture(autouse=True)
 def select_existing_pod_backend(monkeypatch):
     # These are the original Mesh+Clos runtime fault-injection tests. Real selection
     # and mixed-rank rejection are tested independently in test_machine_selection.
-    from deep_ep import _machine
-    from deep_ep import buffer
-    from deep_ep.buffers import elastic
+    from ascend_deepep import _machine
+    from ascend_deepep import buffer
+    from ascend_deepep.buffers import elastic
 
     monkeypatch.setattr(_machine, "select", lambda *a, **kw: {"machine_type": "mesh_clos", "source": "test"})
     monkeypatch.setattr(buffer, "require_native", lambda _: None)
@@ -216,7 +216,7 @@ def test_resources_track_both_streams_before_release(event_backend, monkeypatch)
 
 
 def test_events_do_not_load_native_extension(event_backend, monkeypatch):
-    from deep_ep import _native
+    from ascend_deepep import _native
 
     monkeypatch.setattr(_native, "require_native", lambda _: pytest.fail("event loaded a backend extension"))
     events.EventOverlap(events.EventHandle()).current_stream_wait()
@@ -230,7 +230,7 @@ def test_selected_consumers_preserve_producer_protection_and_ownership(
     import gc
     import weakref
 
-    from deep_ep.backends.direct import elastic
+    from ascend_deepep.backends.direct import elastic
 
     log, npu = event_backend
 
@@ -288,7 +288,7 @@ def test_dispatch_wait_reuses_registered_stream_and_protects_new_consumers(event
     import gc
     import weakref
 
-    from deep_ep.backends.direct import elastic
+    from ascend_deepep.backends.direct import elastic
 
     log, npu = event_backend
 
@@ -415,19 +415,19 @@ def test_unreadable_host_boot_id_returns_collective_failure_marker(monkeypatch):
 @pytest.mark.parametrize(
     "cls,options",
     [
-        (deep_ep.Buffer, {"low_latency_mode": True}),
-        (deep_ep.Buffer, {"num_scaleout_bytes": 1024, "explicitly_destroy": True}),
-        (deep_ep.Buffer, {"allow_multinode_memory_transport": True, "explicitly_destroy": True}),
-        (deep_ep.Buffer, {"allow_memory_transport_for_low_latency_mode": False, "explicitly_destroy": True}),
-        (deep_ep.Buffer, {"num_qps_per_rank": 32, "explicitly_destroy": True}),
-        (deep_ep.Buffer, {"comm": object()}),
-        (deep_ep.Buffer, {}),
-        (deep_ep.ElasticBuffer, {"use_fp8_dispatch": True}),
-        (deep_ep.ElasticBuffer, {"num_cpu_bytes": 1024}),
-        (deep_ep.ElasticBuffer, {"num_device_timeout_secs": 1}),
-        (deep_ep.ElasticBuffer, {"num_allocated_qps": 1, "num_bytes": 4 << 20, "explicitly_destroy": True}),
-        (deep_ep.ElasticBuffer, {"explicitly_destroy": True}),
-        (deep_ep.ElasticBuffer, {}),
+        (ascend_deepep.Buffer, {"low_latency_mode": True}),
+        (ascend_deepep.Buffer, {"num_scaleout_bytes": 1024, "explicitly_destroy": True}),
+        (ascend_deepep.Buffer, {"allow_multinode_memory_transport": True, "explicitly_destroy": True}),
+        (ascend_deepep.Buffer, {"allow_memory_transport_for_low_latency_mode": False, "explicitly_destroy": True}),
+        (ascend_deepep.Buffer, {"num_qps_per_rank": 32, "explicitly_destroy": True}),
+        (ascend_deepep.Buffer, {"comm": object()}),
+        (ascend_deepep.Buffer, {}),
+        (ascend_deepep.ElasticBuffer, {"use_fp8_dispatch": True}),
+        (ascend_deepep.ElasticBuffer, {"num_cpu_bytes": 1024}),
+        (ascend_deepep.ElasticBuffer, {"num_device_timeout_secs": 1}),
+        (ascend_deepep.ElasticBuffer, {"num_allocated_qps": 1, "num_bytes": 4 << 20, "explicitly_destroy": True}),
+        (ascend_deepep.ElasticBuffer, {"explicitly_destroy": True}),
+        (ascend_deepep.ElasticBuffer, {}),
     ],
 )
 def test_unsupported_constructor_before_runtime(monkeypatch, cls, options):
@@ -463,7 +463,7 @@ def test_close_failure_retains_owner(monkeypatch):
 
 
 def test_scaleup_capacity_reaches_runtime_without_translation(monkeypatch):
-    module = importlib.import_module(deep_ep.Buffer.__init__.__module__)
+    module = importlib.import_module(ascend_deepep.Buffer.__init__.__module__)
     monkeypatch.setattr(module, "require_native", lambda operation: None)
     calls = []
     resource = SimpleNamespace(closed=True)
@@ -474,28 +474,28 @@ def test_scaleup_capacity_reaches_runtime_without_translation(monkeypatch):
 
     monkeypatch.setattr(module, "Runtime", create)
     group = object()
-    buffer = deep_ep.Buffer(group, num_scaleup_bytes=4 << 20, explicitly_destroy=True)
+    buffer = ascend_deepep.Buffer(group, num_scaleup_bytes=4 << 20, explicitly_destroy=True)
     assert calls == [(group, 4 << 20)]
     assert buffer._runtime is resource
 
 
 @pytest.mark.parametrize("option, expected", [({}, True), ({"use_1g_huge_pages": False}, False)])
 def test_elastic_huge_page_default_and_opt_out(monkeypatch, option, expected):
-    module = importlib.import_module(deep_ep.ElasticBuffer.__init__.__module__)
+    module = importlib.import_module(ascend_deepep.ElasticBuffer.__init__.__module__)
     monkeypatch.setattr(module, "require_native", lambda _: None)
     calls = []
     monkeypatch.setattr(module, "Runtime", lambda *a, **kw: calls.append(kw) or SimpleNamespace(closed=True))
-    deep_ep.ElasticBuffer(rank=0, world_size=32, num_bytes=2 << 20, explicitly_destroy=True, **option)
+    ascend_deepep.ElasticBuffer(rank=0, world_size=32, num_bytes=2 << 20, explicitly_destroy=True, **option)
     assert calls[0]["use_1g_huge_pages"] is expected
     assert calls[0]["debug_collectives"] is False
 
 
 def test_elastic_debug_collectives_reaches_runtime(monkeypatch):
-    module = importlib.import_module(deep_ep.ElasticBuffer.__init__.__module__)
+    module = importlib.import_module(ascend_deepep.ElasticBuffer.__init__.__module__)
     monkeypatch.setattr(module, "require_native", lambda _: None)
     calls = []
     monkeypatch.setattr(module, "Runtime", lambda *a, **kw: calls.append(kw) or SimpleNamespace(closed=True))
-    deep_ep.ElasticBuffer(group=object(), num_bytes=2 << 20, explicitly_destroy=True, debug_collectives=True)
+    ascend_deepep.ElasticBuffer(group=object(), num_bytes=2 << 20, explicitly_destroy=True, debug_collectives=True)
     assert calls[0]["debug_collectives"] is True
 
 
@@ -524,7 +524,7 @@ def test_huge_page_option_reaches_native_factory(monkeypatch, kind, huge, dynami
         calls.append(args)
         return SimpleNamespace(close=lambda: None, barrier=lambda: None)
 
-    from deep_ep import _jit
+    from ascend_deepep import _jit
 
     monkeypatch.setattr(_jit, "initialize", lambda *args: None)
     monkeypatch.setattr(_runtime, "_OWNERS", set())
@@ -583,7 +583,7 @@ def test_dynamic_preload_import_error_reaches_group(monkeypatch):
     monkeypatch.setattr(_runtime, "rank_and_world", lambda *args: (0, 2))
     monkeypatch.setattr(_runtime, "npu_api", lambda: SimpleNamespace(current_device=lambda: 0))
     monkeypatch.setattr(_runtime, "endpoint", lambda: "tcp://127.0.0.1:19091")
-    monkeypatch.setitem(sys.modules, "deep_ep._jit", None)
+    monkeypatch.setitem(sys.modules, "ascend_deepep._jit", None)
     monkeypatch.setattr(dist, "get_backend", lambda _: "gloo")
 
     def gather(peers, local, group):
@@ -598,19 +598,19 @@ def test_dynamic_preload_import_error_reaches_group(monkeypatch):
 
 
 def test_import_does_not_load_framework_or_extension():
-    root = Path(deep_ep.__file__).resolve().parent.parent
+    root = Path(ascend_deepep.__file__).resolve().parent.parent
     code = """
 import importlib.abc, sys
 class Block(importlib.abc.MetaPathFinder):
     def find_spec(self, name, path=None, target=None):
-        if name.split('.')[0] in {'torch', 'torch_npu'} or name == 'deep_ep._C':
+        if name.split('.')[0] in {'torch', 'torch_npu'} or name == 'ascend_deepep._C':
             raise AssertionError(name)
 sys.meta_path.insert(0, Block())
-import deep_ep
+import ascend_deepep
 assert {'Buffer', 'ElasticBuffer', 'EPHandle', 'Config', 'EventHandle', 'EventOverlap',
-        'permute', 'unpermute'} <= set(deep_ep.__all__)
-assert 'deep_ep.token_layout' not in sys.modules
-assert callable(deep_ep.permute) and callable(deep_ep.unpermute)
+        'permute', 'unpermute'} <= set(ascend_deepep.__all__)
+assert 'ascend_deepep.token_layout' not in sys.modules
+assert callable(ascend_deepep.permute) and callable(ascend_deepep.unpermute)
 """
     result = subprocess.run(
         [sys.executable, "-S", "-c", code],

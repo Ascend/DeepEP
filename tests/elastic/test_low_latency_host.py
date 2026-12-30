@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from deep_ep.backends.mesh_clos import elastic
+from ascend_deepep.backends.mesh_clos import elastic
 
 
 def test_handle_schema(monkeypatch):
@@ -58,8 +58,8 @@ def test_no_group_does_not_read_inputs():
     ],
 )
 def test_ll_agrees_on_peer_mappings_before_work(monkeypatch, cross_host, dynamic, warm, failure, expected):
-    from deep_ep import _jit
-    from deep_ep.utils import event
+    from ascend_deepep import _jit
+    from ascend_deepep.utils import event
 
     # Stop at the producer event before any Torch operation.
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace())
@@ -133,7 +133,7 @@ def test_ll_agrees_on_peer_mappings_before_work(monkeypatch, cross_host, dynamic
 @pytest.mark.parametrize("cross_host", [False, True])
 @pytest.mark.parametrize("jit_enabled,dynamic", [(True, True), (False, True), (False, False)])
 def test_ll_checks_new_inputs_after_caching_address_table(monkeypatch, cross_host, jit_enabled, dynamic):
-    from deep_ep.utils import event
+    from ascend_deepep.utils import event
 
     buf = make_buffer(group=object())
     buf._handle_token = object()
@@ -143,7 +143,7 @@ def test_ll_checks_new_inputs_after_caching_address_table(monkeypatch, cross_hos
     rt.stream = SimpleNamespace(device="npu:0", npu_stream=1)
     rt.native, rt.low_latency_comm_args = object(), None
     native = Mock(dispatch_jit_enabled=jit_enabled, shmem_dynamic_meta=dynamic)
-    monkeypatch.setitem(sys.modules, "deep_ep._jit", None)
+    monkeypatch.setitem(sys.modules, "ascend_deepep._jit", None)
     agree = Mock()
     monkeypatch.setitem(sys.modules, "torch", Mock())
     monkeypatch.setattr(elastic, "require_native", lambda _: native)

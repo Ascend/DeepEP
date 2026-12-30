@@ -77,8 +77,8 @@ def make_combine_routes(world, tokens, args, mode):
 
 @pytest.mark.parametrize("world", [8, 16, 32, 64, 128, 256, 512])
 def test_reuse_capacity_selection_keeps_full_layout(world):
-    from deep_ep.buffers._combine_reuse import select_window
-    from deep_ep.buffers._elastic_layout import combine_layout
+    from ascend_deepep.buffers._combine_reuse import select_window
+    from ascend_deepep.buffers._elastic_layout import combine_layout
 
     key = (world, 16384, 6, world * 16384, world * 16384 * 5, 256, 7168)
     full = combine_layout(*key)
@@ -108,7 +108,7 @@ def test_reuse_profile_does_not_require_the_normal_prepare_kernel(tmp_path):
 @pytest.mark.parametrize("world", [8, 16, 32])
 @pytest.mark.parametrize("mode", ["random", "hotspot", "rotating_hotspot", "duplicates", "invalid", "empty"])
 def test_reuse_periods_preserve_every_contribution(world, mode):
-    from deep_ep.buffers._combine_reuse import build_plan
+    from ascend_deepep.buffers._combine_reuse import build_plan
 
     tokens, topk = 17, 6
     args = SimpleNamespace(topk=topk, experts=384, seed=2026, without_replacement=True)
@@ -502,7 +502,7 @@ def payload(source, tokens, generation, hidden=7168):
 def bf16_expert_rows(entries, world, tokens, topk, hidden, seed, device):
     """Generate deterministic BF16 rows selected by source/token/slot.
 
-    Reference: DeepEP-Ascend 4dfccac4, deep_ep/utils/refs.py.
+    Reference: DeepEP-Ascend 4dfccac4, ascend_deepep/utils/refs.py.
     Calculate the sine in FP32 on the same device as the golden, then cast to
     BF16. Using CPU sine for one side and NPU sine for the other is not valid.
     """
@@ -774,8 +774,8 @@ def check_dispatch_inputs(
 
 def golden_combine_handle(buffer, args, indices, reference, routes):
     """Build a test-only Combine handle without launching Notify or Dispatch."""
-    from deep_ep._native import require_native
-    from deep_ep.backends.mesh_clos.elastic import EPHandle, _PERSISTENT
+    from ascend_deepep._native import require_native
+    from ascend_deepep.backends.mesh_clos.elastic import EPHandle, _PERSISTENT
 
     rank, world = buffer._runtime.rank, buffer._runtime.world_size
     specification = require_native("Combine golden layout").notify_layout(
@@ -883,7 +883,7 @@ def prepare_routing(buffer, args, x, indices, input_weights, handle, reference=N
         chunk_tokens=getattr(args, "chunk_tokens", 256),
         rank_dedup=getattr(args, "no_server_dedup", False),
     )
-    from deep_ep.backends.mesh_clos.elastic import _PERSISTENT
+    from ascend_deepep.backends.mesh_clos.elastic import _PERSISTENT
 
     # Test-only fixture: expanded expert inputs are constructed independently below,
     # so admit this Notify handle to Combine without executing a payload dispatch.
@@ -901,10 +901,10 @@ def worker(local_rank, args):
         os.environ["DEEPEP_SHMEM_DENSE_QPS"] = "1"
     import torch_npu  # noqa: F401
 
-    deep_ep = _notify["_import_installed_deep_ep"]()
-    from deep_ep.buffers._elastic_layout import elastic_size_hint
+    ascend_deepep = _notify["_import_installed_deep_ep"]()
+    from ascend_deepep.buffers._elastic_layout import elastic_size_hint
 
-    info = json.loads(Path(deep_ep.__file__).with_name("_build_info.json").read_text())
+    info = json.loads(Path(ascend_deepep.__file__).with_name("_build_info.json").read_text())
     if "elastic-combine-expanded-v3" not in info.get("capabilities", []):
         raise RuntimeError("Installed wheel does not contain expanded Combine; rebuild/install first")
     if "elastic-notify-metadata-v7" not in info.get("capabilities", []):
@@ -938,7 +938,7 @@ def worker(local_rank, args):
     input_storages = getattr(args, "input_storage_list", None) or [getattr(args, "input_storage", "gm")]
     huge_allocator, huge_pool = None, None
     if "gm-huge" in input_storages:
-        from deep_ep import _C
+        from ascend_deepep import _C
 
         if getattr(_C, "gm_huge_allocator_version", lambda: 0)() != 1:
             raise RuntimeError("Rebuild/install all ranks with the huge GM allocator")
@@ -984,7 +984,7 @@ def worker(local_rank, args):
     max_tokens = max(case["tokens"] for case in cases)
     log(f"buffer.init.begin bytes={capacity} max_tokens={max_tokens} cases={len(cases)}")
     started = time.monotonic()
-    buffer = deep_ep.ElasticBuffer(
+    buffer = ascend_deepep.ElasticBuffer(
         rank=rank,
         world_size=world,
         num_bytes=capacity,
@@ -1165,7 +1165,7 @@ def run_case(buffer, args, rank, world, info, log, references):
                 # Optional Dispatch correctness was checked above.
                 expert = bf16_expert_input(entries, args, generation, "npu", pool)
                 if getattr(args, "input_storage", "gm") == "gm-huge" and expert.numel():
-                    from deep_ep import _C
+                    from ascend_deepep import _C
 
                     allocation = _C.gm_huge_allocation_info(expert.data_ptr(), expert.numel() * expert.element_size())
                     input_allocations.append(allocation)
@@ -1488,7 +1488,7 @@ def test_rank_return_plan_has_unique_slots_and_complete_reduction(monkeypatch, w
 @pytest.mark.parametrize("world", [8, 16, 32, 64, 128, 256])
 @pytest.mark.parametrize("topk", [1, 6, 16])
 def test_combine_return_slots_cover_topk(world, topk):
-    from deep_ep.backends.mesh_clos._elastic_layout import combine_layout
+    from ascend_deepep.backends.mesh_clos._elastic_layout import combine_layout
 
     tokens, hidden = 16384, 7168
     layout = combine_layout(world, tokens, topk, 1, 1, 512, hidden)
@@ -1648,9 +1648,9 @@ def test_sq_pressure_routes():
 def test_large_shape_and_capacity_bounds(monkeypatch):
     import importlib
     import pytest
-    from deep_ep.buffers._elastic_layout import combine_layout, dispatch_layout, elastic_size_hint
+    from ascend_deepep.buffers._elastic_layout import combine_layout, dispatch_layout, elastic_size_hint
 
-    elastic = importlib.import_module("deep_ep.backends.mesh_clos.elastic")
+    elastic = importlib.import_module("ascend_deepep.backends.mesh_clos.elastic")
     monkeypatch.setattr(elastic, "require_native", lambda *_: None)
     for world in (256, 512):
         for tokens in (4608, 4609, 8192, 16383, 16384):
@@ -1684,7 +1684,12 @@ def test_large_shape_and_capacity_bounds(monkeypatch):
 def test_hidden_layouts_match_native(tmp_path):
     import shutil
     import subprocess
-    from deep_ep.buffers._elastic_layout import combine_layout, dispatch_layout, elastic_size_hint, validate_hidden
+    from ascend_deepep.buffers._elastic_layout import (
+        combine_layout,
+        dispatch_layout,
+        elastic_size_hint,
+        validate_hidden,
+    )
 
     for width in (0, 15, 17, 7169, 7296, True):
         with pytest.raises(ValueError, match="hidden"):
@@ -1807,7 +1812,7 @@ def test_dispatch_check_is_opt_in(monkeypatch, tmp_path):
 @pytest.mark.parametrize("rank_dedup", [False, True])
 def test_routing_without_dispatch_and_explicit_opt_in(notify_cores, rank_dedup):
     from types import SimpleNamespace
-    from deep_ep.backends.mesh_clos.elastic import _PERSISTENT
+    from ascend_deepep.backends.mesh_clos.elastic import _PERSISTENT
 
     tensor = SimpleNamespace(data_ptr=lambda: 123, _version=0)
     handle = SimpleNamespace(metadata_only=True, **{name: tensor for name in ("topk_idx", *_PERSISTENT, "_peer_plan")})
@@ -1860,8 +1865,8 @@ def test_routing_without_dispatch_and_explicit_opt_in(notify_cores, rank_dedup):
 @pytest.mark.parametrize("world", (8, 32, 64))
 @pytest.mark.parametrize("mode", ("random", "duplicates", "empty"))
 def test_golden_routing_skips_device_notify(monkeypatch, world, mode):
-    import deep_ep._native as native_module
-    import deep_ep.backends.mesh_clos.elastic as elastic
+    import ascend_deepep._native as native_module
+    import ascend_deepep.backends.mesh_clos.elastic as elastic
 
     args = SimpleNamespace(
         tokens=9, topk=6, experts=world * 2, chunk_tokens=256, hidden=7168, check_dispatch=False, golden_notify=True
@@ -3094,7 +3099,7 @@ int main()
         result = subprocess.run([str(executable)], capture_output=True, text=True, timeout=30)
         assert result.returncode == 0, result.stderr
         stdout = result.stdout
-    from deep_ep.buffers._elastic_layout import combine_layout, dispatch_layout, workspace_layout
+    from ascend_deepep.buffers._elastic_layout import combine_layout, dispatch_layout, workspace_layout
 
     for line in stdout.splitlines():
         world, tokens, *actual = map(int, line.split())
@@ -3624,9 +3629,9 @@ def test_session_one_buffer_for_grow_shrink_and_fail_fast(tmp_path, monkeypatch,
     )
     monkeypatch.setattr(test, "torch", SimpleNamespace(npu=npu))
     monkeypatch.setitem(sys.modules, "torch_npu", ModuleType("torch_npu"))
-    layout = ModuleType("deep_ep.buffers._elastic_layout")
+    layout = ModuleType("ascend_deepep.buffers._elastic_layout")
     layout.elastic_size_hint = lambda world, tokens, *a, **kw: tokens * 100
-    monkeypatch.setitem(sys.modules, "deep_ep.buffers._elastic_layout", layout)
+    monkeypatch.setitem(sys.modules, "ascend_deepep.buffers._elastic_layout", layout)
     (tmp_path / "_build_info.json").write_text(
         json.dumps(
             dict(
@@ -3997,7 +4002,7 @@ def test_chunk_notify_chunk_layout_matches_host_tiling(tmp_path):
     compiler = shutil.which("g++") or shutil.which("clang++")
     if not compiler:
         pytest.skip("Requires a host C++ compiler")
-    from deep_ep.backends.mesh_clos import _elastic_layout as layout
+    from ascend_deepep.backends.mesh_clos import _elastic_layout as layout
 
     source = tmp_path / "chunk_layout.cpp"
     source.write_text(

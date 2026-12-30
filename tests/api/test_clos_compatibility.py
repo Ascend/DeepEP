@@ -32,7 +32,7 @@ def test_multi_buffer_bootstrap_uses_fresh_uid_and_capacity_independent_identity
     run_host("""
         import os
         os.environ["DEEPEP_DISPATCH_JIT"] = "OFF"
-        from deep_ep.backends.direct import buffer, _jit
+        from ascend_deepep.backends.direct import buffer, _jit
         keys, uids, prepared = [], [], []
         _jit.prepare = lambda native, transport: prepared.append(transport)
         def state(key):
@@ -55,10 +55,10 @@ def test_multi_buffer_bootstrap_uses_fresh_uid_and_capacity_independent_identity
 
 def test_direct_workspace_hints_retain_combine_and_scale_capacity():
     run_host("""
-        from deep_ep import Config, _machine
-        from deep_ep.backends.direct import config
-        from deep_ep.buffers import elastic as public
-        from deep_ep.backends.direct import elastic as direct
+        from ascend_deepep import Config, _machine
+        from ascend_deepep.backends.direct import config
+        from ascend_deepep.buffers import elastic as public
+        from ascend_deepep.backends.direct import elastic as direct
         direct._resolve_group_or_comm = lambda world, comm: (0, world, None)
         config.topk_idx_bytes = 8
         public.require_native = lambda name: None
@@ -82,7 +82,7 @@ def test_direct_workspace_hints_retain_combine_and_scale_capacity():
 
 def test_cached_workspace_covers_channel_padding_and_both_index_widths():
     run_host("""
-        from deep_ep.backends.direct import config as c
+        from ascend_deepep.backends.direct import config as c
         world, topk = 128, 16
         for index_bytes in (4, 8):
             c.topk_idx_bytes = index_bytes
@@ -117,7 +117,7 @@ def test_cached_workspace_covers_channel_padding_and_both_index_widths():
 @pytest.mark.parametrize("peer_state", [-1, 7])
 def test_multi_buffer_bootstrap_rejects_incompatible_or_divergent_ids_before_uid(peer_state):
     run_host(f"""
-        from deep_ep.backends.direct import buffer
+        from ascend_deepep.backends.direct import buffer
         def forbidden():
             raise AssertionError('must reject before opening a UID listener')
         buffer.load_native_module = lambda: SimpleNamespace(
@@ -137,11 +137,11 @@ def test_multi_buffer_bootstrap_rejects_incompatible_or_divergent_ids_before_uid
 
 def test_topology_entries_share_direct_implementation_without_native_loading():
     run_host("""
-        import deep_ep
-        from deep_ep.backends.direct import api, buffer, elastic
-        assert isinstance(object.__new__(api.Buffer), deep_ep.Buffer)
-        assert isinstance(object.__new__(api.ElasticBuffer), deep_ep.ElasticBuffer)
-        from deep_ep.backends import global_clos, mesh_pcie
+        import ascend_deepep
+        from ascend_deepep.backends.direct import api, buffer, elastic
+        assert isinstance(object.__new__(api.Buffer), ascend_deepep.Buffer)
+        assert isinstance(object.__new__(api.ElasticBuffer), ascend_deepep.ElasticBuffer)
+        from ascend_deepep.backends import global_clos, mesh_pcie
         assert global_clos.Buffer is api.Buffer
         assert global_clos.ElasticBuffer is api.ElasticBuffer
         assert issubclass(mesh_pcie.Buffer, api.Buffer)
@@ -149,16 +149,16 @@ def test_topology_entries_share_direct_implementation_without_native_loading():
         for entry in (global_clos, mesh_pcie):
             assert entry.Buffer.destroy is buffer.Buffer.destroy
             assert entry.ElasticBuffer.destroy is elastic.ElasticBuffer.destroy
-            assert isinstance(object.__new__(entry.Buffer), deep_ep.Buffer)
-            assert isinstance(object.__new__(entry.ElasticBuffer), deep_ep.ElasticBuffer)
-        assert 'deep_ep._C' not in sys.modules
-        assert 'deep_ep._clos_C' not in sys.modules
+            assert isinstance(object.__new__(entry.Buffer), ascend_deepep.Buffer)
+            assert isinstance(object.__new__(entry.ElasticBuffer), ascend_deepep.ElasticBuffer)
+        assert 'ascend_deepep._C' not in sys.modules
+        assert 'ascend_deepep._clos_C' not in sys.modules
     """)
 
 
 @pytest.mark.parametrize(
     "first",
-    ["deep_ep", "ascend_deepep"]
+    ["ascend_deepep"]
     + [
         f"ascend_deepep.{name}"
         for name in ("buffer", "elastic", "config", "event", "token_layout", "resources", "dtypes", "utils")
@@ -169,19 +169,19 @@ def test_legacy_first_import_is_lazy_and_uses_public_entries(first):
         f"""
         import importlib, sys
         importlib.import_module({first!r})
-        import ascend_deepep as old, deep_ep as new
+        import ascend_deepep as package
         from ascend_deepep.buffer import Buffer
         from ascend_deepep.elastic import ElasticBuffer, EPHandle
         from ascend_deepep.config import Config
         from ascend_deepep.event import EventHandle, EventOverlap
-        assert Buffer is old.Buffer is new.Buffer
-        assert ElasticBuffer is old.ElasticBuffer is new.ElasticBuffer
-        assert EPHandle is old.EPHandle is new.EPHandle
-        assert Config is old.Config is new.Config
-        assert EventHandle is old.EventHandle is new.EventHandle
-        assert EventOverlap is old.EventOverlap is new.EventOverlap
+        assert Buffer is package.Buffer
+        assert ElasticBuffer is package.ElasticBuffer
+        assert EPHandle is package.EPHandle
+        assert Config is package.Config
+        assert EventHandle is package.EventHandle
+        assert EventOverlap is package.EventOverlap
         assert 'torch' not in sys.modules and 'torch_npu' not in sys.modules
-        assert 'deep_ep._C' not in sys.modules and 'deep_ep._clos_C' not in sys.modules
+        assert 'ascend_deepep._C' not in sys.modules and 'ascend_deepep._clos_C' not in sys.modules
     """,
         dtypes=False,
     )
@@ -190,8 +190,8 @@ def test_legacy_first_import_is_lazy_and_uses_public_entries(first):
 def test_legacy_runtime_prepares_dispatch_before_first_native_construction():
     run_host("""
         import ascend_deepep as old
-        from deep_ep.backends import direct
-        from deep_ep.backends.direct import _jit, _native
+        from ascend_deepep.backends import direct
+        from ascend_deepep.backends.direct import _jit, _native
 
         events = []
         class Runtime:
@@ -201,7 +201,7 @@ def test_legacy_runtime_prepares_dispatch_before_first_native_construction():
         sys.modules['torch_npu'] = ModuleType('torch_npu')
         native = SimpleNamespace(topk_idx_t=direct.topk_idx_t,
                                  prepare_direct_jit=lambda name: events.append(('prepare', name)))
-        sys.modules['deep_ep._clos_C'] = native
+        sys.modules['ascend_deepep._clos_C'] = native
         _native._load_package_shmem_libs = lambda: None
         _jit.initialize = lambda module, root: events.append(('initialize', module))
         assert old.BufferRuntime is direct.BufferRuntime
@@ -221,12 +221,12 @@ def test_legacy_runtime_prepares_dispatch_before_first_native_construction():
 
 def test_direct_loader_rejects_mixed_extensions_before_construction():
     run_host("""
-        from deep_ep.backends.direct import _native
+        from ascend_deepep.backends.direct import _native
 
         sys.modules["torch_npu"] = ModuleType("torch_npu")
         for field, message in (("dispatch_jit_enabled", "Dispatch JIT"), ("shmem_dynamic_meta", "SHMEM")):
             _native._load_package_shmem_libs = lambda: SimpleNamespace(**{field: False})
-            sys.modules["deep_ep._clos_C"] = SimpleNamespace(**{field: True})
+            sys.modules["ascend_deepep._clos_C"] = SimpleNamespace(**{field: True})
             try:
                 _native.load_native_module()
             except ImportError as error:
@@ -240,10 +240,10 @@ def test_direct_loader_rejects_mixed_extensions_before_construction():
 def test_aot_direct_bootstrap_and_legacy_runtime_agree_before_native_construction():
     run_host("""
         import ascend_deepep as old
-        from deep_ep import _machine
-        from deep_ep.backends.direct import buffer
+        from ascend_deepep import _machine
+        from ascend_deepep.backends.direct import buffer
 
-        sys.modules["deep_ep.backends.direct._jit"] = None
+        sys.modules["ascend_deepep.backends.direct._jit"] = None
         events = []
         group = object()
         native = SimpleNamespace(dispatch_jit_enabled=False, get_shmem_bootstrap=lambda key: (0, []),
@@ -282,14 +282,14 @@ def test_aot_direct_bootstrap_and_legacy_runtime_agree_before_native_constructio
 
 def test_legacy_extra_exports_reuse_backend_objects():
     run_host("""
-        import ascend_deepep as old, deep_ep as new
-        from deep_ep.backends import direct as clos
+        import ascend_deepep as old
+        from ascend_deepep.backends import direct as clos
         from ascend_deepep.token_layout import PermuteHandle
         from ascend_deepep.resources import Handle, Slot, SlotState
         from ascend_deepep.dtypes import topk_idx_t
         from ascend_deepep.utils import align_up
         for name in ('PermuteHandle', 'Handle', 'Slot', 'SlotState', 'topk_idx_t'):
-            assert getattr(old, name) is getattr(new, name) is getattr(clos, name)
+            assert getattr(old, name) is getattr(clos, name)
         assert align_up is clos.utils.align_up
         assert align_up(33, 32) == 64
         assert isinstance(object.__new__(clos.EPHandle), old.EPHandle)
@@ -301,14 +301,11 @@ def test_consolidated_submodules_preserve_imports_and_exports():
         import importlib, importlib.util, sys
         import ascend_deepep as old
         aliases = {
-            'buffer': ('deep_ep.buffer', ('Buffer',)),
-            'elastic': ('deep_ep.buffers.elastic', ('ElasticBuffer', 'EPHandle')),
-            'config': ('deep_ep', ('Config',)),
-            'event': ('deep_ep.utils.event', ('EventHandle', 'EventOverlap')),
-            'token_layout': ('deep_ep.token_layout', ('PermuteHandle',)),
-            'resources': ('deep_ep.backends.direct.resources', ('Handle', 'Slot', 'SlotState')),
-            'dtypes': ('deep_ep.backends.direct.dtypes', ('topk_idx_t',)),
-            'utils': ('deep_ep.backends.direct.utils', ('align_up',)),
+            'elastic': ('ascend_deepep.buffers.elastic', ('ElasticBuffer', 'EPHandle')),
+            'config': ('ascend_deepep._config', ('Config',)),
+            'event': ('ascend_deepep.utils.event', ('EventHandle', 'EventOverlap')),
+            'resources': ('ascend_deepep.backends.direct.resources', ('Handle', 'Slot', 'SlotState')),
+            'dtypes': ('ascend_deepep.backends.direct.dtypes', ('topk_idx_t',)),
         }
         for name, (target, exports) in aliases.items():
             fullname = 'ascend_deepep.' + name
@@ -328,24 +325,25 @@ def test_consolidated_submodules_preserve_imports_and_exports():
                 pass
             else:
                 raise AssertionError('unknown compatibility export accepted')
-        saved = old.buffer
+        saved = old.elastic
         importlib.reload(old)
-        assert old.buffer is saved
+        assert old.elastic is saved
         scope = {'__package__': 'ascend_deepep'}
         exec('from .buffer import Buffer', scope)
         assert scope['Buffer'] is old.Buffer
-        assert 'deep_ep._C' not in sys.modules and 'deep_ep._clos_C' not in sys.modules
+        assert 'ascend_deepep._C' not in sys.modules and 'ascend_deepep._clos_C' not in sys.modules
     """)
 
 
 @pytest.mark.parametrize("ep", [2, 4, 8, 16, 32, 64, 128])
 def test_public_config_and_helpers_work_with_auto_policy(ep):
     run_host(f"""
-        import ascend_deepep as old, deep_ep as new
-        from deep_ep.backends.direct.config import Config as InternalConfig
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        import ascend_deepep as new
+        from ascend_deepep.config import Config as CompatibilityConfig
+        from ascend_deepep.backends.direct.config import Config as InternalConfig
+        from ascend_deepep.backends.direct.udma_policy import resolve_udma_policy
         policy = resolve_udma_policy(True, {ep}, 'udma', None, None, None, None, None)
-        for config in (None, new.Config(), old.Config(), InternalConfig(),
+        for config in (None, new.Config(), CompatibilityConfig(), InternalConfig(),
                        new.Buffer.get_dispatch_config({ep}), new.Buffer.get_combine_config({ep})):
             resolved = policy.resolve_config(config, 32)
             assert (resolved.num_aiv or 32) == 32
@@ -375,10 +373,10 @@ def test_public_config_and_helpers_work_with_auto_policy(ep):
 @pytest.mark.parametrize("operation", ["dispatch", "combine"])
 def test_v1_public_config_reaches_native_argument_conversion(operation):
     run_host(f"""
-        import deep_ep
-        from deep_ep.backends.direct import buffer as m
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
-        from deep_ep.backends.direct.api import Buffer
+        import ascend_deepep
+        from ascend_deepep.backends.direct import buffer as m
+        from ascend_deepep.backends.direct.udma_policy import resolve_udma_policy
+        from ascend_deepep.backends.direct.api import Buffer
         class Converted(Exception): pass
         def convert(config):
             assert config.num_aiv == 32
@@ -389,7 +387,7 @@ def test_v1_public_config_reaches_native_argument_conversion(operation):
         m._is_capturing = lambda: False
         obj = SimpleNamespace(_ensure_alive=lambda: None, num_max_tokens_per_rank=None,
             _udma_auto_policy=resolve_udma_policy(True, 8, 'udma', None, None, None, None, None), rank=0)
-        kwargs = {{'config': deep_ep.Config()}}
+        kwargs = {{'config': ascend_deepep.Config()}}
         if {operation!r} == 'combine': kwargs['handle'] = ()
         try:
             getattr(Buffer, {operation!r})(obj, object(), **kwargs)
@@ -404,9 +402,9 @@ def test_v1_public_config_reaches_native_argument_conversion(operation):
 @pytest.mark.parametrize("requested", [None, 0, 8, 32, 64])
 def test_v2_core_defaults_and_handle_inheritance(operation, requested):
     run_host(f"""
-        from deep_ep.backends.direct import elastic as m
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
-        from deep_ep.backends.direct.api import ElasticBuffer
+        from ascend_deepep.backends.direct import elastic as m
+        from ascend_deepep.backends.direct.udma_policy import resolve_udma_policy
+        from ascend_deepep.backends.direct.api import ElasticBuffer
         from contextlib import contextmanager
         class ReadyForDevice(Exception): pass
         counts = []
@@ -463,9 +461,9 @@ def test_v2_core_defaults_and_handle_inheritance(operation, requested):
 def test_cached_core_override_preserves_handle_and_native_channel_layout(channels, weighted, expanded):
     run_host(f"""
         from contextlib import nullcontext
-        from deep_ep.backends.direct import elastic as m
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
-        from deep_ep.backends.direct.api import ElasticBuffer
+        from ascend_deepep.backends.direct import elastic as m
+        from ascend_deepep.backends.direct.udma_policy import resolve_udma_policy
+        from ascend_deepep.backends.direct.api import ElasticBuffer
         class Submitted(Exception): pass
         for name in ('_validate_dispatch_scope', '_validate_dispatch_tensors'):
             setattr(m, name, lambda *a: None)
@@ -591,8 +589,8 @@ def test_cached_core_override_preserves_handle_and_native_channel_layout(channel
 
 def test_local_operators_accept_explicit_tensors_without_buffer_or_distributed_state():
     run_host("""
-        import deep_ep
-        from deep_ep import token_layout
+        import ascend_deepep
+        from ascend_deepep import token_layout
         # These doubles expose only the local entrypoints: no runtime object,
         # communication stream, rank, process group or device readback exists.
         x = SimpleNamespace(size=lambda dim: (3,65)[dim])
@@ -606,35 +604,35 @@ def test_local_operators_accept_explicit_tensors_without_buffer_or_distributed_s
             calls.append(('unpermute',args))
             return output, weights
         token_layout.load_native_module = lambda: SimpleNamespace(local_permute=permute,local_unpermute=unpermute)
-        out,w,h = deep_ep.permute(x,topk,[2,2])
+        out,w,h = ascend_deepep.permute(x,topk,[2,2])
         assert (out,w) == (output,weights)
         assert calls[-1][1][-1] == 0
         assert (h.num_recv_tokens,h.num_expanded_tokens,h.num_topk) == (3,4,2)
         assert h.recv_to_expanded_idx is mapping
-        out,w,same = deep_ep.permute((x,scales),handle=h,num_sms=8)
+        out,w,same = ascend_deepep.permute((x,scales),handle=h,num_sms=8)
         assert same is h and out == (output,scales)
         assert calls[-1][1][2:10] == (None,None,[],1,4,offsets,counts,mapping)
         expanded = SimpleNamespace(size=lambda dim: (4,65)[dim])
-        assert deep_ep.unpermute(expanded,handle=h,expanded_values=weights) == (output,weights)
+        assert ascend_deepep.unpermute(expanded,handle=h,expanded_values=weights) == (output,weights)
         assert calls[-1][1] == (expanded,None,weights,mapping,0)
-        deep_ep.unpermute(expanded,mapping,topk_weights=weights,num_sms=32)
+        ascend_deepep.unpermute(expanded,mapping,topk_weights=weights,num_sms=32)
         assert calls[-1][1] == (expanded,weights,None,mapping,32)
         for bad in (-2,3,True,8.0):
             before = len(calls)
-            for op in (lambda: deep_ep.permute(x,topk,[2,2],num_sms=bad),
-                       lambda: deep_ep.unpermute(expanded,mapping,num_sms=bad)):
+            for op in (lambda: ascend_deepep.permute(x,topk,[2,2],num_sms=bad),
+                       lambda: ascend_deepep.unpermute(expanded,mapping,num_sms=bad)):
                 try: op()
                 except (ValueError,TypeError): pass
                 else: raise AssertionError('invalid local core count accepted')
             assert len(calls) == before
-        for op in (lambda: deep_ep.permute(x),
-                   lambda: deep_ep.permute(x,topk,[2,-1]),
-                   lambda: deep_ep.permute(x,topk,[2,3],expert_alignment=2),
-                   lambda: deep_ep.permute(x,topk,[2,2],handle=h),
-                   lambda: deep_ep.permute(expanded,handle=h),
-                   lambda: deep_ep.unpermute(x,handle=h),
-                   lambda: deep_ep.unpermute(expanded,mapping,handle=h),
-                   lambda: deep_ep.unpermute(expanded)):
+        for op in (lambda: ascend_deepep.permute(x),
+                   lambda: ascend_deepep.permute(x,topk,[2,-1]),
+                   lambda: ascend_deepep.permute(x,topk,[2,3],expert_alignment=2),
+                   lambda: ascend_deepep.permute(x,topk,[2,2],handle=h),
+                   lambda: ascend_deepep.permute(expanded,handle=h),
+                   lambda: ascend_deepep.unpermute(x,handle=h),
+                   lambda: ascend_deepep.unpermute(expanded,mapping,handle=h),
+                   lambda: ascend_deepep.unpermute(expanded)):
             before = len(calls)
             try: op()
             except (ValueError,TypeError): pass
@@ -646,8 +644,8 @@ def test_local_operators_accept_explicit_tensors_without_buffer_or_distributed_s
 def test_buffer_token_layout_use_native_device_default_or_explicit_config():
     run_host("""
         from contextlib import nullcontext
-        from deep_ep.backends.direct import buffer as m
-        from deep_ep.token_layout import PermuteHandle
+        from ascend_deepep.backends.direct import buffer as m
+        from ascend_deepep.token_layout import PermuteHandle
         class Submitted(Exception): pass
         m._get_allocation_stream_id = lambda *a: None
         m._use_comm_stream_after_dependency = lambda *a: nullcontext()
@@ -686,9 +684,9 @@ def test_buffer_token_layout_use_native_device_default_or_explicit_config():
 )
 def test_low_core_policy_preserves_core_count_and_runtime_qp_lanes(ep, cores, peers, workers):
     run_host(f"""
-        import deep_ep
+        import ascend_deepep
         from dataclasses import FrozenInstanceError
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        from ascend_deepep.backends.direct.udma_policy import resolve_udma_policy
         base = resolve_udma_policy(True, {ep}, 'udma', None, None, None, None, None)
         before = base.signature()
         selected = base.for_num_aiv({cores})
@@ -697,7 +695,7 @@ def test_low_core_policy_preserves_core_count_and_runtime_qp_lanes(ep, cores, pe
         assert selected.qps_per_worker == base.qps_per_worker == 1
         assert selected.wqes_per_visit == base.wqes_per_visit
         assert selected.send_workers <= {cores}
-        for config in (deep_ep.Config({cores}), base.config({cores})):
+        for config in (ascend_deepep.Config({cores}), base.config({cores})):
             effective = base.resolve_config(config, 32)
             assert effective.num_aiv == {cores}
             assert effective.udma_peers_per_worker == {peers}
@@ -713,7 +711,7 @@ def test_low_core_policy_preserves_core_count_and_runtime_qp_lanes(ep, cores, pe
 
 def test_auto_policy_budget_boundaries_and_manual_opt_out():
     run_host("""
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        from ascend_deepep.backends.direct.udma_policy import resolve_udma_policy
         for ep in range(2, 257):
             base = resolve_udma_policy(True, ep, 'udma', None, None, None, None, None)
             for cores in range(2, 65, 2):
@@ -741,8 +739,8 @@ def test_bandwidth_reports_the_operation_policy_not_the_buffer_default():
     run_host("""
         sys.path.insert(0, 'benchmarks/clos')
         from bench_v2_bandwidth import effective_udma_config
-        from deep_ep.backends.direct.config import Config
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        from ascend_deepep.backends.direct.config import Config
+        from ascend_deepep.backends.direct.udma_policy import resolve_udma_policy
         base = resolve_udma_policy(True, 8, 'udma', None, None, None, None, None)
         buffer = SimpleNamespace(udma_auto_policy=base, udma_schedule='peer',
             udma_dispatch_peer_order='rank', udma_combine_peer_order='rank',
@@ -760,7 +758,7 @@ def test_bandwidth_reports_the_operation_policy_not_the_buffer_default():
 def test_udma_combine_core_overrides_reach_native_and_preserve_handle():
     run_host("""
         from contextlib import nullcontext
-        from deep_ep.backends.direct import elastic as m
+        from ascend_deepep.backends.direct import elastic as m
         calls, policies = [], []
         epilogue = SimpleNamespace(run=lambda: ("out", None))
         def begin(*args):
@@ -882,8 +880,8 @@ def test_udma_combine_core_overrides_reach_native_and_preserve_handle():
 def test_serial_expanded_combine_uses_unexpanded_plan_after_aggregate():
     run_host("""
         from contextlib import nullcontext
-        from deep_ep.backends.direct import elastic as m
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        from ascend_deepep.backends.direct import elastic as m
+        from ascend_deepep.backends.direct.udma_policy import resolve_udma_policy
         m._validate_combine_tensors = lambda *a: None
         m._get_allocation_stream_id = lambda *a: None
         m._try_record_event = lambda *a: None
@@ -946,7 +944,7 @@ def test_serial_expanded_combine_uses_unexpanded_plan_after_aggregate():
 
 def test_theoretical_communication_count_can_be_launched():
     run_host("""
-        from deep_ep.backends.direct.elastic import ElasticBuffer, _validate_num_sms
+        from ascend_deepep.backends.direct.elastic import ElasticBuffer, _validate_num_sms
         for overlap in (True,False):
             for available in (6,7,8,9,16,48,64):
                 b = SimpleNamespace(num_ranks=4,num_device_aiv=available,prefer_overlap_with_compute=overlap)
@@ -963,7 +961,7 @@ def test_theoretical_communication_count_can_be_launched():
 def test_launch_profiles_are_immutable_cached_and_ep_scoped():
     run_host("""
         from dataclasses import FrozenInstanceError
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        from ascend_deepep.backends.direct.udma_policy import resolve_udma_policy
 
         # Independent references for low/high dispatch and low/high combine.
         for ep, d8, d32, c8, c32 in (
@@ -1000,7 +998,7 @@ def test_launch_profiles_are_immutable_cached_and_ep_scoped():
 def test_rank_plans_consistent_across_dtype_api_expansion_and_width_boundaries():
     run_host("""
         from dataclasses import replace
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        from ascend_deepep.backends.direct.udma_policy import resolve_udma_policy
         for ep in (2,4,8,16,32,48,64,128,256):
             base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
             for cores in (0,8,10,12,14,16,18,30,32,34,48,64):
@@ -1025,7 +1023,7 @@ def test_rank_plans_consistent_across_dtype_api_expansion_and_width_boundaries()
 
 def test_core_tiers_preserve_actual_budgets_and_capacity():
     run_host("""
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        from ascend_deepep.backends.direct.udma_policy import resolve_udma_policy
         for ep in range(2,258):
             base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
             reachable = set()
@@ -1051,7 +1049,7 @@ def test_core_tiers_preserve_actual_budgets_and_capacity():
 def test_benchmark_reports_auto_weight_transport_and_hidden_boundaries():
     run_host("""
         from dataclasses import asdict
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        from ascend_deepep.backends.direct.udma_policy import resolve_udma_policy
         sys.path.insert(0, 'benchmarks/clos')
         from bench_v2_bandwidth import effective_udma_config
 
@@ -1082,7 +1080,7 @@ def test_benchmark_reports_auto_weight_transport_and_hidden_boundaries():
 
 def test_combine_copy_uses_sender_and_spare_aivs_instead_of_fixed_core_count():
     run_host("""
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        from ascend_deepep.backends.direct.udma_policy import resolve_udma_policy
         base = resolve_udma_policy(True,4,'udma',None,None,None,None,None)
         for cores in (20,32,48,64):
             plan = base.for_launch(cores,5632,'combine',bf16=True)
@@ -1111,7 +1109,7 @@ def test_combine_copy_uses_sender_and_spare_aivs_instead_of_fixed_core_count():
 
 def test_ep128_defaults_preserve_fixed_candidate_across_shapes_and_budgets():
     run_host("""
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        from ascend_deepep.backends.direct.udma_policy import resolve_udma_policy
         base = resolve_udma_policy(True,128,'udma',None,None,None,None,None)
         before = base.signature()
         assert (base.peers_per_worker, base.wqes_per_visit) == (8,16)
@@ -1137,7 +1135,7 @@ def test_ep128_defaults_preserve_fixed_candidate_across_shapes_and_budgets():
 
 def test_auto_rank_group_is_derived_from_ep_size():
     run_host("""
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        from ascend_deepep.backends.direct.udma_policy import resolve_udma_policy
         for ep, logical_group in ((2,2), (3,3), (4,4), (8,8), (12,4), (16,16),
                                   (24,8), (32,16), (64,16), (128,16), (256,16)):
             base = resolve_udma_policy(True,ep,'udma',None,None,None,None,None)
@@ -1155,7 +1153,7 @@ def test_auto_rank_group_is_derived_from_ep_size():
 
 def test_benchmark_reports_separate_launch_plans():
     run_host("""
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        from ascend_deepep.backends.direct.udma_policy import resolve_udma_policy
         sys.path.insert(0, 'benchmarks/clos')
         from bench_v2_bandwidth import effective_udma_config
         base = resolve_udma_policy(True,8,'udma',None,None,None,None,None)
@@ -1188,8 +1186,8 @@ def test_benchmark_worker_reports_the_expand_mode_passed_to_dispatch(expand):
         from tempfile import TemporaryDirectory
         from pathlib import Path
         from unittest.mock import Mock
-        from deep_ep.backends import global_clos
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        from ascend_deepep.backends import global_clos
+        from ascend_deepep.backends.direct.udma_policy import resolve_udma_policy
         sys.path.insert(0, 'benchmarks/clos')
         import bench_v2_bandwidth as bench
 
@@ -1300,7 +1298,7 @@ def test_reserved_native_masks_cover_all_supported_launch_owners(tmp_path):
 @pytest.mark.parametrize("fused", [False, True])
 def test_fused_layout_is_buffer_local_and_forwarded_to_native(fused):
     run_host(f"""
-        from deep_ep.backends.direct import elastic as e
+        from ascend_deepep.backends.direct import elastic as e
         calls = []
         e._resolve_group_or_comm = lambda group, comm: (0, 2, group)
         e._validate_group_consensus = lambda *args: None
@@ -1344,7 +1342,7 @@ def test_fused_layout_is_buffer_local_and_forwarded_to_native(fused):
 
 def test_fused_layout_rank_disagreement_rejected_before_initialization():
     run_host("""
-        from deep_ep.backends.direct import buffer as b
+        from ascend_deepep.backends.direct import buffer as b
         b.load_native_module = lambda: SimpleNamespace(get_shmem_bootstrap=lambda key: (0, []))
         def gather(group, comm, size, value):
             options, state, uid, error = value
@@ -1365,7 +1363,7 @@ def test_fused_layout_rank_disagreement_rejected_before_initialization():
 @pytest.mark.parametrize("timeout", [None, 1, 900, 4294967])
 def test_shmem_init_timeout_constructor_forwarding_and_validation(api, timeout):
     run_host(f"""
-        from deep_ep.backends.direct import buffer as v1, elastic as v2
+        from ascend_deepep.backends.direct import buffer as v1, elastic as v2
         m = v1 if {api!r} == 'Buffer' else v2
         cls = getattr(m, {api!r})
         calls = []
@@ -1416,7 +1414,7 @@ def test_shmem_init_timeout_constructor_forwarding_and_validation(api, timeout):
 @pytest.mark.parametrize("endpoint", [None, "tcp://localhost:1234"])
 def test_shmem_init_timeout_rank_disagreement_rejected_before_uid(endpoint):
     run_host(f"""
-        from deep_ep.backends.direct import buffer as b
+        from ascend_deepep.backends.direct import buffer as b
         b.load_native_module = lambda: SimpleNamespace(get_shmem_bootstrap=lambda key: (0, []))
         def gather(group, comm, size, value):
             options, state, uid, error = value
@@ -1437,9 +1435,9 @@ def test_shmem_init_timeout_rank_disagreement_rejected_before_uid(endpoint):
 def test_notify_abort_and_collective_reinitialize(api):
     run_host(f"""
         from threading import Thread, Event
-        from deep_ep import NotifyWaitAborted
-        from deep_ep.backends.direct import buffer as v1, elastic as v2, api as public
-        from deep_ep.backends.direct._lifecycle import raise_if_notify_aborted
+        from ascend_deepep import NotifyWaitAborted
+        from ascend_deepep.backends.direct import buffer as v1, elastic as v2, api as public
+        from ascend_deepep.backends.direct._lifecycle import raise_if_notify_aborted
         m = v1 if {api!r} == 'Buffer' else v2
         cls = getattr(public, {api!r})
         calls, natives = [], []
@@ -1582,8 +1580,8 @@ def test_notify_abort_and_collective_reinitialize(api):
 def test_v1_zero_copy_values_use_the_same_native_dispatch():
     run_host("""
         from contextlib import nullcontext
-        from deep_ep.backends.direct import buffer as v1
-        from deep_ep.backends.direct.udma_policy import resolve_udma_policy
+        from ascend_deepep.backends.direct import buffer as v1
+        from ascend_deepep.backends.direct.udma_policy import resolve_udma_policy
         v1._is_capturing = lambda: False
         v1._get_allocation_stream_id = lambda *_: None
         v1._use_comm_stream_after_dependency = lambda *_: nullcontext()
@@ -1620,9 +1618,9 @@ def test_local_abort_is_instance_scoped_and_skips_collectives(api):
     run_host(f"""
         import pytest
         from unittest.mock import Mock
-        from deep_ep.backends.direct import api as public, buffer as v1
-        from deep_ep.backends.direct.resources import Slot, SlotState
-        from deep_ep.utils import kernel_trace
+        from ascend_deepep.backends.direct import api as public, buffer as v1
+        from ascend_deepep.backends.direct.resources import Slot, SlotState
+        from ascend_deepep.utils import kernel_trace
 
         class Native:
             def __init__(self):
@@ -1706,9 +1704,9 @@ def test_dispatch_cancellation_without_operation_lock(api):
     run_host(f"""
         import os
         from contextlib import nullcontext
-        from deep_ep import NotifyWaitAborted
-        from deep_ep.backends.direct import buffer as v1, elastic as v2
-        from deep_ep.backends.direct.config import Config
+        from ascend_deepep import NotifyWaitAborted
+        from ascend_deepep.backends.direct import buffer as v1, elastic as v2
+        from ascend_deepep.backends.direct.config import Config
         m = v1 if {api!r} == 'v1' else v2
         cls = m.Buffer if {api!r} == 'v1' else m.ElasticBuffer
         b = object.__new__(cls)
@@ -1802,7 +1800,7 @@ def test_notify_abort_exception_is_available_without_torch():
     run_host(
         """
         import sys
-        from deep_ep import NotifyWaitAborted
+        from ascend_deepep import NotifyWaitAborted
         assert issubclass(NotifyWaitAborted, RuntimeError)
         assert 'torch' not in sys.modules
     """,
