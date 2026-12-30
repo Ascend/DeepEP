@@ -63,9 +63,16 @@ def _extension():
 def _ep4_options():
     # Keep process-local diagnostics out of the collective signature.
     keys = (
-        "DEDUP", "EP4_MXFP8_DEDUP_COMBINE", "EP4_EXPERT_ORDER", "EP4_W0_GROUPS",
-        "EP4_WS_COMBINE", "EP4_GMM2_N512", "EP4_MXFP8_COMBINE_OPT",
-        "EP4_MXFP8_UNPERMUTE_OPT", "EP4_FAST_INIT", "EP4_UB216",
+        "DEDUP",
+        "EP4_MXFP8_DEDUP_COMBINE",
+        "EP4_EXPERT_ORDER",
+        "EP4_W0_GROUPS",
+        "EP4_WS_COMBINE",
+        "EP4_GMM2_N512",
+        "EP4_MXFP8_COMBINE_OPT",
+        "EP4_MXFP8_UNPERMUTE_OPT",
+        "EP4_FAST_INIT",
+        "EP4_UB216",
     )
     return tuple(os.environ.get("DEEPEP_MEGAMOE_" + key) for key in keys)
 
@@ -2205,7 +2212,9 @@ def _run(
                 ):
                     (w1, s1), (w2, s2), routed_table = routed_owner.select_for_call("fused" if fused else "planar")
                     tiled = False
-                use_optimized = optimized and (not can_use_dedup) and (native_a4 or tiled or w1.dtype == torch.float8_e4m3fn)
+                use_optimized = (
+                    optimized and (not can_use_dedup) and (native_a4 or tiled or w1.dtype == torch.float8_e4m3fn)
+                )
                 call_shared = (None, None, None, None) if force_s0_mte else shared
                 if ll and (
                     not use_optimized

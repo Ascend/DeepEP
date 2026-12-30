@@ -51,8 +51,8 @@ bool ReadToggle(const char* name, bool defaultOn)
     return bit != 0;
 }
 
-int64_t PeerBytes(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
-                  bool weights, bool quantCombine = false)
+int64_t PeerBytes(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden, bool weights,
+                  bool quantCombine = false)
 {
     const MegaMoeImpl::PeermemSizeParams params{
         tokens, topk, hidden, experts, world, 2, 1, weights, quantCombine, MegaMoeImpl::TOPO_TYPE_MTE, true};
@@ -106,8 +106,8 @@ int64_t LegacyBufferSize(int64_t world, int64_t experts, int64_t tokens, int64_t
                     hidden % 64 == 0,
                 "Invalid buffer shape");
     int64_t bytes = PeerBytes(world, experts, tokens, topk, hidden, false);
-    if (Ep4RouteShape(world, experts, topk, hidden) && tokens >= kDedupAutoMinBatch &&
-        tokens <= kEp4PrefillMaxTokens && ReadDedupEnabled()) {
+    if (Ep4RouteShape(world, experts, topk, hidden) && tokens >= kDedupAutoMinBatch && tokens <= kEp4PrefillMaxTokens &&
+        ReadDedupEnabled()) {
         bytes = std::max(bytes, PeerBytes(world, experts, tokens, topk, hidden, true));
     }
     return AlignUp<int64_t>(bytes, 2LL << 20);
@@ -128,9 +128,8 @@ uint32_t DispatchCopyBytes(const MegaMoeTilingData& t)
 void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub)
 {
     const MegaMoeImpl::WorkspaceInfo ws(nullptr, &t, 1U, t.dedupMode != 0U);
-    const uint32_t reset_per_core =
-        static_cast<uint32_t>(CeilDiv(static_cast<uint64_t>(ws.flagResetElementCount),
-                                      static_cast<uint64_t>(t.blockAivNum)));
+    const uint32_t reset_per_core = static_cast<uint32_t>(
+        CeilDiv(static_cast<uint64_t>(ws.flagResetElementCount), static_cast<uint64_t>(t.blockAivNum)));
     const uint32_t reset_count = std::min(reset_per_core, static_cast<uint32_t>(DISPATCH_RESET_BATCH));
     const uint32_t reset_bytes = AlignUp(reset_count, uint32_t{MegaMoeImpl::INT32_PER_256B}) * 4U;
     const uint32_t quant_out = DispatchCopyBytes(t);
@@ -146,12 +145,10 @@ void SetSendMaskConfigs(MegaMoeTilingData& t, uint32_t ub)
     t.sendMaskCoreCountWithExtraExpert = experts % route_cores;
     const bool rail = MegaMoeImpl::UseDecodeRailRouting(&t);
     const uint64_t capacity = t.dedupMode != 0U ? static_cast<uint64_t>(MegaMoeImpl::DedupTokenCapacity(&t)) : 0ULL;
-    t.sendMaskConfigForCoreWithExtraExpert =
-        quantized_buffers::SendMaskConfig<MegaMoeSendMaskBufferConfig>(t, fixed, rail ? max_experts : base + 1U, ub,
-                                                                        capacity);
-    t.sendMaskConfigForCoreWithoutExtraExpert =
-        quantized_buffers::SendMaskConfig<MegaMoeSendMaskBufferConfig>(t, fixed, rail ? max_experts : base, ub,
-                                                                        capacity);
+    t.sendMaskConfigForCoreWithExtraExpert = quantized_buffers::SendMaskConfig<MegaMoeSendMaskBufferConfig>(
+        t, fixed, rail ? max_experts : base + 1U, ub, capacity);
+    t.sendMaskConfigForCoreWithoutExtraExpert = quantized_buffers::SendMaskConfig<MegaMoeSendMaskBufferConfig>(
+        t, fixed, rail ? max_experts : base, ub, capacity);
 }
 
 void DedupSetUnpermuteConfigs(MegaMoeTilingData& t, uint32_t ub)
@@ -179,14 +176,13 @@ void DedupSetUnpermuteConfigs(MegaMoeTilingData& t, uint32_t ub)
 void ValidateProbe8k(const MegaMoeTilingData& t, uint32_t ub)
 {
     using namespace MegaMoeImpl;
-    const uint64_t fixed = AlignUp(t.moeExpertPerRank * 3U, 8U) +
-        AlignUp(t.moeExpertPerRank * t.epWorldSize, 8U) + 2U * AlignUp(DedupTokenCapacity(&t), 8U) +
-        AlignUp(EP4_ORDER_WORDS, 8U);
-    TORCH_CHECK((fixed + 32U * EP4_PREPASS_WORDS) * sizeof(int32_t) <= DEDUP_MIN_UB_BYTES &&
-                DedupCombineUbBytes(t.h, t.topK) <= ub &&
-                DedupDeepDispatchUbBytes(DispatchCopyBytes(t), t.topK, t.maxOutputSize,
-                                         t.moeExpertPerRank, 64U) <= ub,
-                "8K probe exceeds Dedup UB budget");
+    const uint64_t fixed = AlignUp(t.moeExpertPerRank * 3U, 8U) + AlignUp(t.moeExpertPerRank * t.epWorldSize, 8U) +
+                           2U * AlignUp(DedupTokenCapacity(&t), 8U) + AlignUp(EP4_ORDER_WORDS, 8U);
+    TORCH_CHECK(
+        (fixed + 32U * EP4_PREPASS_WORDS) * sizeof(int32_t) <= DEDUP_MIN_UB_BYTES &&
+            DedupCombineUbBytes(t.h, t.topK) <= ub &&
+            DedupDeepDispatchUbBytes(DispatchCopyBytes(t), t.topK, t.maxOutputSize, t.moeExpertPerRank, 64U) <= ub,
+        "8K probe exceeds Dedup UB budget");
     TORCH_CHECK(uint64_t(t.maxOutputSize) * t.h * sizeof(uint16_t) <= UINT32_MAX,
                 "8K probe output byte offsets exceed uint32");
 }
@@ -234,8 +230,9 @@ Ep4DedupResult TryBuildEp4DedupTiling(const MegaMoeTilingData& base, int64_t int
 
     // Automatically bound SwiGLU copies to 208 KiB on 950PR (< 248 KiB UB) or with EP4_UB216=1.
     const bool limitUb = ReadToggle("DEEPEP_MEGAMOE_EP4_UB216", false) || platform.ub < 248U * 1024U;
-    const uint32_t dedupUb = ep4Extended && limitUb ? EP4_8K_UB_BYTES :
-                             limitUb ? std::min(platform.ub, EP4_PR_UB_BYTES) : platform.ub;
+    const uint32_t dedupUb = ep4Extended && limitUb ? EP4_8K_UB_BYTES
+                             : limitUb              ? std::min(platform.ub, EP4_PR_UB_BYTES)
+                                                    : platform.ub;
     const uint32_t copyBytes = DispatchCopyBytes(dt.h, dt.topK, true);
     const bool pipelineFits = dt.h % 128U == 0U && DedupCombineUbBytes(dt.h, dt.topK) <= dedupUb;
     if (!pipelineFits) return res;
@@ -251,11 +248,7 @@ Ep4DedupResult TryBuildEp4DedupTiling(const MegaMoeTilingData& base, int64_t int
     if (deepBytes > dedupUb) return res;
     dt.dedupPipelineOpt = DEDUP_DISPATCH_DEEP;
 
-    const Ep4PrefillOptions opts{
-        Ep4DefaultWsCombine(dt.bs),
-        true,
-        Ep4DefaultSlices8(dt.bs),
-        dt.bs <= 3276U};
+    const Ep4PrefillOptions opts{Ep4DefaultWsCombine(dt.bs), true, Ep4DefaultSlices8(dt.bs), dt.bs <= 3276U};
     const bool scheduled = SelectEp4S0Prefill(dt, copyBytes, opts);
     if (!scheduled) return res;
 
@@ -274,13 +267,12 @@ Ep4DedupResult TryBuildEp4DedupTiling(const MegaMoeTilingData& base, int64_t int
         dt.ep4S0ExpOpt |= EP4_EXP_W0_8;
     }
     if (orderActive) {
-        dt.prefillAiv1RowSlots = static_cast<uint8_t>(
-            (dt.prefillAiv1RowSlots & ~EP4_EXPERT_ORDER_MASK) |
-            EncodeEp4ExpertOrder(static_cast<uint8_t>(expertOrder)));
+        dt.prefillAiv1RowSlots = static_cast<uint8_t>((dt.prefillAiv1RowSlots & ~EP4_EXPERT_ORDER_MASK) |
+                                                      EncodeEp4ExpertOrder(static_cast<uint8_t>(expertOrder)));
     }
     if (mxfp8DedupCombine && dt.h % 256U == 0U) {
-        TORCH_CHECK(DedupCombineUbBytes(dt.h, dt.topK, EP4_DECOUPLED_COMBINE_OUT_SLOTS,
-                                        EP4_MXFP8_COMBINE_MAX_STRIDE, EP4_MXFP8_COMBINE_TEMP_BYTES) <= dedupUb,
+        TORCH_CHECK(DedupCombineUbBytes(dt.h, dt.topK, EP4_DECOUPLED_COMBINE_OUT_SLOTS, EP4_MXFP8_COMBINE_MAX_STRIDE,
+                                        EP4_MXFP8_COMBINE_TEMP_BYTES) <= dedupUb,
                     "MXFP8 Dedup Combine exceeds UB budget");
         dt.ep4S0ExpOpt |= EP4_EXP_MXFP8_DEDUP_COMBINE;
         dt.combineQuantMode = MXFP8_E4M3_COMM_QUANT;
@@ -515,21 +507,18 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                          shared_experts, platform_, ll);
     tiling_.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node);
     static_assert(sizeof(MegaMoeTilingData) == 224, "MegaMoE tiling ABI changed");
-    static_assert(offsetof(MegaMoeTilingData, groupedMatmulMode) == 52 &&
-                  offsetof(MegaMoeTilingData, dedupMode) == 53 &&
-                  offsetof(MegaMoeTilingData, decodeOpt) == 54 &&
-                  offsetof(MegaMoeTilingData, decodeEarlyShared) == 55 &&
-                  offsetof(MegaMoeTilingData, topoType) == 56 &&
-                  offsetof(MegaMoeTilingData, dedupPipelineOpt) == 68 &&
-                  offsetof(MegaMoeTilingData, ep4S0Prefill) == 69 &&
-                  offsetof(MegaMoeTilingData, ep4S0ExpOpt) == 70 &&
-                  offsetof(MegaMoeTilingData, dispatchBatchSlices) == 71 &&
-                  offsetof(MegaMoeTilingData, combineSyncSlotCountPerExpert) == 72 &&
-                  offsetof(MegaMoeTilingData, isPerExpertWeightTensor) == 208 &&
-                  offsetof(MegaMoeTilingData, sharedWeightList) == 209 &&
-                  offsetof(MegaMoeTilingData, numMaxTokensPerRank) == 212 &&
-                  offsetof(MegaMoeTilingData, dispatchRanksPerNode) == 216,
-                  "MegaMoE tiling field offsets changed");
+    static_assert(
+        offsetof(MegaMoeTilingData, groupedMatmulMode) == 52 && offsetof(MegaMoeTilingData, dedupMode) == 53 &&
+            offsetof(MegaMoeTilingData, decodeOpt) == 54 && offsetof(MegaMoeTilingData, decodeEarlyShared) == 55 &&
+            offsetof(MegaMoeTilingData, topoType) == 56 && offsetof(MegaMoeTilingData, dedupPipelineOpt) == 68 &&
+            offsetof(MegaMoeTilingData, ep4S0Prefill) == 69 && offsetof(MegaMoeTilingData, ep4S0ExpOpt) == 70 &&
+            offsetof(MegaMoeTilingData, dispatchBatchSlices) == 71 &&
+            offsetof(MegaMoeTilingData, combineSyncSlotCountPerExpert) == 72 &&
+            offsetof(MegaMoeTilingData, isPerExpertWeightTensor) == 208 &&
+            offsetof(MegaMoeTilingData, sharedWeightList) == 209 &&
+            offsetof(MegaMoeTilingData, numMaxTokensPerRank) == 212 &&
+            offsetof(MegaMoeTilingData, dispatchRanksPerNode) == 216,
+        "MegaMoE tiling field offsets changed");
     int64_t workspace_bytes = ll ? 0 : MegaMoeImpl::WorkspaceInfo(nullptr, &tiling_).workspaceSize;
     if (!ll && !requires_optimized_) {
         auto dedup = TryBuildEp4DedupTiling(tiling_, intermediate, ranks_per_node, symmetric_bytes, platform_, true);

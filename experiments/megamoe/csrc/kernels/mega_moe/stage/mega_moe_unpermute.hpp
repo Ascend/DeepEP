@@ -89,8 +89,8 @@ __aicore__ inline void LoadMoeExpertInput(const TokenUnpermuteConfig& context, c
 // Each BF16 word is the high half of one FP32 word. Preserve the separate
 // FP32 multiply and add and the first route's signed zero.
 template <bool First, bool Weighted = true>
-__simd_vf__ inline void AccumulateBf16InterleavedVF(__ubuf__ uint16_t* input, __ubuf__ float* sum,
-                                                     float weight, uint16_t pairs)
+__simd_vf__ inline void AccumulateBf16InterleavedVF(__ubuf__ uint16_t* input, __ubuf__ float* sum, float weight,
+                                                    uint16_t pairs)
 {
     constexpr uint32_t lanes = 64U;
     Reg::RegTensor<uint16_t> zero, packed;
@@ -123,8 +123,8 @@ __simd_vf__ inline void AccumulateBf16InterleavedVF(__ubuf__ uint16_t* input, __
 
 __aicore__ inline bool UseInterleavedUnpermute(const MoeStageCommonConfig& common, const Params& params)
 {
-    return params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 &&
-           common.tokenHiddenDim % 128U == 0U && common.tokenHiddenDim / 128U <= 65535U;
+    return params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 && common.tokenHiddenDim % 128U == 0U &&
+           common.tokenHiddenDim / 128U <= 65535U;
 }
 
 // 累加一个 token 对应的全部 MoE 专家输入。
@@ -134,21 +134,20 @@ struct DedupUnpermuteSlots {
 };
 
 __aicore__ inline LocalTensor<int32_t> LoadDedupUnpermuteIds(const MoeStageCommonConfig& common, const Params& params,
-                                                           uint32_t token, uint32_t count, uint32_t bytes)
+                                                             uint32_t token, uint32_t count, uint32_t bytes)
 {
     auto ids = LocalTensor<int32_t>(TPosition::VECCALC, 0U, bytes / sizeof(int32_t));
     GlobalTensor<int32_t> idsGm;
     idsGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
     SyncFuncStatic<HardEvent::S_MTE2, SYNC_EVENT_ID6>();
     DataCopyPad(ids, idsGm[uint64_t(token) * common.topK],
-                {1U, count * common.topK * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U},
-                {false, 0U, 0U, 0U});
+                {1U, count * common.topK * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U}, {false, 0U, 0U, 0U});
     SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID6>();
     return ids;
 }
 
 __aicore__ inline DedupUnpermuteSlots GetDedupUnpermuteSlots(const MoeStageCommonConfig& common,
-                                                            LocalTensor<int32_t> ids)
+                                                             LocalTensor<int32_t> ids)
 {
     uint32_t firstSlot[8]{};
     DedupUnpermuteSlots result{};
@@ -205,17 +204,20 @@ __aicore__ inline void AccumulateMoeExpertsForToken(const TokenUnpermuteConfig& 
                 DataCopy(dataInBf16, expandedX[expertInputIndex * common.tokenHiddenDim], common.tokenHiddenDim);
                 SetFlag<HardEvent::MTE2_V>(event);
                 WaitFlag<HardEvent::MTE2_V>(event);
-                float weight = DedupKernel ? ((slots.weighted & bit)
-                                                  ? 1.0F
-                                                  : scratch.topKWeightsTensor.GetValue(localIdx * common.topK + expertIdx))
-                                           : maskedWeight;
+                float weight = DedupKernel
+                                   ? ((slots.weighted & bit)
+                                          ? 1.0F
+                                          : scratch.topKWeightsTensor.GetValue(localIdx * common.topK + expertIdx))
+                                   : maskedWeight;
                 auto input = reinterpret_cast<__ubuf__ uint16_t*>(dataInBf16.GetPhyAddr());
                 auto sum = reinterpret_cast<__ubuf__ float*>(scratch.dataResFp32Tensor.GetPhyAddr());
                 uint16_t pairs = static_cast<uint16_t>(common.tokenHiddenDim / 128U);
                 PipeBarrier<PIPE_V>();
                 if (DedupKernel && (slots.weighted & bit)) {
-                    if (firstInput) asc_vf_call<AccumulateBf16InterleavedVF<true, false>>(input, sum, 1.0F, pairs);
-                    else asc_vf_call<AccumulateBf16InterleavedVF<false, false>>(input, sum, 1.0F, pairs);
+                    if (firstInput)
+                        asc_vf_call<AccumulateBf16InterleavedVF<true, false>>(input, sum, 1.0F, pairs);
+                    else
+                        asc_vf_call<AccumulateBf16InterleavedVF<false, false>>(input, sum, 1.0F, pairs);
                 } else if (firstInput) {
                     asc_vf_call<AccumulateBf16InterleavedVF<true>>(input, sum, weight, pairs);
                 } else {
@@ -298,8 +300,7 @@ __aicore__ inline void AccumulateSharedExpertForToken(const MoeStageCommonConfig
     SetFlag<HardEvent::V_MTE2>(event);
 }
 
-template <uint8_t CombineMode, typename TopkWeightsType, bool TopkWeightsPrefetch, uint32_t Gmm1TileM,
-          bool DedupKernel>
+template <uint8_t CombineMode, typename TopkWeightsType, bool TopkWeightsPrefetch, uint32_t Gmm1TileM, bool DedupKernel>
 __aicore__ inline void ProcessTokenUnpermuteBatch(
     const TokenUnpermuteConfig& context, const MoeStageCommonConfig& common, const Params& params,
     TokenUnpermuteScratch& scratch, const MegaMoeUnpermuteBufferConfig& bufferConfig,
@@ -318,14 +319,12 @@ __aicore__ inline void ProcessTokenUnpermuteBatch(
     for (int32_t bufferIdx = 0; bufferIdx < bufferConfig.inputBufferCount; ++bufferIdx) {
         SetFlag<HardEvent::V_MTE2>(static_cast<TEventID>(bufferIdx));
     }
-    if constexpr ((CombineMode == COMBINE_NO_QUANT || CombineMode == MXFP8_E4M3_COMM_QUANT) &&
-                  DedupKernel && !TopkWeightsPrefetch) {
-        const bool enablePrefetch = (CombineMode == COMBINE_NO_QUANT)
-            ? UseInterleavedUnpermute(common, params)
-            : true;
-        if (enablePrefetch &&
-            batchTokenCount <= static_cast<int32_t>(DEDUP_ID_BATCH_TOKENS) && common.sharedExpertNum == 0U &&
-            bufferConfig.inputBufferCount >= 2 && (params.tilingData->dedupMode & DEDUP_COMBINE) != 0U) {
+    if constexpr ((CombineMode == COMBINE_NO_QUANT || CombineMode == MXFP8_E4M3_COMM_QUANT) && DedupKernel &&
+                  !TopkWeightsPrefetch) {
+        const bool enablePrefetch = (CombineMode == COMBINE_NO_QUANT) ? UseInterleavedUnpermute(common, params) : true;
+        if (enablePrefetch && batchTokenCount <= static_cast<int32_t>(DEDUP_ID_BATCH_TOKENS) &&
+            common.sharedExpertNum == 0U && bufferConfig.inputBufferCount >= 2 &&
+            (params.tilingData->dedupMode & DEDUP_COMBINE) != 0U) {
             DedupUnpermuteSlots batchSlots[DEDUP_ID_BATCH_TOKENS];
             for (int32_t t = 0; t < batchTokenCount; ++t) {
                 batchSlots[t] = GetDedupUnpermuteSlots(common, dedupIds[t * common.topK]);
@@ -333,11 +332,12 @@ __aicore__ inline void ProcessTokenUnpermuteBatch(
             const uint32_t numBufs = static_cast<uint32_t>(bufferConfig.inputBufferCount);
             const uint32_t prefetchDepth = numBufs < 4U ? numBufs : 4U;
             const uint32_t copyElems = (CombineMode == COMBINE_NO_QUANT)
-                ? common.tokenHiddenDim
-                : (context.quantTokenSizeBytes / sizeof(bfloat16_t));
-            const uint32_t nScale = (CombineMode == COMBINE_NO_QUANT)
-                ? 0U
-                : Ops::Base::CeilDiv(common.tokenHiddenDim, static_cast<uint32_t>(MXFP_SCALE_GROUP_NUM));
+                                           ? common.tokenHiddenDim
+                                           : (context.quantTokenSizeBytes / sizeof(bfloat16_t));
+            const uint32_t nScale =
+                (CombineMode == COMBINE_NO_QUANT)
+                    ? 0U
+                    : Ops::Base::CeilDiv(common.tokenHiddenDim, static_cast<uint32_t>(MXFP_SCALE_GROUP_NUM));
             const uint16_t pairs = static_cast<uint16_t>(common.tokenHiddenDim / 128U);
             int32_t prodTok = 0;
             uint32_t prodSlot = 0U;
@@ -360,8 +360,8 @@ __aicore__ inline void ProcessTokenUnpermuteBatch(
                     const uint32_t buf = produced % numBufs;
                     const TEventID ev = static_cast<TEventID>(buf);
                     WaitFlag<HardEvent::V_MTE2>(ev);
-                    const uint64_t idx = static_cast<uint64_t>(jobOffset + batchTokenOffset + prodTok) * common.topK +
-                                         prodSlot;
+                    const uint64_t idx =
+                        static_cast<uint64_t>(jobOffset + batchTokenOffset + prodTok) * common.topK + prodSlot;
                     LocalTensor<bfloat16_t> dst = scratch.dataResTensor[(buf + 1U) * bufferConfig.bf16SlotElementCount];
                     DataCopy(dst, expandedX[idx * copyElems], copyElems);
                     SetFlag<HardEvent::MTE2_V>(ev);
@@ -383,40 +383,45 @@ __aicore__ inline void ProcessTokenUnpermuteBatch(
                     LocalTensor<bfloat16_t> dataInBf16 =
                         scratch.dataResTensor[(buf + 1U) * bufferConfig.bf16SlotElementCount];
                     const bool preWeighted = (slots.weighted & bit) != 0U;
-                    const float weight = preWeighted ? 1.0F : scratch.topKWeightsTensor.GetValue(localIdx * common.topK + slot);
+                    const float weight =
+                        preWeighted ? 1.0F : scratch.topKWeightsTensor.GetValue(localIdx * common.topK + slot);
                     WaitFlag<HardEvent::MTE2_V>(ev);
                     if constexpr (CombineMode == COMBINE_NO_QUANT) {
                         auto input = reinterpret_cast<__ubuf__ uint16_t*>(dataInBf16.GetPhyAddr());
                         auto sum = reinterpret_cast<__ubuf__ float*>(scratch.dataResFp32Tensor.GetPhyAddr());
                         if (first) {
-                            if (preWeighted) asc_vf_call<AccumulateBf16InterleavedVF<true, false>>(input, sum, 1.0F, pairs);
-                            else asc_vf_call<AccumulateBf16InterleavedVF<true, true>>(input, sum, weight, pairs);
+                            if (preWeighted)
+                                asc_vf_call<AccumulateBf16InterleavedVF<true, false>>(input, sum, 1.0F, pairs);
+                            else
+                                asc_vf_call<AccumulateBf16InterleavedVF<true, true>>(input, sum, weight, pairs);
                             first = false;
                         } else {
-                            if (preWeighted) asc_vf_call<AccumulateBf16InterleavedVF<false, false>>(input, sum, 1.0F, pairs);
-                            else asc_vf_call<AccumulateBf16InterleavedVF<false, true>>(input, sum, weight, pairs);
+                            if (preWeighted)
+                                asc_vf_call<AccumulateBf16InterleavedVF<false, false>>(input, sum, 1.0F, pairs);
+                            else
+                                asc_vf_call<AccumulateBf16InterleavedVF<false, true>>(input, sum, weight, pairs);
                         }
                     } else {
                         if (first) {
                             if (preWeighted) {
                                 Mxfp8::DeQuantAccumMxFp8<fp8_e4m3fn_t, bfloat16_t, true, false>(
-                                    dataInBf16, scratch.dataResFp32Tensor, scratch.bf16ScaleTensor, scratch.fp32ScaleTensor,
-                                    nScale, common.tokenHiddenDim, 1.0F);
+                                    dataInBf16, scratch.dataResFp32Tensor, scratch.bf16ScaleTensor,
+                                    scratch.fp32ScaleTensor, nScale, common.tokenHiddenDim, 1.0F);
                             } else {
                                 Mxfp8::DeQuantAccumMxFp8<fp8_e4m3fn_t, bfloat16_t, true, true>(
-                                    dataInBf16, scratch.dataResFp32Tensor, scratch.bf16ScaleTensor, scratch.fp32ScaleTensor,
-                                    nScale, common.tokenHiddenDim, weight);
+                                    dataInBf16, scratch.dataResFp32Tensor, scratch.bf16ScaleTensor,
+                                    scratch.fp32ScaleTensor, nScale, common.tokenHiddenDim, weight);
                             }
                             first = false;
                         } else {
                             if (preWeighted) {
                                 Mxfp8::DeQuantAccumMxFp8<fp8_e4m3fn_t, bfloat16_t, false, false>(
-                                    dataInBf16, scratch.dataResFp32Tensor, scratch.bf16ScaleTensor, scratch.fp32ScaleTensor,
-                                    nScale, common.tokenHiddenDim, 1.0F);
+                                    dataInBf16, scratch.dataResFp32Tensor, scratch.bf16ScaleTensor,
+                                    scratch.fp32ScaleTensor, nScale, common.tokenHiddenDim, 1.0F);
                             } else {
                                 Mxfp8::DeQuantAccumMxFp8<fp8_e4m3fn_t, bfloat16_t, false, true>(
-                                    dataInBf16, scratch.dataResFp32Tensor, scratch.bf16ScaleTensor, scratch.fp32ScaleTensor,
-                                    nScale, common.tokenHiddenDim, weight);
+                                    dataInBf16, scratch.dataResFp32Tensor, scratch.bf16ScaleTensor,
+                                    scratch.fp32ScaleTensor, nScale, common.tokenHiddenDim, weight);
                             }
                         }
                     }

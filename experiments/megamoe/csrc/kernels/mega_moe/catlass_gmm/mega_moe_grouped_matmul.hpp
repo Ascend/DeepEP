@@ -216,12 +216,11 @@ protected:
             auto tileA = tla::GetTile(a, tla::MakeCoord(m, 0), tla::MakeShape(rows, config_.k));
             auto tileSA = tla::GetTile(sa, tla::MakeCoord(m, 0), tla::MakeShape(rows, config_.scaleK));
             auto tileSB0 = tla::GetTile(sb, tla::MakeCoord(0, weightN), tla::MakeShape(config_.scaleK, 256U));
-            auto tileSB1 =
-                tla::GetTile(sb, tla::MakeCoord(0, weightN + 256U), tla::MakeShape(config_.scaleK, 256U));
+            auto tileSB1 = tla::GetTile(sb, tla::MakeCoord(0, weightN + 256U), tla::MakeShape(config_.scaleK, 256U));
             auto tileC0 = tla::GetTile(c, tla::MakeCoord(m, weightN), tla::MakeShape(rows, 256U));
             auto tileC1 = tla::GetTile(c, tla::MakeCoord(m, weightN + 256U), tla::MakeShape(rows, 256U));
-            block_.ComputePairN512(tileA, tileC0, tileC1, Catlass::GemmCoord{rows, 256U, config_.k}, tileSA,
-                                   tileSB0, tileSB1);
+            block_.ComputePairN512(tileA, tileC0, tileC1, Catlass::GemmCoord{rows, 256U, config_.k}, tileSA, tileSB0,
+                                   tileSB1);
             return;
         }
         ComputeProjection(m, weightN, rows, 256U, weightN);
@@ -253,8 +252,14 @@ class CatlassGmm1 : private detail::A8W4MatmulPipeline<Config> {
 public:
     __aicore__ inline CatlassGmm1() = default;
 
-    __aicore__ inline void EnableDeferredGmm1Fix() { deferGmm1Fix_ = true; }
-    __aicore__ inline bool HasPendingGmm1Fix() const { return pendingGmm1Ready_ != nullptr; }
+    __aicore__ inline void EnableDeferredGmm1Fix()
+    {
+        deferGmm1Fix_ = true;
+    }
+    __aicore__ inline bool HasPendingGmm1Fix() const
+    {
+        return pendingGmm1Ready_ != nullptr;
+    }
 
     __aicore__ inline void RetireGmm1Fix(int32_t& sequence)
     {

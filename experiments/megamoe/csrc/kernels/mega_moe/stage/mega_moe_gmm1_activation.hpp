@@ -207,8 +207,8 @@ __aicore__ inline void Gmm1AicMmadGeneric(WorkSet& workSet, const GMMAddrInfo& g
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
         uint32_t kLoc = Get<K_VALUE>(blockCoord);
-        AscendTimerTileScope tileTimer(IsShared ? gmmAddrInfo.timer : nullptr, AscendTimer::AIC_SHARED_GMM1,
-                                       mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
+        AscendTimerTileScope tileTimer(IsShared ? gmmAddrInfo.timer : nullptr, AscendTimer::AIC_SHARED_GMM1, mLoc, nLoc,
+                                       Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
         auto gmBlockA = workSet.gmA.Slice(Te::MakeCoord(mLoc, kLoc),
                                           Te::MakeShape(Get<M_VALUE>(actualShape), Get<K_VALUE>(actualShape)));
         auto gmBlockScaleA =
@@ -504,8 +504,8 @@ __aicore__ inline void Gmm1Aiv1PrefetchEpilogueTileA8W4(ActivationQuantOp& activ
 // 非 Prefetch 路径的 AIV1 从 GM 取回完整 A8W4 GMM1 tile 并执行 SwiGLU/量化。
 template <typename ElementC, typename MakeLayoutC, typename TensorC, typename ActivationQuantOp, typename Config>
 __aicore__ inline void Gmm1Aiv1EpilogueRowsA8W4(ActivationQuantOp& activationQuantOp, TensorC& l0cOutGm,
-                                                const Config& config, uint32_t rows, uint32_t cols,
-                                                uint32_t mLoc, uint32_t nLoc)
+                                                const Config& config, uint32_t rows, uint32_t cols, uint32_t mLoc,
+                                                uint32_t nLoc)
 {
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
     AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
@@ -556,8 +556,7 @@ __aicore__ inline void Gmm1Aiv1EpilogueTileA8W4(ActivationQuantOp& activationQua
     const uint32_t chunk = rowLimit < L1_TILE_M_128 ? rowLimit : L1_TILE_M_128;
     do {
         const uint32_t step = rows > rowLimit ? chunk : rows;
-        Gmm1Aiv1EpilogueRowsA8W4<ElementC, MakeLayoutC>(activationQuantOp, l0cOutGm, config,
-                                                       step, cols, mLoc, nLoc);
+        Gmm1Aiv1EpilogueRowsA8W4<ElementC, MakeLayoutC>(activationQuantOp, l0cOutGm, config, step, cols, mLoc, nLoc);
         mLoc += step;
         rows -= step;
     } while (rows > 0U);

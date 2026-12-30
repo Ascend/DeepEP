@@ -70,10 +70,12 @@ struct CachedDedupScratch {
 };
 
 template <typename ActivationType, bool ExpertOrder = false>
-__aicore__ inline CachedDedupRoutes IssueCachedDedupRoutes(
-    const Params& params, const MoeStageCommonConfig& common, const TokenDispatchConfig& config,
-    const TokenDispatchScratch<ActivationType>& dispatch, uint32_t srcRank, uint32_t& expert,
-    LocalTensor<int32_t> routes, TEventID event, uint32_t prefixWords = 0U)
+__aicore__ inline CachedDedupRoutes IssueCachedDedupRoutes(const Params& params, const MoeStageCommonConfig& common,
+                                                           const TokenDispatchConfig& config,
+                                                           const TokenDispatchScratch<ActivationType>& dispatch,
+                                                           uint32_t srcRank, uint32_t& expert,
+                                                           LocalTensor<int32_t> routes, TEventID event,
+                                                           uint32_t prefixWords = 0U)
 {
     while (expert < common.moeExpertPerRank) {
         const uint32_t localExpert = expert++;
@@ -81,12 +83,12 @@ __aicore__ inline CachedDedupRoutes IssueCachedDedupRoutes(
         const uint32_t begin = pair == 0U ? 0U : dispatch.cumsumInfoTensor.GetValue(pair - 1U);
         const uint32_t end = dispatch.cumsumInfoTensor.GetValue(pair);
         if (begin == end) continue;
-        const uint32_t expertBegin = localExpert == 0U ? 0U :
-                                         dispatch.cumsumInfoTensor.GetValue(localExpert * common.worldSize - 1U);
+        const uint32_t expertBegin =
+            localExpert == 0U ? 0U : dispatch.cumsumInfoTensor.GetValue(localExpert * common.worldSize - 1U);
         const uint32_t physicalPair = RoutePair<ExpertOrder>(localExpert, common.worldSize, srcRank, prefixWords);
         GlobalTensor<int32_t> route;
-        route.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(
-            params.peermemInfo.maskRecvPtr + physicalPair * config.routeIndexAlignSize));
+        route.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.maskRecvPtr +
+                                                                physicalPair * config.routeIndexAlignSize));
         WaitFlag<HardEvent::S_MTE2>(event);
         DataCopyPad(routes, route, {1U, (end - begin) * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U},
                     {false, 0U, 0U, 0U});
@@ -97,10 +99,10 @@ __aicore__ inline CachedDedupRoutes IssueCachedDedupRoutes(
 }
 
 template <uint32_t TileM>
-__aicore__ inline void CacheDedupMatches(
-    const MoeStageCommonConfig& common, const MoeSyncWorkspaceLayout& sync, uint32_t tokenBegin, uint32_t tokenEnd,
-    const CachedDedupRoutes& current, LocalTensor<int32_t> route, const CachedDedupScratch& scratch, uint32_t& used,
-    uint32_t srcRank)
+__aicore__ inline void CacheDedupMatches(const MoeStageCommonConfig& common, const MoeSyncWorkspaceLayout& sync,
+                                         uint32_t tokenBegin, uint32_t tokenEnd, const CachedDedupRoutes& current,
+                                         LocalTensor<int32_t> route, const CachedDedupScratch& scratch, uint32_t& used,
+                                         uint32_t srcRank)
 {
     const uint32_t groupWords = DedupGroupWords(common.topK);
     const uint32_t lo = tokenBegin == 0U ? 0U : DedupRouteLowerBound(route, current.count, tokenBegin * common.topK);
@@ -166,13 +168,13 @@ __aicore__ inline void PackEp4LastRows(const CachedDedupScratch& scratch, uint32
         }
         desc.SetValue(ROW_RANK, uint32_t(desc.GetValue(ROW_RANK)) | (upper << EP4_UPPER_SHIFT) |
                                     ((top & EP4_SPILL_BIT) << EP4_SPILL_SHIFT));
-        desc.SetValue(ROW_FLAGS, DEDUP_GROUP | DEDUP_LAST | (mask << EP4_MASK_SHIFT) |
-                                     (high << EP4_HIGH_SHIFT) | (top << EP4_TOP_SHIFT));
+        desc.SetValue(ROW_FLAGS, DEDUP_GROUP | DEDUP_LAST | (mask << EP4_MASK_SHIFT) | (high << EP4_HIGH_SHIFT) |
+                                     (top << EP4_TOP_SHIFT));
     }
 }
 
-__aicore__ inline void EmitCachedDedupRows(
-    const Params& params, const MoeStageCommonConfig& common, const CachedDedupScratch& scratch)
+__aicore__ inline void EmitCachedDedupRows(const Params& params, const MoeStageCommonConfig& common,
+                                           const CachedDedupScratch& scratch)
 {
     GlobalTensor<int32_t> gm;
     gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.dedupRowsPtr));
@@ -207,8 +209,7 @@ __aicore__ __attribute__((noinline)) void BuildCachedDedupRowDescriptors(
         constexpr uint32_t matchWords = 1U;
         const uint32_t descSlots = common.topK;
         const uint32_t wordsPerToken = groupWords + matchWords + descSlots * DEDUP_ROW_WORDS;
-        const uint32_t capacity = (DEDUP_MIN_UB_BYTES / sizeof(int32_t) - fixedWords) /
-                                      wordsPerToken / 32U * 32U;
+        const uint32_t capacity = (DEDUP_MIN_UB_BYTES / sizeof(int32_t) - fixedWords) / wordsPerToken / 32U * 32U;
         const uint32_t lanesPerRank = Ops::Base::CeilDiv(job.totalJobs, common.worldSize);
         const uint32_t tokensPerLane = Ops::Base::CeilDiv(maxTokens, lanesPerRank);
         const uint32_t target = Ops::Base::CeilAlign(tokensPerLane, 32U);
@@ -224,8 +225,8 @@ __aicore__ __attribute__((noinline)) void BuildCachedDedupRowDescriptors(
         pos += chunk * matchWords;
         scratch.experts = LocalTensor<int32_t>(TPosition::VECCALC, pos * sizeof(int32_t), expertWords);
         pos += expertWords;
-        scratch.desc = LocalTensor<int32_t>(TPosition::VECCALC, pos * sizeof(int32_t),
-                                           descSlots * chunk * DEDUP_ROW_WORDS);
+        scratch.desc =
+            LocalTensor<int32_t>(TPosition::VECCALC, pos * sizeof(int32_t), descSlots * chunk * DEDUP_ROW_WORDS);
         GlobalTensor<int32_t> groups;
         groups.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.dedupGroupsPtr));
         // A 192 B packed group permits arbitrary token boundaries. The
@@ -255,8 +256,8 @@ __aicore__ __attribute__((noinline)) void BuildCachedDedupRowDescriptors(
                     params, common, config, dispatch, rank, expert, scratch.routes[next * routeWords],
                     static_cast<TEventID>(next), prefixWords);
                 WaitFlag<HardEvent::MTE2_S>(static_cast<TEventID>(slot));
-                CacheDedupMatches<TileM>(
-                    common, sync, lo, hi, current, scratch.routes[slot * routeWords], scratch, used, rank);
+                CacheDedupMatches<TileM>(common, sync, lo, hi, current, scratch.routes[slot * routeWords], scratch,
+                                         used, rank);
                 SetFlag<HardEvent::S_MTE2>(static_cast<TEventID>(slot));
                 slot = next;
                 current = following;

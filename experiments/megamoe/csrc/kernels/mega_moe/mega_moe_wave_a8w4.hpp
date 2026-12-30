@@ -20,9 +20,9 @@ namespace MegaMoeImpl {
 
 #define TemplateMegaMoeA8W4WaveTypeClass                                                                    \
     typename XType, typename OutputType, typename TopkWeightsType, typename Weight1Type, int32_t QuantMode, \
-        int32_t CombineQuantMode, bool TopkWeightsPrefetch, bool FuseGateUp, typename SharedWeightType, \
+        int32_t CombineQuantMode, bool TopkWeightsPrefetch, bool FuseGateUp, typename SharedWeightType,     \
         bool DedupKernel, bool ExpertOrder
-#define TemplateMegaMoeA8W4WaveTypeFunc \
+#define TemplateMegaMoeA8W4WaveTypeFunc                                                                            \
     XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, CombineQuantMode, TopkWeightsPrefetch, FuseGateUp, \
         SharedWeightType, DedupKernel, ExpertOrder
 
@@ -32,9 +32,8 @@ template <typename XType, typename OutputType, typename TopkWeightsType, typenam
 class MegaMoeA8W4Wave : public MegaMoe<XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, CombineQuantMode,
                                        TopkWeightsPrefetch, SharedWeightType, DedupKernel> {
 private:
-    using MegaMoeBase =
-        MegaMoe<XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, CombineQuantMode, TopkWeightsPrefetch,
-                SharedWeightType, DedupKernel>;
+    using MegaMoeBase = MegaMoe<XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, CombineQuantMode,
+                                TopkWeightsPrefetch, SharedWeightType, DedupKernel>;
     friend MegaMoeBase;
     static constexpr bool kTokenCombine = MegaMoeBase::kA8W4TokenCombine;
     static constexpr bool SharedWeightFp8 = MegaMoeBase::SharedWeightFp8;
@@ -148,8 +147,7 @@ private:
 
         __aicore__ inline bool Owns(const AivTaskCursor& cursor) const
         {
-            return cursor.wave > firstWave ||
-                   (cursor.wave == firstWave && cursor.slice.begin.expertIdx >= firstExpert);
+            return cursor.wave > firstWave || (cursor.wave == firstWave && cursor.slice.begin.expertIdx >= firstExpert);
         }
     };
     uint32_t activationRowLimit_ = GMM1_TILE_M;
@@ -216,14 +214,12 @@ private:
 
         __aicore__ inline void Init(GM_ADDR base, uint32_t pairIdx)
         {
-            state = reinterpret_cast<__gm__ uint32_t*>(base) +
-                    static_cast<uint64_t>(pairIdx) * INT_CACHELINE;
+            state = reinterpret_cast<__gm__ uint32_t*>(base) + static_cast<uint64_t>(pairIdx) * INT_CACHELINE;
         }
 
         __aicore__ inline uint32_t Load() const
         {
-            return static_cast<uint32_t>(
-                AscendC::ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(state)));
+            return static_cast<uint32_t>(AscendC::ReadGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(state)));
         }
 
         __aicore__ inline bool IsExhausted(uint32_t totalBatches) const
@@ -265,8 +261,8 @@ private:
         return adjacent && sliceCount < EP4_COMBINE_SLICES &&
                joinedRows <= uint64_t(waveCombineJob_.totalJobs) * DEDUP_COMBINE_BATCH_ROWS;
     }
-    __aicore__ inline void AccumulateWsSlice(WsCombineDesc& desc, uint64_t wave,
-                                             const ExpertTokenPosition& begin, uint64_t end) const
+    __aicore__ inline void AccumulateWsSlice(WsCombineDesc& desc, uint64_t wave, const ExpertTokenPosition& begin,
+                                             uint64_t end) const
     {
         if (desc.sliceCount == 0U) {
             desc.firstRow = static_cast<uint32_t>(begin.globalTokenIndex);
@@ -299,8 +295,7 @@ private:
     __aicore__ inline bool NextGmm2Completion(AivTaskCursor& cursor, const uint32_t* cachedCounts = nullptr);
     __aicore__ inline bool ReceiveAndAdvanceGmm2Completion(AivTaskCursor& cursor, int32_t& completedSequence,
                                                            const uint32_t* cachedCounts = nullptr);
-    static constexpr uint32_t kCompletionCredits =
-        kTokenCombine && !TopkWeightsPrefetch && !FuseGateUp ? 8U : 1U;
+    static constexpr uint32_t kCompletionCredits = kTokenCombine && !TopkWeightsPrefetch && !FuseGateUp ? 8U : 1U;
     static constexpr int32_t kUrgentPending = kCompletionCredits > 1U ? 4U : 1U;
     __aicore__ inline bool UsesAivGmm2Completion() const
     {
@@ -353,10 +348,9 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunGmm1
         gmmAddrInfo, state, tokenStartIndexInExpert, gmm1TilesPerMGroup);
     gmmAddrInfo.timer = timer_.Enabled() ? &timer_ : nullptr;
     if (UsesAivGmm2Completion()) gmmAddrInfo.routedA8W4Pipeline = &gmm1CatlassContext_;
-    gmmAddrInfo.singleUsePackedWeight = params_.tilingData->dispatchBatchSlices != 0U &&
-                                        tokenStartIndexInExpert == 0U &&
-                                        sliceTokenCount == static_cast<uint32_t>(Get<M_VALUE>(state.problemShape)) &&
-                                        sliceTokenCount <= GMM1_TILE_M;
+    gmmAddrInfo.singleUsePackedWeight =
+        params_.tilingData->dispatchBatchSlices != 0U && tokenStartIndexInExpert == 0U &&
+        sliceTokenCount == static_cast<uint32_t>(Get<M_VALUE>(state.problemShape)) && sliceTokenCount <= GMM1_TILE_M;
     ProblemShape sliceProblemShape = state.problemShape;
     Get<M_VALUE>(sliceProblemShape) = sliceTokenCount;
     timer_.SetSlice(state.expertIdx, tokenStartIndexInExpert, sliceTokenCount);
@@ -393,8 +387,8 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Dispatc
     if (batchSlices != 0U) {
         for (uint32_t i = 1; i < batchSlices && IsPositionWithinWave(range.end, waveMGroupCount, waveId); ++i) {
             const auto next = PlanNextExpertTokenRangeInWave<GMM1_TILE_M>(
-                params_.workspaceInfo.expertRevTokenNumsPtr, countWorkspace_, commonConfig_.moeExpertPerRank,
-                waveLimit, waveMGroupCount, range.end, cachedCounts);
+                params_.workspaceInfo.expertRevTokenNumsPtr, countWorkspace_, commonConfig_.moeExpertPerRank, waveLimit,
+                waveMGroupCount, range.end, cachedCounts);
             range.end = next.end;
         }
     }
@@ -422,7 +416,8 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Dispatc
         // 只改变行排列，token metadata 随行写出；GMM 和 Combine 的 slice/ready 边界不变。
         if constexpr (DedupKernel) {
             DispatchDeepDedupRange<ActivationType, QuantScaleOutType, GMM1_TILE_M>(
-                params_, commonConfig_, tokenDispatchConfig_, tokenDispatchScratch_, dispatchJob, g_winRankAddr_, range);
+                params_, commonConfig_, tokenDispatchConfig_, tokenDispatchScratch_, dispatchJob, g_winRankAddr_,
+                range);
         } else if (commonConfig_.tokenNum <= W4A8_SMALL_BATCH_MAX_TOKENS) {
             DispatchTokenRange<ActivationType, QuantScaleOutType, GMM1_TILE_M, TopkWeightsPrefetch>(
                 tokenDispatchConfig_, commonConfig_, dispatchJob, syncWorkspaceLayout_, params_, g_winRankAddr_,
@@ -462,10 +457,9 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::NextAiv
         if (cursor.position.expertIdx >= commonConfig_.moeExpertPerRank) {
             return false;
         }
-        cursor.slice = PlanNextExpertTokenRangeInWave<GMM1_TILE_M>(params_.workspaceInfo.expertRevTokenNumsPtr,
-                                                                   countWorkspace_, commonConfig_.moeExpertPerRank,
-                                                                   WaveMGroupLimit(cursor.wave), cursor.mGroups,
-                                                                   cursor.position, cachedCounts);
+        cursor.slice = PlanNextExpertTokenRangeInWave<GMM1_TILE_M>(
+            params_.workspaceInfo.expertRevTokenNumsPtr, countWorkspace_, commonConfig_.moeExpertPerRank,
+            WaveMGroupLimit(cursor.wave), cursor.mGroups, cursor.position, cachedCounts);
         cursor.position = cursor.slice.end;
         uint32_t rows = static_cast<uint32_t>(cursor.slice.end.globalTokenIndex - cursor.slice.begin.globalTokenIndex);
         if (rows == 0U) {
@@ -588,8 +582,8 @@ MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::GetTailSplit(uint32_t halfWave
         if constexpr (g_coreType == AIV && DedupKernel && !SharedWeightFp8 && !TopkWeightsPrefetch) {
             if (ubBulk) return static_cast<uint32_t>(localCounts.GetValue(expert));
         }
-        return GetExpertTokenCountFromWorkspace(params_.workspaceInfo.expertRevTokenNumsPtr,
-                                                countWorkspace_, commonConfig_.moeExpertPerRank, expert);
+        return GetExpertTokenCountFromWorkspace(params_.workspaceInfo.expertRevTokenNumsPtr, countWorkspace_,
+                                                commonConfig_.moeExpertPerRank, expert);
     };
     TailSplit result{};
     // A wave cut within an expert always consumes a whole number of M-groups.
@@ -599,9 +593,10 @@ MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::GetTailSplit(uint32_t halfWave
         mGroups += GetMGroupCountForRows(readCount(expert), GMM1_TILE_M);
     }
     const uint64_t w0Limit = WaveMGroupLimit(0U);
-    const uint64_t waveCount = mGroups == 0U
-        ? 0U
-        : (mGroups <= w0Limit ? 1U : 1U + Ops::Base::CeilDiv(mGroups - w0Limit, uint64_t(mGroupsPerWave_)));
+    const uint64_t waveCount =
+        mGroups == 0U
+            ? 0U
+            : (mGroups <= w0Limit ? 1U : 1U + Ops::Base::CeilDiv(mGroups - w0Limit, uint64_t(mGroupsPerWave_)));
     const uint32_t whole = halfWaves / 2U;
     if (waveCount > whole) {
         const uint64_t fullSplit = Aiv0TailSplitWave(waveCount, whole);
@@ -650,16 +645,15 @@ MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::GetTailSplit(uint32_t halfWave
 }
 
 template <TemplateMegaMoeA8W4WaveTypeClass>
-__aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::SendCombinePart(
-    CombineBatch& batch, uint32_t rowLimit)
+__aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::SendCombinePart(CombineBatch& batch,
+                                                                                         uint32_t rowLimit)
 {
     WorkRange part = batch.pending;
     if (rowLimit && part.count > rowLimit) part.count = rowLimit;
     timer_.SetWave(static_cast<int64_t>(batch.wave));
     // RunPipelinedDedupCombineSlice already pages internally by DEDUP_COMBINE_BATCH_ROWS and drains per page.
-    RunPipelinedDedupCombineSlice<CombineQuantMode>(
-        commonConfig_, params_, part, batch.expert, batch.expertRow,
-        batch.firstRow, timer_, batch.count > 1U);
+    RunPipelinedDedupCombineSlice<CombineQuantMode>(commonConfig_, params_, part, batch.expert, batch.expertRow,
+                                                    batch.firstRow, timer_, batch.count > 1U);
     batch.pending.start += part.count;
     batch.pending.count -= part.count;
     if (!batch.pending.count) batch.count = 0U;
@@ -670,8 +664,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::SendCom
 template <TemplateMegaMoeA8W4WaveTypeClass>
 template <bool Tail>
 __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::AdvanceCombineBatch(
-    AivTaskCursor& cursor, bool& active, const TailSplit& split, CombineBatch& batch,
-    const uint32_t* cachedCounts)
+    AivTaskCursor& cursor, bool& active, const TailSplit& split, CombineBatch& batch, const uint32_t* cachedCounts)
 {
     constexpr uint32_t rowLimit = Tail ? 0U : EP4_AIV1_COMBINE_ROWS;
     if constexpr (!Tail) {
@@ -867,8 +860,7 @@ __aicore__ __attribute__((noinline)) void MegaMoeA8W4Wave<TemplateMegaMoeA8W4Wav
 }
 
 template <TemplateMegaMoeA8W4WaveTypeClass>
-__aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunReadyCombine(
-    const AivTaskCursor& cursor)
+__aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunReadyCombine(const AivTaskCursor& cursor)
 {
     if constexpr (DedupKernel) {
         (void)cursor;
@@ -905,16 +897,16 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
 // Replay the producer's rolling, reversed tile assignment, including cursor
 // advances for slices with no tile owned by the paired AIC.
 template <TemplateMegaMoeA8W4WaveTypeClass>
-__aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::NextGmm2Completion(AivTaskCursor& cursor,
-                                                                                            const uint32_t* cachedCounts)
+__aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::NextGmm2Completion(
+    AivTaskCursor& cursor, const uint32_t* cachedCounts)
 {
     const auto& job = gmmExecutionConfig_.blockJob;
     const bool pairN512 = UseGmm2N512();
     while (NextAivSlice(cursor, false, false, cachedCounts)) {
         const uint32_t rows = cursor.slice.end.globalTokenIndex - cursor.slice.begin.globalTokenIndex;
         const uint32_t tiles = pairN512
-            ? GetGmm2SliceTiles<GMM1_TILE_M, 2U * L1_TILE_N>(rows, commonConfig_.tokenHiddenDim)
-            : GetGmm2SliceTiles<GMM1_TILE_M, L1_TILE_N>(rows, commonConfig_.tokenHiddenDim);
+                                   ? GetGmm2SliceTiles<GMM1_TILE_M, 2U * L1_TILE_N>(rows, commonConfig_.tokenHiddenDim)
+                                   : GetGmm2SliceTiles<GMM1_TILE_M, L1_TILE_N>(rows, commonConfig_.tokenHiddenDim);
         if (AdvanceGmmSlice(job.jobIndex, job.totalJobs, cursor.startBlockIdx, tiles, true)) return true;
     }
     return false;
@@ -1008,8 +1000,8 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         // when GMM2 trails GMM1 by one Wave. Only wait on a submitted event.
         const bool priorActivation = hasActivation && activation.wave <= completion.wave + gmm2Lag;
         // The submission counter can lead FIX. Use one snapshot for both ACK priorities.
-        const int32_t pending = hasCompletion && !priorActivation
-                                    ? Gmm2AivCompletion::PendingCount(submitted, completedSequence) : 0;
+        const int32_t pending =
+            hasCompletion && !priorActivation ? Gmm2AivCompletion::PendingCount(submitted, completedSequence) : 0;
         // Prioritize submitted FIX after the last activation on every Dedup
         // prefill path. EP4 can also do this as soon as Dispatch ends.
         // The pending snapshot still excludes dependent activations and
@@ -1039,9 +1031,11 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         }
         if (wsActive && (hasCombine || batch.pending.count) &&
             AdvanceWsCombineBatch(combine, hasCombine, batch, wsPendingDesc, wsFrontIdx, wsTotalBatches, wsDone,
-                                  wsClaim, cachedCounts)) continue;
+                                  wsClaim, cachedCounts))
+            continue;
         if (!wsActive && batchCombine && (hasCombine || batch.pending.count) &&
-            AdvanceCombineBatch<false>(combine, hasCombine, split, batch, cachedCounts)) continue;
+            AdvanceCombineBatch<false>(combine, hasCombine, split, batch, cachedCounts))
+            continue;
         if (hasCombine && !batchCombine && TryRunReadyCombine(combine)) {
             const auto sent = combine.wave;
             hasCombine = NextAivSlice(combine, false, true, cachedCounts);
@@ -1124,16 +1118,16 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     }
     DispatchBuffInit();
     InitActivationRowLimit();
-    PrepareMoeExpertTokenCountTable<true, ExpertOrder>(commonConfig_, countWorkspace_, params_,
-                                                       tokenDispatchScratch_, &timer_);
+    PrepareMoeExpertTokenCountTable<true, ExpertOrder>(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_,
+                                                       &timer_);
     if constexpr (g_coreType == AIV && kTokenCombine) {
         if constexpr (DedupKernel) {
             timer_.Start(AscendTimer::AIV_DEDUP_PREPASS);
             if (GetSubBlockIdx() == 0U) {
-                WaitForMoeExpertTokenCountReady(params_.workspaceInfo.flagSendCntCalToUpdParamsPtr,
-                                               countWorkspace_, 0U);
-                const uint32_t words = Ops::Base::CeilAlign(commonConfig_.worldSize *
-                    commonConfig_.moeExpertPerRank, static_cast<uint32_t>(ALIGN_32 / sizeof(int32_t)));
+                WaitForMoeExpertTokenCountReady(params_.workspaceInfo.flagSendCntCalToUpdParamsPtr, countWorkspace_,
+                                                0U);
+                const uint32_t words = Ops::Base::CeilAlign(commonConfig_.worldSize * commonConfig_.moeExpertPerRank,
+                                                            static_cast<uint32_t>(ALIGN_32 / sizeof(int32_t)));
                 GlobalTensor<int32_t> prefix;
                 prefix.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.cumsumInfoPtr) +
                                        uint64_t(words) * countWorkspace_.blockIdx);
@@ -1197,10 +1191,10 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
                 LocalTensor<int32_t> localOrder;
                 if constexpr (ExpertOrder) {
                     GlobalTensor<int32_t> gmOrder;
-                    gmOrder.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(
-                        params_.workspaceInfo.expertExecOrderPtr + EP4_ORDER_WORDS * sizeof(int32_t)));
-                    localOrder = LocalTensor<int32_t>(TPosition::VECCALC, words * sizeof(int32_t),
-                                                      EP4_ORDER_PACKED_WORDS);
+                    gmOrder.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.expertExecOrderPtr +
+                                                                              EP4_ORDER_WORDS * sizeof(int32_t)));
+                    localOrder =
+                        LocalTensor<int32_t>(TPosition::VECCALC, words * sizeof(int32_t), EP4_ORDER_PACKED_WORDS);
                     DataCopy(localOrder, gmOrder, EP4_ORDER_PACKED_WORDS);
                 }
                 SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID2>();
@@ -1234,8 +1228,8 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
             gmm1State.expertCountTableReady = true;
         }
         if (!aiv0OrderLoaded) {
-            __gm__ uint32_t* packedOrder = reinterpret_cast<__gm__ uint32_t*>(
-                params_.workspaceInfo.expertExecOrderPtr + EP4_ORDER_WORDS * sizeof(int32_t));
+            __gm__ uint32_t* packedOrder = reinterpret_cast<__gm__ uint32_t*>(params_.workspaceInfo.expertExecOrderPtr +
+                                                                              EP4_ORDER_WORDS * sizeof(int32_t));
             for (uint32_t i = 0U; i < EP4_ORDER_PACKED_WORDS; ++i) {
                 const uint32_t word = AscendC::ReadGmByPassDCache(packedOrder + i);
                 execToPhysBuf[4U * i + 0U] = static_cast<uint8_t>(word & 0xFFU);
@@ -1309,7 +1303,8 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         bool nextWaveNeedsDispatch = false;
         if constexpr (g_coreType == AIV) {
             if (GetSubBlockIdx() == 1U) {
-                nextWaveNeedsDispatch = IsPositionWithinWave(dispatchPosition, nextDispatchWaveMGroupCount, gmm1Count + 1U);
+                nextWaveNeedsDispatch =
+                    IsPositionWithinWave(dispatchPosition, nextDispatchWaveMGroupCount, gmm1Count + 1U);
             }
         }
 
@@ -1327,7 +1322,8 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
                 if (gmm1Position.tokenIndexInExpert == 0U) {
                     this->template PrepareGmmExpertState<true>(gmm1State, gmm1Position.expertIdx, coreCounts);
                     if (aicCacheCounts) {
-                        coreCountsBuf[gmm1Position.expertIdx] = static_cast<uint32_t>(Get<M_VALUE>(gmm1State.problemShape));
+                        coreCountsBuf[gmm1Position.expertIdx] =
+                            static_cast<uint32_t>(Get<M_VALUE>(gmm1State.problemShape));
                     }
                 }
                 uint32_t expertTokenCount = static_cast<uint32_t>(Get<M_VALUE>(gmm1State.problemShape));

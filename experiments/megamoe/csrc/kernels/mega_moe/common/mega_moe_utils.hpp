@@ -573,11 +573,10 @@ __aicore__ inline ExpertTokenRange PlanNextExpertTokenRangeInWave(GM_ADDR expert
 {
     ExpertTokenPosition plannedPosition = position;
     while (plannedPosition.expertIdx < expertCount && waveMGroupCount < waveMGroupTarget) {
-        uint32_t expertTokenCount =
-            cachedCounts != nullptr
-                ? cachedCounts[plannedPosition.expertIdx]
-                : GetExpertTokenCountFromWorkspace(expertTokenCountWorkspace, countWorkspace,
-                                                   expertCount, plannedPosition.expertIdx);
+        uint32_t expertTokenCount = cachedCounts != nullptr
+                                        ? cachedCounts[plannedPosition.expertIdx]
+                                        : GetExpertTokenCountFromWorkspace(expertTokenCountWorkspace, countWorkspace,
+                                                                           expertCount, plannedPosition.expertIdx);
         // 空专家或已完成专家不占用 WAVE 容量，继续寻找下一个非空专家。
         if (expertTokenCount == 0U || plannedPosition.tokenIndexInExpert >= expertTokenCount) {
             ++plannedPosition.expertIdx;

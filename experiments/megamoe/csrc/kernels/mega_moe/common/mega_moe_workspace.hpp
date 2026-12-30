@@ -169,11 +169,10 @@ private:
             // 用最大 M-group 数预留地址，避免跨 wave 复用槽而让快核提前放行旧 slice。
             // 本区仍位于连续 flag reset 范围内，每次算子调用统一清零；量化路径布局不变。
             gmm2ReadyPtr = base + workspaceSize;
-            int64_t readySlotsPerExpert =
-                (tilingData->combineQuantMode == COMBINE_NO_QUANT ||
-                 (dedupKernel && tilingData->combineQuantMode == MXFP8_E4M3_COMM_QUANT))
-                    ? waveFlagSlotsPerExpert
-                    : static_cast<int64_t>(tilingData->aicNum) * INT_CACHELINE;
+            int64_t readySlotsPerExpert = (tilingData->combineQuantMode == COMBINE_NO_QUANT ||
+                                           (dedupKernel && tilingData->combineQuantMode == MXFP8_E4M3_COMM_QUANT))
+                                              ? waveFlagSlotsPerExpert
+                                              : static_cast<int64_t>(tilingData->aicNum) * INT_CACHELINE;
             workspaceSize += SIZE_INT_32 * moeExpertCount * readySlotsPerExpert;
         }
 
@@ -357,8 +356,8 @@ private:
         }
         if (dedupKernel) {
             dedupRowsPtr = base + workspaceSize;
-            workspaceSize += Ops::Base::CeilAlign(int64_t(tilingData->maxOutputSize) *
-                                                      int64_t(DEDUP_ROW_WORDS * sizeof(int32_t)), ALIGN_512);
+            workspaceSize += Ops::Base::CeilAlign(
+                int64_t(tilingData->maxOutputSize) * int64_t(DEDUP_ROW_WORDS * sizeof(int32_t)), ALIGN_512);
             dedupGroupsPtr = base + workspaceSize;
             workspaceSize += Ops::Base::CeilAlign(int64_t(tilingData->epWorldSize) * DedupTokenCapacity(tilingData) *
                                                       int64_t(DedupGroupWords(tilingData->topK) * sizeof(int32_t)),

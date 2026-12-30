@@ -45,8 +45,7 @@ Config DispatchConfig(const Tiling& t, uint32_t copy_bytes, uint32_t ub, uint64_
 }
 
 template <typename Config, typename Tiling>
-Config SendMaskConfig(const Tiling& t, uint32_t fixed, uint32_t owned_experts, uint32_t ub,
-                      uint64_t token_capacity = 0)
+Config SendMaskConfig(const Tiling& t, uint32_t fixed, uint32_t owned_experts, uint32_t ub, uint64_t token_capacity = 0)
 {
     Config c{};
     const uint64_t tokens = token_capacity != 0 ? token_capacity : static_cast<uint64_t>(t.numMaxTokensPerRank);

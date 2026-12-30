@@ -162,8 +162,8 @@ __simd_vf__ inline void SortEp4CountTableAscVF(__ubuf__ int32_t* prefix, __ubuf_
             Reg::Gather(remapped1, tmp + 128, reinterpret_cast<Reg::RegTensor<uint32_t>&>(index), all);
         } else {
             static_assert(OrderMode == EP4_EXPERT_ORDER_CHMC);
-            // exec 0..19 <- asc 0..19, exec 20..43 <- asc 104..127, exec 44..87 <- asc 60..103, exec 88..127 <- asc 20..59.
-            // First half: (lane < 20) ? lane : ((lane < 44) ? (lane + 84) : (lane + 16)).
+            // exec 0..19 <- asc 0..19, exec 20..43 <- asc 104..127, exec 44..87 <- asc 60..103, exec 88..127 <-
+            // asc 20..59. First half: (lane < 20) ? lane : ((lane < 44) ? (lane + 84) : (lane + 16)).
             Reg::Duplicate(thresh, 44, all);
             Reg::Compare<int32_t, CMPMODE::LT>(cond, lane, thresh, all);
             Reg::Adds(index, lane, 84, all);

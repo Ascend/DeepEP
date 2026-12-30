@@ -542,8 +542,8 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
         uint32_t kLoc = Get<K_VALUE>(blockCoord);
-        AscendTimerTileScope tileTimer(IsShared ? gmmAddrInfo.timer : nullptr, AscendTimer::AIC_SHARED_GMM2,
-                                       mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
+        AscendTimerTileScope tileTimer(IsShared ? gmmAddrInfo.timer : nullptr, AscendTimer::AIC_SHARED_GMM2, mLoc, nLoc,
+                                       Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
 
         // Slice only builds tensor views. Keep it ahead of the synchronization waits so the
         // current tile's address calculation is not inserted into the compute critical path.
@@ -991,9 +991,9 @@ __aicore__ inline void UpdateMoeExpertGmm2GlobalBuffer(const GmmExecutionConfig&
     gmmAddrInfo.bGlobal = GetExpertWeightAddr<WeightType>(
         weights.weight2, gmmConfig.isPerExpertWeightTensor, physical,
         static_cast<uint64_t>(physical) * tokenHiddenDim * activationOutputWidth / weightElementsPerByte);
-    gmmAddrInfo.bScaleGlobal = GetExpertWeightAddr<QuantScaleType>(
-        weights.weightScales2, gmmConfig.isPerExpertWeightTensor, physical,
-        static_cast<uint64_t>(physical) * tokenHiddenDim * activationScaleWidth);
+    gmmAddrInfo.bScaleGlobal =
+        GetExpertWeightAddr<QuantScaleType>(weights.weightScales2, gmmConfig.isPerExpertWeightTensor, physical,
+                                            static_cast<uint64_t>(physical) * tokenHiddenDim * activationScaleWidth);
     gmmAddrInfo.activationToGmm2Flag =
         reinterpret_cast<__gm__ int32_t*>(workspace.flagActivationToGmm2Ptr) +
         static_cast<uint64_t>(state.expertIdx) * syncLayout.activationFlagSlotCountPerExpert +

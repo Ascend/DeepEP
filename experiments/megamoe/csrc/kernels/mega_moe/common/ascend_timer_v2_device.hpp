@@ -35,7 +35,8 @@ public:
         if (!Enabled()) return;
         if ASCEND_IS_AIV {
             const int core = 3 * (AscendC::GetBlockIdx() / AscendC::GetTaskRation()) + AscendC::GetSubBlockIdx() + 1;
-            const int offset = AscendTimer::TASK_METADATA_OFFSET +
+            const int offset =
+                AscendTimer::TASK_METADATA_OFFSET +
                 2 * (core * AscendTimer::DYNAMIC_TYPE_COUNT + AscendTimer::AIV_COMBINE) * AscendTimer::MAX_DYNAMIC_ITER;
             laneData_.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(address) + offset);
         } else {

@@ -565,16 +565,14 @@ public:
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[0]);
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[1]);
 
-        auto tensorL1A = tla::MakeTensor(
-            l1ATensorList[0], tla::MakeLayout<ElementA, LayoutTagL1A>(mL1Actual, kAligned), Arch::PositionL1{});
+        auto tensorL1A = tla::MakeTensor(l1ATensorList[0], tla::MakeLayout<ElementA, LayoutTagL1A>(mL1Actual, kAligned),
+                                         Arch::PositionL1{});
         auto tensorTileA = GetTile(tensorA, tla::MakeCoord(0, 0), tla::MakeShape(mBlockActual, kBlockActual));
         copyGmToL1A(tensorL1A, tensorTileA);
         // Caller ComputeProjectionPairN512 guarantees kBlockActual % 64 == 0, so no L1A/L1B zero-pad is needed.
 
-        auto scaleLayoutA =
-            tla::MakeMxScaleLayout<ElementMxScaleA, LayoutTagL1MxScaleA, false>(mL1Actual, scaleCount);
-        auto scaleLayoutB =
-            tla::MakeMxScaleLayout<ElementMxScaleB, LayoutTagL1MxScaleB, true>(scaleCount, nL1Actual);
+        auto scaleLayoutA = tla::MakeMxScaleLayout<ElementMxScaleA, LayoutTagL1MxScaleA, false>(mL1Actual, scaleCount);
+        auto scaleLayoutB = tla::MakeMxScaleLayout<ElementMxScaleB, LayoutTagL1MxScaleB, true>(scaleCount, nL1Actual);
         auto tensorL1MxScaleA = tla::MakeTensor(l1MxScaleATensorList[0], scaleLayoutA, Arch::PositionL1{});
         auto tensorL1MxScaleB0 = tla::MakeTensor(l1MxScaleBTensorList[0], scaleLayoutB, Arch::PositionL1{});
         auto tensorL1MxScaleB1 = tla::MakeTensor(l1MxScaleBTensorList[1], scaleLayoutB, Arch::PositionL1{});
@@ -600,9 +598,9 @@ public:
             for (uint32_t kL1Idx = 0U; kL1Idx < kL1Loop; ++kL1Idx) {
                 const uint32_t kOffset = kL1Idx * kb;
                 const uint32_t kL1Actual = Min(kb, kBlockActual - kOffset);
-                auto tensorL1B = tla::MakeTensor(l1BTensorList[l1BListId],
-                                                 tla::MakeLayout<ElementB, LayoutTagL1B>(kb, nL1Actual),
-                                                 Arch::PositionL1{});
+                auto tensorL1B =
+                    tla::MakeTensor(l1BTensorList[l1BListId], tla::MakeLayout<ElementB, LayoutTagL1B>(kb, nL1Actual),
+                                    Arch::PositionL1{});
                 AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIV_SYNC_AIC_FLAG + l1BListId);
                 const uint32_t kL0Loop = CeilDiv<L0_TILE_K>(kL1Actual);
                 for (uint32_t kL0Idx = 0U; kL0Idx < kL0Loop; ++kL0Idx) {
@@ -613,20 +611,20 @@ public:
                     auto tensorL0A = tla::MakeTensor(l0ATensorList[l0AListId], layoutAInL0, Arch::PositionL0A{});
                     auto tensorTileL1A = GetTile(tensorL1A, tla::MakeCoord(0, kOffset + kL0Idx * L0_TILE_K),
                                                  tla::MakeShape(mL1Actual, kL0Actual));
-                    auto tensorTileL1MxScaleA =
-                        GetTile(tensorL1MxScaleA, tla::MakeCoord(0, (kOffset + kL0Idx * L0_TILE_K) / MX_SCALE_GROUP_NUM),
-                                tla::MakeShape(mL1Actual, CeilDiv<MX_SCALE_GROUP_NUM>(kL0Actual)));
+                    auto tensorTileL1MxScaleA = GetTile(
+                        tensorL1MxScaleA, tla::MakeCoord(0, (kOffset + kL0Idx * L0_TILE_K) / MX_SCALE_GROUP_NUM),
+                        tla::MakeShape(mL1Actual, CeilDiv<MX_SCALE_GROUP_NUM>(kL0Actual)));
 
                     AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
                     copyL1ToL0A(tensorL0A, tensorTileL1A, tensorTileL1MxScaleA);
 
                     auto layoutBInL0 = tla::MakeLayout<ElementB, LayoutTagL0B>(kL0Actual, nL1Actual);
                     auto tensorL0B = tla::MakeTensor(l0BTensorList[l0BListId], layoutBInL0, Arch::PositionL0B{});
-                    auto tensorTileL1B = GetTile(tensorL1B, tla::MakeCoord(kL0Idx * L0_TILE_K, 0),
-                                                 tla::MakeShape(kL0Actual, nL1Actual));
-                    auto tensorTileL1MxScaleB =
-                        GetTile(tensorL1MxScaleB, tla::MakeCoord((kOffset + kL0Idx * L0_TILE_K) / MX_SCALE_GROUP_NUM, 0),
-                                tla::MakeShape(CeilDiv<MX_SCALE_GROUP_NUM>(kL0Actual), nL1Actual));
+                    auto tensorTileL1B =
+                        GetTile(tensorL1B, tla::MakeCoord(kL0Idx * L0_TILE_K, 0), tla::MakeShape(kL0Actual, nL1Actual));
+                    auto tensorTileL1MxScaleB = GetTile(
+                        tensorL1MxScaleB, tla::MakeCoord((kOffset + kL0Idx * L0_TILE_K) / MX_SCALE_GROUP_NUM, 0),
+                        tla::MakeShape(CeilDiv<MX_SCALE_GROUP_NUM>(kL0Actual), nL1Actual));
                     copyL1ToL0B(tensorL0B, tensorTileL1B, tensorTileL1MxScaleB);
 
                     const bool initC = (kL1Idx == 0U && kL0Idx == 0U);

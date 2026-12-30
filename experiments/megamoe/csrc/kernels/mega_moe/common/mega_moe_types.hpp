@@ -56,7 +56,6 @@ struct ExpertTokenRange {
 
 using Mc2MoeContext = Mc2Aclnn::Mc2MoeContext;
 
-
 struct Bf16GMMAddrInfo {
     MegaMoeTrainTimerDevice* timer = nullptr;
     GM_ADDR aGlobal;

@@ -20,10 +20,10 @@ constexpr uint8_t EP4_S0_POST_FIX = 4U;
 constexpr uint8_t EP4_S0_BATCH = 8U;
 constexpr uint8_t EP4_S0_WS_COMBINE = 16U;  // bit 4: AIV0/AIV1 dynamic two-ended work-stealing combine
 // bit 5 (32U) reserved.
-constexpr uint8_t EP4_S0_FAST_INIT = 64U;   // bit 6: bulk-copy expert counts to UB/stack once on AIV0/AIC/AIV1
+constexpr uint8_t EP4_S0_FAST_INIT = 64U;  // bit 6: bulk-copy expert counts to UB/stack once on AIV0/AIC/AIV1
 constexpr uint8_t EP4_S0_UB216 = 1U << 7;
-static_assert((EP4_S0_PACKED | EP4_S0_ADAPTIVE_TAIL | EP4_S0_POST_FIX | EP4_S0_BATCH |
-               EP4_S0_WS_COMBINE | EP4_S0_FAST_INIT | EP4_S0_UB216) == 0xDFU);
+static_assert((EP4_S0_PACKED | EP4_S0_ADAPTIVE_TAIL | EP4_S0_POST_FIX | EP4_S0_BATCH | EP4_S0_WS_COMBINE |
+               EP4_S0_FAST_INIT | EP4_S0_UB216) == 0xDFU);
 // EP4 S0 optional switches packed in ep4S0ExpOpt (offset 70, all default 0):
 //   bit 3: MXFP8 Dedup Combine enable (always uses decoupled 6-slot 64B-aligned ring + fused Unpermute)
 //   bit 4: GMM2 10xN256 -> 5xN512 (L1A-resident paired N256 tiles)
@@ -50,8 +50,7 @@ constexpr uint32_t EP4_PR_UB_BYTES = 216U * 1024U;
 // without changing the logical M256 tile or its ready sequence.
 constexpr uint32_t EP4_PR_ACT_ROWS = 160U;
 constexpr uint32_t EP4_PR_ACT_INPUT_END = (L1_TILE_M_256 + EP4_PR_ACT_ROWS) * L1_TILE_N * sizeof(uint16_t);
-constexpr uint32_t EP4_PR_ACT_QUANT_END = L1_TILE_M_256 * L1_TILE_N * 3U +
-                                          L1_TILE_M_256 * L1_TILE_N / 32U * 5U;
+constexpr uint32_t EP4_PR_ACT_QUANT_END = L1_TILE_M_256 * L1_TILE_N * 3U + L1_TILE_M_256 * L1_TILE_N / 32U * 5U;
 static_assert(EP4_PR_ACT_INPUT_END <= 208U * 1024U && EP4_PR_ACT_QUANT_END <= 208U * 1024U);
 constexpr uint32_t EP4_S0_WAVE_GROUPS = 20U;
 
@@ -61,9 +60,9 @@ MEGA_MOE_TAIL_HD constexpr bool Gmm2WaveLagEnabled(const Tiling& t)
 {
     if (t.bs >= 4096U) return true;
     constexpr uint8_t pipeline = DEDUP_DISPATCH | DEDUP_COMBINE | DEDUP_COMBINE_PIPELINE | DEDUP_CACHED_PREPASS;
-    return t.bs >= 512U && t.epWorldSize == 4U && t.sharedExpertNum == 0U &&
-           t.moeExpertPerRank == 128U && t.topK == 10U && t.h == 2560U && t.hiddenDim == 1280U &&
-           (t.dedupMode & pipeline) == pipeline && t.scratchWaveSlots == 0U;
+    return t.bs >= 512U && t.epWorldSize == 4U && t.sharedExpertNum == 0U && t.moeExpertPerRank == 128U &&
+           t.topK == 10U && t.h == 2560U && t.hiddenDim == 1280U && (t.dedupMode & pipeline) == pipeline &&
+           t.scratchWaveSlots == 0U;
 }
 
 MEGA_MOE_TAIL_HD constexpr bool PrioritizeDedupFix(bool hasActivation, bool postDispatch, bool dispatchDone)

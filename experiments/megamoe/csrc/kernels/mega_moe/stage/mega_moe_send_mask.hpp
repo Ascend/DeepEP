@@ -151,11 +151,11 @@ __aicore__ __attribute__((noinline)) inline bool GatherAndSendBatchedCompactRout
         SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID1>();
         for (uint32_t base = 0U; base < count; base += expertsPerVF) {
             const uint32_t experts = count - base < expertsPerVF ? count - base : expertsPerVF;
-            asc_vf_call<RelayCompactRoutesVF>(
-                reinterpret_cast<__ubuf__ int32_t*>(scratch.topkIdsTensor.GetPhyAddr()),
-                reinterpret_cast<__ubuf__ int32_t*>(routes.GetPhyAddr()),
-                reinterpret_cast<__ubuf__ int32_t*>(batchCounts.GetPhyAddr()), valid, common.topK,
-                ownedExpertBegin + static_cast<int32_t>(base), experts, stride, start);
+            asc_vf_call<RelayCompactRoutesVF>(reinterpret_cast<__ubuf__ int32_t*>(scratch.topkIdsTensor.GetPhyAddr()),
+                                              reinterpret_cast<__ubuf__ int32_t*>(routes.GetPhyAddr()),
+                                              reinterpret_cast<__ubuf__ int32_t*>(batchCounts.GetPhyAddr()), valid,
+                                              common.topK, ownedExpertBegin + static_cast<int32_t>(base), experts,
+                                              stride, start);
             SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID2>();
             SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID3>();
             for (uint32_t i = 0U; i < experts; ++i) {
@@ -169,7 +169,8 @@ __aicore__ __attribute__((noinline)) inline bool GatherAndSendBatchedCompactRout
                 const uint32_t expert = ownedExpertBegin + offset;
                 const uint32_t destinationRank = expert / common.moeExpertPerRank;
                 const uint32_t localExpert = expert % common.moeExpertPerRank;
-                const uint64_t dstOffset = config.routeIndexWinOffset +
+                const uint64_t dstOffset =
+                    config.routeIndexWinOffset +
                     (uint64_t(localExpert) * common.worldSize + common.rankId) * config.routeIndexAlignSize +
                     uint64_t(previous) * sizeof(int32_t);
                 dst.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(winRankAddr[destinationRank] + dstOffset));
@@ -278,15 +279,16 @@ __aicore__ inline void GatherAndSendExpertCompactRoutesDirect(const AivJobContex
     GlobalTensor<int32_t> topkIdsGm;
     topkIdsGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
     const uint64_t items = uint64_t(common.tokenNum) * common.topK;
-    const bool single = params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 &&
+    const bool single =
+        params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 &&
         TrySingleBatchCompactRoutes<false>(common, winRankAddr, config, scratch, topkIdsGm, ownedExpertBegin,
                                            ownedExpertNum, common.rankId, common.tokenNum, items);
     bool batched = false;
     if constexpr (AllowBatched) {
         // The caller supplies both sub-blocks for S=0 and AIV1 only for shared prefill.
         batched = !single && (params.tilingData->dedupMode & DEDUP_ROUTE_BATCHED) &&
-            GatherAndSendBatchedCompactRoutes(common, winRankAddr, config, scratch, topkIdsGm, ownedExpertBegin,
-                                              ownedExpertNum);
+                  GatherAndSendBatchedCompactRoutes(common, winRankAddr, config, scratch, topkIdsGm, ownedExpertBegin,
+                                                    ownedExpertNum);
     }
     if (!single && !batched) {
         GlobalTensor<int32_t> dstRouteIndexGm;
@@ -645,8 +647,7 @@ __aicore__ inline bool TrySingleBatchCompactRoutes(const MoeStageCommonConfig& c
         LoadRailTopkIdsBatch(config, scratch, topkIdsGm, 0, realSendTotalNum);
     } else {
         DataCopyPad(scratch.topkIdsTensor, topkIdsGm,
-                    {1U, static_cast<uint32_t>(realSendTotalNum * sizeof(int32_t)), 0U, 0U, 0U},
-                    {false, 0U, 0U, 0U});
+                    {1U, static_cast<uint32_t>(realSendTotalNum * sizeof(int32_t)), 0U, 0U, 0U}, {false, 0U, 0U, 0U});
         SyncFuncStatic<AscendC::HardEvent::MTE2_V, SYNC_EVENT_ID1>();
     }
     RelayCompactRoutesVF(reinterpret_cast<__ubuf__ int32_t*>(scratch.topkIdsTensor.GetPhyAddr()),

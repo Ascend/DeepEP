@@ -17,7 +17,8 @@ template <class Compare, class Vector>
 #if defined(__DAV_C310_VEC__) || defined(__DAV_C310_CUBE__)
 __simd_callee__
 #endif
-inline void SortEp4Keys(Vector& first, Vector& second, Compare& cmp)
+    inline void
+    SortEp4Keys(Vector& first, Vector& second, Compare& cmp)
 {
     for (uint32_t run = 2U; run <= 64U; run <<= 1U) {
         cmp.Within(first, second, run - 1U);

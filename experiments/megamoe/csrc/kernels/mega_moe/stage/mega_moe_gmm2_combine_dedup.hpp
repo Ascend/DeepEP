@@ -17,33 +17,33 @@ struct DedupCombineSlot {
 };
 
 template <uint8_t CombineMode = COMBINE_NO_QUANT>
-__aicore__ inline void WriteDedupCombineOutput(
-    const MoeStageCommonConfig& common, GM_ADDR* winRankAddr, uint64_t peerOffset,
-    const DedupCombineSlot& task, LocalTensor<bfloat16_t> row, uint32_t quantStrideBytes = 0U)
+__aicore__ inline void WriteDedupCombineOutput(const MoeStageCommonConfig& common, GM_ADDR* winRankAddr,
+                                               uint64_t peerOffset, const DedupCombineSlot& task,
+                                               LocalTensor<bfloat16_t> row, uint32_t quantStrideBytes = 0U)
 {
     GlobalTensor<bfloat16_t> dest;
-    dest.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(
-        GetRankWinAddrWithOffset(winRankAddr, task.rank, peerOffset)));
+    dest.SetGlobalBuffer(
+        reinterpret_cast<__gm__ bfloat16_t*>(GetRankWinAddrWithOffset(winRankAddr, task.rank, peerOffset)));
     const uint32_t hidden = common.tokenHiddenDim;
-    const uint32_t bytes = (CombineMode == COMBINE_NO_QUANT)
-        ? hidden * sizeof(bfloat16_t)
-        : (quantStrideBytes != 0U
-               ? quantStrideBytes
-               : static_cast<uint32_t>(CalcCombineTokenBytes(hidden, sizeof(bfloat16_t), true)));
+    const uint32_t bytes =
+        (CombineMode == COMBINE_NO_QUANT)
+            ? hidden * sizeof(bfloat16_t)
+            : (quantStrideBytes != 0U ? quantStrideBytes
+                                      : static_cast<uint32_t>(CalcCombineTokenBytes(hidden, sizeof(bfloat16_t), true)));
     const uint32_t elems = bytes / sizeof(bfloat16_t);
     const uint64_t offset = uint64_t(task.flat) * elems;
     if (task.rank == common.rankId) {
         DataCopy(dest[offset], row, elems);
     } else {
-        asc_copy_ub2gm_align(dest.GetPhyAddr(offset), reinterpret_cast<__ubuf__ bfloat16_t*>(row.GetPhyAddr()),
-                             1U, bytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN, 0U, 0U);
+        asc_copy_ub2gm_align(dest.GetPhyAddr(offset), reinterpret_cast<__ubuf__ bfloat16_t*>(row.GetPhyAddr()), 1U,
+                             bytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN, 0U, 0U);
     }
 }
 
 template <uint8_t CombineMode = COMBINE_NO_QUANT>
-__aicore__ inline void IssueEp4PackedLoad(
-    const MoeStageCommonConfig& common, DedupCombineSlot& task, uint64_t row, uint32_t flags, uint32_t rankWord,
-    const GlobalTensor<bfloat16_t>& gmm2, LocalTensor<bfloat16_t> source, LocalTensor<int32_t> desc, TEventID event)
+__aicore__ inline void IssueEp4PackedLoad(const MoeStageCommonConfig& common, DedupCombineSlot& task, uint64_t row,
+                                          uint32_t flags, uint32_t rankWord, const GlobalTensor<bfloat16_t>& gmm2,
+                                          LocalTensor<bfloat16_t> source, LocalTensor<int32_t> desc, TEventID event)
 {
     const uint32_t hidden = common.tokenHiddenDim;
     if constexpr (CombineMode != COMBINE_NO_QUANT) {
@@ -71,9 +71,9 @@ __aicore__ inline void IssueEp4PackedLoad(
     SetFlag<HardEvent::MTE2_V>(event);
 }
 
-__aicore__ inline void AccumulateGroupedRows(
-    const MoeStageCommonConfig& common, uint32_t mask, LocalTensor<bfloat16_t> source,
-    LocalTensor<float> weight, LocalTensor<float> sum)
+__aicore__ inline void AccumulateGroupedRows(const MoeStageCommonConfig& common, uint32_t mask,
+                                             LocalTensor<bfloat16_t> source, LocalTensor<float> weight,
+                                             LocalTensor<float> sum)
 {
     const uint16_t pairs = common.tokenHiddenDim / 128U;
     auto* accum = reinterpret_cast<__ubuf__ float*>(sum.GetPhyAddr());
@@ -82,17 +82,18 @@ __aicore__ inline void AccumulateGroupedRows(
         if (!(mask & (1U << slot))) continue;
         auto* bf16 = reinterpret_cast<__ubuf__ uint16_t*>(source[slot * common.tokenHiddenDim].GetPhyAddr());
         const float scale = weight.GetValue(slot);
-        if (first) asc_vf_call<AccumulateBf16InterleavedVF<true>>(bf16, accum, scale, pairs);
-        else asc_vf_call<AccumulateBf16InterleavedVF<false>>(bf16, accum, scale, pairs);
+        if (first)
+            asc_vf_call<AccumulateBf16InterleavedVF<true>>(bf16, accum, scale, pairs);
+        else
+            asc_vf_call<AccumulateBf16InterleavedVF<false>>(bf16, accum, scale, pairs);
         first = false;
         PipeBarrier<PIPE_V>();
     }
 }
 
-__aicore__ inline void LoadCombineBatch(
-    LocalTensor<int32_t>& descriptors, const GlobalTensor<int32_t>& rowsGm,
-    LocalTensor<float>& weightUb, const GlobalTensor<float>& weightsGm,
-    uint64_t base, uint32_t count, uint32_t weightWords)
+__aicore__ inline void LoadCombineBatch(LocalTensor<int32_t>& descriptors, const GlobalTensor<int32_t>& rowsGm,
+                                        LocalTensor<float>& weightUb, const GlobalTensor<float>& weightsGm,
+                                        uint64_t base, uint32_t count, uint32_t weightWords)
 {
     SyncFuncStatic<HardEvent::S_MTE2, SYNC_EVENT_ID2>();
     DataCopy(descriptors, rowsGm[base * DEDUP_ROW_WORDS], count * DEDUP_ROW_WORDS);
@@ -102,8 +103,8 @@ __aicore__ inline void LoadCombineBatch(
 
 template <uint8_t CombineMode = COMBINE_NO_QUANT>
 __aicore__ inline __attribute__((noinline)) void RunPipelinedDedupCombineSlice(
-    const MoeStageCommonConfig& runtime, const Params& params, const WorkRange& owned,
-    uint32_t expert, uint32_t expertRow, uint64_t firstRow, AscendTimerDevice& timer, bool multipleExperts = false)
+    const MoeStageCommonConfig& runtime, const Params& params, const WorkRange& owned, uint32_t expert,
+    uint32_t expertRow, uint64_t firstRow, AscendTimerDevice& timer, bool multipleExperts = false)
 {
     if constexpr (g_coreType == AIV) {
         if (owned.count == 0U) return;
@@ -122,9 +123,9 @@ __aicore__ inline __attribute__((noinline)) void RunPipelinedDedupCombineSlice(
         auto sourceUb = LocalTensor<bfloat16_t>(TPosition::VECCALC, address, sourceElems * slots);
         address += sourceElems * slots * sizeof(bfloat16_t);
         const uint32_t outStrideBytes = (CombineMode != COMBINE_NO_QUANT)
-            ? Ep4Mxfp8CombineStrideBytes(
-                  static_cast<uint32_t>(CalcCombineTokenBytes(hidden, sizeof(bfloat16_t), true)))
-            : hidden * sizeof(bfloat16_t);
+                                            ? Ep4Mxfp8CombineStrideBytes(static_cast<uint32_t>(
+                                                  CalcCombineTokenBytes(hidden, sizeof(bfloat16_t), true)))
+                                            : hidden * sizeof(bfloat16_t);
         const uint32_t outSlotBytes = Ops::Base::CeilAlign(outStrideBytes, static_cast<uint32_t>(ALIGN_256));
         const uint32_t outSlotElems = outSlotBytes / sizeof(bfloat16_t);
         constexpr uint32_t outSlots = EP4_DECOUPLED_COMBINE_OUT_SLOTS;

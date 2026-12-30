@@ -42,10 +42,16 @@ std::map<std::string, int64_t> Plan::route_info() const
                 {"shared_fp8", shared_fp8_}};
     }
     const auto& t = used_dedup_ ? dedup_tiling_ : tiling_;
-    return {{"bs", t.bs}, {"window", t.numMaxTokensPerRank}, {"stride", DedupTokenCapacity(&t)},
-            {"shared", t.sharedExpertNum}, {"aic", t.aicNum}, {"aiv", t.blockAivNum},
-            {"block_dim", platform_.block_dim}, {"combine_quant_mode", t.combineQuantMode},
-            {"ep4_s0_prefill", t.ep4S0Prefill}, {"wave_groups", t.mGroupsPerWave},
+    return {{"bs", t.bs},
+            {"window", t.numMaxTokensPerRank},
+            {"stride", DedupTokenCapacity(&t)},
+            {"shared", t.sharedExpertNum},
+            {"aic", t.aicNum},
+            {"aiv", t.blockAivNum},
+            {"block_dim", platform_.block_dim},
+            {"combine_quant_mode", t.combineQuantMode},
+            {"ep4_s0_prefill", t.ep4S0Prefill},
+            {"wave_groups", t.mGroupsPerWave},
             {"ep4_ws_combine", !!(t.ep4S0Prefill & EP4_S0_WS_COMBINE)},
             {"ep4_mxfp8_dedup_combine", !!(t.ep4S0ExpOpt & EP4_EXP_MXFP8_DEDUP_COMBINE)},
             {"ep4_gmm2_n512", !!(t.ep4S0ExpOpt & EP4_EXP_GMM2_N512)},
@@ -55,7 +61,9 @@ std::map<std::string, int64_t> Plan::route_info() const
             {"combine_local_reduce", used_dedup_ && (t.dedupMode & DEDUP_COMBINE)},
             {"dispatch_dedup", used_dedup_ && (t.dedupMode & DEDUP_DISPATCH)},
             {"tail_half_waves", DecodeAiv0TailHalfWaves(t)},
-            {"dedup", used_dedup_}, {"optimized", 0}, {"shared_fp8", shared_fp8_}};
+            {"dedup", used_dedup_},
+            {"optimized", 0},
+            {"shared_fp8", shared_fp8_}};
 }
 
 std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
@@ -255,9 +263,8 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     const bool use_dedup = !use_optimized && dedup_available() && !has_shared && !routed_table.has_value() &&
                            !shared_table.has_value() && !activation_clamp.has_value() && !rms_weight.has_value() &&
                            !soft_clamp && !compute_replay_;
-    const bool use_dedup_order =
-        use_dedup && MegaMoeImpl::DecodeEp4ExpertOrder(dedup_tiling_.prefillAiv1RowSlots) !=
-                         MegaMoeImpl::EP4_EXPERT_ORDER_NATURAL;
+    const bool use_dedup_order = use_dedup && MegaMoeImpl::DecodeEp4ExpertOrder(dedup_tiling_.prefillAiv1RowSlots) !=
+                                                  MegaMoeImpl::EP4_EXPERT_ORDER_NATURAL;
     last_launched_backend_ = use_optimized ? "mte_optimized" : (use_dedup ? "mte_dedup" : "mte_legacy");
     const auto* tiling = use_optimized ? reinterpret_cast<const uint8_t*>(optimized_tiling_.get())
                                        : reinterpret_cast<const uint8_t*>(use_dedup ? &dedup_tiling_ : &tiling_);

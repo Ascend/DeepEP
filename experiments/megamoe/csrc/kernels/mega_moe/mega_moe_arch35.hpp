@@ -38,7 +38,7 @@ using namespace AscendC;
 #define TemplateMegaMoeTypeClass                                                                            \
     typename XType, typename OutputType, typename TopkWeightsType, typename Weight1Type, int32_t QuantMode, \
         int32_t CombineQuantMode, bool TopkWeightsPrefetch, typename SharedWeightType, bool DedupKernel
-#define TemplateMegaMoeTypeFunc \
+#define TemplateMegaMoeTypeFunc                                                                        \
     XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, CombineQuantMode, TopkWeightsPrefetch, \
         SharedWeightType, DedupKernel
 
@@ -160,7 +160,8 @@ protected:
     //             a4w4 场景下 GMM1 走 generic a4w4、GMM2 走 a8w4，避免两段都用 a4w4 导致精度损失过大。
     static constexpr bool ENABLE_A4W4 =
         Std::IsSame<Weight1Type, fp4x2_e2m1_t>::value && Std::IsSame<QuantOutType, fp4x2_e2m1_t>::value;
-    static constexpr bool kA8W4TokenCombine = ENABLE_A8W4 &&
+    static constexpr bool kA8W4TokenCombine =
+        ENABLE_A8W4 &&
         (CombineQuantMode == COMBINE_NO_QUANT || (DedupKernel && CombineQuantMode == MXFP8_E4M3_COMM_QUANT));
     static constexpr bool SharedWeightFp8 = std::is_same_v<SharedWeightType, fp8_e4m3fn_t>;
     static_assert(!SharedWeightFp8 || kA8W4TokenCombine);
@@ -276,7 +277,7 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::Init(
     params_.probsGmAddr = topkWeights;
     params_.workspaceInfo = WorkspaceInfo(workspaceGM, tilingData, 1U, DedupKernel);
     params_.peermemInfo = PeermemInfo(g_winRankAddr_[rankId_], tilingData, A_ELEMS_PER_BYTE, 1U,
-                                     DedupKernel && (tilingData->dedupMode & DEDUP_COMBINE));
+                                      DedupKernel && (tilingData->dedupMode & DEDUP_COMBINE));
     params_.tilingData = tilingData;
     epilogueOp_.Init({.yGmAddr = params_.workspaceInfo.activationQuantDataPtr,
                       .yScaleGmAddr = params_.workspaceInfo.activationQuantScalePtr,
@@ -485,7 +486,8 @@ MegaMoe<TemplateMegaMoeTypeFunc>::InitTokenUnpermuteBuffers()
 {
     return CreateTokenUnpermuteBuffers<TopkWeightsType, CombineQuantMode>(
         tokenUnpermuteConfig_, commonConfig_.tokenHiddenDim, tokenUnpermuteScratch_,
-        DedupKernel && (params_.tilingData->dedupMode & DEDUP_COMBINE) ? DedupUnpermuteIdBytes(commonConfig_.topK) : 0U);
+        DedupKernel && (params_.tilingData->dedupMode & DEDUP_COMBINE) ? DedupUnpermuteIdBytes(commonConfig_.topK)
+                                                                       : 0U);
 }
 
 template <TemplateMegaMoeTypeClass>
@@ -521,9 +523,9 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertGmm1
     GmmRuntimeState runtimeState{startBlockIdx, vecSetSyncCom, pingpongIdx};
     for (uint32_t sharedExpertIdx = 0U; sharedExpertIdx < sharedExpertNum_; ++sharedExpertIdx) {
         UpdateSharedExpertGmm1GlobalBuffer<ActivationType, SharedWeightType, ActivationQuantOutType, QuantScaleOutType,
-                                           ENABLE_A8W4>(
-            commonConfig_, gmmExecutionConfig_, params_.workspaceInfo, sharedWeightTensorListAddrs_, sharedEpilogueOp_,
-            gmmAddrInfo, sharedExpertIdx);
+                                           ENABLE_A8W4>(commonConfig_, gmmExecutionConfig_, params_.workspaceInfo,
+                                                        sharedWeightTensorListAddrs_, sharedEpilogueOp_, gmmAddrInfo,
+                                                        sharedExpertIdx);
         if constexpr (ENABLE_A8W4) {
             // Keep shared metadata and event counts separate from routed expert tiles.
             timer_.SetWave(AscendTimer::NO_WAVE);
@@ -588,7 +590,8 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertActi
 }
 
 template <TemplateMegaMoeTypeClass>
-__aicore__ __attribute__((noinline)) bool MegaMoe<TemplateMegaMoeTypeFunc>::TryRunSharedExpertActivation(SharedActivationCursor& cursor)
+__aicore__ __attribute__((noinline)) bool MegaMoe<TemplateMegaMoeTypeFunc>::TryRunSharedExpertActivation(
+    SharedActivationCursor& cursor)
 {
     if (cursor.done) {
         return false;
@@ -873,10 +876,11 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::PrepareGmmExpertState(E
             state.expertCountTableReady = true;
         }
     }
-    uint32_t expertTokenCount = cachedCounts != nullptr
-        ? cachedCounts[expertIdx]
-        : GetExpertTokenCountFromWorkspace(
-              params_.workspaceInfo.expertRevTokenNumsPtr, countWorkspace_, commonConfig_.moeExpertPerRank, expertIdx);
+    uint32_t expertTokenCount =
+        cachedCounts != nullptr
+            ? cachedCounts[expertIdx]
+            : GetExpertTokenCountFromWorkspace(params_.workspaceInfo.expertRevTokenNumsPtr, countWorkspace_,
+                                               commonConfig_.moeExpertPerRank, expertIdx);
     UpdateExpertLoopState(state, expertIdx, expertTokenCount);
 }
 

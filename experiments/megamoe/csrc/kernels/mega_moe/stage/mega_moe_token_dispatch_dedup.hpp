@@ -34,9 +34,9 @@ struct DedupReadyTiles {
 };
 
 template <typename ActivationType, typename QuantScaleType>
-__aicore__ inline void StoreDedupDispatchMember(
-    const Params& params, const TokenDispatchConfig& config, const TokenDispatchScratch<ActivationType>& dispatch,
-    LocalTensor<ActivationType> input, uint32_t row)
+__aicore__ inline void StoreDedupDispatchMember(const Params& params, const TokenDispatchConfig& config,
+                                                const TokenDispatchScratch<ActivationType>& dispatch,
+                                                LocalTensor<ActivationType> input, uint32_t row)
 {
     GlobalTensor<ActivationType> data;
     GlobalTensor<QuantScaleType> scales;
@@ -50,10 +50,11 @@ __aicore__ inline void StoreDedupDispatchMember(
 }
 
 template <typename ActivationType, typename QuantScaleType>
-__aicore__ inline void RetireDedupDispatchRecord(
-    const Params& params, const TokenDispatchConfig& config, const TokenDispatchScratch<ActivationType>& dispatch,
-    const MoeStageCommonConfig& common, const DedupDispatchRow& desc, LocalTensor<ActivationType> input,
-    LocalTensor<int32_t> group, TEventID event, DedupReadyTiles& ready)
+__aicore__ inline void RetireDedupDispatchRecord(const Params& params, const TokenDispatchConfig& config,
+                                                 const TokenDispatchScratch<ActivationType>& dispatch,
+                                                 const MoeStageCommonConfig& common, const DedupDispatchRow& desc,
+                                                 LocalTensor<ActivationType> input, LocalTensor<int32_t> group,
+                                                 TEventID event, DedupReadyTiles& ready)
 {
     const bool first = (desc.flags & DEDUP_FIRST) != 0U;
     if (!first) {
@@ -72,15 +73,15 @@ __aicore__ inline void RetireDedupDispatchRecord(
     for (uint32_t slot = 0; slot < common.topK; ++slot) {
         if (!(mask & (1U << slot))) continue;
         auto member = group[DEDUP_GROUP_HEADER_WORDS + slot * DEDUP_MEMBER_WORDS];
-        StoreDedupDispatchMember<ActivationType, QuantScaleType>(
-            params, config, dispatch, input, member.GetValue(MEMBER_ROW));
+        StoreDedupDispatchMember<ActivationType, QuantScaleType>(params, config, dispatch, input,
+                                                                 member.GetValue(MEMBER_ROW));
         ready.Record(member.GetValue(MEMBER_TILE), member.GetValue(MEMBER_COUNTER));
     }
     const uint32_t weightBytes = DedupWeightBytes(common.topK);
     GlobalTensor<float> weights;
     weights.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params.workspaceInfo.dispatchRevWeightsPtr));
-    const auto inputWeights = input[config.quantTokenAlignBytes + config.quantScaleAlignBytes]
-                                  .template ReinterpretCast<float>();
+    const auto inputWeights =
+        input[config.quantTokenAlignBytes + config.quantScaleAlignBytes].template ReinterpretCast<float>();
     DataCopy(weights[uint64_t(group.GetValue(GROUP_LAST_ROW)) * weightBytes / sizeof(float)], inputWeights,
              weightBytes / sizeof(float));
     SetFlag<HardEvent::MTE3_MTE2>(event);
@@ -88,10 +89,12 @@ __aicore__ inline void RetireDedupDispatchRecord(
 }
 
 template <typename ActivationType, typename QuantScaleType, uint32_t TileM>
-__aicore__ __attribute__((noinline)) void DispatchDeepDedupRange(
-    const Params& params, const MoeStageCommonConfig& runtime, const TokenDispatchConfig& config,
-    const TokenDispatchScratch<ActivationType>& dispatch, const BlockJobContext& job, GM_ADDR* peerWindows,
-    const ExpertTokenRange& range)
+__aicore__ __attribute__((noinline)) void DispatchDeepDedupRange(const Params& params,
+                                                                 const MoeStageCommonConfig& runtime,
+                                                                 const TokenDispatchConfig& config,
+                                                                 const TokenDispatchScratch<ActivationType>& dispatch,
+                                                                 const BlockJobContext& job, GM_ADDR* peerWindows,
+                                                                 const ExpertTokenRange& range)
 {
     if constexpr (g_coreType == AIV) {
         const auto common = Ep4StageConfig(runtime);
@@ -106,8 +109,8 @@ __aicore__ __attribute__((noinline)) void DispatchDeepDedupRange(
         const uint32_t maxRows = params.tilingData->maxOutputSize;
         const uint32_t stride = DedupTokenCapacity(params.tilingData);
         const uint32_t groupWords = DedupGroupWords(common.topK);
-        const uint32_t tileWordCount = Ops::Base::CeilAlign(
-            Ops::Base::CeilDiv(maxRows, TileM) + common.moeExpertPerRank, 8U);
+        const uint32_t tileWordCount =
+            Ops::Base::CeilAlign(Ops::Base::CeilDiv(maxRows, TileM) + common.moeExpertPerRank, 8U);
         uint32_t address = 0U;
         auto rowUb = LocalTensor<int32_t>(TPosition::VECCALC, address, batchRows * DEDUP_ROW_WORDS);
         address += batchRows * DEDUP_ROW_WORDS * sizeof(int32_t);
@@ -130,8 +133,8 @@ __aicore__ __attribute__((noinline)) void DispatchDeepDedupRange(
         const auto retire = [&](uint32_t ordinal) __aicore__ {
             const uint32_t slot = ordinal % slots;
             RetireDedupDispatchRecord<ActivationType, QuantScaleType>(
-                params, config, dispatch, common, pending[slot], dataUb[slot * recordBytes],
-                groupUb[slot * groupWords], static_cast<TEventID>(slot), ready);
+                params, config, dispatch, common, pending[slot], dataUb[slot * recordBytes], groupUb[slot * groupWords],
+                static_cast<TEventID>(slot), ready);
         };
         const uint32_t begin = start + owned.start;
         const uint32_t end = begin + owned.count;
@@ -160,7 +163,8 @@ __aicore__ __attribute__((noinline)) void DispatchDeepDedupRange(
                 const uint32_t counter = Ep4Counter(d1);
                 const uint32_t token = flat / common.topK;
                 GlobalTensor<ActivationType> input;
-                input.SetGlobalBuffer(reinterpret_cast<__gm__ ActivationType*>(peerWindows[rank] + config.quantWinOffset));
+                input.SetGlobalBuffer(
+                    reinterpret_cast<__gm__ ActivationType*>(peerWindows[rank] + config.quantWinOffset));
                 DataCopy(dataUb[slot * recordBytes], input[uint64_t(token) * recordBytes], recordBytes);
                 if (flags & DEDUP_FIRST) {
                     const uint64_t group = uint64_t(rank) * stride + token;

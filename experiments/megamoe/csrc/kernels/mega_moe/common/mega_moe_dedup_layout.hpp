@@ -16,8 +16,8 @@ constexpr uint8_t DEDUP_CACHED_PREPASS = 16U;
 constexpr uint8_t DEDUP_COMPACT_ROWS = 32U;
 constexpr uint8_t DEDUP_ROUTE_BATCHED = 64U;
 constexpr uint8_t DEDUP_TAIL_HALF_WAVE = 128U;
-static_assert((DEDUP_DISPATCH | DEDUP_COMBINE | DEDUP_COMBINE_PIPELINE |
-               DEDUP_CACHED_PREPASS | DEDUP_COMPACT_ROWS | DEDUP_ROUTE_BATCHED | DEDUP_TAIL_HALF_WAVE) == 0xF7U,
+static_assert((DEDUP_DISPATCH | DEDUP_COMBINE | DEDUP_COMBINE_PIPELINE | DEDUP_CACHED_PREPASS | DEDUP_COMPACT_ROWS |
+               DEDUP_ROUTE_BATCHED | DEDUP_TAIL_HALF_WAVE) == 0xF7U,
               "MegaMoE Dedup flags overlap");
 constexpr uint8_t DEDUP_DISPATCH_DEEP = 1U;
 constexpr uint32_t DEDUP_DISPATCH_DEEP_SLOTS = 8U;
@@ -73,12 +73,13 @@ static_assert(EP4_UPPER_SHIFT + EP4_TOPK + 1U <= 32U);
 static_assert(EP4_PACKED_MAX_TOKENS * EP4_TOPK <= EP4_FLAT_MASK + 1U);
 static_assert(EP4_PACKED_MAX_ROWS <= (1U << 19U));
 // A 192 KiB cached prepass must accommodate at least one aligned strip.
-// 128 expert triples, EP4 prefix, optional 128-word exec->phys order, two route lists, then groups + LAST + descriptors.
+// 128 expert triples, EP4 prefix, optional 128-word exec->phys order, two route lists, then groups + LAST +
+// descriptors.
 constexpr uint32_t EP4_ORDER_WORDS = 128U;
 constexpr uint32_t EP4_ORDER_PACKED_WORDS = EP4_ORDER_WORDS / 4U;
 constexpr uint32_t EP4_PREPASS_FIXED = 128U * 3U + 512U + 2U * ((EP4_PACKED_MAX_TOKENS + 7U) & ~7U);
-constexpr uint32_t EP4_PREPASS_WORDS = DEDUP_GROUP_HEADER_WORDS + EP4_TOPK * DEDUP_MEMBER_WORDS +
-                                        1U + EP4_TOPK * DEDUP_ROW_WORDS;
+constexpr uint32_t EP4_PREPASS_WORDS =
+    DEDUP_GROUP_HEADER_WORDS + EP4_TOPK * DEDUP_MEMBER_WORDS + 1U + EP4_TOPK * DEDUP_ROW_WORDS;
 constexpr uint32_t EP4_PREPASS_CHUNK =
     (DEDUP_MIN_UB_BYTES / sizeof(int32_t) - EP4_PREPASS_FIXED) / EP4_PREPASS_WORDS / 32U * 32U;
 static_assert(EP4_PREPASS_CHUNK == 224U);
@@ -114,8 +115,8 @@ DEDUP_HOST_DEVICE uint32_t Ep4Counter(uint32_t word)
 
 // 'slot' is the even slot of a pair. Always encodes full 19-bit member rows;
 // upper/top bit planes remain 0 for narrow rows (< 2^17).
-DEDUP_HOST_DEVICE uint32_t Ep4PackPair(uint32_t lo, uint32_t hi, uint32_t slot,
-                                       uint32_t& high, uint32_t& upper, uint32_t& top)
+DEDUP_HOST_DEVICE uint32_t Ep4PackPair(uint32_t lo, uint32_t hi, uint32_t slot, uint32_t& high, uint32_t& upper,
+                                       uint32_t& top)
 {
     high |= (((lo >> 16U) & 1U) | ((hi >> 15U) & 2U)) << slot;
     upper |= (((lo >> 17U) & 1U) | ((hi >> 16U) & 2U)) << slot;
@@ -128,8 +129,7 @@ DEDUP_HOST_DEVICE uint32_t Ep4Member(uint32_t pair, uint32_t flags, uint32_t ran
     const uint32_t low = (pair >> (16U * (slot & 1U))) & 0xffffU;
     const uint32_t row = low | (((flags >> (EP4_HIGH_SHIFT + slot)) & 1U) << 16U);
     const uint32_t top = (flags >> EP4_TOP_SHIFT) | ((rankWord >> EP4_SPILL_SHIFT) & EP4_SPILL_BIT);
-    return row | (((rankWord >> (EP4_UPPER_SHIFT + slot)) & 1U) << 17U) |
-           (((top >> slot) & 1U) << 18U);
+    return row | (((rankWord >> (EP4_UPPER_SHIFT + slot)) & 1U) << 17U) | (((top >> slot) & 1U) << 18U);
 }
 
 // These three stages consume only the rank and the guarded EP4 shape. All
@@ -168,21 +168,18 @@ DEDUP_HOST_DEVICE uint32_t DedupWeightBytes(uint32_t topK)
     return ((topK * sizeof(float) + 31U) / 32U) * 32U;
 }
 
-DEDUP_HOST_DEVICE uint32_t DedupCombineUbBytes(
-    uint32_t hidden, uint32_t topK, uint32_t outSlots = 6U, uint32_t outSlotBytes = 0U, uint32_t quantTempBytes = 0U)
+DEDUP_HOST_DEVICE uint32_t DedupCombineUbBytes(uint32_t hidden, uint32_t topK, uint32_t outSlots = 6U,
+                                               uint32_t outSlotBytes = 0U, uint32_t quantTempBytes = 0U)
 {
-    const uint32_t resolvedOutSlot = outSlotBytes != 0U
-        ? ((outSlotBytes + 255U) / 256U) * 256U
-        : ((hidden * sizeof(uint16_t) + 255U) / 256U) * 256U;
+    const uint32_t resolvedOutSlot =
+        outSlotBytes != 0U ? ((outSlotBytes + 255U) / 256U) * 256U : ((hidden * sizeof(uint16_t) + 255U) / 256U) * 256U;
     return DEDUP_COMBINE_BATCH_ROWS * (DEDUP_ROW_WORDS * sizeof(int32_t) + DedupWeightBytes(topK)) +
-           DEDUP_COMBINE_SLOTS * hidden * topK * sizeof(uint16_t) +
-           outSlots * resolvedOutSlot +
-           hidden * sizeof(float) +
-           quantTempBytes;
+           DEDUP_COMBINE_SLOTS * hidden * topK * sizeof(uint16_t) + outSlots * resolvedOutSlot +
+           hidden * sizeof(float) + quantTempBytes;
 }
 
-DEDUP_HOST_DEVICE uint32_t DedupDeepDispatchUbBytes(
-    uint32_t recordBytes, uint32_t topK, uint32_t maxRows, uint32_t experts, uint32_t tileM)
+DEDUP_HOST_DEVICE uint32_t DedupDeepDispatchUbBytes(uint32_t recordBytes, uint32_t topK, uint32_t maxRows,
+                                                    uint32_t experts, uint32_t tileM)
 {
     const uint32_t counters = (((maxRows + tileM - 1U) / tileM + experts + 7U) / 8U) * 8U;
     return DEDUP_DISPATCH_DEEP_BATCH * DEDUP_ROW_WORDS * sizeof(int32_t) +

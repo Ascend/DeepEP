@@ -40,12 +40,10 @@ inline bool SupportsEp4S0Prefill(const Tiling& t, uint32_t copyBytes)
 {
     using namespace MegaMoeImpl;
     constexpr uint8_t required = DEDUP_DISPATCH | DEDUP_COMBINE | DEDUP_COMBINE_PIPELINE | DEDUP_CACHED_PREPASS;
-    return t.sharedExpertNum == 0U && t.bs >= kDedupAutoMinBatch && t.bs <= kEp4PrefillMaxTokens &&
-           t.aicNum > 0U && t.blockAivNum == 2U * t.aicNum &&
-           Ep4RouteShape(t.epWorldSize, t.moeExpertPerRank, t.topK, t.h) &&
-           t.hiddenDim == 1280U && t.maxOutputSize > 0U &&
-           copyBytes == EP4_PACKED_RECORD_BYTES && t.scratchWaveSlots == 0U &&
-           (t.dedupMode & required) == required && (t.decodeEarlyShared & HEADTAIL_PREPASS);
+    return t.sharedExpertNum == 0U && t.bs >= kDedupAutoMinBatch && t.bs <= kEp4PrefillMaxTokens && t.aicNum > 0U &&
+           t.blockAivNum == 2U * t.aicNum && Ep4RouteShape(t.epWorldSize, t.moeExpertPerRank, t.topK, t.h) &&
+           t.hiddenDim == 1280U && t.maxOutputSize > 0U && copyBytes == EP4_PACKED_RECORD_BYTES &&
+           t.scratchWaveSlots == 0U && (t.dedupMode & required) == required && (t.decodeEarlyShared & HEADTAIL_PREPASS);
 }
 
 template <typename Tiling>
@@ -53,8 +51,8 @@ inline bool Ep4DescriptorFits(const Tiling& t)
 {
     using namespace MegaMoeImpl;
     const auto capacity = DedupTokenCapacity(&t);
-    return capacity >= t.bs && capacity <= EP4_PACKED_MAX_TOKENS &&
-           t.maxOutputSize > 0U && t.maxOutputSize <= EP4_PACKED_MAX_ROWS &&
+    return capacity >= t.bs && capacity <= EP4_PACKED_MAX_TOKENS && t.maxOutputSize > 0U &&
+           t.maxOutputSize <= EP4_PACKED_MAX_ROWS &&
            t.maxOutputSize / 256U + t.moeExpertPerRank < (1U << EP4_TILE_BITS);
 }
 

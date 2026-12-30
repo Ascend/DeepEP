@@ -560,7 +560,12 @@ def test_urma_clos_env_validation_and_consensus(backend, monkeypatch):
         backend.dist.all_gather_object = orig_gather
 
     def disagree_ep4(dest, value, **kwargs):
-        if isinstance(value, tuple) and len(value) >= 2 and isinstance(value[1], tuple) and isinstance(value[1][-1], tuple):
+        if (
+            isinstance(value, tuple)
+            and len(value) >= 2
+            and isinstance(value[1], tuple)
+            and isinstance(value[1][-1], tuple)
+        ):
             cfg = list(value[1])
             cfg[-1] = (("DEEPEP_MEGAMOE_DEDUP", "off"),)
             other = (value[0], tuple(cfg))

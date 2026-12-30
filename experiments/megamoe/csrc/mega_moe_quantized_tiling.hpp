@@ -169,10 +169,10 @@ struct MegaMoeTilingData {
     uint8_t decodeOpt{0};  // Reserved ABI padding (must remain 0).
     uint8_t decodeEarlyShared{0};
     int64_t topoType;
-    uint32_t sharedExpertNum;     // 独立 dense 路径的共享专家数，不进入 topK/SendMask expert id 空间
-    uint8_t dedupPipelineOpt{0};  // Uses the alignment padding before combineSyncSlotCountPerExpert.
-    uint8_t ep4S0Prefill{0};      // Private selector in the existing alignment padding.
-    uint8_t ep4S0ExpOpt{0};       // EP4 S0 MXFP8/N512/W0 flags (offset 70, in existing padding).
+    uint32_t sharedExpertNum;        // 独立 dense 路径的共享专家数，不进入 topK/SendMask expert id 空间
+    uint8_t dedupPipelineOpt{0};     // Uses the alignment padding before combineSyncSlotCountPerExpert.
+    uint8_t ep4S0Prefill{0};         // Private selector in the existing alignment padding.
+    uint8_t ep4S0ExpOpt{0};          // EP4 S0 MXFP8/N512/W0 flags (offset 70, in existing padding).
     uint8_t dispatchBatchSlices{0};  // Zero selects the original per-expert Dispatch (offset 71, in existing padding).
 
     // 每个 MoE 专家固定预留的 GMM2 -> Combine 同步 slot 数。
@@ -197,9 +197,9 @@ struct MegaMoeTilingData {
     uint8_t actSubMode;          // MegaMoeImpl::MegaMoeActSubMode 的底层协议值
     uint8_t scratchWaveSlots{0};
     uint8_t prefillAiv1RowSlots{0};  // Former padding. Zero keeps the default two-slot prefill ring.
-    float activationAlpha;    // situ: linear_beta; swigluoai: alpha(默认1.702); swiglu/swiglustep: 占位
-    float activationBeta;     // situ/swigluoai: beta(默认1.0); swiglu/swiglustep: 占位
-    uint32_t mGroupsPerWave;  // 每个 routed expert Wave 消费的 256-row M 分组数
+    float activationAlpha;           // situ: linear_beta; swigluoai: alpha(默认1.702); swiglu/swiglustep: 占位
+    float activationBeta;            // situ/swigluoai: beta(默认1.0); swiglu/swiglustep: 占位
+    uint32_t mGroupsPerWave;         // 每个 routed expert Wave 消费的 256-row M 分组数
     // MoE 和共享专家使用相同布局：true 表示每个专家一个二维 tensor，false 表示单个三维堆叠 tensor。
     bool isPerExpertWeightTensor;
     bool sharedWeightList{false};

@@ -279,10 +279,9 @@ struct PeermemInfo {
             offset += CalcExpertCountRecvSize(tilingData->moeExpertPerRank, tilingData->epWorldSize);
         }
 
-        int64_t tokenScaleBytes =
-            CalcQuantTokenScaleBytes(static_cast<int64_t>(tilingData->h), elemsPerByte,
-                                     static_cast<int64_t>(tilingData->topK),
-                                     tilingData->topkWeightsPrefetch == 1 || packDedupWeights);
+        int64_t tokenScaleBytes = CalcQuantTokenScaleBytes(static_cast<int64_t>(tilingData->h), elemsPerByte,
+                                                           static_cast<int64_t>(tilingData->topK),
+                                                           tilingData->topkWeightsPrefetch == 1 || packDedupWeights);
         if (tilingData->topoType == TOPO_TYPE_MTE) {
             quantTokenScalePtr = base + offset;
             offset += Ops::Base::CeilAlign(static_cast<int64_t>(tilingData->numMaxTokensPerRank) * tokenScaleBytes,

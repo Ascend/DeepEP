@@ -198,8 +198,8 @@ void CheckEp4PackedPrefill()
 
 void CheckPolicyDefaults()
 {
-    static_assert(ResolveBinaryToggle("0") == 0 && ResolveBinaryToggle("1") == 1 &&
-                  ResolveBinaryToggle("auto") == -1 && ResolveBinaryToggle("") == -1);
+    static_assert(ResolveBinaryToggle("0") == 0 && ResolveBinaryToggle("1") == 1 && ResolveBinaryToggle("auto") == -1 &&
+                  ResolveBinaryToggle("") == -1);
     static_assert(ResolveDedupSetting("auto") == 1 && ResolveDedupSetting("both") == 1 &&
                   ResolveDedupSetting("off") == 0 && ResolveDedupSetting("dispatch") == -1 &&
                   ResolveDedupSetting("combine") == -1 && ResolveDedupSetting("invalid") == -1);

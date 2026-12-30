@@ -72,8 +72,8 @@ void TestStrideUbAndPeerFit()
     assert(2688U < 5120U);
 
     // 6-slot decoupled MXFP8 Combine UB fits comfortably within 192 KiB / 216 KiB PR budget.
-    const uint64_t totalUb = DedupCombineUbBytes(
-        2560U, 10U, EP4_DECOUPLED_COMBINE_OUT_SLOTS, EP4_MXFP8_COMBINE_MAX_STRIDE, EP4_MXFP8_COMBINE_TEMP_BYTES);
+    const uint64_t totalUb = DedupCombineUbBytes(2560U, 10U, EP4_DECOUPLED_COMBINE_OUT_SLOTS,
+                                                 EP4_MXFP8_COMBINE_MAX_STRIDE, EP4_MXFP8_COMBINE_TEMP_BYTES);
     assert(totalUb <= DEDUP_MIN_UB_BYTES);
     assert(totalUb <= EP4_PR_UB_BYTES);
 }
@@ -120,8 +120,8 @@ void TestWorkspaceAndW0WaveParity()
                 t.dedupPipelineOpt = DEDUP_DISPATCH_DEEP;
                 t.ep4S0Prefill = EP4_S0_PACKED | EP4_S0_BATCH | EP4_S0_FAST_INIT |
                                  (Ep4DefaultWsCombine(bs) ? EP4_S0_WS_COMBINE : 0U);
-                t.ep4S0ExpOpt = (mxfp8 ? EP4_EXP_MXFP8_DEDUP_COMBINE : 0U) |
-                                (n512 ? EP4_EXP_GMM2_N512 : 0U) | EP4_EXP_W0_8;
+                t.ep4S0ExpOpt =
+                    (mxfp8 ? EP4_EXP_MXFP8_DEDUP_COMBINE : 0U) | (n512 ? EP4_EXP_GMM2_N512 : 0U) | EP4_EXP_W0_8;
                 t.mGroupsPerWave = EP4_S0_WAVE_GROUPS;
                 t.numMaxTokensPerRank = 8192U;
 
@@ -200,12 +200,10 @@ void TestEp4ExpertOrder()
         }
     };
     verifyRemap(
-        Ep4CmhcSrcIndex,
-        [](uint32_t lane) { return lane < 20U ? lane : lane + 40U; },
+        Ep4CmhcSrcIndex, [](uint32_t lane) { return lane < 20U ? lane : lane + 40U; },
         [](uint32_t lane) { return lane < 24U ? lane + 104U : lane - 4U; });
     verifyRemap(
-        Ep4ChmcSrcIndex,
-        [](uint32_t lane) { return lane < 20U ? lane : (lane < 44U ? lane + 84U : lane + 16U); },
+        Ep4ChmcSrcIndex, [](uint32_t lane) { return lane < 20U ? lane : (lane < 44U ? lane + 84U : lane + 16U); },
         [](uint32_t lane) { return lane < 24U ? lane + 80U : lane - 4U; });
 
     // Verify SortEp4Keys<HostAscendCompare> across skewed, adversarial & random cases.
@@ -228,7 +226,8 @@ void TestEp4ExpertOrder()
             for (uint32_t i = 0; i < 128; ++i) {
                 // Heavy-tailed MoE routing counts (0..2500).
                 const uint32_t r = nextRand() % 100U;
-                totals[i] = r < 20 ? (nextRand() % 50U) : (r < 80 ? (50U + nextRand() % 450U) : (500U + nextRand() % 2000U));
+                totals[i] =
+                    r < 20 ? (nextRand() % 50U) : (r < 80 ? (50U + nextRand() % 450U) : (500U + nextRand() % 2000U));
             }
         }
 
@@ -271,10 +270,8 @@ void TestEp4ExpertOrder()
                 const uint32_t b1 = static_cast<uint32_t>(keys[4U * i + 1U]) & 127U;
                 const uint32_t b2 = static_cast<uint32_t>(keys[4U * i + 2U]) & 127U;
                 const uint32_t b3 = static_cast<uint32_t>(keys[4U * i + 3U]) & 127U;
-                const int32_t vecPack = static_cast<int32_t>(b0) +
-                                        static_cast<int32_t>(b1) * 256 +
-                                        static_cast<int32_t>(b2) * 65536 +
-                                        static_cast<int32_t>(b3) * 16777216;
+                const int32_t vecPack = static_cast<int32_t>(b0) + static_cast<int32_t>(b1) * 256 +
+                                        static_cast<int32_t>(b2) * 65536 + static_cast<int32_t>(b3) * 16777216;
                 const uint32_t bitPack = b0 | (b1 << 8U) | (b2 << 16U) | (b3 << 24U);
                 assert(vecPack >= 0 && static_cast<uint32_t>(vecPack) == bitPack);
             }
