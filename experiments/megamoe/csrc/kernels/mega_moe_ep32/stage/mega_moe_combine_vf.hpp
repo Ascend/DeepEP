@@ -188,6 +188,62 @@ constexpr AscendC::Reg::CastTrait FINAL_BF16 = {
     AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT,
     AscendC::Reg::MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};
 
+#if defined(DEEPEP_EP32_BALANCED_PACKTAIL)
+template <unsigned Count, unsigned Step, bool Incoming>
+__simd_vf__ inline void CompactFinishVF(__ubuf__ bfloat16_t* rows, __ubuf__ float* weights, __ubuf__ float* remote,
+                                        __ubuf__ int8_t* codes, uint32_t positions)
+{
+    using namespace AscendC::Reg;
+    auto active = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> w0;
+    if constexpr (Count > 0U)
+        AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w0, weights + ((positions >> 0U) & 7U));
+    RegTensor<float> w1;
+    if constexpr (Count > 1U)
+        AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w1, weights + ((positions >> 3U) & 7U));
+    RegTensor<float> w2;
+    if constexpr (Count > 2U)
+        AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w2, weights + ((positions >> 6U) & 7U));
+    RegTensor<float> w3;
+    if constexpr (Count > 3U)
+        AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w3, weights + ((positions >> 9U) & 7U));
+    RegTensor<float> w4;
+    if constexpr (Count > 4U)
+        AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w4, weights + ((positions >> 12U) & 7U));
+    RegTensor<float> w5;
+    if constexpr (Count > 5U)
+        AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w5, weights + ((positions >> 15U) & 7U));
+    RegTensor<float> w6;
+    if constexpr (Count > 6U)
+        AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w6, weights + ((positions >> 18U) & 7U));
+    RegTensor<float> w7;
+    if constexpr (Count > 7U)
+        AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w7, weights + ((positions >> 21U) & 7U));
+    for (uint32_t i = 0; i < 4096U; i += AscendC::GetVecLen() / sizeof(float)) {
+        RegTensor<float> sum, value;
+        RegTensor<bfloat16_t> raw;
+        if constexpr (Count > 0U) AddOutputRow<true>(sum, rows + 1U * Step + i, w0, active);
+        if constexpr (Count > 1U) AddOutputRow<false>(sum, rows + 2U * Step + i, w1, active);
+        if constexpr (Count > 2U) AddOutputRow<false>(sum, rows + 3U * Step + i, w2, active);
+        if constexpr (Count > 3U) AddOutputRow<false>(sum, rows + 4U * Step + i, w3, active);
+        if constexpr (Count > 4U) AddOutputRow<false>(sum, rows + 5U * Step + i, w4, active);
+        if constexpr (Count > 5U) AddOutputRow<false>(sum, rows + 6U * Step + i, w5, active);
+        if constexpr (Count > 6U) AddOutputRow<false>(sum, rows + 7U * Step + i, w6, active);
+        if constexpr (Count > 7U) AddOutputRow<false>(sum, rows + 8U * Step + i, w7, active);
+        if constexpr (Incoming) {
+            if constexpr (Count == 0U)
+                LoadAlign(sum, remote + i);
+            else {
+                LoadAlign(value, remote + i);
+                Add(sum, sum, value, active);
+            }
+        } else if constexpr (Count == 0U)
+            Duplicate(sum, 0.0F, active);
+        AscendC::Reg::Cast<bfloat16_t, float, FINAL_BF16>(raw, sum, active);
+        AscendC::Reg::DataCopy<bfloat16_t, StoreDist::DIST_PACK_B32>(rows + i, raw, active);
+    }
+}
+#endif
 __simd_vf__ inline void OutputStripeVF(__ubuf__ bfloat16_t* rows, __ubuf__ float* weights, __ubuf__ float* remote,
                                        uint32_t mask, bool incoming, uint32_t top, uint32_t shared,
                                        uint32_t stride, uint32_t n)

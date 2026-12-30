@@ -83,7 +83,7 @@ class SymmBuffer:
     num_experts is global; intermediate_hidden is the post-SwiGLU width.
     This Beta supports nonempty calls (with per-rank variable BS on URMA) and one in-flight operation per buffer.
     Use base to share one symmetric allocation and local Plan workspace across sequential configs.
-    balanced_packtail requires a dedicated E640 S0 root and the ref-balanced BS448/512 route contract.
+    balanced_packtail requires a dedicated E640 S0 root and the ref-balanced BS1..512 route contract.
     """
 
     def __init__(
@@ -238,7 +238,7 @@ class SymmBuffer:
                 if balanced_packtail:
                     # The receiver inbox precedes the regular, right-aligned route payload.
                     inbox = getattr(ext, "packtail_inbox_bytes", 0)
-                    if inbox != 32 * 512 * 9 * 512:
+                    if inbox != 104 << 20:
                         raise RuntimeError("Balanced PackTail inbox mismatch; reinstall the complete wheel")
                     capacity += inbox
                     payload += inbox
@@ -271,7 +271,8 @@ class SymmBuffer:
             signature = (_EP32_PROTOCOL, signature, self._native_reserved, self._capture_on_caller)
         collective_check(group, "input allocation", error, signature)
         if base is None:
-            self._runtime = _MegaRuntime(group, capacity, _DEFAULT_TIMEOUT, backend=self._backend_name)
+            runtime_backend = "ep32_packtail" if balanced_packtail else self._backend_name
+            self._runtime = _MegaRuntime(group, capacity, _DEFAULT_TIMEOUT, backend=runtime_backend)
         else:
             self._runtime = base._runtime
         if self._backend_name == "ep32":

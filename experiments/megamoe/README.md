@@ -254,17 +254,21 @@ UBX 双机测试使用下文的预量化输入和路由。对照为提交 `c2af7
 
 #### EP32 均衡路由的 PackTail 调度
 
-上述 `--packtail --input int8 --routing ref-balanced` 入口在 BS448 和 BS512 使用同一套内核。
-两机使用相同版本，在 950PR 上以 28 个 AIC、56 个 AIV 和 HNS 1825 运行。直接调用时，
-给上面的 `SymmBuffer` 传入 `balanced_packtail=True`，使用独立的容量 512 的根缓冲区。
-此选项仅适用于 E640、S0、H4096、I1536、TopK8、INT64 路由索引和上述均衡路由，
-每个专家最多 256 行。调用方需保证这一行数约束。
+使用 `--packtail --input int8 --routing ref-balanced`，或在上面的 `SymmBuffer` 示例中传入
+`balanced_packtail=True`。两台 950PR 都需重新构建同版本 wheel，重建容量 512 的独立根缓冲区。
+EP32 E640 S0 H4096 I1536 TopK8 使用 INT64 专家索引和逐 token INT8 输入，BS1–512 共用
+一套 MIX 内核。每卡额外预留 104 MiB 对称空间，其中 32 MiB 用于激活、路由与控制区，
+72 MiB 用于按来源寻址的通信区。构建时仅在 wheel 的 JIT 头文件副本中应用仓库内的 UDMA 补丁。
 
-每个 rank 额外预留 72 MiB 对称收件区。8 条 Dispatch QP 优先发送命中远端本地编号
-0–3 专家的连续 token 段。对端同号卡按目标卡去重后主动转发，后续专家仍拉取。
-每条 QP 单独提交完成标记，部分就绪通知仅覆盖已完成的 lane。
-AIV0 在本地权重缓冲可复用后完成 SwiGLU 和中间量化，AIV1 继续推进通信。
-GMM2 的反向分核游标固定从 8 开始。两档共用同一分核规则。
+调用者需保证各 rank 的 BS 相同，路由符合 `ref-balanced` 的配额和专家排列规则。
+每个 token 的 8 个目标 rank 必须互异，每个来源给单个专家最多 16 行，每个专家最多
+208 行。BS1 和 BS2 的非空专家从本地编号 0 开始连续排列。不要给该专用缓冲区传入任意倾斜路由。
+
+此路径采用双段输入和整专家计算。源卡按最早命中的远端专家分组，通过 8 条 RoCE QP
+向对端同号卡发送去重后的激活。目标卡先在本地确认就绪，再用 MTE 读取早期行。
+后续行由同机供数卡通过独占的 UDMA 队列按获准行段直写。两段激活在 L1 中拼接，
+AIV0 解码 INT4 权重，执行 SwiGLU、量化和后段回传。按原 token 和 TopK 槽还原输出。
+每个 rank 需要到本机其余 15 个 rank 的 MTE 和 UDMA 连通性。
 
 #### 原生 decode 与构建
 

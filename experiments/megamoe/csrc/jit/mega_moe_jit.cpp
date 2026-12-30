@@ -360,8 +360,8 @@ std::string launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream,
         (s.tokenInt8 ? " int8 " : s.fp8 ? " fp8 " : " bf16 ") + std::to_string(block_dim) + "/" + std::to_string(ub_bytes) + "\n";
     if (s.balancedPackTail) {
         if (!s.tokenInt8 || !s.packTail || !s.liquid || s.fp8 || s.shared || !int64_ids ||
-            (s.batch != 448 && s.batch != 512) || block_dim != 28 || ub_bytes < 248U * 1024U)
-            throw std::invalid_argument("Balanced PackTail requires per-token INT8 and INT64 routes at BS448/512");
+            !s.batch || s.batch > 512 || block_dim != 28 || ub_bytes < 248U * 1024U)
+            throw std::invalid_argument("Balanced PackTail requires per-token INT8 and INT64 routes at BS1..512");
         spec += "#define DEEPEP_EP32_BALANCED_PACKTAIL 1\n";
     }
     const auto [native, bs96, direct] = s.plan;

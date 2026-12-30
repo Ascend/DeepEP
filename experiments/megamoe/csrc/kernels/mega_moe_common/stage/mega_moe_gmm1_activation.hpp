@@ -1192,11 +1192,7 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
     if constexpr (g_coreType == AIV) {
         bool runsActivation = true;
         if constexpr (EnableA8W4) {
-#ifdef DEEPEP_EP32_BALANCED_PACKTAIL
-            runsActivation = GetSubBlockIdx() == 0;
-#else
             runsActivation = GetSubBlockIdx() == 1;
-#endif
         }
         if (runsActivation) {
             int64_t scaleN = Ops::Base::CeilDiv(n / ACTIVATION_N_HALF, static_cast<int64_t>(MXFP_DIVISOR_SIZE)) *

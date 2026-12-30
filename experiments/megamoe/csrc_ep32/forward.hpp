@@ -17,8 +17,8 @@ using Direct96Tiling = Ep32TilingData;
 
 namespace deepep::megamoe_ep32 {
 
-// One nine-packet inbox for each (source rank, token) before arena.route.
-inline constexpr int64_t kPackTailInboxBytes = 32LL * 512 * 9 * 512;
+// Registered expert rows, TX/RX and control (32 MiB), then 32 x 512 nine-packet slots.
+inline constexpr int64_t kPackTailInboxBytes = (32LL << 20) + 32LL * 512 * 9 * 512;
 struct LocalScratch;
 class Plan {
 public:
@@ -27,6 +27,7 @@ public:
          int64_t symmetric_bytes, int64_t private_offset, uint32_t domain, Plan* base, bool balanced_packtail = false);
 
     ~Plan();
+    bool balanced_packtail() const { return balanced_packtail_; }
     uint32_t effective_wave() const;
     bool bf16_decode_active(uint32_t bs = 0) const;
 

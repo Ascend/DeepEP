@@ -274,17 +274,18 @@ def run(args, config, group):
         raise ValueError("--input int8 requires --packtail")
     if packtail:
         model = config["model"]
-        if (world != 32 or any(b not in (448,512) for b in config["bs_values"])
+        valid_bs = range(1, 513) if args.input == "int8" else (448, 512)
+        if (world != 32 or any(b not in valid_bs for b in config["bs_values"])
                 or (model["num_experts"], model["num_shared_experts"], model["num_topk"],
                     model["hidden"], model["intermediate_hidden"]) != (640,0,8,4096,1536)
                 or args.routing != "ref-balanced"):
-            raise ValueError("--packtail requires EP32 E640 S0 BS448/512 and --routing ref-balanced")
+            raise ValueError("--packtail requires EP32 E640 S0 and --routing ref-balanced (INT8 BS1..512, BF16 BS448/512)")
     if liquid:
         config["liquid"] = True
     if liquid and (backend != "ep32" or getattr(args, "dual_reference", False) or args.input not in ("bf16", "int8")
-                   or min(config["bs_values"]) <= 256 or config.get("shared_dtype", "fp4") != "fp4"
+                   or (args.input != "int8" and min(config["bs_values"]) <= 256) or config.get("shared_dtype", "fp4") != "fp4"
                    or config.get("weight_mode", "tensor") != "tensor"):
-        raise ValueError("--liquid requires EP32, CPU reference, BF16 or PackTail INT8 input, dense W4 fixtures and BS > 256")
+        raise ValueError("--liquid requires EP32, CPU reference, BF16 or PackTail INT8 input, dense W4 fixtures and compatible batch size")
     if urma and args.input != "fp8":
         raise ValueError("URMA currently supports --input fp8; BF16 input remains a MTE capability")
     timer_ranks = args.timer_ranks if args.timer_ranks is not None else list(range(min(world, 8)))

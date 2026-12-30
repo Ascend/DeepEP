@@ -226,7 +226,7 @@ int main() {
     assert(!has("DEEPEP_EP32_BALANCED_PACKTAIL"));
     token.balancedPackTail = true;
     std::string single_schedule;
-    for (unsigned b : {448U,512U}) {
+    for (unsigned b : {1U, 2U, 63U, 64U, 96U, 255U, 256U, 257U, 448U, 512U}) {
         token.batch = b;
         for (bool stats : {false,true}) {
             launch_ep32_jit(28,248*1024,nullptr,{data},false,true,false,stats,token);
@@ -238,7 +238,7 @@ int main() {
             }
         }
     }
-    for (unsigned b : {447U,448U}) {
+    for (unsigned b : {0U, 448U, 513U}) {
         token.batch=b;
         bool rejected=false;
         try {

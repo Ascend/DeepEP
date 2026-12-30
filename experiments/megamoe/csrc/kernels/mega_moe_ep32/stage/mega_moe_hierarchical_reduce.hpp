@@ -383,6 +383,9 @@ __aicore__ inline void ReduceAndPostHierarchicalToken(const MoeStageCommonConfig
 #endif
         SyncFuncStatic<HardEvent::MTE3_S, EVENT_ID0>();
     }
+#if defined(DEEPEP_EP32_BALANCED_PACKTAIL) && defined(DEEPEP_MEGAMOE_TIMER)
+    params.peermemInfo.tick(token,2);
+#endif
     // The same AIV produced this GM row and owns this QP. No cross-core ready
     // flag or separate sender is needed. Each row stays immutable until local completion.
     const uint64_t offset = static_cast<uint64_t>(sourceSlot) * PartialStride(hidden) * sizeof(float);
@@ -409,6 +412,9 @@ __aicore__ inline void ReduceAndPostHierarchicalToken(const MoeStageCommonConfig
 #if !defined(DEEPEP_EP32_PACK_GROUP) || defined(DEEPEP_EP32_TOKEN_EPOCH)
     RocePutBytes(params.peermemInfo.combinePartialRecvPtr + target, params.peermemInfo.combinePartialSendPtr + offset,
                  bytes, HierarchicalGateway(common.rankId), roceScratch, lane + 1U);
+#if defined(DEEPEP_EP32_BALANCED_PACKTAIL) && defined(DEEPEP_MEGAMOE_TIMER)
+    params.peermemInfo.tick(token,3);
+#endif
 #endif
 }
 
@@ -538,7 +544,15 @@ __aicore__ inline ReturnProgress TryProgressHierarchicalReducedCombine(const Moe
 #else
             const uint32_t sourceSlot = token;
 #endif
+#if defined(DEEPEP_EP32_BALANCED_PACKTAIL) && defined(DEEPEP_MEGAMOE_TIMER)
+            params.peermemInfo.tick(token,1);
+#endif
             ReduceAndPostHierarchicalToken(common, params, token, mask, lane, roceScratch, sourceSlot);
+#if defined(DEEPEP_EP32_BALANCED_PACKTAIL) && defined(DEEPEP_MEGAMOE_TIMER)
+            params.peermemInfo.flow(token,0,params.tilingData->hierarchicalSequence);
+            params.peermemInfo.flow(token,4,lane+1U);
+            params.peermemInfo.flow(token,5,mask);
+#endif
 
 #ifdef DEEPEP_EP32_NATIVE
             progress.missed = 0U;

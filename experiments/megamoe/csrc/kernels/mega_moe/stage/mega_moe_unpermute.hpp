@@ -29,7 +29,11 @@ struct TokenUnpermuteScratch {
     static constexpr uint32_t maxRows = (HIERARCHICAL_MAX_TOKENS + 55U) / 56U;
 #else
     static constexpr uint32_t outputJobs = 2U * BF16_DECODE_AICS - HIERARCHICAL_COMBINE_QPS;
+#if defined(DEEPEP_EP32_BALANCED_PACKTAIL)
+    static constexpr uint32_t maxRows = 32U;
+#else
     static constexpr uint32_t maxRows = (BF16_DECODE_MAX_TOKENS + outputJobs - 1U) / outputJobs;
+#endif
 #endif
 #ifdef DEEPEP_EP32_NATIVE
     bool remote[maxRows]{};
@@ -729,7 +733,17 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
         return;
     }
 #ifdef DEEPEP_MEGAMOE_ROCE
+#if defined(DEEPEP_EP32_BALANCED_PACKTAIL)
+    {
+        if(tokenRange.count>28U || context.job.jobIndex>=28U)trap();
+#ifdef DEEPEP_MEGAMOE_TIMER
+        params.peermemInfo.flow(15456U+context.job.jobIndex,0,params.tilingData->hierarchicalSequence);
+        params.peermemInfo.flow(15456U+context.job.jobIndex,1,tokenRange.start);
+        params.peermemInfo.flow(15456U+context.job.jobIndex,2,tokenRange.count);
+#endif
+#else
     if (UseInputEarlyClosure(params.tilingData, params.inputScaleGmAddr != nullptr) && params.tilingData->aicNum == BF16_DECODE_AICS) {
+#endif
         auto ids = scratch.dataResFp32Tensor[bufferConfig.fp32SlotElementCount].template ReinterpretCast<uint32_t>();
 #ifdef DEEPEP_EP32_NATIVE
         // Partial visibility is indexed by original token. Only the sender needs the compact QP ordinal.
@@ -761,8 +775,15 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
         const uint32_t batch = bufferConfig.fp32SlotElementCount / (3U * common.topK) / 8U * 8U;
         uint32_t count = 0;
         scratch.firstOutput = tokenRange.start;
+#if defined(DEEPEP_EP32_BALANCED_PACKTAIL)
+        // TOKEN_EPOCH consumes only the sign of incomingQp.
+        const uint32_t stop=tokenRange.start+tokenRange.count;
+        for(uint32_t first=tokenRange.start;first<stop;first+=batch){
+            const uint32_t rows=stop-first<batch?stop-first:batch;
+#else
         for (uint32_t first = 0; first < common.tokenNum; first += batch) {
             const uint32_t rows = common.tokenNum - first < batch ? common.tokenNum - first : batch;
+#endif
             const uint32_t words = rows * common.topK;
             auto masks = ids[(words + 7U) / 8U * 8U];
 #ifdef DEEPEP_EP32_INT64_IDS
@@ -792,9 +813,11 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
             }
             SyncFuncStatic<HardEvent::S_MTE2, EVENT_ID0>();
         }
+#if !defined(DEEPEP_EP32_BALANCED_PACKTAIL)
         for (uint32_t i = 0; i < tokenRange.count; ++i)
             if (scratch.incomingQp[i] >= 0)
                 scratch.incomingQp[i] = CompactOwner(params.tilingData, scratch.incomingQp[i], count);
+#endif
 #endif
     }
 #endif
@@ -805,6 +828,7 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
     GlobalTensor<bfloat16_t> output;
     output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.y2GmAddr));
 
+#if !defined(DEEPEP_EP32_BALANCED_PACKTAIL)
 #ifdef DEEPEP_MEGAMOE_ROCE
 #ifdef DEEPEP_EP32_NATIVE
     if (UseInputEarlyClosure(params.tilingData, true)) {
@@ -825,6 +849,199 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
 #endif
             (common.topK + common.sharedExpertNum + 1U) * width * 2U >= 384U) {
             OutputStripes<Gmm1TileM>(common, params, tokenRange, width, expandedX, output, scratch);
+            return;
+        }
+    }
+#endif
+#endif
+#if defined(DEEPEP_EP32_BALANCED_PACKTAIL)
+    if constexpr (CombineMode == COMBINE_NO_QUANT && Std::IsSame<TopkWeightsType, float>::value) {
+        if ((params.tilingData->epWorldSize == 32U && params.tilingData->bs <= 512U && params.tilingData->topK == 8U &&
+             params.tilingData->aicNum == 28U && !params.tilingData->sharedExpertNum) &&
+            params.tilingData->aicNum == 28U && common.topK == 8U && !common.sharedExpertNum &&
+            common.tokenHiddenDim == 4096U && jobLen > 0 && jobLen <= 28) {
+            // All preceding DMA and route mask operations have drained.
+            // BF16 rows 72 KiB, FP32 partial 16 KiB, codes 4128 B in each slot.
+            PipeBarrier<PIPE_ALL>();
+            DataSyncBarrier<MemDsbT::DDR>();
+            constexpr unsigned banks = 2U, pitch = 94816U;
+            static_assert(2U * pitch + 28U * 32U <= 192U * 1024U);
+            const auto& gm = params.peermemInfo;
+            const unsigned seq = params.tilingData->hierarchicalSequence;
+            GlobalTensor<float> coeff, part;
+            coeff.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params.probsGmAddr));
+            part.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(gm.combinePartialRecvPtr));
+            LocalTensor<float> weights(TPosition::VECCALC, 2U * pitch, 28U * 8U);
+            DataCopy(weights, coeff[jobOffset * 8U], jobLen * 8U);
+
+            unsigned used = 0;
+#ifdef DEEPEP_MEGAMOE_TIMER
+            unsigned localRows = 0, reads = 0, arrivals = 0;
+            const unsigned rec = 15400U + context.job.jobIndex;
+            gm.flow(rec, 0, seq);
+            gm.tick(rec, 1);
+#endif
+            for (unsigned off = 0; off < unsigned(jobLen);) {
+                const unsigned left = unsigned(jobLen) - off;
+                const unsigned count = left > bufferConfig.tokensPerBatch ? bufferConfig.tokensPerBatch : left;
+                if (!count) trap();
+                unsigned deferred = 0;
+                for (unsigned it = 0; it < 2U * count; ++it) {
+                    const bool first = it < count;
+                    const unsigned j = first ? it : it - count, i = j + off, t = unsigned(jobOffset) + i;
+                    auto* commit = reinterpret_cast<__gm__ int32_t*>(gm.combinePartialRecvPtr) +
+                                   t * PartialStride(4096U) + RETURN_BYTES / 4U - 1U;
+                    // Local suffix is a hint. Always use the original commit acquire below.
+                    if (first) {
+                        if (uint32_t(ReadGmByPassDCache(commit)) != seq) {
+                            deferred |= 1U << j;
+                            continue;
+                        }
+                    } else if (!(deferred & (1U << j)))
+                        continue;
+                    const unsigned bank = used % banks, base = bank * pitch;
+                    const auto event = static_cast<TEventID>(bank);
+                    if (used >= banks) WaitFlag<HardEvent::V_MTE2>(event);
+                    LocalTensor<bfloat16_t> rows(TPosition::VECCALC, base, 4128U * 9U);
+                    LocalTensor<float> remote(TPosition::VECCALC, base + 74304U, 4096U);
+                    LocalTensor<float> codes(TPosition::VECCALC, base + 90688U, RETURN_BYTES / 4U);
+                    const unsigned mask = scratch.localMasks[i];
+                    const bool incoming = scratch.incomingQp[i] >= 0;
+                    unsigned positions = 0U, rowCount = 0U;
+                    for (unsigned bits = mask; bits; bits &= bits - 1U) {
+                        const unsigned k = __builtin_ctz(bits), idx = t * 8U + k;
+                        const uint64_t desc =
+                            ReadGmByPassDCache(reinterpret_cast<__gm__ uint64_t*>(HyMap(gm) + idx * 64U));
+                        if (unsigned(desc >> 32) != seq) trap();
+                        const unsigned key = unsigned(desc);
+                        positions |= k << (3U * rowCount);
+                        auto dst = rows[(1U + rowCount) * 4128U];
+                        ++rowCount;
+                        if (!key)
+                            DataCopy(dst, expandedX[idx * 4096U], 4096U);
+                        else {
+                            const unsigned e = key / 256U, src = (common.rankId & 16U) | ((key / 16U) & 15U);
+                            if (e < 8U || e >= 20U) trap();
+                            GlobalTensor<bfloat16_t> mapped;
+                            if (BorrowedResult(common.rankId, src)) {
+                                const unsigned ptr = 655360U + 64U * (16U * e + (src & 15U));
+                                const uint64_t span =
+                                    ReadGmByPassDCache(reinterpret_cast<__gm__ uint64_t*>(HyMap(gm) + ptr));
+                                const unsigned at = unsigned(span) & 65535U, len = unsigned(span) >> 16U;
+                                if (uint32_t(span >> 32U) != seq || (key & 15U) >= len || at + len > 208U) trap();
+                                mapped.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(
+                                    GetRankWinAddrWithOffset(src, HeadOffset(gm, e + 12U) + 262144U)));
+                                DataCopy(dst, mapped[(at + (key & 15U)) * 4096U], 4096U);
+#ifdef DEEPEP_MEGAMOE_TIMER
+                                ++reads;
+#endif
+                            } else {
+                                mapped.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(HeadBase(gm, e) + 262144U));
+                                DataCopy(dst, mapped[(key % 256U) * 4096U], 4096U);
+                            }
+                        }
+#ifdef DEEPEP_MEGAMOE_TIMER
+                        ++localRows;
+#endif
+                    }
+                    if (incoming) {
+                        RoceWaitCommit(commit, seq, HierarchicalGateway(common.rankId), nullptr, ~0U, t);
+                        DataCopy(codes, part[uint64_t(t) * PartialStride(4096U)], RETURN_BYTES / 4U);
+#ifdef DEEPEP_MEGAMOE_TIMER
+                        ++arrivals;
+#endif
+                    }
+                    SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID2>();
+                    if (used >= banks) WaitFlag<HardEvent::MTE3_V>(event);
+                    auto* partial = reinterpret_cast<__ubuf__ float*>(remote.GetPhyAddr());
+                    if (incoming) {
+                        asc_vf_call<DecodeReturnVF>(reinterpret_cast<__ubuf__ int8_t*>(codes.GetPhyAddr()), partial);
+                        PipeBarrier<PIPE_V>();
+                    }
+                    auto* rowPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(rows.GetPhyAddr());
+                    auto* wPtr = reinterpret_cast<__ubuf__ float*>(weights.GetPhyAddr()) + i * 8U;
+                    auto* codePtr = reinterpret_cast<__ubuf__ int8_t*>(codes.GetPhyAddr());
+                    switch (rowCount + 9U * unsigned(incoming)) {
+                        case 0:
+                            asc_vf_call<CompactFinishVF<0U, 4128U, false>>(rowPtr, wPtr, partial, codePtr, positions);
+                            break;
+                        case 1:
+                            asc_vf_call<CompactFinishVF<1U, 4128U, false>>(rowPtr, wPtr, partial, codePtr, positions);
+                            break;
+                        case 2:
+                            asc_vf_call<CompactFinishVF<2U, 4128U, false>>(rowPtr, wPtr, partial, codePtr, positions);
+                            break;
+                        case 3:
+                            asc_vf_call<CompactFinishVF<3U, 4128U, false>>(rowPtr, wPtr, partial, codePtr, positions);
+                            break;
+                        case 4:
+                            asc_vf_call<CompactFinishVF<4U, 4128U, false>>(rowPtr, wPtr, partial, codePtr, positions);
+                            break;
+                        case 5:
+                            asc_vf_call<CompactFinishVF<5U, 4128U, false>>(rowPtr, wPtr, partial, codePtr, positions);
+                            break;
+                        case 6:
+                            asc_vf_call<CompactFinishVF<6U, 4128U, false>>(rowPtr, wPtr, partial, codePtr, positions);
+                            break;
+                        case 7:
+                            asc_vf_call<CompactFinishVF<7U, 4128U, false>>(rowPtr, wPtr, partial, codePtr, positions);
+                            break;
+                        case 8:
+                            asc_vf_call<CompactFinishVF<8U, 4128U, false>>(rowPtr, wPtr, partial, codePtr, positions);
+                            break;
+                        case 9:
+                            asc_vf_call<CompactFinishVF<0U, 4128U, true>>(rowPtr, wPtr, partial, codePtr, positions);
+                            break;
+                        case 10:
+                            asc_vf_call<CompactFinishVF<1U, 4128U, true>>(rowPtr, wPtr, partial, codePtr, positions);
+                            break;
+                        case 11:
+                            asc_vf_call<CompactFinishVF<2U, 4128U, true>>(rowPtr, wPtr, partial, codePtr, positions);
+                            break;
+                        case 12:
+                            asc_vf_call<CompactFinishVF<3U, 4128U, true>>(rowPtr, wPtr, partial, codePtr, positions);
+                            break;
+                        case 13:
+                            asc_vf_call<CompactFinishVF<4U, 4128U, true>>(rowPtr, wPtr, partial, codePtr, positions);
+                            break;
+                        case 14:
+                            asc_vf_call<CompactFinishVF<5U, 4128U, true>>(rowPtr, wPtr, partial, codePtr, positions);
+                            break;
+                        case 15:
+                            asc_vf_call<CompactFinishVF<6U, 4128U, true>>(rowPtr, wPtr, partial, codePtr, positions);
+                            break;
+                        case 16:
+                            asc_vf_call<CompactFinishVF<7U, 4128U, true>>(rowPtr, wPtr, partial, codePtr, positions);
+                            break;
+                        case 17:
+                            asc_vf_call<CompactFinishVF<8U, 4128U, true>>(rowPtr, wPtr, partial, codePtr, positions);
+                            break;
+                        default:
+                            trap();
+                    }
+                    SetFlag<HardEvent::V_MTE2>(event);
+                    SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID3>();
+                    DataCopy(output[uint64_t(t) * 4096U], rows, 4096U);
+                    SetFlag<HardEvent::MTE3_V>(event);
+                    ++used;
+                }
+                off += count;
+            }
+            for (unsigned k = 0; k < banks && k < used; ++k) {
+                WaitFlag<HardEvent::V_MTE2>(static_cast<TEventID>(k));
+                WaitFlag<HardEvent::MTE3_V>(static_cast<TEventID>(k));
+            }
+            if (used != unsigned(jobLen)) trap();
+            PipeBarrier<PIPE_ALL>();
+            DataSyncBarrier<MemDsbT::DDR>();
+#ifdef DEEPEP_MEGAMOE_TIMER
+            gm.tick(rec, 2);
+            gm.flow(rec, 3, jobOffset);
+            gm.flow(rec, 4, used);
+            gm.flow(rec, 5, localRows);
+            gm.flow(rec, 6, reads);
+            gm.flow(rec, 7, arrivals);
+#endif
             return;
         }
     }

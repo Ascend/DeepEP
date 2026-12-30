@@ -33,15 +33,15 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
     if input_kind not in ("bf16", "fp8", "int8") or routing not in ("balanced", "random", "skewed", "random-balanced", "ref-balanced"):
         raise ValueError("Invalid Golden input/routing")
     if input_kind == "int8" and (not config.get("liquid") or config["model"]["num_shared_experts"]
-                                or bs not in (448, 512) or routing != "ref-balanced"):
+                                or not 1 <= bs <= 512 or routing != "ref-balanced"):
         raise ValueError("INT8 input requires PackTail S0 and ref-balanced")
     token_indices(bs, check_tokens)
     # 权重/输入或参考算法变化自动失效；编译参数、性能轮数不影响 Golden。
     source = inspect.getsource(numerics) + inspect.getsource(reference) + inspect.getsource(inputs) + Path(__file__).read_text(encoding="utf-8")
     if config.get("liquid"):
         from . import liquid_quant
-        if input_kind not in ("bf16", "int8") or world != 32 or not 256 < bs <= 512:
-            raise ValueError("LiquidQuant reference requires BF16, EP32 and 257..512 tokens")
+        if input_kind not in ("bf16", "int8") or world != 32 or not (1 if input_kind == "int8" else 257) <= bs <= 512:
+            raise ValueError("LiquidQuant reference requires EP32 and BF16 BS257..512 or INT8 BS1..512")
         source += inspect.getsource(liquid_quant)
     if routing in ("random-balanced", "ref-balanced"):
         from .benchmark import ROUTING_SEED, _global_routes, random_balanced_indices

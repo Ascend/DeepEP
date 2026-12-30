@@ -39,7 +39,8 @@ set(beta_include
 # machine-independent; the flags themselves are hashed by DeepJIT separately.
 set(_mega_jit_identity "")
 file(GLOB_RECURSE _mega_jit_own CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/*" "${CMAKE_CURRENT_SOURCE_DIR}/csrc_ep32/*")
-list(APPEND _mega_jit_own "${PROJECT_SOURCE_DIR}/csrc/common/megamoe_combine_config.hpp")
+list(APPEND _mega_jit_own "${PROJECT_SOURCE_DIR}/csrc/common/megamoe_combine_config.hpp"
+    "${PROJECT_SOURCE_DIR}/third-party/patches/shmem-ep16-udma.patch")
 if(NOT DEFINED DEEPEP_HNS_1825_SGID_INDEX)
     set(DEEPEP_HNS_1825_SGID_INDEX 1)
 endif()

@@ -17,6 +17,13 @@ SessionOptions options_for(const std::string& backend)
 {
     SessionOptions options;
     options.megamoe = true;
+    if (backend == "ep32_packtail") {
+        options.roce_qps = 29U;  // QP0 for SHMEM and one return queue per AIV1.
+        options.maximum_bytes = 1ULL << 30;
+        options.dedicated_peer_qp = true;
+        options.required_peer_transports = ACLSHMEM_TRANSPORT_MTE | ACLSHMEM_TRANSPORT_UDMA;
+        return options;
+    }
     if (backend == "mte" || backend == "ep32") {
         if (backend == "ep32") options.roce_qps = 1U + 28U;  // Native decode QP1..28, QP0 for SHMEM
         options.maximum_bytes = 1ULL << 30;

@@ -1027,7 +1027,7 @@ def test_balanced_packtail_inbox(backend, monkeypatch):
     ext._ep32_fixed_batch = lambda *args: 0
     ext._ep32_native_bytes = lambda *args: 0
     ext._ep32_layout = lambda *args: (2 << 20, 128, 1024)
-    ext.packtail_inbox_bytes = 72 << 20
+    ext.packtail_inbox_bytes = 104 << 20
     ext.Plan = lambda *args, **kw: SimpleNamespace(native_enabled=False, options=kw)
     group = backend.group_type(32)
     def create(**kw):
@@ -1038,9 +1038,10 @@ def test_balanced_packtail_inbox(backend, monkeypatch):
     assert "balanced_packtail" not in normal._plan.options
     normal.destroy()
     b = create(balanced_packtail=True)
-    assert b.num_bytes == 74 << 20
-    assert b._arena[0] == (0, 128, (72 << 20) + 1024)
+    assert b.num_bytes == 106 << 20
+    assert b._arena[0] == (0, 128, (104 << 20) + 1024)
     assert b._plan.options["balanced_packtail"]
+    assert b._runtime.backend == "ep32_packtail"
     with pytest.raises(ValueError, match="dedicated"):
         create(base=b)
     b.destroy()
@@ -1065,6 +1066,11 @@ def test_packtail_buffered_input(backend, monkeypatch):
     codes, scales = captured[0]
     assert codes.shape == y.shape and scales.shape == (448,)
     assert np.shares_memory(codes.data, b.x.data) and np.shares_memory(scales.data, b.x_sf.data)
+    b._plan_options = {"balanced_packtail": True}
+    for bs in (1, 2, 63, 64, 256, 257, 448, 512):
+        int8_int4_mega_moe(Tensor(np.zeros((bs, 4096)), "bfloat16"), w, b)
+        codes, scales = captured[-1]
+        assert codes.shape == (bs, 4096) and scales.shape == (bs,)
     b.x_sf = Tensor(np.zeros((512,1)), "float32")
     with pytest.raises(ValueError, match="FP32"):
         int8_int4_mega_moe(y, w, b)

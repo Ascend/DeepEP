@@ -62,7 +62,7 @@ void checked_barrier(int rank)
     check(destroy_status, "destroy SHMEM barrier stream");
 }
 
-std::string check_peer_access(int rank, int world, uint64_t required_transports)
+std::string check_peer_access(int rank, int world, uint64_t required_transports, bool local_only)
 {
     const auto* state = static_cast<const aclshmem_device_host_state_t*>(dlsym(RTLD_DEFAULT, "g_state"));
     if (state == nullptr) return "Cannot verify peer access: SHMEM lacks the pinned SDK's g_state symbol";
@@ -71,6 +71,8 @@ std::string check_peer_access(int rank, int world, uint64_t required_transports)
     std::string missing;
     std::string missing_udma;
     for (int peer = 0; peer < world; ++peer) {
+        // Hierarchical EP32 uses RoCE between hosts and MTE/UDMA only within each host.
+        if (local_only && peer / 16 != rank / 16) continue;
         if (peer != rank && (required_transports & ACLSHMEM_TRANSPORT_MTE) &&
             (state->topo_list[peer] & ACLSHMEM_TRANSPORT_MTE) == 0) {
             if (!missing.empty()) missing += ",";
@@ -204,9 +206,11 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         attr.option_attr.data_op_engine_type =
             static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE);
 #endif
-    if (megamoe_roce_)
-        attr.option_attr.data_op_engine_type =
-            static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE);
+    if (megamoe_roce_) {
+        auto engines = ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE;
+        if (options.dedicated_peer_qp) engines |= ACLSHMEM_DATA_OP_UDMA;
+        attr.option_attr.data_op_engine_type = static_cast<data_op_engine_type_t>(engines);
+    }
     attr.option_attr.shm_init_timeout = timeout;
     attr.option_attr.shm_create_timeout = timeout;
     attr.option_attr.control_operation_timeout = timeout;
@@ -301,7 +305,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         init_trace(rank, "workspace memset return");
         if (staging_bytes) ll_rdma_stage_ = static_cast<uint8_t*>(workspace_) + workspace_bytes;
         if (options.required_peer_transports) {
-            peer_access_error_ = check_peer_access(rank, size, options.required_peer_transports);
+            peer_access_error_ = check_peer_access(rank, size, options.required_peer_transports, megamoe_roce_);
         }
         bytes_ = bytes;
         allocation_bytes_ = allocation_bytes;

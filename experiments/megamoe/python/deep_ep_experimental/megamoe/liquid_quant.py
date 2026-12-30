@@ -288,13 +288,15 @@ def int8_int4_mega_moe(y, weights, sym_buffer, *, x=None, shared_weights=None,
             raise TypeError("expected prepared shared LiquidQuant projections")
     elif shared_weights is not None:
         raise ValueError("buffer does not have a shared expert")
-    if y.ndim != 2 or y.dtype != torch.bfloat16 or not 256 < y.shape[0] <= 512:
-        raise ValueError("expected BF16 y with 257..512 rows")
+    balanced = x is None and getattr(sym_buffer, "_plan_options", {}).get("balanced_packtail", False)
+    minimum = 1 if balanced else 257
+    if y.ndim != 2 or y.dtype != torch.bfloat16 or not minimum <= y.shape[0] <= 512:
+        raise ValueError(f"expected BF16 y with {minimum}..512 rows")
     bs = y.shape[0]
     if x is None:
-        if (sym_buffer.num_shared_experts or bs not in (448, 512) or sym_buffer.num_experts != 640
+        if (sym_buffer.num_shared_experts or (not balanced and bs not in (448, 512)) or sym_buffer.num_experts != 640
                 or sym_buffer.num_topk != 8 or weights.up[0].shape[-1] != 4096 * 17 // 32):
-            raise ValueError("buffered INT8 requires PackTail E640 S0 TopK8 BS448/512")
+            raise ValueError("buffered INT8 requires PackTail E640 S0 TopK8, BS448/512 or a balanced root")
         q, scales = sym_buffer.x[:bs], sym_buffer.x_sf[:bs]
         if (q.shape != y.shape or q.dtype != torch.int8 or scales.shape != (bs,)
                 or scales.dtype != torch.float32 or q.device != y.device or scales.device != q.device

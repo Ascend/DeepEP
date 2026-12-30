@@ -771,8 +771,10 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     const int64_t stored = routed_table ? 1 : experts_;
     const bool packTail = liquid && weight1.size(2) == h * 17 / 32;
     TORCH_CHECK(!tokenInt8 || packTail, "Per-token INT8 requires PackTail weights");
+    const bool balanced = tokenInt8 && ep32_ && ep32_->balanced_packtail();
     TORCH_CHECK(!packTail || (shared_experts_ == 0 && experts_ == 20 && topk_ == 8 &&
-                 (bs == 448 || bs == 512)), "PackTail requires E640 S0 TopK8 and BS448/512");
+                 (balanced ? (bs >= 1 && bs <= 512) : (bs == 448 || bs == 512))),
+                "PackTail requires E640 S0 TopK8, BS448/512 or a balanced INT8 root for BS1..512");
     TORCH_CHECK(weight1.sizes() == torch::IntArrayRef({stored, hidden, packTail ? h * 17 / 32 : is_a8w4_ ? h / 2 : h}) &&
                     weight2.sizes() == torch::IntArrayRef({stored, h, packTail ? intermediate_ * 17 / 32 : is_a8w4_ ? intermediate_ / 2 : intermediate_}),
                 "Routed weight shape differs from plan");
@@ -808,9 +810,9 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         (urma && !shared_is_bf16) ||
         (ep32_ && has_shared && shared_weight1->scalar_type() == c10::ScalarType::Float8_e4m3fn);
     TORCH_CHECK(!liquid || (ep32_ && (!prequantized || tokenInt8) && !routed_table && !shared_table && !shared_fp8 &&
-                           bs > 256 && bs <= 512 && h == 4096 && intermediate_ == 1536 &&
+                           (bs > 256 || (balanced && bs > 0)) && bs <= 512 && h == 4096 && intermediate_ == 1536 &&
                            weight1.scalar_type() == torch::kUInt8 && weight2.scalar_type() == torch::kUInt8),
-                "Liquid W4A8 requires EP32 BF16 or PackTail INT8 input, H4096/I1536 and 257..512 tokens");
+                "Liquid W4A8 requires EP32 BF16 or PackTail INT8 input, H4096/I1536 and 257..512 tokens or balanced INT8 BS1..512");
     int64_t shared_i = intermediate_;
     if (has_shared) {
         CheckTensor(*shared_weight1, 3, "shared_weight1");

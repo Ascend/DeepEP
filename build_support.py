@@ -550,6 +550,13 @@ def bundle_kernel_sources(destination, configuration):
     # CATLASS closure travel with the wheel instead of a prebuilt library.
     # DeepJIT only follows angle-bracket includes with the kernels/ prefix, so
     # the bundled headers are normalized into one view per backend include order.
+    # Balanced EP32 uses the prepared multi-SGE Put API. Only patch the private
+    # JIT header copy, leaving the installed SDK and its manifest unchanged.
+    device_headers = kernel_src / "shmem"
+    udma = device_headers / "include/device/gm2gm/engine/shmem_device_udma.h"
+    if "aclshmemx_udma_qp_submit_put_batch(" not in udma.read_text(encoding="utf-8"):
+        patch = ROOT / "third-party/patches/shmem-ep16-udma.patch"
+        checked_run(["patch", "-s", "-f", "-p1", "-i", patch.resolve()], cwd=device_headers)
     sgid = configuration["megamoe"].get("hns_sgid_index", 1)
     if int(sgid) != 1:
         header = kernel_src / "shmem/src/device/gm2gm/engine/rdma_backends/rdma_device_backend_hns_1825.hpp"
