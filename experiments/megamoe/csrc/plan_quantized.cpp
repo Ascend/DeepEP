@@ -30,6 +30,18 @@ namespace {
 // the AscendC system workspace, and a 50 MiB reserve.
 constexpr int64_t kReservedWorkspaceBytes = 50LL * 1024LL * 1024LL;
 
+// Use the same layout contract for the capacity reservation and the actual launch.
+// A fixed, post-weighted A8W4 plan may still use the legacy weight layout.
+constexpr bool RequiresOptimizedMte(bool is_a4w4, bool ll, bool segmented, bool preweighted, bool variable)
+{
+    return is_a4w4 || ll || segmented || preweighted || variable;
+}
+
+bool SupportsSegmentedWave(const PlatformInfo& platform)
+{
+    return Is28Core(platform) || (platform.aic == 32 && platform.aiv == 64 && platform.block_dim == 32);
+}
+
 void CheckLlWindow(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden, int64_t shared)
 {
     using MegaMoePanel::Window;
@@ -250,17 +262,22 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
            uint64_t symmetric_address, int64_t symmetric_bytes, int64_t local_rank, bool route_weight_before_quant,
            bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint, const std::string& backend,
            c10::optional<torch::Tensor> context_hint, int64_t shared_intermediate, bool is_a4w4, uint64_t ll_channels,
-           uint32_t protocol_bs, bool all_equal, uint32_t wave_rows, bool prefix_capable)
+           uint32_t protocol_bs, bool all_equal, uint32_t wave_rows, bool prefix_capable, uint32_t ll_results_offset,
+           uint32_t ll_bank_stride)
     : backend_name_(backend), ffts_(ffts)
 {
     TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE backend: ", backend);
     CheckTensor(example, 2, "plan input");
     const bool ll = ll_channels != 0;
+    TORCH_CHECK(ll || (!ll_results_offset && !ll_bank_stride), "Shared results require LL");
     if (ll) {
         TORCH_CHECK(backend == "mte" && local_rank == -1,
                     "LL requires registered channels and banked outputs without local replay");
         CheckLlPlan(world, experts, max_tokens, topk, example.size(1), shared_experts, intermediate, ranks_per_node,
                     is_a8w4, route_weight_before_quant, variable_token_counts);
+        TORCH_CHECK(MegaMoePanel::Window::validResults(example.size(1), topk, symmetric_bytes, ll_results_offset,
+                                                       ll_bank_stride),
+                    "Invalid LL result bank geometry");
     } else if (is_a4w4) {
         TORCH_CHECK(backend == "mte" && local_rank == -1, "A4W4 requires MTE without local replay");
         CheckA4MtePlan(world, experts, max_tokens, topk, example.size(1), shared_experts, intermediate, is_a8w4,
@@ -299,8 +316,8 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
         wave_rows = 0;
     }
     if (wave_rows) {
-        TORCH_CHECK(Is28Core(platform_) && !ll && is_a8w4 && local_rank < 0 && example.size(1) % 256 == 0 &&
-                        wave_rows <= max_tokens,
+        TORCH_CHECK(SupportsSegmentedWave(platform_) && !ll && is_a8w4 && local_rank < 0 &&
+                        example.size(1) % 256 == 0 && wave_rows <= max_tokens,
                     "Segmented execution requires an optimized W4 Wave plan");
         TORCH_CHECK(rows <= bound && bound <= max_tokens && (!(all_equal || !variable_token_counts) || rows == bound),
                     "Invalid MegaMoE protocol BS");
@@ -328,8 +345,8 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     TORCH_CHECK(!variable_token_counts || is_a8w4 || is_a4w4, "variable_token_counts requires A8W4 or A4W4");
     // A small aligned shape prefers Wave but still accepts legacy layouts
     // (including FP4 shared experts) on fixed, post-weighted MTE plans.
-    requires_optimized_ =
-        wave_rows || prefix || local_rank >= 0 || ll || is_a4w4 || route_weight_before_quant || variable_token_counts;
+    requires_optimized_ = local_rank >= 0 || RequiresOptimizedMte(is_a4w4, ll, wave_rows || prefix,
+                                                                  route_weight_before_quant, variable_token_counts);
     const bool optimized_shape = !is_a8w4 || example.size(1) % 256 == 0;
     TORCH_CHECK(!requires_optimized_ || optimized_shape, "This MegaMoE mode requires a supported optimized shape");
     if (local_rank >= 0) {
@@ -350,8 +367,9 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
             tiling_.numMaxTokensPerRank, tiling_.maxOutputSize, is_a8w4, tiling_.sharedExpertNum,
             tiling_.dispatchRanksPerNode, platform_, route_weight_before_quant, variable_token_counts, is_a4w4,
             ll_channels, CeilDiv(bound, chunks), all_equal, false, prefix, wave_rows != 0);
-        const bool wave_only = ll || is_a4w4 || (optimized.tiling->compactWave && requires_optimized_);
-        workspace_bytes = wave_only ? optimized.workspace_bytes : std::max(workspace_bytes, optimized.workspace_bytes);
+        if (ll) optimized.tiling->panelResults = {ll_results_offset, ll_bank_stride};
+        workspace_bytes =
+            requires_optimized_ ? optimized.workspace_bytes : std::max(workspace_bytes, optimized.workspace_bytes);
         if (chunks > 1) {
             auto& t = *optimized.tiling;
             // Size both unpermute slots for the longer chunk. Its batches also cover shorter tails.
@@ -462,8 +480,9 @@ int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, 
                             int64_t shared_intermediate, bool include_mte, bool is_a4w4, bool native_ll, bool banked)
 {
     const PlatformInfo platform = GetPlatformInfo();
-    TORCH_CHECK(!banked || (Is28Core(platform) && include_mte && is_a8w4 && !native_ll),
-                "Banked workspace requires a 28-core W4 Wave plan");
+    TORCH_CHECK(
+        !banked || (SupportsSegmentedWave(platform) && include_mte && is_a8w4 && !native_ll && hidden % 256 == 0),
+        "Banked workspace requires an aligned 28- or 32-core W4 Wave plan");
     int64_t max_bytes = 0;
     if (native_ll) {
         TORCH_CHECK(include_mte && !include_urma, "LL needs an independent workspace");
@@ -488,8 +507,9 @@ int64_t max_workspace_bytes(int64_t hidden, int64_t intermediate, int64_t topk, 
                                                tiling.maxOutputSize, is_a8w4, tiling.sharedExpertNum,
                                                tiling.dispatchRanksPerNode, platform, route_weight_before_quant,
                                                variable_token_counts, is_a4w4, native_ll, 0, false, true, 0, banked);
-            mte_ws = (banked || native_ll || is_a4w4) ? optimized.workspace_bytes
-                                                      : std::max(mte_ws, optimized.workspace_bytes);
+            const bool optimized_only =
+                RequiresOptimizedMte(is_a4w4, native_ll, banked, route_weight_before_quant, variable_token_counts);
+            mte_ws = optimized_only ? optimized.workspace_bytes : std::max(mte_ws, optimized.workspace_bytes);
         }
         const int64_t reserve = static_cast<int64_t>(platform.system_workspace) + kReservedWorkspaceBytes;
         max_bytes = std::max(max_bytes, mte_ws + reserve);

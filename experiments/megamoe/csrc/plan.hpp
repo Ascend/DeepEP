@@ -41,7 +41,8 @@ public:
          bool variable_token_counts = false, c10::optional<torch::Tensor> workspace_hint = c10::nullopt,
          const std::string& backend = "mte", c10::optional<torch::Tensor> context_hint = c10::nullopt,
          int64_t shared_intermediate = 0, bool is_a4w4 = false, uint64_t ll_channels = 0, uint32_t protocol_bs = 0,
-         bool all_equal = false, uint32_t wave_rows = 0, bool prefix_capable = false);
+         bool all_equal = false, uint32_t wave_rows = 0, bool prefix_capable = false, uint32_t ll_results_offset = 0,
+         uint32_t ll_bank_stride = 0);
     ~Plan();
 
     std::tuple<torch::Tensor, torch::Tensor> forward(

@@ -45,7 +45,14 @@ struct Args {
     uint64_t channels;
     __gm__ int64_t* timer;
     uint32_t h, i, k, experts, shared, world;
+    uint32_t resultsOffset, bankStride;
 };
+
+__aicore__ inline __gm__ uint32_t* resultStateWord(const Args& a, uint32_t owner)
+{
+    return reinterpret_cast<__gm__ uint32_t*>(a.window + (a.resultsOffset - Window::Results) + Window::ResultState +
+                                              owner * 64U);
+}
 
 // Persistent owner words live outside the banked total and issue words.
 // AIC takes its generation from its own AIV0, which retires after event 7.
@@ -97,6 +104,13 @@ __aicore__ inline void fence(uint32_t id)
 struct Flow {
     const Args& a;
     uint32_t core, epoch;
+    uint32_t previousResult = 0;
+
+    __aicore__ inline uint32_t resultBank(uint32_t opposite = 0U) const
+    {
+        if (a.bankStride) return a.resultsOffset + (Window::nextBank(previousResult) ^ opposite) * a.bankStride;
+        return Window::Results + ((epoch ^ opposite) & 1U) * Window::bankBytes(a.h, a.k);
+    }
     static constexpr uint32_t Packing = Packed ? 2U : 1U;
     __aicore__ inline uint32_t width() const
     {

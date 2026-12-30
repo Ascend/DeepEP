@@ -1,7 +1,8 @@
 // A view owns both of its link planes. No rank-global channel cache here:
-// FP4 and FP8 views may have identical shapes but disjoint registrations.
+// Main and draft views may even have identical precision and shapes.
 #include <algorithm>
 #include <torch/extension.h>
+#include <pybind11/stl.h>
 #include <hccl/hccl_comm.h>
 #include <hccl/hccl_rank_graph.h>
 #include "host_utils.hpp"
@@ -130,36 +131,45 @@ class WaveWindow {
     DirectUrmaContext::ChannelBatch batch_;
     uint64_t base_;
     bool fp4_;
+    int viewId_;
     int64_t hidden_;
     bool localReady_ = false;
 
 public:
     // Each phase is local. The caller checks every rank's status before
     // starting the next phase, including failures before any registration.
-    WaveWindow(uint64_t base, int64_t bytes, bool fp4, const std::string& name, int64_t hidden, int64_t topk)
-        : base_(base), fp4_(fp4), hidden_(hidden)
+    WaveWindow(uint64_t base, int64_t bytes, bool fp4, const std::string& name, int64_t hidden, int64_t topk,
+               bool draft, uint32_t offset, uint32_t stride, bool initialize)
+        // Preserve mw4/mw8 on the main model. Each draft precision needs a
+        // different name on both sides of every channel, even for equal H/K.
+        : base_(base), fp4_(fp4), viewId_((draft ? 10 : 0) + (fp4 ? 4 : 8)), hidden_(hidden)
     {
         TORCH_CHECK(Layout::fits(hidden, topk), "Invalid LL window hidden width or top-k");
         context_.world = aclshmem_n_pes();
         context_.rank = aclshmem_my_pe();
         TORCH_CHECK(context_.world >= 2U && context_.world <= Layout::Peers && context_.rank < context_.world &&
                         (context_.world <= 8U || context_.world % 8U == 0U) && base != 0 &&
-                        bytes >= Layout::bytes(hidden, topk),
+                        Layout::validResults(hidden, topk, bytes, offset, stride) && (initialize || stride),
                     "LL requires a complete window and either one host or full eight-rank hosts");
         context_.use_clos = context_.world > 8U && (!Is28Core() || !name.empty());
         DirectUrmaContext::CheckAcl(aclrtMemset(reinterpret_cast<void*>(base), bytes, 0, Layout::Results),
                                     "clear LL directory and completion words");
         // The first invocation can use either result bank. A finite BF16
         // segment replaces its reserved marker when its transfer completes.
-        const auto bankBytes = 2U * Layout::bankBytes(hidden, topk);
-        DirectUrmaContext::CheckAcl(
-            aclrtMemset(reinterpret_cast<void*>(base + Layout::Results), bankBytes, 0xff, bankBytes),
-            "initialize LL receive banks");
+        const auto bankBytes = 2U * (stride ? stride : Layout::bankBytes(hidden, topk));
+        if (initialize) {
+            DirectUrmaContext::CheckAcl(aclrtMemset(reinterpret_cast<void*>(base + (stride ? offset : Layout::Results)),
+                                                    bankBytes, 0xff, bankBytes),
+                                        "initialize LL receive banks");
+        }
         if (!context_.use_clos) return;
         context_.endpoints.resize(2);
         ResolveClos(name, context_);
         try {
-            context_.RegisterEndpoints(base, bytes, fp4 ? "mw4" : "mw8");
+            // Only return writes use CTP. Never expose another view's control
+            // prefix through this endpoint. Queue and registration ownership
+            // remain per view even though the underlying result pages coincide.
+            context_.RegisterEndpoints(base + offset, stride ? bankBytes : bytes, "mw" + std::to_string(viewId_));
         } catch (...) {
             context_.Destroy();
             throw;
@@ -175,7 +185,7 @@ public:
         return pybind11::bytes(reinterpret_cast<const char*>(&value), sizeof(value));
     }
 
-    void post(const std::string& records, const WaveWindow* other)
+    void post(const std::string& records, const std::vector<const WaveWindow*>& bound)
     {
         if (!context_.use_clos) {
             TORCH_CHECK(base_ && records.empty() && !localReady_, "Unexpected local LL channel exchange");
@@ -186,11 +196,12 @@ public:
         TORCH_CHECK(records.size() == targets.size() * sizeof(Target), "Invalid LL endpoint exchange");
         std::memcpy(targets.data(), records.data(), records.size());
         context_.PostChannels(batch_, targets, std::vector<uint32_t>(context_.world, 0U),
-                              std::vector<uint32_t>(context_.world, 1U), false, fp4_ ? 4 : 8);
+                              std::vector<uint32_t>(context_.world, 1U), false, viewId_);
         const auto& queues = context_.channels;
         for (auto it = queues.begin(); it != queues.end(); ++it) {
             TORCH_CHECK(*it && std::find(queues.begin(), it, *it) == it, "Missing or aliased LL channel");
-            if (other) {
+            for (const auto* other : bound) {
+                TORCH_CHECK(other && other->viewId_ != viewId_, "Invalid or duplicate LL view");
                 const auto& previous = other->context_.channels;
                 TORCH_CHECK(std::find(previous.begin(), previous.end(), *it) == previous.end(),
                             "LL views cannot share queue ownership");
@@ -259,11 +270,14 @@ public:
 
 void BindWaveWindow(pybind11::module_& mod)
 {
+    mod.attr("_ll_control_bytes") = MegaMoePanel::Window::Results;
     mod.def("_ll_direct_layers", &DirectLayers);
     pybind11::class_<WaveWindow>(mod, "_WaveWindow")
-        .def(pybind11::init<uint64_t, int64_t, bool, const std::string&, int64_t, int64_t>(), pybind11::arg("base"),
-             pybind11::arg("bytes"), pybind11::arg("fp4"), pybind11::arg("name"), pybind11::arg("hidden"),
-             pybind11::arg("topk"))
+        .def(pybind11::init<uint64_t, int64_t, bool, const std::string&, int64_t, int64_t, bool, uint32_t, uint32_t,
+                            bool>(),
+             pybind11::arg("base"), pybind11::arg("bytes"), pybind11::arg("fp4"), pybind11::arg("name"),
+             pybind11::arg("hidden"), pybind11::arg("topk"), pybind11::arg("draft"),
+             pybind11::arg("results_offset") = 0, pybind11::arg("bank_stride") = 0, pybind11::arg("initialize") = true)
         .def("target", &WaveWindow::target)
         .def("post", &WaveWindow::post)
         .def("finish", &WaveWindow::finish)

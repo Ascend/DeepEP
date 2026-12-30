@@ -19,7 +19,7 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(_C, module)
 {
-    module.attr("api_protocol") = 17;
+    module.attr("api_protocol") = 22;
     deepep::megamoe::BindWaveWindow(module);
     deepep::megamoe::BindClock(module);
     module.def("_is_28_core", []() { return deepep::megamoe::Is28Core(); });
@@ -53,7 +53,8 @@ PYBIND11_MODULE(_C, module)
     py::class_<Plan>(module, "Plan")
         .def(py::init<torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, uint64_t,
                       uint64_t, int64_t, int64_t, bool, bool, c10::optional<torch::Tensor>, const std::string&,
-                      c10::optional<torch::Tensor>, int64_t, bool, uint64_t, uint32_t, bool, uint32_t, bool>(),
+                      c10::optional<torch::Tensor>, int64_t, bool, uint64_t, uint32_t, bool, uint32_t, bool, uint32_t,
+                      uint32_t>(),
              py::arg("example"), py::arg("intermediate"), py::arg("topk"), py::arg("experts"), py::arg("world"),
              py::arg("max_tokens"), py::arg("is_a8w4"), py::arg("shared_experts"), py::arg("ranks_per_node"),
              py::arg("ffts"), py::arg("symmetric_address"), py::arg("symmetric_bytes"), py::arg("local_rank") = -1,
@@ -61,7 +62,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("workspace_hint") = py::none(), py::arg("backend") = "mte", py::arg("context_hint") = py::none(),
              py::arg("shared_intermediate") = 0, py::arg("is_a4w4") = false, py::arg("ll_channels") = 0,
              py::arg("protocol_bs") = 0, py::arg("all_equal") = false, py::arg("wave_rows") = 0,
-             py::arg("prefix_capable") = false)
+             py::arg("prefix_capable") = false, py::arg("ll_results_offset") = 0, py::arg("ll_bank_stride") = 0)
         .def_property_readonly("flash_schedule", &Plan::flash_schedule)
         .def("forward", &Plan::forward, py::arg("x"), py::arg("x_scales"), py::arg("topk_ids"), py::arg("topk_weights"),
              py::arg("weight1"), py::arg("weight2"), py::arg("weight_scales1"), py::arg("weight_scales2"),

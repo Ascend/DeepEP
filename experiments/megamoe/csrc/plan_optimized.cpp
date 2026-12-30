@@ -200,7 +200,9 @@ OptimizedPlan MakeOptimizedPlan(uint32_t bs, uint32_t h, uint32_t hidden_dim, ui
         const int64_t routed_base = 32LL << 20;
         return {std::move(tiling), routed_base + panels * 256 * row};
     }
-    t.compactWave = Is28Core(platform);
+    // A partitioned MTE window needs the compact two-bank implementation, even
+    // for a short batch that fits in one pass. LL returned above.
+    t.compactWave = Is28Core(platform) || banked;
     ConfigureWave(t, bs, platform, is_a8w4, is_a4w4);
     t.numMaxTokensPerRank = max_tokens;
     // Use the agreed upper bound, never a rank-local BS, to move the return

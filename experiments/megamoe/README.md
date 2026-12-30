@@ -153,7 +153,44 @@ torchrun --standalone --nproc-per-node=8 -m deep_ep_experimental.megamoe.benchma
 - 双卡回归可运行 `torchrun --standalone --nproc-per-node=2 experiments/megamoe/tests/w4a4/ll_multilayer_smoke.py`，分别检查 A8W4 和 A4W4 两层交替回放与各层预热输出是否逐元素一致。
 - 普通 MTE 的 A4W4 支持 EP2～128、每卡 1～128 个专家、S0/S1、每卡容量 1～65536、H 为 1024～8192 的 256 倍数、I 为 256～4096 的 128 倍数。使用 `mma_type="fp4xfp4"`，按 `layout="a4w4_nd"` 准备权重，调用 `fp4_fp4_mega_moe`。
 - 65536 是输入行数上限。实际可用容量还受 1 GiB 对称通信窗口和工作区显存限制，取决于 H、TopK、专家数和乘权位置。普通 W4 在容量不超过 1024 时默认量化前乘权，超过 1024 时默认 GMM2 后乘权。各容量均默认支持变长。两项可独立选择。LL 的容量上限仍为 1024。
-- 28 核仅启用 MTE 的普通 W4 路径（H 为 256 的倍数）在窗口超限时缩小物理容量。各 rank 根据共同的行数上界确定分段数，在一次内核调用内依次复用通信窗口及工作区。输入和输出保留完整行数。分段模式不保留全量 Dispatch 数据，因此不支持计算重放。32 核沿用单窗口和原工作区布局，显式 MTE 超限时会报错。
+- 28 核和 32 核的普通单模型 W4 MTE 可用紧凑分段执行。各卡按共同的行数上界决定段数，在一次内核调用中交替使用两个结果区，按物理段大小复用工作区。输入、输出和调用者传入的容量仍为完整行数。双模型有自己的分区预算，见下文。
+
+**单模型 prefill 的窗口选择**
+
+`SymmBuffer` 省略 `compact_prefill` 或传入 `None` 时按核数选择普通单模型 W4 MTE 的布局，保留已选中的 LL 或 URMA 路径。
+
+- **28 核**优先尝试完整窗口，避免大批量输入因主动分段增加时延。窗口超过 1 GiB 时仍按原策略缩小物理窗口重试。满足条件的单共享专家布局可在输入读完后复用分发区尾部，保留一个完整的结果区。需要优先节省显存时显式传入 `compact_prefill=True`。
+- **32 核**在 H 对齐到 256、容量至少 4096 行时，为 A4W4 或明确要求优化布局且有共享专家的 A8W4（例如显式设置 `route_weight_before_quant=True` 或 `variable_token_counts=True`）优先分段。定长后乘权 A8W4、可回退旧版布局的 A8W4 以及仅路由专家的 A8W4 在原窗口能放下时保留原策略。单窗口超过 1 GiB 时，符合条件且容量大于 1024 的普通 W4 可以缩小物理窗口重试。
+
+显式指定布局时，两种核数均支持以下选项。
+
+- `compact_prefill=True` 显式选择分段 MTE，要求 W4、H 为 256 的倍数、容量超过 1024，不可与强制 URMA 同用。A8W4 须使用优化布局的权重。分段不保留完整分发结果，不能执行依赖该结果的计算重放。
+- `compact_prefill=False` 保留原策略。28 核与省略参数时一致，32 核普通单窗口超限会报错。
+- 优先分段时，每段最多容纳逻辑容量的一半（向上取整），A8W4 上限 4096 行，A4W4 上限 2048 行。两个 BF16 回传区和元数据必须放入 1 GiB，必要时进一步缩小。实际物理行数和回传区数量可在准备后查看 `flash_schedule["wave_rows"]` 和 `flash_schedule["combine_banks"]`。
+- 布局在创建时确定。独立 decode 会话（容量不超过 1024）保留原路径。若在大容量的分段会话中调用小 BS，仍使用该会话的物理布局。需要独立的低时延路径时，使用单独的 decode 会话。
+
+```python
+# group 已初始化，各 rank 以相同配置创建。A4W4 可将 mma_type 改为 "fp4xfp4"。
+buf = SymmBuffer(
+    group,
+    num_experts=384,
+    num_max_tokens_per_rank=16384,
+    num_topk=6,
+    hidden=5120,
+    intermediate_hidden=2304,
+    num_shared_experts=1,
+    mma_type="fp8xfp4",
+    ranks_per_node=8,
+    route_weight_before_quant=True,
+    variable_token_counts=True,
+    compact_prefill=True,  # 28 核需要优先节省显存时开启，优先保障时延时省略此参数。
+)
+try:
+    buf.prepare(16384)
+    print(buf.flash_schedule, buf.workspace_bytes, buf.symmetric_buffer_bytes)
+finally:
+    buf.destroy()
+```
 
 **变长 W4 的协议和执行计划**
 
@@ -185,6 +222,51 @@ finally:
 - 省略 `modes` 时仍创建 A8W4、A4W4 和 A8W8。未选择的视图为 `None`。A8W8 只支持等长，变长后需在所有卡以相同 BS 调用 `owner.prepare` 才能恢复使用。等长时仍可轮换已准备的等长尺寸。
 
 仅更改 BS 或路由值时，普通变长 W4 buffer 可使用 `prepare(B, reuse_ll=True)`。只有所有 rank 都请求复用且此前均已选中 LL 才跳过下一次 LL 能力确认。更换输入存储、权重布局或融合操作时使用默认的 `prepare(B)` 并重新预热。原地更新权重仍须按上文调用 `invalidate_ll_weights()`。
+
+**在一个 MixedLL 中交替执行主模型和草稿模型**
+
+推测解码时，两个模型可以使用不同的隐藏维度、路由专家总数和每个 token 的路由数。把主模型参数传给 `mixed_ll`，在 `draft` 字典中只填写草稿模型需要覆盖的参数。各卡共用一套通信会话和执行流，每个模型的每种精度单独保存输入、路由、权重缓存和执行计划。双模型先计算所有视图的临时工作区上限，再按最大值一次分配。两个模型可以使用相同精度。
+
+```python
+owner = SymmBuffer.mixed_ll(
+    group, num_experts=384, num_max_tokens_per_rank=512, num_topk=6,
+    hidden=5120, intermediate_hidden=2304, num_shared_experts=1,
+    modes=("a8w4", "a4w4"),
+    draft=dict(hidden=4096, num_experts=256, num_topk=4, modes=("a8w4",)),
+)
+try:
+    main = owner.main.a8w4       # 也可以使用原有的 owner.a8w4
+    draft = owner.draft.a8w4
+    owner.main.prepare(main_bs)
+    owner.draft.prepare(draft_bs)
+    # 分别填入 main 和 draft 的输入，使用各自的权重、输出张量预热并执行前向。
+    # 当任一卡的变长批量发生变化时，各卡同序调用对应模型的 prepare。
+finally:
+    owner.destroy()
+```
+
+- `draft` 可覆盖 `hidden`、`num_experts`、`num_topk`、`intermediate_hidden`、`num_shared_experts` 和 `modes`。省略的字段继承主模型值。省略 `draft` 时只创建主模型，`owner.draft` 为 `None`。两边共用容量、进程组和 W4 的变长与乘权设置。各自的专家数都要能被 EP 整除。
+- 批量相同时可一次调用 `owner.prepare(bs)` 准备全部视图。单独准备某一模型不会替换另一模型的计划。显式准备不等长批量时，本次范围内的等长视图（A8W8 或仅支持等长的旧版 A8W4）会暂停使用，直至各卡以相同批量重新准备。所有卡必须按同一顺序准备和执行相同模型、相同精度。不同模型的视图不可并发使用。
+- 低时延路径（LL）在同一 MixedLL 会话中为每个 W4 视图保留 38 MiB 的控制区及输入，独立维护路由、计数、调用代次与通信队列。所有 LL 视图串行共用两个专家结果回传区，每个区占用 `1024 × max(H × TopK) × 2` 字节。例如主模型和草稿模型均为 H5120、TopK 分别为 6 和 3，各有两种 W4 精度，四个视图总计占用 272 MiB。视图的 `symmetric_buffer_bytes` 仅统计私有区，会话计入共享区一次。
+- 共享回传区按实际发射顺序交替使用。每个向量核保存上次使用的物理区编号和字节数，在原有回收阶段恢复上次写入范围的段尾标记。模型切换不重新注册、不清空整个回传区、不增加跨卡同步。所有卡必须在同一工作流上按相同顺序使用各视图。单独创建的缓冲区和通过 `base=` 动态挂载的缓冲区保持原有布局。
+- 普通 MTE 为每个模型的每种精度保留独立通信窗口，避免切换时覆盖下一次调用所需的计数或跨机消息头。在 28 核和 32 核上，双模型的窗口总和超过 1 GiB 时，对支持分段的 W4 视图逐次减半物理行数，保留两个交替使用的回传区。28 核找到可行分区后，如果只缩小草稿模型窗口就能满足容量限制，会保留主模型的原始窗口，不额外增加草稿模型段数。输入和输出仍按完整容量分配。每个视图按实际物理行数重新计算工作区上界。分段需要优化权重布局，无法放下所有窗口时在建链前报错。只选择实际需要的路由精度，A8W8 共享专家不需要额外的 A8W8 路由视图。
+- 用 `owner.symmetric_buffer_bytes` 读取物理通信区总量。每个视图的 `workspace_bytes` 表示当前计划持有的临时区容量，不能将多个视图对同一张量的引用重复相加。两项均不包含模型权重、输入输出和框架缓存。普通 A8W4 在要求量化前乘权或变长时，仅为优化路径预留工作区。允许旧版布局的定长后乘场景仍预留两种布局中的较大值。实际切换到兼容布局或额外投影时可能另行申请。
+- 共享临时区只能串行使用。不同模型不得并发发射或并发回放图。显式调用 `retain_prepared_plan()` 会保留当前计划及其临时区，并使借用同一临时区的其他普通计划失效。需要再次准备这些计划时将分配新的工作区。保留多份计划可能增加常驻显存。共享期间不能启用依赖上次分发结果的 `enable_compute_replay()`。
+- 所有卡使用配套的 Python 包和原生扩展（协议 22），退出时在各卡同序调用 `owner.destroy()`，不要单独销毁模型视图。
+- 实机回归脚本为 `tests/w4a4/ll_draft_smoke.py`。默认分别改变以上三个维度，再同时改变三项。追加 `--case combined --large` 可验证示例中的两种形状，两个模型都开启两种 W4 精度。用 `torchrun --nproc-per-node=8 experiments/megamoe/tests/w4a4/ll_draft_smoke.py --case combined --large` 运行单机测试，提前设置可用的 `DEEPEP_SHMEM_ENDPOINT`。
+- 普通 MTE 回归入口为 `tests/w4a4/mte_draft_smoke.py`。同样设置对称内存端点。多机用 `--bs 64 --capacity 256` 跨过 7 位计数回绕，检查旧消息头是否影响下一轮。用 `--bs 8192` 检查多段回传、专家计数和两个模型的结果与独立执行是否一致。
+
+**将草稿模型挂到已创建的 Buffer**
+
+当主模型已经独立创建时，使用 `SymmBuffer(group, ..., base=target)` 借用主模型的运行时、锁和工作流。同一时间只挂载一个草稿模型。两者须在同一设备、使用相同的 EP 成员与顺序、同属量化或 BF16 类型。不能把 MixedLL 视图作为 base。普通 MTE 首次挂载必须在主模型准备执行计划或捕获计算图之前完成。所有 rank 同序挂载、交替执行，先销毁草稿模型，再销毁主模型。
+
+- 量化模型共享可复用的临时工作区。普通 MTE 在主模型已有窗口内划分两个独立区间，草稿需求不能超出原窗口容量。必要时对 W4 分段，解除挂载后仍保留分区，后续挂载需要相同配置。若需要更换草稿配置或一次确定两个模型的工作区上限，使用新的 `mixed_ll` 会话。两个 URMA 视图不能复用同一通信状态，草稿需要能切换到 MTE。分段后无法执行计算重放。其他模式若依赖计算重放，解除挂载后先执行一次完整前向。
+- LL 主模型会为草稿或普通回退预留额外区间。挂载 LL 草稿后，该区间用于草稿窗口，主模型不能再回退到该区域。已有图或显式保留的计划占用回退窗口时，挂载会被拒绝。两边需要同时使用 LL 或同时使用普通路径。
+- 加载权重时，路由专家可用 `layout="a4w4_ll"` 或 `layout="a8w4_ll"`，共享专家用 `shared=True, layout="ll"` 做预转换，将内核需要的排列交给调用方管理。这套权重仅支持已注册的 LL 路径，切换到普通 MTE 时应另行准备对应布局。
+- 使用计算图时，所有 rank 先在捕获外调用 `prepare(bs)`，再用将要捕获的输入、权重和精度执行一次普通前向。首次前向会汇总每张卡的校验结果，任一卡权重不匹配时所有卡一起报错。修正后可重新预热。仅调用 `prepare` 不会完成 LL 权重协商。更换权重表示、调用 `invalidate_ll_weights()` 或重新准备且未复用 LL 协议时，需要在捕获前重新预热。
+- 共享工作区需要扩容时，先用候选工作区构造计划，所有 rank 准备成功后再切换。某张卡分配失败时，仍可按原来的 BS 使用已准备的主模型和草稿模型计划。
+- LL 首次前向在已有的权重协商中一并报告入口参数错误。所有 rank 必须使用有效的会话并同序调用。若某张卡的输出张量或激活限幅等参数不合法，各卡会收到包含出错 rank 的异常。修正后可直接重试，已预热的正常前向不增加集合通信。
+- 单机回归可运行 `torchrun --standalone --nproc-per-node=8 experiments/megamoe/tests/w4a4/ll_warmup_smoke.py`。默认使用 StoreGroup 在主机端协商，追加 `--hccl` 可检查 HCCL 进程组。脚本在一张卡上分别注入预转换权重尺寸、激活限幅和输出类型错误，随后验证所有卡能修正并重试、拒绝未预热的图捕获，以及预热后图回放输出逐位一致。
 
 普通 MTE Wave 的融合归并会一次搬入同一 token 的多条专家结果并在向量核内累加。允许屏蔽路由时，每个向量核检查自己负责的本地 ID。只要该分区有负编号，便使用能跳过无效槽的逐路由实现。显式固定模式跳过检查。
 

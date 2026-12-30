@@ -1,5 +1,6 @@
 """Public LL contracts that can be checked without starting a device runtime."""
 
+from contextlib import contextmanager
 import sys
 from types import SimpleNamespace
 
@@ -9,8 +10,8 @@ from api_test_support import quantized_backend as quantized_backend
 from deep_ep_experimental.megamoe import api, backend, ll_weights
 
 
-@pytest.mark.parametrize("protocol", [15, 16])
-def test_reject_native_wheel_without_core_selection(monkeypatch, protocol):
+@pytest.mark.parametrize("protocol", [15, 16, 17, 18, 19, 20, 21])
+def test_reject_incompatible_w4_native_protocol(monkeypatch, protocol):
     monkeypatch.setattr(api, "require_native", lambda _: SimpleNamespace(create_megamoe_runtime=True))
     monkeypatch.setitem(sys.modules, api.__package__ + "._C", SimpleNamespace(api_protocol=protocol))
     with pytest.raises(RuntimeError, match="versions differ"):
@@ -270,7 +271,7 @@ def check_window(
         variable_token_counts=variable,
     )
     try:
-        assert calls == [(4096, 2 << 20, packed, "ep64" if clos else "", h, k)]
+        assert calls == [(4096, 2 << 20, packed, "ep64" if clos else "", h, k, False)]
         assert buf._session_backend == "mte" and buf.uses_ll and buf._ll_channels == (42 if clos else 1)
         assert buf.topk_idx.shape == (32, k)
         assert (buf.x_fp4_sf if packed else buf.x_sf).shape == (32, h // 32)
@@ -472,6 +473,7 @@ def test_mixed_views_share_main_mte_runtime_without_ll(backend):
     backend.ext.buffer_size = lambda *args, **kwargs: 2 << 20
     owner = api.SymmBuffer.mixed_ll(backend.buffer.group, 4, 32, 2, 1024, 384)
     try:
+        assert owner.draft is None
         for i, view in enumerate((owner.a8w4, owner.a4w4, owner.a8w8)):
             assert view._runtime is owner._runtime and view._session_backend == "mte"
             assert not view.uses_ll and view._ll_heap_offset == i * (2 << 20)
@@ -679,6 +681,327 @@ def test_mixed_modes_must_agree_before_partition(backend, mixed):
         mixed(modes=("a8w4",))
 
 
+@pytest.mark.parametrize("key,value", [("hidden", 1536), ("num_experts", 8), ("num_topk", 3)])
+def test_mixed_draft_inherits_other_dimensions(mixed, key, value):
+    owner = mixed(33, modes=("a4w4",), draft={key: value})
+    try:
+        main, draft = owner.main.a4w4, owner.draft.a4w4
+        assert main is owner.a4w4 and draft is not main
+        assert owner.draft.a8w4 is owner.draft.a8w8 is None
+        for name in ("hidden", "num_experts", "num_topk", "intermediate_hidden", "num_shared_experts"):
+            assert getattr(draft, name) == (value if key == name else getattr(main, name))
+        assert draft.x_fp4.shape == (33, draft.hidden // 2)
+        assert draft.x_fp4_sf.shape == (33, draft.hidden // 32)
+        assert draft.topk_idx.shape == draft.topk_weights.shape == (33, draft.num_topk)
+        assert draft.route_weight_before_quant and draft.variable_token_counts
+    finally:
+        owner.destroy()
+
+
+@pytest.mark.parametrize(
+    "draft",
+    [
+        {"num_experts": 5},
+        {"num_topk": 5},
+        {"hidden": 1025},
+        {"modes": ("a4w4", "a4w4")},
+        {"hidden_size": 1536},
+    ],
+)
+def test_mixed_invalid_draft_rejected_before_runtime(mixed, monkeypatch, draft):
+    monkeypatch.setattr(api, "_MegaRuntime", lambda *a, **k: pytest.fail("invalid draft reached the runtime"))
+    with pytest.raises(ValueError, match="rank=0"):
+        mixed(33, draft=draft)
+
+
+def test_mixed_draft_combined_window_limit(backend, mixed):
+    def size(world, experts, rows, k, h, *args, **kw):
+        if kw.get("double_combine"):
+            return (rows * 32) << 20
+        return 514 << 20
+
+    backend.ext.buffer_size = size
+    backend.ext.max_workspace_bytes = lambda *a, **kw: a[5] * (2 if kw.get("banked") else 1)
+    owner = mixed(33, modes=("a8w4",), draft={"num_topk": 3})
+    try:
+        assert owner.symmetric_buffer_bytes == 576 << 20
+        assert owner.main.a8w4._ll_heap_offset == 0
+        assert owner.draft.a8w4._ll_heap_offset == 288 << 20
+        for view in owner._layers:
+            assert view._wave_rows == 9 and view.num_max_tokens_per_rank == 33
+            assert view._workspace_size == 18 and not view._prefix_capable
+        owner.prepare(33)
+        assert all(v._plan.plan_kwargs["wave_rows"] == 9 for v in owner._layers)
+    finally:
+        owner.destroy()
+    backend.ext.buffer_size = lambda *a, **kw: 1026 << 20
+    with pytest.raises(ValueError, match="1 GiB"):
+        mixed(33, modes=("a8w4",), draft={"num_topk": 3})
+
+
+def test_mixed_draft_routing_validation_uses_its_own_shape(mixed):
+    owner = mixed(17, modes=("a8w4",), draft={"hidden": 1536, "num_experts": 8, "num_topk": 3})
+    try:
+        main, draft = owner.a8w4, owner.draft.a8w4
+        main.topk_idx.data[0] = [0, 3]
+        main.topk_weights.data[0] = [0.5, 0.5]
+        draft.topk_idx.data[0] = [2, 4, 7]
+        draft.topk_weights.data[0] = [0.5, 0.3, 0.2]
+        draft.validate_inputs(1)
+        draft.topk_idx.data[0, 2] = 8
+        with pytest.raises(ValueError, match="expert IDs"):
+            draft.validate_inputs(1)
+        draft.topk_idx = main.topk_idx
+        with pytest.raises(ValueError, match="topk_idx"):
+            draft.validate_inputs(1)
+        main.validate_inputs(1)
+    finally:
+        owner.destroy()
+
+
+def test_mixed_draft_independent_prepare_and_atomic_owner_prepare(mixed, monkeypatch):
+    owner = mixed(257, modes=("a8w4", "a4w4"), draft={"hidden": 1536, "modes": ("a8w4",)})
+    try:
+        assert owner.draft.a4w4 is None
+        owner.prepare(16)
+        main, draft = owner.a8w4, owner.draft.a8w4
+        main._agreed_ll = True
+        owner.draft.prepare(7)
+        assert main._agreed_ll is True and main._plan.bs == owner.a4w4._plan.bs == 16
+        owner.main.prepare(32)
+        assert draft._plan.bs == 7 and main._plan.bs == owner.a4w4._plan.bs == 32
+        previous = [(v._plan, v._prepared_protocol) for v in owner._layers]
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("draft plan failed")
+
+        monkeypatch.setattr(draft, "_prepare", fail)
+        with pytest.raises(ValueError, match="draft plan failed"):
+            owner.prepare(9)
+        assert previous == [(v._plan, v._prepared_protocol) for v in owner._layers]
+    finally:
+        owner.destroy()
+
+
+@contextmanager
+def _replay_peer(backend, operation):
+    # Capture the exact control messages of one rank, then replay them as its peer.
+    peer = []
+
+    def record(out, value, **kwargs):
+        peer.append(value)
+        out[:] = [value, value]
+
+    def replay(out, value, **kwargs):
+        out[:] = [value, peer.pop(0)]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(backend.dist, "all_gather_object", record)
+        operation()
+        patch.setattr(backend.dist, "all_gather_object", replay)
+        yield
+
+
+@pytest.mark.parametrize("draft", [None, {"hidden": 2048}, {"hidden": 1536, "modes": ("a8w4",)}])
+def test_mixed_draft_configuration_must_agree(backend, mixed, draft):
+    with _replay_peer(backend, lambda: mixed(33, draft={"hidden": 1536}).destroy()):
+        with pytest.raises(ValueError, match="ranks disagree"):
+            mixed(33, draft=draft)
+
+
+@pytest.mark.parametrize("view_only", [True, False])
+def test_mixed_draft_rejects_cross_rank_prepare_order(backend, mixed, view_only):
+    owner = mixed(33, modes=("a8w4",), draft={"num_experts": 8})
+    try:
+        main, draft = owner.main, owner.draft
+        if view_only:
+            main, draft = main.a8w4, draft.a8w4
+        with _replay_peer(backend, lambda: main.prepare(7)):
+            with pytest.raises(ValueError, match="disagree|mismatch"):
+                draft.prepare(7)
+        assert owner.draft.a8w4._plan is None
+    finally:
+        owner.destroy()
+
+
+@pytest.mark.parametrize("prepacked", [False, True])
+def test_mixed_ll_warmup_distinguishes_weight_layout_from_view(backend, mixed, monkeypatch, prepacked):
+    owner = mixed(33, modes=("a8w4",), draft={})
+    monkeypatch.setattr(ll_weights, "streams", lambda *args: object())
+    try:
+        view = owner.draft.a8w4
+
+        def select(converted):
+            return view._ll_streams(
+                True, (), (), False, False, prepared_panels=object() if converted else None, prepacked=converted
+            )
+
+        with _replay_peer(backend, lambda: select(not prepacked)):
+            with pytest.raises(ValueError, match="pre-converted weight layout"):
+                select(prepacked)
+        assert view._agreed_ll is None
+    finally:
+        owner.destroy()
+
+
+def test_mixed_draft_warmup_checks_model_even_for_same_shape(backend, mixed, monkeypatch):
+    owner = mixed(33, modes=("a8w4",), draft={})
+    monkeypatch.setattr(ll_weights, "streams", lambda *args: object())
+    try:
+        main, draft = owner.a8w4, owner.draft.a8w4
+        with _replay_peer(backend, lambda: main._ll_streams(True, (), (), False, False)):
+            with pytest.raises(ValueError, match="ranks disagree"):
+                draft._ll_streams(True, (), (), False, False)
+        assert draft._agreed_ll is None
+    finally:
+        owner.destroy()
+
+
+@pytest.mark.parametrize("both", [False, True])
+def test_mixed_draft_ragged_prepare_blocks_a8w8_in_prepared_scope(backend, mixed, both):
+    # The first variable view can belong to the draft model.
+    owner = mixed(65, modes=("a8w8",), draft={"num_experts": 8, "modes": ("a8w4", "a8w8")})
+    try:
+        owner.prepare(7)
+        main_plan = owner.a8w8._plan
+        target = owner if both else owner.draft
+        with _replay_peer(backend, lambda: target.prepare(65)):
+            target.prepare(7)
+        assert not owner.draft.a8w4._prepared_protocol.all_equal
+        with pytest.raises(ValueError, match="equal BS"):
+            owner.draft.a8w8._prepare(7)
+        if both:
+            with pytest.raises(ValueError, match="equal BS"):
+                owner.a8w8._prepare(7)
+        else:
+            owner.a8w8._prepare(7)
+            assert owner.a8w8._plan is main_plan
+        target.prepare(7)
+        owner.draft.a8w8._prepare(7)
+        assert owner.draft.a8w8._plan.bs == owner.a8w8._plan.bs == 7
+    finally:
+        owner.destroy()
+
+
+def test_mixed_draft_reuse_with_wave_only_main(backend, mixed):
+    owner = mixed(65, modes=("a8w4",), draft={"hidden": 2048})
+    try:
+        main, draft = owner.a8w4, owner.draft.a8w4
+        assert not main.uses_ll and main._agreed_ll is None
+        draft._use_ll, draft._ll_channels, draft._agreed_ll = True, 1, True
+        owner.prepare(7, reuse_ll=True)
+        assert draft._agreed_ll is True
+    finally:
+        owner.destroy()
+
+
+def test_mixed_draft_fixed_legacy_width_requires_equal_prepare(backend, mixed):
+    owner = mixed(65, modes=("a8w4",), route_weight_before_quant=False, draft={"hidden": 1152})
+    try:
+        main, draft = owner.a8w4, owner.draft.a8w4
+        assert main.variable_token_counts and not draft.variable_token_counts
+        owner.prepare(7)
+        with _replay_peer(backend, lambda: owner.prepare(65)):
+            owner.prepare(7)
+        assert not main._prepared_protocol.all_equal
+        with pytest.raises(ValueError, match="equal BS"):
+            draft._prepare(7)
+        owner.draft.prepare(7)
+        draft._prepare(7)
+        assert not main._prepared_protocol.all_equal
+    finally:
+        owner.destroy()
+
+
+@pytest.mark.parametrize(
+    "bank_mib,ordinary,expected",
+    [
+        ((60, 60, 30, 30), 0, 272),
+        ((30, 60), 0, 196),
+        ((192, 192, 192, 192), 0, 536),  # Four private pairs would exceed the heap.
+        ((60, 30), 40, 236),
+        ((60,), 40, 198),
+    ],
+)
+def test_shared_ll_heap_geometry(monkeypatch, bank_mib, ordinary, expected):
+    from deep_ep_experimental.megamoe.mixed_ll import _layout_views
+
+    monkeypatch.setattr(api, "_extension", lambda: SimpleNamespace(_ll_control_bytes=38 << 20))
+    views = [SimpleNamespace(uses_ll=True, _mte_symm_bytes=(38 + 2 * size) << 20, _wave_rows=0) for size in bank_mib]
+    other = SimpleNamespace(uses_ll=False, _mte_symm_bytes=ordinary << 20, _wave_rows=0)
+    layers = [views[0], other, *views[1:]] if ordinary else views
+    total, _ = _layout_views(layers, True, 1 << 30)
+    assert total == expected << 20
+    if ordinary:
+        assert other._ll_heap_offset + other._mte_symm_bytes == total
+    if len(views) == 1:
+        assert not hasattr(views[0], "_ll_results_offset")
+        return
+    for index, view in enumerate(views):
+        assert view._ll_heap_offset == (38 * index) << 20
+        assert view._ll_bank_stride == max(bank_mib) << 20
+        start = view._ll_heap_offset + view._ll_results_offset
+        assert start == (38 * len(views)) << 20
+        assert start + 2 * view._ll_bank_stride == total - other._mte_symm_bytes
+
+
+def test_mixed_draft_windows_and_lifetime(backend, mixed, monkeypatch):
+    windows, previous, closed = [], [], []
+
+    def window(address, size, packed, comm, hidden, topk, draft, offset, stride, initialize):
+        index = len(windows)
+        assert address - 4096 + offset == 152 << 20
+        assert address - 4096 + size == 170 << 20
+        assert stride == 9 << 20 and initialize == (index == 0)
+        windows.append(((address - 4096) >> 20, packed, hidden, topk, draft))
+        return SimpleNamespace(
+            target=lambda: b"",
+            post=lambda records, bound: previous.append([w.channels for w in bound]),
+            finish=lambda: None,
+            input=lambda tensor, scale: tensor,
+            channels=index + 1,
+            close=lambda: closed.append(index),
+        )
+
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "auto")
+    monkeypatch.setattr(type(backend.buffer.x), "data_ptr", lambda t: t.data.ctypes.data, raising=False)
+    backend.buffer._runtime.stream.synchronize = lambda: None
+    backend.ext.ll_device_supported = lambda: True
+    backend.ext._ll_control_bytes = 38 << 20
+    backend.ext.buffer_size = lambda world, local, cap, k, h, *a, **kw: (38 << 20) + 4096 * h * k
+    backend.ext._WaveWindow = window
+    backend.ext.max_workspace_bytes = lambda *args, **kwargs: 4096
+    model = dict(hidden=1536, intermediate_hidden=512, num_experts=8, num_topk=3, num_shared_experts=0)
+    owner = mixed(65, modes=("a4w4", "a8w4"), draft=model)
+    try:
+        layers = (owner.a8w4, owner.a4w4, owner.draft.a8w4, owner.draft.a4w4)
+        assert owner._layers == layers
+        assert windows == [
+            (0, False, 1024, 2, False),
+            (38, True, 1024, 2, False),
+            (76, False, 1536, 3, True),
+            (114, True, 1536, 3, True),
+        ]
+        assert previous == [[], [1], [1, 2], [1, 2, 3]]
+        assert owner.symmetric_buffer_bytes == 170 << 20
+        owner.prepare(7)
+        for view in layers:
+            assert view.symmetric_buffer_bytes == 38 << 20
+            assert view._plan.plan_kwargs["ll_bank_stride"] == 9 << 20
+            assert view._plan.plan_kwargs["ll_results_offset"] + view._ll_heap_offset == 152 << 20
+        assert all(v._runtime is owner._runtime and v._lock is owner._lock for v in layers)
+        assert all(v._plan.workspace_tensor is owner.a8w4._shared_workspace for v in layers)
+        for view in layers[2:]:
+            assert view.intermediate_hidden == 512 and view.num_shared_experts == 0
+            with pytest.raises(RuntimeError, match="owner"):
+                view.destroy()
+    finally:
+        owner.destroy()
+    owner.destroy()
+    assert closed == [3, 2, 1, 0] and backend.events.count("close") == 1
+    assert all(v.x is None and v._plan is None for v in layers)
+
+
 def test_ll_and_wave_use_independent_protocol_state(backend):
     buf = backend.buffer
     buf._fallback_bytes = 3 << 20
@@ -770,7 +1093,7 @@ def test_recapture_keeps_evicted_graph_alive_without_reusing_pinned_workspace(ba
     assert b._plan in b._graph_plans.values()
 
 
-def test_ll_registration_failure_falls_back_before_post(backend):
+def test_ll_registration_failure_aborts_before_post(backend):
     buf = backend.buffer
     buf._use_ll = True
     buf._fallback_bytes = 3 << 20
@@ -781,12 +1104,12 @@ def test_ll_registration_failure_falls_back_before_post(backend):
         raise RuntimeError("device registration unavailable")
 
     backend.ext._WaveWindow = unavailable
-    with pytest.warns(RuntimeWarning, match="registration unavailable"):
+    with pytest.raises(RuntimeError, match="failed collectively.*recreate"):
         buf._bind_window()
     assert calls == [(4096, 2 << 20)]
-    assert not buf.uses_ll
-    assert buf._registered is None and buf._fallback_bytes == 0
-    assert (buf._ll_heap_offset, buf._mte_symm_bytes) == (2 << 20, 3 << 20)
+    assert buf.uses_ll
+    assert buf._registered is None and buf._fallback_bytes == 3 << 20
+    assert (buf._ll_heap_offset, buf._mte_symm_bytes) == (0, 2 << 20)
 
 
 @pytest.mark.parametrize("ep", [4, 8])
@@ -1019,17 +1342,78 @@ def test_flash_prefill_backend(backend, monkeypatch, ep, cores, capacity, overri
         buf.destroy()
 
 
+@pytest.mark.parametrize("cores", [28, 32])
 @pytest.mark.parametrize("mma", ["fp4xfp4", "fp8xfp4"])
-def test_original_profile_keeps_mte_limit(backend, monkeypatch, mma):
+@pytest.mark.parametrize(
+    "capacity,a8_rows,a4_rows",
+    [
+        (1024, 0, 0),
+        (2048, 0, 0),
+        (4095, 0, 0),
+        (4096, 2048, 2048),
+        (4097, 2049, 2048),
+        (8192, 4096, 2048),
+        (16384, 4096, 2048),
+    ],
+)
+def test_single_model_compact_prefill(backend, monkeypatch, cores, mma, capacity, a8_rows, a4_rows):
+    physical = a4_rows if mma == "fp4xfp4" else a8_rows
+    if cores == 28:
+        physical = 8192 if capacity == 16384 else 0
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
+    backend.ext._is_28_core = lambda: cores == 28
+    sizes = []
+    workspaces = []
 
-    def size(*args, **kwargs):
-        assert args[2] == 16384
-        raise RuntimeError("Wave window exceeds symmetric heap capacity")
+    def size(world, experts, rows, *args, **kw):
+        sizes.append((rows, kw.get("double_combine", False)))
+        if rows > 12000:
+            raise RuntimeError("Wave window exceeds symmetric heap capacity")
+        return 100 << 20
+
+    def workspace(*args, **kwargs):
+        workspaces.append((args[5], kwargs.get("banked", False)))
+        return 2048
 
     backend.ext.buffer_size = size
-    with pytest.raises(RuntimeError, match="Wave window exceeds"):
-        api.SymmBuffer(backend.buffer.group, 16, 16384, 6, 5120, 2304, 1, mma)
+    backend.ext.max_workspace_bytes = workspace
+    backend.ext._prefix_capacity = lambda *args: (1 << 30, 4096)
+    buf = api.SymmBuffer(backend.buffer.group, 16, capacity, 6, 5120, 2304, 1, mma, route_weight_before_quant=True)
+    try:
+        expected = (physical or capacity, bool(physical))
+        assert sizes[-1] == expected and workspaces[-1] == expected
+        if cores == 28:
+            assert sizes[0] == (capacity, False)
+        assert buf.x.shape[0] == capacity and buf._wave_rows == physical
+        buf.prepare(capacity)
+        assert buf._plan.bs == capacity and buf._plan.plan_kwargs.get("wave_rows", 0) == physical
+        prefix = cores == 28 and capacity == 16384
+        assert buf._prefix_capable == prefix
+        assert buf._plan.plan_kwargs.get("prefix_capable", False) == prefix
+    finally:
+        buf.destroy()
+
+
+@pytest.mark.parametrize("mma,rows", [("fp8xfp4", 4096), ("fp4xfp4", 2048)])
+def test_28_core_single_prefill_explicit_compact(backend, monkeypatch, mma, rows):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
+    backend.ext._is_28_core = lambda: True
+    backend.ext._prefix_capacity = lambda *args: pytest.fail("explicit compact prefill must keep two banks")
+
+    def size(world, experts, n, *args, **kwargs):
+        assert n == rows and kwargs["double_combine"]
+        return 100 << 20
+
+    backend.ext.buffer_size = size
+    buf = api.SymmBuffer(
+        backend.buffer.group, 16, 16384, 6, 5120, 2304, 1, mma, route_weight_before_quant=True, compact_prefill=True
+    )
+    try:
+        buf.prepare(16384)
+        assert buf._plan.plan_kwargs["wave_rows"] == rows
+        assert not buf._prefix_capable
+    finally:
+        buf.destroy()
 
 
 @pytest.mark.parametrize("mma", ["fp4xfp4", "fp8xfp4"])
@@ -1049,7 +1433,17 @@ def test_wave_reuses_physical_window(backend, monkeypatch, mma, capacity, expect
 
     backend.ext.buffer_size = size
     buf = api.SymmBuffer(
-        backend.buffer.group, 16, capacity, 6, 1024, 256, 1, mma, ranks_per_node=2, route_weight_before_quant=False
+        backend.buffer.group,
+        16,
+        capacity,
+        6,
+        1024,
+        256,
+        1,
+        mma,
+        ranks_per_node=2,
+        route_weight_before_quant=False,
+        compact_prefill=False,
     )
     try:
         assert sizes == expected
@@ -1063,6 +1457,77 @@ def test_wave_reuses_physical_window(backend, monkeypatch, mma, capacity, expect
                 buf.enable_compute_replay()
     finally:
         buf.destroy()
+
+
+@pytest.mark.parametrize("cores", [28, 32])
+def test_single_prefill_caps_return_banks_and_retries_only_capacity(backend, monkeypatch, cores):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
+    backend.ext._is_28_core = lambda: cores == 28
+    seen = []
+
+    def size(world, experts, rows, topk, hidden, *args, **kwargs):
+        assert kwargs["double_combine"] and rows * hidden * topk * 4 <= 1 << 30
+        seen.append(rows)
+        if len(seen) == 1:
+            raise RuntimeError("Wave window exceeds symmetric heap capacity")
+        return 100 << 20
+
+    backend.ext.buffer_size = size
+    b = api.SymmBuffer(backend.buffer.group, 64, 4097, 32, 8192, 512, 1, "fp4xfp4", compact_prefill=True)
+    try:
+        assert seen == [1024, 512] and b._wave_rows == 512
+        b.prepare(4097)
+        assert b._plan.plan_kwargs["wave_rows"] == 512
+    finally:
+        b.destroy()
+
+
+@pytest.mark.parametrize("cores", [28, 32])
+def test_single_prefill_explicit_mte_and_opt_out(backend, monkeypatch, cores):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "auto")
+    monkeypatch.setattr("deep_ep_experimental.megamoe.backend._board_supports_udma", lambda: True)
+    backend.ext._is_28_core = lambda: cores == 28
+    backend.ext.urma_shape_supported = lambda *a: True
+    backend.ext.buffer_size = lambda *a, **kw: 20 << 20
+    group = api.StoreGroup(None, 0, 8, prefix="compact-prefill")
+    group.all_gather = lambda value, label: [value] * 8
+    for explicit, path, rows in [(None, "urma", 0), (True, "mte", 4096), (False, "urma", 0)]:
+        b = api.SymmBuffer(group, 384, 8192, 6, 5120, 2304, 1, route_weight_before_quant=True, compact_prefill=explicit)
+        try:
+            assert b._session_backend == path and b._wave_rows == rows
+            b.prepare(8192)
+            assert b._plan_key[1] == path
+        finally:
+            b.destroy()
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "urma")
+    with pytest.raises(ValueError, match="compact_prefill"):
+        api.SymmBuffer(group, 384, 8192, 6, 5120, 2304, 1, compact_prefill=True)
+
+
+@pytest.mark.parametrize("cores", [28, 32])
+def test_single_prefill_preserves_legacy_replay_and_explicit_policy(backend, monkeypatch, cores):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
+    backend.ext._is_28_core = lambda: cores == 28
+    backend.ext.buffer_size = lambda *a, **kw: 60 << 20
+    for shared, pre, compact in [(0, True, None), (1, False, None), (1, True, False)]:
+        b = api.SymmBuffer(
+            backend.buffer.group,
+            16,
+            8192,
+            6,
+            1024,
+            512,
+            shared,
+            variable_token_counts=False,
+            route_weight_before_quant=pre,
+            compact_prefill=compact,
+        )
+        try:
+            assert not b._wave_rows
+            b.prepare(8192)
+            assert "wave_rows" not in b._plan.plan_kwargs
+        finally:
+            b.destroy()
 
 
 def test_wave_does_not_retry_invalid_configuration(backend, monkeypatch):
@@ -1134,7 +1599,17 @@ def test_wave_combine_budget(backend, monkeypatch, capacity, rows, mma):
 
     backend.ext.buffer_size = size
     b = api.SymmBuffer(
-        backend.buffer.group, 16, capacity, 6, 5120, 2304, 1, mma, ranks_per_node=2, route_weight_before_quant=False
+        backend.buffer.group,
+        16,
+        capacity,
+        6,
+        5120,
+        2304,
+        1,
+        mma,
+        ranks_per_node=2,
+        route_weight_before_quant=False,
+        compact_prefill=False,
     )
     try:
         assert requests == ([(capacity, 1), (rows, 2)] if rows < capacity else [(capacity, 1)])
@@ -1142,3 +1617,183 @@ def test_wave_combine_budget(backend, monkeypatch, capacity, rows, mma):
         assert b._wave_rows == (rows if rows < capacity else 0)
     finally:
         b.destroy()
+
+
+def test_dual_model_allocates_max_once_and_isolates_pinned_plans(backend, mixed, monkeypatch):
+    torch = sys.modules["torch"]
+    allocated = []
+    empty = torch.empty
+
+    def track(shape, *, dtype, device):
+        if dtype == torch.uint8 and len(shape) == 1:
+            allocated.append(shape[0])
+        return empty(shape, dtype=dtype, device=device)
+
+    monkeypatch.setattr(torch, "empty", track)
+    backend.ext.max_workspace_bytes = lambda h, *a, **kw: h * (2 if kw.get("is_a4w4") else 1)
+    backend.ext.buffer_size = lambda world, experts, capacity, topk, h, *a, **kw: (h // 512) * (2 << 20)
+    owner = mixed(33, modes=("a8w4", "a4w4"), draft={"hidden": 2048})
+    try:
+        assert allocated == [4096]
+        assert owner.symmetric_buffer_bytes == 24 << 20
+        assert [v._ll_heap_offset >> 20 for v in owner._layers] == [0, 4, 8, 16]
+        owner.prepare(1)
+        owner.prepare(8)
+        pinned = owner.main.a8w4._plan
+        old = pinned.workspace_tensor
+        assert all(v._plan.workspace_tensor is old for v in owner._layers)
+        owner.a8w4.retain_prepared_plan()
+        assert owner.draft.a4w4._plan is None
+        owner.prepare(1)
+        assert allocated == [4096, 4096]
+        assert all(v._plan.workspace_tensor is not old for v in owner._layers)
+        owner.prepare(8)
+        assert owner.a8w4._plan is pinned
+        assert owner.draft.a8w4._plan.workspace_tensor is not old
+        assert allocated == [4096, 4096]
+    finally:
+        owner.destroy()
+
+
+def test_dual_model_workspace_allocation_failure_is_collective(backend, mixed, monkeypatch):
+    torch = sys.modules["torch"]
+    empty = torch.empty
+
+    def fail_workspace(shape, *, dtype, device):
+        if len(shape) == 1 and dtype == torch.uint8:
+            raise RuntimeError("workspace OOM")
+        return empty(shape, dtype=dtype, device=device)
+
+    backend.ext.max_workspace_bytes = lambda *args, **kw: 4096
+    monkeypatch.setattr(torch, "empty", fail_workspace)
+    monkeypatch.setattr(api, "_MegaRuntime", lambda *a, **k: pytest.fail("opened a partial runtime"))
+    with pytest.raises(ValueError, match="mixed workspace.*workspace OOM"):
+        mixed(33, modes=("a4w4",), draft={})
+
+
+def test_mixed_draft_growth_rebinds_main_only_after_success(backend, mixed, monkeypatch):
+    size = 1024
+    backend.ext.max_workspace_bytes = lambda h, *args, **kwargs: size if h == 2048 else 1024
+    owner = mixed(64, modes=("a8w4",), draft={"hidden": 2048})
+    try:
+        main, draft = owner.main.a8w4, owner.draft.a8w4
+        monkeypatch.setattr(type(main.x), "numel", lambda tensor: tensor.data.size, raising=False)
+        owner.prepare(8)
+        old = main._shared_workspace
+        previous = [(v._plan, v._prepared_protocol, dict(v._plans_by_key)) for v in owner._layers]
+        size = 4096
+
+        def reject(rows, value, **kwargs):
+            rows[:] = [value, value]
+            if len(value) == 2:
+                assert main._shared_workspace is draft._shared_workspace is old
+                rows[1] = ("peer rejected larger workspace", None)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(backend.dist, "all_gather_object", reject)
+            with pytest.raises(ValueError, match="peer rejected larger workspace"):
+                owner.prepare(12)
+        assert main._shared_workspace is draft._shared_workspace is old
+        assert previous == [(v._plan, v._prepared_protocol, dict(v._plans_by_key)) for v in owner._layers]
+        owner.prepare(12)
+        assert main._shared_workspace is draft._shared_workspace
+        assert main._shared_workspace.numel() == size
+        assert all(v._plan.workspace_tensor is main._shared_workspace for v in owner._layers)
+    finally:
+        owner.destroy()
+
+
+def test_workspace_growth_drops_unpinned_old_plans(backend, monkeypatch):
+    b = backend.buffer
+    monkeypatch.setattr(type(b.x), "numel", lambda t: t.data.size, raising=False)
+    old_workspace = b.x[:4]
+    b._shared_workspace = old_workspace
+    b._urma_capable = True
+    backend.ext.max_workspace_bytes = lambda *args, **kwargs: 4096
+    b._prepare(2, call_backend="mte")
+    old_plan = b._plan
+    assert old_plan.workspace_tensor is old_workspace
+
+    backend.ext.max_workspace_bytes = lambda *args, **kwargs: 8192
+    b._prepare(3, call_backend="mte")
+    assert b._shared_workspace.data.size == 8192
+    assert b._plan.workspace_tensor is b._shared_workspace
+    assert old_plan not in b._plans_by_key.values()
+    assert all(plan.workspace_tensor is not old_workspace for plan in b._plans_by_key.values())
+
+
+@pytest.mark.parametrize(
+    "cores,full_mib,expected_rows",
+    [(28, 500, (0, 0)), (28, 600, (0, 2048)), (28, 800, (2048, 2048)), (32, 600, (2048, 2048))],
+)
+def test_dual_prefill_keeps_28_core_main_when_draft_alone_can_fit(backend, mixed, cores, full_mib, expected_rows):
+    backend.ext._is_28_core = lambda: cores == 28
+
+    def size(world, experts, rows, *args, **kwargs):
+        if not kwargs.get("double_combine"):
+            return full_mib << 20
+        return (2 + rows // 8) << 20
+
+    backend.ext.buffer_size = size
+    backend.ext.max_workspace_bytes = lambda *args, **kw: args[5]
+    owner = mixed(8192, modes=("a8w4",), draft={"num_topk": 3})
+    try:
+        main, draft = owner.main.a8w4, owner.draft.a8w4
+        assert (main._wave_rows, draft._wave_rows) == expected_rows
+        assert draft._ll_heap_offset == main._mte_symm_bytes
+        assert owner.symmetric_buffer_bytes == main._mte_symm_bytes + draft._mte_symm_bytes <= 1 << 30
+        assert main._shared_workspace is draft._shared_workspace
+        owner.prepare(8192)
+        assert tuple(v._plan.plan_kwargs.get("wave_rows", 0) for v in (main, draft)) == expected_rows
+    finally:
+        owner.destroy()
+
+
+def test_draft_respects_per_view_wave_bounds(backend, mixed):
+    def size(world, experts, rows, k, h, *args, **kwargs):
+        if k == 2:
+            return (100 if kwargs.get("double_combine") else 64) << 20
+        return (rows * 32 if kwargs.get("double_combine") else 1024) << 20
+
+    backend.ext.buffer_size = size
+    backend.ext.max_workspace_bytes = lambda *args, **kw: 4096
+    owner = mixed(65, modes=("a8w4",), draft={"num_topk": 3})
+    try:
+        assert owner.main.a8w4._wave_rows == 0
+        assert owner.draft.a8w4._wave_rows == 17
+
+        def gather(out, value, **kwargs):
+            out[:] = [value, (None, 33, False, "both") if len(value) == 4 else value]
+
+        backend.dist.all_gather_object = gather
+        owner.prepare(3)
+        assert owner.main.a8w4._prepared_protocol.bound == 64
+        assert owner.draft.a8w4._prepared_protocol.bound == 34
+        assert owner.draft.a8w4._plan.plan_kwargs["protocol_bs"] == 34
+    finally:
+        owner.destroy()
+
+
+@pytest.mark.parametrize("cores", [28, 32])
+def test_dual_can_segment_an_oversized_view(backend, mixed, cores):
+    backend.ext._is_28_core = lambda: cores == 28
+
+    def window(world, experts, rows, *args, **kwargs):
+        if not kwargs.get("double_combine"):
+            raise RuntimeError("Wave window exceeds symmetric heap capacity")
+        return rows << 20
+
+    backend.ext.buffer_size = window
+    backend.ext.max_workspace_bytes = lambda *args, **kw: 4096
+    owner = mixed(2048, modes=("a8w4", "a4w4"), draft={})
+    try:
+        views = owner._layers
+        workspace = views[0]._shared_workspace
+        assert [v._ll_heap_offset for v in views] == [i << 28 for i in range(4)]
+        for bs in (32, 2048):
+            owner.prepare(bs)
+            for view in views:
+                assert view._plan.plan_kwargs["wave_rows"] == 256
+                assert view._plan.workspace_tensor is workspace
+    finally:
+        owner.destroy()
