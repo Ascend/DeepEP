@@ -22,7 +22,8 @@
 #if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
 extern "C" void mega_moe_balance_kernel_do(uint32_t block_dim, void* stream, uint8_t* context, uint8_t* first,
                                            uint8_t* second, uint8_t* mapping, uint8_t* output1, uint8_t* output2,
-                                           const MegaMoeBalance::KernelConfig* config, bool reduce);
+                                           const MegaMoeBalance::KernelConfig* config, bool reduce,
+                                           bool fp32_grad = false);
 
 extern "C" void moonep_placement_do(void* stream, uint8_t* counts, uint8_t* destination, uint8_t* copies,
                                     int32_t home, int32_t capacity);
@@ -120,19 +121,22 @@ void BalancePlan::CheckAlive() const
 }
 
 #if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
-void BalancePlan::CheckWeights(const torch::Tensor& first, const torch::Tensor& second, uint32_t experts) const
+void BalancePlan::CheckWeights(const torch::Tensor& first, const torch::Tensor& second, uint32_t experts,
+                               bool allow_fp32) const
 {
     CheckTensor(first, 3, "balance weight1/gradient1");
     CheckTensor(second, 3, "balance weight2/gradient2");
     TORCH_CHECK(first.device() == context_.device() && second.device() == context_.device(),
                 "balance operands must be on the plan device");
-    TORCH_CHECK(first.scalar_type() == torch::kBFloat16 && second.scalar_type() == torch::kBFloat16,
-                "balance operands must be BF16");
+    const bool bf16 = first.scalar_type() == torch::kBFloat16 && second.scalar_type() == torch::kBFloat16;
+    const bool fp32 = allow_fp32 && first.scalar_type() == torch::kFloat32 && second.scalar_type() == torch::kFloat32;
+    TORCH_CHECK(bf16 || fp32, allow_fp32 ? "balance gradients must both be BF16 or both be FP32"
+                                         : "balance operands must be BF16");
     const auto h = config_.hidden, f = config_.ffn;
     const bool canonical = first.size(1) == 2 * f && first.size(2) == h && second.size(1) == h && second.size(2) == f;
     const bool megatron = first.size(1) == h && first.size(2) == 2 * f && second.size(1) == f && second.size(2) == h;
     TORCH_CHECK(first.size(0) == experts && second.size(0) == experts && (canonical || megatron),
-                "balance operands must be a matching canonical or Megatron BF16 weight pair");
+                "balance operands must be a matching canonical or Megatron weight/gradient pair");
 }
 #endif
 
@@ -434,13 +438,14 @@ std::tuple<torch::Tensor, torch::Tensor> BalancePlan::reduce_gradients(torch::Te
                                                                        torch::Tensor physical_to_logical)
 {
     CheckAlive();
-    CheckWeights(grad1, grad2, config_.home + config_.replicas);
+    CheckWeights(grad1, grad2, config_.home + config_.replicas, /*allow_fp32=*/true);
     CheckMap(physical_to_logical);
+    const bool fp32_grad = grad1.scalar_type() == torch::kFloat32;
     auto output1 = torch::empty({config_.home, grad1.size(1), grad1.size(2)}, grad1.options());
     auto output2 = torch::empty({config_.home, grad2.size(1), grad2.size(2)}, grad2.options());
     const auto stream = c10_npu::getCurrentNPUStream();
     mega_moe_balance_kernel_do(platform_.aic, stream.stream(), Ptr(context_), Ptr(grad1), Ptr(grad2),
-                               Ptr(physical_to_logical), Ptr(output1), Ptr(output2), &config_, true);
+                               Ptr(physical_to_logical), Ptr(output1), Ptr(output2), &config_, true, fp32_grad);
     for (const auto* tensor : {&grad1, &grad2, &physical_to_logical, &context_}) Record(*tensor);
     return {output1, output2};
 }

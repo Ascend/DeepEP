@@ -101,8 +101,8 @@ struct LocalDw1Cursor {
 MEGAMOE_CUBE_HD constexpr bool FitsWeightRotation(uint32_t cubes, uint32_t h, uint32_t f)
 {
     if (cubes != 32U || h % 256U || f % 256U) return false;
-    // A Gate/Up dW1 contains exactly twice as many tiles as dW2.
-    return ((h / 256U) * (f / 256U)) % cubes == 2U;
+    // Rotate any shape whose per-expert dW2 tile count leaves a non-zero remainder on 32 Cubes.
+    return ((h / 256U) * (f / 256U)) % cubes != 0U;
 }
 
 // dW2 and dW1 have respectively 2 and 4 extra 256x256 tiles on 32 Cubes.
@@ -112,6 +112,17 @@ MEGAMOE_CUBE_HD constexpr uint32_t WeightStart200B(uint32_t cube, uint32_t order
 {
     const uint32_t phase = order % 10U;
     const uint32_t offset = (phase < 5 ? 6U * phase : 56U - 6U * phase) + (dw1 ? 2U : 0U);
+    return (cube + 32U - offset) % 32U;
+}
+
+// Generalized cube-start rotation for any non-zero dW2 remainder on 32 Cubes.
+// Preserves WeightStart200B bit-for-bit when dw2Rem == 2; for other shapes
+// (e.g. DS Pro rem=16, P1 rem=24, Flash rem=20), steps by (dw2Rem + dw1Rem) mod 32.
+MEGAMOE_CUBE_HD constexpr uint32_t WeightStartForShape(uint32_t cube, uint32_t order, bool dw1, uint32_t dw2Rem)
+{
+    if (dw2Rem == 2U) return WeightStart200B(cube, order, dw1);
+    const uint32_t step = (3U * dw2Rem) % 32U;
+    const uint32_t offset = (order * step + (dw1 ? dw2Rem : 0U)) % 32U;
     return (cube + 32U - offset) % 32U;
 }
 

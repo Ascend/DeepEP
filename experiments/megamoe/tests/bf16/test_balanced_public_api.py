@@ -88,6 +88,7 @@ def owner(monkeypatch):
             source_replay=False,
             weight_grad_out=None,
             recompute_shared=False,
+            fp32_weight_grad=True,
         ):
             if shared:
                 if recompute_shared:
@@ -429,8 +430,8 @@ def test_constructor_rejects_inference_semantics_before_native_allocation(monkey
 
 @pytest.mark.parametrize(
     ("options", "replica_slots", "reserve"),
-    [({}, 1, False), ({"replica_weight_udma": True}, 1, True), ({"replica_weight_udma": True}, 0, False)],
-    ids=["mte-by-default", "explicit-get", "no-replica-slots"],
+    [({}, 1, True), ({"replica_weight_udma": True}, 1, True), ({"replica_weight_udma": True}, 0, False)],
+    ids=["reserve-for-bwd-by-default", "explicit-get", "no-replica-slots"],
 )
 def test_replica_weight_get_only_reserves_queues_when_requested(monkeypatch, options, replica_slots, reserve):
     class SymmBufferReached(Exception):
@@ -687,7 +688,7 @@ def test_weight_grad_out_validation_rejects_bad_length_and_shape(owner):
     x, p, w1, w2 = inputs(b)
     with pytest.raises(ValueError, match="weight_grad_out must be"):
         balance.fast_bf16_mega_moe(x, b.topk_idx, p, w1, w2, b, weight_grad_out=(torch.empty_like(w1),))
-    with pytest.raises(ValueError, match="must be contiguous BF16"):
+    with pytest.raises(ValueError, match="must be contiguous torch.float32"):
         balance.fast_bf16_mega_moe(
             x,
             b.topk_idx,
@@ -884,7 +885,7 @@ def test_existing_ep64_admission(monkeypatch, home, hidden, ffn, save, cap):
         assert (physical, m, k, h, f) == (128 * home, 8192, 16, hidden, ffn)
         assert kwargs["gmm1_save_type"] == save and kwargs["save_dispatched_x"]
         assert kwargs["max_recv_tokens"] == (cap or 150784)
-        assert not kwargs["_reserve_replica_weight_qps"]
+        assert kwargs["_reserve_replica_weight_qps"] is True
         raise ReachedBuffer
 
     native = SimpleNamespace(

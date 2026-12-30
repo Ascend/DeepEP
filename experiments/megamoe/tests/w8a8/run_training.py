@@ -64,7 +64,7 @@ def arguments():
     parser.add_argument("--data-profile", choices=("random", "normal", "equal_weights"), default="random")
     parser.add_argument("--routed-scaling-factor", type=float, default=1.0)
     parser.add_argument("--save-gmm1-output", choices=("bf16", "mxfp8", "none"), default="bf16")
-    parser.add_argument("--save-dispatched-x", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--save-dispatched-x", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--dispatch-bf16", action="store_true", help="Derive both MXFP8 directions directly from BF16")
     for stage in (
         "forward-dispatch",

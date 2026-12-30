@@ -44,6 +44,7 @@ struct FusedTrain {
     void ComputeDp(...) { assert(false); }
     bool SendNextDxTile(...) { assert(false); return false; }
     bool readyGrad_ = false;
+    bool HasRoutedFlexReplay() const { return false; }
     bool PeerwiseSourceReady() const;
     bool UsesReplayRowReady(uint32_t) const;
     bool SendFlexDxGroup(uint32_t, uint32_t, uint32_t&, bool);
@@ -95,7 +96,8 @@ void CheckRows(uint32_t world, bool fp32, bool external = false, bool sparse = f
     using namespace MegaMoeTrainW8A8;
     using namespace deepep::megamoe::flexbal;
     for (const bool wide : {false, true}) {
-        const bool split = wide && !sparse;
+        // With kFlexDx enabled in kBackwardPipeline, wide H=7168 retains whole-row dX.
+        const bool split = false;
         for (uint32_t rank : {0U, 1U, 2U, world - 1U}) {
             if (rank >= world) continue;
             for (uint32_t rows : {0U, 1U, 255U, 256U, 257U, 1025U, 1945U}) {
@@ -122,7 +124,7 @@ void CheckRows(uint32_t world, bool fp32, bool external = false, bool sparse = f
                 a.backwardTransportFlags = EligibleBackwardFlags(a, DefaultBackwardFlags(a));
                 assert(FitsTrainingShape(a.world, a.experts, a.tokens, a.topk, a.hidden, a.ffn));
                 assert(op.UsesUdmaDxHalves() == split && op.UsesDxPutWindows() == !split);
-                const bool pair = !split && sparse;
+                const bool pair = !split && ((a.backwardTransportFlags & kOwnerDwGet) != 0U);
                 const bool burst = !split && !pair;
                 if (burst && external && fp32) {
                     assert(a.backwardTransportFlags == 2732815U);

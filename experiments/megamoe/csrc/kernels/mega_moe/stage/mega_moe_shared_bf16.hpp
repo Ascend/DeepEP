@@ -25,18 +25,19 @@ static constexpr Reg::CastTrait toFloat{Reg::RegLayout::ZERO, Reg::SatMode::UNKN
 static constexpr Reg::CastTrait toBF{Reg::RegLayout::ZERO, Reg::SatMode::NO_SAT, Reg::MaskMergeMode::ZEROING,
                                      RoundMode::CAST_RINT};
 
-template <class LA, class LB>
-struct Copy : Catlass::Gemm::Tile::PackedTileCopyTla<Arch, bfloat16_t, LA, bfloat16_t, LB, bfloat16_t, Row, void> {
-    using Base = Catlass::Gemm::Tile::PackedTileCopyTla<Arch, bfloat16_t, LA, bfloat16_t, LB, bfloat16_t, Row, void>;
+template <class LA, class LB, class OutputT = bfloat16_t>
+struct Copy : Catlass::Gemm::Tile::PackedTileCopyTla<Arch, bfloat16_t, LA, bfloat16_t, LB, OutputT, Row, void> {
+    using Base = Catlass::Gemm::Tile::PackedTileCopyTla<Arch, bfloat16_t, LA, bfloat16_t, LB, OutputT, Row, void>;
     template <class C>
     using CopyL0CToDst = Catlass::Gemm::Tile::CopyL0CToGmTla<Arch, typename Base::TensorL0C, C,
                                                              Catlass::Gemm::Tile::ScaleGranularity::NO_QUANT, false>;
 };
 
-__aicore__ inline GlobalTensor<bfloat16_t> Plane(uint64_t address, bool reuseInL2 = false)
+template <class T = bfloat16_t>
+__aicore__ inline GlobalTensor<T> Plane(uint64_t address, bool reuseInL2 = false)
 {
-    GlobalTensor<bfloat16_t> result;
-    result.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(address));
+    GlobalTensor<T> result;
+    result.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(address));
     if (!reuseInL2) result.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     return result;
 }
@@ -44,7 +45,7 @@ __aicore__ inline GlobalTensor<bfloat16_t> Plane(uint64_t address, bool reuseInL
 __aicore__ inline void WaitActivation(const SharedBF16Args& s, uint32_t row);
 
 template <class LA, class LB, bool CacheLeft = false, bool CacheRight = false, bool PublishRows = false,
-          bool WideM = false, bool RotateJobs = false, bool SplitRight = false>
+          bool WideM = false, bool RotateJobs = false, bool SplitRight = false, class OutputT = bfloat16_t>
 __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t left, uint64_t right, uint64_t out,
                               uint32_t m, uint32_t n, uint32_t k,
                               const SharedBF16Args* activation = nullptr, MegaMoeTrainTimerDevice* capture = nullptr,
@@ -53,12 +54,12 @@ __aicore__ inline void Matmul(Catlass::Arch::Resource<Arch>& resource, uint64_t 
     using L1Shape = std::conditional_t<WideM, WideL1, L1>;
     using L0Shape = std::conditional_t<WideM, WideL0, L0>;
     using MM =
-        Catlass::Gemm::Block::BlockMmadTla<Policy, L1Shape, L0Shape, bfloat16_t, bfloat16_t, bfloat16_t, void,
-                                           Copy<LA, LB>>;
+        Catlass::Gemm::Block::BlockMmadTla<Policy, L1Shape, L0Shape, bfloat16_t, bfloat16_t, OutputT, void,
+                                           Copy<LA, LB, OutputT>>;
     MM mm(resource);
     auto a = tla::MakeTensor(Plane(left, CacheLeft), tla::MakeLayout<bfloat16_t, LA>(m, k), Catlass::Arch::PositionGM{});
     auto b = tla::MakeTensor(Plane(right, CacheRight), tla::MakeLayout<bfloat16_t, LB>(k, SplitRight ? 2 * n : n), Catlass::Arch::PositionGM{});
-    auto c = tla::MakeTensor(Plane(out), tla::MakeLayout<bfloat16_t, Row>(m, n), Catlass::Arch::PositionGM{});
+    auto c = tla::MakeTensor(Plane<OutputT>(out), tla::MakeLayout<OutputT, Row>(m, n), Catlass::Arch::PositionGM{});
     constexpr uint32_t tileM = WideM ? MegaMoeImpl::kSharedWideRows : MegaMoeImpl::kSharedDownRows;
     constexpr uint32_t tileN = MegaMoeImpl::kSharedDownColumns;
     Swizzle scheduler({m, n, k}, Catlass::MakeCoord(tileM, tileN));
@@ -350,15 +351,28 @@ __aicore__ inline void BackwardInputs(const SharedBF16Args& s, Catlass::Arch::Re
 __aicore__ inline void BackwardGradients(const SharedBF16Args& s, Catlass::Arch::Resource<Arch>& resource)
 {
     if (s.megatron) {
-        Matmul<Col, Row, false, true>(resource, s.activation, s.dy, s.dw2, s.f, s.h, s.m);
-        Matmul<Col, Row, true>(resource, s.x, s.dz, s.dw1, s.h, 2 * s.f, s.m);
+        if (s.fp32WeightGrad) {
+            Matmul<Col, Row, false, true, false, false, false, false, float>(resource, s.activation, s.dy, s.dw2, s.f,
+                                                                             s.h, s.m);
+            Matmul<Col, Row, true, false, false, false, false, false, float>(resource, s.x, s.dz, s.dw1, s.h, 2 * s.f,
+                                                                             s.m);
+        } else {
+            Matmul<Col, Row, false, true>(resource, s.activation, s.dy, s.dw2, s.f, s.h, s.m);
+            Matmul<Col, Row, true>(resource, s.x, s.dz, s.dw1, s.h, 2 * s.f, s.m);
+        }
         Matmul<Row, Col, false, true>(resource, s.dz, s.w1, s.dx, s.m, s.h, 2 * s.f);
         return;
     }
     // Reuse immutable caller operands across output tiles. Scratch planes
     // written by the vector lanes retain their existing cache policy.
-    Matmul<Col, Row, true>(resource, s.dy, s.activation, s.dw2, s.h, s.f, s.m);
-    Matmul<Col, Row, false, true>(resource, s.dz, s.x, s.dw1, 2 * s.f, s.h, s.m);
+    if (s.fp32WeightGrad) {
+        Matmul<Col, Row, true, false, false, false, false, false, float>(resource, s.dy, s.activation, s.dw2, s.h, s.f,
+                                                                         s.m);
+        Matmul<Col, Row, false, true, false, false, false, false, float>(resource, s.dz, s.x, s.dw1, 2 * s.f, s.h, s.m);
+    } else {
+        Matmul<Col, Row, true>(resource, s.dy, s.activation, s.dw2, s.h, s.f, s.m);
+        Matmul<Col, Row, false, true>(resource, s.dz, s.x, s.dw1, 2 * s.f, s.h, s.m);
+    }
     // Accumulate both projections before the final BF16 rounding; dZ and W1 retain Gate then Up order.
     Matmul<Row, Row, false, true>(resource, s.dz, s.w1, s.dx, s.m, s.h, 2 * s.f);
 }
@@ -379,17 +393,31 @@ __aicore__ inline void BackwardSharedWeightGrads(const SharedBF16Args& s, Catlas
     const auto dhpTiles = MegaMoeImpl::SharedWideTileCount(s.m, s.f);
     if (s.megatron) {
         const auto count = MegaMoeImpl::SharedWideTileCount(s.f, s.h);
-        Matmul<Col, Row, false, true, false, true, true>(resource, s.activation, s.dy, s.dw2, s.f, s.h, s.m,
-                                                         nullptr, nullptr, nullptr, dhpTiles);
-        Matmul<Col, Row, true, false, false, true, true>(resource, s.x, s.dz, s.dw1, s.h, 2 * s.f, s.m,
-                                                         nullptr, nullptr, nullptr, dhpTiles + count);
+        if (s.fp32WeightGrad) {
+            Matmul<Col, Row, false, true, false, true, true, false, float>(
+                resource, s.activation, s.dy, s.dw2, s.f, s.h, s.m, nullptr, nullptr, nullptr, dhpTiles);
+            Matmul<Col, Row, true, false, false, true, true, false, float>(
+                resource, s.x, s.dz, s.dw1, s.h, 2 * s.f, s.m, nullptr, nullptr, nullptr, dhpTiles + count);
+        } else {
+            Matmul<Col, Row, false, true, false, true, true>(resource, s.activation, s.dy, s.dw2, s.f, s.h, s.m,
+                                                             nullptr, nullptr, nullptr, dhpTiles);
+            Matmul<Col, Row, true, false, false, true, true>(resource, s.x, s.dz, s.dw1, s.h, 2 * s.f, s.m,
+                                                             nullptr, nullptr, nullptr, dhpTiles + count);
+        }
         return;
     }
     const auto dw2Tiles = MegaMoeImpl::SharedWideTileCount(s.h, s.f);
-    Matmul<Col, Row, true, false, false, true, true>(resource, s.dy, s.activation, s.dw2, s.h, s.f, s.m,
-                                                    nullptr, nullptr, nullptr, dhpTiles);
-    Matmul<Col, Row, false, true, false, true, true>(resource, s.dz, s.x, s.dw1, 2 * s.f, s.h, s.m,
-                                                    nullptr, nullptr, nullptr, dhpTiles + dw2Tiles);
+    if (s.fp32WeightGrad) {
+        Matmul<Col, Row, true, false, false, true, true, false, float>(
+            resource, s.dy, s.activation, s.dw2, s.h, s.f, s.m, nullptr, nullptr, nullptr, dhpTiles);
+        Matmul<Col, Row, false, true, false, true, true, false, float>(
+            resource, s.dz, s.x, s.dw1, 2 * s.f, s.h, s.m, nullptr, nullptr, nullptr, dhpTiles + dw2Tiles);
+    } else {
+        Matmul<Col, Row, true, false, false, true, true>(resource, s.dy, s.activation, s.dw2, s.h, s.f, s.m,
+                                                        nullptr, nullptr, nullptr, dhpTiles);
+        Matmul<Col, Row, false, true, false, true, true>(resource, s.dz, s.x, s.dw1, 2 * s.f, s.h, s.m,
+                                                        nullptr, nullptr, nullptr, dhpTiles + dw2Tiles);
+    }
 }
 
 __aicore__ inline void BackwardPipelinedEntry(const SharedBF16Args& s, GM_ADDR sharedSync,

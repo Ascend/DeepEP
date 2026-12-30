@@ -227,6 +227,7 @@ struct BackwardWorkspaceInfo {
     GM_ADDR ptrRestoreReady;
     GM_ADDR ptrSharedSync;
     GM_ADDR ptrDynamicSchedule;
+    GM_ADDR ptrOwnerAssist;
     int64_t workspaceSize;
 
     __aicore__ inline BackwardWorkspaceInfo() = default;
@@ -254,6 +255,7 @@ struct BackwardWorkspaceInfo {
         ptrRestoreReady = layout.restoreReadyOffset ? base + layout.restoreReadyOffset : nullptr;
         ptrSharedSync = base + layout.sharedSyncOffset;
         ptrDynamicSchedule = base + layout.dynamicScheduleOffset;
+        ptrOwnerAssist = layout.ownerAssistOffset ? base + layout.ownerAssistOffset : nullptr;
         workspaceSize = layout.totalBytes;
     }
 };

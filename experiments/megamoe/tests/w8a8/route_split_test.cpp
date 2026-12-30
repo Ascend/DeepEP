@@ -28,7 +28,7 @@ void CheckLaunch()
         assert((bf & core) == core && (bf & kFlexDirectRows) && (bf & kFlexFold));
         assert(!(bf & kFlexSaveBatch) && (bf | kFlexSaveBatch) == mx);
         assert(bool(bf & kFlexFold) == FitsFlexFold(ep, slots, kTokens, kTopK, 3584));
-        assert(bool(bf & kFlexRouteSplit) == (ep <= 32));
+        assert(bool(bf & kFlexRouteSplit) == (ep <= 128U));
         assert(bool(bf & kFlexPeerCut) == (ep >= 32 && ep <= 128));
     }
     for (auto ep : {32U, 64U, 128U}) {
@@ -36,7 +36,8 @@ void CheckLaunch()
         const auto bf = FlexForwardCapabilities(ep, slots, kTokens, 6, 7168, 2304, 32, 4, false);
         assert((bf & core) == core && (bf & kFlexDirectRows));
         constexpr auto fold = kFlexFold | kFlexFoldCutoff | kFlexFinalPacked | kFlexSharedEarly;
-        assert((bf & fold) == fold && !(bf & (kFlexMetaBatch | kFlexSaveBatch)));
+        assert((bf & fold) == fold && (bf & kFlexMetaBatch) && !(bf & kFlexSaveBatch));
+        assert(bool(bf & kFlexRouteSplit) == (ep <= 128U));
         assert(FitsFlexFold(ep, slots, kTokens, 6, 7168));
     }
     // Drop just the layout- or queue-dependent bits. An oversize Wave
@@ -62,8 +63,8 @@ void CheckLaunch()
         bool required = bit & (kMode | kDiagInputs | kDiagActivation | kDiagPublish);
         assert(UseForwardRouteSplit(kMode ^ bit, kWorld, kAivs, false) == !required);
     }
-    for (uint32_t n : {1U, 8U, 16U, 32U, 48U, 64U, 96U, 128U}) {
-        assert(UseForwardRouteSplit(kMode, n, kAivs, false) == (n <= 32 && 32 % n == 0));
+    for (uint32_t n : {1U, 8U, 16U, 32U, 48U, 64U, 96U, 128U, 256U}) {
+        assert(UseForwardRouteSplit(kMode, n, kAivs, false) == (n <= 128U && (n & (n - 1U)) == 0U));
         assert(UseForwardRouteSplit(kMode, kWorld, n, false) == (n == kAivs));
     }
 }

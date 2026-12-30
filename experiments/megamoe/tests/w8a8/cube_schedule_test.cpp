@@ -19,9 +19,27 @@ void CheckWeightRotation()
 {
     static_assert(FitsWeightRotation(32, 3584, 1792));
     static_assert(FitsWeightRotation(32, 4352, 512));
-    static_assert(!FitsWeightRotation(32, 7168, 2304));
+    static_assert(FitsWeightRotation(32, 7168, 3072));
+    static_assert(FitsWeightRotation(32, 7168, 2560));
+    static_assert(FitsWeightRotation(32, 5120, 2304));
+    static_assert(!FitsWeightRotation(32, 6144, 2048));
     static_assert(!FitsWeightRotation(32, 3584, 1920));
     static_assert(!FitsWeightRotation(16, 3584, 1792));
+    // Verify generalized WeightStartForShape bijectively covers all tiles for DS Pro (rem=16), P1 (rem=24), Flash (rem=20).
+    for (uint32_t dw2Tiles : {336U, 280U, 180U}) {
+        const uint32_t rem = dw2Tiles % 32U;
+        for (uint32_t order = 0; order < 16; ++order) {
+            for (bool dw1 : {false, true}) {
+                const uint32_t tiles = dw1 ? 2U * dw2Tiles : dw2Tiles;
+                std::vector<int> hits(tiles);
+                for (uint32_t cube = 0; cube < 32; ++cube) {
+                    const uint32_t first = WeightStartForShape(cube, order, dw1, rem);
+                    for (uint32_t job = first; job < tiles; job += 32) ++hits[job];
+                }
+                for (auto n : hits) assert(n == 1);
+            }
+        }
+    }
     std::array<int, 32> heavyRemainders{};
     for (uint32_t order = 0; order < 32; ++order) {
         for (bool dw1 : {false, true}) {

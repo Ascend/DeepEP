@@ -332,7 +332,8 @@ public:
                             bool source_replay = false, const std::vector<torch::Tensor>& home_weights = {},
                             bool compact_replica_weights = false, bool restore_replicas_in_kernel = false,
                             c10::optional<torch::Tensor> peer_home_weights = c10::nullopt,
-                            c10::optional<std::vector<torch::Tensor>> weight_grad_out = c10::nullopt);
+                            c10::optional<std::vector<torch::Tensor>> weight_grad_out = c10::nullopt,
+                            bool fp32_weight_grad = true);
 
 private:
     struct WeightLayout {
@@ -378,6 +379,7 @@ private:
     std::shared_ptr<BF16SessionContext> context_;
     torch::Tensor workspace_;
     torch::Tensor backward_workspace_;
+    torch::Tensor owner_dw_scratch_;
     c10::optional<c10::Stream> context_ready_stream_;
     c10::optional<c10::Stream> workspace_stream_;
     c10::optional<c10::Stream> backward_workspace_stream_;

@@ -3,8 +3,8 @@
 #pragma once
 
 // One lane per hidden column. Keep the reference FP32 left fold (including
-// +0 on the first route). Merged MX has already rounded the shared sum once.
-template <bool Merged>
+// +0 on the first route). SharedMode: 0=routed only, 1=merged shared, 2=gate+up.
+template <int SharedMode>
 __simd_vf__ inline void ReduceSharedDxToken(__ubuf__ bfloat16_t* dst, __ubuf__ bfloat16_t* src,
                                            uint32_t hidden, uint32_t topk)
 {
@@ -27,21 +27,25 @@ __simd_vf__ inline void ReduceSharedDxToken(__ubuf__ bfloat16_t* dst, __ubuf__ b
             Reg::Add(acc, acc, next, mask);
         }
         Reg::Cast<bfloat16_t, float, toBf16>(routedBf, acc, mask);
-        Reg::Cast<float, bfloat16_t, toFloat>(routed, routedBf, mask);
-        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(gateBf, src + topk * hidden + col);
-        if constexpr (Merged) {
-            Reg::Cast<float, bfloat16_t, toFloat>(shared, gateBf, mask);
+        if constexpr (SharedMode == 0) {
+            Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dst + col, routedBf, mask);
         } else {
-            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(upBf, src + (topk + 1U) * hidden + col);
-            Reg::Cast<float, bfloat16_t, toFloat>(gate, gateBf, mask);
-            Reg::Cast<float, bfloat16_t, toFloat>(up, upBf, mask);
-            Reg::Add(combined, gate, up, mask);
-            Reg::Cast<bfloat16_t, float, toBf16>(sharedBf, combined, mask);
-            Reg::Cast<float, bfloat16_t, toFloat>(shared, sharedBf, mask);
+            Reg::Cast<float, bfloat16_t, toFloat>(routed, routedBf, mask);
+            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(gateBf, src + topk * hidden + col);
+            if constexpr (SharedMode == 1) {
+                Reg::Cast<float, bfloat16_t, toFloat>(shared, gateBf, mask);
+            } else {
+                Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(upBf, src + (topk + 1U) * hidden + col);
+                Reg::Cast<float, bfloat16_t, toFloat>(gate, gateBf, mask);
+                Reg::Cast<float, bfloat16_t, toFloat>(up, upBf, mask);
+                Reg::Add(combined, gate, up, mask);
+                Reg::Cast<bfloat16_t, float, toBf16>(sharedBf, combined, mask);
+                Reg::Cast<float, bfloat16_t, toFloat>(shared, sharedBf, mask);
+            }
+            Reg::Add(result, routed, shared, mask);
+            Reg::Cast<bfloat16_t, float, toBf16>(outBf, result, mask);
+            Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dst + col, outBf, mask);
         }
-        Reg::Add(result, routed, shared, mask);
-        Reg::Cast<bfloat16_t, float, toBf16>(outBf, result, mask);
-        Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(dst + col, outBf, mask);
     }
 }
 
@@ -49,23 +53,26 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward, uint32_t work
 {
     // Fit two complete tokens in the original 240 KiB UB. Each slot holds
     // [K routed rows][shared dX or Gate + Up][output], all contiguous BF16.
-    const bool merged = a.shared.f && a.shared.mxDy.data;
-    const uint32_t sharedRows = merged ? 1U : 2U;
+    const bool hasShared = a.shared.f != 0U;
+    const bool merged = hasShared && a.shared.mxDy.data;
+    const uint32_t sharedRows = hasShared ? (merged ? 1U : 2U) : 0U;
     constexpr uint32_t kTokenBytes = 120U * 1024U;
     const uint32_t h = a.hidden;
     const uint32_t k = a.topk;
-    if (backward && a.shared.f && k && h && h <= 8192U && h % 64U == 0U &&
+    if (backward && k && h && h <= 8192U && h % 64U == 0U &&
         (uint64_t(k) + sharedRows + 1U) * h * sizeof(bfloat16_t) <= kTokenBytes) {
         GlobalTensor<bfloat16_t> source, gate, up, dst;
         source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(Peer(a.rank, peer.result)));
-        gate.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.shared.dxGate));
-        if (!merged) {
-            up.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.shared.dxUp));
-            up.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        if (hasShared) {
+            gate.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.shared.dxGate));
+            gate.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            if (!merged) {
+                up.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.shared.dxUp));
+                up.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            }
         }
         dst.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(a.output));
         source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-        gate.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
@@ -77,8 +84,10 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward, uint32_t work
             LocalTensor<bfloat16_t> input{TPosition::VECIN, slot * kTokenBytes, inputs};
             WaitFlag<HardEvent::V_MTE2>(id);
             DataCopy(input, source[token * routed], routed);
-            DataCopy(input[routed], gate[token * h], h);
-            if (!merged) DataCopy(input[routed + h], up[token * h], h);
+            if (hasShared) {
+                DataCopy(input[routed], gate[token * h], h);
+                if (!merged) DataCopy(input[routed + h], up[token * h], h);
+            }
             SetFlag<HardEvent::MTE2_V>(id);
         };
         // A donated second fold can run on either lane. In owner mode the
@@ -99,10 +108,12 @@ __aicore__ inline void FusedTrain::CombinePipelined(bool backward, uint32_t work
             WaitFlag<HardEvent::MTE3_V>(id);
             auto* inPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(input.GetPhyAddr());
             auto* outPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(out.GetPhyAddr());
-            if (merged) {
-                __VEC_SCOPE__ { ReduceSharedDxToken<true>(outPtr, inPtr, h, k); }
+            if (!hasShared) {
+                __VEC_SCOPE__ { ReduceSharedDxToken<0>(outPtr, inPtr, h, k); }
+            } else if (merged) {
+                __VEC_SCOPE__ { ReduceSharedDxToken<1>(outPtr, inPtr, h, k); }
             } else {
-                __VEC_SCOPE__ { ReduceSharedDxToken<false>(outPtr, inPtr, h, k); }
+                __VEC_SCOPE__ { ReduceSharedDxToken<2>(outPtr, inPtr, h, k); }
             }
             SetFlag<HardEvent::V_MTE2>(id);
             SetFlag<HardEvent::V_MTE3>(id);

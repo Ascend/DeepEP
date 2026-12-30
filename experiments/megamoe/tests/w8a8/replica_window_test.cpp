@@ -233,8 +233,10 @@ int main()
     constexpr auto node = ForwardReplicaShortNode(true, 32, 18, 8, home, slots, 3584, 1792);
     static_assert(node == 2);
     static_assert(ForwardReplicaShortNode(false, 32, 18, 8, home, slots, 3584, 1792) == UINT32_MAX);
-    static_assert(ForwardReplicaShortNode(true, 32, 18, 8, home, slots, 7168, 2560) == UINT32_MAX);
-    static_assert(ForwardReplicaShortNode(true, 16, 12, 8, 16, 32, 3584, 1792) == UINT32_MAX);
+    static_assert(ForwardReplicaShortNode(true, 32, 18, 8, 12, 24, 7168, 3072) == 2);
+    static_assert(ForwardReplicaShortNode(true, 64, 18, 8, 6, 12, 7168, 3072) == 2);
+    static_assert(ForwardReplicaShortNode(true, 16, 12, 8, 16, 32, 3584, 1792) == 1);
+    static_assert(ForwardReplicaShortNode(true, 8, 3, 8, 8, 16, 3584, 1792) == UINT32_MAX);
     static_assert(ForwardReplicaShortNode(true, 32, 18, 4, home, slots, 3584, 1792) == UINT32_MAX);
     // P50corr rank 18 has enough home work to prefetch both full projections.
     WaveEnd r18[23];

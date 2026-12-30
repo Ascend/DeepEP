@@ -82,6 +82,7 @@ struct Bf16GMMAddrInfo {
     __gm__ int32_t* groupFlagList2;
     __gm__ uint64_t* gradientFlags = nullptr;
     uint64_t gradientEpoch = 0;
+    bool packedPartial = false;
     GM_ADDR restoreReady = nullptr;
     int32_t restoreReplicaSlot = -1;
     uint32_t restoreW1Panels = 0;

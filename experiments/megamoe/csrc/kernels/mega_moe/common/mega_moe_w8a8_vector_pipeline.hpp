@@ -25,13 +25,15 @@ struct DpUb {
     static constexpr uint32_t batch = 8;
     static constexpr uint32_t products = 4096;
     static constexpr uint32_t gate = 65536;
-    static constexpr uint32_t alternate = 96 * 1024;
+    // 96 KiB product bank (4 KiB..100 KiB) fits full 8-row batches up to F=3072
+    // and 4-row batches up to F=6144; second bank ends at 196 KiB (< 204 KiB maps).
+    static constexpr uint32_t alternate = 100 * 1024;
     static constexpr uint32_t maps = 128 * 1024;
     static constexpr uint32_t sums = 134144;
     static constexpr uint32_t compact = 135168;
     static constexpr uint32_t padded = 135680;
     static constexpr uint32_t slot = 512;
-    static constexpr uint32_t sendShift = 64 * 1024;
+    static constexpr uint32_t sendShift = 76 * 1024;
     // Ping-pong the map and FP32 sum or BF16 cast together. The second padded
     // output shifts by the same amount inside its existing 512-byte slot.
     static constexpr uint32_t stageBytes = batch * 8 * sizeof(int32_t);
@@ -66,12 +68,16 @@ static_assert(GroupedDpUb::scratch + 2U * GroupedDpUb::maxTailBank + 33U * 32U +
 // Full-row local dX and the UDMA WQE scratch reuse those two banks.
 struct DpWindow {
     static constexpr uint32_t batches = 4;
+    uint32_t limit = batches;
     uint32_t remaining = batches;
+
+    MEGAMOE_VECTOR_PIPE_HD constexpr DpWindow(uint32_t dpBatch = DpUb::batch)
+        : limit(dpBatch == 4U ? 8U : batches), remaining(dpBatch == 4U ? 8U : batches) {}
 
     MEGAMOE_VECTOR_PIPE_HD constexpr bool PollAfterBatch(bool hasNext)
     {
         if (!hasNext || --remaining) return false;
-        remaining = batches;
+        remaining = limit;
         return true;
     }
 };
@@ -298,6 +304,7 @@ struct OwnerDpTail {
     {
         return handoff ? 2U : 3U;
     }
+    uint32_t stride = step;
     uint32_t assistFirst = UINT32_MAX, probes = 0;
     bool donated = false;
 
@@ -305,14 +312,18 @@ struct OwnerDpTail {
     {
         return FlexDpPages::workers - 1U - worker;
     }
+    MEGAMOE_VECTOR_PIPE_HD constexpr void SetBatch(uint32_t dpBatch)
+    {
+        stride = FlexDpPages::workers * (dpBatch ? dpBatch : DpUb::batch);
+    }
     MEGAMOE_VECTOR_PIPE_HD constexpr bool Probe(uint32_t next, uint32_t rows)
     {
-        return !donated && assistFirst == UINT32_MAX && next + 7U * step < rows && (probes++ & 3U) == 0U;
+        return !donated && assistFirst == UINT32_MAX && next + 7U * stride < rows && (probes++ & 3U) == 0U;
     }
     MEGAMOE_VECTOR_PIPE_HD constexpr uint32_t Give(uint32_t next, const FlexDpPages& pages)
     {
         donated = true;
-        return pages.TailRow(next + step);
+        return pages.TailRow(next + stride);
     }
 };
 static_assert(FlexDpPages::rows % (2U * OwnerDpTail::step) == 0);

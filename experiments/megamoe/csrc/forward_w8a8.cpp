@@ -288,20 +288,28 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         c10_npu::NPUCachingAllocator::recordStream(workspace_.storage().data_ptr(), stream);
     }
     SharedW8A8Launch local(shared, x, limit, inputs, false, false, platform_.block_dim);
+    const bool hasShared = local.args.f != 0;
     // Recompute retains a private full W1 for backward. Do not select the
     // compact direct-home protocol merely because no activation is written.
-    const bool direct = replica.has_value() && home.size() == 4 && local.args.mxW2.data &&
+    const bool direct = replica.has_value() && home.size() == 4 && (!hasShared || local.args.mxW2.data) &&
                         !dispatch_bf16 && !save_dispatched_x && saved.gate_up.defined() &&
                         !tiling.scratchWaveSlots && tiling.numMaxTokensPerRank == m;
-    const auto capabilities = direct ? MegaMoeTransport::FlexForwardCapabilities(
+    uint32_t capabilities = direct ? MegaMoeTransport::FlexForwardCapabilities(
         tiling.epWorldSize, e, m, k, h, n / 2, platform_.aic, tiling.mGroupsPerWave, save_gate_up == "mxfp8") : 0U;
+    if (!hasShared) {
+        capabilities &= ~(MegaMoeTransport::kFlexShared | MegaMoeTransport::kFlexFold |
+                          MegaMoeTransport::kFlexFoldCutoff | MegaMoeTransport::kFlexFinalPacked |
+                          MegaMoeTransport::kFlexSharedEarly | MegaMoeTransport::kFlexRouteSplit);
+    }
     // The launch policy controls transfers and tile ordering. Gate/Up storage,
     // clipping and probability loads are selected independently by the kernel.
-    const bool fusedForward = flexbal::FitsTrainingShape(tiling.epWorldSize, e, m, k, h, n / 2) &&
-                    direct && local.args.f == n / 2 &&
-                    local.args.m == m && local.args.gateUp && !local.args.savedGateUp &&
-                    local.args.mxX.data && local.args.mxActivation.data &&
-                    replica->words[MegaMoeBalance::kReady] && replica->words[MegaMoeBalance::kStagedUdmaPull];
+    const bool directPolicy = flexbal::FitsTrainingShape(tiling.epWorldSize, e, m, k, h, n / 2) &&
+                    direct && replica->words[MegaMoeBalance::kReady] &&
+                    replica->words[MegaMoeBalance::kStagedUdmaPull] &&
+                    (!hasShared || (local.args.f == n / 2 && local.args.m == m &&
+                                    local.args.gateUp && !local.args.savedGateUp &&
+                                    local.args.mxX.data && local.args.mxActivation.data));
+    const bool fusedForward = directPolicy && hasShared;
     tiling.udmaStages = FlexLaunch(udma_stages, false, capabilities != 0U, replica.has_value(), false, capabilities, fusedForward);
     tiling.udmaSparseLanes = MegaMoeTransport::SparseQpLanes(tiling.udmaStages);
     if (save_dispatched_x && dispatch_bf16) {
@@ -321,7 +329,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     }
     if (local.args.f) ConfigureSharedWaveRouting(tiling, platform_.ub);
     ConfigureW8A8Dispatch(tiling);
-    tiling.multiPeerDirect = fusedForward && (tiling.udmaStages & MegaMoeTransport::kFlexDirectRows);
+    tiling.multiPeerDirect = directPolicy && (tiling.udmaStages & MegaMoeTransport::kFlexDirectRows);
     if (capture_timer) {
         const int64_t sharedElements = local.args.f ? m * local.args.f : 0;
         saved.timer =

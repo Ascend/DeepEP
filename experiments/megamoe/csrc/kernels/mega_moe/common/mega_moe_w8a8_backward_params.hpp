@@ -27,15 +27,25 @@ constexpr bool HasExternalSharedBackwardOperands(const MegaMoeImpl::SharedBF16Ar
            a.mxDyToken.data && a.mxDyToken.scale;
 }
 
-// The handoff cursor advances in complete batches of eight rows. Smaller
-// batches still use the ordinary dP drain, without publishing a prefix.
+// The handoff cursor advances in complete batches of 8 (F <= 3072, 96 KiB bank)
+// or 4 (3072 < F <= 6144) rows while keeping the 1024-row FlexDpPages granularity.
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr uint32_t DpBatchRows(uint32_t ffn)
+{
+    if (!ffn || ffn % 256U != 0U) return 0U;
+    if (uint64_t(ffn) * 8U * sizeof(float) <= (100U - 4U) * 1024U) return 8U;
+    if (uint64_t(ffn) * 4U * sizeof(float) <= (100U - 4U) * 1024U) return 4U;
+    return 0U;
+}
+
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
 __host_aicore__
 #endif
 constexpr bool FitsDpPage(uint32_t ffn, uint32_t mapStride)
 {
-    return ffn && ffn % 256U == 0U && uint64_t(ffn) * 8U * sizeof(float) <= (96U - 4U) * 1024U &&
-           mapStride && mapStride <= 8U;
+    return DpBatchRows(ffn) != 0U && mapStride && mapStride <= 8U;
 }
 
 // Private TrainParams::backwardTransportFlags, never part of udmaStages.
@@ -64,9 +74,13 @@ enum BackwardTransportBit : uint32_t {
     kReuseOwnerList = 1U << 21
 };
 
-// One spare weight QP and two packed FP32 tiles per owner lane.
+// One spare weight QP per AIV0 owner lane (24) plus one idle token QP per
+// assisting AIV1 lane (32) in dense mode, with 2 ping-pong sets x 4 sources.
 constexpr uint32_t kOwnerGetMask = kOwnerDwGet | kOwnerAllPeerGet;
 constexpr uint32_t kOwnerGetLanes = 24U;
+constexpr uint32_t kOwnerGetScratchLanes = 56U;
+constexpr uint32_t kOwnerGetMaxStagedSources = 4U;
+constexpr uint32_t kOwnerGetScratchTiles = 2U * kOwnerGetMaxStagedSources;
 constexpr uint32_t kOwnerGetTileBytes = MegaMoeBalance::kGradTileM * MegaMoeBalance::kGradTileN * sizeof(float);
 
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)

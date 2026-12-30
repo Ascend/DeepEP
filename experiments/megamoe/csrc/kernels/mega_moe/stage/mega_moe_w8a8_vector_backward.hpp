@@ -45,7 +45,7 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
     args.baseM = 128;
     args.baseN = 256;
     args.swigluLimit = a.limit > 0 ? a.limit : kMegaMoeSwigluLimitDisabled;
-    const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
+    constexpr bool aggressivePipe = true;
     args.savedGateUpMode = SaveMode();
     args.topkWeightType = MegaMoeFlexTrain::Fp32Topk(a);
     args.aggressivePipe = aggressivePipe;
@@ -73,8 +73,7 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
         const uint32_t row = Begin(e) + localRow + base;
         const uint64_t offset = uint64_t(row) * a.ffn + col;
         // The aggressive MX path queues dHp and P between its first two loads.
-        const bool groupedLoad = readyGrad_ && compressed && aggressivePipe && a.hidden == 3584U &&
-                                 a.ffn == 1792U && a.world == 32U && cols == 256U;
+        const bool groupedLoad = readyGrad_ && compressed && aggressivePipe && cols == 256U;
         if (groupedLoad) {
             SyncFunc<HardEvent::S_MTE2>();
             SyncFunc<HardEvent::V_MTE2>();
@@ -299,7 +298,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
                next + Min(batch, rows - next) <= readyRows &&
                CeilDiv(f, plan.width) <= plan.stripesPerGroup && fitsGrouped(batch);
     };
-    if (a.world <= 32U && !dxReady && cachedProducts && f % 256U == 0U &&
+    if (a.world <= 128U && !dxReady && cachedProducts && f % 256U == 0U &&
         a.mapStride <= kDpMapSlotBytes / (8U * sizeof(int32_t)) && (batch == 8U || useNarrowGroupedBatch())) {
         // MTE2 can preload the next batch without changing the selected row striping.
         static_assert(kReductionScratchOffset + kProductsBytes <= kDpMapBase);
@@ -411,7 +410,7 @@ __aicore__ inline void FusedTrain::ComputeDp(uint32_t worker, uint32_t workers, 
         return;
     }
     // With the original synchronous loads, the reduction can reuse the original scratch.
-    const uint32_t syncStripes = a.world > 32U && cachedProducts && f % 256U == 0U && plan.width < f
+    const uint32_t syncStripes = a.world > 128U && cachedProducts && f % 256U == 0U && plan.width < f
         ? CeilDiv(f, plan.width) : 0U;
     uint32_t dpSlot = 0U;
     for (uint32_t count = 0U; row < rows && count < maxBatches; row += workers * batch, dpSlot ^= 1U, ++count) {
@@ -556,34 +555,45 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
     const bool compressed = SaveMode() == kSaveMxFp8;
     const bool cachedProducts = CacheDpProducts(a);
 #endif
-    const uint64_t fullBatchBytes = uint64_t(f) * kMaxBatchRows * kFloatBytes;
+    const uint32_t dpBatch = DpBatchRows(f);
+    const uint32_t targetBatch = dpBatch ? dpBatch : kMaxBatchRows;
+    const uint64_t fullBatchBytes = uint64_t(f) * targetBatch * kFloatBytes;
     const bool cachedProductsFit = a.balanceMap && cachedProducts && f % 256U == 0 &&
                                    fullBatchBytes > kGateOffset - kProductsOffset &&
                                    fullBatchBytes <= kCachedReductionOffset - kProductsOffset;
     const uint32_t reductionScratchOffset = cachedProductsFit ? kCachedReductionOffset : kGateOffset;
     const uint32_t productsBytes = reductionScratchOffset - kProductsOffset;
     const uint32_t maxRows = productsBytes / (f * kFloatBytes);
-    const uint32_t batch = maxRows < kMaxBatchRows ? maxRows : kMaxBatchRows;
+    const uint32_t batch = maxRows < targetBatch ? maxRows : targetBatch;
     LocalTensor<float> products{TPosition::VECCALC, kProductsOffset, productsBytes / kFloatBytes};
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+    const bool fullWidthReduce = true;
+    const bool grouped1792 = false;
+#else
+    const bool fullWidthReduce = plan.width == f;
+    const bool grouped1792 =
+        DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && UsesFlexVectorPath() && cachedProducts &&
+        batch == kMaxBatchRows && a.mapStride <= 8U && !fullWidthReduce &&
+        f == 1792U && GroupedDpUb::Supports(plan.width, plan.stripesPerGroup);
+#endif
     const bool flexBatch = DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && UsesFlexVectorPath() &&
-                           cachedProducts && batch == kMaxBatchRows && a.mapStride <= 8U &&
-                           (plan.width == f || (f == 1792U && GroupedDpUb::Supports(plan.width, plan.stripesPerGroup)));
-    const bool grouped1792 = flexBatch && plan.width != f;
+                           cachedProducts && dpBatch != 0U && batch == dpBatch && a.mapStride <= 8U &&
+                           (fullWidthReduce || grouped1792);
     // Standalone full-width dP can stage the next cached batch in the alternate
     // bank. Keep page service, dX polling and owner handoffs on their old paths.
     const bool prefetchMaps = flexBatch ||
         (DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && !wholePage && !dxVisit && !pair &&
          a.balanceMap && a.flexbalFastPath && cachedProducts && a.mapStride <= 8U &&
-         plan.width == f && f % 256U == 0 && fullBatchBytes <= kGateOffset - kProductsOffset &&
+         fullWidthReduce && f % 256U == 0 && fullBatchBytes <= kGateOffset - kProductsOffset &&
          UsesReplicaSchedule());
     const bool pipeline = prefetchMaps ||
-                          (cachedProductsFit && plan.width == f && a.flexbalFastPath && UsesReplicaSchedule());
+                          (cachedProductsFit && fullWidthReduce && a.flexbalFastPath && UsesReplicaSchedule());
     const uint32_t sendShift = pipeline ? DpUb::sendShift : 0;
     // In the terminal dP pass scalar scatters the preceding batch while AR
     // reduces the next one. Keep either the BF16 cast or the original FP32
     // sums live alongside the matching map until the scatter has read them.
     const bool overlap = (a.backwardTransportFlags & kDpOverlap) && readyGrad_ && dxVisit && !wholePage &&
-                         flexBatch && plan.width == f && a.mapStride <= 8U;
+                         flexBatch && fullWidthReduce && a.mapStride <= 8U;
     const bool stageFp32 = overlap && MegaMoeFlexTrain::Fp32Topk(a);
     const uint32_t alternateOffset = grouped1792 ? GroupedDpUb::alternate : kCachedReductionOffset;
     LocalTensor<float> alternate{TPosition::VECCALC, alternateOffset, productsBytes / kFloatBytes};
@@ -623,7 +633,7 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
     SetFlag<HardEvent::MTE3_S>(EVENT_ID2);
     SetFlag<HardEvent::MTE3_S>(EVENT_ID3);
     uint32_t dpSlot = 0U;
-    DpWindow window;
+    DpWindow window(dpBatch ? dpBatch : DpUb::batch);
     uint32_t pendingTake = 0U;
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     uint32_t pendingRow = 0U;
@@ -845,7 +855,7 @@ template <bool PreserveDUp>
 __aicore__ inline bool FusedTrain::QuantizeHpUb(LocalTensor<bfloat16_t> hp, uint32_t stride, uint32_t e, uint32_t row,
                                                 uint32_t column, uint32_t rows, uint32_t columns)
 {
-    const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
+    constexpr bool aggressivePipe = true;
     if constexpr (PreserveDUp) {
         if (CanPipeHp(readyGrad_ && aggressivePipe, (a.backwardTransportFlags & kHpPipe) != 0U,
                       rows, columns, stride)) {
@@ -922,7 +932,7 @@ __aicore__ inline void FusedTrain::QuantizeDzTokens(LocalTensor<bfloat16_t> gate
     const uint32_t width = 2U * a.ffn;
     const auto q = Addr(a.zt + uint64_t(before) * width);
     const auto scale = Addr(a.szt + uint64_t(before / 32) * width);
-    const bool aggressivePipe = paired128 || (a.hidden < 7168U) || (a.tokens < 2048U);
+    constexpr bool aggressivePipe = true;
     // Full tiles inherit the feature credits. In the ready path, seed
     // and drain short tiles only once. Legacy keeps its plane-major order
     // and independent credits, including for non-EP32 shapes.
@@ -1032,7 +1042,7 @@ __aicore__ inline void FusedTrain::TokenQuantRows(uint64_t source, uint64_t q, u
         }
         SetFlag<HardEvent::MTE2_V>(ev);
     };
-    const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
+    constexpr bool aggressivePipe = true;
     SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
     SetFlag<HardEvent::V_MTE2>(EVENT_ID3);
     if (aggressivePipe) {

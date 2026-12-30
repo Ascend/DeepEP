@@ -13,7 +13,7 @@
 namespace deepep::megamoe::bf16 {
 
 int64_t balance_buffer_size(int64_t world, int64_t hidden, int64_t intermediate, int64_t home_experts,
-                            int64_t replica_slots, bool zero_copy_weights = false, uint32_t grad_element_bytes = 2);
+                            int64_t replica_slots, bool zero_copy_weights = false, uint32_t grad_element_bytes = 4);
 int64_t rank_planner_window_size(int64_t world, int64_t home_experts);
 
 // One instance borrows the appended part of one SymmBuffer. Callers serialize
@@ -23,7 +23,7 @@ class BalancePlan {
 public:
     BalancePlan(uintptr_t address, int64_t bytes, int64_t base_offset, int rank, int world, torch::Tensor like,
                 int64_t hidden, int64_t intermediate, int64_t home_experts, int64_t replica_slots,
-                bool zero_copy_weights = false, uint32_t grad_element_bytes = 2);
+                bool zero_copy_weights = false, uint32_t grad_element_bytes = 4);
 
 #if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
     std::tuple<torch::Tensor, torch::Tensor> moonep_plus(torch::Tensor counts, int64_t capacity);
@@ -57,7 +57,8 @@ public:
 private:
     void CheckAlive() const;
 #if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
-    void CheckWeights(const torch::Tensor& first, const torch::Tensor& second, uint32_t experts) const;
+    void CheckWeights(const torch::Tensor& first, const torch::Tensor& second, uint32_t experts,
+                      bool allow_fp32 = false) const;
 #endif
     void CheckMap(const torch::Tensor& mapping) const;
     void CheckReplicaReady(const torch::Tensor& ready) const;

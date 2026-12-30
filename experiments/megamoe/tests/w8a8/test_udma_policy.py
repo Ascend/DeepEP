@@ -247,6 +247,13 @@ void check_backward_transport(int expected, bool defaults = false) {
                     assert((policy & kOwnerGetMask) == kOwnerAllPeerGet);
                     train.saveMode = kSaveBf16;
                     assert(FlexBackwardTransport(train) == policy);
+                    auto largeTrain = train;
+                    largeTrain.hidden = 7168; largeTrain.ffn = largeTrain.shared.f = 3072;
+                    largeTrain.experts = 12; largeTrain.topk = 6;
+                    const uint32_t largePolicy = (policy & ~kReplicaW1Mte) | kMixedW1Pull | kOwnerDwGet;
+                    assert(FlexBackwardTransport(largeTrain) == largePolicy);
+                    largeTrain.shared = {};
+                    assert(FlexBackwardTransport(largeTrain) == largePolicy);
                     train.saveMode = kSaveNone;
                     assert(FlexBackwardTransport(train) == (2560516U | kOwnerAllPeerGet));
                     train.saveMode = kSaveBf16;
@@ -270,12 +277,18 @@ void check_backward_transport(int expected, bool defaults = false) {
         other = a;
         other.hidden = 7168; other.ffn = other.shared.f = 2304;
         other.experts = 6; other.world = 128; other.topk = 6;
-        assert(FlexBackwardTransport(other) == (uint32_t(expected) & ~(kDx32 | kDxWide | kGuestPipe | kTailX)));
+        assert(FlexBackwardTransport(other) == uint32_t(expected));
         other.experts = 2;
         assert(!(FlexBackwardTransport(other) & (kOwnerDp | kOwnerBalance | kOwnerFold | kDpHandoff)));
         other = a;
         other.ffn = 3072;
+        assert(FlexBackwardTransport(other) == uint32_t(expected));
+        other.ffn = 6400;
         assert(!(FlexBackwardTransport(other) & (kOwnerDp | kGradFirst | kDpOverlap)));
+        other = a;
+        other.shared.f = 0;
+        other.shared.quantizeBackwardTokens = 0;
+        assert(FlexBackwardTransport(other) == uint32_t(expected));
     }
     assert(bool(a.backwardTransportFlags & kReplicaW1Mte) == bool(expected & 2));
     assert(bool(a.backwardTransportFlags & kOwnerDp) == bool(expected & 4));
@@ -506,7 +519,10 @@ void check_forward_quiet(int expected, int frontload = 0, int cutoff = 0, int ca
             assert(UseW8A8DirectRows(large) && flexForwardMask == 31U);
             constexpr auto fold = kFlexFold | kFlexFinalPacked | kFlexFoldCutoff | kFlexSharedEarly;
             assert((large & fold) == (fwd & fold));
-            assert(bool(large & kFlexPeerCut) == bool(peerCut) && !(large & (kFlexMetaBatch | kFlexSaveBatch | kFlexRouteSplit)));
+            assert(bool(large & kFlexPeerCut) == bool(peerCut) &&
+                   bool(large & kFlexMetaBatch) == bool(batch) &&
+                   bool(large & kFlexRouteSplit) == bool(routeSplit) &&
+                   !(large & kFlexSaveBatch));
             const auto dense = FlexForwardCapabilities(16, 32, 8192, 10, 3584, 1792, 32, 6, false);
             const auto noTags = FlexLaunch(31U, false, true, true, false, dense);
             assert((noTags & kFlexFinalPacked) && !(noTags & kFlexFoldCutoff));
@@ -843,8 +859,9 @@ int main(int argc, char** argv) {
                 assert(flexForwardTransportFlags == 15863U);
                 const auto p1 = FlexForwardCapabilities(128, 6, 4096, 6, 7168, 2304, 32, 4, false);
                 const auto reduced = FlexLaunch(mask, false, true, true, false, p1);
-                assert((reduced & kFlexPeerCut) && !(reduced & (kFlexMetaBatch | kFlexRouteSplit)));
-                assert((reduced & kFlexGmm2Lag2) && flexForwardTransportFlags == 13783U);
+                assert((reduced & (kFlexPeerCut | kFlexMetaBatch | kFlexRouteSplit)) ==
+                       (kFlexPeerCut | kFlexMetaBatch | kFlexRouteSplit));
+                assert((reduced & kFlexGmm2Lag2) && flexForwardTransportFlags == 15863U);
                 const auto ep64 = FlexForwardCapabilities(64, 12, 4096, 6, 7168, 2304, 32, 4, false);
                 assert(FlexLaunch(mask, false, true, true, false, ep64) == reduced);
                 const auto shortBatch = FlexForwardCapabilities(64, 12, 511, 6, 7168, 2304, 32, 4, false);

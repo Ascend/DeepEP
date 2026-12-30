@@ -112,14 +112,14 @@ constexpr uint32_t FlexForwardCapabilities(uint32_t world, uint32_t slots, uint3
     mode |= kFlexCombine | kFlexDeferQuiet | kFlexGuestPrefix | kFlexBurst8;
     if (tokens >= 512U) mode |= kFlexGmm2Lag2 | kFlexFixCarry;
     if (saveMx) mode |= kFlexSaveBatch;
-    if (topk == 8U) mode |= kFlexMetaBatch;
+    if (topk >= 1U && topk <= 32U) mode |= kFlexMetaBatch;
     if (world >= 32U && world <= 128U) mode |= kFlexPeerCut;
     if (cubes == 32U && groups * rowsPerGroup > kLegacyDispatchWindowRows) mode |= kFlexFrontload;
     const uint32_t workers = 2U * cubes;
     // A compact base span must fit the route UB of each paired sender.
     const uint32_t experts = world * slots;
-    if (workers == kFlexFoldWorkers && experts % workers == 0U && experts / workers <= 8U &&
-        world <= cubes && cubes % world == 0U) mode |= kFlexRouteSplit;
+    if (workers == kFlexFoldWorkers && experts % workers == 0U && experts / workers <= 16U &&
+        world && world <= 128U && (world & (world - 1U)) == 0U) mode |= kFlexRouteSplit;
     if (workers == kFlexFoldWorkers && topk <= 32U) {
         // Final-only reduction needs neither receipt words nor a group bitmap.
         mode |= kFlexFold | kFlexFinalPacked;
@@ -154,7 +154,7 @@ constexpr bool UseForwardRouteSplit(uint32_t mode, uint32_t world, uint32_t work
 {
     constexpr uint32_t required = kFlexRouteSplit | kFlexDirectRows | kFlexProduce | kFlexCombine | 31U;
     return (mode & required) == required && !(mode & (kDiagInputs | kDiagActivation | kDiagPublish)) &&
-           workers == 64U && world && world <= workers / 2U && (workers / 2U) % world == 0U && !rail;
+           workers == 64U && world && world <= 128U && (world & (world - 1U)) == 0U && !rail;
 }
 
 template <class T>

@@ -83,9 +83,12 @@ inline uint32_t FlexBackwardTransport(const MegaMoeTrainW8A8::TrainParams& a)
     // Optional transport overrides require the complete FlexBal pipeline.
     // The base producer/owner/dP paths also work without any overrides.
     constexpr uint32_t full = kFlexGrad | kFlexDx | kFlexDp | kFlexOwner;
+    const bool noShared = a.shared.f == 0U && !a.shared.useRoutedQuantizedInput &&
+                          !a.shared.mxDy.data && !a.shared.mxXToken.data && !a.shared.mxDyToken.data;
     if ((a.udmaStages & full) != full ||
-        !(a.shared.quantizeBackwardTokens ||
-          MegaMoeTrainW8A8::HasExternalSharedBackwardOperands(a.shared))) return 0U;
+        (!noShared &&
+         !(a.shared.quantizeBackwardTokens ||
+           MegaMoeTrainW8A8::HasExternalSharedBackwardOperands(a.shared)))) return 0U;
     // An explicit per-direction preset (including all zeros) owns that
     // direction. Do not fill in missing bits from a different schedule.
     bool overridden = false;

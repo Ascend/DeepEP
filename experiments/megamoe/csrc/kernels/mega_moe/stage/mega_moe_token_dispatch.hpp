@@ -495,7 +495,7 @@ __aicore__ inline void FlushDispatchRouteBatch(const TokenDispatchConfig& contex
                                              segment.sourceRank, segment.dstRow + done);
                     }
                     StoreDispatchMetaBatch(context, params.workspaceInfo, segment, scratch.validTopkIndexTensor,
-                                           rows, done, count);
+                                           rows, done, count, params.tilingData->topK);
                 }
                 continue;
             }

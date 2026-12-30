@@ -101,14 +101,14 @@ struct ForwardReplicaPrefixes {
     }
 };
 
-// Limit the policy to fused EP32 200B with eight ranks per node and eight
-// homes per rank. Every weight QP must use the same cuts for ForwardReplicaSlice.
+// Enable same-node short-lookahead on multi-node 8-rank-per-node FlexBal launches
+// (EP16/32/64/128, any 256-aligned H/F). Every weight QP uses identical cuts.
 MEGAMOE_REPLICA_WINDOW_HD constexpr uint32_t ForwardReplicaShortNode(
     bool fused, uint32_t world, uint32_t rank, uint32_t ranksPerNode, uint32_t home,
     uint32_t slots, uint32_t hidden, uint32_t ffn)
 {
-    return fused && world == 32U && ranksPerNode == 8U && home == 8U && slots == 16U &&
-           hidden == 3584U && ffn == 1792U ? rank / 8U : UINT32_MAX;
+    return fused && world >= 16U && ranksPerNode == 8U && home > 0U && slots == 2U * home &&
+           hidden && ffn && !(hidden % 256U) && !(ffn % 256U) ? rank / ranksPerNode : UINT32_MAX;
 }
 
 // Private to one AIV1 weight QP. Only one (slot, projection) can be in
@@ -138,7 +138,7 @@ struct ForwardReplicaWindow {
     MEGAMOE_REPLICA_WINDOW_HD inline void Advance(bool beforeDispatch, uint32_t endSlot, uint32_t endRow,
                                                   uint32_t slots, uint32_t ffn, uint32_t hidden,
                                                   Lookup lookup, Submit submit, Retire retire,
-                                                  uint32_t shortNode = UINT32_MAX)
+                                                  uint32_t shortNode = UINT32_MAX, uint32_t nodeExperts = 64U)
     {
         while (slot < slots) {
             if (expert < 0) {
@@ -173,7 +173,8 @@ struct ForwardReplicaWindow {
             // and eight W2 stripes carry equal data and scale bytes.
             // Halve both lookahead payloads for a same-node owner. The
             // required tail above still completes in the consuming wave.
-            const bool local = static_cast<uint32_t>(expert) / (8U * 8U) == shortNode;
+            const bool local = shortNode != UINT32_MAX && nodeExperts &&
+                               static_cast<uint32_t>(expert) / nodeExperts == shortNode;
             const uint32_t step = (matrix ? 4U : 1U) * (local ? 1U : 2U) * kForwardReplicaStripe;
             const uint32_t end = rows - issued < step ? rows : issued + step;
             submit(slot, expert, matrix, issued, end);

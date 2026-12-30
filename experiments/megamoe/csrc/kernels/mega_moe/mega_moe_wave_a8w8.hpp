@@ -176,15 +176,21 @@ private:
     {
         const auto& t = *params_.tilingData;
         const auto& ws = params_.workspaceInfo;
+        const bool hasShared = shared_ != nullptr;
         if (!TopkWeightsPrefetch || CombineQuantMode != COMBINE_NO_QUANT || t.scratchWaveSlots ||
-            !replica_.desc || !shared_ || !shared_->mxW2.data || !ws.savedRoutesPtr ||
+            !replica_.desc || (hasShared && !shared_->mxW2.data) || !ws.savedRoutesPtr ||
             !ws.combineRowsReady || !ws.savedGateUpPtr || t.numMaxTokensPerRank != commonConfig_.tokenNum)
             return 0U;
         // Host has already filtered feature bits. Leave public transport
         // and diagnostic bits intact when repeating the device bounds.
-        const uint32_t allowed = MegaMoeTransport::FlexForwardCapabilities(
+        uint32_t allowed = MegaMoeTransport::FlexForwardCapabilities(
             worldSize_, moeExpertPerRank_, commonConfig_.tokenNum, commonConfig_.topK, k_,
             t.hiddenDim / 2U, blockNum_, mGroupsPerWave_, !ws.saveGateUpBf16);
+        if (!hasShared) {
+            allowed &= ~(MegaMoeTransport::kFlexShared | MegaMoeTransport::kFlexFold |
+                         MegaMoeTransport::kFlexFoldCutoff | MegaMoeTransport::kFlexFinalPacked |
+                         MegaMoeTransport::kFlexSharedEarly | MegaMoeTransport::kFlexRouteSplit);
+        }
         constexpr uint32_t passthrough = ((1U << MegaMoeTransport::kFlexShift) - 1U) |
             MegaMoeTransport::kDiagInputs | MegaMoeTransport::kDiagActivation | MegaMoeTransport::kDiagPublish;
         return allowed ? (t.udmaStages & (allowed | passthrough)) : 0U;
@@ -1158,9 +1164,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         });
         DataSyncBarrier<MemDsbT::ALL>();
     };
+    const uint32_t nodeExperts = tokenDispatchConfig_.ranksPerNode * (physicalSlots / 2U);
     const auto advanceReplica = [&](bool beforeDispatch, const ExpertTokenPosition& end) __aicore__ {
         window.Advance(beforeDispatch, end.expertIdx, end.tokenIndexInExpert, physicalSlots,
-                       params_.tilingData->hiddenDim / 2, k_, lookupReplica, submit, retire, shortNode);
+                       params_.tilingData->hiddenDim / 2, k_, lookupReplica, submit, retire, shortNode,
+                       nodeExperts);
     };
     // Use the all-slot schedule when the weight lanes cannot support a window.
     ForwardCombinePendingPeers replicaPeers{};
@@ -1621,7 +1629,7 @@ __aicore__ inline bool MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::UsesSta
            MegaMoeTransport::W8A8StageMask(tiling->udmaStages) == MegaMoeTransport::kW8A8Default &&
            !MegaMoeTransport::UseW8A8UdmaTuning(tiling->udmaStages) &&
            k_ % 256U == 0 && tiling->hiddenDim % 512U == 0 &&
-           tiling->homeMX[0] && !tiling->bf16Dispatch && shared_ && shared_->mxW2.data &&
+           tiling->homeMX[0] && !tiling->bf16Dispatch && (!shared_ || shared_->mxW2.data) &&
            params_.workspaceInfo.combineRowsReady && params_.workspaceInfo.savedRoutesPtr &&
            replica_.desc && replica_.desc[MegaMoeBalance::kStagedUdmaPull] && !replica_.OwnerPush();
 }
@@ -2819,23 +2827,31 @@ __aicore__ inline bool TryQuantizePacketBatch(const AivJobContext& job, const Mo
                                               SharedMXPair sharedX, uint32_t resetOffset)
 {
     if (params.tilingData->bf16RouteWeight || params.tilingData->bf16Dispatch ||
-        params.inputScaleGmAddr || !sharedX.data || !sharedX.scale) return false;
-    constexpr uint32_t batch = 4U;
+        params.inputScaleGmAddr) return false;
+    const bool hasSharedX = sharedX.data != 0U && sharedX.scale != 0U;
+    if ((sharedX.data != 0U) != (sharedX.scale != 0U)) return false;
     const uint32_t h = common.tokenHiddenDim;
     const uint32_t scales = h / 32U;
     const uint32_t probBytes = TopkWeightsPrefetch ? common.topK * 4U : 0U;
+    const uint32_t probAlign = TopkWeightsPrefetch ? ((probBytes + 31U) / 32U) * 32U : 0U;
     const uint32_t scalePitch = config.quantScaleAlignBytes;
     const uint32_t wire = config.quantTokenScaleAlignBytes;
-    // Only full vector rows with complete 32-byte probability blocks (when prefetched). All
-    // other layouts retain QuantizeLocalTokens, including its masked tails.
+    // Support any 256-aligned H and TopK <= 32 (padded to 32B on the wire when prefetched).
     if (!h || h % 256U || scales > 256U ||
-        (TopkWeightsPrefetch && (!probBytes || probBytes > 128U || probBytes % 32U)) ||
+        (TopkWeightsPrefetch && (!probBytes || common.topK > 32U)) ||
         config.quantTokenAlignBytes != h || config.quantScaleNumAlignPerToken != scales ||
-        scalePitch != ((scales + 31U) / 32U) * 32U || wire != h + scalePitch + probBytes) return false;
+        scalePitch != ((scales + 31U) / 32U) * 32U || wire != h + scalePitch + probAlign) return false;
     constexpr uint32_t tempBytes = 2048U;
-    const uint32_t span = 2U * batch * (tempBytes + wire + h * 2U);
-    const uint32_t base = span <= resetOffset ? 0U : resetOffset + DISPATCH_RESET_BATCH * 4U;
-    if (base > kPackedUbBytes || span > kPackedUbBytes - base) return false;
+    const uint32_t rowUb = tempBytes + wire + h * 2U;
+    uint32_t batch = 4U;
+    uint32_t span = 2U * batch * rowUb;
+    uint32_t base = span <= resetOffset ? 0U : resetOffset + DISPATCH_RESET_BATCH * 4U;
+    if (base > kPackedUbBytes || span > kPackedUbBytes - base) {
+        batch = 2U;
+        span = 2U * batch * rowUb;
+        base = span <= resetOffset ? 0U : resetOffset + DISPATCH_RESET_BATCH * 4U;
+        if (base > kPackedUbBytes || span > kPackedUbBytes - base) return false;
+    }
     const WorkRange range = TilingByJobContext(common.tokenNum, job.jobIndex, job.totalJobs, 1U);
     if (!range.count) return true;
     const uint32_t outBase = base + 2U * batch * tempBytes;
@@ -2851,8 +2867,10 @@ __aicore__ inline bool TryQuantizePacketBatch(const AivJobContext& job, const Mo
         probs.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params.probsGmAddr));
     }
     packets.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(params.peermemInfo.quantTokenScalePtr));
-    data.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(sharedX.data));
-    scale.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(sharedX.scale));
+    if (hasSharedX) {
+        data.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(sharedX.data));
+        scale.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(sharedX.scale));
+    }
 
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
     SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
@@ -2865,13 +2883,13 @@ __aicore__ inline bool TryQuantizePacketBatch(const AivJobContext& job, const Mo
         LocalTensor<bfloat16_t> input(TPosition::VECCALC, inBase + slot * batch * h * 2U, batch * h);
         WaitFlag<HardEvent::V_MTE2>(ev);
         DataCopy(input, x[row * h], n * h);
-        // MTE2 owns the suffix only after all three preceding stores retired.
+        // MTE2 owns the suffix only after all preceding stores retired.
         WaitFlag<HardEvent::MTE3_MTE2>(slot ? EVENT_ID3 : EVENT_ID2);
         if constexpr (TopkWeightsPrefetch) {
             LocalTensor<uint8_t> out(TPosition::VECCALC, outBase + slot * batch * wire, batch * wire);
             auto suffix = out[h + scalePitch].template ReinterpretCast<float>();
             DataCopyPad(suffix, probs[row * common.topK],
-                        DataCopyExtParams{uint16_t(n), probBytes, 0U, (wire - probBytes) / 32U, 0U},
+                        DataCopyExtParams{uint16_t(n), probBytes, 0U, (wire - probAlign) / 32U, 0U},
                         DataCopyPadExtParams<float>{false, 0U, 0U, 0U});
         }
         SetFlag<HardEvent::MTE2_V>(ev);
@@ -2900,11 +2918,13 @@ __aicore__ inline bool TryQuantizePacketBatch(const AivJobContext& job, const Mo
         SetFlag<HardEvent::V_MTE3>(outEvent);
         WaitFlag<HardEvent::V_MTE3>(outEvent);
         DataCopyPad(packets[row * wire], out, DataCopyExtParams{1U, n * wire, 0U, 0U, 0U});
-        DataCopyPad(data[row * h], out, DataCopyExtParams{n, h, (wire - h) / 32U, 0U, 0U});
-        // The UB stride skips from the end of the padded scale vector. GM
-        // deliberately remains dense even when the scale payload is unaligned.
-        DataCopyPad(scale[row * scales], out[h],
-                    DataCopyExtParams{n, scales, (wire - scalePitch) / 32U, 0U, 0U});
+        if (hasSharedX) {
+            DataCopyPad(data[row * h], out, DataCopyExtParams{n, h, (wire - h) / 32U, 0U, 0U});
+            // The UB stride skips from the end of the padded scale vector. GM
+            // deliberately remains dense even when the scale payload is unaligned.
+            DataCopyPad(scale[row * scales], out[h],
+                        DataCopyExtParams{n, scales, (wire - scalePitch) / 32U, 0U, 0U});
+        }
         SetFlag<HardEvent::MTE3_MTE2>(outEvent);
     }
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
@@ -3012,8 +3032,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             const bool packed = TopkWeightsPrefetch && CombineQuantMode == COMBINE_NO_QUANT &&
                                 replica_.desc && (!MegaMoeTransport::W8A8StageMask(params_.tilingData->udmaStages) || UsesStagedUdmaReplicaPull()) &&
                                 shared_ && shared_->mxW2.data &&
-                                commonConfig_.sharedExpertNum == 0 && commonConfig_.topK == kPackedForwardRoutes &&
-                                commonConfig_.tokenHiddenDim == 2 * kPackedForwardCols &&
+                                commonConfig_.sharedExpertNum == 0 && commonConfig_.topK >= 1U &&
+                                commonConfig_.topK <= 32U && commonConfig_.tokenHiddenDim % 256U == 0U &&
                                 tokenUnpermuteConfig_.sharedOutput &&
                                 tokenUnpermuteConfig_.sharedDownReady;
             if (FinalPacked()) {

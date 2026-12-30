@@ -256,8 +256,16 @@ public:
         if (fixed == 1792U) { RunFixed<3584, 1792>(a,b,sa,sb,c,shape); return; }
         if (AscendC::Std::get<0>(shape) == 256 && AscendC::Std::get<1>(shape) == 256 &&
             AscendC::Std::get<2>(shape) == k_) {
+            // Forward-only (GMM1: N=2F, K=H; GMM2: N=H, K=F). Keep backward
+            // shapes out of this header to avoid forward AIC I-cache bloat.
             if (n_ == 7168 && k_ == 2560) { RunFixed<7168, 2560>(a,b,sa,sb,c,shape); return; }
             if (n_ == 5120 && k_ == 7168) { RunFixed<5120, 7168>(a,b,sa,sb,c,shape); return; }
+            if (n_ == 6144 && k_ == 7168) { RunFixed<6144, 7168>(a,b,sa,sb,c,shape); return; }
+            if (n_ == 7168 && k_ == 3072) { RunFixed<7168, 3072>(a,b,sa,sb,c,shape); return; }
+            if (n_ == 4608 && k_ == 5120) { RunFixed<4608, 5120>(a,b,sa,sb,c,shape); return; }
+            if (n_ == 5120 && k_ == 2304) { RunFixed<5120, 2304>(a,b,sa,sb,c,shape); return; }
+            if (n_ == 4096 && k_ == 6144) { RunFixed<4096, 6144>(a,b,sa,sb,c,shape); return; }
+            if (n_ == 6144 && k_ == 2048) { RunFixed<6144, 2048>(a,b,sa,sb,c,shape); return; }
         }
 #endif
 #if DEEPEP_MEGAMOE_WAVE_28

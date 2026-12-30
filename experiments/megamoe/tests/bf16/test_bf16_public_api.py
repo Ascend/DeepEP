@@ -65,6 +65,7 @@ def buffer(monkeypatch):
             shared=(),
             source_replay=False,
             weight_grad_out=(),
+            fp32_weight_grad=True,
         ):
             if shared:
                 assert self.shared == tuple(t.data_ptr() for t in shared[:4])
@@ -147,7 +148,7 @@ def test_bf16_preflight_compact_routes(buffer, monkeypatch, dtype):
 
 
 def test_public_signature_and_export():
-    assert inspect.signature(api.SymmBuffer).parameters["save_dispatched_x"].default is True
+    assert inspect.signature(api.SymmBuffer).parameters["save_dispatched_x"].default is False
     assert list(inspect.signature(api.bf16_mega_moe).parameters) == [
         "y",
         "l1_weights",
@@ -159,6 +160,7 @@ def test_public_signature_and_export():
         "activation",
         "activation_clamp",
         "fast_math",
+        "weight_grad_dtype",
         "weight_grad_out",
         "shared_x",
         "shared_out",

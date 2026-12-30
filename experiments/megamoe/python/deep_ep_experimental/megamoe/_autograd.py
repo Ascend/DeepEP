@@ -71,12 +71,18 @@ class BF16Function(torch.autograd.Function):
             if contiguous_dy is not dy:
                 dy.record_stream(caller)
             destinations = config.weight_grad_out
-            options = {"source_replay": True} if ctx.replay else {}
+            dw_dtype = torch.float32 if config.fp32_weight_grad else torch.bfloat16
+            options = {"fp32_weight_grad": config.fp32_weight_grad}
+            if ctx.replay:
+                options["source_replay"] = True
             if destinations:
                 options["weight_grad_out"] = list(destinations[:2])
             shared_grads = ()
             if shared:
-                shared_grads = destinations[2:] or (torch.empty_like(shared[1]), torch.empty_like(shared[2]))
+                shared_grads = destinations[2:] or (
+                    torch.empty_like(shared[1], dtype=dw_dtype),
+                    torch.empty_like(shared[2], dtype=dw_dtype),
+                )
                 options["shared"] = [*shared, *shared_grads]
                 if ctx.separate:
                     shared_dx = torch.empty_like(shared[0])

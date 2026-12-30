@@ -41,12 +41,15 @@ constexpr uint32_t OwnerQueueStart(uint32_t worker, uint64_t preceding)
 
 // Ownership stays worker-strided. Keep the first unresolved tile and any
 // out-of-order completions on lane 0. The helper gets a contiguous suffix
-// of at most half the still-live work, without inheriting a stale bitmap.
+// of at most half the still-live work (or all unstarted rounds when AIV0
+// has no UDMA GET channel while AIV1 has an idle token QP), without
+// inheriting a stale bitmap.
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
 __host_aicore__
 #endif
 constexpr uint64_t OwnerAssistCut(uint64_t head, uint64_t limit,
-                                                    uint32_t completed, uint32_t workers)
+                                  uint32_t completed, uint32_t workers,
+                                  bool donateAllUnstarted = false)
 {
     if (head >= limit || !workers) return limit;
     const uint64_t rounds = (limit - head + workers - 1U) / workers;
@@ -56,9 +59,45 @@ constexpr uint64_t OwnerAssistCut(uint64_t head, uint64_t limit,
         keep = i + 1U;
     }
     if (rounds <= keep || used >= rounds) return limit;
+    if (donateAllUnstarted) return head + uint64_t(keep) * workers;
     const uint64_t half = (rounds - used) / 2U;
     if (!half) return limit;
     return head + (rounds - half < keep ? keep : rounds - half) * workers;
+}
+
+// 56-way UDMA-engine-weighted bijection over [0, tileCount) across 32 worker
+// pairs: pairs [0, laneLimit) have 2 UDMA engines (AIV0 weight QP + AIV1 token
+// QP) and receive 2 tiles per (workers + laneLimit)-tile block; pairs
+// [laneLimit, workers) have 1 UDMA engine (AIV1 token QP) and receive 1 tile
+// per block. Every tile is interleaved across Cube waves and visited once.
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr uint64_t WeightedOwnerCount(uint32_t worker, uint64_t tileCount,
+                                      uint32_t workers = 32U, uint32_t laneLimit = 24U)
+{
+    const uint64_t block = uint64_t(workers) + laneLimit;
+    const uint64_t full = tileCount / block;
+    const uint64_t rem = tileCount % block;
+    if (worker < laneLimit) {
+        const uint64_t slot = uint64_t(worker) * 2U;
+        return full * 2U + (rem > slot ? 1U : 0U) + (rem > slot + 1U ? 1U : 0U);
+    }
+    const uint64_t slot = uint64_t(laneLimit) * 2U + (worker - laneLimit);
+    return full + (rem > slot ? 1U : 0U);
+}
+
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr uint64_t WeightedOwnerTile(uint32_t worker, uint64_t pos,
+                                     uint32_t workers = 32U, uint32_t laneLimit = 24U)
+{
+    const uint64_t block = uint64_t(workers) + laneLimit;
+    if (worker < laneLimit) {
+        return (pos >> 1U) * block + uint64_t(worker) * 2U + (pos & 1U);
+    }
+    return pos * block + uint64_t(laneLimit) * 2U + (worker - laneLimit);
 }
 }  // namespace MegaMoeBalance
 
@@ -196,12 +235,23 @@ struct GradientTiles {
     bool balanceOwner = false;
     bool reuseAssistContributors = false;
     bool bf16RegisterSum = false;
+    bool weightedOwnerDrain = false;
+    static constexpr uint32_t kOwnerWeightLanes = 24U;
+    // Only enable 56-way weighted owner partitioning and aggressive AIV0 24..31
+    // donation when per-replica FP32 gradient volume is large (>= 1024 128x256
+    // half-tiles = 128 MiB: DS Flash 1080, M6144 1152, P1 1680, DS Pro 2016).
+    // Smaller models (e.g. P2small 588 tiles) perform better with rotated
+    // 32-way queues and standard WorthOwnerAssist thresholding.
+    static constexpr uint64_t kWeightedOwnerMinTiles = 1024U;
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
     static constexpr uint32_t partialBytes = kGradTileM * kGradTileN * sizeof(float);
+    static constexpr uint32_t kMaxStagedSources = 4U;
+    static constexpr uint32_t kScratchTilesPerLane = 2U * kMaxStagedSources;
     GM_ADDR udmaScratch = nullptr;
     uint32_t udmaQp = 0;
 
     uint32_t ownerNodeRanks = 0, ownerWorker = 0, ownerWorkers = 0, ownerTotalQps = 0, ownerSparseLanes = 0;
+    bool assistUdmaReady = false;
 
     // Leave bandwidth for X replay and dX, favoring cross-node traffic
     // when the same rank has both local and remote contributors.
@@ -220,21 +270,44 @@ struct GradientTiles {
                world <= ownerNodeRanks || peer / ownerNodeRanks != rank / ownerNodeRanks;
     }
 
-    // Only bind after this AIV0 has retired its W1.T requests. AIV1 keeps
-    // its token QP and performs any donated SUM work via MTE.
+    // Only bind after this AIV0 has retired its W1.T requests.
     __aicore__ inline void BindUdma(GM_ADDR scratch, uint32_t worker, uint32_t workers, uint32_t laneLimit,
                                     uint32_t sparseLanes = 0U)
     {
-        if (!scratch || !sharedHomes.Any() || worker >= laneLimit || !fp32 || !packedPartials || !prefetchRemote) return;
+        if (!scratch || !sharedHomes.Any() || !fp32 || !packedPartials || !prefetchRemote) return;
         const uint32_t totalQps = aclshmemi_udma_qp_info_fetch()->qp_num;
-        const uint32_t qp = workers + worker;
-        if (qp >= totalQps) return;
         ownerWorker = worker;
         ownerWorkers = workers;
         ownerTotalQps = totalQps;
         ownerSparseLanes = sparseLanes;
+        // Record whether AIV1 will have an idle token QP in dense mode so
+        // non-UDMA AIV0 workers (24..31) can donate remaining tiles at handoff.
+        assistUdmaReady = (sparseLanes == 0U && worker < totalQps);
+        if (worker >= laneLimit) return;
+        const uint32_t qp = workers + worker;
+        if (qp >= totalQps) return;
         udmaQp = qp;
-        udmaScratch = scratch + worker * 2U * partialBytes;
+        udmaScratch = scratch + uint64_t(worker) * kScratchTilesPerLane * partialBytes;
+    }
+
+    // Called only on assisting AIV1 strictly after FenceReturnedDxDp() / RankFence(1)
+    // has quieted all token QPs across all 32 AIV1 cores in dense mode.
+    // Reuse this AIV1 core's own token QP (`qp = BackwardUdmaQueue()`) so the
+    // L1-cached UDMA queue state stays strictly core-local with zero cross-core
+    // handoff (and strictly disjoint from AIV0's weight QPs [workers, workers + laneLimit)).
+    __aicore__ inline void BindAssistUdma(GM_ADDR scratch, uint32_t worker, uint32_t workers,
+                                          uint32_t laneLimit, uint32_t qp, uint32_t sparseLanes = 0U)
+    {
+        if (!scratch || !sharedHomes.Any() || sparseLanes != 0U || !fp32 || !packedPartials ||
+            !prefetchRemote || worker >= workers || qp >= workers) return;
+        const uint32_t totalQps = aclshmemi_udma_qp_info_fetch()->qp_num;
+        if (qp >= totalQps) return;
+        ownerWorker = worker;
+        ownerWorkers = workers;
+        ownerTotalQps = totalQps;
+        ownerSparseLanes = 0U;
+        udmaQp = qp;
+        udmaScratch = scratch + uint64_t(laneLimit + worker) * kScratchTilesPerLane * partialBytes;
     }
 #endif
 
@@ -380,8 +453,8 @@ struct GradientTiles {
         // Expanding the mapping cache must not switch the BF16 instruction path.
         // Preserve the old one- and two-guest register SUM eligibility, even on
         // list overflow where Collect must fall back to a full scan.
-        bf16RegisterSum = !fp32 && indexedGuests != UINT32_MAX && world == 32U && home == 8U &&
-                          slots == 16U && hidden == 3584U && ffn == 1792U;
+        bf16RegisterSum = !fp32 && indexedGuests != UINT32_MAX &&
+                          hidden % 256U == 0U && ffn % 256U == 0U;
     }
 
     __aicore__ inline uint64_t Epoch() const
@@ -708,11 +781,11 @@ struct GradientTiles {
         LocalTensor<float> nextValue(TPosition::VECCALC, 2 * n * sizeof(float), n);
         const uint32_t first = table.offsets[e], end = table.offsets[e + 1];
         const auto copyRemote = [&](LocalTensor<float> dst, uint32_t idx, uint32_t j, uint64_t start) __aicore__ {
-            if (staged != nullptr && (idx == first ? (stagedMask & 1U) :
-                (idx == first + 1U && (stagedMask & 2U)))) {
+            const uint32_t rel = idx - first;
+            if (staged != nullptr && rel < 4U && (stagedMask & (1U << rel))) {
                 GlobalTensor<float> source;
                 source.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(staged) +
-                                       ((idx - first) * kGradTileM + j) * kGradTileN);
+                                       (rel * kGradTileM + j) * kGradTileN);
                 source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
                 DataCopy(dst, source, n);
                 return;
@@ -874,7 +947,19 @@ struct GradientTiles {
         uint32_t completed;
         bool local;
         GM_ADDR output;
+        uint32_t worker = 0;
+        bool weighted = false;
     };
+
+    __aicore__ inline uint32_t QueueStep(const OwnerQueue& q, uint32_t workers) const
+    {
+        return q.weighted ? 1U : workers;
+    }
+
+    __aicore__ inline uint64_t QueueTile(const OwnerQueue& q, uint64_t pos) const
+    {
+        return q.weighted ? WeightedOwnerTile(q.worker, pos, 32U, kOwnerWeightLanes) : pos;
+    }
 
     // A final owner drain can acquire several ready tiles of the same
     // worker-strided queue together. This never crosses an unready flag,
@@ -882,38 +967,39 @@ struct GradientTiles {
     __aicore__ inline uint32_t ReadyRun(const Contributors& table, const OwnerQueue& q,
                                        uint32_t i, uint32_t workers, uint64_t epoch) const
     {
-        uint32_t count = 1;  // The caller already validated q.head + i * workers.
+        const uint32_t step = QueueStep(q, workers);
+        uint32_t count = 1;  // The caller already validated q.head + i * step.
         for (uint32_t j = i + 1U; j < 8U; ++j) {
-            const uint64_t tile = q.head + uint64_t(j) * workers;
-            if (tile >= q.limit || (q.completed & (1U << j)) ||
-                !TileReady(table, q.expert, q.local, q.matrix, tile, epoch)) break;
+            const uint64_t pos = q.head + uint64_t(j) * step;
+            if (pos >= q.limit || (q.completed & (1U << j)) ||
+                !TileReady(table, q.expert, q.local, q.matrix, QueueTile(q, pos), epoch)) break;
             ++count;
         }
         return count;
     }
 
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
-    // One outstanding logical tile per worker. The two banks have fixed
-    // contributor indices. They cannot be reused by a following tile yet.
+    // Stage up to kMaxStagedSources (4) UDMA-eligible contributors into bankPair (0 or 1).
     __aicore__ inline void PostOwnerSources(const Contributors& table, const OwnerQueue& q,
-                                           uint64_t tile, uint32_t mask) const
+                                           uint64_t tile, uint32_t mask, uint32_t bankPair = 0U) const
     {
         const uint32_t nc = q.cols / kGradTileN;
         const uint64_t halfIndex = tile / nc;
         const uint64_t offset = (2U * ((halfIndex / 2U) * nc + tile % nc) + (halfIndex & 1U)) * partialBytes;
-        for (uint32_t j = 0; j < 2U; ++j) {
+        GM_ADDR bankBase = udmaScratch + uint64_t(bankPair * kMaxStagedSources) * partialBytes;
+        for (uint32_t j = 0; j < kMaxStagedSources; ++j) {
             if (!(mask & (1U << j))) continue;
             const uint32_t id = table.ids.Get(table.offsets[q.expert] + j);
             GM_ADDR src = Partial(rank, id % slots, q.matrix) + offset;
             aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S>(
-                udmaScratch + j * partialBytes, src, nullptr, partialBytes, id / slots, udmaQp);
+                bankBase + uint64_t(j) * partialBytes, src, nullptr, partialBytes, id / slots, udmaQp);
         }
     }
 
     __aicore__ inline void WaitOwnerSources(const Contributors& table, uint32_t e, uint32_t mask) const
     {
         uint32_t previous = UINT32_MAX;
-        for (uint32_t j = 0; j < 2U; ++j) {
+        for (uint32_t j = 0; j < kMaxStagedSources; ++j) {
             if (!(mask & (1U << j))) continue;
             const uint32_t peer = table.ids.Get(table.offsets[e] + j) / slots;
             if (peer != previous) aclshmemx_udma_qp_quiet(peer, udmaQp);
@@ -922,10 +1008,39 @@ struct GradientTiles {
         DataSyncBarrier<MemDsbT::ALL>();
     }
 
+    // Cross-tile double-buffered UDMA GET pipeline for multi-replica (sources >= 2)
+    // FP32 owner reduction. Pulls up to 4 UDMA-eligible contributors for tile j+1
+    // into the alternate bank set while SumFp32TileStrips reduces tile j in exact
+    // contributor order.
+    __aicore__ inline void SumUdmaMultiRun(const Contributors& table, const OwnerQueue& q, uint64_t firstPos,
+                                           uint32_t step, uint32_t count, uint32_t mask,
+                                           MegaMoeTrainTimerDevice* timer) const
+    {
+        static_assert(kGradTileM == 128U && kGradTileN == 256U);
+        const uint32_t nc = q.cols / kGradTileN;
+        const uint32_t firstBit = (mask & 1U) ? 0U : (mask & 2U) ? 1U : (mask & 4U) ? 2U : 3U;
+        const uint32_t peer0 = table.ids.Get(table.offsets[q.expert] + firstBit) / slots;
+        const auto stage = q.matrix ? MegaMoeTrainTimer::AIV_BW_OWNER_DW2_SUM
+                                    : MegaMoeTrainTimer::AIV_BW_OWNER_DW1_SUM;
+        for (uint32_t j = 0; j < count; ++j) {
+            const uint64_t pos = firstPos + uint64_t(j) * step;
+            const uint64_t tile = QueueTile(q, pos);
+            const uint32_t row = tile / nc * kGradTileM, col = tile % nc * kGradTileN;
+            MegaMoeTrainTimerTileScope service(timer, stage, q.expert, row, col, kGradTileM, kGradTileN,
+                                               0, kGradTileM, kGradTileN, j ? 0x47d4U : 0x47d3U, peer0);
+            if (!j) PostOwnerSources(table, q, tile, mask, 0U);
+            WaitOwnerSources(table, q.expert, mask);
+            if (j + 1U < count) PostOwnerSources(table, q, QueueTile(q, pos + step), mask, (j + 1U) & 1U);
+            // SumFp32TileStrips retires all local MTE2 reads via MTE3_S before returning.
+            SumFp32TileStrips<64U, true>(table, q.expert, q.local, q.matrix, q.output, row, col, q.cols,
+                                         udmaScratch + uint64_t((j & 1U) * kMaxStagedSources) * partialBytes, mask);
+        }
+    }
+
     // TileReady acquired both producers before this bounded run. Use a local
     // symmetric address for GET, not the translated MTE peer pointer.
-    __aicore__ inline void SumUdmaRun(const Contributors& table, const OwnerQueue& q, uint64_t first,
-                                    uint32_t workers, uint32_t count, MegaMoeTrainTimerDevice* timer) const
+    __aicore__ inline void SumUdmaRun(const Contributors& table, const OwnerQueue& q, uint64_t firstPos,
+                                    uint32_t step, uint32_t count, MegaMoeTrainTimerDevice* timer) const
     {
         static_assert(kGradTileM == 128U && kGradTileN == 256U);
         const uint32_t id = table.ids.Get(table.offsets[q.expert]);
@@ -942,14 +1057,15 @@ struct GradientTiles {
         const auto stage = q.matrix ? MegaMoeTrainTimer::AIV_BW_OWNER_DW2_SUM
                                     : MegaMoeTrainTimer::AIV_BW_OWNER_DW1_SUM;
         for (uint32_t j = 0; j < count; ++j) {
-            const uint64_t tile = first + uint64_t(j) * workers;
+            const uint64_t pos = firstPos + uint64_t(j) * step;
+            const uint64_t tile = QueueTile(q, pos);
             const uint32_t row = tile / nc * kGradTileM, col = tile % nc * kGradTileN;
             MegaMoeTrainTimerTileScope service(timer, stage, q.expert, row, col, kGradTileM, kGradTileN,
                                                0, kGradTileM, kGradTileN, j ? 0x47d2U : 0x47d1U, peer);
-            if (!j) pull(first, 0);
+            if (!j) pull(tile, 0);
             aclshmemx_udma_qp_quiet(peer, udmaQp);
             DataSyncBarrier<MemDsbT::ALL>();
-            if (j + 1U < count) pull(tile + workers, (j + 1U) & 1U);
+            if (j + 1U < count) pull(QueueTile(q, pos + step), (j + 1U) & 1U);
             // This routine retires both local MTE2 reads before the buffer is reused.
             SumFp32TileStrips<64U, true>(table, q.expert, q.local, q.matrix, q.output, row, col, q.cols,
                                          udmaScratch + (j & 1U) * partialBytes);
@@ -1048,7 +1164,8 @@ struct GradientTiles {
         const auto& table = drain.table;
         drain.count = drain.next = 0;
         const uint32_t stop = firstHome + kMaxHomeExperts < home ? firstHome + kMaxHomeExperts : home;
-        const bool rotate = balanceOwner && part == DrainPart::All && workers == 32U &&
+        const bool weighted = weightedOwnerDrain && part == DrainPart::All && workers == 32U;
+        const bool rotate = !weighted && balanceOwner && part == DrainPart::All && workers == 32U &&
                             tileCount[0] >= workers && tileCount[1] >= workers;
         uint64_t preceding = 0;
         for (uint32_t pass = 0; pass < 2; ++pass) {
@@ -1058,15 +1175,16 @@ struct GradientTiles {
             // Reserve a disjoint tail for the sister lane after it has delivered
             // dX/dP and finished unpermute. The split is a whole worker round.
             const uint64_t cut = ((tileCount[m] / workers) * 3 / 4) * workers;
-            const uint64_t begin = worker + (part == DrainPart::Trailing ? cut : 0);
-            const uint64_t end = part == DrainPart::Leading ? cut : tileCount[m];
+            const uint64_t begin = weighted ? 0ULL : uint64_t(worker) + (part == DrainPart::Trailing ? cut : 0);
+            const uint64_t end = weighted ? WeightedOwnerCount(worker, tileCount[m], workers, kOwnerWeightLanes)
+                                          : (part == DrainPart::Leading ? cut : tileCount[m]);
             if (begin >= end) continue;
             for (uint32_t e = firstHome; e < stop; ++e) {
                 const bool local = table.localRows.Has(e);
                 if (!SharedHome(e) || (local && table.offsets[e] == table.offsets[e + 1])) continue;
                 GM_ADDR output = (m ? dw2 : dw1) + uint64_t(e) * elements * ElementBytes();
                 const uint64_t first = rotate ? OwnerQueueStart(worker, preceding) : begin;
-                drain.queues[drain.count++] = {e, m, cols, first, end, 0, local, output};
+                drain.queues[drain.count++] = {e, m, cols, first, end, 0, local, output, worker, weighted};
                 preceding += end;
             }
         }
@@ -1106,13 +1224,16 @@ struct GradientTiles {
         drain.epoch = Epoch();
         drain.count = 0;
         drain.next = 0;
+        const bool weighted = weightedOwnerDrain && workers == 32U;
         uint32_t qi = 0;
         for (uint32_t pass = 0; pass < 2; ++pass) {
             const uint32_t m = dw2First ? 1 - pass : pass;
             const uint32_t cols = OutputCols(m);
             const uint64_t elements = uint64_t(hidden) * ffn * (m ? 1U : 2U);
-            const uint64_t end = tileCount[m];
-            if (worker >= end) continue;
+            const uint64_t end = weighted ? WeightedOwnerCount(worker, tileCount[m], workers, kOwnerWeightLanes)
+                                          : tileCount[m];
+            const uint64_t checkBegin = weighted ? 0ULL : uint64_t(worker);
+            if (checkBegin >= end) continue;
             for (uint32_t e = 0; e < home; ++e) {
                 const bool local = table.localRows.Has(e);
                 if (!SharedHome(e) || (local && table.offsets[e] == table.offsets[e + 1])) continue;
@@ -1121,7 +1242,7 @@ struct GradientTiles {
                 ++qi;
                 if (begin >= end) continue;
                 GM_ADDR output = (m ? dw2 : dw1) + uint64_t(e) * elements * ElementBytes();
-                drain.queues[drain.count++] = {e, m, cols, begin, end, 0, local, output};
+                drain.queues[drain.count++] = {e, m, cols, begin, end, 0, local, output, worker, weighted};
             }
         }
         drain.pending = drain.count;
@@ -1169,25 +1290,33 @@ struct GradientTiles {
                 // entire queue. Estimate shareable SUM work from active
                 // contributors and *remaining* tiles, after early service.
                 uint64_t work = 0;
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+                const bool aiv0SlowDonate = weightedOwnerDrain && !udmaScratch && assistUdmaReady &&
+                                            fp32 && packedPartials;
+#else
+                constexpr bool aiv0SlowDonate = false;
+#endif
                 if (handoff->flex) {
                     for (uint32_t qi = 0; qi < count; ++qi) {
                         const auto& q = drain.queues[qi];
-                        const auto cut = OwnerAssistCut(q.head, q.limit, q.completed, workers);
+                        const uint32_t step = QueueStep(q, workers);
+                        const auto cut = OwnerAssistCut(q.head, q.limit, q.completed, step, aiv0SlowDonate);
                         const auto copies = table.offsets[q.expert + 1] - table.offsets[q.expert];
-                        work += ((q.limit - cut + workers - 1U) / workers) * (copies + 1U);
+                        work += ((q.limit - cut + step - 1U) / step) * (copies + 1U);
                     }
                 }
-                const bool share = !handoff->flex || WorthOwnerAssist(work, handoff->fold);
+                const bool share = !handoff->flex || (aiv0SlowDonate ? work > 0U : WorthOwnerAssist(work, handoff->fold));
                 for (uint32_t qi = 0; share && qi < count; ++qi) {
                     auto& q = drain.queues[qi];
-                    const uint64_t safeHead = q.head + 8ULL * workers;
+                    const uint32_t step = QueueStep(q, workers);
+                    const uint64_t safeHead = q.head + 8ULL * step;
                     uint64_t mid = q.limit;
                     if (handoff->flex) {
-                        mid = OwnerAssistCut(q.head, q.limit, q.completed, workers);
+                        mid = OwnerAssistCut(q.head, q.limit, q.completed, step, aiv0SlowDonate);
                         q.limit = mid;
                     } else if (safeHead < q.limit) {
-                        const uint64_t remRounds = (q.limit - safeHead + workers - 1ULL) / workers;
-                        const uint64_t aiv0Extra = (remRounds / 2ULL) * workers;
+                        const uint64_t remRounds = (q.limit - safeHead + step - 1ULL) / step;
+                        const uint64_t aiv0Extra = (remRounds / 2ULL) * step;
                         const uint64_t splitTile = safeHead + aiv0Extra;
                         if (splitTile < q.limit) {
                             q.limit = splitTile;
@@ -1226,9 +1355,11 @@ struct GradientTiles {
                 // slice. A posted GET pins the cursor until it is retired.
                 // Both the blocking drain and the assist path keep all eight.
                 const uint32_t depth = fp32 && early && !wait && !inbound ? 2U : 8U;
+                const uint32_t step = QueueStep(q, workers);
                 for (uint32_t i = inbound ? drain.issuedBit : 0U; i < depth; ++i) {
-                    const uint64_t tile = q.head + uint64_t(i) * workers;
-                    if (tile >= q.limit) break;
+                    const uint64_t pos = q.head + uint64_t(i) * step;
+                    if (pos >= q.limit) break;
+                    const uint64_t tile = QueueTile(q, pos);
                     if (!inbound && ((q.completed & (1U << i)) ||
                         !TileReady(table, q.expert, q.local, q.matrix, tile, epoch))) continue;
                     const uint32_t first = table.offsets[q.expert];
@@ -1237,20 +1368,26 @@ struct GradientTiles {
                     uint32_t stagedMask = inbound, stagedPeer = UINT32_MAX;
                     GM_ADDR staged = nullptr;
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
-                    const bool finalGet = !inbound && udmaScratch && wait && !early && !drain.assisting;
+                    const bool finalGet = !inbound && udmaScratch && wait && !early;
                     const bool multi = sources > 1U;
+                    const uint32_t maxStaged = sources < kMaxStagedSources ? sources : kMaxStagedSources;
                     if (!inbound && ((allowEarly && sources) || (finalGet && multi))) {
-                        if (CanPullOwner(table.ids.Get(first) / slots)) stagedMask = 1U;
-                        if (multi && CanPullOwner(table.ids.Get(first + 1U) / slots)) stagedMask |= 2U;
+                        for (uint32_t j = 0; j < maxStaged; ++j) {
+                            if (CanPullOwner(table.ids.Get(first + j) / slots)) stagedMask |= (1U << j);
+                        }
                     }
                     if (stagedMask) {
-                        stagedPeer = table.ids.Get(first + ((stagedMask & 1U) ? 0U : 1U)) / slots;
+                        const uint32_t firstBit = (stagedMask & 1U) ? 0U : (stagedMask & 2U) ? 1U :
+                                                  (stagedMask & 4U) ? 2U : 3U;
+                        stagedPeer = table.ids.Get(first + firstBit) / slots;
                         staged = udmaScratch;
                     }
                     const bool useGet = finalGet && single &&
                                         CanPullOwner(table.ids.Get(first) / slots);
+                    const bool useMultiGet = finalGet && multi && stagedMask != 0U;
 #else
                     constexpr bool useGet = false;
+                    constexpr bool useMultiGet = false;
 #endif
                     // When the retired quota is exhausted only a new asynchronous
                     // issue is allowed. Never consume another MTE tile here.
@@ -1258,7 +1395,7 @@ struct GradientTiles {
                         poll.Stop();
                         return true;
                     }
-                    const uint32_t run = (prefetch && single) || useGet
+                    const uint32_t run = (prefetch && single) || useGet || useMultiGet
                                            ? ReadyRun(table, q, i, workers, epoch) : 1U;
                     const uint32_t nc = q.cols / kGradTileN;
                     const uint32_t row = (tile / nc) * kGradTileM, col = (tile % nc) * kGradTileN;
@@ -1293,7 +1430,9 @@ struct GradientTiles {
                         return true;
                     }
                     if (useGet) {
-                        SumUdmaRun(table, q, tile, workers, run, timer);
+                        SumUdmaRun(table, q, pos, step, run, timer);
+                    } else if (useMultiGet) {
+                        SumUdmaMultiRun(table, q, pos, step, run, stagedMask, timer);
                     } else
 #endif
                     if (run > 1U) {
@@ -1318,7 +1457,7 @@ struct GradientTiles {
                     q.completed |= ((1U << run) - 1U) << i;
                     while (q.completed & 1U) {
                         q.completed >>= 1U;
-                        q.head += workers;
+                        q.head += step;
                     }
                     if (q.head >= q.limit) --pending;
                     next = (index + 1) % count;

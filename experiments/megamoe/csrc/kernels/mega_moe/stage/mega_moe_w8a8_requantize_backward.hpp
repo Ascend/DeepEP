@@ -323,7 +323,7 @@ __aicore__ inline void FusedTrain::RequantizeToken(uint64_t input, uint64_t inpu
             SetFlag<HardEvent::MTE2_V>(ev);
         };
         if (worker >= totalTasks) continue;
-        const bool aggressivePipe = (a.hidden < 7168U) || (a.tokens < 2048U);
+        constexpr bool aggressivePipe = true;
         SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID3);
         if (aggressivePipe) {

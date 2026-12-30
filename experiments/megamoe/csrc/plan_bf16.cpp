@@ -506,6 +506,7 @@ void BF16Plan::close()
     context_.reset();
     workspace_ = torch::Tensor();
     backward_workspace_ = torch::Tensor();
+    owner_dw_scratch_ = torch::Tensor();
     context_ready_stream_.reset();
     workspace_stream_.reset();
     backward_workspace_stream_.reset();

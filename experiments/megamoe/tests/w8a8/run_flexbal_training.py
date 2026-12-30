@@ -95,7 +95,7 @@ def arguments():
         default="bf16",
         help="Routed Gate/Up format. Use mxfp8 for historical FlexBal replays.",
     )
-    parser.add_argument("--save-dispatched-x", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--save-dispatched-x", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--dispatch-bf16", action="store_true", help="Derive both MXFP8 directions directly from BF16")
     for stage in (
         "forward-dispatch",

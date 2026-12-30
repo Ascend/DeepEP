@@ -380,7 +380,7 @@ class SymmBuffer:
         gmm1_save_type: str = "bf16",
         max_recv_tokens: int | None = None,
         debug_collectives: bool = False,
-        save_dispatched_x: bool = True,
+        save_dispatched_x: bool = False,
         route_weight_before_quant: bool | None = None,
         variable_token_counts: bool | None = None,
         redispatch_x: bool = False,
@@ -563,7 +563,7 @@ class SymmBuffer:
                         num_max_tokens_per_rank, size, num_topk, num_experts // size
                     )
                 integer("max_recv_tokens", max_recv_tokens, 1, (1 << 31) - 1)
-            elif not save_dispatched_x or need_grad or max_recv_tokens is not None or gmm1_save_type != "bf16":
+            elif save_dispatched_x or need_grad or max_recv_tokens is not None or gmm1_save_type != "bf16":
                 raise ValueError("Training and receive-capacity settings require bf16xbf16")
             if ranks_per_node and size % ranks_per_node:
                 raise ValueError("ranks_per_node must divide EP (contiguous node-major ranks)")
@@ -2185,8 +2185,10 @@ def mega_moe(
     if getattr(sym_buffer, "mma_type", None) == "bf16xbf16":
         import torch
 
-        if timer is not None or weight_grad_dtype not in (None, torch.bfloat16):
-            raise ValueError("Use BF16 timer capture and BF16 weight gradients")
+        if timer is not None:
+            raise ValueError("Use BF16 timer capture")
+        if weight_grad_dtype not in (None, torch.float32, torch.bfloat16):
+            raise ValueError("weight_grad_dtype must be torch.float32 or torch.bfloat16")
         if getattr(sym_buffer, "flexbal", False):
             from .balancing import fast_bf16_mega_moe
 
@@ -2201,6 +2203,7 @@ def mega_moe(
                 shared_l2_weights=shared_l2_weights,
                 activation_clamp=activation_clamp,
                 out=out,
+                weight_grad_dtype=weight_grad_dtype,
                 weight_grad_out=weight_grad_out,
                 shared_x=shared_x,
                 shared_out=shared_out,
@@ -2220,6 +2223,7 @@ def mega_moe(
             "swiglu",
             activation_clamp,
             True,
+            weight_grad_dtype=weight_grad_dtype,
             weight_grad_out=weight_grad_out,
             shared_x=shared_x,
             shared_out=shared_out,
@@ -2970,6 +2974,7 @@ def bf16_mega_moe(
     activation_clamp=None,
     fast_math=True,
     *,
+    weight_grad_dtype=None,
     weight_grad_out=None,
     shared_x=None,
     shared_out=None,
@@ -2995,6 +3000,7 @@ def bf16_mega_moe(
             shared_l1_weights=shared_l1_weights,
             shared_l2_weights=shared_l2_weights,
             peer_home_weights=peer_home_weights,
+            weight_grad_dtype=weight_grad_dtype,
             weight_grad_out=weight_grad_out,
             shared_x=shared_x,
             shared_out=shared_out,
@@ -3020,6 +3026,7 @@ def bf16_mega_moe(
         activation,
         activation_clamp,
         fast_math,
+        weight_grad_dtype=weight_grad_dtype,
         weight_grad_out=weight_grad_out,
         shared_x=shared_x,
         shared_out=shared_out,

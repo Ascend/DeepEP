@@ -667,16 +667,19 @@ class W8A8Function(torch.autograd.Function):
             replica_pipeline = not owner._udma_stages or (
                 owner._p1_udma_replica_pipeline and w1 is None and dy.shape[0] % 64 == 0
             )
+            shared_fast_ok = (
+                (ctx.shared_mx and owner.fuse_shared_and_redispatch and ctx.shared_backward is None
+                 and shared_z is not None)
+                if owner.num_shared_experts > 0
+                else (sw1 is None and ctx.shared_backward is None)
+            )
             flexbal_fast_path = bool(
                 physical
-                and ctx.shared_mx
-                and owner.fuse_shared_and_redispatch
+                and shared_fast_ok
                 and ctx.source_replay
                 and not ctx.dispatch_bf16
                 and replica_pipeline
                 and not ctx.recompute
-                and ctx.shared_backward is None
-                and shared_z is not None
                 and w1 is None
             )
             source = dispatch if shared_x is None else shared_x

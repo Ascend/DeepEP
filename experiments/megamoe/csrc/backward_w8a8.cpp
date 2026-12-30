@@ -39,7 +39,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     const auto mapStride = maps.size(1);
     const bool replicaPipeline = MegaMoeTransport::W8A8StageMask(udma_stages) == MegaMoeTransport::kW8A8Default && balance_map &&
                                  source_replay && !dispatch_bf16 && !recompute && !recompute_shared &&
-                                 home_weights.size() == 4 && !shared.empty() &&
+                                 home_weights.size() == 4 &&
                                  n % 64 == 0 && h % 256 == 0 && f % 256 == 0;
     TORCH_CHECK(!route_weights_from_maps ||
                     (balance_map && source_replay && mapStride == MegaMoeImpl::META_INFO_SIZE),
@@ -138,7 +138,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     // page and QP protocols use one sender per Cube, independent of EP.
     const bool externalShared = MegaMoeTrainW8A8::HasExternalSharedBackwardOperands(a.shared);
     const bool flexPipeline = replicaPipeline && flexbal_fast_path &&
-                              (a.shared.quantizeBackwardTokens || externalShared) &&
+                              (shared.empty() || a.shared.quantizeBackwardTokens || externalShared) &&
                               platform_.aic == MegaMoeTrainW8A8::kFlexWorkers;
     a.udmaStages = FlexLaunch(udma_stages, true, flexPipeline, balance_map.has_value(), dedicatedSources);
     a.backwardTransportFlags = FlexBackwardTransport(a);
@@ -248,13 +248,14 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     reserveScratch(a.bt, padded * f);
     reserveScratch(a.sbt, padded * f / 32);
     const int64_t dz_stripes = !recompute && f % 256 == 0 ? f / 256 : 0;
-    const bool has_replay_flags = a.shared.f || (recompute && source_replay);
+    const bool has_replay_flags = a.shared.f || source_replay;
     const int64_t flags =
         e * (CeilDiv(r, int64_t{256}) + 11 * 2 * platform_.aic + dz_stripes) + (has_replay_flags ? 3 * platform_.aic : 0);
     const int64_t sharedCounters = balance_map ? MegaMoeImpl::SharedBackwardWaveCounters(a.shared) : 0;
     reserveScratch(a.pipeline, (flags + sharedCounters) * MegaMoeImpl::INT_CACHELINE * sizeof(int32_t));
     if (a.backwardTransportFlags & MegaMoeTrainW8A8::kOwnerGetMask) {
-        reserveScratch(a.ownerDwScratch, int64_t{MegaMoeTrainW8A8::kOwnerGetLanes} * 2 *
+        reserveScratch(a.ownerDwScratch, int64_t{MegaMoeTrainW8A8::kOwnerGetScratchLanes} *
+                                         MegaMoeTrainW8A8::kOwnerGetScratchTiles *
                                          MegaMoeTrainW8A8::kOwnerGetTileBytes);
     }
     // Only FlexBal serializes access on the caller stream across contexts.

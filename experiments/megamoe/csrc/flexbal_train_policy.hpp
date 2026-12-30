@@ -35,12 +35,23 @@ constexpr uint32_t DefaultBackwardFlags(const TrainParams& a)
     // A packed FP32 partial can use every available owner lane after
     // mixed W1.T retires. W2.T and token team selection still use kOwnerDwGet.
     const bool packed = a.hidden % 256U == 0 && a.ffn % 256U == 0;
+    const bool sharedOk = a.shared.f == 0U
+        ? ((a.udmaStages & kFlexGrad) != 0U)
+        : (a.shared.f % 256U == 0U && a.shared.m == a.tokens &&
+           (a.shared.quantizeBackwardTokens || HasExternalSharedBackwardOperands(a.shared)));
     const bool replay = packed && a.flexbalFastPath && HasSavedGateUp(a.saveMode) && !a.shared.recompute &&
-        a.shared.f == a.ffn && a.shared.m == a.tokens && a.tokens && a.tokens % 256U == 0 &&
-        (a.shared.quantizeBackwardTokens || HasExternalSharedBackwardOperands(a.shared)) &&
-        !UsesSplitDxRows(a.hidden) && FitsDpPage(a.ffn, a.mapStride);
-    if (replay)
+        sharedOk && a.tokens && a.tokens % 256U == 0 && FitsDpPage(a.ffn, a.mapStride);
+    if (replay) {
+        // Large expert weights (H>=5120, F>=2048: DS Pro / P1 / Flash) exceed
+        // 11-22 MB per W2.T and 22-44 MB per W1.T per guest slot; pulling them
+        // asynchronously via AIV0 spare UDMA QPs (kOwnerDwGet + kMixedW1Pull)
+        // avoids stalling AIV1 MTE before DispatchTiles.
+        if (a.hidden >= 5120U && a.ffn >= 2048U) {
+            return (kBackwardPolicy & ~kReplicaW1Mte) | kMixedW1Pull | kOwnerDwGet |
+                   kReuseOwnerList | kOwnerAllPeerGet;
+        }
         return kBackwardPolicy | kReuseOwnerList | kOwnerAllPeerGet;
+    }
     return kOwnerDp | kHpPipe | kGradFirst | kDpOverlap | kMixedW1Pull | kReuseOwnerList |
            (!a.transposeWeightGrad || packed ? kOwnerDwGet : 0U) | (packed ? kOwnerAllPeerGet : 0U);
 }
@@ -59,7 +70,7 @@ constexpr uint32_t EligibleBackwardFlags(const TrainParams& a, uint32_t flags)
     if (a.experts < 4U || !FitsDpPage(a.ffn, a.mapStride))
         flags &= ~(kOwnerDp | kOwnerBalance | kGradFirst | kDpHandoff | kDpOverlap);
     if (a.fp32WeightGrad) flags &= ~(kOwnerSum | kOwnerPrefetch | kPackedPartials);
-    if (UsesSplitDxRows(a.hidden)) flags &= ~(kDx32 | kDxWide | kGuestPipe | kTailX);
+    if (UsesSplitDxRows(a.hidden) && !(a.udmaStages & kFlexDx)) flags &= ~(kDx32 | kDxWide | kGuestPipe | kTailX);
     return flags;
 }
 

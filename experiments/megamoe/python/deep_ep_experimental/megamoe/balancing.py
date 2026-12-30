@@ -56,6 +56,7 @@ class _BalancedCall:
     weight_version: int | None = None
     shared_width: int = 0
     recompute_shared: bool = False
+    fp32_weight_grad: bool = True
 
 
 def _receive_capacity(tokens, topk, world, home, replicas, planner):
@@ -207,7 +208,7 @@ class BalancedBF16Buffer(api.SymmBuffer):
         flexbal_locality_quota: bool = False,
         route_weight_before_gmm2: bool | None = None,
         gmm1_save_type: str = "bf16",
-        ranks_per_node: int = 0,
+        ranks_per_node: int | None = None,
         timeout: int = 120,
         planner: str | None = None,
         save_dispatched_x: bool = True,
@@ -238,6 +239,8 @@ class BalancedBF16Buffer(api.SymmBuffer):
             raise ValueError("Balanced BF16 training requires route_weight_before_gmm2=True")
         world = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
         rank = group.rank() if isinstance(group, StoreGroup) else dist.get_rank(group)
+        if ranks_per_node is None:
+            ranks_per_node = min(world, 8) if (world <= 8 or world % 8 == 0) else 0
         home_default = num_experts // world if world > 0 and num_experts % world == 0 else 0
         explicit_slots = replica_slots is not None
         if replica_slots is None:
@@ -420,9 +423,12 @@ class BalancedBF16Buffer(api.SymmBuffer):
             save_dispatched_x=save_dispatched_x and not (fuse_shared_and_redispatch and redispatch_x),
             _extra_symmetric_bytes=int(extra),
             udma_stages=udma_stages,
-            _reserve_replica_weight_qps=replica_weight_udma and replica_slots > 0,
+            _reserve_replica_weight_qps=replica_slots > 0,
             **sym_kw,
         )
+        # Keep 56 QPs allocated for backward FP32 Owner dW UDMA GET without
+        # forcing forward away from stream_weights=True / fused rank_launch.
+        self._buffer._replica_weight_udma = bool(replica_weight_udma and self._buffer._replica_weight_udma)
         b = self._buffer
         self.group, self.rank, self.world_size = group, rank, world
         self.num_experts, self.home_experts, self.replica_slots = num_experts, home, replica_slots
@@ -473,15 +479,12 @@ class BalancedBF16Buffer(api.SymmBuffer):
             )
             self._balance = ext.BalancePlan(*plan_args, True) if use_sym_weights else ext.BalancePlan(*plan_args)
             if planner in RANK_PLANNERS:
-                if planner_mode != "default" or locality_quota:
-                    self._balance.enable_rank_planner(
-                        planner_mode=_PLANNER_MODES[planner_mode],
-                        locality_quota=locality_quota,
-                        fp32_dw=False,
-                        has_shared=fuse_shared_and_redispatch,
-                    )
-                else:
-                    self._balance.enable_rank_planner()
+                self._balance.enable_rank_planner(
+                    planner_mode=_PLANNER_MODES[planner_mode],
+                    locality_quota=locality_quota,
+                    fp32_dw=True,
+                    has_shared=fuse_shared_and_redispatch,
+                )
                 self._native_rank_plan = self._balance
         except Exception as failure:
             error = str(failure)
@@ -698,7 +701,7 @@ class BalancedBF16Buffer(api.SymmBuffer):
         max_recv_tokens: int | None = None,
         replica_slots: int | None = None,
         symmetric_weight_layers: int = 1,
-        ranks_per_node: int = 8,
+        ranks_per_node: int | None = None,
         fuse_shared_and_redispatch: bool = True,
         timeout: int = 120,
         **overrides,
@@ -814,6 +817,7 @@ def balanced_bf16_mega_moe(
     shared_l1_weights=None,
     shared_l2_weights=None,
     peer_home_weights=None,
+    weight_grad_dtype=None,
     weight_grad_out=None,
     shared_x=None,
     shared_out=None,
@@ -839,13 +843,14 @@ def balanced_bf16_mega_moe(
     from ._bf16 import prepare_plan
     from ._balanced_autograd import BalancedBF16Function, forward_call, prepare_execution
     from ._rank_plan import call_signature, rank_control
+    from .validation import resolve_weight_grad_dtype
 
     if not isinstance(sym_buffer, BalancedBF16Buffer):
         raise TypeError("balanced_bf16_mega_moe requires a BalancedBF16Buffer")
     owner, b = sym_buffer, sym_buffer._buffer
     k3_situ = getattr(owner, "_k3_situ", False)
     with getattr(owner, "_slot_lock", nullcontext()), b._lock:
-        error, bs, gradients, limit = None, None, False, 0.0
+        error, bs, gradients, limit, dw_dtype = None, None, False, 0.0, torch.float32
         shared_weights, shared_width, extra = (), 0, ()
         separate = shared_x is not None or shared_out is not None
         fused = owner.fuse_shared_and_redispatch
@@ -940,6 +945,7 @@ def balanced_bf16_mega_moe(
                 peer_home_weights = owner._resolve_peer_home_weights(l1_weights, l2_weights)
             if separate and torch.is_grad_enabled() and extra[0].requires_grad:
                 gradients = True
+            dw_dtype = resolve_weight_grad_dtype(weight_grad_dtype, weight_grad_out)
             if weight_grad_out is not None:
                 valid_len = (2, 4) if fused else (2,)
                 if not isinstance(weight_grad_out, (tuple, list)) or len(weight_grad_out) not in valid_len:
@@ -961,11 +967,11 @@ def balanced_bf16_mega_moe(
                     if (
                         not isinstance(grad_buf, torch.Tensor)
                         or tuple(grad_buf.shape) != shape
-                        or grad_buf.dtype != torch.bfloat16
+                        or grad_buf.dtype != dw_dtype
                         or grad_buf.device != b._device
                         or not grad_buf.is_contiguous()
                     ):
-                        raise ValueError(f"{name} must be contiguous BF16 {shape} on the buffer device")
+                        raise ValueError(f"{name} must be contiguous {dw_dtype} {shape} on the buffer device")
                 if owner.gradient_return != "tile" and owner.replica_slots:
                     raise ValueError("weight_grad_out requires tile return when replicas are enabled")
                 _check_destinations(
@@ -1002,6 +1008,7 @@ def balanced_bf16_mega_moe(
                 shared_megatron,
                 backward_weights_provider is not None,
                 weight_version,
+                str(dw_dtype),
             )
         )
         rank_mode = owner.planner in RANK_PLANNERS
@@ -1083,6 +1090,7 @@ def balanced_bf16_mega_moe(
                 weight_version=weight_version,
                 shared_width=shared_width,
                 recompute_shared=recompute_shared,
+                fp32_weight_grad=(dw_dtype == torch.float32),
             )
         else:
             if rank_mode:
@@ -1109,6 +1117,7 @@ def balanced_bf16_mega_moe(
                     weight_version=weight_version,
                     shared_width=shared_width,
                     recompute_shared=recompute_shared,
+                    fp32_weight_grad=(dw_dtype == torch.float32),
                 )
             except Exception as failure:
                 error = str(failure)
@@ -1151,6 +1160,7 @@ def fast_bf16_mega_moe(
     shared_l2_weights=None,
     activation_clamp=None,
     out=None,
+    weight_grad_dtype=None,
     weight_grad_out=None,
     plan=None,
     peer_home_weights=None,
@@ -1187,6 +1197,7 @@ def fast_bf16_mega_moe(
             shared_l1_weights=shared_l1_weights,
             shared_l2_weights=shared_l2_weights,
             peer_home_weights=peer_home_weights,
+            weight_grad_dtype=weight_grad_dtype,
             weight_grad_out=weight_grad_out,
             shared_x=shared_x,
             shared_out=shared_out,

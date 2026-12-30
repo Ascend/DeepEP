@@ -69,15 +69,16 @@ __simd_vf__ inline void ReducePackedForward(__ubuf__ bfloat16_t* result, __ubuf_
     }
 }
 
-// Each FP32 vector still visits routes 0..7 in order. Interleave adjacent
-// columns, never partial route sums. Seed both directly from route 0 so
+// Each FP32 vector visits routes 0..routes-1 in order. Interleave adjacent
+// 64-col vectors, never partial route sums. Seed both directly from route 0 so
 // even an all-negative-zero column keeps its sign.
-__simd_vf__ inline void ReducePackedForwardPair(__ubuf__ bfloat16_t* result, __ubuf__ bfloat16_t* input)
+template <bool AddShared, uint32_t FixedRoutes>
+__simd_vf__ inline void ReducePackedForwardPair(__ubuf__ bfloat16_t* result, __ubuf__ bfloat16_t* input,
+                                                uint32_t routeCount, uint32_t width)
 {
     using MegaMoeSharedBF16::toBF;
     using MegaMoeSharedBF16::toFloat;
-    constexpr uint32_t width = kPackedForwardCols;
-    static_assert(width % 128U == 0U);
+    const uint32_t routes = FixedRoutes ? FixedRoutes : routeCount;
     for (uint32_t col = 0; col < width; col += 128U) {
         auto mask = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
         Reg::RegTensor<bfloat16_t> raw0, raw1;
@@ -86,7 +87,7 @@ __simd_vf__ inline void ReducePackedForwardPair(__ubuf__ bfloat16_t* result, __u
         Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw1, input + col + 64U);
         Reg::Cast<float, bfloat16_t, toFloat>(sum0, raw0, mask);
         Reg::Cast<float, bfloat16_t, toFloat>(sum1, raw1, mask);
-        for (uint32_t route = 1; route < kPackedForwardRoutes; ++route) {
+        for (uint32_t route = 1; route < routes; ++route) {
             const uint32_t offset = route * width + col;
             Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw0, input + offset);
             Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw1, input + offset + 64U);
@@ -98,29 +99,38 @@ __simd_vf__ inline void ReducePackedForwardPair(__ubuf__ bfloat16_t* result, __u
         // Round routed output before adding the shared row.
         Reg::Cast<bfloat16_t, float, toBF>(raw0, sum0, mask);
         Reg::Cast<bfloat16_t, float, toBF>(raw1, sum1, mask);
-        Reg::Cast<float, bfloat16_t, toFloat>(sum0, raw0, mask);
-        Reg::Cast<float, bfloat16_t, toFloat>(sum1, raw1, mask);
-        const uint32_t shared = kPackedForwardRoutes * width + col;
-        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw0, input + shared);
-        Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw1, input + shared + 64U);
-        Reg::Cast<float, bfloat16_t, toFloat>(value0, raw0, mask);
-        Reg::Cast<float, bfloat16_t, toFloat>(value1, raw1, mask);
-        Reg::Add(sum0, sum0, value0, mask);
-        Reg::Add(sum1, sum1, value1, mask);
-        Reg::Cast<bfloat16_t, float, toBF>(raw0, sum0, mask);
-        Reg::Cast<bfloat16_t, float, toBF>(raw1, sum1, mask);
+        if constexpr (AddShared) {
+            Reg::Cast<float, bfloat16_t, toFloat>(sum0, raw0, mask);
+            Reg::Cast<float, bfloat16_t, toFloat>(sum1, raw1, mask);
+            const uint32_t shared = routes * width + col;
+            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw0, input + shared);
+            Reg::DataCopy<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(raw1, input + shared + 64U);
+            Reg::Cast<float, bfloat16_t, toFloat>(value0, raw0, mask);
+            Reg::Cast<float, bfloat16_t, toFloat>(value1, raw1, mask);
+            Reg::Add(sum0, sum0, value0, mask);
+            Reg::Add(sum1, sum1, value1, mask);
+            Reg::Cast<bfloat16_t, float, toBF>(raw0, sum0, mask);
+            Reg::Cast<bfloat16_t, float, toBF>(raw1, sum1, mask);
+        }
         Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(result + col, raw0, mask);
         Reg::DataCopy<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(result + col + 64U, raw1, mask);
     }
 }
 
-// Keep the existing eight-way VF loop statically bounded on the hot path.
+// Keep common route counts statically bounded on the hot path and use paired
+// 128-column ILP whenever the panel width is a multiple of 128.
 template <bool AddShared>
 __aicore__ inline void FoldPanel(LocalTensor<bfloat16_t> result, LocalTensor<bfloat16_t> input,
                                  uint32_t routes, uint32_t width)
 {
     auto* out = reinterpret_cast<__ubuf__ bfloat16_t*>(result.GetPhyAddr());
     auto* in = reinterpret_cast<__ubuf__ bfloat16_t*>(input.GetPhyAddr());
+    if (width % 128U == 0U) {
+        if (routes == 8U) ReducePackedForwardPair<AddShared, 8U>(out, in, routes, width);
+        else if (routes == 6U) ReducePackedForwardPair<AddShared, 6U>(out, in, routes, width);
+        else ReducePackedForwardPair<AddShared, 0U>(out, in, routes, width);
+        return;
+    }
     if (routes == kPackedForwardRoutes) ReducePackedForward<AddShared, kPackedForwardRoutes>(out, in, routes, width);
     else ReducePackedForward<AddShared, 0U>(out, in, routes, width);
 }
@@ -155,7 +165,6 @@ __aicore__ inline void UnpermuteW8A8Packed(const TokenUnpermuteConfig& context,
     if constexpr (g_coreType == AIC) return;
     if (!tokenCount) return;
     const auto p = PackedLayout(common);
-    const bool paired = bypass && p.routes == kPackedForwardRoutes && p.hidden == kPackedForwardCols && p.width == p.hidden;
     GlobalTensor<bfloat16_t> source, shared, output;
     source.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.peermemInfo.combineSendPtr));
     if (bypass) source.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
@@ -182,12 +191,7 @@ __aicore__ inline void UnpermuteW8A8Packed(const TokenUnpermuteConfig& context,
         LocalTensor<bfloat16_t> result{TPosition::VECOUT, 2U * p.inputBytes + slot * p.width * 2U, p.width};
         WaitFlag<HardEvent::MTE3_V>(event);
         WaitFlag<HardEvent::MTE2_V>(event);
-        if (paired) {
-            ReducePackedForwardPair(reinterpret_cast<__ubuf__ bfloat16_t*>(result.GetPhyAddr()),
-                                    reinterpret_cast<__ubuf__ bfloat16_t*>(input.GetPhyAddr()));
-        } else {
-            FoldPanel<true>(result, input, p.routes, width);
-        }
+        FoldPanel<true>(result, input, p.routes, width);
         SetFlag<HardEvent::V_MTE2>(event);
         SetFlag<HardEvent::V_MTE3>(event);
         WaitFlag<HardEvent::V_MTE3>(event);

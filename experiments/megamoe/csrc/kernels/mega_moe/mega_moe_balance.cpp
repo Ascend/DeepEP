@@ -16,32 +16,82 @@
 namespace MegaMoeBalance {
 using namespace AscendC;
 
-__aicore__ inline void Load(LocalTensor<bfloat16_t> scratch, GM_ADDR source, uint32_t count)
+template <typename T>
+__aicore__ inline void LoadElem(LocalTensor<T> scratch, GM_ADDR source, uint32_t count)
 {
-    GlobalTensor<bfloat16_t> input;
-    input.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(source));
+    GlobalTensor<T> input;
+    input.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(source));
     input.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
     SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
     WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
-    DataCopyExtParams copy{1, count * uint32_t(sizeof(bfloat16_t)), 0, 0, 0};
-    DataCopyPadExtParams<bfloat16_t> pad{false, 0, 0, 0};
+    DataCopyExtParams copy{1, count * uint32_t(sizeof(T)), 0, 0, 0};
+    DataCopyPadExtParams<T> pad{false, 0, 0, 0};
     DataCopyPad(scratch, input, copy, pad);
     SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 }
 
-__aicore__ inline void Store(LocalTensor<bfloat16_t> scratch, GM_ADDR destination, uint32_t count)
+template <typename T>
+__aicore__ inline void StoreElem(LocalTensor<T> scratch, GM_ADDR destination, uint32_t count)
 {
-    GlobalTensor<bfloat16_t> output;
-    output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(destination));
+    GlobalTensor<T> output;
+    output.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(destination));
     output.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
     SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
     WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-    DataCopyExtParams copy{1, count * uint32_t(sizeof(bfloat16_t)), 0, 0, 0};
+    DataCopyExtParams copy{1, count * uint32_t(sizeof(T)), 0, 0, 0};
     DataCopyPad(output, scratch, copy);
     // Complete the read of this UB before the next load reuses it.
     SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
     WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+}
+
+__aicore__ inline void Load(LocalTensor<bfloat16_t> scratch, GM_ADDR source, uint32_t count)
+{
+    LoadElem<bfloat16_t>(scratch, source, count);
+}
+
+__aicore__ inline void Store(LocalTensor<bfloat16_t> scratch, GM_ADDR destination, uint32_t count)
+{
+    StoreElem<bfloat16_t>(scratch, destination, count);
+}
+
+__aicore__ inline void ReduceFp32(LocalTensor<float> temporary, LocalTensor<float> accumulator, GM_ADDR source,
+                                  GM_ADDR destination, GM_ADDR const* regions, GM_ADDR mapping, uint64_t gradientOffset,
+                                  uint64_t planeElements, const KernelConfig& cfg, uint32_t lane, uint32_t workers)
+{
+    auto* physical = reinterpret_cast<__gm__ int32_t*>(mapping);
+    const uint32_t physicalExperts = cfg.home + cfg.replicas;
+    PeerSlots contributors;
+    contributors.Init(regions[cfg.rank],
+                      WindowLayout(cfg.world, cfg.hidden, cfg.ffn, cfg.home, cfg.replicas, false, sizeof(float)), lane);
+    for (uint32_t expert = 0; expert < cfg.home; ++expert) {
+        const int32_t logical = cfg.rank * cfg.home + expert;
+        uint32_t countContributors = 0;
+        for (uint32_t peer = 0; peer < cfg.world; ++peer) {
+            for (uint32_t slot = 0; slot < cfg.replicas; ++slot) {
+                if (ReadGmByPassDCache(physical + peer * physicalExperts + cfg.home + slot) == logical) {
+                    contributors.Set(countContributors++, peer * cfg.replicas + slot);
+                }
+            }
+        }
+        for (uint64_t begin = uint64_t(lane) * kCopyElements; begin < planeElements;
+             begin += uint64_t(workers) * kCopyElements) {
+            const uint32_t count = planeElements - begin < kCopyElements ? planeElements - begin : kCopyElements;
+            const uint64_t localElement = uint64_t(expert) * planeElements + begin;
+            LoadElem<float>(accumulator, source + localElement * sizeof(float), count);
+            for (uint32_t i = 0; i < countContributors; ++i) {
+                const uint32_t index = contributors.Get(i);
+                const uint32_t peer = index / cfg.replicas, slot = index % cfg.replicas;
+                LoadElem<float>(temporary,
+                                regions[peer] + gradientOffset + (uint64_t(slot) * planeElements + begin) * sizeof(float),
+                                count);
+                Add(accumulator, accumulator, temporary, count);
+                PipeBarrier<PIPE_V>();
+            }
+            StoreElem<float>(accumulator, destination + localElement * sizeof(float), count);
+        }
+    }
 }
 
 constexpr uint32_t kPingCopyElements = 32768U;  // 64 KiB per ping-pong slot (2 x 64 KiB = 128 KiB UB)
@@ -87,7 +137,8 @@ __aicore__ inline void Reduce(LocalTensor<bfloat16_t> scratch, LocalTensor<float
     // Each peer can contribute at most one entry per replica slot.
     // Scan once per logical expert, then reuse the ordered list for every tile.
     PeerSlots contributors;
-    contributors.Init(regions[cfg.rank], WindowLayout(cfg.world, cfg.hidden, cfg.ffn, cfg.home, cfg.replicas), lane);
+    contributors.Init(regions[cfg.rank],
+                      WindowLayout(cfg.world, cfg.hidden, cfg.ffn, cfg.home, cfg.replicas, false, sizeof(float)), lane);
     for (uint32_t expert = 0; expert < cfg.home; ++expert) {
         const int32_t logical = cfg.rank * cfg.home + expert;
         uint32_t countContributors = 0;
@@ -131,7 +182,7 @@ using namespace AscendC;
 
 __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
     GM_ADDR context, GM_ADDR first, GM_ADDR second, GM_ADDR mapping, GM_ADDR output1, GM_ADDR output2,
-    MegaMoeBalance::KernelConfig cfg, bool reduce)
+    MegaMoeBalance::KernelConfig cfg, bool reduce, bool fp32Grad)
 {
 #if defined(__NPU_DEVICE__)
     InitSocState();
@@ -143,7 +194,7 @@ __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
             regions[peer] = reinterpret_cast<GM_ADDR>(ctx->epHcclBuffer[peer]) + cfg.baseOffset;
         }
         const uint32_t lane = GetBlockIdx(), workers = GetBlockNum() * 2;
-        const WindowLayout layout(cfg.world, cfg.hidden, cfg.ffn, cfg.home, cfg.replicas);
+        const WindowLayout layout(cfg.world, cfg.hidden, cfg.ffn, cfg.home, cfg.replicas, false, sizeof(float));
         const auto barrier = [&]() __aicore__ {
             CrossRankBarrier(regions, layout.counterOffset, cfg.rank, cfg.world, lane, workers);
         };
@@ -158,12 +209,13 @@ __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
         pipe.InitBuffer(a, kCopyElements * 4);
         auto scratch = b.Get<bfloat16_t>();
         if (reduce) {
-            Copy(scratch, first + uint64_t(cfg.home) * layout.weight1Elements * 2,
-                 regions[cfg.rank] + layout.grad1Offset, uint64_t(cfg.replicas) * layout.weight1Elements, lane,
-                 workers);
-            Copy(scratch, second + uint64_t(cfg.home) * layout.weight2Elements * 2,
-                 regions[cfg.rank] + layout.grad2Offset, uint64_t(cfg.replicas) * layout.weight2Elements, lane,
-                 workers);
+            const uint64_t elemScale = fp32Grad ? 2ULL : 1ULL;
+            Copy(scratch, first + uint64_t(cfg.home) * layout.weight1Elements * (2ULL * elemScale),
+                 regions[cfg.rank] + layout.grad1Offset, uint64_t(cfg.replicas) * layout.weight1Elements * elemScale,
+                 lane, workers);
+            Copy(scratch, second + uint64_t(cfg.home) * layout.weight2Elements * (2ULL * elemScale),
+                 regions[cfg.rank] + layout.grad2Offset, uint64_t(cfg.replicas) * layout.weight2Elements * elemScale,
+                 lane, workers);
         } else if (mapping) {
             // Every lane sees the same map. Publish each selected owner plane once even
             // when several destinations pull it. Other ranks take both fences as usual.
@@ -192,10 +244,17 @@ __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
         // Publication is collective, so owner pulls never observe partial DMA.
         barrier();
         if (reduce) {
-            Reduce(scratch, t.Get<float>(), a.Get<float>(), first, output1, regions, mapping, layout.grad1Offset,
-                   layout.weight1Elements, cfg, lane, workers);
-            Reduce(scratch, t.Get<float>(), a.Get<float>(), second, output2, regions, mapping, layout.grad2Offset,
-                   layout.weight2Elements, cfg, lane, workers);
+            if (fp32Grad) {
+                ReduceFp32(t.Get<float>(), a.Get<float>(), first, output1, regions, mapping, layout.grad1Offset,
+                           layout.weight1Elements, cfg, lane, workers);
+                ReduceFp32(t.Get<float>(), a.Get<float>(), second, output2, regions, mapping, layout.grad2Offset,
+                           layout.weight2Elements, cfg, lane, workers);
+            } else {
+                Reduce(scratch, t.Get<float>(), a.Get<float>(), first, output1, regions, mapping, layout.grad1Offset,
+                       layout.weight1Elements, cfg, lane, workers);
+                Reduce(scratch, t.Get<float>(), a.Get<float>(), second, output2, regions, mapping, layout.grad2Offset,
+                       layout.weight2Elements, cfg, lane, workers);
+            }
             // No rank can reuse its replica scratch until every owner is done reading it.
             barrier();
         } else if (mapping && output1 && output2) {
@@ -228,10 +287,10 @@ __mix__(1, 2) __global__ __aicore__ void mega_moe_balance(
 
 extern "C" __attribute__((visibility("default"))) void mega_moe_balance_kernel_do(
     uint32_t block_dim, void* stream, uint8_t* context, uint8_t* first, uint8_t* second, uint8_t* mapping,
-    uint8_t* output1, uint8_t* output2, const MegaMoeBalance::KernelConfig* config, bool reduce)
+    uint8_t* output1, uint8_t* output2, const MegaMoeBalance::KernelConfig* config, bool reduce, bool fp32_grad)
 {
     mega_moe_balance<<<block_dim, nullptr, stream>>>(context, first, second, mapping, output1, output2, *config,
-                                                    reduce);
+                                                    reduce, fp32_grad);
 }
 
 __mix__(1, 2) __global__ __aicore__ void mega_moe_moonep_placement(

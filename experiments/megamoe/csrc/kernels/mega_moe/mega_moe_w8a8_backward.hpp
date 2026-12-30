@@ -345,13 +345,19 @@ private:
         return a.udmaStages & (MegaMoeTransport::BackwardRedispatch | MegaMoeTransport::BackwardDispatch |
                                MegaMoeTransport::BackwardCombine);
     }
+    __aicore__ inline bool HasRoutedFlexReplay() const
+    {
+        return a.balanceMap && a.flexbalFastPath && HasSavedGateUp(SaveMode()) &&
+               a.replaySourceX && !DispatchBf16();
+    }
     __aicore__ inline bool UsesReplicaSchedule() const
     {
         return !UsesBackwardUdma() ||
                (MegaMoeTransport::W8A8StageMask(a.udmaStages) == MegaMoeTransport::kW8A8Default &&
                 a.balanceMap && a.homeWeights[0] &&
-                a.shared.mxDy.data &&
-                (a.shared.quantizeBackwardTokens || HasExternalSharedBackwardOperands(a.shared)) &&
+                (a.shared.f == 0U ||
+                 (a.shared.mxDy.data &&
+                  (a.shared.quantizeBackwardTokens || HasExternalSharedBackwardOperands(a.shared)))) &&
                 a.replaySourceX && !DispatchBf16() &&
                 HasSavedGateUp(SaveMode()) && a.tokens % 64U == 0 &&
                 a.hidden % 256U == 0 && a.ffn % 256U == 0);
@@ -368,7 +374,8 @@ private:
     __aicore__ inline bool OwnsDxCombine() const
     {
         // The replay/gradient producer can send completed rows between its tiles.
-        bool useAiv1 = UsesWholeDxRows() && a.shared.f && HasSavedGateUp(SaveMode()) && a.replaySourceX;
+        bool useAiv1 = UsesWholeDxRows() && (a.shared.f || HasRoutedFlexReplay()) &&
+                       HasSavedGateUp(SaveMode()) && a.replaySourceX;
 #ifdef DEEPEP_MEGAMOE_UDMA
         useAiv1 = useAiv1 || (a.udmaStages & MegaMoeTransport::BackwardCombine);
 #endif
@@ -601,7 +608,8 @@ private:
                                             bool paired128, bool publishFeature);
     __aicore__ inline bool UsesFlexVectorPath() const
     {
-        return a.balanceMap && a.flexbalFastPath && HasSavedGateUp(SaveMode()) && a.shared.f &&
+        return a.balanceMap && a.flexbalFastPath && HasSavedGateUp(SaveMode()) &&
+               (a.shared.f || !DispatchBf16()) &&
                a.replaySourceX && UsesBackwardUdma() && UsesReplicaSchedule();
     }
     __aicore__ inline bool FlexPipeline(uint32_t bit) const
@@ -617,6 +625,9 @@ private:
     __aicore__ inline bool UsesUdmaDxHalves() const
     {
 #ifdef DEEPEP_MEGAMOE_UDMA
+        // When FlexDx full-row replay is enabled, keep whole rows so H=7168 retains
+        // DxTeamBurst, DxPutWindows, InitHomeOrder, HotDyMarks, and batched local copy.
+        if (FlexPipeline(MegaMoeTransport::kFlexDx)) return false;
         return MegaMoeTransport::W8A8StageMask(a.udmaStages) == MegaMoeTransport::kW8A8Default && a.flexbalFastPath &&
                !MegaMoeTransport::SparseQpLanes(a.udmaStages) && UsesSplitDxRows(a.hidden) && UsesReplicaSchedule();
 #else
@@ -641,7 +652,8 @@ private:
     __aicore__ inline bool UsesFlexTrainingProfile() const
     {
         if constexpr (MegaMoeFlexTrain::kOnly) return true;
-        return UsesFlexVectorPath() && !DispatchBf16() && a.shared.mxDy.data && !a.shared.recompute;
+        return UsesFlexVectorPath() && !DispatchBf16() &&
+               (a.shared.f == 0U || (a.shared.mxDy.data && !a.shared.recompute));
     }
     __aicore__ inline bool UsesAlignedFullDxReplay() const
     {

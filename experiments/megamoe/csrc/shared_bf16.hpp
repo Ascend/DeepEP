@@ -43,8 +43,12 @@ struct SharedBF16Launch {
             args.dh = temp({m, f});
             args.dz = temp({m, 2 * f});
             args.dx = separate ? input(size + 1, {m, h}, "shared dX") : temp({m, h});
-            args.dw1 = input(4, w1Shape, "shared dW1");
-            args.dw2 = input(5, w2Shape, "shared dW2");
+            const auto dwDtype = tensors.at(4).scalar_type();
+            TORCH_CHECK(dwDtype == torch::kFloat32 || dwDtype == torch::kBFloat16,
+                        "shared dW must be float32 or bfloat16");
+            args.fp32WeightGrad = dwDtype == torch::kFloat32 ? 1U : 0U;
+            args.dw1 = input(4, w1Shape, "shared dW1", dwDtype);
+            args.dw2 = input(5, w2Shape, "shared dW2", dwDtype);
         } else {
             args.output = separate ? input(size, {m, h}, "shared Y") : temp({m, h});
             TORCH_CHECK(blocks > 0, "Missing BF16 shared forward block count");

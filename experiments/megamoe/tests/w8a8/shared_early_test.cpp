@@ -283,8 +283,13 @@ static void trial(uint32_t tokens, uint32_t worker, uint32_t workers, int32_t mi
     else
         MegaMoeImpl::UnpermuteFinalPacked(config, common, params, worker, enable);
     assert(reads == rows * H && sharedReads == reads && stores == reads && output == reference && !writePending);
-    const bool paired = K == 8 && H == 3584 && width == H;
-    assert(Reg::pairedLoads == (paired ? suffix * 28U * 9U : 0U));
+    uint32_t pairedPairsPerRow = 0;
+    for (uint32_t col = 0; col < H; col += width) {
+        const uint32_t w = std::min(width, H - col);
+        if (w % 128U == 0U) pairedPairsPerRow += w / 128U;
+    }
+    const uint32_t earlyPairsPerRow = H % 128U == 0U ? H / 128U : 0U;
+    assert(Reg::pairedLoads == (rows - suffix) * earlyPairsPerRow * K + suffix * pairedPairsPerRow * (K + 1U));
     assert(explicitRange || barriers == expectedBarriers);
     assert(highWater <= Capacity);
     for (auto& event : credits) for (bool bit : event) assert(!bit);
@@ -317,6 +322,7 @@ static void shape(uint32_t hidden, uint32_t topK)
 int main()
 {
     shape(7168, 6);
+    shape(6144, 8);
     shape(3584, 6);
     shape(7168, 8);
     shape(7424, 8);  // uneven last segment

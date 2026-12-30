@@ -198,7 +198,7 @@ MOONEP_V4_INLINE void InitV4Ctx(V4EvalCtx& c, int32_t ep, int32_t home, int32_t 
     const int32_t shUpTiles = int32_t(c.mSh) * int32_t(2.0f * c.nF);
     const int32_t shUpMin = shUpTiles / int32_t(c.aic);
     const int32_t shDnTiles = int32_t(c.mSh) * int32_t(c.nH);
-    const float nonB7Pen = (cfg.hidden != 7168 || cfg.ffn != 2560) ? 0.30f : 0.0f;
+    const float nonB7Pen = (cfg.hidden >= 5120 && cfg.ffn >= 2048) ? 0.0f : 0.30f;
     float dtSh;
     if (cfg.isBf16) {
         dtSh = 1.10f; c.dtG1 = 2.05f; c.dtG2 = 1.65f;
@@ -233,7 +233,7 @@ MOONEP_V4_INLINE void InitV4Ctx(V4EvalCtx& c, int32_t ep, int32_t home, int32_t 
     c.fwdWireBase = 180.0f + tDispW0 * 0.4f;
     c.fwdTokBytes = float(cfg.hidden) * (bDisp + 2.0f);
 
-    const float nonB7Bwd = (cfg.hidden != 7168 || cfg.ffn != 2560) ? 0.35f : 0.0f;
+    const float nonB7Bwd = (cfg.hidden >= 5120 && cfg.ffn >= 2048) ? 0.0f : 0.35f;
     if (cfg.isBf16) {
         c.dtDhp = 1.95f; c.dtDx = 1.85f; c.dtDw = 1.65f;
     } else {

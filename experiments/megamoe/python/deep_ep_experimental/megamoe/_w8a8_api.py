@@ -52,7 +52,7 @@ def _flexbal_direct_home(owner):
     # Routed recompute retains a private physical W1 and scales across
     # microbatches. Only saved Gate/Up can reuse the compact replica arena.
     return (
-        owner.fuse_shared_and_redispatch
+        (owner.fuse_shared_and_redispatch or (owner.num_shared_experts == 0 and not owner.save_dispatched_x))
         and owner.gmm1_save_type in ("bf16", "mxfp8")
         and not owner.flexbal_owner_push
         and not owner.dispatch_bf16
@@ -82,21 +82,21 @@ class W8A8Buffer(SymmBuffer):
         gmm1_save_type: str | None = None,
         max_recv_tokens: int | None = None,
         debug_collectives: bool = False,
-        save_dispatched_x: bool = True,
+        save_dispatched_x: bool = False,
         save_shared_gate_up: bool = True,
         shared_gmm1_save_type: str | None = None,
         dispatch_bf16: bool = False,
         shared_precision: str = "mxfp8",
-        shared_weight_quant: Literal["1d", "2d"] = "1d",
+        shared_weight_quant: Literal["1d", "2d"] | None = None,
         flexbal: bool = False,
-        flexbal_proportional: bool = False,
+        flexbal_proportional: bool | None = None,
         flexbal_fixed_owner: bool = False,
         flexbal_cost_ns: tuple[int, ...] | None = None,
         flexbal_owner_push: bool = False,
         flexbal_planner: Literal["device", "device_v4", "v4", "greedy", "owner_cost"] = "device",
         flexbal_locality_quota: bool = False,
         symmetric_weight_layers: int | None = None,
-        fuse_shared_and_redispatch: bool = False,
+        fuse_shared_and_redispatch: bool | None = None,
         forward_dispatch: str | None = None,
         forward_combine: str | None = None,
         backward_redispatch: str | None = None,
@@ -137,17 +137,25 @@ class W8A8Buffer(SymmBuffer):
         placement_cost = None
         try:
             api.integer("world_size", size, 2, 1024 if bf16 else 128)
+            if type(flexbal) is not bool:
+                raise TypeError("flexbal and fuse_shared_and_redispatch must be bool")
             if not flexbal and (
-                flexbal_proportional is not False
+                (flexbal_proportional is not None and flexbal_proportional is not False)
                 or flexbal_fixed_owner is not False
                 or flexbal_cost_ns is not None
                 or flexbal_owner_push is not False
                 or flexbal_planner != "device"
                 or flexbal_locality_quota is not False
-                or fuse_shared_and_redispatch is not False
-                or shared_weight_quant != "1d"
+                or (fuse_shared_and_redispatch is not None and fuse_shared_and_redispatch is not False)
+                or (shared_weight_quant is not None and shared_weight_quant != "1d")
             ):
                 raise ValueError("Non-default FlexBal options require flexbal=True")
+            if flexbal_proportional is None:
+                flexbal_proportional = flexbal
+            if fuse_shared_and_redispatch is None:
+                fuse_shared_and_redispatch = bool(
+                    w8a8_training and flexbal and num_shared_experts >= 1 and not save_dispatched_x
+                )
             if shared_gmm1_save_type is None:
                 shared_gmm1_save_type = "bf16" if save_shared_gate_up else "none"
             elif shared_gmm1_save_type not in ("bf16", "mxfp8", "none"):
@@ -247,6 +255,8 @@ class W8A8Buffer(SymmBuffer):
                         "FlexBal fused shared and redispatch requires at least one W8A8 training shared expert"
                     )
                 save_dispatched_x = False
+            if shared_weight_quant is None:
+                shared_weight_quant = "2d" if (fuse_shared_and_redispatch and shared_precision == "mxfp8") else "1d"
             if shared_weight_quant not in ("1d", "2d") or (
                 shared_weight_quant == "2d" and not (fuse_shared_and_redispatch and shared_precision == "mxfp8")
             ):
@@ -282,7 +292,7 @@ class W8A8Buffer(SymmBuffer):
             elif w8a8_training:
                 if max_recv_tokens is not None:
                     api.integer("max_recv_tokens", max_recv_tokens, 1, (1 << 31) - 1)
-            elif not save_dispatched_x or need_grad or max_recv_tokens is not None or gmm1_save_type != "bf16":
+            elif save_dispatched_x or need_grad or max_recv_tokens is not None or gmm1_save_type != "bf16":
                 raise ValueError("Training and receive-capacity settings require BF16 or W8A8 training")
             if ranks_per_node and size % ranks_per_node:
                 raise ValueError("ranks_per_node must divide EP (contiguous node-major ranks)")
@@ -411,6 +421,7 @@ class W8A8Buffer(SymmBuffer):
         self.need_grad, self.gmm1_save_type = need_grad, gmm1_save_type
         self.route_weight_before_gmm2 = route_weight_before_gmm2
         self.flexbal = flexbal
+        self.save_dispatched_x = save_dispatched_x
         if flexbal:
             self._init_flexbal(
                 shared_weight_quant,
@@ -426,7 +437,6 @@ class W8A8Buffer(SymmBuffer):
                 balance_offset - forward_bytes,
             )
         self._udma_stages = udma_stages
-        self.save_dispatched_x = save_dispatched_x
         self.dispatch_rebuilder = None
         self._w8a8_training = w8a8_training
         self._w8a8_forward_bytes = forward_bytes if w8a8_training else 0
@@ -507,10 +517,8 @@ class W8A8Buffer(SymmBuffer):
         self._p1_udma_replica_pipeline = (
             udma_stages == 31
             and _flexbal_direct_home(self)
-            and self.num_shared_experts > 0
-            and self.shared_precision == "mxfp8"
-            and self.save_shared_gate_up
             and not save_dispatched_x
+            and (self.num_shared_experts == 0 or (self.shared_precision == "mxfp8" and self.save_shared_gate_up))
         )
         self._mx_shared_weight_planes = {}
         self._weight_stream = torch.npu.Stream(device=self._device)
