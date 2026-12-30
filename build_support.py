@@ -111,6 +111,8 @@ class CheckedInstallLib(install_lib):
         # that build_py does not know about. Check even with bdist_wheel --skip-build.
         component_enabled = enabled("DEEPEP_BUILD_EP_GMM_FUSED")
         dispatch_jit = dispatch_jit_enabled()
+        megamoe = enabled("DEEPEP_BUILD_MEGAMOE")
+        mode = megamoe_build_mode(os.environ, megamoe)
         for directory in (self.build_dir, self.install_dir):
             root = Path(directory)
             package = root / "ascend_deepep"
@@ -120,6 +122,14 @@ class CheckedInstallLib(install_lib):
                     raise RuntimeError(
                         f"Obsolete {name} package at {former_package}; use a clean build/install directory"
                     )
+            # Explicit --build-lib paths may override VariantBuild's isolation.
+            identity = package / "_build_info.json"
+            if identity.is_file():
+                staged = json.loads(identity.read_text(encoding="utf-8")).get("megamoe", {})
+                if staged.get("enabled", False) != megamoe or staged.get("build_mode", "full") != mode:
+                    raise RuntimeError(f"Stale MegaMoE wheel staging at {root}. Use a separate --build-lib per mode.")
+            elif any((root / "deep_ep_experimental/megamoe").glob("*.so")):
+                raise RuntimeError(f"MegaMoE wheel staging at {root} lacks _build_info.json")
             metadata = package / "_build_info.json"
             if metadata.is_file():
                 info = json.loads(metadata.read_text(encoding="utf-8"))
@@ -222,6 +232,7 @@ def source_fingerprint(*, deepjit):
             and not path.is_relative_to(ROOT / "ascend_deepep/_kernel_src")
         )
     digest = hashlib.sha256()
+    files.extend((ROOT / "third-party/patches").glob("*.patch"))
     for path in sorted(files):
         digest.update(path.relative_to(ROOT).as_posix().encode() + b"\0")
         digest.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
@@ -229,7 +240,9 @@ def source_fingerprint(*, deepjit):
 
 
 def checked_run(argv, **kwargs):
-    subprocess.run([str(arg) for arg in argv], check=True, timeout=1800, **kwargs)
+    # A single FlexBal backward entry can take over 30 min on a cold cache.
+    device_build = "--build" in argv and os.environ.get("DEEPEP_BUILD_MEGAMOE") == "ON"
+    subprocess.run([str(arg) for arg in argv], check=True, timeout=7200 if device_build else 1800, **kwargs)
 
 
 def shmem_metadata_mode(root):
@@ -253,7 +266,27 @@ def shmem_sdk_inputs(root):
     return sorted(files)
 
 
-def validate_shmem_headers(root, expected):
+def shmem_release_identity(expected):
+    patch = expected.get("release_patch")
+    return {"kind": "deepep-release", "sha256": patch["sha256"]} if patch else None
+
+
+def uses_shmem_release_patch(expected, source_patches, *, required=False):
+    if not isinstance(source_patches, list) or any(not isinstance(patch, dict) for patch in source_patches):
+        raise RuntimeError("Invalid SHMEM source patch metadata")
+    recorded = [patch for patch in source_patches if patch.get("kind") == "deepep-release"]
+    identity = shmem_release_identity(expected)
+    if recorded and (identity is None or recorded != [identity]):
+        raise RuntimeError("SHMEM SDK release patch differs from dependencies.lock.json")
+    if required and identity is not None and not recorded:
+        raise RuntimeError(
+            "SHMEM SDK lacks the locked dual-QP patch. Rebuild it with scripts/build_shmem.py --rebuild "
+            "or supply a matching SHMEM_ROOT"
+        )
+    return bool(recorded)
+
+
+def validate_shmem_headers(root, expected, *, patched=False):
     mode = shmem_metadata_mode(root)
     headers = dict(expected["header_sha256_lf"])
     if mode == "dynamic":
@@ -261,6 +294,8 @@ def validate_shmem_headers(root, expected):
         if not overrides:
             raise RuntimeError("Pinned SHMEM SDK does not support dynamic metadata")
         headers.update(overrides)
+    if patched:
+        headers.update(expected["release_patch"].get("header_sha256_lf", {}))
     for relative, digest in headers.items():
         data = (Path(root) / "include" / relative).read_bytes().replace(b"\r\n", b"\n")
         if hashlib.sha256(data).hexdigest() != digest:
@@ -268,7 +303,7 @@ def validate_shmem_headers(root, expected):
     return mode
 
 
-def validate_shmem_sdk(root, expected):
+def validate_shmem_sdk(root, expected, *, require_release_patch=False):
     manifest = Path(root) / "deepep-sdk.json"
     if not manifest.is_file():
         raise RuntimeError("SHMEM SDK needs deepep-sdk.json; see scripts/record_shmem_sdk.py")
@@ -277,7 +312,11 @@ def validate_shmem_sdk(root, expected):
         raise ValueError("Invalid SHMEM SDK manifest")
     if sdk.get("revision") != expected["revision"]:
         raise RuntimeError("SHMEM SDK source revision differs from dependencies.lock.json")
-    mode = validate_shmem_headers(root, expected)
+    build = sdk.get("build", {})
+    if not isinstance(build, dict):
+        raise RuntimeError("Invalid SHMEM SDK build identity")
+    patched = uses_shmem_release_patch(expected, build.get("source_patches", []), required=require_release_patch)
+    mode = validate_shmem_headers(root, expected, patched=patched)
     if sdk.get("metadata_mode", "fixed") != mode:
         raise RuntimeError("SHMEM metadata mode differs from SDK identity")
     if mode == "dynamic":
@@ -299,6 +338,9 @@ def validate_shmem_sdk(root, expected):
 def build_cache_key(configuration):
     """Keep object files across source edits; isolate incompatible toolchains."""
     identity = {key: value for key, value in configuration.items() if key not in {"source_sha256", "source_version"}}
+    # The original full build has no mode field. Keep its existing CMake tree reusable.
+    if identity.get("megamoe", {}).get("build_mode") == "full":
+        identity["megamoe"] = {k: v for k, v in identity["megamoe"].items() if k != "build_mode"}
     identity["source_root"] = str(ROOT.resolve())
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
 
@@ -361,6 +403,16 @@ def deepjit_headers():
     }
 
 
+def megamoe_build_mode(env, enabled):
+    mode = env.get("DEEPEP_MEGAMOE_BUILD_MODE", "full")
+    choices = ("full", "w8a8_train", "bf16_train")
+    if mode not in choices:
+        raise RuntimeError("DEEPEP_MEGAMOE_BUILD_MODE must be one of " + ", ".join(choices))
+    if not enabled and mode != "full":
+        raise RuntimeError("DEEPEP_MEGAMOE_BUILD_MODE for training requires DEEPEP_BUILD_MEGAMOE=ON")
+    return mode
+
+
 def build_configuration(environment=None):
     env = os.environ if environment is None else environment
     if platform.system() != "Linux":
@@ -373,12 +425,13 @@ def build_configuration(environment=None):
     if megamoe not in {"ON", "OFF"} or timer not in {"ON", "OFF"}:
         raise RuntimeError("MegaMoE build options accept ON or OFF only")
     megamoe_enabled = megamoe == "ON"
+    build_mode = megamoe_build_mode(env, megamoe_enabled)
     if timer == "ON" and not megamoe_enabled:
         raise RuntimeError("MegaMoE timer requires DEEPEP_BUILD_MEGAMOE=ON")
 
-    forward_schedule = env.get("DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE", "0")
-    if forward_schedule not in ("0", "1"):
-        raise RuntimeError("DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE must be 0 or 1")
+    timer_detail = env.get("DEEPEP_MEGAMOE_TIMER_DETAIL", "OFF")
+    if timer_detail not in {"ON", "OFF"} or (timer_detail == "ON" and timer != "ON"):
+        raise RuntimeError("DEEPEP_MEGAMOE_TIMER_DETAIL requires MegaMoE TIMER=ON")
     ep_gmm_fused = enabled("DEEPEP_BUILD_EP_GMM_FUSED", env)
     lineinfo = ep_gmm_fused and enabled("DEEPEP_LINEINFO", env)
     result = {"arch": "Ascend950", "python": sys.version, "machine": platform.machine()}
@@ -402,10 +455,15 @@ def build_configuration(environment=None):
     library = sdk_root / "lib/libshmem.so"
     if not library.is_file():
         raise RuntimeError(f"SHMEM SDK is missing {library}")
-    sdk = validate_shmem_sdk(sdk_root, lock["shmem"])
+    sdk = validate_shmem_sdk(
+        sdk_root,
+        lock["shmem"],
+        require_release_patch=megamoe_enabled and enabled("DEEPEP_MEGAMOE_UDMA", env),
+    )
     result["shmem"] = {
         "metadata_mode": sdk.get("metadata_mode", "fixed"),
         "revision": sdk["revision"],
+        "source_patches": sdk.get("build", {}).get("source_patches", []),
         "sha256": {
             path.relative_to(sdk_root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
             for path in shmem_sdk_inputs(sdk_root)
@@ -426,7 +484,7 @@ def build_configuration(environment=None):
         "timestamp": versions.get("timestamp", "unknown"),
     }
     result["source_version"] = (ROOT / "VERSION").read_text().strip()
-    result["source_sha256"] = source_fingerprint(deepjit=dispatch_jit or megamoe_enabled)
+    result["source_sha256"] = source_fingerprint(deepjit=dispatch_jit)
     result["dispatch_jit_enabled"] = dispatch_jit
     framework, result["framework_paths"] = framework_configuration()
     result["direct"] = dict(framework, topk_idx_bits=64)
@@ -442,12 +500,12 @@ def build_configuration(environment=None):
     result["compiler_path"] = compiler
     result["megamoe"] = {
         "enabled": megamoe_enabled,
+        "build_mode": build_mode,
+        "timer_detail": timer_detail == "ON",
+        "udma": megamoe_enabled and enabled("DEEPEP_MEGAMOE_UDMA", env),
         "timer": timer == "ON",
-        "bf16_forward_schedule": forward_schedule,
     }
     if megamoe_enabled:
-        if not dispatch_jit:
-            result["megamoe"]["deepjit_headers"] = deepjit_headers()
         catlass = Path(env.get("CATLASS_ROOT", str(ROOT / "third-party/catlass")))
         if not (catlass / "include/catlass/gemm/tile/copy_l1_to_l0a.hpp").is_file():
             raise RuntimeError(
@@ -507,10 +565,14 @@ def build_configuration(environment=None):
 
 class VariantBuild(ConfiguredBuild):
     def finalize_options(self):
-        # Keep the core, MegaMoE and Timer builds in separate staging directories.
+        # Keep wheel staging separate too. Setuptools can otherwise reuse installed
+        # libraries from a previous variant when switching back to a cached build.
         megamoe = os.environ.get("DEEPEP_BUILD_MEGAMOE", "OFF") == "ON"
         timer = os.environ.get("DEEPEP_MEGAMOE_TIMER", "OFF") == "ON"
         variant = "megamoe-timer" if megamoe and timer else ("megamoe" if megamoe else "core")
+        mode = megamoe_build_mode(os.environ, megamoe)
+        if mode != "full":
+            variant += "-" + mode
         self.build_base = str(Path(self.build_base) / variant)
         super().finalize_options()
 
@@ -538,7 +600,7 @@ def bundle_kernel_sources(destination, configuration):
             shutil.copy2(shmem_source / relative, target)
         if hashlib.sha256(target.read_bytes()).hexdigest() != digest:
             raise RuntimeError(f"SHMEM SDK changed during packaging: {relative}")
-    if not megamoe:
+    if not megamoe or configuration["megamoe"].get("build_mode", "full") != "full":
         return
     catlass = Path(configuration["CATLASS_ROOT"])
     for sub in ("include", "examples/common"):
@@ -715,9 +777,11 @@ class CMakeBuild(build_ext):
             f"-DASCEND_HOME_PATH={configuration['ASCEND_HOME_PATH']}",
             f"-DSHMEM_ROOT={configuration['SHMEM_ROOT']}",
             f"-DDEEPEP_BUILD_MEGAMOE={'ON' if megamoe.get('enabled', False) else 'OFF'}",
+            f"-DDEEPEP_MEGAMOE_BUILD_MODE={megamoe.get('build_mode', 'full')}",
+            f"-DDEEPEP_MEGAMOE_TIMER_DETAIL={'ON' if megamoe.get('timer_detail') else 'OFF'}",
+            f"-DDEEPEP_MEGAMOE_UDMA={'ON' if megamoe.get('udma') else 'OFF'}",
             f"-DDEEPEP_MEGAMOE_TIMER={'ON' if megamoe.get('timer', False) else 'OFF'}",
             f"-DCATLASS_ROOT={configuration.get('CATLASS_ROOT', '')}",
-            f"-DDEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE={megamoe.get('bf16_forward_schedule', '0')}",
             f"-DDEEPEP_BUILD_EP_GMM_FUSED={'ON' if ep_gmm_fused else 'OFF'}",
             f"-DCMAKE_INSTALL_PREFIX={destination}",
         ]

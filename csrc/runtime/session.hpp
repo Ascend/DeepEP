@@ -8,6 +8,7 @@
 #include <vector>
 #include <array>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #ifdef DEEPEP_BUILD_EP_GMM_FUSED
 #include <memory>
@@ -15,7 +16,41 @@
 #endif
 
 namespace deepep {
+class SymmetricWeightArena {
+public:
+    SymmetricWeightArena(uint64_t bytes, int32_t physical_device);
+    ~SymmetricWeightArena();
+    SymmetricWeightArena(const SymmetricWeightArena&) = delete;
+    SymmetricWeightArena& operator=(const SymmetricWeightArena&) = delete;
+    uint64_t size() const { return size_; }
+    uintptr_t local_address(uint64_t offset, uint64_t bytes) const;
+    uintptr_t symmetric_address(uint64_t offset, uint64_t bytes) const;
+
+private:
+    friend class Session;
+    struct Segment {
+        void* source = nullptr;
+        aclrtDrvMemHandle handle = nullptr;
+        uint64_t bytes = 0;
+        bool mapped = false;
+        aclrtMemFabricHandle fabric{};
+    };
+    void release() noexcept;
+    void release_after_abort();
+    aclrtContext context_ = nullptr;
+    void* source_ = nullptr;
+    uintptr_t symmetric_ = 0;
+    uint64_t size_ = 0;
+    std::vector<Segment> segments_;
+};
+
 struct SessionOptions {
+    uint32_t megamoe_udma_qps = 0;
+    bool udma_port_weighted_qps = false;
+    uint32_t megamoe_udma_sparse_lanes = 0;
+    uint32_t megamoe_ranks_per_node = 0;
+    uint32_t megamoe_udma_token_qps = 0;
+    std::shared_ptr<SymmetricWeightArena> weight_arena;
     bool megamoe = false;
     bool megamoe_train = false;
     bool udma = false;
@@ -44,6 +79,8 @@ public:
     ~Session() = default;  // Never start collectives from Python GC/interpreter exit.
     void barrier();
     void close();
+    // Requires quiescent application streams and no peer access to the old heap.
+    void abort_local();
     // If initial peer checks fail, all ranks must call this together
     // before the first device barrier or operator launch.
     void abort_initialization();
@@ -153,6 +190,7 @@ private:
     void release_resources(bool synchronize);
     void allocate_huge_workspace(uint64_t bytes);
     void release_huge_workspace();
+    std::shared_ptr<SymmetricWeightArena> weight_arena_;
     uint32_t instance_id_ = 0;
     aclrtContext context_ = nullptr;
     void* workspace_ = nullptr;
@@ -165,6 +203,9 @@ private:
     uint64_t allocation_bytes_ = 0;
     bool closed_ = true;
     bool poisoned_ = false;
+    bool megamoe_training_ = false;
+    bool local_abort_started_ = false;
+    bool shmem_aborted_ = false;
     int rank_ = 0;
     int world_ = 0;
     bool udma_ = false;

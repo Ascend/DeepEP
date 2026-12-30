@@ -26,8 +26,8 @@
 
 #include <type_traits>
 
+#include "epilogue/activation/kimi_situ_bf16.hpp"
 #include "kernel_operator.h"
-#include "epilogue/activation/situglu_math.hpp"
 #include <adv_api/reduce/reduce.h>
 #include "kernel_tiling/kernel_tiling.h"
 #include "catlass/arch/arch.hpp"
@@ -57,9 +57,14 @@ public:
     {
         timer_ = timer;
     }
-    __aicore__ inline void SetReductionRows(uint64_t rows)
+    __aicore__ inline void SetReductionRows(uint64_t rows, bool hy4Replay = false)
     {
         reductionRows_ = rows;
+        // P1 is entered once. Avoid the occupancy search for every 128-row tile.
+        if (hy4Replay && !params_.kimiSiTU && outputF_ == 1536 && params_.savedGateUpMode == MegaMoeBF16Impl::kSaveNone) {
+            hy4Plan_ = MegaMoeBF16Impl::MakeTopkGradReductionPlan(rows, 1536U, 2U * AscendC::GetBlockNum());
+            hy4Rows_ = true;
+        }
     }
     __aicore__ inline uint32_t SavedMode() const
     {
@@ -81,14 +86,11 @@ public:
         GM_ADDR packedTopkWeightsGmAddr{nullptr};
         uint32_t baseM{0};
         uint32_t baseN{0};
-        // Activation family and its parameter pair; see
-        // mega_moe_bf16_tiling.hpp for the overload contract. SiTU-GLU never
-        // clips.
-        MegaMoeImpl::MegaMoeActMode actMode{MegaMoeImpl::MegaMoeActMode::SWIGLU};
-        float activationBeta1{kMegaMoeSwigluLimitDisabled};
-        float activationBeta2{0.0F};
+        // dsv4 swiglu_limit clamp; kMegaMoeSwigluLimitDisabled disables it.
+        float swigluLimit{kMegaMoeSwigluLimitDisabled};
         uint32_t savedGateUpMode{MegaMoeBF16Impl::kSaveNone};
         GM_ADDR wideDpGmAddr{nullptr};
+        bool kimiSiTU{false};
     };
 
     using Params = Arguments;
@@ -147,7 +149,10 @@ public:
         // Stage adjacent routes together; each row keeps its own reduction tree.
         constexpr uint32_t kResultBytes = MegaMoeBF16Impl::kWholeRowTopkResultBytes;
         const uint32_t bytesPerRow = rowBytes * 3U + static_cast<uint32_t>(f) * sizeof(float);
-        const uint32_t batchRows = MegaMoeBF16Impl::TopkGradBatchRows(f);
+        uint32_t batchRows = MegaMoeBF16Impl::TopkGradBatchRows(f);
+        static_assert(14U * 1536U * 10U + kResultBytes <= kWeightOffset,
+                      "HY4 row scratch overlaps the router coefficients");
+        if (hy4Rows_) batchRows = 14U;
         const uint32_t inputBytes = rowBytes * batchRows;
         AscendC::LocalTensor<bfloat16_t> d{AscendC::TPosition::VECIN, 0, f * batchRows};
         AscendC::LocalTensor<bfloat16_t> g{AscendC::TPosition::VECIN, inputBytes, f * batchRows};
@@ -158,7 +163,8 @@ public:
         AscendC::GlobalTensor<bfloat16_t> dhp;
         dhp.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(dHpBase));
         // Keep the tensor reduction plan tied to all AIV lanes; work ownership is independent.
-        const auto plan = MegaMoeBF16Impl::MakeTopkGradReductionPlan(reductionRows_, f, 2U * AscendC::GetBlockNum());
+        const auto plan = hy4Rows_ ? hy4Plan_ :
+            MegaMoeBF16Impl::MakeTopkGradReductionPlan(reductionRows_, f, 2U * AscendC::GetBlockNum());
         const uint32_t width = plan.width;
         const uint16_t parts = f / width;
         uint16_t mainParts = 1, folds = 0;
@@ -167,8 +173,16 @@ public:
             ++folds;
         }
         const uint16_t tailParts = parts - mainParts;
-        for (uint32_t row = readerIndex * batchRows; row < rows; row += readers * batchRows) {
-            const uint32_t take = rows - row < batchRows ? rows - row : batchRows;
+        uint32_t begin = readerIndex * batchRows, end = rows, step = readers * batchRows;
+        if (hy4Rows_) {
+            // Each owner receives floor or ceil rows/readers. Row-local FP32
+            // operations and the dP reduction plan keep the original order.
+            begin = rows * readerIndex / readers;
+            end = rows * (readerIndex + 1U) / readers;
+            step = batchRows;
+        }
+        for (uint32_t row = begin; row < end; row += step) {
+            const uint32_t take = end - row < batchRows ? end - row : batchRows;
             // Retire the previous dP write before reusing the batch buffers.
             SyncFunc<AscendC::HardEvent::MTE3_S>();
             LoadPackedWeights(take, row);
@@ -214,7 +228,7 @@ public:
                 AscendC::ReduceSum<float, AscendC::Pattern::Reduce::AR, true>(result, product, scratch, shape, false);
                 SyncFunc<AscendC::HardEvent::V_MTE3>();
                 AscendC::DataCopyPad(dpPartialsGm_[rowBase_ + row], result,
-                                     AscendC::DataCopyExtParams{1U, take * sizeof(float), 0U, 0U, 0U});
+                                     AscendC::DataCopyExtParams{1U, take * static_cast<uint32_t>(sizeof(float)), 0U, 0U, 0U});
             } else {
                 for (uint32_t offset = 0; offset < take; ++offset) {
                     auto rowProduct = product[offset * f];
@@ -416,14 +430,10 @@ private:
     __aicore__ inline void ComputeRowOutputs(Bf16Tile d, Bf16Tile g, Bf16Tile u, Fp32Tile product, uint32_t take,
                                              uint16_t f)
     {
-        if (params_.actMode == MegaMoeImpl::MegaMoeActMode::SITU) {
-            ComputeRowOutputsSitu(d, g, u, product, take, f);
-            return;
-        }
-        const bool clip = params_.actMode == MegaMoeImpl::MegaMoeActMode::SWIGLU &&
-                          params_.activationBeta1 != kMegaMoeSwigluLimitDisabled;
+        const bool clip = params_.swigluLimit != kMegaMoeSwigluLimitDisabled;
         const bool mxClip = params_.savedGateUpMode == MegaMoeBF16Impl::kSaveMxFp8;
-        const float limit = params_.activationBeta1;
+        const bool kimiSiTU = params_.kimiSiTU;
+        const float limit = params_.swigluLimit;
         auto* dp = reinterpret_cast<__ubuf__ bfloat16_t*>(d.GetPhyAddr());
         auto* gp = reinterpret_cast<__ubuf__ bfloat16_t*>(g.GetPhyAddr());
         auto* up = reinterpret_cast<__ubuf__ bfloat16_t*>(u.GetPhyAddr());
@@ -493,7 +503,11 @@ private:
                     AscendC::Reg::Exp(exponent, neg, mask);
                     AscendC::Reg::Adds(denom, exponent, 1.0F, mask);
                     AscendC::Reg::Div<float, &kBackwardDivMode>(silu, gf, denom, mask);
-                    AscendC::Reg::Mul(h, silu, uf, mask);
+                    if (kimiSiTU) {
+                        MegaMoeImpl::Activation::KimiSiTUForward(h, gf, uf, mask);
+                    } else {
+                        AscendC::Reg::Mul(h, silu, uf, mask);
+                    }
                     AscendC::Reg::Mul(value, df, h, mask);
                     AscendC::Reg::DataCopy(pp + offset, value, mask);
                     AscendC::Reg::RegTensor<float> hpFp, dh, sig, gradSwish, oneMinusS, inner, term, dGateFp, dUpFp;
@@ -509,6 +523,10 @@ private:
                     AscendC::Reg::Adds(inner, inner, 1.0F, mask);
                     AscendC::Reg::Mul(term, sig, inner, mask);
                     AscendC::Reg::Mul(dGateFp, gradSwish, term, mask);
+                    if (kimiSiTU) {
+                        AscendC::Reg::RegTensor<float> unused;
+                        MegaMoeImpl::Activation::KimiSiTU<true>(gf, uf, unused, dh, dGateFp, dUpFp, mask);
+                    }
                     if (clip) {
                         AscendC::Reg::Mul(dUpFp, dUpFp, upInd, mask);
                         AscendC::Reg::Mul(dGateFp, dGateFp, gateInd, mask);
@@ -526,105 +544,6 @@ private:
                 }
             }
             AscendC::Reg::LocalMemBar<AscendC::Reg::MemType::VEC_STORE, AscendC::Reg::MemType::VEC_LOAD>();
-        }
-    }
-
-    // SiTU-GLU variant of ComputeRowOutputs serving the whole-row and
-    // wide-row topk-grad paths (numerical convention in
-    // epilogue/activation/situglu_math.hpp). Same plane stores: dGate -> d,
-    // dUp -> g, Hp -> u, and product = dHp * H with no route weight (the
-    // weight joins dHp for the gradients and Hp, never the dP product).
-    __aicore__ inline void ComputeRowOutputsSitu(Bf16Tile d, Bf16Tile g, Bf16Tile u, Fp32Tile product, uint32_t take,
-                                                 uint16_t f)
-    {
-        using namespace MegaMoeImpl::Activation;
-        constexpr uint16_t kRepeat = kSituTanhRepeatElements;
-        constexpr uint16_t kParts = kSituTanhParts;
-        constexpr uint16_t kPartSize = kSituTanhPartSize;
-        const SituParams situ = MakeSituParams(params_.activationBeta1, params_.activationBeta2);
-        const uint16_t repeatsPerRow =
-            static_cast<uint16_t>(Ops::Base::CeilDiv(static_cast<uint64_t>(f), static_cast<uint64_t>(kRepeat)));
-        auto* dp = (__ubuf__ bfloat16_t*)d.GetPhyAddr();
-        auto* gp = (__ubuf__ bfloat16_t*)g.GetPhyAddr();
-        auto* up = (__ubuf__ bfloat16_t*)u.GetPhyAddr();
-        auto* pp = (__ubuf__ float*)product.GetPhyAddr();
-        auto* weights = (__ubuf__ TopkWeightT*)packedWeightUb_.GetPhyAddr();
-        __VEC_SCOPE__
-        {
-            for (uint16_t batchRow = 0; batchRow < take; ++batchRow) {
-                AscendC::Reg::RegTensor<float> pFp;
-                if constexpr (std::is_same_v<TopkWeightT, bfloat16_t>) {
-                    AscendC::Reg::RegTensor<bfloat16_t> pBf;
-                    AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::LoadDist::DIST_BRC_B16>(pBf, weights + batchRow);
-                    auto all = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::ALL>();
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(pFp, pBf, all);
-                } else {
-                    AscendC::Reg::DataCopy<float, AscendC::Reg::LoadDist::DIST_BRC_B32>(pFp, weights + batchRow);
-                }
-                uint32_t remaining = f;
-                for (uint16_t repeat = 0; repeat < repeatsPerRow; ++repeat) {
-                    auto mask = AscendC::Reg::UpdateMask<bfloat16_t>(remaining);
-                    AscendC::Reg::RegTensor<float> oneReg;
-                    AscendC::Reg::Duplicate(oneReg, 1.0F, mask);
-                    const uint32_t offset =
-                        static_cast<uint32_t>(batchRow) * static_cast<uint32_t>(f) + repeat * kRepeat;
-                    AscendC::Reg::RegTensor<bfloat16_t> d0, d1, g0, g1, u0, u1;
-                    AscendC::Reg::RegTensor<float> dFp0, dFp1, gFp0, gFp1, uFp0, uFp1;
-                    AscendC::Reg::DataCopy(d0, dp + offset);
-                    AscendC::Reg::DataCopy(g0, gp + offset);
-                    AscendC::Reg::DataCopy(u0, up + offset);
-                    AscendC::Reg::Interleave(d0, d1, d0, d1);
-                    AscendC::Reg::Interleave(g0, g1, g0, g1);
-                    AscendC::Reg::Interleave(u0, u1, u0, u1);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(dFp0, d0, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(dFp1, d1, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(gFp0, g0, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(gFp1, g1, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(uFp0, u0, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(uFp1, u1, mask);
-                    for (uint16_t part = 0; part < kParts; ++part) {
-                        auto gFp = part == 0 ? gFp0 : gFp1;
-                        auto uFp = part == 0 ? uFp0 : uFp1;
-                        auto dFp = part == 0 ? dFp0 : dFp1;
-                        AscendC::Reg::RegTensor<float> t1, t2, a, b, dh, da, dUpFp, dGateFp, hpFp, prodFp;
-                        AscendC::Reg::RegTensor<float> neg, ex, den, sig, inner, term;
-                        AscendC::Reg::RegTensor<bfloat16_t> rb;
-                        AscendC::Reg::Mul(dh, dFp, pFp, mask);  // dH = dHp * p
-                        // t1 = tanh(g / betaGate) via SituTanhRegIntrinsicFp32:
-                        // pre-scale, then mirror the intrinsic (register map
-                        // note on the function).
-                        AscendC::Reg::Muls(t1, gFp, situ.recipBetaGate, mask);
-                        SituTanhRegIntrinsicFp32(t1, t1, neg, den, ex, sig, den, mask);
-                        SituGateActFp32(a, t1, gFp, oneReg, neg, ex, den, sig, mask, situ.betaGate);
-                        if (situ.linearUp) {
-                            AscendC::Reg::Mul(hpFp, a, uFp, mask);  // H = A * u
-                            AscendC::Reg::Mul(dUpFp, dh, a, mask);  // dUp = dH * A
-                            AscendC::Reg::Mul(da, dh, uFp, mask);   // da = dH * u
-                        } else {
-                            AscendC::Reg::Muls(t2, uFp, situ.recipBetaUp, mask);
-                            SituTanhRegIntrinsicFp32(t2, t2, neg, den, ex, sig, den, mask);
-                            SituUpActFp32(b, t2, mask, situ.betaUp);
-                            AscendC::Reg::Mul(hpFp, a, b, mask);  // H = A * B
-                            SituUpGradFp32(dUpFp, dh, t2, a, inner, oneReg, mask);
-                            AscendC::Reg::Mul(da, dh, b, mask);  // da = dH * B
-                        }
-                        AscendC::Reg::Mul(prodFp, dFp, hpFp, mask);  // product = dHp * H, no route weight
-                        AscendC::Reg::Mul(hpFp, hpFp, pFp, mask);    // Hp = R(H * p) rounds once
-                        SituGateGradFp32(dGateFp, da, t1, gFp, oneReg, neg, ex, den, sig, inner, term, mask,
-                                         situ.betaGate);
-                        AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(rb, dGateFp, mask);
-                        AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
-                            dp + offset + part * kPartSize, rb, mask);
-                        AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(rb, dUpFp, mask);
-                        AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
-                            gp + offset + part * kPartSize, rb, mask);
-                        AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(rb, hpFp, mask);
-                        AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
-                            up + offset + part * kPartSize, rb, mask);
-                        AscendC::Reg::DataCopy(pp + offset + part * kPartSize, prodFp, mask);
-                    }
-                }
-            }
         }
     }
 
@@ -980,14 +899,10 @@ private:
     // Gate is dead after its row is consumed, so its first FP32 slot stores the partial.
     __aicore__ inline void ComputeForwardAux(uint16_t mSize, uint16_t nSize, uint32_t rowStride)
     {
-        if (params_.actMode == MegaMoeImpl::MegaMoeActMode::SITU) {
-            ComputeForwardAuxSitu(mSize, nSize, rowStride);
-            return;
-        }
         constexpr uint16_t lanes = 256U / sizeof(float);
-        const float limit = params_.activationBeta1;
-        const bool limitEnabled =
-            params_.actMode == MegaMoeImpl::MegaMoeActMode::SWIGLU && limit != kMegaMoeSwigluLimitDisabled;
+        const bool kimiSiTU = params_.kimiSiTU;
+        const float limit = params_.swigluLimit;
+        const bool limitEnabled = limit != kMegaMoeSwigluLimitDisabled;
         auto* dHp = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
         auto* gate = (__ubuf__ bfloat16_t*)l0cOutUbSecond_.GetPhyAddr();
         auto* up = (__ubuf__ bfloat16_t*)extraA_.GetPhyAddr();
@@ -1034,7 +949,11 @@ private:
                     AscendC::Reg::Exp(exp, neg, mask);
                     AscendC::Reg::Adds(denom, exp, 1.0F, mask);
                     AscendC::Reg::Div<float, &kBackwardDivMode>(silu, gateFp, denom, mask);
-                    AscendC::Reg::Mul(hFp, silu, upFp, mask);
+                    if (kimiSiTU) {
+                        MegaMoeImpl::Activation::KimiSiTUForward(hFp, gateFp, upFp, mask);
+                    } else {
+                        AscendC::Reg::Mul(hFp, silu, upFp, mask);
+                    }
                     if (!MegaMoeBF16Impl::UseWholeRowTopkGrad(params_.savedGateUpMode, outputF_)) {
                         AscendC::Reg::Mul(productFp, dHpFp, hFp, mask);
                         AscendC::Reg::ReduceSum(rowSum, productFp, mask);
@@ -1043,95 +962,6 @@ private:
                     AscendC::Reg::Mul(hpFp, hFp, pFp, mask);
                     AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(hpBf, hpFp, mask);
                     AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(up + offset, hpBf, mask);
-                }
-                AscendC::Reg::DataCopy(partials + static_cast<uint32_t>(row) * (rowStride / 2), accumulated, oneLane);
-            }
-        }
-    }
-
-    // SiTU-GLU variant of ComputeForwardAux (numerical convention in
-    // epilogue/activation/situglu_math.hpp). Same tile roles
-    // and stores: Hp overwrites the up plane, FP32 dP partials land in the
-    // second work tile. SiTU-GLU never clips.
-    __aicore__ inline void ComputeForwardAuxSitu(uint16_t mSize, uint16_t nSize, uint32_t rowStride)
-    {
-        using namespace MegaMoeImpl::Activation;
-        constexpr uint16_t kRepeat = kSituTanhRepeatElements;
-        constexpr uint16_t kParts = kSituTanhParts;
-        constexpr uint16_t kPartSize = kSituTanhPartSize;
-        const SituParams situ = MakeSituParams(params_.activationBeta1, params_.activationBeta2);
-        const uint16_t repeatsPerRow =
-            static_cast<uint16_t>(Ops::Base::CeilDiv(static_cast<uint64_t>(nSize), static_cast<uint64_t>(kRepeat)));
-        const bool wholeRowTopkGrad = MegaMoeBF16Impl::UseWholeRowTopkGrad(params_.savedGateUpMode, outputF_);
-        auto* dHp = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
-        auto* gate = (__ubuf__ bfloat16_t*)l0cOutUbSecond_.GetPhyAddr();
-        auto* up = (__ubuf__ bfloat16_t*)extraA_.GetPhyAddr();
-        auto* weights = (__ubuf__ TopkWeightT*)packedWeightUb_.GetPhyAddr();
-        auto* partials = (__ubuf__ float*)l0cOutUbSecond_.GetPhyAddr();
-        __VEC_SCOPE__
-        {
-            for (uint16_t row = 0; row < mSize; ++row) {
-                auto oneLane = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::VL1>();
-                auto all = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::ALL>();
-                AscendC::Reg::RegTensor<float> accumulated, pFp;
-                AscendC::Reg::Duplicate(accumulated, 0.0F, oneLane);
-                if constexpr (std::is_same_v<TopkWeightT, bfloat16_t>) {
-                    AscendC::Reg::RegTensor<bfloat16_t> pBf;
-                    AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::LoadDist::DIST_BRC_B16>(pBf, weights + row);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(pFp, pBf, all);
-                } else {
-                    AscendC::Reg::DataCopy<float, AscendC::Reg::LoadDist::DIST_BRC_B32>(pFp, weights + row);
-                }
-                uint32_t remaining = nSize;
-                for (uint16_t repeat = 0; repeat < repeatsPerRow; ++repeat) {
-                    auto mask = AscendC::Reg::UpdateMask<bfloat16_t>(remaining);
-                    AscendC::Reg::RegTensor<float> oneReg;
-                    AscendC::Reg::Duplicate(oneReg, 1.0F, mask);
-                    const uint32_t offset = row * rowStride + repeat * kRepeat;
-                    AscendC::Reg::RegTensor<bfloat16_t> dHp0, dHp1, gate0, gate1, up0, up1;
-                    AscendC::Reg::RegTensor<float> dHpFp0, dHpFp1, gateFp0, gateFp1, upFp0, upFp1;
-                    AscendC::Reg::DataCopy(dHp0, dHp + offset);
-                    AscendC::Reg::DataCopy(gate0, gate + offset);
-                    AscendC::Reg::DataCopy(up0, up + offset);
-                    AscendC::Reg::Interleave(dHp0, dHp1, dHp0, dHp1);
-                    AscendC::Reg::Interleave(gate0, gate1, gate0, gate1);
-                    AscendC::Reg::Interleave(up0, up1, up0, up1);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(dHpFp0, dHp0, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(dHpFp1, dHp1, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(gateFp0, gate0, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(gateFp1, gate1, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(upFp0, up0, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(upFp1, up1, mask);
-                    for (uint16_t part = 0; part < kParts; ++part) {
-                        auto gFp = part == 0 ? gateFp0 : gateFp1;
-                        auto uFp = part == 0 ? upFp0 : upFp1;
-                        auto dHpFp = part == 0 ? dHpFp0 : dHpFp1;
-                        AscendC::Reg::RegTensor<float> t1, t2, a, b, h, hpFp, productFp, rowSum;
-                        AscendC::Reg::RegTensor<float> neg, ex, den, sig;
-                        AscendC::Reg::RegTensor<bfloat16_t> hpBf;
-                        // t1 = tanh(g / betaGate) via SituTanhRegIntrinsicFp32
-                        // (register map note on the function).
-                        AscendC::Reg::Muls(t1, gFp, situ.recipBetaGate, mask);
-                        SituTanhRegIntrinsicFp32(t1, t1, neg, den, ex, sig, den, mask);
-                        SituGateActFp32(a, t1, gFp, oneReg, neg, ex, den, sig, mask, situ.betaGate);
-                        if (situ.linearUp) {
-                            AscendC::Reg::Mul(h, a, uFp, mask);  // H = A * u
-                        } else {
-                            AscendC::Reg::Muls(t2, uFp, situ.recipBetaUp, mask);
-                            SituTanhRegIntrinsicFp32(t2, t2, neg, den, ex, sig, den, mask);
-                            SituUpActFp32(b, t2, mask, situ.betaUp);
-                            AscendC::Reg::Mul(h, a, b, mask);  // H = A * B
-                        }
-                        if (!wholeRowTopkGrad) {
-                            AscendC::Reg::Mul(productFp, dHpFp, h, mask);
-                            AscendC::Reg::ReduceSum(rowSum, productFp, mask);
-                            AscendC::Reg::Add(accumulated, accumulated, rowSum, oneLane);
-                        }
-                        AscendC::Reg::Mul(hpFp, h, pFp, mask);
-                        AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(hpBf, hpFp, mask);
-                        AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
-                            up + offset + part * kPartSize, hpBf, mask);
-                    }
                 }
                 AscendC::Reg::DataCopy(partials + static_cast<uint32_t>(row) * (rowStride / 2), accumulated, oneLane);
             }
@@ -1147,110 +977,11 @@ private:
     // Forward clipping decisions zero the corresponding gradient lanes.
     __aicore__ inline void ComputeSwigluGrad(uint16_t mSize, uint16_t nSize, uint32_t rowStride)
     {
-        if (params_.actMode == MegaMoeImpl::MegaMoeActMode::SITU) {
-            // SiTU-GLU softcaps both branches, so no clip-mask variant exists.
-            ComputeSituGluGradImpl(mSize, nSize, rowStride);
-        } else if (params_.savedGateUpMode == MegaMoeBF16Impl::kSaveMxFp8 && params_.gateHighGmAddr != nullptr) {
+        if (params_.savedGateUpMode == MegaMoeBF16Impl::kSaveMxFp8 && params_.gateHighGmAddr != nullptr) {
             // Use saved forward bit planes for derivatives; decoded values may cross the clipping limit.
             ComputeSwigluGradImpl<true>(mSize, nSize, rowStride);
         } else {
             ComputeSwigluGradImpl<false>(mSize, nSize, rowStride);
-        }
-    }
-
-    // SiTU-GLU tail derivative (numerical convention in
-    // epilogue/activation/situglu_math.hpp). Same tile roles as
-    // ComputeSwigluGradImpl: dGate overwrites the dHp tile, dUp overwrites
-    // the gate tile; chunks are read before the same offsets are overwritten.
-    __aicore__ inline void ComputeSituGluGradImpl(uint16_t mSize, uint16_t nSize, uint32_t rowStride)
-    {
-        using namespace MegaMoeImpl::Activation;
-        constexpr uint16_t kRepeat = kSituTanhRepeatElements;
-        constexpr uint16_t kParts = kSituTanhParts;
-        constexpr uint16_t kPartSize = kSituTanhPartSize;
-        const SituParams situ = MakeSituParams(params_.activationBeta1, params_.activationBeta2);
-        const uint16_t repeatsPerRow =
-            static_cast<uint16_t>(Ops::Base::CeilDiv(static_cast<uint64_t>(nSize), static_cast<uint64_t>(kRepeat)));
-        auto* dH = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
-        auto* gate = (__ubuf__ bfloat16_t*)l0cOutUbSecond_.GetPhyAddr();
-        auto* up = (__ubuf__ bfloat16_t*)extraA_.GetPhyAddr();
-        auto* dGate = dH;  // reuse dH tile
-        auto* dUp = gate;  // reuse gate tile
-        auto* weights = (__ubuf__ TopkWeightT*)packedWeightUb_.GetPhyAddr();
-        __VEC_SCOPE__
-        {
-            for (uint16_t row = 0; row < mSize; ++row) {
-                AscendC::Reg::RegTensor<float> pFp;
-                if constexpr (std::is_same_v<TopkWeightT, bfloat16_t>) {
-                    AscendC::Reg::RegTensor<bfloat16_t> pBf;
-                    AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::LoadDist::DIST_BRC_B16>(pBf, weights + row);
-                    auto all = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::ALL>();
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(pFp, pBf, all);
-                } else {
-                    AscendC::Reg::DataCopy<float, AscendC::Reg::LoadDist::DIST_BRC_B32>(pFp, weights + row);
-                }
-                uint32_t remaining = nSize;
-                for (uint16_t repeat = 0; repeat < repeatsPerRow; ++repeat) {
-                    auto mask = AscendC::Reg::UpdateMask<bfloat16_t>(remaining);
-                    AscendC::Reg::RegTensor<float> oneReg;
-                    AscendC::Reg::Duplicate(oneReg, 1.0F, mask);
-                    const uint32_t offset = row * rowStride + repeat * kRepeat;
-                    AscendC::Reg::RegTensor<bfloat16_t> d0, d1, g0, g1, u0, u1;
-                    AscendC::Reg::RegTensor<float> dFp0, dFp1, gFp0, gFp1, uFp0, uFp1;
-                    AscendC::Reg::DataCopy(d0, dH + offset);
-                    AscendC::Reg::DataCopy(g0, gate + offset);
-                    AscendC::Reg::DataCopy(u0, up + offset);
-                    AscendC::Reg::Interleave(d0, d1, d0, d1);
-                    AscendC::Reg::Interleave(g0, g1, g0, g1);
-                    AscendC::Reg::Interleave(u0, u1, u0, u1);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(dFp0, d0, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(dFp1, d1, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(gFp0, g0, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(gFp1, g1, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(uFp0, u0, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(uFp1, u1, mask);
-                    for (uint16_t part = 0; part < kParts; ++part) {
-                        auto gFp = part == 0 ? gFp0 : gFp1;
-                        auto uFp = part == 0 ? uFp0 : uFp1;
-                        auto dFp = part == 0 ? dFp0 : dFp1;
-                        AscendC::Reg::RegTensor<float> t1, t2, a, b, gout, da, dUpFp, dGateFp;
-                        AscendC::Reg::RegTensor<float> neg, ex, den, sig, inner, term;
-                        AscendC::Reg::RegTensor<bfloat16_t> rb;
-                        // Same dH boundary as the SwiGLU derivative: the route
-                        // weight joins dHp in FP32 before the chain.
-                        AscendC::Reg::Mul(gout, dFp, pFp, mask);
-                        // t1 = tanh(g / betaGate) via SituTanhRegIntrinsicFp32
-                        // (register map note on the function).
-                        AscendC::Reg::Muls(t1, gFp, situ.recipBetaGate, mask);
-                        SituTanhRegIntrinsicFp32(t1, t1, neg, den, ex, sig, den, mask);
-                        SituGateActFp32(a, t1, gFp, oneReg, neg, ex, den, sig, mask, situ.betaGate);
-                        if (situ.linearUp) {
-                            AscendC::Reg::Mul(dUpFp, gout, a, mask);  // dUp = G * A
-                            AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(rb, dUpFp, mask);
-                            AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
-                                dUp + offset + part * kPartSize, rb, mask);
-                            // B(u) = u folds into gout so the gate branch
-                            // receives da = G * u.
-                            AscendC::Reg::Mul(gout, gout, uFp, mask);
-                        } else {
-                            AscendC::Reg::Muls(t2, uFp, situ.recipBetaUp, mask);
-                            SituTanhRegIntrinsicFp32(t2, t2, neg, den, ex, sig, den, mask);
-                            SituUpGradFp32(dUpFp, gout, t2, a, inner, oneReg, mask);
-                            AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(rb, dUpFp, mask);
-                            AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
-                                dUp + offset + part * kPartSize, rb, mask);
-                            // da = G * B feeds the gate branch.
-                            SituUpActFp32(b, t2, mask, situ.betaUp);
-                            AscendC::Reg::Mul(gout, gout, b, mask);
-                        }
-                        SituGateGradFp32(dGateFp, gout, t1, gFp, oneReg, neg, ex, den, sig, inner, term, mask,
-                                         situ.betaGate);
-                        AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(rb, dGateFp, mask);
-                        AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
-                            dGate + offset + part * kPartSize, rb, mask);
-                    }
-                }
-            }
         }
     }
 
@@ -1264,9 +995,9 @@ private:
         const uint16_t repeatsPerRow = static_cast<uint16_t>(
             Ops::Base::CeilDiv(static_cast<uint64_t>(vectorColumns), static_cast<uint64_t>(kElementsPerRepeat)));
         constexpr float kOne = 1.0F;
-        const float limit = params_.activationBeta1;
-        const bool limitEnabled =
-            params_.actMode == MegaMoeImpl::MegaMoeActMode::SWIGLU && limit != kMegaMoeSwigluLimitDisabled;
+        const bool kimiSiTU = params_.kimiSiTU;
+        const float limit = params_.swigluLimit;
+        const bool limitEnabled = limit != kMegaMoeSwigluLimitDisabled;
         __ubuf__ bfloat16_t* dHp = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
         __ubuf__ bfloat16_t* gate = (__ubuf__ bfloat16_t*)l0cOutUbSecond_.GetPhyAddr();
         __ubuf__ bfloat16_t* up = (__ubuf__ bfloat16_t*)extraA_.GetPhyAddr();
@@ -1365,6 +1096,10 @@ private:
                         AscendC::Reg::Adds(inner, inner, kOne, mask);
                         AscendC::Reg::Mul(term, sig, inner, mask);
                         AscendC::Reg::Mul(dGateFp, gradSwish, term, mask);
+                        if (kimiSiTU) {
+                            AscendC::Reg::RegTensor<float> unused;
+                            MegaMoeImpl::Activation::KimiSiTU<true>(gateC, upC, unused, dHFp, dGateFp, dUpFp, mask);
+                        }
                         if (limitEnabled) {
                             AscendC::Reg::Mul(dGateFp, dGateFp, gateInd, mask);
                         }
@@ -1388,9 +1123,9 @@ private:
     __aicore__ inline void ComputeFusedFullTile()
     {
         constexpr float kOne = 1.0F;
-        const float limit = params_.activationBeta1;
-        const bool limitEnabled =
-            params_.actMode == MegaMoeImpl::MegaMoeActMode::SWIGLU && limit != kMegaMoeSwigluLimitDisabled;
+        const bool kimiSiTU = params_.kimiSiTU;
+        const float limit = params_.swigluLimit;
+        const bool limitEnabled = limit != kMegaMoeSwigluLimitDisabled;
         auto* dGate = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
         auto* dUp = (__ubuf__ bfloat16_t*)l0cOutUbSecond_.GetPhyAddr();
         auto* hp = (__ubuf__ bfloat16_t*)extraA_.GetPhyAddr();
@@ -1465,7 +1200,11 @@ private:
                     AscendC::Reg::RegTensor<bfloat16_t> hpBf;
                     AscendC::Reg::Div<float, &kBackwardDivMode>(auxSilu, gateC, denom, mask);
                     // Match forward's FP32 H for dp and Hp reconstruction.
-                    AscendC::Reg::Mul(hFp, auxSilu, upC, mask);
+                    if (kimiSiTU) {
+                        MegaMoeImpl::Activation::KimiSiTUForward(hFp, gateC, upC, mask);
+                    } else {
+                        AscendC::Reg::Mul(hFp, auxSilu, upC, mask);
+                    }
                     if (!MegaMoeBF16Impl::UseWholeRowTopkGrad(params_.savedGateUpMode, outputF_)) {
                         AscendC::Reg::Mul(productFp, dHpFp, hFp, mask);
                         AscendC::Reg::ReduceSum(rowSum, productFp, mask);
@@ -1489,6 +1228,10 @@ private:
                     AscendC::Reg::Adds(inner, inner, kOne, mask);
                     AscendC::Reg::Mul(term, sig, inner, mask);
                     AscendC::Reg::Mul(dGateFp, gradSwish, term, mask);
+                    if (kimiSiTU) {
+                        AscendC::Reg::RegTensor<float> unused;
+                        MegaMoeImpl::Activation::KimiSiTU<true>(gateC, upC, unused, dHFp, dGateFp, dUpFp, mask);
+                    }
                     if (limitEnabled) {
                         AscendC::Reg::Mul(dGateFp, dGateFp, gateInd, mask);
                     }
@@ -1511,116 +1254,11 @@ private:
         }
     }
 
-    // SiTU-GLU single-pass fused full tile (numerical convention in
-    // epilogue/activation/situglu_math.hpp). Same UB residency
-    // and in-place store aliases as ComputeFusedFullTile: dHp enters the
-    // first tile, one Gate/Up load fills the second and third tiles, and the
-    // register loop emits dP partials, Hp, dUp and dGate with no stepwise
-    // aux -> store -> reload -> grad round trips. SiTU-GLU never clips.
-    __aicore__ inline void ComputeFusedFullTileSitu()
-    {
-        using namespace MegaMoeImpl::Activation;
-        constexpr uint16_t kRepeat = kSituTanhRepeatElements;
-        constexpr uint16_t kParts = kSituTanhParts;
-        constexpr uint16_t kPartSize = kSituTanhPartSize;
-        const SituParams situ = MakeSituParams(params_.activationBeta1, params_.activationBeta2);
-        const bool wholeRowTopkGrad = MegaMoeBF16Impl::UseWholeRowTopkGrad(params_.savedGateUpMode, outputF_);
-        auto* dGate = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
-        auto* dUp = (__ubuf__ bfloat16_t*)l0cOutUbSecond_.GetPhyAddr();
-        auto* hp = (__ubuf__ bfloat16_t*)extraA_.GetPhyAddr();
-        auto* weights = (__ubuf__ TopkWeightT*)packedWeightUb_.GetPhyAddr();
-        auto* partials = (__ubuf__ float*)fusedDpUb_.GetPhyAddr();
-        constexpr uint16_t rows = UbLayout::kTileRows, columns = UbLayout::kTileColumns;
-        static_assert(columns % kRepeat == 0U, "Fused full tile rows must stage in whole tanh repeats");
-        __VEC_SCOPE__
-        {
-            for (uint16_t row = 0; row < rows; ++row) {
-                auto oneLane = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::VL1>();
-                auto mask = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::ALL>();
-                AscendC::Reg::RegTensor<float> accumulated, pFp;
-                AscendC::Reg::Duplicate(accumulated, 0.0F, oneLane);
-                if constexpr (std::is_same_v<TopkWeightT, bfloat16_t>) {
-                    AscendC::Reg::RegTensor<bfloat16_t> pBf;
-                    AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::LoadDist::DIST_BRC_B16>(pBf, weights + row);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(pFp, pBf, mask);
-                } else {
-                    AscendC::Reg::DataCopy<float, AscendC::Reg::LoadDist::DIST_BRC_B32>(pFp, weights + row);
-                }
-                for (uint16_t repeat = 0; repeat < columns / kRepeat; ++repeat) {
-                    AscendC::Reg::RegTensor<float> oneReg;
-                    AscendC::Reg::Duplicate(oneReg, 1.0F, mask);
-                    const uint32_t offset = static_cast<uint32_t>(row) * columns + repeat * kRepeat;
-                    AscendC::Reg::RegTensor<bfloat16_t> g0, g1, u0, u1, d0, d1;
-                    AscendC::Reg::RegTensor<float> gFp0, gFp1, uFp0, uFp1, dFp0, dFp1;
-                    AscendC::Reg::DataCopy(g0, dUp + offset);
-                    AscendC::Reg::DataCopy(u0, hp + offset);
-                    AscendC::Reg::DataCopy(d0, dGate + offset);
-                    AscendC::Reg::Interleave(g0, g1, g0, g1);
-                    AscendC::Reg::Interleave(u0, u1, u0, u1);
-                    AscendC::Reg::Interleave(d0, d1, d0, d1);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(gFp0, g0, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(gFp1, g1, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(uFp0, u0, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(uFp1, u1, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(dFp0, d0, mask);
-                    AscendC::Reg::Cast<float, bfloat16_t, kBackwardCastBF16ToFP32>(dFp1, d1, mask);
-                    for (uint16_t part = 0; part < kParts; ++part) {
-                        auto gFp = part == 0 ? gFp0 : gFp1;
-                        auto uFp = part == 0 ? uFp0 : uFp1;
-                        auto dFp = part == 0 ? dFp0 : dFp1;
-                        AscendC::Reg::RegTensor<float> t1, t2, a, b, dh, da, dUpFp, dGateFp, hFp, hpFp;
-                        AscendC::Reg::RegTensor<float> neg, ex, den, sig, inner, term, productFp, rowSum;
-                        AscendC::Reg::RegTensor<bfloat16_t> rb;
-                        AscendC::Reg::Mul(dh, dFp, pFp, mask);
-                        // t1 = tanh(g / betaGate) via SituTanhRegIntrinsicFp32
-                        // (register map note on the function).
-                        AscendC::Reg::Muls(t1, gFp, situ.recipBetaGate, mask);
-                        SituTanhRegIntrinsicFp32(t1, t1, neg, den, ex, sig, den, mask);
-                        SituGateActFp32(a, t1, gFp, oneReg, neg, ex, den, sig, mask, situ.betaGate);
-                        if (situ.linearUp) {
-                            AscendC::Reg::Mul(hFp, a, uFp, mask);   // H = A * u
-                            AscendC::Reg::Mul(dUpFp, dh, a, mask);  // dUp = dH * A
-                            AscendC::Reg::Mul(da, dh, uFp, mask);   // da = dH * u
-                        } else {
-                            AscendC::Reg::Muls(t2, uFp, situ.recipBetaUp, mask);
-                            SituTanhRegIntrinsicFp32(t2, t2, neg, den, ex, sig, den, mask);
-                            SituUpActFp32(b, t2, mask, situ.betaUp);
-                            AscendC::Reg::Mul(hFp, a, b, mask);  // H = A * B
-                            SituUpGradFp32(dUpFp, dh, t2, a, inner, oneReg, mask);
-                            AscendC::Reg::Mul(da, dh, b, mask);  // da = dH * B
-                        }
-                        if (!wholeRowTopkGrad) {
-                            AscendC::Reg::Mul(productFp, dFp, hFp, mask);
-                            AscendC::Reg::ReduceSum(rowSum, productFp, mask);
-                            AscendC::Reg::Add(accumulated, accumulated, rowSum, oneLane);
-                        }
-                        AscendC::Reg::Mul(hpFp, hFp, pFp, mask);
-                        SituGateGradFp32(dGateFp, da, t1, gFp, oneReg, neg, ex, den, sig, inner, term, mask,
-                                         situ.betaGate);
-                        AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(rb, dGateFp, mask);
-                        AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
-                            dGate + offset + part * kPartSize, rb, mask);
-                        AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(rb, dUpFp, mask);
-                        AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
-                            dUp + offset + part * kPartSize, rb, mask);
-                        AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(rb, hpFp, mask);
-                        AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
-                            hp + offset + part * kPartSize, rb, mask);
-                    }
-                }
-                // Reduce each row's four 64-element chunks in column order.
-                AscendC::Reg::DataCopy(partials + row * 8U, accumulated, oneLane);
-            }
-        }
-    }
-
     __aicore__ inline void RunFusedFullTile(uint32_t rows, uint32_t columns, uint32_t mLoc, uint32_t nLoc)
     {
         static_assert(UbLayout::kMxScratchEnd + UbLayout::kTileRows * 32U <= kWeightOffset,
                       "Fused partials overlap neither masks nor weights");
-        if (params_.actMode == MegaMoeImpl::MegaMoeActMode::SITU) {
-            ComputeFusedFullTileSitu();
-        } else if (params_.savedGateUpMode == MegaMoeBF16Impl::kSaveMxFp8 && params_.gateHighGmAddr != nullptr) {
+        if (params_.savedGateUpMode == MegaMoeBF16Impl::kSaveMxFp8 && params_.gateHighGmAddr != nullptr) {
             ComputeFusedFullTile<true>();
         } else {
             ComputeFusedFullTile<false>();
@@ -1661,9 +1299,9 @@ private:
         const uint16_t repeatsPerRow = static_cast<uint16_t>(
             Ops::Base::CeilDiv(static_cast<uint64_t>(nSize), static_cast<uint64_t>(kElementsPerRepeat)));
         constexpr float kOne = 1.0F;
-        const float limit = params_.activationBeta1;
-        const bool limitEnabled =
-            params_.actMode == MegaMoeImpl::MegaMoeActMode::SWIGLU && limit != kMegaMoeSwigluLimitDisabled;
+        const bool kimiSiTU = params_.kimiSiTU;
+        const float limit = params_.swigluLimit;
+        const bool limitEnabled = limit != kMegaMoeSwigluLimitDisabled;
         __ubuf__ bfloat16_t* gate = (__ubuf__ bfloat16_t*)l0cOutUbFirst_.GetPhyAddr();
         __ubuf__ bfloat16_t* up = (__ubuf__ bfloat16_t*)l0cOutUbSecond_.GetPhyAddr();
         __ubuf__ bfloat16_t* h = (__ubuf__ bfloat16_t*)extraA_.GetPhyAddr();
@@ -1712,7 +1350,11 @@ private:
                         AscendC::Reg::Exp(exp, neg, mask);
                         AscendC::Reg::Adds(denom, exp, kOne, mask);
                         AscendC::Reg::Div<float, &kBackwardDivMode>(silu, gateFp, denom, mask);
-                        AscendC::Reg::Mul(result, silu, upFp, mask);
+                        if (kimiSiTU) {
+                            MegaMoeImpl::Activation::KimiSiTUForward(result, gateFp, upFp, mask);
+                        } else {
+                            AscendC::Reg::Mul(result, silu, upFp, mask);
+                        }
                         AscendC::Reg::Cast<bfloat16_t, float, kBackwardCastFP32ToBF16>(output, result, mask);
                         AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(
                             h + offset + part * kPartSize, output, mask);
@@ -1757,6 +1399,8 @@ private:
     AscendC::GlobalTensor<float> dpPartialsGm_;
     AscendC::GlobalTensor<TopkWeightT> packedTopkWeightsGm_;
     uint64_t reductionRows_{0};
+    MegaMoeBF16Impl::TopkGradReductionPlan hy4Plan_{};
+    bool hy4Rows_ = false;
     int64_t rowBase_{0};
     Params params_{};
     int64_t outputN_{0};

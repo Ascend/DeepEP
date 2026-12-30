@@ -112,6 +112,7 @@ PYBIND11_MODULE(_C, module)
         .def("check_ht_routes", &deepep::Session::check_ht_routes, py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("ht_route_check_pending", &deepep::Session::ht_route_check_pending)
         .def("abort_initialization", &deepep::Session::abort_initialization, py::call_guard<py::gil_scoped_release>())
+        .def("abort_local", &deepep::Session::abort_local, py::call_guard<py::gil_scoped_release>())
         .def("close", &deepep::Session::close, py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("instance_id", &deepep::Session::instance_id)
         .def_property_readonly("closed", &deepep::Session::closed)
@@ -122,9 +123,23 @@ PYBIND11_MODULE(_C, module)
         .def_property_readonly("peer_table", &deepep::Session::peer_table)
         .def_property_readonly("peer_access_error", &deepep::Session::peer_access_error);
 #ifdef DEEPEP_BUILD_MEGAMOE
+    using deepep::SymmetricWeightArena;
+    py::class_<SymmetricWeightArena, std::shared_ptr<SymmetricWeightArena>>(module, "_SymmetricWeightArena")
+        .def(py::init<uint64_t, int32_t>(), py::arg("bytes"), py::arg("physical_device"))
+        .def_property_readonly("size", &SymmetricWeightArena::size)
+        .def("local_address", &SymmetricWeightArena::local_address)
+        .def("symmetric_address", &SymmetricWeightArena::symmetric_address)
+        .def("keepalive", [](const std::shared_ptr<SymmetricWeightArena>& arena) {
+            return py::capsule(new std::shared_ptr<void>(arena), "deepep.weight_arena",
+                               [](void* ptr) { delete static_cast<std::shared_ptr<void>*>(ptr); });
+        });
     module.def("create_megamoe_runtime", &deepep::megamoe::create_runtime, py::arg("rank"), py::arg("size"),
                py::arg("bytes"), py::arg("endpoint"), py::arg("timeout"), py::kw_only(), py::arg("bf16") = false,
-               py::arg("backend") = "mte", py::call_guard<py::gil_scoped_release>());
+               py::arg("backend") = "mte", py::arg("udma_qps") = 0, py::arg("udma_port_weighted_qps") = false,
+               py::arg("weight_arena") = nullptr, py::arg("uid") = std::vector<uint8_t>{},
+               py::arg("udma_sparse_lanes") = 0, py::arg("ranks_per_node") = 0,
+               py::arg("udma_token_qps") = 0,
+               py::call_guard<py::gil_scoped_release>());
     module.def("megamoe_workspace_address", &deepep::Session::workspace_address);
 #endif
 #ifdef DEEPEP_BUILD_EP_GMM_FUSED

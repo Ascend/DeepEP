@@ -26,6 +26,25 @@ enum FixedTiming {
     AIV_BW_TOPK_UNPERMUTE,
     AIV_RESET,
     AIV_SAVE_DISPATCH_WEIGHTS,
+    AIC_SHARED_GATE_UP,
+    AIV_SHARED_SWIGLU,
+    AIC_SHARED_DOWN,
+    AIV_SHARED_ADD,
+    AIV_BW_REPLAY_PUBLISH,
+    AIV_BW_REDISPATCH_X,
+    AIC_ROUTE_PREP_WAIT,
+    AIV_SHARED_GATE_WAIT,
+    AIC_SHARED_ACTIVATION_WAIT,
+    AIC_BW_SHARED_DX,
+    AIC_BW_SHARED_INPUTS,
+    AIV_BW_SHARED_SWIGLU,
+    AIC_BW_SHARED_GRADS,
+    AIV_BW_SHARED_ADD,
+    AIC_BW_SHARED_DW2,
+    AIC_BW_SHARED_DW1_GATE,
+    AIC_BW_SHARED_DX_GATE,
+    AIC_BW_SHARED_DW1_UP,
+    AIC_BW_SHARED_DX_UP,
     FIXED_TIMING_COUNT
 };
 
@@ -62,13 +81,49 @@ enum DynamicTimingType {
     AIV_BW_DP_SEND,
     AIV_SYNC_WAIT,
     AIC_SYNC_WAIT,
+    AIV_BW_OWNER_DW1_WAIT,
+    AIV_BW_OWNER_DW1_SUM,
+    AIV_BW_OWNER_DW2_WAIT,
+    AIV_BW_OWNER_DW2_SUM,
+    AIV_W1_STRIPE_READY,
+    AIV_W2_STRIPE_READY,
+    AIV_W1_FIRST_STRIPE_COPY,
+    AIV_W2_FIRST_STRIPE_COPY,
+    AIC_REPLICA_INPUT_WAIT,
+    AIC_REPLICA_W1_WAIT,
+    AIV_REPLICA_W1,
+    AIV_REPLICA_W2,
+    AIV_OWNER_W1_PUSH,
+    AIV_OWNER_W2_PUSH,
+    AIV_BW_REPLICA_W2_PREFETCH,
+    AIV_BW_REPLICA_W1_PREFETCH,
+    AIC_BW_REPLICA_WAIT,
+    AIC_BW_SHARED_MX_GRAD,
+    AIV_BW_SHARED_TOKEN_QUANT,
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+    AIC_PIPELINE_WAIT,
+    AIV_PIPELINE_WAIT,
+    AIC_PIPELINE_PUBLISH,
+    AIV_PIPELINE_PUBLISH,
+#endif
     DYNAMIC_TYPE_COUNT
 };
+
+constexpr int kFirstFlexBalTiming = AIV_BW_OWNER_DW1_WAIT;
+constexpr int kFlexBalTimings = AIV_BW_SHARED_TOKEN_QUANT - kFirstFlexBalTiming + 1;
+constexpr int kUpstreamDynamicTypes = DYNAMIC_TYPE_COUNT - kFlexBalTimings;
 
 constexpr int64_t kMagic = 0x44455054524e5431LL;  // DEPTRNT1
 constexpr int64_t kVersion = 1;
 constexpr int64_t kForwardWaveVersion = 2;
 constexpr int64_t kBackwardWaveVersion = 3;
+// Header[15]: low 8 bits retain path flags. Bit 8 is an explicit
+// detail indicator. High byte identifies the issue-time capture schema.
+#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
+constexpr int64_t kProtocolFlags = (1LL << 16) | (1LL << 8);
+#else
+constexpr int64_t kProtocolFlags = 1LL << 16;
+#endif
 constexpr int kHeaderWords = 16;
 constexpr int kMetadataWords = 7;
 constexpr int kMaxCoreGroups = 64;
@@ -79,9 +134,10 @@ constexpr int kMaxCapacity = 16384;
 struct Layout {
     int cores;
     int capacity;
+    int dynamicTypes = DYNAMIC_TYPE_COUNT;
     constexpr int Items() const
     {
-        return FIXED_TIMING_COUNT + DYNAMIC_TYPE_COUNT * capacity;
+        return FIXED_TIMING_COUNT + dynamicTypes * capacity;
     }
     constexpr int TimingStride() const
     {
@@ -89,7 +145,7 @@ struct Layout {
     }
     constexpr int CountStride() const
     {
-        return (DYNAMIC_TYPE_COUNT + 15) / 16 * 16;
+        return (dynamicTypes + 15) / 16 * 16;
     }
     constexpr int CountsOffset() const
     {
@@ -102,7 +158,7 @@ struct Layout {
     constexpr int64_t Elements(bool withWaves) const
     {
         const int64_t metadataEnd =
-            MetadataOffset() + static_cast<int64_t>(cores) * DYNAMIC_TYPE_COUNT * capacity * kMetadataWords;
+            MetadataOffset() + static_cast<int64_t>(cores) * dynamicTypes * capacity * kMetadataWords;
         return metadataEnd + (withWaves ? static_cast<int64_t>(cores) * ((Items() + 15) / 16 * 16) : 0);
     }
 };

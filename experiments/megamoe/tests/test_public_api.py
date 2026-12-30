@@ -2,6 +2,8 @@
 # Modified by SimpleBright_Man 2026
 
 from contextlib import nullcontext
+import sys
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -174,6 +176,108 @@ def test_ll_prepared_weight_layout(backend, monkeypatch, table):
     with pytest.raises(ValueError, match="modified in-place"):
         api.fp8_fp4_mega_moe(*args, activation_clamp=10)
     forward.assert_called_once()
+
+
+@pytest.mark.parametrize("row_major", [False, True])
+@pytest.mark.parametrize("shared_precision", [None, "bf16", "mxfp8"])
+def test_full_w8_inference_uses_original_forward_abi(backend, monkeypatch, row_major, shared_precision):
+    from deep_ep_experimental.megamoe import _w8a8_api as w8a8_api
+
+    monkeypatch.setattr(sys.modules["torch"], "Tensor", Tensor, raising=False)
+    shared_mx = tuple(object() for _ in range(4))
+    quantize = Mock(side_effect=[shared_mx[:2], shared_mx[2:]])
+    monkeypatch.setitem(sys.modules, "deep_ep_experimental.megamoe._w8a8", SimpleNamespace(_shared_operand=quantize))
+    x = Tensor(np.zeros((17, 1024)), "bfloat16")
+    y = Tensor(np.empty_like(x.data), x.dtype)
+    counts = Tensor([12, 22], "int32")
+    plan = Mock()
+    plan.forward.return_value = (y, counts)
+    ext = SimpleNamespace(
+        build_mode="full",
+        buffer_size=Mock(return_value=2 << 20),
+        training_udma_qps=lambda: 32,
+        ffts_config=lambda: 123,
+        Plan=Mock(return_value=plan),
+    )
+    monkeypatch.setattr(api, "_extension", lambda: ext)
+    monkeypatch.setattr(w8a8_api, "_extension", lambda: ext)
+    monkeypatch.setattr(w8a8_api, "npu_api", api.npu_api)
+    options = dict(num_shared_experts=1, shared_precision=shared_precision) if shared_precision else {}
+    b = api.SymmBuffer(
+        backend.buffer.group,
+        4,
+        17,
+        2,
+        1024,
+        256,
+        mma_type="fp8xfp8",
+        forward_dispatch="udma",
+        forward_combine="udma",
+        **options,
+    )
+    try:
+        assert type(b) is w8a8_api.W8A8Buffer and b._training_api is None
+        ext.buffer_size.assert_called_once_with(2, 2, 17, 2, 1024, False)
+        b.prepare(17)
+        assert ext.Plan.call_args.args[1:8] == (256, 2, 2, 2, 17, False, int(bool(shared_precision)))
+
+        def pair(n, k):
+            w = Tensor(np.zeros((2, k, n) if row_major else (2, n, k)), "float8_e4m3fn")
+            return w, Tensor(np.full((2, n, k // 64, 2), 127), "float8_e8m0fnu")
+
+        a, d = pair(512, 1024), pair(1024, 256)
+        l1, l2 = api.transform_weights_for_mega_moe(a, d, layout="legacy", keep_planar=False, legacy_batch_size=17)
+        assert l1[0] is a[0] and l2[0] is d[0]
+        assert l1[1].shape == (2, 512, 16, 2) and l2[1].shape == (2, 1024, 4, 2)
+        sw1 = Tensor(np.zeros((1, 512, 1024)), "bfloat16") if shared_precision else None
+        sw2 = Tensor(np.zeros((1, 1024, 256)), "bfloat16") if shared_precision else None
+        result = api.mega_moe(
+            x,
+            b.topk_idx,
+            b.topk_weights,
+            l1,
+            l2,
+            b,
+            out=y,
+            shared_l1_weights=sw1,
+            shared_l2_weights=sw2,
+            activation_clamp=10,
+        )
+        assert result == (y, counts)
+        expected_mx = shared_mx if shared_precision == "mxfp8" else ()
+        plan.forward.assert_called_once_with(
+            x,
+            None,
+            b.topk_idx,
+            b.topk_weights,
+            a[0],
+            d[0],
+            l1[1],
+            l2[1],
+            None,
+            sw1,
+            sw2,
+            None,
+            None,
+            y,
+            False,
+            10.0,
+            shared_mx=expected_mx,
+            udma_stages=3,
+        )
+        with pytest.raises(ValueError, match="activation_clamp"):
+            api.mega_moe(x, b.topk_idx, b.topk_weights, l1, l2, b, activation_clamp=float("nan"))
+        if shared_precision:
+            with pytest.raises(ValueError, match="original BF16"):
+                api.fp8_fp4_mega_moe(y, l1, l2, b, sw1, sw2)
+        else:
+            stats = Tensor([0, 0], "int32")
+            assert api.fp8_fp4_mega_moe(y, l1, l2, b, cumulative_local_expert_recv_stats=stats) is None
+            assert plan.forward.call_args.args[14:] == (False, None)
+            assert plan.forward.call_args.kwargs == {"shared_mx": (), "udma_stages": 3}
+            assert stats.tolist() == [12, 22]
+    finally:
+        b.destroy()
 
 
 def test_store_group_public_configuration_and_prepare_without_process_group(backend, monkeypatch):
@@ -551,3 +655,44 @@ def test_urma_clos_env_validation_and_consensus(backend, monkeypatch):
             make_urma_buf()
     finally:
         backend.dist.all_gather_object = orig_gather
+
+
+@pytest.mark.parametrize("tokens", [16384, 16385, 49152, 65536])
+def test_bf16_large_source_capacity_reaches_native(backend, tokens):
+    backend.ext.bf16_enabled = True
+    backend.ext.bf16_buffer_size = Mock(return_value=2 << 20)
+    buf = api.SymmBuffer(
+        backend.buffer.group,
+        4,
+        tokens,
+        2,
+        1024,
+        256,
+        mma_type="bf16xbf16",
+        need_grad=True,
+        max_recv_tokens=4 * tokens,
+    )
+    try:
+        assert buf.num_max_tokens_per_rank == tokens
+        backend.ext.bf16_buffer_size.assert_called_once_with(tokens, 1024, 256, 2, 2, 2, 4 * tokens, True)
+    finally:
+        buf.destroy()
+
+
+@pytest.mark.parametrize("tokens", [0, 65537])
+def test_bf16_invalid_source_capacity_fails_before_native(backend, tokens):
+    backend.ext.bf16_enabled = True
+    backend.ext.bf16_buffer_size = Mock(return_value=2 << 20)
+    with pytest.raises(ValueError, match=r"num_max_tokens_per_rank.*\[1, 65536\]"):
+        api.SymmBuffer(
+            backend.buffer.group,
+            4,
+            tokens,
+            2,
+            1024,
+            256,
+            mma_type="bf16xbf16",
+            need_grad=True,
+            max_recv_tokens=128,
+        )
+    backend.ext.bf16_buffer_size.assert_not_called()

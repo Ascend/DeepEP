@@ -6,7 +6,8 @@
 
 #include <stdint.h>
 
-template <class Schema>
+// A schema can reserve a contiguous range for optional instrumentation.
+template <class Schema, int OptionalFirst = 0, int OptionalCount = 0>
 class BasicAscendTimerDevice {
 public:
     using SchemaType = Schema;
@@ -14,12 +15,14 @@ public:
     using FixedTiming = typename Schema::FixedTiming;
 
     __aicore__ inline void Init(GM_ADDR timerAddr, int cores = Schema::N_CORE_COUNT,
-                                int capacity = Schema::MAX_DYNAMIC_ITER, bool recordWaveIds = Schema::kWaveIds)
+                                int capacity = Schema::MAX_DYNAMIC_ITER, bool recordWaveIds = Schema::kWaveIds,
+                                bool recordOptional = true)
     {
 #ifdef DEEPEP_MEGAMOE_TIMER
         timerAddr_ = timerAddr;
         coreCount_ = cores;
         capacity_ = capacity;
+        recordOptional_ = recordOptional;
 #else
         timerAddr_ = nullptr;
         coreId_ = -1;
@@ -68,6 +71,34 @@ public:
 #endif
     }
 
+    // Diagnostic scopes must restore the enclosing tile's metadata. This does
+    // not change its active span, counters, or synchronization state.
+    struct MetadataContext {
+        int expert, nTile, source;
+        uint32_t slice, row, rows, tileM, tileN, kStart, kCount, nStart, nCount, flags;
+    };
+    __aicore__ inline int PhysicalCoreId() const { return coreId_; }
+    __aicore__ inline MetadataContext SaveMetadataContext() const
+    {
+        return {expert_, nTile_, sourceRank_, sliceRow_, rowStart_, rows_, tileM_, tileN_,
+                kStart_, kCount_, nStart_, nCount_, taskFlags_};
+    }
+    __aicore__ inline void RestoreMetadataContext(const MetadataContext& c)
+    {
+        expert_ = c.expert; nTile_ = c.nTile; sourceRank_ = c.source;
+        sliceRow_ = c.slice; rowStart_ = c.row; rows_ = c.rows;
+        tileM_ = c.tileM; tileN_ = c.tileN; kStart_ = c.kStart; kCount_ = c.kCount;
+        nStart_ = c.nStart; nCount_ = c.nCount; taskFlags_ = c.flags;
+    }
+    __aicore__ inline void SetScopedTask(int expert, uint32_t row, uint32_t rows, uint32_t n,
+                                       uint32_t cols, uint32_t depth, uint32_t flags)
+    {
+        SetSlice(expert, row, rows);
+        SetTaskShape(256, 256, 0, depth, cols);
+        SetTaskContext(-1, flags);
+        nStart_ = n; nTile_ = n == uint32_t(-1) ? -1 : int(n / 256);
+    }
+
     __aicore__ inline void SetTaskShape(uint32_t tileM, uint32_t tileN, uint32_t kStart = 0, uint32_t kCount = 0,
                                         uint32_t nCount = 0)
     {
@@ -88,13 +119,13 @@ public:
     __aicore__ inline int BeginInterval(typename Schema::DynamicTimingType type)
     {
         if (!Enabled()) return -1;
-        AscendC::PipeBarrier<PIPE_ALL>();
+        if constexpr (!Schema::kIndependentSpans) AscendC::PipeBarrier<PIPE_ALL>();
         return BeginRaw(static_cast<int>(type), AscendC::GetSystemCycle(), waveId_);
     }
     __aicore__ inline void EndInterval(typename Schema::DynamicTimingType type, int index)
     {
         if (!Enabled() || index < 0) return;
-        AscendC::PipeBarrier<PIPE_ALL>();
+        if constexpr (!Schema::kIndependentSpans) AscendC::PipeBarrier<PIPE_ALL>();
         EndRaw(static_cast<int>(type), index, AscendC::GetSystemCycle());
     }
 
@@ -182,7 +213,7 @@ public:
         if (!Enabled() || timingId < 0 || timingId >= Schema::FIXED_TIMING_COUNT) {
             return;
         }
-        AscendC::PipeBarrier<PIPE_ALL>();
+        if constexpr (!Schema::kIndependentSpans) AscendC::PipeBarrier<PIPE_ALL>();
         WriteWave(timingId, Schema::NO_WAVE);
         WriteStart(timingId, AscendC::GetSystemCycle());
     }
@@ -193,7 +224,7 @@ public:
         if (!Enabled() || timingId < 0 || timingId >= Schema::FIXED_TIMING_COUNT) {
             return;
         }
-        AscendC::PipeBarrier<PIPE_ALL>();
+        if constexpr (!Schema::kIndependentSpans) AscendC::PipeBarrier<PIPE_ALL>();
         WriteEnd(timingId, AscendC::GetSystemCycle());
     }
 
@@ -203,7 +234,7 @@ public:
         if (!Enabled()) {
             return;
         }
-        AscendC::PipeBarrier<PIPE_ALL>();
+        if constexpr (!Schema::kIndependentSpans) AscendC::PipeBarrier<PIPE_ALL>();
         activeType_ = static_cast<int>(type);
         activeWaveId_ = waveId_;
         activeIndex_ = BeginRaw(activeType_, AscendC::GetSystemCycle(), activeWaveId_);
@@ -214,7 +245,7 @@ public:
         if (!Enabled() || activeType_ != static_cast<int>(type)) {
             return;
         }
-        AscendC::PipeBarrier<PIPE_ALL>();
+        if constexpr (!Schema::kIndependentSpans) AscendC::PipeBarrier<PIPE_ALL>();
         EndRaw(activeType_, activeIndex_, AscendC::GetSystemCycle());
         activeType_ = -1;
         activeIndex_ = -1;
@@ -222,7 +253,8 @@ public:
 
     __aicore__ inline bool BeginWait(typename Schema::DynamicTimingType type)
     {
-        if (!Enabled() || (!Schema::kStandaloneWait && activeType_ < 0) || waitType_ >= 0) {
+        if (!Enabled() || (!Schema::kStandaloneWait && activeType_ < 0) || waitType_ >= 0 ||
+            StoredType(static_cast<int>(type)) < 0) {
             return false;
         }
         // GM flag 轮询已通过原有同步确认数据就绪；此处不新增 PIPE_ALL，
@@ -272,20 +304,35 @@ public:
             return;
         }
         for (int typeId = 0; typeId < Schema::DYNAMIC_TYPE_COUNT; ++typeId) {
-            int32_t index = CountsOffset() + coreId_ * CountStride() + typeId;
-            WriteValue(index, dynamicCounts_[typeId]);
+            const int stored = StoredType(typeId);
+            if (stored >= 0) WriteValue(CountsOffset() + coreId_ * CountStride() + stored, dynamicCounts_[typeId]);
         }
     }
 
 private:
     int coreCount_ = Schema::N_CORE_COUNT;
     int capacity_ = Schema::MAX_DYNAMIC_ITER;
+    bool recordOptional_ = true;
     uint32_t tileM_ = 256, tileN_ = 256, kStart_ = 0, kCount_ = 0, nStart_ = 0, nCount_ = 0;
     int sourceRank_ = -1;
     uint32_t taskFlags_ = 0;
+    __aicore__ inline int StoredType(int type) const
+    {
+        if constexpr (OptionalCount != 0) {
+            if (!recordOptional_ && type >= OptionalFirst)
+                return type < OptionalFirst + OptionalCount ? -1 : type - OptionalCount;
+        }
+        return type;
+    }
+
+    __aicore__ inline int StoredTypeCount() const
+    {
+        return Schema::DYNAMIC_TYPE_COUNT - (recordOptional_ ? 0 : OptionalCount);
+    }
+
     __aicore__ inline int TimingItems() const
     {
-        return Schema::FIXED_TIMING_COUNT + Schema::DYNAMIC_TYPE_COUNT * capacity_;
+        return Schema::FIXED_TIMING_COUNT + StoredTypeCount() * capacity_;
     }
     __aicore__ inline int TimingStride() const
     {
@@ -293,7 +340,7 @@ private:
     }
     __aicore__ inline int CountStride() const
     {
-        return (Schema::DYNAMIC_TYPE_COUNT + 15) / 16 * 16;
+        return (StoredTypeCount() + 15) / 16 * 16;
     }
     __aicore__ inline int CountsOffset() const
     {
@@ -305,7 +352,7 @@ private:
     }
     __aicore__ inline int WaveOffset() const
     {
-        return MetadataOffset() + coreCount_ * Schema::DYNAMIC_TYPE_COUNT * capacity_ * Schema::kMetadataWords;
+        return MetadataOffset() + coreCount_ * StoredTypeCount() * capacity_ * Schema::kMetadataWords;
     }
     __aicore__ inline int WaveStride() const
     {
@@ -334,8 +381,8 @@ private:
         if (expert_ < 0) {
             return;
         }
-        int offset = MetadataOffset() +
-                     ((coreId_ * Schema::DYNAMIC_TYPE_COUNT + typeId) * capacity_ + index) * Schema::kMetadataWords;
+        const int offset = MetadataOffset() +
+                           ((coreId_ * StoredTypeCount() + StoredType(typeId)) * capacity_ + index) * Schema::kMetadataWords;
         WriteValue(offset, static_cast<int64_t>((static_cast<uint64_t>(expert_ + 1) << 32) | rowStart_));
         WriteValue(offset + 1, static_cast<int64_t>((static_cast<uint64_t>(nTile_ + 1) << 32) | rows_));
         if constexpr (Schema::kMetadataWords > 2) {
@@ -345,13 +392,23 @@ private:
             WriteValue(offset + 5, (static_cast<uint64_t>(sourceRank_ + 1) << 32) | taskFlags_);
             WriteValue(offset + 6,
                        typeId == waitType_ && activeType_ >= 0
-                           ? (static_cast<uint64_t>(activeType_ + 1) << 32) | static_cast<uint32_t>(activeIndex_ + 1)
+                           ? (static_cast<uint64_t>(StoredType(activeType_) + 1) << 32) |
+                                 static_cast<uint32_t>(activeIndex_ + 1)
                            : 0);
         }
     }
 
-    __aicore__ inline int BeginRaw(int typeId, int64_t cycle, int64_t wave)
+    // Keep GetSystemCycle and the existing waits at the call sites. On the
+    // fused training path share only the dynamic record bookkeeping and GM
+    // stores across tile, passive, span, and wait scopes.
+#if defined(DEEPEP_MEGAMOE_TIMER) && defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+#define DEEPEP_ASCEND_TIMER_RECORD __attribute__((noinline))
+#else
+#define DEEPEP_ASCEND_TIMER_RECORD inline
+#endif
+    __aicore__ DEEPEP_ASCEND_TIMER_RECORD int BeginRaw(int typeId, int64_t cycle, int64_t wave)
     {
+        if (StoredType(typeId) < 0) return -1;
         int index = dynamicCounts_[typeId]++;
         // 即使溢出也保留实际计数，主机必须报错，不能静默输出截断流水。
         if (index >= capacity_) {
@@ -363,16 +420,18 @@ private:
         return index;
     }
 
-    __aicore__ inline void EndRaw(int typeId, int index, int64_t cycle)
+    __aicore__ DEEPEP_ASCEND_TIMER_RECORD void EndRaw(int typeId, int index, int64_t cycle)
     {
         if (index >= 0) {
             WriteEnd(DynamicTimingIndex(typeId, index), cycle);
         }
     }
 
+#undef DEEPEP_ASCEND_TIMER_RECORD
+
     __aicore__ inline int DynamicTimingIndex(int typeId, int taskIndex) const
     {
-        return Schema::FIXED_TIMING_COUNT + typeId * capacity_ + taskIndex;
+        return Schema::FIXED_TIMING_COUNT + StoredType(typeId) * capacity_ + taskIndex;
     }
 
     __aicore__ inline int32_t BufferIndex(int timingId) const

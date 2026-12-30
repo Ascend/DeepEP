@@ -24,6 +24,7 @@ struct PeerRowLayout {
     Prefix countsPrefix, sourcePrefix;
     uint32_t peers, experts, rank;
     uint32_t ranksPerNode = 0;
+    bool fastCut = false;
 
     MEGA_MOE_PEER_HOST_DEVICE inline uint32_t SourceRow(const Slice& s, const MegaMoeImpl::PeerTransfer& t) const
     {
@@ -45,7 +46,7 @@ struct PeerRowLayout {
         const auto& limits = MegaMoeImpl::GetCachedPeerRowLimits(cache, counts, slice.expert, peers);
         MegaMoeImpl::PeerTransferCursor<PeerCounts<Prefix>> cursor(
             counts, limits, slice.row, slice.row + slice.rows, static_cast<uint32_t>(begin - expertBase),
-            static_cast<uint32_t>(end - expertBase), peers, rank, ranksPerNode);
+            static_cast<uint32_t>(end - expertBase), peers, rank, ranksPerNode, fastCut);
         MegaMoeImpl::PeerTransfer transfer{};
         while (cursor.Next(transfer)) {
             visit(transfer, expertBase + transfer.destinationRow);
@@ -97,7 +98,8 @@ template <class Counts>
 class PeerRowCursor {
 public:
     MEGA_MOE_PEER_HOST_DEVICE inline PeerRowCursor(const Counts& counts, uint32_t peers, uint32_t rank, uint32_t groups,
-                                                   uint32_t rows, uint32_t firstSliceRows, uint32_t begin, uint32_t end)
+                                                   uint32_t rows, uint32_t firstSliceRows, uint32_t begin, uint32_t end,
+                                                   bool fastCut = false)
         : counts_(counts),
           limits_(MegaMoeImpl::GetPeerRowLimits(counts, peers)),
           peers_(peers),
@@ -106,7 +108,8 @@ public:
           rows_(rows),
           firstSliceRows_(firstSliceRows),
           next_(begin),
-          end_(end)
+          end_(end),
+          fastCut_(fastCut)
     {
     }
 
@@ -116,7 +119,7 @@ public:
             const auto slice = PeerSliceAt(next_, rows_, firstSliceRows_, groups_);
             const uint32_t stop = end_ < slice.end ? end_ : slice.end;
             MegaMoeImpl::PeerTransferCursor<Counts> cursor(counts_, limits_, slice.begin, slice.end, next_, stop,
-                                                           peers_, rank_);
+                                                           peers_, rank_, 0U, fastCut_);
             if (cursor.Next(transfer)) {
                 next_ = transfer.destinationRow + transfer.rowCount;
                 return true;
@@ -130,5 +133,6 @@ private:
     const Counts& counts_;
     MegaMoeImpl::PeerRowLimits limits_;
     uint32_t peers_, rank_, groups_, rows_, firstSliceRows_, next_, end_;
+    bool fastCut_ = false;
 };
 }  // namespace MegaMoeBF16Impl::Wave

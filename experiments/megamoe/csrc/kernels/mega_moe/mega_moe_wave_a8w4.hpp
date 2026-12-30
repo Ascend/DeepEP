@@ -16,17 +16,16 @@ namespace MegaMoeImpl {
 
 #define TemplateMegaMoeA8W4WaveTypeClass                                                                    \
     typename XType, typename OutputType, typename TopkWeightsType, typename Weight1Type, int32_t QuantMode, \
-        int32_t CombineQuantMode, bool TopkWeightsPrefetch, bool FuseGateUp, typename SharedWeightType
-#define TemplateMegaMoeA8W4WaveTypeFunc                                                                            \
-    XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, CombineQuantMode, TopkWeightsPrefetch, FuseGateUp, \
-        SharedWeightType
+        int32_t CombineQuantMode, bool TopkWeightsPrefetch, bool FuseGateUp
+#define TemplateMegaMoeA8W4WaveTypeFunc \
+    XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, CombineQuantMode, TopkWeightsPrefetch, FuseGateUp
 
-template <TemplateMegaMoeA8W4WaveTypeClass = Weight1Type>
+template <TemplateMegaMoeA8W4WaveTypeClass>
 class MegaMoeA8W4Wave : public MegaMoe<XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, CombineQuantMode,
-                                       TopkWeightsPrefetch, SharedWeightType> {
+                                       TopkWeightsPrefetch> {
 private:
-    using MegaMoeBase = MegaMoe<XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, CombineQuantMode,
-                                TopkWeightsPrefetch, SharedWeightType>;
+    using MegaMoeBase =
+        MegaMoe<XType, OutputType, TopkWeightsType, Weight1Type, QuantMode, CombineQuantMode, TopkWeightsPrefetch>;
     friend MegaMoeBase;
 
 public:
@@ -122,7 +121,7 @@ private:
     }
     __aicore__ inline bool UsesGmm2WaveLag() const
     {
-        return commonConfig_.tokenNum > 256U;
+        return commonConfig_.tokenNum >= 4096U;
     }
     __aicore__ inline void ProcessAiv1PriorityStages(int32_t& readySequence);
     __aicore__ inline bool IsPositionWithinWave(const ExpertTokenPosition& position, uint32_t waveMGroupCount) const
@@ -292,6 +291,7 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
             return false;
         }
     }
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 
     uint32_t rows = static_cast<uint32_t>(cursor.slice.end.globalTokenIndex - begin.globalTokenIndex);
     ExpertLoopState state = CreateExpertLoopState(commonConfig_);
@@ -327,7 +327,7 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
     uint32_t rows = static_cast<uint32_t>(cursor.slice.end.globalTokenIndex - begin.globalTokenIndex);
     // 只轮换当前 AIV1 的通信任务，不修改成员中的物理核编号。
     // 输入是 Combine 自己的逻辑 wave（cursor.wave），不是当前 Dispatch/GMM1 的进度；
-    // 单卡 token 数超过 256 时 GMM2 滞后一轮，使用其他阶段的 wave 会把同批输出分给错误的 owner。
+    // BS>=4096 时 GMM2 滞后一轮，使用其他阶段的 wave 会把同一批输出分给错误的 owner。
     // GMM2 反向分核、通信 owner 轮换都不改变 slice 的身份和实际生产核数量。
     auto combineJob = waveCombineJob_;
     if (combineJob.totalJobs != 0U && combineJob.jobIndex < combineJob.totalJobs) {
@@ -351,6 +351,7 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
         static_cast<int32_t>(GetTokenCombineProducerCount(commonConfig_, waveCombineJob_, rows))) {
         return false;
     }
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     ExpertLoopState state = CreateExpertLoopState(commonConfig_);
     state.expertIdx = begin.expertIdx;
     state.globalTokenStartIndex = begin.globalTokenIndex - begin.tokenIndexInExpert;
@@ -544,7 +545,8 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
 
     ExpertTokenPosition dispatchPosition{};
 
-    // 单卡 token 数超过 256 时，W4A8 的 GMM2 消费上一轮 Wave，并在末尾处理最后一轮。
+    // GMM2 滞后一拍门控：与 A8W8 的 GMM2_LAG_MIN_TOKEN_NUM(4096) 同门槛；
+    // 关闭态与现役"当前 Wave 完成后立即消费"逐字等价。
     const bool gmm2LagActive = UsesGmm2WaveLag();
     ExpertTokenPosition prevWaveBeginPosition{};
     ExpertTokenPosition prevWaveEndPosition{};

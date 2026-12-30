@@ -42,6 +42,15 @@ size_t page_granularity = 1ULL << 30;
 std::string fault;
 std::vector<std::string> physical_calls;
 bool huge_registered = false;
+bool test_uid = false;
+bool test_arena = false;
+void check_uid(int mode, const aclshmemx_init_attr_t& attr)
+{
+    assert(mode == ACLSHMEMX_INIT_WITH_UNIQUEID && attr.ip_port[0] == 0);
+    const auto* bytes = static_cast<const uint8_t*>(attr.comm_args);
+    assert(bytes != nullptr);
+    for (size_t i = 0; i < sizeof(aclshmemx_uniqueid_t); ++i) assert(bytes[i] == uint8_t(i + 1));
+}
 template <class Action>
 void fails(Action action)
 {
@@ -57,6 +66,18 @@ void fails(Action action)
 int aclrtGetCurrentContext(aclrtContext* context)
 {
     *context = current_context;
+    return 0;
+}
+int aclrtSetCurrentContext(aclrtContext context)
+{
+    current_context = context;
+    return 0;
+}
+int aclrtMemExportToShareableHandleV2(aclrtDrvMemHandle handle, uint64_t flags, int type, aclrtMemFabricHandle* fabric)
+{
+    assert(handle != nullptr && flags == ACL_RT_VMM_EXPORT_FLAG_DISABLE_PID_VALIDATION);
+    assert(type == ACL_MEM_SHARE_HANDLE_TYPE_FABRIC && fabric != nullptr);
+    fabric->words[0] = reinterpret_cast<uintptr_t>(handle);
     return 0;
 }
 const char* aclrtGetSocName()
@@ -95,6 +116,7 @@ int aclrtMallocPhysical(aclrtDrvMemHandle* handle, size_t bytes, const aclrtPhys
 }
 int aclrtReserveMemAddress(void** addr, size_t bytes, size_t alignment, void* requested, uint64_t flags)
 {
+    if (test_arena) physical_bytes = bytes;
     assert(bytes == physical_bytes && alignment == 0 && requested == nullptr && flags == 0);
     physical_calls.push_back("reserve");
     if (fault == "reserve") return -1;
@@ -137,6 +159,19 @@ int aclshmemx_init_attr_with_buffers(int mode, aclshmemx_init_attr_t* attr, cons
                                      size_t count)
 {
     assert(attr->runtime_config.udma_shared_jetty == ACLSHMEM_CONFIG_ENABLED);
+    if (test_arena) {
+        check_uid(mode, *attr);
+        assert(attr->local_mem_size == expected_bytes && attr->n_pes == expected_world);
+        assert(count == 1 && descriptors->addr == source_address && descriptors->size == physical_bytes);
+        assert(descriptors->optional_attr->fabric_handle && descriptors->optional_attr->mem_handle == &physical_token);
+#ifdef ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS
+        assert(attr->runtime_config.udma_port_weighted_qps == ACLSHMEM_CONFIG_ENABLED);
+#endif
+        assert(qp_count == 32 && mask_calls == 1 && peer_masks.empty());
+        aclshmemx_instance_ctx_set(attr->instance_id);
+        initialized = 2;
+        return 0;
+    }
     assert(mode == ACLSHMEMX_INIT_WITH_DEFAULT || mode == ACLSHMEMX_INIT_WITH_MPI);
     aclshmemx_instance_ctx_set(attr->instance_id);
     assert(attr->n_pes == expected_world && attr->local_mem_size == 0 && count == 1);
@@ -163,10 +198,18 @@ int aclshmemx_init_status()
 {
     return initialized;
 }
-int aclshmemx_init_attr(int, aclshmemx_init_attr_t* attr)
+bool test_weighted_training = false;
+int aclshmemx_init_attr(int mode, aclshmemx_init_attr_t* attr)
 {
+    if (test_uid) check_uid(mode, *attr);
+    if (test_weighted_training && !test_uid) assert(mode == ACLSHMEMX_INIT_WITH_DEFAULT);
     aclshmemx_instance_ctx_set(attr->instance_id);
     shared_jetty = attr->runtime_config.udma_shared_jetty;
+#ifdef ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS
+    bool expect_weighted = qp_count && test_weighted_training;
+    assert(attr->runtime_config.udma_port_weighted_qps ==
+           (expect_weighted ? ACLSHMEM_CONFIG_ENABLED : ACLSHMEM_CONFIG_DEFAULT));
+#endif
     if (!qp_count) {
         assert(shared_jetty == ACLSHMEM_CONFIG_DEFAULT && mask_calls == 0);
     } else {
@@ -198,7 +241,7 @@ extern "C" int aclshmemx_get_qp_net_layer(data_op_engine_type_t engine, int peer
 }
 int aclshmemx_set_qp_num(data_op_engine_type_t engine, uint32_t count)
 {
-    assert(engine == ACLSHMEM_DATA_OP_UDMA && (count == 1 || count == 32) && initialized == 0);
+    assert(engine == ACLSHMEM_DATA_OP_UDMA && (count == 1 || count == 32 || count == 56) && initialized == 0);
     qp_count = count;
     return 0;
 }
@@ -660,6 +703,76 @@ int main(int argc, char** argv)
         assert(unmapped->peer_access_error().find("without MTE mappings: 1") != std::string::npos);
         unmapped->close();
         assert(!deepep::Session::busy());
+    } else if (mode == "megamoe-uid" || mode == "megamoe-train-uid" || mode == "megamoe-arena-uid") {
+        test_uid = true;
+        test_arena = mode == "megamoe-arena-uid";
+        std::vector<uint8_t> uid(sizeof(aclshmemx_uniqueid_t));
+        for (size_t i = 0; i < uid.size(); ++i) uid[i] = uint8_t(i + 1);
+        fails([&]() { deepep::megamoe::create_runtime(0, 2, expected_bytes, "", 30, false, "mte", 0, false, {}, {1}); });
+        assert(!allocations && !deepep::Session::busy());
+        auto arena = test_arena ? std::make_shared<deepep::SymmetricWeightArena>(1ULL << 30, 3) : nullptr;
+        const bool training = test_arena || mode == "megamoe-train-uid";
+#ifdef ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS
+        const bool weighted = test_arena;
+#else
+        // Unweighted UDMA and UNIQUEID must still work with the original SDK.
+        const bool weighted = false;
+#endif
+        auto session = deepep::megamoe::create_runtime(0, 2, expected_bytes, "", 30, training, "mte",
+                                                       test_arena ? 32 : 0, weighted, arena, uid);
+        if (arena) assert(arena->symmetric_address(0, 1) == reinterpret_cast<uintptr_t>(symmetric_address));
+        session->close();
+        if (arena) fails([&]() { arena->symmetric_address(0, 1); });
+        assert(frees == 1 && finalized == 1 && !deepep::Session::busy());
+    } else if (mode == "megamoe-train-udma") {
+        const std::string endpoint = "test-endpoint";
+        fails([&]() { deepep::megamoe::create_runtime(0, 2, expected_bytes, endpoint, 30, true, "mte", 0, true); });
+        assert(allocations == 0 && !deepep::Session::busy());
+        auto create_weighted = [&]() {
+            return deepep::megamoe::create_runtime(0, 2, expected_bytes, endpoint, 30, true, "mte", 32, true);
+        };
+#ifdef ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS
+        test_weighted_training = true;
+        auto session = create_weighted();
+        assert(qp_count == 32 && shared_jetty == ACLSHMEM_CONFIG_ENABLED && allocations == 1);
+        assert(!session->sparse_qp_enabled());
+        session->close();
+        assert(frees == 1 && finalized == 1 && !deepep::Session::busy());
+#if defined(ACLSHMEM_HAS_UDMA_ON_DEMAND_QP0) && defined(ACLSHMEM_HAS_UDMA_SPARSE_PORT_WEIGHTED_QPS)
+        // With DEEPEP_SHMEM_DENSE_QPS=1, sparse MegaMoE requests fall back to dense.
+        auto dense_override = deepep::megamoe::create_runtime(
+            0, 2, expected_bytes, endpoint, 30, true, "mte", 56, true, {}, {}, 4, 8, 32);
+        assert(qp_count == 56 && shared_jetty == ACLSHMEM_CONFIG_ENABLED && !dense_override->sparse_qp_enabled());
+        assert(mask_calls == 2 && peer_masks.empty());
+        dense_override->close();
+        assert(frees == 2 && finalized == 2 && !deepep::Session::busy());
+
+        // Sparse MegaMoE training UDMA selects per-peer XOR quartet masks while preserving 24:8.
+        unsetenv("DEEPEP_SHMEM_DENSE_QPS");
+        auto sparse = deepep::megamoe::create_runtime(
+            0, 2, expected_bytes, endpoint, 30, true, "mte", 56, true, {}, {}, 4, 8, 32);
+        assert(qp_count == 56 && shared_jetty == ACLSHMEM_CONFIG_ENABLED && sparse->sparse_qp_enabled());
+        assert(peer_masks.size() == 2 && peer_masks[0] == 0ULL && peer_masks[1] != 0ULL &&
+               (peer_masks[1] >> 56) == 0ULL);
+        sparse->close();
+        assert(frees == 3 && finalized == 3 && !deepep::Session::busy());
+
+        // Failed setup installs the mask before SHMEM initialization.
+        fault = "masks";
+        fails([&]() {
+            deepep::megamoe::create_runtime(0, 2, expected_bytes, endpoint, 30, true, "mte", 56, true, {}, {}, 4, 8, 32);
+        });
+        assert(!peer_masks.empty() && !deepep::Session::busy());
+        fault.clear();
+        auto retry = create_weighted();
+        assert(mask_calls == 5 && peer_masks.empty() && !retry->sparse_qp_enabled());
+        retry->close();
+        test_weighted_training = false;
+#endif
+#else
+        fails(create_weighted);
+        assert(allocations == 0 && !deepep::Session::busy());
+#endif
     } else if (mode == "megamoe-train") {
         // Training has its own range/window contract and shares process exclusion.
         expected_world = 768;

@@ -32,13 +32,12 @@ class A8W4MatmulPipeline {
     using C = typename Config::KernelConfig;
     using A = typename C::ElementAType;
     using W = typename C::ElementBType;
-    static constexpr bool PACKED_WEIGHT = std::is_same_v<W, __fp4e2m1x2>;
     using Out = typename C::ElementCType;
     using SA = typename C::ElementMxScaleAType;
     using SB = typename C::ElementMxScaleBType;
     using Arch = Catlass::Arch::Ascend950;
     using LayoutA = CatlassGroupedMatmulLayouts::LayoutA;
-    using LayoutB = CatlassGroupedMatmulLayouts::LayoutB<PACKED_WEIGHT, true>;
+    using LayoutB = CatlassGroupedMatmulLayouts::LayoutB<true, true>;
     using LayoutC = CatlassGroupedMatmulLayouts::LayoutC;
     using LayoutScaleA = CatlassGroupedMatmulLayouts::LayoutScaleA;
     using LayoutScaleB = CatlassGroupedMatmulLayouts::LayoutScaleB;
@@ -52,7 +51,7 @@ class A8W4MatmulPipeline {
                                                      ScaleALayout, SB, ScaleBLayout, Out, LayoutC, void, false,
                                                      Catlass::Gemm::Tile::ScaleGranularity::PER_TENSOR>;
     using Policy = Catlass::Gemm::MmadA8W4Mx<Arch, true, false, 16, 1, 2, 2, 2, 2>;
-    using Mmad = Catlass::Gemm::Block::MegaMoeBlockMmadA8W4<Policy, L1, L0, A, A, Out, void, TileCopy, PACKED_WEIGHT>;
+    using Mmad = Catlass::Gemm::Block::MegaMoeBlockMmadA8W4<Policy, L1, L0, A, A, Out, void, TileCopy>;
     using Prologue =
         Catlass::Gemm::Block::MegaMoeBlockPrologueA8W4<Arch, 2, Catlass::Gemm::GemmType<W, LayoutB>,
                                                        Catlass::Gemm::GemmType<A, LayoutDequantizedB>, L1, TileCopy>;
@@ -203,7 +202,7 @@ protected:
     {
         auto b = Tensor<W>(addr_.bGlobal, block_.params.layoutPrologueB);
         auto tileB = tla::GetTile(b, tla::MakeCoord(0, weightN), tla::MakeShape(config_.k, cols));
-        block_.op(tileB, Catlass::GemmCoord{rows, cols, config_.k}, block_.params, config_.m < 256U, weightN);
+        block_.op(tileB, Catlass::GemmCoord{rows, cols, config_.k}, block_.params, config_.m < 256U);
     }
 };
 

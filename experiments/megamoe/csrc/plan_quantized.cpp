@@ -169,7 +169,8 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
     t.clampLimit = std::numeric_limits<float>::max();
     t.groupedMatmulMode = is_a8w4 ? MegaMoeImpl::GROUPED_MATMUL_MODE_A8W4 : MegaMoeImpl::GROUPED_MATMUL_MODE_GENERAL;
     t.topoType = MegaMoeImpl::TOPO_TYPE_MTE;
-    t.sharedExpertNum = static_cast<uint32_t>(shared_experts);
+    // W8A8 carries its shared projections in SharedBF16Args; W4A8 uses the tiling field.
+    t.sharedExpertNum = is_a8w4 ? static_cast<uint32_t>(shared_experts) : 0U;
     t.combineSyncSlotCountPerExpert = 0;
     t.topkWeightsPrefetch = 0;
     t.maxTilesPerExpert = 0;
@@ -212,23 +213,6 @@ MegaMoeTilingData MakeTiling(int64_t bs, int64_t h, int64_t hidden_dim, int64_t 
 
 }  // namespace
 
-uint32_t InferenceMaxRecvTokens(uint32_t max_tokens, uint32_t world, uint32_t topk, uint32_t local_experts)
-{
-    // Each source token can select each local expert at most once.
-    const uint64_t rows = uint64_t(max_tokens) * world * std::min(topk, local_experts);
-    TORCH_CHECK(rows <= UINT32_MAX, "Inference receive capacity exceeds 32-bit tiling");
-    return static_cast<uint32_t>(rows);
-}
-
-void FillPeerAddresses(uint64_t* addresses, void* window, int64_t world)
-{
-    for (int64_t peer = 0; peer < world; ++peer) {
-        void* address = aclshmem_ptr(window, static_cast<int32_t>(peer));
-        TORCH_CHECK(address != nullptr, "MegaMoE cannot resolve SHMEM peer ", peer);
-        addresses[peer] = reinterpret_cast<uint64_t>(address);
-    }
-}
-
 Plan::~Plan() = default;
 
 void Plan::warmup_jit(uint32_t shared_mode)
@@ -250,9 +234,19 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
            uint64_t symmetric_address, int64_t symmetric_bytes, int64_t local_rank, bool route_weight_before_quant,
            bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint, const std::string& backend,
            c10::optional<torch::Tensor> context_hint, int64_t shared_intermediate, bool is_a4w4, uint64_t ll_channels,
-           uint32_t protocol_bs, bool all_equal, uint32_t wave_rows, bool prefix_capable)
-    : backend_name_(backend), ffts_(ffts)
+           uint32_t protocol_bs, bool all_equal, uint32_t wave_rows, bool prefix_capable,
+           bool w8a8_training, int64_t max_recv_tokens, bool route_weight_before_gmm2)
+    : w8a8_training_(w8a8_training), backend_name_(backend), ffts_(ffts)
 {
+    if (w8a8_training || route_weight_before_gmm2) {
+        TORCH_CHECK(backend == "mte" && local_rank == -1 && !route_weight_before_quant && !variable_token_counts &&
+                        !is_a4w4 && ll_channels == 0 && wave_rows == 0 && !prefix_capable,
+                    "W8A8 training / pre-GMM2 route weighting requires MTE without optimized W4/URMA options");
+        InitW8A8Plan(std::move(example), intermediate, topk, experts, world, max_tokens, is_a8w4, shared_experts,
+                     ranks_per_node, symmetric_address, symmetric_bytes, std::move(workspace_hint), w8a8_training,
+                     max_recv_tokens, route_weight_before_gmm2);
+        return;
+    }
     TORCH_CHECK(backend == "mte" || backend == "urma", "Unknown MegaMoE backend: ", backend);
     CheckTensor(example, 2, "plan input");
     const bool ll = ll_channels != 0;
@@ -280,8 +274,8 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                 "Plan BS must be in [1, max_tokens], max_tokens <= 65536");
     TORCH_CHECK(intermediate >= 256 && intermediate <= 4096 && intermediate % 128 == 0,
                 "Plan intermediate_hidden must be divisible by 128, in [256,4096]");
-    TORCH_CHECK(shared_experts >= 0 && shared_experts <= 8 && (is_a8w4 || shared_experts == 0),
-                "Plan shared experts require W4A8, with count in [0,8]");
+    TORCH_CHECK(shared_experts >= 0 && shared_experts <= (is_a8w4 ? 8 : 1),
+                "Invalid shared expert count for the selected MMA type");
     TORCH_CHECK(ranks_per_node == 0 || (ranks_per_node > 0 && ranks_per_node <= world && world % ranks_per_node == 0),
                 "Plan ranks_per_node must divide EP");
     const int64_t rows = example.size(0);
@@ -342,7 +336,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     tiling_ = MakeTiling(chunk_rows, example.size(1), intermediate * 2, topk, experts, world, max_tokens, is_a8w4,
                          shared_experts, platform_, ll);
     tiling_.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node);
-    static_assert(sizeof(MegaMoeTilingData) == 224, "MegaMoE tiling ABI changed");
+    static_assert(sizeof(MegaMoeTilingData) == 272, "MegaMoE tiling ABI changed");
     int64_t workspace_bytes = ll ? 0 : MegaMoeImpl::WorkspaceInfo(nullptr, &tiling_).workspaceSize;
     if (optimized_shape && symmetric_bytes >= optimized_required) {
         auto optimized = MakeOptimizedPlan(

@@ -26,8 +26,50 @@ def load(path):
     return module
 
 
+@pytest.mark.parametrize(
+    "udma,timer,expected",
+    [
+        (None, None, ("ON", "OFF")),
+        ("OFF", "ON", ("OFF", "ON")),
+    ],
+)
+def test_megamoe_build_defaults(monkeypatch, udma, timer, expected):
+    """Check the environment sent by build.sh before installing dependencies."""
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    script = load(ROOT / "experiments/megamoe/scripts/build.py")
+    monkeypatch.setattr(script.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(script, "cann_version", lambda version: None)
+    monkeypatch.setattr(script.shutil, "which", lambda tool: tool)
+    for name in (
+        "DEEPEP_NPU_ARCH",
+        "DEEPEP_BUILD_MEGAMOE",
+        "SHMEM_ROOT",
+        "CATLASS_ROOT",
+        "DEEPEP_MEGAMOE_UDMA",
+        "DEEPEP_MEGAMOE_TIMER",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    if udma is not None:
+        monkeypatch.setenv("DEEPEP_MEGAMOE_UDMA", udma)
+    if timer is not None:
+        monkeypatch.setenv("DEEPEP_MEGAMOE_TIMER", timer)
+
+    class EnvironmentChecked(Exception):
+        pass
+
+    def check_command(command, *, cwd, env, check):
+        assert env["DEEPEP_BUILD_MEGAMOE"] == "ON"
+        assert (env["DEEPEP_MEGAMOE_UDMA"], env["DEEPEP_MEGAMOE_TIMER"]) == expected
+        raise EnvironmentChecked
+
+    monkeypatch.setattr(script.subprocess, "run", check_command)
+    with pytest.raises(EnvironmentChecked):
+        script.build()
+
+
 def test_build_variants_have_disjoint_python_and_native_outputs(monkeypatch):
     build = load(ROOT / "build_support.py")
+    monkeypatch.delenv("DEEPEP_MEGAMOE_BUILD_MODE", raising=False)
     outputs = []
     for beta, timer in (("OFF", "OFF"), ("ON", "OFF"), ("ON", "ON")):
         monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", beta)
@@ -35,11 +77,17 @@ def test_build_variants_have_disjoint_python_and_native_outputs(monkeypatch):
         command = build.VariantBuild(Distribution({"ext_modules": []}))
         command.ensure_finalized()
         outputs.append((command.build_lib, command.build_temp))
-    assert len({row[0] for row in outputs}) == 3
-    assert len({row[1] for row in outputs}) == 3
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BUILD_MODE", "bf16_train")
+    for timer in ("OFF", "ON"):
+        monkeypatch.setenv("DEEPEP_MEGAMOE_TIMER", timer)
+        command = build.VariantBuild(Distribution({"ext_modules": []}))
+        command.ensure_finalized()
+        outputs.append((command.build_lib, command.build_temp))
+    assert len({row[0] for row in outputs}) == 5
+    assert len({row[1] for row in outputs}) == 5
 
 
-def wheel(tmp_path, enabled, payload, ep_gmm_fused=False, *, omit=None, extra=None):
+def wheel(tmp_path, enabled, payload, ep_gmm_fused=False, *, omit=None, extra=None, variants=(), mode=None):
     entries = {
         "ascend_deepep/_C.fake.so": b"not-an-executable",
         "ascend_deepep/_build_info.json": json.dumps(
@@ -58,6 +106,9 @@ def wheel(tmp_path, enabled, payload, ep_gmm_fused=False, *, omit=None, extra=No
             "api.py",
             "_bf16.py",
             "_autograd.py",
+            "balancing.py",
+            "balancing_plan.py",
+            "_balanced_autograd.py",
             "benchmark.py",
             "configs/smoke.json",
             "libmegamoe_kernel.so",
@@ -84,6 +135,14 @@ def wheel(tmp_path, enabled, payload, ep_gmm_fused=False, *, omit=None, extra=No
         runtime[name] = hashlib.sha256(data).hexdigest()
     info = json.loads(entries["ascend_deepep/_build_info.json"])
     info["shmem_runtime"] = runtime
+    if mode:
+        info["megamoe"]["build_mode"] = mode
+        entries["deep_ep_experimental/megamoe/_flexbal/api.py"] = b"fixture"
+    if variants:
+        info["megamoe"].setdefault("build_mode", "full")
+        for variant in variants:
+            for path in (f"_{variant}/api.py", f"_{variant}_C.fake.so", f"libmegamoe_w8a8_{variant}.so"):
+                entries["deep_ep_experimental/megamoe/" + path] = b"fixture"
     entries["ascend_deepep/_build_info.json"] = json.dumps(info).encode()
     entries["test.dist-info/licenses/cann.LICENSE"] = b"fixture"
     if omit is not None:
@@ -110,7 +169,19 @@ def test_wheel_rejects_retired_import_namespace(tmp_path, extra):
         validate.inspect_wheel(wheel(tmp_path, False, False, extra=extra))
 
 
-@pytest.mark.parametrize("missing", ["_C.fake.so", "_bf16.py", "_autograd.py", "benchmark.py", "libmegamoe_kernel.so"])
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "_C.fake.so",
+        "_bf16.py",
+        "_autograd.py",
+        "balancing.py",
+        "balancing_plan.py",
+        "_balanced_autograd.py",
+        "benchmark.py",
+        "libmegamoe_kernel.so",
+    ],
+)
 def test_wheel_rejects_missing_megamoe_member(tmp_path, missing):
     validate = load(ROOT / "scripts/validate_package.py")
     with pytest.raises(RuntimeError, match="Incomplete MegaMoE"):
@@ -122,7 +193,7 @@ def test_wheel_rejects_missing_megamoe_member(tmp_path, missing):
     [
         ("build/stale/deep_ep_experimental/megamoe/_C.old.so", "nested MegaMoE"),
         ("deep_ep_experimental/megamoe/_C.old.so", "Incomplete MegaMoE"),
-        ("deep_ep_experimental/megamoe/libextra_kernel.so", "one device library"),
+        ("deep_ep_experimental/megamoe/libextra_kernel.so", "expected one _C extension"),
     ],
 )
 def test_wheel_rejects_extra_megamoe_library(tmp_path, extra, error):
@@ -240,3 +311,24 @@ def test_megamoe_build_keeps_strict_sdk_validation(tmp_path, fault, monkeypatch)
                 "SHMEM_ROOT": str(sdk),
             }
         )
+
+
+@pytest.mark.parametrize("mode", ["full", "w8a8_train", "bf16_train"])
+def test_unified_single_extension_wheel(tmp_path, mode):
+    validate = load(ROOT / "scripts/validate_package.py")
+    path = wheel(tmp_path, True, True, mode=mode)
+    assert validate.inspect_wheel(path)["megamoe"]["build_mode"] == mode
+    stale = "deep_ep_experimental/megamoe/_flexbal_C.fake.so"
+    with pytest.raises(RuntimeError, match="expected one _C extension"):
+        validate.inspect_wheel(wheel(tmp_path, True, True, extra=stale, mode=mode))
+
+
+def test_megamoe_rejects_wheel_from_different_sdk_pin(tmp_path):
+    validate = load(ROOT / "scripts/validate_package.py")
+    path = wheel(tmp_path, True, True, mode="w8a8_train")
+    lock = tmp_path / "dependencies.lock.json"
+    lock.write_text(json.dumps({"shmem": {"revision": "test-sdk"}}))
+    validate.inspect_wheel(path, source=tmp_path)
+    lock.write_text(json.dumps({"shmem": {"revision": "other-sdk"}}))
+    with pytest.raises(RuntimeError, match="SHMEM revision differs"):
+        validate.inspect_wheel(path, source=tmp_path)

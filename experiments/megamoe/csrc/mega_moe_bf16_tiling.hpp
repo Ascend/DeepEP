@@ -10,8 +10,7 @@
 #define MEGA_MOE_BF16_TILING_HPP
 
 #include <cstdint>
-
-#include "kernels/mega_moe/common/mega_moe_constants.hpp"
+#include "kernels/mega_moe/common/mega_moe_shared_bf16_args.hpp"
 
 // P1 GMM2-grad writes one FP32 dP partial per packed row and F tile.
 // P6 reduces the partials for each row.
@@ -21,6 +20,14 @@ constexpr uint32_t BACKWARD_DP_PARTIAL_TILE_N = 256U;
 // SwiGLU activation clamp limit (dsv4 swiglu_limit): gate = min(gate, L),
 // up = clamp(up, -L, L). FLT_MAX disables the clamp.
 static constexpr float kMegaMoeSwigluLimitDisabled = 3.402823466e+38F;
+
+// Runtime-only BF16 Phase 2 switches. Every bit defaults to OFF and is read
+// from the host environment (DEEPEP_MEGAMOE_BF16_*=1) when a call is planned,
+// so all variants share a single compiled wheel.
+enum MegaMoeBf16Switch : uint32_t {
+    kMegaMoeBf16SkewPeerCut = 1U << 0,
+    kMegaMoeBf16ClearBwdControl = 1U << 1,
+};
 
 struct MegaMoeBf16TilingData {
     uint32_t expertPerRank;
@@ -37,17 +44,8 @@ struct MegaMoeBf16TilingData {
     bool transX;
     bool transW;
     bool transW2;
-    // Activation family. SWIGLU keeps the dsv4 hard clamp; SITU applies the
-    // SiTU-GLU softcap to both branches.
-    MegaMoeImpl::MegaMoeActMode actMode{MegaMoeImpl::MegaMoeActMode::SWIGLU};
-    // Activation-family parameter pair, overloaded by actMode.
-    // SwiGLU: beta1 = dsv4 hard clamp limit L (the former swigluLimit field:
-    //   gate = min(gate, L), up = clamp(up, -L, L); kMegaMoeSwigluLimitDisabled
-    //   disables the clamp). beta2 is unused.
-    // SiTU-GLU: beta1 = beta_gate (softcap(g, beta1)); beta2 = beta_up
-    //   (softcap(u, beta2)); beta2 == 0 means the linear up branch.
-    float activationBeta1{kMegaMoeSwigluLimitDisabled};
-    float activationBeta2{0.0F};
+    // dsv4 swiglu_limit clamp; kMegaMoeSwigluLimitDisabled disables it.
+    float swigluLimit;
     // Effective BF16 save policy: 1=none, 2=BF16, 3=MXFP8.
     uint32_t savedGateUpMode{2};
     // The Host selects the token-count exchange from EP size and the number of local experts.
@@ -57,11 +55,26 @@ struct MegaMoeBf16TilingData {
     // TopK weights and their gradients: 0=BF16, 1=FP32. GMM operands stay BF16.
     uint32_t topkWeightType{0};
     uint32_t mGroupsPerWave{0};
-    // 0: interleave GMM1/GMM2 Waves; 1: finish local GMM1 before GMM2.
+    // Reserved (always 0: unified interleaved GMM1/GMM2 Wave schedule, aligned with W8A8).
     uint32_t forwardSchedule{0};
     // Training multiplies p before GMM2; inference weights each route during Unpermute.
     uint32_t routeWeightBeforeGmm2{1};
     uint32_t backwardSplitExperts{0};
+    uint32_t kimiSiTU{0};
     uint32_t dispatchRanksPerNode{0};
+    uint32_t udmaStages{0};
+    uint32_t udmaQps{0};
+    uint32_t doubleBufferDxUnpermute{0};
+    uint32_t homeCount{0};
+    uint32_t replicaWeightOffset{0};
+    uint32_t restoreReplicasInKernel{0};
+    uint64_t homeWeights[2]{};
+    uint64_t peerHomeWeights{0};
+    uint64_t replaySourceX{0};
+    uint64_t plannerStatus{0};  // Forward admission, one completion word per EP rank.
+    uint32_t bf16Switches{0};   // Runtime MegaMoeBf16Switch mask; 0 keeps the baseline.
+    MegaMoeImpl::SharedBF16Args shared{};
+    // Nonzero only for the compact schedule-0 HY4 training graph.
+    uint64_t hy4RelayBase{0};
 };
 #endif

@@ -25,6 +25,7 @@ struct Gmm2AivCompletion {
         AscendC::CrossCoreWaitFlag<kMode, PIPE_FIX>(kAiv1 | kEmpty);
         AscendC::CrossCoreSetFlag<kMode, PIPE_FIX>(kAiv1 | kFull);
         AscendC::WriteGmByPassDCache(submitted, sequence);
+        AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     }
 
     __aicore__ static inline bool HasPending(__gm__ int32_t* submitted, int32_t completed)

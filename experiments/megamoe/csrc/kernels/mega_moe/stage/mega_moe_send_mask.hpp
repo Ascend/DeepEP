@@ -4,8 +4,10 @@
 #ifndef MEGA_MOE_SEND_MASK_H
 #define MEGA_MOE_SEND_MASK_H
 
-#include "../common/mega_moe_utils.hpp"
-#include "mega_moe_route_compact.hpp"
+#include "kernels/mega_moe/common/mega_moe_utils.hpp"
+#include "../common/mega_moe_forward_epoch.hpp"
+#include "kernels/mega_moe/stage/mega_moe_route_compact.hpp"
+#include "kernels/mega_moe/timer/ascend_timer_device.hpp"
 
 namespace MegaMoeImpl {
 
@@ -188,7 +190,8 @@ __aicore__ inline void PublishExpertCounts(const MoeStageCommonConfig& common, G
 __aicore__ inline void GatherAndSendExpertCompactRoutesDirect(const AivJobContext& job,
                                                               const MoeStageCommonConfig& common, const Params& params,
                                                               GM_ADDR* winRankAddr, const SendMaskConfig& config,
-                                                              SendMaskScratch& scratch)
+                                                              SendMaskScratch& scratch,
+                                                              MegaMoeTrainTimerDevice* timer = nullptr)
 {
     if constexpr (g_coreType == AIC) {
         return;
@@ -207,6 +210,7 @@ __aicore__ inline void GatherAndSendExpertCompactRoutesDirect(const AivJobContex
     if (ownedExpertNum <= 0) {
         return;
     }
+    MegaMoeTrainTimerFixedScope routeTimer(timer, MegaMoeTrainTimer::AIV_INIT_ROUTING);
 
     GlobalTensor<int32_t> topkIdsGm;
     topkIdsGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
@@ -224,11 +228,12 @@ __aicore__ inline void GatherAndSendExpertCompactRoutesDirect(const AivJobContex
     for (int32_t bufferIdx = 0; bufferIdx < bufferConfig.bufferCount; ++bufferIdx) {
         WaitFlag<AscendC::HardEvent::MTE3_V>(static_cast<TEventID>(bufferIdx));
     }
-    __gm__ int32_t* launchCountSlot =
-        reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
-                                          static_cast<uint64_t>(GetBlockIdx()) * RANK_SYNC_COUNTER_SLOT_BYTES);
+    // Drain all remote compact-route MTE3 stores globally before publishing
+    // epoch-tagged counts so receivers polling the count table never read stale routes.
+    SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID3>();
+    DataSyncBarrier<MemDsbT::ALL>();
     // 本 launch epoch = 计数槽值+1(跨卡同步在本阶段之后执行,槽值仍为上一 launch)。
-    int32_t arrivalEpoch = ((ReadGmByPassDCache(launchCountSlot) + 1) & 0x7F) | 0x80;
+    const int32_t arrivalEpoch = ForwardCountTag<true>(params.peermemInfo.rankSyncInWorldPtr, GetBlockIdx());
     PublishExpertCounts(common, winRankAddr, config, scratch, ownedExpertBegin, ownedExpertNum, arrivalEpoch);
 }
 
@@ -259,6 +264,7 @@ __aicore__ inline int32_t WaitRailPacketArrival(__gm__ int32_t* slot, int32_t ex
             }
         }
     }
+    if (totalItems > 0) DataSyncBarrier<MemDsbT::ALL>();
     return totalItems;
 }
 
@@ -293,10 +299,7 @@ __aicore__ inline void SendTopkIdsToRailServer(const MoeStageCommonConfig& commo
     const uint64_t slotOffset =
         config.railTopkIdsWinOffset + static_cast<uint64_t>(srcServerIdx) * config.railTopkIdsSlotBytes;
     const int32_t totalItems = static_cast<int32_t>(static_cast<uint64_t>(common.tokenNum) * common.topK);
-    __gm__ int32_t* launchCountSlot =
-        reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
-                                          static_cast<uint64_t>(targetServerIdx) * RANK_SYNC_COUNTER_SLOT_BYTES);
-    const uint32_t epoch = ((ReadGmByPassDCache(launchCountSlot) + 1) & 0x7F) | 0x80;
+    const uint32_t epoch = ForwardCountTag<true>(params.peermemInfo.rankSyncInWorldPtr, targetServerIdx);
     const int32_t marker = static_cast<int32_t>((epoch << 24) | static_cast<uint32_t>(totalItems));
     GlobalTensor<int32_t> topkIdsGm;
     topkIdsGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.expertIdxGmAddr));
@@ -606,10 +609,7 @@ __aicore__ inline void RelayRailTopkIdsToExperts(const MoeStageCommonConfig& com
         reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.railTopkIdsRecvPtr) + slotOffset / sizeof(int32_t);
     // 本轮输入 epoch = 本核计数槽值 +1；与发送核/接收端的预测公式同源。
     // 必须读取本核槽：同源的其他分片核可能已完成并推进了自己的 epoch。
-    __gm__ int32_t* launchCountSlot =
-        reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
-                                          static_cast<uint64_t>(aivCoreIdx) * RANK_SYNC_COUNTER_SLOT_BYTES);
-    int32_t expectEpoch = ((ReadGmByPassDCache(launchCountSlot) + 1) & 0x7F) | 0x80;
+    const int32_t expectEpoch = ForwardCountTag<true>(params.peermemInfo.rankSyncInWorldPtr, aivCoreIdx);
     const int32_t realSendTotalNum = WaitRailPacketArrival(railSlotBase, expectEpoch);
     const int32_t srcTokenNum = realSendTotalNum / static_cast<int32_t>(common.topK);
     const int32_t sourceRank = static_cast<int32_t>(relayIdx * static_cast<uint32_t>(MEGA_MOE_SERVER_SIZE) +
@@ -619,6 +619,7 @@ __aicore__ inline void RelayRailTopkIdsToExperts(const MoeStageCommonConfig& com
     topkIdsGm.SetGlobalBuffer(railSlotBase);
     if (TryRelayCompactRoutes(common, winRankAddr, config, scratch, topkIdsGm, ownedExpertBegin, ownedExpertNum,
                               sourceRank, srcTokenNum, realSendTotalNum)) {
+        DataSyncBarrier<MemDsbT::ALL>();
         PublishRailExpertCounts(common, winRankAddr, config, scratch, ownedExpertBegin, ownedExpertNum, sourceRank,
                                 expectEpoch);
         return;
@@ -639,6 +640,8 @@ __aicore__ inline void RelayRailTopkIdsToExperts(const MoeStageCommonConfig& com
     for (int32_t bufferIdx = 0; bufferIdx < bufferConfig.bufferCount; ++bufferIdx) {
         WaitFlag<AscendC::HardEvent::MTE3_V>(static_cast<TEventID>(bufferIdx));
     }
+    SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID3>();
+    DataSyncBarrier<MemDsbT::ALL>();
 
     int32_t arrivalEpoch = expectEpoch;
     PublishRailExpertCounts(common, winRankAddr, config, scratch, ownedExpertBegin, ownedExpertNum, sourceRank,
@@ -655,7 +658,8 @@ __aicore__ inline void RelayRailTopkIdsToExperts(const MoeStageCommonConfig& com
 __aicore__ inline void GatherAndSendExpertCompactRoutesRail(const AivJobContext& job,
                                                             const MoeStageCommonConfig& common, const Params& params,
                                                             GM_ADDR* winRankAddr, const SendMaskConfig& config,
-                                                            SendMaskScratch& scratch)
+                                                            SendMaskScratch& scratch,
+                                                            MegaMoeTrainTimerDevice* timer = nullptr)
 {
     if constexpr (g_coreType == AIC) {
         return;
@@ -669,6 +673,7 @@ __aicore__ inline void GatherAndSendExpertCompactRoutesRail(const AivJobContext&
     const uint32_t jobIdx = job.jobIndex;
 
     if (jobIdx < serverNum) {
+        MegaMoeTrainTimerFixedScope routeTimer(timer, MegaMoeTrainTimer::AIV_INIT_ROUTING);
         SendTopkIdsToRailServer(common, winRankAddr, config, params, scratch, jobIdx);
         return;
     }
@@ -684,6 +689,7 @@ __aicore__ inline void GatherAndSendExpertCompactRoutesRail(const AivJobContext&
                                          : static_cast<uint32_t>(MEGA_MOE_SERVER_SIZE);
     const uint32_t serverExpertBegin = serverRankBegin * common.moeExpertPerRank;
     const uint32_t serverExpertNum = serverCardCount * common.moeExpertPerRank;
+    MegaMoeTrainTimerFixedScope routeTimer(timer, MegaMoeTrainTimer::AIV_INIT_ROUTING);
     for (uint32_t relayIdx = relayCoreIdx % serverNum; relayIdx < serverNum; relayIdx += relayCoreCount) {
         uint32_t expertOffset;
         uint32_t expertCount;
@@ -701,12 +707,13 @@ __aicore__ inline void GatherAndSendExpertCompactRoutesRail(const AivJobContext&
 // Decode uses rail packets and source-major counts; prefill keeps its original wire protocol.
 __aicore__ inline void GatherAndSendExpertCompactRoutes(const AivJobContext& job, const MoeStageCommonConfig& common,
                                                         const Params& params, GM_ADDR* winRankAddr,
-                                                        const SendMaskConfig& config, SendMaskScratch& scratch)
+                                                        const SendMaskConfig& config, SendMaskScratch& scratch,
+                                                        MegaMoeTrainTimerDevice* timer = nullptr)
 {
     if (UseDecodeRailRouting(params.tilingData)) {
-        GatherAndSendExpertCompactRoutesRail(job, common, params, winRankAddr, config, scratch);
+        GatherAndSendExpertCompactRoutesRail(job, common, params, winRankAddr, config, scratch, timer);
     } else {
-        GatherAndSendExpertCompactRoutesDirect(job, common, params, winRankAddr, config, scratch);
+        GatherAndSendExpertCompactRoutesDirect(job, common, params, winRankAddr, config, scratch, timer);
     }
 }
 

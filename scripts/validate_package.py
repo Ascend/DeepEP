@@ -129,9 +129,19 @@ def inspect_wheel(path, version=None, build_number=None, *, source=None):
         if any(component in n and not n.startswith(component) for n in names):
             raise RuntimeError("Wheel contains nested MegaMoE staging")
         if megamoe_enabled:
+            # A self-consistent package can still come from a different
+            # branch. Validate against the receiving checkout when supplied.
+            if source is not None:
+                lock = json.loads((source / "dependencies.lock.json").read_text(encoding="utf-8"))
+                revision = lock["shmem"]["revision"]
+                if not revision or info.get("shmem", {}).get("revision") != revision:
+                    raise RuntimeError("MegaMoE wheel SHMEM revision differs from dependencies.lock.json")
             required = (
                 "__init__.py",
                 "api.py",
+                "balancing.py",
+                "balancing_plan.py",
+                "_balanced_autograd.py",
                 "_bf16.py",
                 "_autograd.py",
                 "benchmark.py",
@@ -142,8 +152,9 @@ def inspect_wheel(path, version=None, build_number=None, *, source=None):
             extensions = [n for n in libraries if n.startswith(component + "_C.")]
             if len(extensions) != 1 or any(component + n not in names for n in required):
                 raise RuntimeError("Incomplete MegaMoE wheel")
-            if len(libraries) != 2:
-                raise RuntimeError("MegaMoE wheel must contain exactly one Host extension and one device library")
+            expected = {extensions[0], component + "libmegamoe_kernel.so"}
+            if len(libraries) != len(expected) or set(libraries) != expected:
+                raise RuntimeError("Incomplete MegaMoE wheel: expected one _C extension and one libmegamoe_kernel.so")
         elif members:
             raise RuntimeError("MegaMoE payload in an OFF wheel; use a fresh build directory")
         component = "deep_ep_experimental/ep_gmm_fused/"
@@ -292,6 +303,46 @@ def resolve_component_paths(env, source):
         env[name] = str(Path(env.get(name, default)).resolve())
 
 
+def megamoe_probe(config):
+    """Exercise the unified MegaMoE extension so symbols and ABI mixups cannot hide."""
+    mode = config["build_mode"]
+    if mode not in ("full", "w8a8_train", "bf16_train"):
+        raise RuntimeError(f"Unknown MegaMoE build mode: {mode!r}")
+    return f"""
+import pathlib, sys, torch, torch_npu
+from deep_ep_experimental.megamoe.api import _extension
+
+mode = {mode!r}
+infer = mode == "full"
+w8a8 = mode in ("full", "w8a8_train")
+bf16 = mode in ("full", "bf16_train")
+timer = {config["timer"]!r}
+detail = {config["timer_detail"]!r}
+udma = {config["udma"]!r}
+
+module = _extension()
+assert pathlib.Path(module.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve())
+assert module.api_protocol == 16
+assert module.build_mode == mode and module.timer_enabled is timer
+assert module.timer_detail_enabled is detail
+assert callable(getattr(module, "training_udma_qps", None)) is udma
+assert module.inference_enabled is module.quantized_enabled is infer
+assert module.bf16_training_enabled is module.bf16_enabled is bf16
+assert module.w8a8_training_enabled is w8a8
+assert callable(getattr(getattr(module, "Plan", None), "forward", None)) is infer
+assert callable(module.BalancePlan.rank_plan) and module.w8a8_balance_protocol == 5
+if bf16:
+    assert callable(module.BF16Plan.forward) and callable(module.BF16Plan.backward)
+    assert module.balance_protocol == 4 and callable(module.BalancePlan.publish_weights)
+    assert callable(module.BalancePlan.reduce_gradients)
+if w8a8:
+    assert callable(module.Plan.training_forward) and callable(module.W8A8BackwardPlan.backward)
+    assert callable(module.flexbal_pipeline_masks) and callable(module._stage_mx_replica)
+assert not torch.npu.is_initialized()
+print("Installed MegaMoE provider verified", mode)
+"""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, help="Source checkout to build and test (defaults to this repository)")
@@ -363,7 +414,7 @@ def main():
     if dispatch_mode not in {"ON", "OFF"}:
         parser.error("DEEPEP_DISPATCH_JIT must be ON or OFF")
     dispatch_jit = dispatch_mode == "ON"
-    needs_deepjit = dispatch_jit or env.get("DEEPEP_BUILD_MEGAMOE") == "ON"
+    needs_deepjit = dispatch_jit
     # Include the locked JIT headers in the sdist as well as the checkout build.
     if (
         needs_deepjit
@@ -525,15 +576,7 @@ def main():
     run([python, "-I", "-c", probe], output, env, 120)
     megamoe = info.get("megamoe", {})
     if megamoe.get("enabled"):
-        probe_megamoe = (
-            "import pathlib,sys,torch,torch_npu; from deep_ep_experimental.megamoe.api import _extension; "
-            "m=_extension(); assert pathlib.Path(m.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()); "
-            "assert m.quantized_enabled and m.bf16_enabled; "
-            "assert callable(m.Plan.forward) and callable(m.BF16Plan.forward) and callable(m.BF16Plan.backward); "
-            f"assert m.timer_enabled is {megamoe['timer']!r}; "
-            "assert not torch.npu.is_initialized(); print('Installed MegaMoE extension verified')"
-        )
-        run([python, "-I", "-c", probe_megamoe], output, env, 120)
+        run([python, "-I", "-c", megamoe_probe(megamoe)], output, env, 120)
     # Copy tests, not the Python package: sys.path cannot select checkout code.
     shutil.copytree(source / "tests", output / "tests", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copytree(

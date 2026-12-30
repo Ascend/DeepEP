@@ -59,6 +59,39 @@ struct PeerRowCut {
     uint32_t extraPeers;
 };
 
+// Generalized fast cut for skewed slices across any peer count. Advance the
+// round count by the active-peer count instead of binary searching the prefix.
+// The result is identical to GetPeerRowCut for all peers >= 1.
+template <typename PeerCounts>
+MEGA_MOE_PEER_HOST_DEVICE inline PeerRowCut FastPeerRowCut(const PeerCounts& counts, uint32_t peers,
+                                                           const PeerRowLimits& limits, uint32_t prefixRows)
+{
+    if (prefixRows == 0U || peers == 0U) return {0U, 0U};
+    if (prefixRows >= limits.total) return {limits.maximum, 0U};
+    uint32_t round = prefixRows / peers;
+    if (static_cast<uint64_t>(prefixRows) <= static_cast<uint64_t>(limits.minimum) * peers)
+        return {round, prefixRows % peers};
+    for (;;) {
+        uint64_t used = 0U;
+        uint32_t active = 0U;
+        for (uint32_t peer = 0U; peer < peers; ++peer) {
+            const uint32_t count = counts.Get(peer);
+            used += count < round ? count : round;
+            active += static_cast<uint32_t>(count > round);
+        }
+        const uint64_t left = static_cast<uint64_t>(prefixRows) - used;
+        if (left < active) return {round, static_cast<uint32_t>(left)};
+        round += static_cast<uint32_t>(left / active);
+    }
+}
+
+template <typename PeerCounts>
+MEGA_MOE_PEER_HOST_DEVICE inline PeerRowCut FastPeerRowCut32(const PeerCounts& counts, const PeerRowLimits& limits,
+                                                             uint32_t prefixRows)
+{
+    return FastPeerRowCut(counts, 32U, limits, prefixRows);
+}
+
 template <typename PeerCounts>
 MEGA_MOE_PEER_HOST_DEVICE inline PeerRowLimits GetPeerRowLimits(const PeerCounts& counts, uint32_t peers)
 {
@@ -208,13 +241,30 @@ struct PeerTransfer {
     uint32_t sourceRank, sourceOrdinalBegin, rowCount, destinationRow;
 };
 
+// Optional scalar resume point for an irregular slice. The cut remainders
+// and the destination must describe the same next unvisited peer.
+struct PeerTransferState {
+    PeerRowCut begin, end;
+    uint32_t ordinal, destination;
+};
+
 template <typename PeerCounts>
 class PeerTransferCursor {
 public:
     MEGA_MOE_PEER_HOST_DEVICE inline PeerTransferCursor(const PeerCounts& counts, const PeerRowLimits& limits,
                                                         uint32_t sliceBegin, uint32_t sliceEnd, uint32_t ownedBegin,
                                                         uint32_t ownedEnd, uint32_t peers, uint32_t rank,
-                                                        uint32_t ranksPerNode = 0U)
+                                                        uint32_t ranksPerNode = 0U, bool fastCut = false)
+        : PeerTransferCursor(counts, limits, sliceBegin, sliceEnd, ownedBegin, ownedEnd, peers, rank, ranksPerNode,
+                             nullptr, fastCut)
+    {
+    }
+
+    MEGA_MOE_PEER_HOST_DEVICE inline PeerTransferCursor(const PeerCounts& counts, const PeerRowLimits& limits,
+                                                        uint32_t sliceBegin, uint32_t sliceEnd, uint32_t ownedBegin,
+                                                        uint32_t ownedEnd, uint32_t peers, uint32_t rank,
+                                                        uint32_t ranksPerNode, const PeerTransferState* state,
+                                                        bool fastCut = false)
         : counts_(counts),
           peers_(peers),
           rank_(rank),
@@ -232,10 +282,23 @@ public:
             regularSlice_ = CreateRegularPeerSlice(peers, sliceBegin, sliceEnd);
             ordinal_ = FindRegularPeerOrdinal(regularSlice_, peers, ownedBegin - sliceBegin);
             destination_ += regularSlice_.Prefix(ordinal_);
+        } else if (state) {
+            beginCut_ = state->begin;
+            endCut_ = state->end;
+            ordinal_ = state->ordinal;
+            destination_ = state->destination;
+        } else if (fastCut && peers > 0U) {
+            beginCut_ = FastPeerRowCut(counts, peers, limits, sliceBegin);
+            endCut_ = FastPeerRowCut(counts, peers, limits, sliceEnd);
         } else {
             beginCut_ = GetPeerRowCut(counts, peers, limits, sliceBegin);
             endCut_ = GetPeerRowCut(counts, peers, limits, sliceEnd);
         }
+    }
+
+    MEGA_MOE_PEER_HOST_DEVICE inline PeerTransferState IrregularState() const
+    {
+        return {beginCut_, endCut_, ordinal_, destination_};
     }
 
     MEGA_MOE_PEER_HOST_DEVICE inline bool Next(PeerTransfer& transfer)
