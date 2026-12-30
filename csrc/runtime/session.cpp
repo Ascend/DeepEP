@@ -185,9 +185,18 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         throw std::runtime_error("Initialize the framework NPU context before creating a runtime");
     }
     const char* soc = aclrtGetSocName();
+#ifdef DEEPEP_TARGET_A3
+    if (soc == nullptr || std::string(soc).rfind("Ascend910_93", 0) != 0) {
+        throw std::runtime_error("This runtime build is qualified only for Atlas A3 (Ascend910_93)");
+    }
+    if (udma) {
+        throw std::invalid_argument("Atlas A3 runtime supports MTE symmetric transport only, not UDMA");
+    }
+#else
     if (soc == nullptr || std::string(soc).rfind("Ascend950", 0) != 0) {
         throw std::runtime_error("This runtime build is qualified only for Ascend950");
     }
+#endif
     aclshmemx_init_attr_t attr{};
     aclshmemx_uniqueid_t uid{};
     attr.my_pe = rank;

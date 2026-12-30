@@ -112,6 +112,7 @@ def inspect_wheel(path, version=None, build_number=None, *, source=None):
         if len([n for n in names if n.endswith("deepseek-deepep.LICENSE")]) != 1:
             raise RuntimeError("Wheel must include the adopted API's third-party license")
         info = json.loads(archive.read("ascend_deepep/_build_info.json"))
+        is_a3 = info.get("arch") == "Ascend910_93"
         if version is not None:
             stem = f"ascend_deepep-{version}"
             metadata = message_from_bytes(archive.read(f"{stem}.dist-info/METADATA"))
@@ -138,6 +139,8 @@ def inspect_wheel(path, version=None, build_number=None, *, source=None):
                 "configs/smoke.json",
                 "libmegamoe_kernel.so",
             )
+            if is_a3:
+                required += ("a3.py",)
             libraries = [n for n in members if n.endswith(".so")]
             extensions = [n for n in libraries if n.startswith(component + "_C.")]
             if len(extensions) != 1 or any(component + n not in names for n in required):
@@ -200,7 +203,19 @@ def inspect_wheel(path, version=None, build_number=None, *, source=None):
         ):
             raise RuntimeError("Stale Dispatch JIT payload in an AOT wheel")
         direct_backends = [backends.get(name, {}) for name in ("mesh_pcie", "global_clos")]
-        if jit or "dispatch_jit_enabled" in info:
+        if is_a3:
+            if "ascend_deepep/libdeepep_kernels.so" not in names:
+                raise RuntimeError("Atlas A3 runtime requires packaged libdeepep_kernels.so")
+            if (
+                backends
+                or info.get("communication_operations")
+                or any(
+                    n.startswith("ascend_deepep/_clos_C.") or n == "ascend_deepep/libdeepep_clos_kernels.so"
+                    for n in names
+                )
+            ):
+                raise RuntimeError("Atlas A3 wheel contains unsupported communication backends or Direct libraries")
+        elif jit or "dispatch_jit_enabled" in info:
             if (
                 "ascend_deepep/libdeepep_kernels.so" not in names
                 or backends.get("mesh_clos", {}).get("device_library") != "libdeepep_kernels.so"
@@ -225,7 +240,7 @@ def inspect_wheel(path, version=None, build_number=None, *, source=None):
             if not isinstance(sources, dict) or set(sources) != expected:
                 raise RuntimeError("Device JIT sources differ from the build manifest")
             check_payload(archive, "ascend_deepep/jit/", sources)
-        needs_sdk = jit or (megamoe_enabled and "dispatch_jit_enabled" in info)
+        needs_sdk = jit or (megamoe_enabled and "dispatch_jit_enabled" in info and not is_a3)
         if needs_sdk:
             sdk = info.get("shmem", {})
             headers = {
@@ -234,7 +249,7 @@ def inspect_wheel(path, version=None, build_number=None, *, source=None):
             if not {"include/shmem.h", "src/device/gm2gm/shmemi_device_cc.h"} <= headers.keys():
                 raise RuntimeError("Missing SHMEM JIT headers")
             check_payload(archive, "ascend_deepep/_kernel_src/shmem/", headers)
-        elif not megamoe_enabled and any(n.startswith("ascend_deepep/_kernel_src/") for n in names):
+        elif (not megamoe_enabled or is_a3) and any(n.startswith("ascend_deepep/_kernel_src/") for n in names):
             raise RuntimeError("Stale JIT SDK in an AOT wheel")
         operations = info.get("communication_operations")
         known = {
@@ -363,7 +378,14 @@ def main():
     if dispatch_mode not in {"ON", "OFF"}:
         parser.error("DEEPEP_DISPATCH_JIT must be ON or OFF")
     dispatch_jit = dispatch_mode == "ON"
-    needs_deepjit = dispatch_jit or env.get("DEEPEP_BUILD_MEGAMOE") == "ON"
+    if env.get("DEEPEP_NPU_ARCH") == "auto":
+        sys.path.insert(0, str(source))
+        from build_support import resolve_npu_arch
+
+        env["DEEPEP_NPU_ARCH"] = resolve_npu_arch(env)
+    needs_deepjit = dispatch_jit or (
+        env.get("DEEPEP_BUILD_MEGAMOE") == "ON" and env.get("DEEPEP_NPU_ARCH") != "Ascend910_93"
+    )
     # Include the locked JIT headers in the sdist as well as the checkout build.
     if (
         needs_deepjit
@@ -437,6 +459,8 @@ def main():
     )
     wheel = one(output / "dist", "*.whl")
     info = inspect_wheel(wheel, version, args.wheel_build_number, source=source)
+    if info.get("arch") != env.get("DEEPEP_NPU_ARCH"):
+        raise RuntimeError("Wheel architecture differs from DEEPEP_NPU_ARCH")
     if info.get("dispatch_jit_enabled") is not dispatch_jit:
         raise RuntimeError("Wheel Dispatch mode differs from DEEPEP_DISPATCH_JIT")
     unpacked = output / "sdist"
@@ -495,16 +519,22 @@ def main():
         env,
     )
     env.pop("SHMEM_ROOT", None)
+    is_a3 = info.get("arch") == "Ascend910_93"
     probe = (
         "import pathlib,sys,json; import ascend_deepep; from ascend_deepep._native import require_native; "
         "root=pathlib.Path(sys.prefix).resolve(); p=pathlib.Path(ascend_deepep.__file__).resolve(); "
         "assert p.is_relative_to(root), 'Package shadowed by another installation'; "
         "import torch,torch_npu; m=require_native('installation check'); "
         "assert pathlib.Path(m.__file__).resolve().is_relative_to(root); "
-        "from ascend_deepep.backends.direct._native import load_native_module; direct=load_native_module(); "
-        "assert pathlib.Path(direct.__file__).resolve().is_relative_to(root); "
-        f"assert m.dispatch_jit_enabled is direct.dispatch_jit_enabled is {dispatch_jit!r}; "
     )
+    if is_a3:
+        probe += "assert getattr(m, 'target_arch', None) == 'Ascend910_93' and m.dispatch_jit_enabled is False; "
+    else:
+        probe += (
+            "from ascend_deepep.backends.direct._native import load_native_module; direct=load_native_module(); "
+            "assert pathlib.Path(direct.__file__).resolve().is_relative_to(root); "
+            f"assert m.dispatch_jit_enabled is direct.dispatch_jit_enabled is {dispatch_jit!r}; "
+        )
     if version:
         probe += f"from importlib.metadata import version; assert version('ascend-deepep') == {version!r}; "
     if dispatch_jit:
@@ -525,14 +555,24 @@ def main():
     run([python, "-I", "-c", probe], output, env, 120)
     megamoe = info.get("megamoe", {})
     if megamoe.get("enabled"):
-        probe_megamoe = (
-            "import pathlib,sys,torch,torch_npu; from deep_ep_experimental.megamoe.api import _extension; "
-            "m=_extension(); assert pathlib.Path(m.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()); "
-            "assert m.quantized_enabled and m.bf16_enabled; "
-            "assert callable(m.Plan.forward) and callable(m.BF16Plan.forward) and callable(m.BF16Plan.backward); "
-            f"assert m.timer_enabled is {megamoe['timer']!r}; "
-            "assert not torch.npu.is_initialized(); print('Installed MegaMoE extension verified')"
-        )
+        if is_a3:
+            probe_megamoe = (
+                "import pathlib,sys,torch,torch_npu; from deep_ep_experimental.megamoe.api import _extension; "
+                "m=_extension(); assert pathlib.Path(m.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()); "
+                "assert getattr(m, 'a3_enabled', False) and m.quantized_enabled and m.bf16_enabled; "
+                "assert callable(m.A3Plan.forward); "
+                f"assert m.timer_enabled is {megamoe['timer']!r}; "
+                "assert not torch.npu.is_initialized(); print('Installed A3 MegaMoE extension verified')"
+            )
+        else:
+            probe_megamoe = (
+                "import pathlib,sys,torch,torch_npu; from deep_ep_experimental.megamoe.api import _extension; "
+                "m=_extension(); assert pathlib.Path(m.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()); "
+                "assert m.quantized_enabled and m.bf16_enabled; "
+                "assert callable(m.Plan.forward) and callable(m.BF16Plan.forward) and callable(m.BF16Plan.backward); "
+                f"assert m.timer_enabled is {megamoe['timer']!r}; "
+                "assert not torch.npu.is_initialized(); print('Installed MegaMoE extension verified')"
+            )
         run([python, "-I", "-c", probe_megamoe], output, env, 120)
     # Copy tests, not the Python package: sys.path cannot select checkout code.
     shutil.copytree(source / "tests", output / "tests", ignore=shutil.ignore_patterns("__pycache__"))

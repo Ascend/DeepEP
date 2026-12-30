@@ -31,6 +31,81 @@ SHMEM_RUNTIME_LIBRARIES = (
     "libshmem.so",
 )
 
+SUPPORTED_NPU_ARCHS = ("Ascend950", "Ascend910_93")
+
+
+def classify_npu_arch_text(text):
+    """Map npu-smi or ACL SoC strings to a canonical DeepEP NPU target."""
+    if not text:
+        return None
+    has_a5 = bool(re.search(r"Ascend\s*950|\b950(?:PR|DT)?\b|dav-3510", text, re.IGNORECASE))
+    has_a3 = bool(
+        re.search(r"Ascend\s*910_93|\b910_93\d*\b|Atlas\s*A3|\b910C\b|dav-(?:c220|2201)", text, re.IGNORECASE)
+    )
+    if has_a5 and not has_a3:
+        return "Ascend950"
+    if has_a3 and not has_a5:
+        return "Ascend910_93"
+    return None
+
+
+def detect_npu_arch(environment=None):
+    """Detect the host NPU architecture without initializing ACL in this process."""
+    env = os.environ if environment is None else environment
+    smi = shutil.which("npu-smi", path=env.get("PATH"))
+    if smi is not None:
+        for args in ([smi, "info", "-l"], [smi, "info"]):
+            try:
+                out = subprocess.check_output(args, env=env, stderr=subprocess.STDOUT, text=True, timeout=5)
+            except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                continue
+            detected = classify_npu_arch_text(out)
+            if detected is not None:
+                return detected
+    probe = (
+        "import ctypes\n"
+        "lib = ctypes.CDLL('libascendcl.so')\n"
+        "lib.aclrtGetSocName.restype = ctypes.c_char_p\n"
+        "name = lib.aclrtGetSocName()\n"
+        "print(name.decode('utf-8', 'ignore') if name else '')\n"
+    )
+    try:
+        out = subprocess.check_output(
+            [sys.executable, "-c", probe], env=env, stderr=subprocess.DEVNULL, text=True, timeout=5
+        )
+        detected = classify_npu_arch_text(out)
+        if detected is not None:
+            return detected
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        pass
+    raise RuntimeError(
+        "Cannot auto-detect NPU architecture; set DEEPEP_NPU_ARCH explicitly to Ascend950 or Ascend910_93"
+    )
+
+
+def resolve_npu_arch(environment=None):
+    env = os.environ if environment is None else environment
+    raw = env.get("DEEPEP_NPU_ARCH")
+    if raw == "auto":
+        return detect_npu_arch(env)
+    if raw in SUPPORTED_NPU_ARCHS:
+        return raw
+    raise RuntimeError("DEEPEP_NPU_ARCH must be Ascend950, Ascend910_93 or auto; other targets are unqualified")
+
+
+def _packaging_arch(distribution):
+    arch = os.environ.get("DEEPEP_NPU_ARCH")
+    if arch != "auto":
+        return arch
+    # Setuptools finalizes the build even for a metadata-only query. Such
+    # commands must work without an installed SDK or an accessible device.
+    commands = getattr(distribution, "commands", ())
+    if commands and set(commands) <= {"egg_info", "dist_info"}:
+        return None
+    if not hasattr(distribution, "deepep_npu_arch"):
+        distribution.deepep_npu_arch = resolve_npu_arch()
+    return distribution.deepep_npu_arch
+
 
 def bundle_shmem_runtime(sdk, destination):
     """Copy SDK runtime files, following SDK links into a self-contained wheel."""
@@ -90,6 +165,8 @@ class ConfiguredBuild(build):
         # Switching back to a cached CMake build must not reuse newer binaries
         # staged by the other Dispatch implementation.
         variants = []
+        if _packaging_arch(self.distribution) == "Ascend910_93":
+            variants.append("a3")
         if not dispatch_jit_enabled():
             variants.append("dispatch-aot")
         if enabled("DEEPEP_BUILD_EP_GMM_FUSED"):
@@ -111,6 +188,7 @@ class CheckedInstallLib(install_lib):
         # that build_py does not know about. Check even with bdist_wheel --skip-build.
         component_enabled = enabled("DEEPEP_BUILD_EP_GMM_FUSED")
         dispatch_jit = dispatch_jit_enabled()
+        arch = _packaging_arch(self.distribution)
         for directory in (self.build_dir, self.install_dir):
             root = Path(directory)
             package = root / "ascend_deepep"
@@ -123,11 +201,17 @@ class CheckedInstallLib(install_lib):
             metadata = package / "_build_info.json"
             if metadata.is_file():
                 info = json.loads(metadata.read_text(encoding="utf-8"))
+                if arch and info.get("arch", arch) != arch:
+                    raise RuntimeError(f"Stale DEEPEP_NPU_ARCH staging at {package}; rebuild before installing")
                 if info.get("dispatch_jit_enabled", "jit_sources" in info) is not dispatch_jit:
                     raise RuntimeError(f"Stale DEEPEP_DISPATCH_JIT staging at {package}; rebuild before installing")
+            if arch == "Ascend910_93" and (
+                (package / "libdeepep_clos_kernels.so").exists() or any(package.glob("_clos_C.*.so"))
+            ):
+                raise RuntimeError(f"Stale Direct staging at {package}; use a clean Atlas A3 build directory")
             if not dispatch_jit:
                 stale = ["jit"]
-                if os.environ.get("DEEPEP_BUILD_MEGAMOE", "OFF") != "ON":
+                if arch == "Ascend910_93" or os.environ.get("DEEPEP_BUILD_MEGAMOE", "OFF") != "ON":
                     stale += ["_kernel_src", ".libs/libshmem_device.a"]
                 for name in stale:
                     if (package / name).exists():
@@ -170,7 +254,10 @@ class CheckedInstallLib(install_lib):
 
 class SourceDistribution(sdist):
     def run(self):
-        if not dispatch_jit_enabled() and os.environ.get("DEEPEP_BUILD_MEGAMOE") != "ON":
+        megamoe_needs_jit = (
+            os.environ.get("DEEPEP_BUILD_MEGAMOE") == "ON" and _packaging_arch(self.distribution) != "Ascend910_93"
+        )
+        if not dispatch_jit_enabled() and not megamoe_needs_jit:
             return super().run()
         for dependency, header in (("deep_jit", "deep_jit/backend/ascend/backend.hpp"), ("fmt", "fmt/format.h")):
             if not (ROOT / "third-party" / dependency / "include" / header).is_file():
@@ -365,9 +452,11 @@ def build_configuration(environment=None):
     env = os.environ if environment is None else environment
     if platform.system() != "Linux":
         raise RuntimeError("Native wheels require Linux with an Ascend SDK")
-    if env.get("DEEPEP_NPU_ARCH") != "Ascend950":
-        raise RuntimeError("DEEPEP_NPU_ARCH must be Ascend950; other targets are unqualified")
+    arch = resolve_npu_arch(env)
+    is_a3 = arch == "Ascend910_93"
     dispatch_jit = dispatch_jit_enabled(env)
+    if is_a3 and dispatch_jit:
+        raise RuntimeError("DEEPEP_DISPATCH_JIT=ON requires DEEPEP_NPU_ARCH=Ascend950")
     megamoe = env.get("DEEPEP_BUILD_MEGAMOE", "OFF")
     timer = env.get("DEEPEP_MEGAMOE_TIMER", "OFF")
     if megamoe not in {"ON", "OFF"} or timer not in {"ON", "OFF"}:
@@ -375,13 +464,17 @@ def build_configuration(environment=None):
     megamoe_enabled = megamoe == "ON"
     if timer == "ON" and not megamoe_enabled:
         raise RuntimeError("MegaMoE timer requires DEEPEP_BUILD_MEGAMOE=ON")
+    if is_a3 and timer == "ON":
+        raise RuntimeError("DEEPEP_MEGAMOE_TIMER=ON requires DEEPEP_NPU_ARCH=Ascend950")
 
     forward_schedule = env.get("DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE", "0")
     if forward_schedule not in ("0", "1"):
         raise RuntimeError("DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE must be 0 or 1")
     ep_gmm_fused = enabled("DEEPEP_BUILD_EP_GMM_FUSED", env)
+    if is_a3 and ep_gmm_fused:
+        raise RuntimeError("DEEPEP_BUILD_EP_GMM_FUSED=ON requires DEEPEP_NPU_ARCH=Ascend950")
     lineinfo = ep_gmm_fused and enabled("DEEPEP_LINEINFO", env)
-    result = {"arch": "Ascend950", "python": sys.version, "machine": platform.machine()}
+    result = {"arch": arch, "python": sys.version, "machine": platform.machine()}
     default_shmem = ROOT / "third-party/shmem/install/shmem"
 
     result["build_type"] = env.get("DEEPEP_BUILD_TYPE", "RelWithDebInfo" if lineinfo else "Release")
@@ -403,6 +496,9 @@ def build_configuration(environment=None):
     if not library.is_file():
         raise RuntimeError(f"SHMEM SDK is missing {library}")
     sdk = validate_shmem_sdk(sdk_root, lock["shmem"])
+    sdk_target = sdk.get("build", {}).get("target")
+    if sdk_target and sdk_target != arch:
+        raise RuntimeError(f"SHMEM SDK target {sdk_target!r} differs from DEEPEP_NPU_ARCH={arch}")
     result["shmem"] = {
         "metadata_mode": sdk.get("metadata_mode", "fixed"),
         "revision": sdk["revision"],
@@ -418,18 +514,22 @@ def build_configuration(environment=None):
     versions = dict(line.split("=", 1) for line in version_file.read_text().splitlines() if "=" in line)
     actual = versions.get("Version", "")
     release = re.fullmatch(r"(\d+)\.(\d+)(?:\.(\d+))?(?:[.+-].*)?", actual)
-    minimum = tuple(int(part) for part in lock["cann_version"].split("."))
+    minimum_cann_str = "8.0.0" if is_a3 else lock["cann_version"]
+    minimum = tuple(int(part) for part in minimum_cann_str.split("."))
     if release is None or tuple(int(part or 0) for part in release.groups()) < minimum:
-        raise RuntimeError(f"This runtime build requires CANN >= {lock['cann_version']}; detected {actual!r}")
+        raise RuntimeError(f"This runtime build requires CANN >= {minimum_cann_str}; detected {actual!r}")
     result["cann"] = {
         "version": versions["Version"],
         "timestamp": versions.get("timestamp", "unknown"),
     }
     result["source_version"] = (ROOT / "VERSION").read_text().strip()
-    result["source_sha256"] = source_fingerprint(deepjit=dispatch_jit or megamoe_enabled)
+    result["source_sha256"] = source_fingerprint(deepjit=dispatch_jit or (megamoe_enabled and not is_a3))
     result["dispatch_jit_enabled"] = dispatch_jit
     framework, result["framework_paths"] = framework_configuration()
-    result["direct"] = dict(framework, topk_idx_bits=64)
+    if not is_a3:
+        result["direct"] = dict(framework, topk_idx_bits=64)
+    else:
+        result["direct"] = dict(framework)
     if dispatch_jit:
         result["dispatch_jit"] = dict(
             framework,
@@ -446,7 +546,7 @@ def build_configuration(environment=None):
         "bf16_forward_schedule": forward_schedule,
     }
     if megamoe_enabled:
-        if not dispatch_jit:
+        if not dispatch_jit and not is_a3:
             result["megamoe"]["deepjit_headers"] = deepjit_headers()
         catlass = Path(env.get("CATLASS_ROOT", str(ROOT / "third-party/catlass")))
         if not (catlass / "include/catlass/gemm/tile/copy_l1_to_l0a.hpp").is_file():
@@ -484,11 +584,24 @@ def build_configuration(environment=None):
             "CMAKE_PREFIX_PATH",
         )
     }
-    device_compiler = Path(result["ASCEND_HOME_PATH"]) / "tools/bisheng_compiler/bin/bisheng"
+    ascend_home = Path(result["ASCEND_HOME_PATH"])
+    device_compiler = ascend_home / "tools/bisheng_compiler/bin/bisheng"
+    if is_a3 and not device_compiler.is_file():
+        for fallback in (
+            ascend_home / "compiler/ccec_compiler/bin/bisheng",
+            ascend_home / f"{platform.machine()}-linux/ccec_compiler/bin/bisheng",
+        ):
+            if fallback.is_file():
+                device_compiler = fallback
+                break
     if not device_compiler.is_file():
         raise RuntimeError("Device kernels require CANN Bisheng with -xasc support")
+    result["device_compiler_path"] = str(device_compiler.resolve())
     result["device_compiler_sha256"] = hashlib.sha256(device_compiler.read_bytes()).hexdigest()
-    for relative in ("include/shmem.h", "src/device/gm2gm/shmemi_device_cc.h"):
+    required_shmem_headers = (
+        ("include/shmem.h",) if is_a3 else ("include/shmem.h", "src/device/gm2gm/shmemi_device_cc.h")
+    )
+    for relative in required_shmem_headers:
         if not (sdk_root / relative).is_file():
             raise RuntimeError(f"Kernels require the full installed SHMEM Device SDK: missing {relative}")
     result["ep_gmm_fused"] = {
@@ -523,7 +636,8 @@ def bundle_kernel_sources(destination, configuration):
     if kernel_src.exists():
         shutil.rmtree(kernel_src)
     megamoe = configuration["megamoe"]["enabled"]
-    needs_sdk = configuration["dispatch_jit_enabled"] or megamoe
+    is_a3 = configuration.get("arch", "Ascend950") == "Ascend910_93"
+    needs_sdk = configuration["dispatch_jit_enabled"] or (megamoe and not is_a3)
     shmem_source = Path(configuration["SHMEM_ROOT"])
     for relative, digest in configuration["shmem"]["sha256"].items():
         # An AOT-only wheel still needs the same runtime library used at link time.
@@ -538,7 +652,7 @@ def bundle_kernel_sources(destination, configuration):
             shutil.copy2(shmem_source / relative, target)
         if hashlib.sha256(target.read_bytes()).hexdigest() != digest:
             raise RuntimeError(f"SHMEM SDK changed during packaging: {relative}")
-    if not megamoe:
+    if not megamoe or is_a3:
         return
     catlass = Path(configuration["CATLASS_ROOT"])
     for sub in ("include", "examples/common"):
@@ -604,7 +718,7 @@ def packaged_jit_sources(destination, *, enabled=True):
     return {path.as_posix(): hashlib.sha256((root / path).read_bytes()).hexdigest() for path in sorted(expected)}
 
 
-def publish_source_native(destination, *, dispatch_jit=True, megamoe=False):
+def publish_source_native(destination, *, dispatch_jit=True, megamoe=False, arch="Ascend950"):
     """Expose a complete build to imports from the checkout, without mixing wheels.
 
     Keep a private, persistent copy: setuptools staging can be temporary or be
@@ -613,14 +727,10 @@ def publish_source_native(destination, *, dispatch_jit=True, megamoe=False):
     """
     package = ROOT / "ascend_deepep"
     suffix = sysconfig.get_config_var("EXT_SUFFIX")
-    names = [
-        "_C" + suffix,
-        "_clos_C" + suffix,
-        "libdeepep_kernels.so",
-        "libdeepep_clos_kernels.so",
-        "libdeepep_instances.so",
-        "_build_info.json",
-    ]
+    is_a3 = arch == "Ascend910_93"
+    names = ["_C" + suffix, "libdeepep_kernels.so", "libdeepep_instances.so", "_build_info.json"]
+    if not is_a3:
+        names.extend(["_clos_C" + suffix, "libdeepep_clos_kernels.so"])
     # Source imports must use the JIT headers from the same completed build as
     # the native extension, even after setuptools removes its staging directory.
     required = names.copy()
@@ -629,7 +739,7 @@ def publish_source_native(destination, *, dispatch_jit=True, megamoe=False):
     if dispatch_jit:
         directories.add("jit")
         required.extend(Path("jit") / name for name in sorted(jit_source_paths()))
-    if dispatch_jit or megamoe:
+    if dispatch_jit or (megamoe and not is_a3):
         directories.add("_kernel_src")
         required.append("_kernel_src/shmem/include/shmem.h")
     for name in required:
@@ -685,7 +795,10 @@ class CMakeBuild(build_ext):
     def build_extension(self, ext):
         import pybind11
 
-        configuration = build_configuration()
+        if os.environ.get("DEEPEP_NPU_ARCH") == "auto":
+            configuration = build_configuration(dict(os.environ, DEEPEP_NPU_ARCH=_packaging_arch(self.distribution)))
+        else:
+            configuration = build_configuration()
         dispatch_jit = configuration["dispatch_jit_enabled"]
         megamoe = configuration["megamoe"]
         ep_gmm_fused = configuration.get("ep_gmm_fused", {}).get("enabled", False)
@@ -705,6 +818,7 @@ class CMakeBuild(build_ext):
             "-B",
             directory,
             f"-DCMAKE_BUILD_TYPE={configuration['build_type']}",
+            f"-DDEEPEP_NPU_ARCH={configuration.get('arch', 'Ascend950')}",
             f"-DDEEPEP_DEVICE_JOBS={jobs}",
             f"-DDEEPEP_CLOS_DEBUG={'ON' if configuration.get('clos_debug') else 'OFF'}",
             f"-DPython_EXECUTABLE={sys.executable}",
@@ -749,6 +863,7 @@ class CMakeBuild(build_ext):
                 "SHMEM_ROOT",
                 "CATLASS_ROOT",
                 "compiler_path",
+                "device_compiler_path",
                 "ep_gmm_fused_paths",
                 "framework_paths",
                 "cmake_path",
@@ -784,4 +899,11 @@ class CMakeBuild(build_ext):
             )
         # Run only after every native artifact and its build identity is ready.
         if getattr(self, "_publish_source_links", not (self.inplace or self.editable_mode)):
-            publish_source_native(destination, dispatch_jit=dispatch_jit, megamoe=megamoe["enabled"])
+            arch = configuration.get("arch", "Ascend950")
+            extra_arch = {"arch": arch} if arch != "Ascend950" else {}
+            publish_source_native(
+                destination,
+                dispatch_jit=dispatch_jit,
+                megamoe=megamoe["enabled"],
+                **extra_arch,
+            )

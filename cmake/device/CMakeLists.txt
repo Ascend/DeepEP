@@ -3,6 +3,7 @@
 
 cmake_minimum_required(VERSION 3.20)
 project(deepep_device LANGUAGES CXX)
+set(DEEPEP_NPU_ARCH "Ascend950" CACHE STRING "Target Ascend NPU architecture")
 option(DEEPEP_DISPATCH_JIT "Compile Dispatch on demand" OFF)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -26,6 +27,63 @@ find_path(DEVICE_RT_INCLUDE rt.h HINTS
     "${ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/pkg_inc/runtime"
     "${ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/runtime/include"
     NO_DEFAULT_PATH)
+if(DEEPEP_NPU_ARCH STREQUAL "Ascend910_93")
+    execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -v
+        OUTPUT_VARIABLE _bisheng_out ERROR_VARIABLE _bisheng_err
+        OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
+    set(_bisheng_ver "${_bisheng_out} ${_bisheng_err}")
+    set(_use_xasc FALSE)
+    if(_bisheng_ver MATCHES "([0-9][0-9][0-9][0-9])-([0-9][0-9])-([0-9][0-9])")
+        string(REGEX MATCH "([0-9][0-9][0-9][0-9])-([0-9][0-9])-([0-9][0-9])" _date "${_bisheng_ver}")
+        string(REPLACE "-" "" _ts "${_date}")
+        if(_ts GREATER_EQUAL 20260327)
+            set(_use_xasc TRUE)
+        endif()
+    endif()
+    add_library(deepep_kernels SHARED "${DEEPEP_SOURCE_DIR}/csrc/kernels/instance_sync.cpp")
+    if(_use_xasc)
+        target_compile_options(deepep_kernels PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-O2>"
+            -xasc --npu-arch=dav-2201 --cce-auto-infer-kernel-type=false --cce-auto-set-ffts=false)
+    else()
+        target_compile_options(deepep_kernels PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-O2>"
+            -xcce --cce-aicore-arch=dav-c220-vec
+            "SHELL:-mllvm -cce-aicore-stack-size=0x8000"
+            "SHELL:-mllvm -cce-aicore-function-stack-size=0x8000"
+            "SHELL:-mllvm -cce-aicore-record-overflow=true"
+            "SHELL:-mllvm -cce-aicore-addr-transform"
+            "SHELL:-mllvm -cce-aicore-dcci-insert-for-scalar=false")
+    endif()
+    target_compile_options(deepep_kernels PRIVATE
+        "-ffile-prefix-map=${DEEPEP_SOURCE_DIR}=."
+        "-ffile-prefix-map=${ASCEND_HOME_PATH}=CANN_SDK"
+        "-ffile-prefix-map=${SHMEM_ROOT}=SHMEM_SDK")
+    target_compile_definitions(deepep_kernels PRIVATE MULTI_INSTANCE CATLASS_ARCH=2201 FFTS_CONFIG=1 DEEPEP_TARGET_A3=1)
+    target_include_directories(deepep_kernels PRIVATE
+        "${_sdk_include}" "${_arch_include}"
+        "${_tikcpp}" "${_tikcpp}/tikcfw"
+        "${_tikcpp}/tikcfw/impl" "${_tikcpp}/tikcfw/interface"
+        "${SHMEM_ROOT}/include" "${SHMEM_ROOT}/src" "${SHMEM_ROOT}/src/device")
+    if(DEVICE_RT_INCLUDE)
+        target_include_directories(deepep_kernels PRIVATE "${DEVICE_RT_INCLUDE}")
+    endif()
+    target_link_options(deepep_kernels PRIVATE --cce-fatobj-link -Wl,-z,relro,-z,now,-z,noexecstack)
+    target_link_libraries(deepep_kernels PRIVATE ascend_runtime ascendcl shmem ${CMAKE_DL_LIBS})
+    set_target_properties(deepep_kernels PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE
+        INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LINK_PATH FALSE)
+    if(_deepep_dynamic_meta)
+        set(SHMEM_DEVICE_LIBRARY "${SHMEM_ROOT}/lib/libshmem_device.a")
+        if(NOT EXISTS "${SHMEM_DEVICE_LIBRARY}")
+            message(FATAL_ERROR "Dynamic SHMEM SDK is missing ${SHMEM_DEVICE_LIBRARY}")
+        endif()
+        target_compile_options(deepep_kernels PRIVATE -dc)
+        if(_use_xasc)
+            target_link_options(deepep_kernels PRIVATE --npu-arch=dav-2201)
+        endif()
+        target_link_libraries(deepep_kernels PRIVATE "${SHMEM_DEVICE_LIBRARY}" shmem)
+    endif()
+    return()
+endif()
+
 add_library(deepep_kernels SHARED "${DEEPEP_SOURCE_DIR}/csrc/kernels/instance_sync.cpp" "${DEEPEP_SOURCE_DIR}/csrc/kernels/notify/notify.cpp"
     "${DEEPEP_SOURCE_DIR}/csrc/kernels/combine/combine.cpp"
     "${DEEPEP_SOURCE_DIR}/csrc/kernels/combine/reuse.cpp"

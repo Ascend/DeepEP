@@ -13,11 +13,14 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from record_shmem_sdk import record
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from build_support import SUPPORTED_NPU_ARCHS, detect_npu_arch, validate_shmem_sdk  # noqa: E402
 
 
 def cann_version(expected):
@@ -54,11 +57,24 @@ def source_patches(source):
     return [{"kind": "local-worktree", "sha256": digest.hexdigest()}]
 
 
-def prepare(root=ROOT, *, rebuild=False, if_needed=False, allow_local_changes=False, enable_device_symbol=False):
+def prepare(
+    root=ROOT,
+    *,
+    rebuild=False,
+    if_needed=False,
+    allow_local_changes=False,
+    enable_device_symbol=False,
+    soc_type=None,
+):
     if platform.system() != "Linux":
         raise RuntimeError("SHMEM compilation requires Linux and the pinned CANN SDK")
     root = Path(root).resolve()
     lock = json.loads((root / "dependencies.lock.json").read_text(encoding="utf-8"))
+    target = soc_type or os.environ.get("DEEPEP_NPU_ARCH") or lock["target"]
+    if target == "auto":
+        target = detect_npu_arch()
+    if target not in SUPPORTED_NPU_ARCHS:
+        raise ValueError(f"Unsupported SHMEM soc_type: {target!r}; expected Ascend950 or Ascend910_93")
     source = root / "third-party/shmem"
     if not (source / ".git").exists() or not (source / "scripts/build.sh").is_file():
         raise RuntimeError("Initialize dependencies first: git submodule update --init --recursive")
@@ -81,7 +97,8 @@ def prepare(root=ROOT, *, rebuild=False, if_needed=False, allow_local_changes=Fa
             "(cluster launcher: --allow-local-shmem)"
         )
 
-    version = cann_version(lock["cann_version"])
+    min_cann = "8.0.0" if target == "Ascend910_93" else lock["cann_version"]
+    version = cann_version(min_cann)
     jobs = os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL", "4")
     if not jobs.isdecimal() or not 1 <= int(jobs) <= 64:
         raise ValueError("CMAKE_BUILD_PARALLEL_LEVEL must be in [1, 64]")
@@ -97,7 +114,7 @@ def prepare(root=ROOT, *, rebuild=False, if_needed=False, allow_local_changes=Fa
         expected_build = {
             "cann_version": version["Version"],
             "cann_timestamp": version.get("timestamp", "unknown"),
-            "target": lock["target"],
+            "target": target,
             "source_patches": patches,
             "metadata_mode": "dynamic" if enable_device_symbol else "fixed",
         }
@@ -107,11 +124,6 @@ def prepare(root=ROOT, *, rebuild=False, if_needed=False, allow_local_changes=Fa
                 "with --rebuild (cluster launcher: --rebuild-shmem)"
             )
         # 复用也校验全部头文件/库哈希，不把存在 manifest 当成构建成功。
-        import sys
-
-        sys.path.insert(0, str(ROOT))
-        from build_support import validate_shmem_sdk
-
         validate_shmem_sdk(manifest.parent, expected)
         print(f"[SHMEM] Reusing validated SDK: {manifest.parent}", flush=True)
         return manifest
@@ -120,7 +132,7 @@ def prepare(root=ROOT, *, rebuild=False, if_needed=False, allow_local_changes=Fa
             "SHMEM build/install already exists; reuse its SDK, or stop users of that SDK "
             "and pass --rebuild to regenerate it (then rebuild dependent wheels)"
         )
-    print(f"[SHMEM] source={revision} CANN={version['Version']} target={lock['target']}", flush=True)
+    print(f"[SHMEM] source={revision} CANN={version['Version']} target={target}", flush=True)
     if patches:
         print(f"[SHMEM] Building local source modifications: {json.dumps(patches)}", flush=True)
     git_executable = shutil.which("git")
@@ -138,7 +150,7 @@ def prepare(root=ROOT, *, rebuild=False, if_needed=False, allow_local_changes=Fa
         build_env["PATH"] = git_dir + os.pathsep + build_env.get("PATH", os.defpath)
         # -e 防止上游中间命令失败后继续打包，随后误登记旧库为成功产物。
         subprocess.run(
-            ["bash", "-e", "scripts/build.sh", "-soc_type", lock["target"]]
+            ["bash", "-e", "scripts/build.sh", "-soc_type", target]
             + (["-enable_device_symbol"] if enable_device_symbol else []),
             cwd=source,
             env=build_env,
@@ -153,7 +165,7 @@ def prepare(root=ROOT, *, rebuild=False, if_needed=False, allow_local_changes=Fa
         build_info={
             "cann_version": version["Version"],
             "cann_timestamp": version.get("timestamp", "unknown"),
-            "target": lock["target"],
+            "target": target,
             "source_patches": patches,
             "metadata_mode": "dynamic" if enable_device_symbol else "fixed",
         },
@@ -173,10 +185,17 @@ if __name__ == "__main__":
         help="Build local edits on the pinned commit and record their source fingerprint",
     )
     parser.add_argument("--enable-device-symbol", action="store_true", help="Build dynamic SHMEM metadata")
+    parser.add_argument(
+        "--soc-type",
+        choices=(*SUPPORTED_NPU_ARCHS, "auto"),
+        default=None,
+        help="Target SoC type (defaults to DEEPEP_NPU_ARCH or dependencies.lock.json)",
+    )
     args = parser.parse_args()
     prepare(
         rebuild=args.rebuild,
         if_needed=args.if_needed,
         allow_local_changes=args.allow_local_changes,
         enable_device_symbol=args.enable_device_symbol,
+        soc_type=args.soc_type,
     )

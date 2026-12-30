@@ -232,6 +232,9 @@ class SymmBuffer:
     rows. False preserves the previous policy. None keeps the original
     full-window-first policy on 28 cores and automatically compacts eligible
     large MTE windows on 32 cores, without overriding LL or URMA.
+    Atlas A3 accepts int8xint4, int8xint8 or bf16xbf16 for inference over SHMEM MTE
+    (including base= runtime and serial workspace sharing). All ranks must use the
+    same batch size and precision. LL and replay are unavailable.
     Shared experts never use route weights.
     Differentiable BF16 forwards retain independent states for their backwards.
     """
@@ -340,6 +343,32 @@ class SymmBuffer:
         if not isinstance(group, (StoreGroup, dist.ProcessGroup)):
             raise TypeError("Pass a StoreGroup or an initialized ProcessGroup explicitly")
         size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
+        if mma_type in ("int8xint4", "int8xint8") or getattr(_extension(), "a3_enabled", False):
+            from .a3 import init_a3_symm_buffer
+
+            init_a3_symm_buffer(
+                self,
+                group,
+                size,
+                num_experts,
+                num_max_tokens_per_rank,
+                num_topk,
+                hidden,
+                intermediate_hidden,
+                num_shared_experts,
+                mma_type,
+                activation,
+                ranks_per_node=ranks_per_node,
+                timeout=timeout,
+                need_grad=need_grad,
+                max_recv_tokens=max_recv_tokens,
+                debug_collectives=debug_collectives,
+                route_weight_before_quant=route_weight_before_quant,
+                variable_token_counts=variable_token_counts,
+                base=base,
+                compact_prefill=compact_prefill,
+            )
+            return
         is_bf16 = mma_type == "bf16xbf16"
         mte_capable = True
         urma_capable = False
@@ -1158,6 +1187,10 @@ class SymmBuffer:
 
     def allocate_inputs(self):
         """Legacy idempotent helper. Inputs are already allocated by the constructor."""
+        if getattr(self, "_is_a3", False):
+            from .a3 import allocate_a3_inputs
+
+            return allocate_a3_inputs(self)
         import torch
 
         if hasattr(self, "_runtime"):
@@ -1217,6 +1250,10 @@ class SymmBuffer:
         staged_workspace=None,
     ):
         integer("BS", bs, 1, self.num_max_tokens_per_rank)
+        if getattr(self, "_is_a3", False):
+            from .a3 import prepare_a3_plan
+
+            return prepare_a3_plan(self, bs)
         if self.mma_type == "bf16xbf16":
             from ._bf16 import prepare_plan, validate_buffer_inputs
 
@@ -1500,6 +1537,8 @@ class SymmBuffer:
                 if self._ll_view and self._prepared_protocol is not None and not self._prepared_protocol.all_equal:
                     raise ValueError("Use owner.prepare on all ranks to change a variable-size mixed session")
                 integer("BS", bs, 1, self.num_max_tokens_per_rank)
+                if getattr(self, "_is_a3", False) and reuse_ll:
+                    raise ValueError("Atlas A3 does not support LL")
                 if type(reuse_ll) is not bool:
                     raise TypeError("reuse_ll must be bool")
             except Exception as failure:
@@ -1517,7 +1556,9 @@ class SymmBuffer:
             candidate = None
             try:
                 runtime = self._runtime
-                if self.mma_type == "bf16xbf16":
+                if getattr(self, "_is_a3", False):
+                    self._prepare(bs)
+                elif self.mma_type == "bf16xbf16":
                     runtime.use_bf16_caller_stream()
                     self._prepare(bs)
                 else:
@@ -1553,7 +1594,7 @@ class SymmBuffer:
             self._check_ready()
             if self.mma_type == "bf16xbf16" or self._plan is None:
                 raise RuntimeError("Prepare a quantized MegaMoE plan before retaining it")
-            if self._plan_key[3]:
+            if not getattr(self, "_is_a3", False) and self._plan_key[3]:
                 self._pinned_fallback = True
             retained_ws = getattr(self._plan, "workspace_tensor", None)
             if retained_ws is not None:
@@ -1566,6 +1607,8 @@ class SymmBuffer:
         """Replay local expert compute using a priming forward's dispatch data."""
         with self._lock:
             self._check_ready()
+            if getattr(self, "_is_a3", False):
+                raise NotImplementedError("Atlas A3 does not support replay")
             if self.mma_type == "bf16xbf16" or self._plan is None:
                 raise RuntimeError("Compute replay requires a quantized plan and a priming forward")
             if self._stream_is_capturing():
@@ -1582,6 +1625,8 @@ class SymmBuffer:
         """Restore complete forwards and require a new one before re-enabling replay."""
         with self._lock:
             self._check_ready()
+            if getattr(self, "_is_a3", False):
+                raise NotImplementedError("Atlas A3 does not support replay")
             if self.mma_type == "bf16xbf16" or self._plan is None:
                 raise RuntimeError("Compute replay requires a prepared quantized plan")
             self._plan.disable_compute_replay()
@@ -1604,6 +1649,8 @@ class SymmBuffer:
 
     @property
     def last_launched_backend(self) -> str:
+        if getattr(self, "_is_a3", False):
+            return "shmem_mte" if self._plan is not None else ""
         if self._plan is None or not hasattr(self._plan, "last_launched_backend"):
             return ""
         return self._plan.last_launched_backend
@@ -1629,7 +1676,7 @@ class SymmBuffer:
         """Read the native plan selection, including the packed ND specialization."""
         if self._plan is None:
             raise RuntimeError("Call prepare before querying the routed mode")
-        if self.mma_type == "fp8xfp8":
+        if self.mma_type in ("fp8xfp8", "int8xint8"):
             return "a8w8"
         if self.mma_type == "bf16xbf16":
             return "bf16"
@@ -1663,8 +1710,14 @@ class SymmBuffer:
             return ext.allocate_timer(self.x, backend=backend)
         return torch.zeros(ext.timer_numel, dtype=torch.int64, device=self._device)
 
-    def validate_inputs(self, bs: int, *, x: Tensor | None = None) -> None:
+    def validate_inputs(self, bs: int, *, x: Tensor | None = None, x_scales: Tensor | None = None) -> None:
         """Collective, synchronizing routing scan. Run after filling inputs, outside timing."""
+        if getattr(self, "_is_a3", False):
+            from .a3 import validate_a3_inputs
+
+            return validate_a3_inputs(self, bs, x=x, x_scales=x_scales)
+        if x_scales is not None:
+            raise ValueError("x_scales is only supported on Atlas A3 quantized SymmBuffer")
         if self.mma_type == "bf16xbf16":
             error = None
             try:
@@ -1769,6 +1822,8 @@ class SymmBuffer:
                     seen.add(id(p))
                     if hasattr(p, "release_urma_channels"):
                         p.release_urma_channels()
+                    if getattr(self, "_is_a3", False):
+                        p.close()
             self._clear_layer_resources()
             self._prepared_protocol = None
 
@@ -1788,7 +1843,11 @@ class SymmBuffer:
         base = getattr(self, "_shared_base", None)
         if base is not None and base._attached:
             base._workspace_peers = None
-            if base._plan is not None and base.mma_type != "bf16xbf16":
+            if (
+                base._plan is not None
+                and base.mma_type != "bf16xbf16"
+                and hasattr(base._plan, "disable_compute_replay")
+            ):
                 # A child forward may have overwritten the parent's primed rows.
                 base._plan.disable_compute_replay()
             if self._ll_draft:
@@ -2060,9 +2119,12 @@ def transform_weights_for_mega_moe(
     keep_planar: bool = True,
     layout: str = "auto",
     legacy_batch_size: int = 256,
+    mma_type: str | None = None,
 ) -> tuple[WeightPair, WeightPair]:
     """Prepare raw ND weights and retain the planar GMM1 layout by default.
 
+    For Atlas A3 specify mma_type and pass contiguous ND weights. Use int8xint4
+    for signed INT4 values in int8 tensors, or int8xint8 for signed INT8.
     Routed FP4 uses the GitCode tiled NZ layout for supported dimensions at every
     batch size. For the upstream compatibility kernel, request layout="legacy"
     and pass its actual BS to select the GMM1 layout. When preparing fused GMM1
@@ -2075,6 +2137,14 @@ def transform_weights_for_mega_moe(
     This pairs 128 gate rows with their 128 up rows for routed GMM1 and
     permutes their E8M0 scales identically. Shared FP8 remains planar.
     """
+    from .a3 import is_a3_weight_input, transform_weights_for_a3_mega_moe
+
+    if mma_type is not None or is_a3_weight_input(l1_weights, l2_weights):
+        if layout not in ("auto", "nd"):
+            raise ValueError("Atlas A3 MegaMoE requires ND weights")
+        return transform_weights_for_a3_mega_moe(
+            l1_weights, l2_weights, activation=activation, mma_type=mma_type, shared=shared
+        )
     import torch
     import torch_npu
 
@@ -2372,6 +2442,31 @@ def _run(
 
     if not isinstance(sym_buffer, SymmBuffer):
         raise TypeError("sym_buffer must be this installation's MegaMoE SymmBuffer")
+    if getattr(sym_buffer, "_is_a3", False):
+        from .a3 import run_a3_mega_moe
+
+        if sym_buffer._destroyed:
+            raise RuntimeError("SymmBuffer has been destroyed")
+        is_soft_clamp = soft_clamp or getattr(sym_buffer, "activation", None) == "swiglu_soft_clamp"
+        if is_soft_clamp or native_a4 or rms_weight is not None or activation != "swiglu" or fast_math is not True:
+            raise NotImplementedError("Atlas A3 supports SwiGLU without soft clamp, A4 inputs or RMSNorm")
+        if recipe != (1, 1, 32):
+            raise NotImplementedError("Atlas A3 supports default recipe only")
+
+        return run_a3_mega_moe(
+            x,
+            topk_idx,
+            topk_weights,
+            l1_weights,
+            l2_weights,
+            sym_buffer,
+            shared_l1_weights=shared_l1_weights,
+            shared_l2_weights=shared_l2_weights,
+            out=out,
+            timer=timer,
+            cumulative_stats=cumulative_stats,
+            activation_clamp=activation_clamp,
+        )
     from .backend import select_call_backend
     from .weights import WeightHandle
 
@@ -3047,6 +3142,21 @@ def bf16_mega_moe(
       the up branch linear, and ``None`` defaults to ``(4.0, 25.0)``.
       ``gmm1_save_type='mxfp8'`` is not supported with situglu yet.
     """
+    if isinstance(sym_buffer, SymmBuffer) and getattr(sym_buffer, "_is_a3", False):
+        from .a3 import bf16_a3_mega_moe
+
+        return bf16_a3_mega_moe(
+            y,
+            l1_weights,
+            l2_weights,
+            sym_buffer,
+            shared_l1_weights,
+            shared_l2_weights,
+            cumulative_local_expert_recv_stats,
+            activation,
+            activation_clamp,
+            fast_math,
+        )
     from ._bf16 import run
 
     run(
