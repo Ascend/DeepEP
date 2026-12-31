@@ -507,12 +507,6 @@ def main():
             actual = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
             if actual != env["CI_HEAD_SHA"]:
                 raise ValueError("Checkout does not match the requested source revision")
-            ancestor = subprocess.run(
-                ["git", "-C", str(source), "merge-base", "--is-ancestor", env["CI_BASE_SHA"], actual],
-                check=False,
-            )
-            if ancestor.returncode != 0:
-                raise ValueError("PR head must contain the current base commit. Update the PR and rerun NPU CI.")
             report["shmem_revision"] = check_shmem_pin(source, Path(env["SHMEM_ROOT"]))
             if mode == "auto":
                 check_mesh_ht(world, output, env)

@@ -832,8 +832,8 @@ test('publish failures for missing artifacts, canceled jobs and changed PRs', as
     const getBranch = m.github.rest.repos.getBranch;
     m.github.rest.repos.getBranch = async () => ({ data: { commit: { sha: 'c'.repeat(40) } } });
     await finalize(m);
-    assert.match(m.statuses.at(-1).description, /Base changed/);
-    assert.match(m.comments.at(-1).body, /已过期/);
+    assert.ok(m.statuses.slice(-defaultContexts.length).every(s => s.state === 'success' && s.sha === env.CI_HEAD_SHA));
+    assert.doesNotMatch(m.comments.at(-1).body, /已过期/);
     m.github.rest.repos.getBranch = getBranch;
     const rankReport = path.join(workspace, 'reports/default/mesh_pcie-combine-t257/rank-1.json');
     const rank = JSON.parse(fs.readFileSync(rankReport, 'utf8'));

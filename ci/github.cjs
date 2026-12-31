@@ -496,11 +496,6 @@ async function finalize({ github, context, core, env }) {
         stale = true;
         throw new Error('PR changed during CI; run again after updating the PR');
       }
-      const { data: base } = await github.rest.repos.getBranch({ ...context.repo, branch: env.CI_BASE_REF });
-      if (base.commit.sha !== env.CI_BASE_SHA) {
-        stale = true;
-        throw new Error('Base changed during CI; update the PR and run again');
-      }
     },
   });
   const { state, description, stages } = result;

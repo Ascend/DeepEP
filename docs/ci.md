@@ -159,7 +159,7 @@ Nightly 和正式版构建另需 `actions: read` 查询当天的构建序号。�
 
 ## 触发方式及执行范围
 
-PR 作者可以在自己的 PR 下单独评论下表任一命令，无需主仓写权限。有主仓写权限的协作者也可以使用这两条命令。PR 必须处于打开、非草稿状态，指向默认分支并包含该分支的最新提交。
+PR 作者可以在自己的 PR 下单独评论下表任一命令，无需主仓写权限。有主仓写权限的协作者也可以使用这两条命令。PR 必须处于打开、非草稿状态，并指向默认分支。CI 测试本次运行锁定的 PR 提交，允许该提交落后于默认分支。
 
 | PR 评论 | `ci_mode` | 执行范围 |
 | --- | --- | --- |
@@ -430,9 +430,9 @@ finalize 在 GitHub-hosted runner 上使用可信脚本，以下条件都满足�
   `default` 还需复核 MegaMoE Golden 结果。
 - head/base/CI SHA、run ID、attempt、模式及 PR 编号一致。
 - 归档 wheel 的实际 SHA256 与执行报告、package validation 一致。
-- 发布前 PR head 和目标分支 commit 均未变化。
+- 发布前 PR 保持打开、非草稿状态，PR head 和目标分支名称均未变化。
 
-旧作业不会给新 commit 写成功。作业中 base 更新会使本次验证失败，更新 PR 后重新触发。
+检查结果写回本次验证的 PR 提交。作业期间目标分支新增提交不影响本次验证结果。
 每次 PR 验证上传一份诊断归档，名称为 `deepep-<run_id>-<attempt>-default` 或 `deepep-<run_id>-<attempt>-auto`，
 包含 result、逐阶段日志、package validation、JUnit XML、wheel/sdist 和所选模式的逐 rank JSON，保留七天。
 setup、checkout 或硬取消可能没有 result，这时对应模式的汇总检查保持 pending 或发布 failure。
