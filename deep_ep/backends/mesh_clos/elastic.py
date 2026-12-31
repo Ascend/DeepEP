@@ -421,9 +421,11 @@ class ElasticBuffer:
         if not isinstance(hidden, torch.Tensor) or hidden.ndim != 2:
             return None
         b, h = hidden.shape
+        ep32_int8 = runtime.ll_backend == "rdma" and runtime.world_size == 32 and smooth is not None
+        max_tokens = 512 if ep32_int8 or (runtime.ll_backend == "rdma" and runtime.world_size == 16) else 256
         if (
             type(capacity) is not int
-            or not b <= capacity <= (512 if runtime.ll_backend == "rdma" and runtime.world_size == 16 else 256)
+            or not b <= capacity <= max_tokens
             or runtime.world_size not in (16, 32, 64, 128, 256)
             or topk_weights is None
         ):
@@ -438,8 +440,12 @@ class ElasticBuffer:
         if (self.hidden and h != self.hidden) or (self.num_topk and k != self.num_topk):
             return None
         if smooth is not None:
-            # EP16 Group4 quantizes once per token with a replicated [1,H] table.
-            if hidden.dtype != torch.bfloat16 or scales is not None or runtime.world_size != 16:
+            if hidden.dtype != torch.bfloat16 or scales is not None:
+                return None
+            if ep32_int8:
+                if k != 8 or h % 32 or not 32 <= h <= 8192:
+                    return None
+            elif runtime.world_size != 16:
                 return None
             if (
                 not isinstance(smooth, torch.Tensor)
@@ -777,7 +783,7 @@ class ElasticBuffer:
         EP16 RoCE prequantized FP8 uses Group4 Dispatch with K1..8, E16..1024
         divisible by 16, and B1..512 on 56 AIV. Hidden sizes are bounded by actual
         UB/SHMEM capacity and require 32-element alignment.
-        BF16 input with `smooth` uses shared Smooth INT8 Group4 directly, with the
+        BF16 input with `smooth` uses shared Smooth INT8 directly, with the
         same native layout limits. Every EP16 configuration retains per-expert
         row identities and NPU-resident `num_tokens_per_rank: int32[16]` in logical rank
         order. `source_weights: float32[M,K]` preserves the original gate bits
@@ -785,10 +791,14 @@ class ElasticBuffer:
         capacity tail is not initialized or consumed. Dispatch never reads
         counts on the Host.
         Unsupported EP16 RoCE configurations raise before payload launch.
+        EP32 RoCE shared Smooth INT8 uses K=8 and 56 AIVs. Ranks may have
+        different live token counts from 1 to the shared capacity M <= 512.
+        H must be a multiple of 32 up to 8192 and fit the workspace. Pass
+        unweighted BF16 expert outputs to Combine with the returned handle.
         Other backends retain H <= 7168: BF16 (H divisible by 16) or FP8
         (H divisible by 128, with FP32 [T,H/128] scales),
-        Fresh calls prefer LL up to capacity 512 on EP16 RoCE and 256 elsewhere;
-        unsupported LL options use HT only before payload launch. HT supports
+        Fresh calls prefer LL up to capacity 512 on EP16 RoCE and EP32 RoCE Smooth INT8 (K=8), otherwise 256.
+        Unsupported LL options use HT only before payload launch. HT supports
         fresh/cached expanded routing with expert_alignment=1, num_qps=0/2,
         and num_compute_units=0/32 for BF16 or 0/64 for FP8. These hints do
         not change the peer-table rear-core schedule.
@@ -1151,8 +1161,10 @@ class ElasticBuffer:
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], EventOverlap]:
         """Combine expert rows using the backend recorded by the dispatch handle.
 
-        LL applies the routing weights retained by Dispatch to unweighted BF16/FP16
-        expert results. HT sums BF16 expert results without implicit weighting.
+        LL applies the routing weights retained by Dispatch to unweighted expert
+        results. EP32 RoCE shared Smooth INT8 Dispatch requires BF16 outputs
+        for Combine. Other LL paths accept BF16 or FP16. HT sums BF16 expert
+        results without implicit weighting.
         Both return (output, None, event) and keep the handle reusable. No
         backend fallback is performed by combine.
         """

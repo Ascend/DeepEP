@@ -218,7 +218,8 @@ def validate_native_cases(native, cases, world):
             )
             if layout is None:
                 raise ValueError("dispatch layout rejected")
-            native.low_latency_combine_tiling(*shape, "bfloat16", capacity)
+            if world != 32 or getattr(case, "smooth", "none") == "none":
+                native.low_latency_combine_tiling(*shape, "bfloat16", capacity)
         except (ValueError, RuntimeError) as exc:
             raise ValueError(
                 f"Unsupported LL combination {case_config(case, validate_args(case, world))}: {exc}"
@@ -253,11 +254,17 @@ def make_parser():
     parser.add_argument("--shmem-ip-port", default=None)
     parser.add_argument("--shmem-port", type=int, default=None)
     parser.add_argument(
-        "--num-tokens", nargs="+", action=MatrixValues, type=int, default=16,
+        "--num-tokens",
+        nargs="+",
+        action=MatrixValues,
+        type=int,
+        default=16,
         help="Actual B values, identical on all ranks; reuse one Buffer for the whole list by default",
     )
     parser.add_argument(
-        "--num-max-tokens-per-rank", type=int, default=512,
+        "--num-max-tokens-per-rank",
+        type=int,
+        default=512,
         help="M, default 512; all B values must fit the shared Buffer capacity",
     )
     parser.add_argument("--hidden", nargs="+", action=MatrixValues, type=int, default=7168)
@@ -268,7 +275,7 @@ def make_parser():
         "--smooth",
         choices=("none", "shared"),
         default="none",
-        help="BF16 to shared INT8 Smooth dispatch on EP16 Group4; FP32 [1,H]",
+        help="BF16 to shared Smooth INT8 Dispatch on EP16 or EP32 RoCE, FP32 [1,H]",
     )
     parser.add_argument(
         "--fp8-scale-dtype",
@@ -709,8 +716,11 @@ def validate_args(args, world):
     if args.num_bytes != 8 << 30:
         raise ValueError("LL ST requires --num-bytes 8589934592 (exactly 8 GiB)")
     if getattr(args, "smooth", "none") != "none":
-        if args.dtype != "bf16" or not args.dispatch_only:
-            raise ValueError("Smooth ST requires --dtype bf16 --dispatch-only")
+        paired = world == 32 and args.backend != "mte"
+        if args.dtype != "bf16" or (not paired and not args.dispatch_only):
+            raise ValueError("Smooth ST requires BF16 and supports combined execution on EP32 RoCE")
+        if paired and (args.num_topk != 8 or args.hidden % 32 or not 32 <= args.hidden <= 8192):
+            raise ValueError("EP32 Smooth ST requires K=8 and H=32..8192 aligned to 32")
     if world not in (16, 32, 64, 128, 256):
         raise ValueError("LL ST requires EP16/32/64/128/256; EP8 would exercise HT, not LL")
     m = args.num_tokens if args.num_max_tokens_per_rank is None else args.num_max_tokens_per_rank
@@ -931,11 +941,14 @@ def fp8_scales(sources, tokens, hidden, scale_dtype):
     return bits.to(torch.int32).contiguous().view(torch.float32)
 
 
-def expected_combine(routes, rank, hidden, dtype, fp32_scales=False):
+def expected_combine(routes, rank, hidden, dtype, fp32_scales=False, smooth=None):
     import torch
 
     b, k = len(routes[rank]), len(routes[rank][0])
     x = payload([rank] * b, list(range(b)), hidden, dtype).float()
+    if smooth is not None:
+        codes, scales = smooth_reference(x, smooth)
+        x = codes.float() * scales
     if fp32_scales:
         x *= fp8_scales([rank] * b, list(range(b)), hidden, "float32").repeat_interleave(128, dim=1)[:, :hidden]
     expected = torch.zeros_like(x)
@@ -957,7 +970,9 @@ def prepare_experts(recv, counts, rank, experts, world, expert_dtype):
     for local, count in enumerate(counts):
         expert = rank * (experts // world) + local
         block = values[start : start + count].float()
-        if isinstance(recv, tuple) and recv[1].dtype == torch.float32:
+        if values.dtype == torch.int8:
+            block = block * recv[1][start : start + count]
+        elif isinstance(recv, tuple) and recv[1].dtype == torch.float32:
             block = block * recv[1][start : start + count].repeat_interleave(128, dim=1)[:, : values.shape[1]]
         output[start : start + count] = (block * ((expert % 4 + 1) / 4) + (expert % 3 - 1) / 8).to(expert_dtype)
         start += count
@@ -1090,14 +1105,21 @@ def verify_group4_source_metadata(handle, args, world, rank, routes):
         if not torch.equal(actual.view(torch.int32), expected.contiguous().view(torch.int32)):
             raise AssertionError("EP16 source_weights must preserve original gate bits for PR45 Combine")
         return
+    paired = world == 32 and getattr(handle, "smooth_int8", False)
     expected_masks, expected_weights = [], []
     for selected in routes[rank]:
         valid = [0 <= e < args.num_experts for e in selected]
         mask = sum(1 << k for k, is_valid in enumerate(valid) if is_valid)
         weights = [(k + 1) / 32 if valid[k] else 0 for k in range(args.num_topk)]
+        if paired:
+            # EP32 preserves every valid gate. Combine reduces the two halves.
+            expected_masks.append(mask)
+            expected_weights.append(weights)
+            continue
         for group in range(4):
-            members = [k for k, e in enumerate(selected)
-                       if valid[k] and (e // (args.num_experts // world)) // 4 == group]
+            members = [
+                k for k, e in enumerate(selected) if valid[k] and (e // (args.num_experts // world)) // 4 == group
+            ]
             if group == rank // 4 or len(members) < 2:
                 continue
             for k in members[1:]:
@@ -1106,11 +1128,11 @@ def verify_group4_source_metadata(handle, args, world, rank, routes):
         expected_masks.append(mask)
         expected_weights.append(weights)
     if handle.source_mask[: args.num_tokens].cpu().tolist() != expected_masks:
-        raise AssertionError("Group4 source_mask differs from legacy PUT1")
+        raise AssertionError("Unexpected source mask")
     expected = torch.tensor(expected_weights, dtype=torch.float32)
     actual = handle.source_weights[: args.num_tokens].cpu().contiguous()
     if not torch.equal(actual.view(torch.int32), expected.view(torch.int32)):
-        raise AssertionError("Group4 source_weights bits differ from legacy PUT1")
+        raise AssertionError("Unexpected source gate bits")
 
 
 def verify_group4_metadata(handle, args, world, rank, capacity, local, start, rows, order, routes):
@@ -1119,15 +1141,21 @@ def verify_group4_metadata(handle, args, world, rank, capacity, local, start, ro
 
     experts_per_rank = args.num_experts // world
     dedup = capacity <= 512 and world == 16 and args.backend == "rdma"
-    if hasattr(handle, "num_tokens_per_rank"):
+    paired = world == 32 and getattr(handle, "smooth_int8", False)
+    if hasattr(handle, "num_tokens_per_rank") or paired:
+        if paired and not (handle.token_type[start : start + len(rows)].cpu() == 1).all():
+            raise AssertionError("EP32 Smooth Dispatch must produce direct expert rows")
         expert = rank * experts_per_rank + local
-        expected = [[source, token, k]
-                    for source, source_routes in enumerate(routes)
-                    for token, selected in enumerate(source_routes)
-                    for k, selected_expert in enumerate(selected) if selected_expert == expert]
-        actual = handle.destination_index[start:start + len(rows)].cpu()[order].tolist()
+        expected = [
+            [source, token, k]
+            for source, source_routes in enumerate(routes)
+            for token, selected in enumerate(source_routes)
+            for k, selected_expert in enumerate(selected)
+            if selected_expert == expert
+        ]
+        actual = handle.destination_index[start : start + len(rows)].cpu()[order].tolist()
         if sorted(actual) != sorted(expected):
-            raise AssertionError("EP16 expert row identity differs from input routes")
+            raise AssertionError("Expert row identity differs from input routes")
         return
     types = handle.token_type[start : start + len(rows)].cpu()[order].tolist()
     destinations = handle.destination_index[start : start + len(rows)].cpu()[order].tolist()
@@ -1136,8 +1164,9 @@ def verify_group4_metadata(handle, args, world, rank, capacity, local, start, ro
     for i, (source, token) in enumerate(rows):
         selected = routes[source][token]
         k = selected.index(expert)
-        members = [j for j, e in enumerate(selected)
-                   if 0 <= e < args.num_experts and (e // experts_per_rank) // 4 == rank // 4]
+        members = [
+            j for j, e in enumerate(selected) if 0 <= e < args.num_experts and (e // experts_per_rank) // 4 == rank // 4
+        ]
         reduced = dedup and source // 4 != rank // 4 and len(members) > 1
         expected_type, destination = 1, [source, token, k]
         if reduced:
@@ -1152,8 +1181,11 @@ def verify_group4_metadata(handle, args, world, rank, capacity, local, start, ro
             else:
                 expected_type = 3
                 ordinal = members.index(k)
-                destination = [0, selected[members[0]] // experts_per_rank,
-                               (source * args.num_tokens + token) * args.num_topk + ordinal]
+                destination = [
+                    0,
+                    selected[members[0]] // experts_per_rank,
+                    (source * args.num_tokens + token) * args.num_topk + ordinal,
+                ]
         if types[i] != expected_type or destinations[i] != destination:
             raise AssertionError("Group4 row metadata differs from legacy PUT1")
 
@@ -2046,6 +2078,7 @@ def graph_clock_alignment(buffer, invoke, args, operation, rank, world, mode, ch
             # Same-stream ordering makes the refreshed table, sentinels and
             # counts visible to the replay without an extra storage flush.
             runtime.stream.synchronize()
+
         profiled = not args.skip_perf_test and replay_id + 1 == replays
         samples = None
         if profiled:
@@ -2582,6 +2615,7 @@ def run_case(buffer, args, rank, world, m, mode):
             args.hidden,
             expert_dtype,
             fp32_scales=args.dtype == "fp8" and args.fp8_scale_dtype == "float32",
+            smooth=smooth_table(args.num_experts, args.hidden, args.smooth) if smooth is not None else None,
         )
         if not args.skip_check
         else None
@@ -2820,8 +2854,7 @@ def worker(local_rank, args):
             buffer = create_buffer(args)
             if rank == 0:
                 print(
-                    f"[LL ST] sharing one ElasticBuffer across {len(cases)} cases, "
-                    f"M={validate_args(args, world)}",
+                    f"[LL ST] sharing one ElasticBuffer across {len(cases)} cases, M={validate_args(args, world)}",
                     flush=True,
                 )
         with torch.no_grad():
