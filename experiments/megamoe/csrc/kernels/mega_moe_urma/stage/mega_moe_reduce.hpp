@@ -906,6 +906,9 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
     bool allInputsReady = AllReduceInputsReady<S>(args);
     if (allInputsReady) GateReduceInputs();
     static_assert(TopK >= 1U && TopK <= ReduceUbContract::topk);
+    // Early weights are already applied before quantization. Avoid a second
+    // BF16 rounding whose presence depends on the shared expert's arrival.
+    constexpr bool kPreReduce = FuseShared && !S::kMnScaleA;
     bool allowPreReduce = false;
     {
         WaitPackInverseReady<S>(args);
@@ -939,7 +942,7 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
         SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
         const auto* info = reinterpret_cast<const __gm__ DeviceRouteInfo*>(args.routeInfo);
-        if constexpr (FuseShared) {
+        if constexpr (kPreReduce) {
             // Masked routes can become ready before the shared result. Always
             // add the shared term before rounding those batches to BF16, so
             // arrival order cannot introduce a second rounding of the routed sum.
@@ -1012,7 +1015,7 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
     }
     const uint32_t activeTokenWords = (owned + 31U) / 32U;
     for (uint32_t word = 0U; word < activeTokenWords; ++word) issued.SetValue(word, 0U);
-    if constexpr (FuseShared) {
+    if constexpr (kPreReduce) {
         for (uint32_t word = 0U; word < activeTokenWords; ++word) preReduced.SetValue(word, 0U);
     }
     if (!allInputsReady) {
@@ -1056,7 +1059,7 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
             for (uint32_t token = tokBegin; token < tokEnd; ++token) {
                 if (ReduceBitSet(issued, token)) continue;
                 const uint64_t globalToken = sliceGlobalBase + (token - tokBegin);
-                if constexpr (FuseShared) {
+                if constexpr (kPreReduce) {
                     if (ReduceBitSet(preReduced, token)) {
                         SetReduceBit(issued, token);
                         pipeline.SubmitToken(token, globalToken, PipelineT::kModeAddShared);
@@ -1078,7 +1081,7 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
                 progress = true;
             }
         }
-        if constexpr (FuseShared) {
+        if constexpr (kPreReduce) {
             if (allowPreReduce && !progress && admitted != owned) {
                 uint32_t preCount = 0U;
                 for (uint32_t s = 0U; s < numSlices && preCount < 2U; ++s) {

@@ -141,7 +141,7 @@ public:
             }
         }
 #endif
-        DeepInferSwiGluQuant<TopkWeightsPrefetch, true>(
+        DeepInferSwiGluQuant<TopkWeightsPrefetch, true, false, false, META_INFO_SIZE, WEIGHT_INDEX>(
             gate, gate + TileN / 2U, reinterpret_cast<__ubuf__ uint8_t*>(quantOutput_.GetPhyAddr()),
             reinterpret_cast<__ubuf__ int16_t*>(quantScaleOutput_.GetPhyAddr()), RouteWeights(), rows, TileN / 2U,
             TileN, TileN / 2U, clampLimit_);
@@ -536,13 +536,13 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
             auto* output = reinterpret_cast<__ubuf__ uint8_t*>(ubPointers.quantOutput);
             auto* scales = reinterpret_cast<__ubuf__ int16_t*>(ubPointers.quantScale);
             if (clampLimit_ < 0.0F) {
-                DeepInferSwiGluQuant<TopkWeightsPrefetch, false, true>(
+                DeepInferSwiGluQuant<TopkWeightsPrefetch, false, true, false, META_INFO_SIZE, WEIGHT_INDEX>(
                     ubPointers.firstInput, ubPointers.secondInput, output, scales, RouteWeights(), tileRowCount,
                     tileColumnCount, TileN, outputRowStrideElements, -clampLimit_);
             } else {
-                DeepInferSwiGluQuant<TopkWeightsPrefetch>(ubPointers.firstInput, ubPointers.secondInput, output, scales,
-                                                          RouteWeights(), tileRowCount, tileColumnCount, TileN,
-                                                          outputRowStrideElements, clampLimit_);
+                DeepInferSwiGluQuant<TopkWeightsPrefetch, false, false, false, META_INFO_SIZE, WEIGHT_INDEX>(
+                    ubPointers.firstInput, ubPointers.secondInput, output, scales, RouteWeights(), tileRowCount,
+                    tileColumnCount, TileN, outputRowStrideElements, clampLimit_);
             }
             compat = true;
         }

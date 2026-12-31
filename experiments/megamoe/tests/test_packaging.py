@@ -26,6 +26,18 @@ def load(path):
     return module
 
 
+def test_urma_jit_includes_shared_fp32_swiglu(tmp_path):
+    project = ROOT / "experiments" / "megamoe"
+    jit = load(project / "scripts" / "prepare_jit_headers.py")
+    jit.prepare(project / "csrc", tmp_path, None, None)
+    headers = tmp_path / "urma" / "kernels"
+    shared = Path("mega_moe/epilogue/quant/deepinfer_swiglu_quant.hpp")
+    epilogue = headers / "mega_moe_urma/epilogue/block_epilogue_activation_mx_quant.hpp"
+    assert f"#include <kernels/{shared.as_posix()}>" in epilogue.read_text(encoding="utf-8")
+    source = project / "csrc" / "kernels" / shared
+    assert (headers / shared).read_text(encoding="utf-8") == source.read_text(encoding="utf-8")
+
+
 def test_build_variants_have_disjoint_python_and_native_outputs(monkeypatch):
     build = load(ROOT / "build_support.py")
     outputs = []

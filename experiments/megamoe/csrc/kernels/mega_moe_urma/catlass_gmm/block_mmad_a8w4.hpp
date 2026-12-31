@@ -5,6 +5,7 @@
 
 #include "kernels/mega_moe_common/catlass_gmm/resource.hpp"
 #include "kernels/mega_moe_urma/catlass_gmm/a8w4_k_plan.hpp"
+#include "kernels/mega_moe_urma/catlass_gmm/mte2_nz.hpp"
 #include "kernels/mega_moe_urma/catlass_gmm/segmented_row_io.hpp"
 #include "catlass/catlass.hpp"
 #include "catlass/coord.hpp"
@@ -307,9 +308,33 @@ public:
         return fastN256 || fastN512;
     }
 
+    // Scale pairs are 16-bit DMA elements. All paths produce the same L1
+    // layout, independent of whether GM is [pairs, M] or [M, pairs].
+    template <bool Nd, bool ReuseNz, class Dst, class Src>
+    CATLASS_DEVICE static void CopyScale(const Dst& dst, const Src& src, uint32_t pairs, uint32_t mn, uint32_t pitch,
+                                         uint32_t c0Stride, UrmaMegaMoeImpl::GmmKernel::Mte2NzState& nz)
+    {
+        auto target = dst.template ReinterpretCast<half>();
+        auto source = src.template ReinterpretCast<half>();
+        std::conditional_t<Nd, AscendC::Nd2NzParams, AscendC::Dn2NzParams> p{};
+        if constexpr (Nd)
+            p.ndNum = 1U;
+        else
+            p.dnNum = 1U;
+        p.nValue = pairs;
+        p.dValue = mn;
+        p.srcDValue = pitch;
+        p.dstNzC0Stride = c0Stride;
+        p.dstNzNStride = 1U;
+        if constexpr (ReuseNz)
+            nz.CopyScale<Nd>(target, source, p);
+        else
+            AscendC::DataCopy(target, source, p);
+    }
+
     // Zero-TLA direct small-M fast path (alignedM <= 128, N=256/512): eliminates all per-tile
     // TLA layout/tensor/GetTile wrapper construction and uses direct Nd2Nz / Dn2Nz DMAs.
-    template <class RowIO>
+    template <bool MnScale, bool ReuseNz, class RowIO>
     CATLASS_DEVICE void ComputeFastSmallM(GM_ADDR aAddr, GM_ADDR saAddr, GM_ADDR sbAddr, GM_ADDR cAddr, uint32_t mTotal,
                                           uint32_t nTotal, uint32_t kBlockActual, uint32_t rowBegin, uint32_t weightN,
                                           uint32_t outputN, uint32_t mBlockActual, uint32_t nBlockActual,
@@ -354,10 +379,11 @@ public:
         gmSA.SetGlobalBuffer(reinterpret_cast<__gm__ ElementMxScaleA*>(saAddr));
         gmSB.SetGlobalBuffer(reinterpret_cast<__gm__ ElementMxScaleB*>(sbAddr));
 
+        UrmaMegaMoeImpl::GmmKernel::Mte2NzState nz{};
         auto loadFastA = [&](AscendC::LocalTensor<ElementA>& dst, uint32_t kStart, uint32_t kAct) __aicore__ {
             if constexpr (RowIO::kGatherInput) {
                 auto dstU8 = dst.template ReinterpretCast<uint8_t>();
-                rowIO.GatherDirect(dstU8, alignedM, rowBegin, mBlockActual, kStart, kAct);
+                rowIO.template GatherDirect<ReuseNz>(dstU8, alignedM, rowBegin, mBlockActual, kStart, kAct, nz);
             } else {
                 AscendC::GlobalTensor<ElementA> gmA;
                 gmA.SetGlobalBuffer(reinterpret_cast<__gm__ ElementA*>(aAddr));
@@ -372,15 +398,8 @@ public:
             }
         };
         auto loadFastSB = [&](AscendC::LocalTensor<ElementMxScaleB>& dst, uint32_t colStart) __aicore__ {
-            AscendC::Dn2NzParams p{};
-            p.dnNum = 1U;
-            p.nValue = scHalf;
-            p.dValue = nBlockActual;
-            p.srcDValue = scHalf;
-            p.dstNzC0Stride = scHalf;
-            p.dstNzNStride = 1U;
-            AscendC::DataCopy(dst.template ReinterpretCast<half>(),
-                              gmSB[static_cast<uint64_t>(colStart) * scFull].template ReinterpretCast<half>(), p);
+            CopyScale<false, ReuseNz>(dst, gmSB[static_cast<uint64_t>(colStart) * scFull], scHalf, nBlockActual, scHalf,
+                                      scHalf, nz);
         };
 
         bool needWaitSA = false;
@@ -388,15 +407,9 @@ public:
         if (!sameTag) {
             ReleaseFastCache();
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(evSA);
-            AscendC::Dn2NzParams pSA{};
-            pSA.dnNum = 1U;
-            pSA.nValue = scHalf;
-            pSA.dValue = mBlockActual;
-            pSA.srcDValue = scHalf;
-            pSA.dstNzC0Stride = scHalf;
-            pSA.dstNzNStride = 1U;
-            AscendC::DataCopy(l1SABuf.template ReinterpretCast<half>(),
-                              gmSA[static_cast<uint64_t>(rowBegin) * scFull].template ReinterpretCast<half>(), pSA);
+            const uint64_t offset = static_cast<uint64_t>(rowBegin) * (MnScale ? 2U : scFull);
+            CopyScale<MnScale, ReuseNz>(l1SABuf, gmSA[offset], scHalf, mBlockActual, MnScale ? mTotal : scHalf, scHalf,
+                                        nz);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(evSA);
             fastSaHold_ = true;
             needWaitSA = true;
@@ -601,8 +614,9 @@ public:
     }
 
     /// Perform a block-scoped matrix multiply-accumulate
-    template <class TensorA, class TensorC, class TensorMxScaleA = EmptyClass, class TensorMxScaleB = EmptyClass,
-              class TensorBias = EmptyClass, class RowIO = UrmaMegaMoeImpl::GmmKernel::ContiguousRowIO>
+    template <bool ReuseNz = false, class TensorA, class TensorC, class TensorMxScaleA = EmptyClass,
+              class TensorMxScaleB = EmptyClass, class TensorBias = EmptyClass,
+              class RowIO = UrmaMegaMoeImpl::GmmKernel::ContiguousRowIO>
     CATLASS_DEVICE void operator()(TensorA& tensorA, TensorC& tensorC, GemmCoord const& actualShape,
                                    TensorMxScaleA const& tensorMxScaleA = {}, TensorMxScaleB const& tensorMxScaleB = {},
                                    bool allowDynamicB = false, TensorBias const& tensorBias = {},
@@ -661,6 +675,7 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(L0CEv(l0CListId));
         }
 
+        UrmaMegaMoeImpl::GmmKernel::Mte2NzState nz{};
         const uint32_t kL1Loop = CeilDiv(kBlockActual, kb);
         for (uint32_t kL1Idx = 0; kL1Idx < kL1Loop; ++kL1Idx) {
             const uint32_t kOffset = kL1Idx * kb;
@@ -686,8 +701,27 @@ public:
                                           tla::MakeShape(mBlockActual, scaleCount));
                 auto tileScaleB = GetTile(tensorMxScaleB, tla::MakeCoord(scaleStart / MX_SCALE_GROUP_NUM, 0),
                                           tla::MakeShape(scaleCount, nBlockActual));
-                copyGmToL1MxScaleA(tensorL1MxScaleA, tileScaleA);
-                copyGmToL1MxScaleB(tensorL1MxScaleB, tileScaleB);
+                if constexpr (ReuseNz) {
+                    static_assert(RowIO::kGatherInput);
+                    constexpr bool nd =
+                        tla::detail::isMxScaleForColumnMajorA<ElementMxScaleA, typename TensorMxScaleA::Layout>::value;
+                    const auto srcA = tileScaleA.data()[tileScaleA.layout()(tileScaleA.coord())];
+                    const auto srcB = tileScaleB.data()[tileScaleB.layout()(tileScaleB.coord())];
+                    const uint32_t pairs = scaleCount / 2U;
+                    uint32_t pitchA;
+                    if constexpr (nd)
+                        pitchA = tla::get<1, 1>(tileScaleA.stride()) / 2U;
+                    else
+                        pitchA = tla::get<0>(tileScaleA.stride()) / 2U;
+                    CopyScale<nd, true>(tensorL1MxScaleA.data(), srcA, pairs, mBlockActual, pitchA,
+                                        tla::get<0, 1>(tensorL1MxScaleA.stride()) / 32U, nz);
+                    CopyScale<false, true>(tensorL1MxScaleB.data(), srcB, pairs, nBlockActual,
+                                           tla::get<1>(tileScaleB.stride()) / 2U,
+                                           tla::get<1, 1>(tensorL1MxScaleB.stride()) / 32U, nz);
+                } else {
+                    copyGmToL1MxScaleA(tensorL1MxScaleA, tileScaleA);
+                    copyGmToL1MxScaleB(tensorL1MxScaleB, tileScaleB);
+                }
             }
 
             // Compact runtime shape uses the enlarged A slot without padding M to 256.
@@ -699,7 +733,7 @@ public:
                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(L1AEv(l1AListId));
                 auto tensorTileA = GetTile(tensorA, tla::MakeCoord(0, aStart), tla::MakeShape(mBlockActual, aActual));
                 if constexpr (RowIO::kGatherInput) {
-                    rowIO.Gather(tensorL1A, rowBegin, mBlockActual, aStart, aActual);
+                    rowIO.template Gather<ReuseNz>(tensorL1A, rowBegin, mBlockActual, aStart, aActual, nz);
                 } else {
                     copyGmToL1A(tensorL1A, tensorTileA);
                 }
@@ -749,7 +783,7 @@ public:
                     GetTile(tensorA, tla::MakeCoord(0, prefetchNextK), tla::MakeShape(mBlockActual, nextActual));
                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(L1AEv(nextSlot));
                 if constexpr (RowIO::kGatherInput)
-                    rowIO.Gather(nextA, rowBegin, mBlockActual, prefetchNextK, nextActual);
+                    rowIO.template Gather<ReuseNz>(nextA, rowBegin, mBlockActual, prefetchNextK, nextActual, nz);
                 else
                     copyGmToL1A(nextA, nextTile);
                 InitZeroInL1A(nextA, tla::MakeShape(mL1Actual, nextActual));

@@ -322,9 +322,12 @@ private:
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
         }
         AscendC::SetCtrlSpr<60, 60>(0);
-        op({f.rows, kColumns, 0, 0}, {n, n / 32U, 0, 0, 0, 0}, 0U);
-        // operator() retains the existing SeparateSigmoid FP32 sequence,
-        // BF16 rounding and MX groups. It drains both output DMA planes.
+        if constexpr (Early && S::kMnScaleA) {
+            op.template StoreFp32SwiGlu<192U * 1024U, kAiv1PersistentUbBase, true>(f.rows, n, n / 32U);
+        } else {
+            op({f.rows, kColumns, 0, 0}, {n, n / 32U, 0, 0, 0, 0}, 0U);
+        }
+        // Both epilogues retire the output and scale stores before publication.
         AscendC::AtomicAdd(ComputeFlag(a.activationDone, group), 1);
         timer.TraceEnd(TraceEvent::ActivationSlice, start, meta);
         timer.End(Phase::Activation);
@@ -525,7 +528,7 @@ __aicore__ inline void RunComputeFragment(
             const uint32_t nextN = (!splitWideOutlier && nextTile < limit) ? (nextTile * tileCols) : UINT32_MAX;
             if (gmm1 || !zeroReorder) {
                 completion.Acquire();
-                pipeline.Compute(m, n, rows, columns, aCacheTag, nextN);
+                pipeline.template Compute<S::kMnScaleA, S::kReuseNz>(m, n, rows, columns, aCacheTag, nextN);
                 timer.TraceEnd(gmm1 ? TraceEvent::Gmm1Tile : TraceEvent::Gmm2Tile, start, tileMeta);
                 // Enqueue actual FIX completion, then announce issue. Scalar does
                 // not wait for the output and cannot publish compute-ready here.
@@ -545,7 +548,7 @@ __aicore__ inline void RunComputeFragment(
                 for (uint32_t sub = 0U; sub < subCnt; ++sub) {
                     const uint32_t subN = n + sub * 256U;
                     const uint32_t subNextN = splitWideOutlier ? ((sub == 0U) ? (n + 256U) : UINT32_MAX) : nextN;
-                    pipeline.Compute(m, subN, rows, subCols, aCacheTag, subNextN);
+                    pipeline.template Compute<S::kMnScaleA, S::kReuseNz>(m, subN, rows, subCols, aCacheTag, subNextN);
                 }
                 timer.TraceEnd(TraceEvent::Gmm2Tile, start, tileMeta);
                 if (gmm2BatchCount == 0) deferredGmm2.Flush();
