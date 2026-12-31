@@ -24,19 +24,26 @@ __aicore__ inline void PublishDispatchInput(GM_ADDR input, GM_ADDR sourceTokens,
 }
 
 template <class Visit>
-__aicore__ inline void ForEachSourceToken(GlobalTensor<int32_t> routeIds, LocalTensor<int32_t> indices, uint32_t rows,
-                                          uint32_t topK, Visit visit)
+__aicore__ inline void ForEachSourceBatch(GlobalTensor<int32_t> routeIds, LocalTensor<int32_t> indices, uint32_t rows,
+                                          Visit visit)
 {
     for (uint32_t begin = 0; begin < rows; begin += kIndexBatch) {
         const uint32_t count = rows - begin < kIndexBatch ? rows - begin : kIndexBatch;
         DataCopyPad(indices, routeIds[begin], {1U, count * uint32_t(sizeof(int32_t)), 0U, 0U, 0U},
                     DataCopyPadExtParams<int32_t>{false, 0U, 0U, 0U});
         MegaMoeImpl::SyncCopyStage<HardEvent::MTE2_S>();
-        for (uint32_t i = 0; i < count; ++i) {
-            visit(begin + i, static_cast<uint32_t>(indices.GetValue(i)) / topK);
-        }
+        visit(begin, count);
         MegaMoeImpl::SyncCopyStage<HardEvent::S_MTE2>();
     }
+}
+
+template <class Visit>
+__aicore__ inline void ForEachSourceToken(GlobalTensor<int32_t> routeIds, LocalTensor<int32_t> indices, uint32_t rows,
+                                          uint32_t topK, Visit visit)
+{
+    ForEachSourceBatch(routeIds, indices, rows, [&](uint32_t begin, uint32_t count) __aicore__ {
+        for (uint32_t i = 0; i < count; ++i) visit(begin + i, uint32_t(indices.GetValue(i)) / topK);
+    });
 }
 
 constexpr uint32_t kBatch = 4096;
@@ -52,15 +59,19 @@ struct CompactScratch {
 // its exact expert interval without reserving a worst-case list per expert.
 template <bool Store>
 __aicore__ inline uint32_t ScanExpert(CompactScratch& ub, GlobalTensor<int32_t>& ids, GlobalTensor<int32_t>& rows,
-                                      int32_t expert, uint32_t items, uint32_t firstRow)
+                                      int32_t expert, uint32_t items, uint32_t firstRow, bool cached)
 {
     uint32_t count = 0;
     for (uint32_t first = 0; first < items; first += kBatch) {
         const uint32_t n = items - first < kBatch ? items - first : kBatch;
-        DataCopyPad(ub.ids, ids[first], {1U, n * 4U, 0U, 0U, 0U}, DataCopyPadExtParams<int32_t>{false, 0U, 0U, 0U});
+        if (!cached) {
+            DataCopyPad(ub.ids, ids[first], {1U, n * 4U, 0U, 0U, 0U},
+                        DataCopyPadExtParams<int32_t>{false, 0U, 0U, 0U});
+        }
         SyncFunc<HardEvent::MTE2_V>();
         CreateVecIndex(ub.indices, static_cast<int32_t>(first), n);
-        const uint32_t found = CompactExpertRoutes(ub.routes, ub.ids, ub.indices, ub.mask, expert, n);
+        auto active = ub.ids[cached ? first : 0];
+        const uint32_t found = CompactExpertRoutes(ub.routes, active, ub.indices, ub.mask, expert, n);
         SyncFunc<HardEvent::V_S>();
         if constexpr (Store) {
             if (found != 0) {
@@ -110,7 +121,7 @@ __aicore__ inline bool HasDroppedRoutes(GM_ADDR rows, uint64_t items)
 __aicore__ inline void InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR sourceTokens, GM_ADDR routeIndices,
                                       GM_ADDR countsAddr, GM_ADDR rowsAddr, GM_ADDR inverseAddr, uint32_t items,
                                       uint32_t topK, uint32_t hidden, uint32_t experts, uint32_t core, uint32_t cores,
-                                      bool* dropped = nullptr)
+                                      uint32_t ubBytes, bool* dropped = nullptr)
 {
     using namespace AscendC;
     using namespace Bf16Route;
@@ -124,19 +135,42 @@ __aicore__ inline void InitBf16Routes(GM_ADDR idsAddr, GM_ADDR x, GM_ADDR source
     {
         TPipe pipe;
         TBuf<> storage;
-        pipe.InitBuffer(storage, 3 * kBatch * sizeof(int32_t) + kBatch / 8);
+        // Preserve the IDs across both passes if they fit alongside the two
+        // vector work buffers and the mask. Otherwise stream one batch at a time.
+        constexpr uint32_t scratchBytes = 2U * kBatch * sizeof(int32_t) + kBatch / 8U;
+        const uint32_t chunks = items ? (items - 1U) / kBatch + 1U : 0U;
+        const bool cached = owned.count > 0 && chunks > 0 && ubBytes >= scratchBytes &&
+                            chunks <= (ubBytes - scratchBytes) / (kBatch * sizeof(int32_t));
+        const uint32_t idCount = cached ? chunks * kBatch : kBatch;
+        pipe.InitBuffer(storage, idCount * sizeof(int32_t) + scratchBytes);
         auto data = storage.Get<int32_t>();
-        CompactScratch scratch{data, data[kBatch], data[2 * kBatch], data[3 * kBatch].ReinterpretCast<uint8_t>()};
+        CompactScratch scratch{data, data[idCount], data[idCount + kBatch],
+                               data[idCount + 2U * kBatch].ReinterpretCast<uint8_t>()};
+        if (cached) {
+            DataCopyPad(data, ids, {1U, items * 4U, 0U, 0U, 0U},
+                        DataCopyPadExtParams<int32_t>{false, 0U, 0U, 0U});
+        }
         for (int32_t e = owned.begin; e < owned.begin + owned.count; ++e) {
-            WriteGmByPassDCache(counts + e, static_cast<int32_t>(ScanExpert<false>(scratch, ids, rows, e, items, 0)));
+            WriteGmByPassDCache(counts + e, static_cast<int32_t>(ScanExpert<false>(scratch, ids, rows, e, items, 0, cached)));
         }
         SyncAll();
         uint32_t firstRow = 0;
-        if (owned.count > 0) {
+        // Reuse the index scratch between scans. Each worker needs only the
+        // prefix preceding its first expert, in the original expert order.
+        if (owned.count > 0 && owned.begin > 0 && owned.begin <= kBatch) {
+            SyncFunc<HardEvent::V_MTE2>();
+            GlobalTensor<int32_t> table;
+            table.SetGlobalBuffer(counts);
+            DataCopyPad(scratch.indices, table, {1U, uint32_t(owned.begin) * 4U, 0U, 0U, 0U},
+                        DataCopyPadExtParams<int32_t>{false, 0U, 0U, 0U});
+            MegaMoeImpl::SyncCopyStage<HardEvent::MTE2_S>();
+            for (int32_t e = 0; e < owned.begin; ++e) firstRow += scratch.indices.GetValue(e);
+            MegaMoeImpl::SyncCopyStage<HardEvent::S_MTE2>();
+        } else if (owned.count > 0) {
             for (int32_t e = 0; e < owned.begin; ++e) firstRow += ReadGmByPassDCache(counts + e);
         }
         for (int32_t e = owned.begin; e < owned.begin + owned.count; ++e) {
-            firstRow += ScanExpert<true>(scratch, ids, rows, e, items, firstRow);
+            firstRow += ScanExpert<true>(scratch, ids, rows, e, items, firstRow, cached);
         }
         // Only the last expert owner knows the final packed length. Publish the
         // unused suffix before the existing barrier so all readers see it.

@@ -12,6 +12,9 @@
 namespace deepep::megamoe {
 
 std::unique_ptr<Session> create_runtime(int rank, int size, uint64_t bytes, const std::string& endpoint,
-                                        unsigned timeout, bool bf16 = false, const std::string& backend = "mte");
+                                        unsigned timeout, bool bf16 = false, const std::string& backend = "mte",
+                                        uint32_t udma_qps = 0,
+                                        std::shared_ptr<SymmetricWeightArena> weight_arena = {},
+                                        const std::vector<uint8_t>& uid = {});
 
 }  // namespace deepep::megamoe

@@ -1,4 +1,12 @@
-// Copyright (c) 2026, Lu Lu
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See third-party/cann.LICENSE for the full text of the License.
+ */
 // Modified by SimpleBright_Man 2026
 
 /*!
@@ -15,7 +23,12 @@
 #include "lib/std/tuple.h"
 #include "op_common/op_kernel/math_util.h"
 #include "mega_moe_constants.hpp"
+#include "mega_moe_forward_epoch.hpp"
 #include "mega_moe_types.hpp"
+#include "mega_moe_udma_qp.hpp"
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING_FORWARD)
+#include "mega_moe_balance_layout.hpp"
+#endif
 #include "csrc/kernels/common/mega_moe_wave_math.hpp"
 
 namespace MegaMoeImpl {
@@ -25,6 +38,16 @@ using namespace AscendC;
 constexpr uint8_t SYNC_AIC_AIV_MODE = 4;
 constexpr uint16_t AIC_SYNC_AIV_FLAG = 4;
 constexpr uint16_t AIV_SYNC_AIC_FLAG = 6;
+
+#ifdef DEEPEP_MEGAMOE_UDMA
+__aicore__ inline uint32_t ForwardUdmaQueueForOwner(const Params& params, uint32_t owner)
+{
+    const auto* tiling = params.tilingData;
+    if (params.workspaceInfo.combineRowsReady == nullptr) return owner;
+    return W8A8UdmaQueueForOwner(owner, params.workspaceInfo.trainingRank, tiling->epWorldSize,
+                                 tiling->dispatchRanksPerNode, GetBlockNum());
+}
+#endif
 
 __aicore__ inline void NotifyCube(uint16_t value = 0)
 {
@@ -434,6 +457,7 @@ __aicore__ inline void GmSignalWaitBarrier(__gm__ int32_t* sigAddr, int32_t comp
 {
     do {
         if (ReadGmByPassDCache(sigAddr) == compareValue) {
+            DataSyncBarrier<MemDsbT::ALL>();
             return;
         }
     } while (true);
@@ -470,15 +494,6 @@ template <typename ElementType>
 __aicore__ inline GM_ADDR GetExpertWeightAddr(GM_ADDR tensorListAddr, bool isPerExpertWeightTensor, uint32_t expertIdx,
                                               uint64_t elementOffset)
 {
-#if defined(ASCEND_DEEPEP_DIRECT_TENSOR_INPUT)
-    if (isPerExpertWeightTensor) {
-        auto* entry = reinterpret_cast<__gm__ uint64_t*>(tensorListAddr) + expertIdx;
-        GlobalTensor<uint8_t> line;
-        line.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(entry));
-        DataCacheCleanAndInvalid<uint8_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(line);
-        return reinterpret_cast<GM_ADDR>(*entry);
-    }
-#endif
     uint16_t tensorIdx = isPerExpertWeightTensor ? static_cast<uint16_t>(expertIdx) : 0U;
     GM_ADDR tensorAddr = GetTensorAddr(tensorIdx, tensorListAddr);
     if (isPerExpertWeightTensor) {
@@ -532,6 +547,7 @@ __aicore__ inline void WaitUntilGmFlagIsNonZero(__gm__ int32_t* flagAddr)
         while (AscendC::GetSystemCycle() - startCycle < GM_FLAG_POLL_BACKOFF_CYCLES) {
         }
     }
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 }
 
 /*
@@ -598,6 +614,7 @@ __aicore__ inline void WaitUntilGmFlagEquals(__gm__ int32_t* flagAddr, int32_t e
         while (AscendC::GetSystemCycle() - startCycle < pollBackoffCycles) {
         }
     }
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 }
 
 // 轮询 GM 中的 int32 计数直至不小于目标值，并在两次读取之间加入短暂退避。
@@ -608,6 +625,7 @@ __aicore__ inline void WaitUntilGmFlagAtLeast(__gm__ int32_t* flagAddr, int32_t 
         while (AscendC::GetSystemCycle() - startCycle < GM_FLAG_POLL_BACKOFF_CYCLES) {
         }
     }
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
 }
 
 // Each producer owns one cache line. No barrier includes the concurrently running AIV1 Combine cores.
@@ -625,7 +643,9 @@ __aicore__ inline void WaitForAllCoreFlags(GM_ADDR flags, uint32_t coreCount)
 __aicore__ inline void SyncTopkValidIndexSendCores(GM_ADDR syncPtr, const AivJobContext& job, int32_t phase)
 {
     auto* arrivals = reinterpret_cast<__gm__ int32_t*>(syncPtr);
+    DataSyncBarrier<MemDsbT::ALL>();
     WriteGmByPassDCache(arrivals + job.jobIndex * INT_CACHELINE, phase);
+    DataSyncBarrier<MemDsbT::ALL>();
     for (uint32_t peer = 0; peer < job.totalJobs; ++peer) {
         while (ReadGmByPassDCache(arrivals + peer * INT_CACHELINE) < phase) {
             const int64_t pollStart = GetSystemCycle();
@@ -633,6 +653,7 @@ __aicore__ inline void SyncTopkValidIndexSendCores(GM_ADDR syncPtr, const AivJob
             }
         }
     }
+    DataSyncBarrier<MemDsbT::ALL>();
 }
 
 // Small-BS W4A8 input uses count readiness instead of the input rank handshake.
@@ -646,6 +667,7 @@ __aicore__ inline void AdvanceInputEpochLocally(GM_ADDR rankSyncInWorldPtr, cons
         reinterpret_cast<__gm__ int32_t*>(rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
                                           static_cast<uint64_t>(job.jobIndex) * RANK_SYNC_COUNTER_SLOT_BYTES);
     WriteGmByPassDCache(counter, ReadGmByPassDCache(counter) + 1);
+    DataSyncBarrier<MemDsbT::ALL>();
 }
 
 // BF16 publishes the next local epoch after every AIV has completed the peer handshake.
@@ -659,28 +681,49 @@ __aicore__ inline void Bf16CrossRankSyncInWorldSize(GM_ADDR const* rankWindows, 
     auto* arrivals = reinterpret_cast<__gm__ int32_t*>(localWindow);
     auto* counter = reinterpret_cast<__gm__ int32_t*>(localWindow + counterOffset) + job.jobIndex * INT_CACHELINE;
     const int32_t next = *counter + 1;
+    DataSyncBarrier<MemDsbT::ALL>();
     for (uint32_t peer = job.jobIndex; peer < worldSize; peer += job.totalJobs) {
         auto* remote = reinterpret_cast<__gm__ int32_t*>(rankWindows[peer]) + rankId * INT_CACHELINE;
         WriteGmByPassDCache(remote, next);
+        DataSyncBarrier<MemDsbT::ALL>();
         GmSignalWaitBarrier(arrivals + peer * INT_CACHELINE, next);
     }
+    DataSyncBarrier<MemDsbT::ALL>();
     PipeBarrier<PIPE_ALL>();
     SyncAll<true>();
     *counter = next;
+    DataSyncBarrier<MemDsbT::ALL>();
 }
 
-// 两种同步模式共用跨卡握手；逻辑分工和物理计数槽由调用方明确指定。
-__aicore__ inline int32_t CrossRankHandshakeInWorldSize(GM_ADDR rankSyncInWorldPtr, uint32_t rankId, uint32_t worldSize,
-                                                        const AivJobContext& syncJob, __gm__ int32_t* syncCount)
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING) || defined(DEEPEP_MEGAMOE_W8A8_TRAINING_FORWARD)
+// Input and output reuse the same peer line. A peer can post n+1 before
+// we read n, but cannot finish n+1 without our own arrival at that barrier.
+// The local counter must still advance by exactly one, including at wrap.
+__aicore__ inline void GmSignalWaitBarrier(__gm__ uint32_t* sigAddr, uint32_t expected)
 {
-    auto* syncRank = reinterpret_cast<__gm__ int32_t*>(rankSyncInWorldPtr);
-    const int32_t count = ReadGmByPassDCache(syncCount) + 1;
+    while (!MegaMoeBalance::EpochReached(ReadGmByPassDCache(sigAddr), expected)) {
+    }
+    DataSyncBarrier<MemDsbT::ALL>();
+}
+#endif
+
+// 两种同步模式共用跨卡握手；逻辑分工和物理计数槽由调用方明确指定。
+__aicore__ inline ForwardRankEpoch CrossRankHandshakeInWorldSize(
+    GM_ADDR rankSyncInWorldPtr, uint32_t rankId, uint32_t worldSize,
+    const AivJobContext& syncJob, __gm__ ForwardRankEpoch* syncCount)
+{
+    auto* syncRank = reinterpret_cast<__gm__ ForwardRankEpoch*>(rankSyncInWorldPtr);
+    const ForwardRankEpoch count = ReadGmByPassDCache(syncCount) + 1;
+    DataSyncBarrier<MemDsbT::ALL>();
     for (uint32_t rankIdx = syncJob.jobIndex; rankIdx < worldSize; rankIdx += syncJob.totalJobs) {
-        auto* remoteSyncAddr = reinterpret_cast<__gm__ int32_t*>(g_winRankAddr_[rankIdx]) + rankId * INT_CACHELINE;
+        auto* remoteSyncAddr =
+            reinterpret_cast<__gm__ ForwardRankEpoch*>(g_winRankAddr_[rankIdx]) + rankId * INT_CACHELINE;
         WriteGmByPassDCache(remoteSyncAddr, count);
+        DataSyncBarrier<MemDsbT::ALL>();
         GmSignalWaitBarrier(syncRank + rankIdx * INT_CACHELINE, count);
     }
     WriteGmByPassDCache(syncCount, count);
+    DataSyncBarrier<MemDsbT::ALL>();
     return count;
 }
 
@@ -691,9 +734,7 @@ __aicore__ inline void CrossRankSyncInWorldSize(GM_ADDR rankSyncInWorldPtr, uint
     if constexpr (g_coreType == AIC) {
         return;
     }
-    auto* syncCount =
-        reinterpret_cast<__gm__ int32_t*>(rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
-                                          static_cast<uint64_t>(aivJob.jobIndex) * RANK_SYNC_COUNTER_SLOT_BYTES);
+    auto* syncCount = ForwardRankCounter(rankSyncInWorldPtr, aivJob.jobIndex);
     CrossRankHandshakeInWorldSize(rankSyncInWorldPtr, rankId, worldSize, aivJob, syncCount);
     PipeBarrier<PIPE_ALL>();
     SyncAll<true>();
@@ -712,12 +753,11 @@ __aicore__ inline void CrossRankSyncInWorldSize(GM_ADDR rankSyncInWorldPtr, uint
     int32_t phase = 0;
     // All local route producers must finish before publishing rank readiness.
     SyncTopkValidIndexSendCores(sendCoreSyncPtr, syncJob, ++phase);
-    auto* syncCount =
-        reinterpret_cast<__gm__ int32_t*>(rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
-                                          static_cast<uint64_t>(firstPhysicalCoreIdx) * RANK_SYNC_COUNTER_SLOT_BYTES);
-    const int32_t count = CrossRankHandshakeInWorldSize(rankSyncInWorldPtr, rankId, worldSize, syncJob, syncCount);
+    auto* syncCount = ForwardRankCounter(rankSyncInWorldPtr, firstPhysicalCoreIdx);
+    const ForwardRankEpoch count = CrossRankHandshakeInWorldSize(rankSyncInWorldPtr, rankId, worldSize, syncJob, syncCount);
     // Handshake updated AIV0; update AIV1 for the later full-AIV output synchronization.
-    WriteGmByPassDCache(syncCount + RANK_SYNC_COUNTER_SLOT_BYTES / sizeof(int32_t), count);
+    WriteGmByPassDCache(ForwardRankCounter(rankSyncInWorldPtr, firstPhysicalCoreIdx + 1U), count);
+    DataSyncBarrier<MemDsbT::ALL>();
     PipeBarrier<PIPE_ALL>();
     SyncTopkValidIndexSendCores(sendCoreSyncPtr, syncJob, ++phase);
 }

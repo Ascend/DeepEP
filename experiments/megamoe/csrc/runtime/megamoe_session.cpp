@@ -17,7 +17,7 @@ SessionOptions options_for(bool bf16, const std::string& backend)
     SessionOptions options;
     if (bf16) {
         if (backend != "mte") {
-            throw std::invalid_argument("MegaMoE BF16 training requires backend=mte");
+            throw std::invalid_argument("MegaMoE BF16 training requires the training backend");
         }
         options.megamoe_train = true;
         options.maximum_bytes = (1ULL << 63) - 1U;
@@ -52,9 +52,15 @@ SessionOptions options_for(bool bf16, const std::string& backend)
 }  // namespace
 
 std::unique_ptr<Session> create_runtime(int rank, int size, uint64_t bytes, const std::string& endpoint,
-                                        unsigned timeout, bool bf16, const std::string& backend)
+                                        unsigned timeout, bool bf16, const std::string& backend,
+                                        uint32_t udma_qps,
+                                        std::shared_ptr<SymmetricWeightArena> weight_arena,
+                                        const std::vector<uint8_t>& uid)
 {
-    return std::make_unique<Session>(rank, size, bytes, endpoint, timeout, options_for(bf16, backend));
+    auto options = options_for(bf16, backend);
+    options.megamoe_udma_qps = udma_qps;
+    options.weight_arena = std::move(weight_arena);
+    return std::make_unique<Session>(rank, size, bytes, endpoint, timeout, options, uid);
 }
 
 }  // namespace deepep::megamoe

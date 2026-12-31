@@ -511,6 +511,9 @@ def test_aot_dispatch_keeps_framework_abi_without_deepjit(build, sdk_environment
     for key in ("framework_paths", "direct", "ep_gmm_fused"):
         assert aot[key] == jit[key]
     with pytest.raises(RuntimeError, match="DeepJIT headers"):
+        build.build_configuration({**env, "DEEPEP_DISPATCH_JIT": "ON", "DEEPEP_BUILD_MEGAMOE": "ON"})
+    # FlexBal builds MegaMoE ahead of time, so CATLASS is the first mandatory kernel dependency.
+    with pytest.raises(RuntimeError, match="MegaMoE requires CATLASS"):
         build.build_configuration({**env, "DEEPEP_DISPATCH_JIT": "OFF", "DEEPEP_BUILD_MEGAMOE": "ON"})
 
 

@@ -8,6 +8,7 @@ import importlib
 import inspect
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -23,20 +24,21 @@ def buffer(monkeypatch):
     monkeypatch.setattr(api, "npu_api", lambda: SimpleNamespace(current_stream=lambda device: stream))
 
     class Plan:
-        def __init__(self, address, capacity, rank, world_size, like, weight_before_gmm2, ranks_per_node):
+        def __init__(self, address, capacity, rank, world_size, like, weight_before_gmm2, ranks_per_node, context=None):
+            self._context = context if context is not None else Mock()
             self.before = weight_before_gmm2
             self.ranks_per_node = ranks_per_node
             plans.append(self)
 
-        def prepare(self, bs, hidden, ffn, topk, experts, capacity, limit, mode, fp32_weights, activation, beta2):
-            self.mode = mode
-            self.activation = activation
-            self.beta2 = beta2
+        def prepare(self, *args):
+            self.spec = args
 
         def forward(
-            self, out, x, ids, p, w1, w2, capacity, limit, mode, capture_timer, save_dispatched_x, activation, beta2
+            self, out, x, ids, p, w1, w2, capacity, limit, mode, capture_timer, save_dispatched_x=True, shared=()
         ):
-            assert (mode, activation, beta2) == (self.mode, self.activation, self.beta2)
+            self.shared = tuple(t.data_ptr() for t in shared)
+            if shared:
+                assert shared[0] is x and shared[3].shape == (2, len(x), shared[2].shape[-1])
             calls.append((p.dtype, mode, self.before, limit))
             out.copy_(x)
             return SimpleNamespace(
@@ -48,9 +50,33 @@ def buffer(monkeypatch):
             )
 
         def backward(
-            self, dy, p, w1, w2, counts, saved, dispatch, capacity, limit, mode, capture_timer, activation, beta2
+            self,
+            dy,
+            p,
+            w1,
+            w2,
+            counts,
+            saved,
+            dispatch,
+            capacity,
+            limit,
+            mode,
+            capture_timer,
+            shared=(),
+            source_replay=False,
+            weight_grad_out=(),
+            fp32_weight_grad=True,
         ):
-            assert (mode, activation, beta2) == (self.mode, self.activation, self.beta2)
+            if shared:
+                assert self.shared == tuple(t.data_ptr() for t in shared[:4])
+                assert (dispatch is shared[0]) == source_replay
+                assert source_replay or dispatch.dtype == torch.uint8
+                shared[4].fill_(5)
+                shared[5].fill_(6)
+            if weight_grad_out:
+                weight_grad_out[0].fill_(3)
+                weight_grad_out[1].fill_(4)
+            assert mode == self.spec[-2]
             return SimpleNamespace(
                 dx=dy,
                 dtopk_weights=torch.full_like(p, 2),
@@ -77,10 +103,9 @@ def buffer(monkeypatch):
     b.ranks_per_node = 0
     b.gmm1_save_type = "bf16"
     b.mma_type = "bf16xbf16"
-    b.variable_token_counts = False
-    b._graph_plans = {}
     b._plan = b._plan_key = b._plan_bs = None
     b._runtime = object.__new__(api._MegaRuntime)
+    b._runtime._bf16_context = None
     b._runtime.closed = True
     b._runtime.ensure_alive = lambda: None
     b._runtime.native = SimpleNamespace(capacity=2 << 20)
@@ -123,7 +148,7 @@ def test_bf16_preflight_compact_routes(buffer, monkeypatch, dtype):
 
 
 def test_public_signature_and_export():
-    assert inspect.signature(api.SymmBuffer).parameters["save_dispatched_x"].default is True
+    assert inspect.signature(api.SymmBuffer).parameters["save_dispatched_x"].default is False
     assert list(inspect.signature(api.bf16_mega_moe).parameters) == [
         "y",
         "l1_weights",
@@ -135,6 +160,15 @@ def test_public_signature_and_export():
         "activation",
         "activation_clamp",
         "fast_math",
+        "weight_grad_dtype",
+        "weight_grad_out",
+        "shared_x",
+        "shared_out",
+        "plan",
+        "peer_home_weights",
+        "backward_weights_provider",
+        "weight_version",
+        "weight_layout",
     ]
     package = importlib.import_module("deep_ep_experimental.megamoe")
     assert package.bf16_mega_moe is api.bf16_mega_moe
@@ -210,14 +244,68 @@ def test_external_dispatch_is_bound_per_microbatch(buffer):
     assert seen == [2, 1]
 
 
-def test_destroy_releases_prepared_bf16_plan_and_inputs(buffer):
+def test_context_survives_plan_changes_but_saved_graphs_keep_their_plans(buffer):
+    b, _, plans = buffer
+    _, _, w1, w2 = inputs(b)
+    first = call(b, w1, w2)
+    with torch.no_grad():
+        call(b, w1, w2)
+        call(b, w1, w2)
+    second = call(b, w1, w2)
+    b._prepare(2)
+    b._prepare(2, limit=1.0)
+    assert [p.spec[0] for p in plans] == [3, 3, 3, 2, 2]
+    assert [p.spec[-2] for p in plans] == ["bf16", "none", "bf16", "bf16", "bf16"]
+    assert len({id(p) for p in plans}) == 5
+    assert all(p._context is b._runtime._bf16_context for p in plans)
+    second.sum().backward()
+    first.sum().backward()
+    assert torch.equal(w1.grad, torch.full_like(w1, 6))
+
+
+def test_failed_prepare_does_not_publish_a_context_or_replace_the_live_plan(buffer, monkeypatch):
+    b, _, plans = buffer
+    inputs(b)
+    plan_type = api._extension().BF16Plan
+    for size in (3, 2):
+        before = (b._plan, b._plan_key, b._runtime._bf16_context)
+        with monkeypatch.context() as patch:
+            patch.setattr(plan_type, "prepare", Mock(side_effect=RuntimeError("prepare failed")))
+            with pytest.raises(RuntimeError, match="prepare failed"):
+                b._prepare(size)
+        assert (b._plan, b._plan_key, b._runtime._bf16_context) == before
+        b._prepare(size)
+    assert plans[0]._context is not plans[1]._context
+    assert plans[1]._context is plans[2]._context is plans[3]._context
+
+
+def test_legacy_protocol_six_plan_without_context_handle(buffer, monkeypatch):
+    b, _, _ = buffer
+    inputs(b)
+
+    class Legacy:
+        def __init__(self, *args):
+            pass
+
+        def prepare(self, *args):
+            pass
+
+    monkeypatch.setattr(api, "_extension", lambda: SimpleNamespace(BF16Plan=Legacy))
+    assert b._prepare(3) is not b._prepare(2)
+    assert b._runtime._bf16_context is None
+
+
+def test_destroy_releases_prepared_bf16_plan_and_inputs(buffer, monkeypatch):
     b, _, _ = buffer
     _, _, w1, w2 = inputs(b)
     call(b, w1, w2)
     assert b._plan is not None
     calls = []
-    b._runtime.close = lambda: calls.append("close")
+    monkeypatch.setattr(api.Runtime, "close", lambda self: calls.append("close"))
+    context = b._runtime._bf16_context
     b.destroy()
+    context._release.assert_called_once_with()
+    assert b._runtime._bf16_context is None
     assert calls == ["close"]
     assert b._plan is b._plan_key is b._plan_bs is None
     assert b.x is b.topk_idx is b.topk_weights is None
@@ -282,7 +370,7 @@ def test_inference_is_postweighted_and_rejects_requested_gradient(buffer):
     x, p, w1, w2 = inputs(b, grad=False)
     b.gmm1_save_type = "mxfp8"
     b._prepare(3)
-    assert plans[0].mode == "none"
+    assert plans[0].spec[-2] == "none"
     y = call(b, w1, w2)
     assert len(plans) == 1
     assert calls[-1][1:3] == ("none", False) and not y.requires_grad
@@ -310,8 +398,8 @@ def test_invalid_output_rejected_before_launch(buffer, kind):
 @pytest.mark.parametrize(
     "kwargs,error",
     [
-        ({"shared_l1_weights": torch.ones(1)}, NotImplementedError),
-        ({"shared_l2_weights": torch.ones(1)}, NotImplementedError),
+        ({"shared_l1_weights": torch.ones(1)}, ValueError),
+        ({"shared_l2_weights": torch.ones(1)}, ValueError),
         ({"activation": "relu"}, NotImplementedError),
         ({"fast_math": False}, NotImplementedError),
         ({"activation_clamp": float("nan")}, ValueError),
@@ -377,3 +465,43 @@ def test_fp32_router_gradient_stays_connected_to_original_logits(buffer):
     assert torch.equal(p.grad, torch.full_like(p, 2))
     assert torch.count_nonzero(logits.grad) > 0
     assert torch.equal(logits.grad, reference.grad)
+
+
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("count", [0, 2, 4])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_native_shared_gradients(buffer, replay, count, explicit):
+    b, _, _ = buffer
+    x, p, w1, w2 = inputs(b)
+    b.num_shared_experts, b.redispatch_x, b.save_dispatched_x = 1, replay, not replay
+    sw1, sw2 = (torch.ones(shape, dtype=x.dtype, requires_grad=True) for shape in ((1, 128, 8), (1, 8, 64)))
+    weights = (w1, w2, sw1, sw2)
+    dest = [torch.empty_like(t) for t in weights[:count]]
+    kwargs = dict(shared_l1_weights=sw1, shared_l2_weights=sw2, weight_grad_out=dest or None)
+    if explicit:
+        b.x = None
+        y, counts = api.mega_moe(x, b.topk_idx, p, w1, w2, b, **kwargs)
+        assert b.x is None and counts.tolist() == [7, 7]
+    else:
+        y = call(b, w1, w2, **kwargs)
+    y.sum().backward()
+    assert torch.all(x.grad == 1) and torch.all(p.grad == 2)
+    for i, t in enumerate(weights):
+        if i < count:
+            assert t.grad is None and torch.all(dest[i] == i + 3)
+        else:
+            assert torch.all(t.grad == i + 3)
+
+
+def test_native_shared_rejects_missing_and_aliased_weights(buffer):
+    b, calls, _ = buffer
+    x, _, w1, w2 = inputs(b)
+    b.num_shared_experts = 1
+    sw1, sw2 = (x.new_empty(shape) for shape in ((1, 128, 8), (1, 8, 64)))
+    with pytest.raises(ValueError, match="both"):
+        call(b, w1, w2, shared_l1_weights=sw1)
+    with pytest.raises(ValueError, match="overlap"):
+        call(
+            b, w1, w2, shared_l1_weights=sw1, shared_l2_weights=sw2, weight_grad_out=(w1.detach(), torch.empty_like(w2))
+        )
+    assert not calls

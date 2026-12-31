@@ -22,11 +22,13 @@ def timer(monkeypatch):
     return importlib.import_module("deep_ep_experimental.megamoe.timer.bf16.trace_parser")
 
 
-def raw_buffer(timer, phase=0, *, with_waves=False, fixed_count=None):
+def raw_buffer(timer, phase=0, *, with_waves=False, fixed_count=None, dynamic_count=None):
     p = timer.p
     if fixed_count is None:
         fixed_count = len(p.FIXED_NAMES)
-    layout = p.layout(3, 2, with_waves=with_waves, fixed_count=fixed_count)
+    if dynamic_count is None:
+        dynamic_count = len(p.DYNAMIC_NAMES)
+    layout = p.layout(3, 2, with_waves=with_waves, fixed_count=fixed_count, dynamic_count=dynamic_count)
     raw = array("q", [0]) * layout["elements"]
     if with_waves:
         raw[layout["waves"] :] = array("q", [-1]) * (layout["elements"] - layout["waves"])
@@ -39,7 +41,7 @@ def raw_buffer(timer, phase=0, *, with_waves=False, fixed_count=None):
             2,
             phase,
             fixed_count,
-            len(p.DYNAMIC_NAMES),
+            dynamic_count,
             7,
             258,
             129,
@@ -64,7 +66,7 @@ def put_event(timer, raw, layout, name, index, start, end, *, m=384, tile_m=192,
     start_offset = p.HEADER_WORDS + core * layout["stride"] + logical * 2
     raw[start_offset : start_offset + 2] = array("q", [start, end])
     raw[layout["counts"] + core * layout["count_stride"] + family] = index + 1
-    offset = layout["metadata"] + ((core * len(p.DYNAMIC_NAMES) + family) * layout["capacity"] + index) * 7
+    offset = layout["metadata"] + ((core * raw[6] + family) * layout["capacity"] + index) * 7
     raw[offset : offset + 7] = array(
         "q", [(3 << 32) | m, (2 << 32) | 66, (tile_m << 32) | 256, 258, (256 << 32) | 128, 0, 0]
     )
@@ -75,10 +77,11 @@ def test_schema_matches_device_header(timer):
         encoding="utf-8"
     )
     for enum, sentinel, expected in (
-        ("FixedTiming", "FIXED_TIMING_COUNT", timer.p.FIXED_NAMES),
-        ("DynamicTimingType", "DYNAMIC_TYPE_COUNT", timer.p.DYNAMIC_NAMES),
+        ("FixedTiming", "FIXED_TIMING_COUNT", timer.p.UNIFIED_FIXED_NAMES),
+        ("DynamicTimingType", "DYNAMIC_TYPE_COUNT", timer.p.UNIFIED_DYNAMIC_NAMES),
     ):
         body = re.search(r"enum " + enum + r"\s*\{(.*?)\};", header, re.S)[1]
+        body = "\n".join(line for line in body.splitlines() if not line.lstrip().startswith("#"))
         names = [x.split("=")[0].strip() for x in body.split(",") if x.strip() and sentinel not in x]
         assert names == expected
 
@@ -102,12 +105,26 @@ def test_real_tile_coordinates_and_multiple_wait_intervals(timer, tmp_path):
 
 
 def test_decode_capture_before_dispatch_weight_timer(timer, tmp_path):
-    raw, layout = raw_buffer(timer, fixed_count=15)
+    raw, layout = raw_buffer(timer, fixed_count=15, dynamic_count=32)
     put_event(timer, raw, layout, "AIC_GMM2", 0, 101000, 112000)
     path = tmp_path / "rank_0_forward_time.bin"
     path.write_bytes(raw.tobytes())
     events, _ = timer.decode(path, 0)
     assert [(e["name"], e["start_cycle"]) for e in events] == [("KERNEL_TIMING", 100000), ("AIC_GMM2", 101000)]
+
+
+@pytest.mark.parametrize("matrix", ["DW1", "DW2"])
+def test_owner_and_legacy_backward_traces(timer, tmp_path, matrix):
+    path = tmp_path / "rank_0_backward_time.bin"
+    for families in (32, len(timer.p.DYNAMIC_NAMES)):
+        raw, layout = raw_buffer(timer, phase=1, with_waves=True, dynamic_count=families)
+        family = "AIV_BW_OWNER_" + matrix + "_SUM" if families > 32 else "AIV_BW_COMBINE"
+        put_event(timer, raw, layout, family, 0, 101000, 106000, core=2, wave=-1)
+        path.write_bytes(raw.tobytes())
+        events, _ = timer.decode(path, 0)
+        tile = next(e for e in events if e["name"] == family)
+        assert tile["core_id"] == 2
+        assert tile["task"]["coordinate_system"] == ("weight_gradient" if families > 32 else "expert_rows")
 
 
 def test_weight_gradient_coordinates_keep_reduction_dimension(timer, tmp_path):

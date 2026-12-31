@@ -1,4 +1,13 @@
-// Copyright (c) 2026, Lu Lu
+/**
+ * This program is free software, you can redistribute it and/or modify.
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This file is a part of the CANN Open Software.
+ * Licensed under CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING
+ * BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE. See
+ * third-party/cann.LICENSE for the full text of the License.
+ */
 // Modified by SimpleBright_Man 2026
 
 #ifndef MEGA_MOE_CATLASS_BLOCK_MMAD_A8W4_HPP
@@ -6,7 +15,6 @@
 
 #include "resource.hpp"
 #include "a8w4_k_plan.hpp"
-#include "weight_copy_plan.hpp"
 #include "catlass/catlass.hpp"
 #include "catlass/coord.hpp"
 #include "catlass/numeric_size.hpp"
@@ -22,7 +30,7 @@ namespace Catlass::Gemm::Block {
 
 // Based on CATLASS example 74. Only AIV0 produces the complete L1 B tile.
 template <class DispatchPolicy_, class L1TileShape_, class L0TileShape_, class ElementA_, class ElementB_,
-          class ElementC_, class ElementBias_, class TileCopy_, bool PackedWeight = true,
+          class ElementC_, class ElementBias_, class TileCopy_,
           class TileMmad_ =
               Gemm::Tile::TileMmadTla<typename DispatchPolicy_::ArchTag, ElementA_, typename TileCopy_::LayoutTagL1A>>
 struct MegaMoeBlockMmadA8W4 {
@@ -517,7 +525,7 @@ public:
             }
         }
         // copy block out
-        copyL0CToDst.params.scale = MegaMoeImpl::GmmKernel::WeightFixScale(PackedWeight);
+        copyL0CToDst.params.scale = 64;
         if constexpr (!ENABLE_UNIT_FLAG) {
             AscendC::SetFlag<AscendC::HardEvent::M_FIX>(l0CEventList[l0CListId]);
             AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(l0CEventList[l0CListId]);

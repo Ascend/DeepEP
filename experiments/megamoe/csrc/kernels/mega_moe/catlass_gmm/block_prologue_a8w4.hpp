@@ -1,4 +1,12 @@
-// Copyright (c) 2026, Lu Lu
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See third-party/cann.LICENSE for the full text of the License.
+ */
 // Modified by SimpleBright_Man 2026
 
 #ifndef MEGA_MOE_CATLASS_BLOCK_PROLOGUE_A8W4_HPP
@@ -6,7 +14,6 @@
 
 #include "resource.hpp"
 #include "a8w4_k_plan.hpp"
-#include "weight_copy_plan.hpp"
 #include "catlass/catlass.hpp"
 #include "catlass/coord.hpp"
 #include "catlass/numeric_size.hpp"
@@ -26,7 +33,6 @@ public:
     using ElementOut = typename OutType_::Element;
     using LayoutIn = typename InType_::Layout;
     using LayoutOut = typename OutType_::Layout;
-    static constexpr bool PACKED_WEIGHT = std::is_same_v<LayoutIn, layout::Weight4BitnZ>;
     using TileShapeL1 = TileShapeL1_;
     using TileCopy = TileCopy_;
     using LayoutPrologueB = typename TileCopy::LayoutPrologueB;
@@ -50,8 +56,7 @@ public:
         __ubuf__ ElementOut* weightOutUbAddr;
     };
 
-    static_assert(PACKED_WEIGHT || (std::is_same_v<LayoutIn, layout::nZ> && std::is_same_v<ElementIn, __fp8e4m3>),
-                  "MegaMoE weights must be packed FP4 NZ or native FP8 NZ");
+    static_assert(std::is_same_v<LayoutIn, layout::Weight4BitnZ>, "MegaMoE requires packed NZ weights");
     static_assert(tla::get<1>(TileShapeL1{}) * tla::get<2>(TileShapeL1{}) <= 64 * 1024,
                   "Single-AIV weight output exceeds its UB stage");
     static_assert(L1B_STAGES == 2, "MegaMoE uses two weight stages");
@@ -69,18 +74,10 @@ public:
         }
         // Packed inputs occupy [0,64KiB); the four
         // output slots interleave 256-byte vectors throughout [64,192KiB).
-        if constexpr (PACKED_WEIGHT) {
-            for (uint32_t i = 0; i < UB_STAGES; i++) {
-                ubCastInTensor[i] = params.resource.ubBuf.template GetBufferByByte<ElementIn>(i * 16U * 1024U);
-                ubCastOutTensor[i] = params.resource.ubBuf.template GetBufferByByte<ElementOut>(64U * 1024U + i * 256U);
-                ubEventList[i] = i;
-            }
-        } else {
-            // Native FP8 needs no vector conversion. Pair each L1 page with a contiguous 64-KiB UB slot.
-            for (uint32_t i = 0; i < L1B_STAGES; ++i) {
-                ubCastOutTensor[i] = params.resource.ubBuf.template GetBufferByByte<ElementOut>(i * 64U * 1024U);
-                ubEventList[i] = i;
-            }
+        for (uint32_t i = 0; i < UB_STAGES; i++) {
+            ubCastInTensor[i] = params.resource.ubBuf.template GetBufferByByte<ElementIn>(i * 16U * 1024U);
+            ubCastOutTensor[i] = params.resource.ubBuf.template GetBufferByByte<ElementOut>(64U * 1024U + i * 256U);
+            ubEventList[i] = i;
         }
         if (activate) {
             Activate();
@@ -94,15 +91,9 @@ public:
             return;
         }
         l1BListId = ubListId = 0;
-        if constexpr (PACKED_WEIGHT) {
-            for (uint32_t i = 0; i < UB_STAGES; ++i) {
-                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ubEventList[i]);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ubEventList[i]);
-            }
-        } else {
-            for (uint32_t i = 0; i < L1B_STAGES; ++i) {
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(ubEventList[i]);
-            }
+        for (uint32_t i = 0; i < UB_STAGES; ++i) {
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ubEventList[i]);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ubEventList[i]);
         }
         active_ = true;
     }
@@ -113,15 +104,9 @@ public:
         if (!active_) {
             return;
         }
-        if constexpr (PACKED_WEIGHT) {
-            for (uint32_t i = 0; i < UB_STAGES; i++) {
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ubEventList[i]);
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ubEventList[i]);
-            }
-        } else {
-            for (uint32_t i = 0; i < L1B_STAGES; ++i) {
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ubEventList[i]);
-            }
+        for (uint32_t i = 0; i < UB_STAGES; i++) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ubEventList[i]);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ubEventList[i]);
         }
         active_ = false;
     }
@@ -134,12 +119,13 @@ public:
 
     template <class TensorBIn, class ActualBlockShape>
     CATLASS_DEVICE void operator()(const TensorBIn& bGlobal, const ActualBlockShape& actualBlockShape,
-                                   const Params& params, bool allowDynamicB = false, uint32_t weightN = 0U)
+                                   const Params& params, bool allowDynamicB = false)
     {
         uint32_t kSize = tla::get<0>(params.layoutPrologueB.originShape());
         const auto kPlan =
             MegaMoeImpl::GmmKernel::MakeA8W4KPlan(actualBlockShape.m(), actualBlockShape.n(), allowDynamicB);
         const uint32_t kL1Size = kPlan.kb;
+        const uint32_t halfK = kL1Size / 2U;
         const uint32_t kGmLoop = CeilDiv(kSize, kL1Size);
 
         // AIV1 runs dispatch/epilogue concurrently and must never enter this pipeline.
@@ -150,47 +136,19 @@ public:
             uint32_t actualK = Min(kL1Size, kSize - kLoopIdx * kL1Size);
             auto layout = tla::MakeLayout<ElementOut, LayoutOut>(kL1Size, actualBlockShape.n());
             auto tensorL1B = tla::MakeTensor(l1BTensorList[l1BListId], layout, Arch::PositionL1{});
-            if constexpr (PACKED_WEIGHT) {
-                const uint32_t halfK = kL1Size / 2U;
-                for (uint32_t offset = 0; offset < actualK; offset += halfK) {
-                    const uint32_t count = Min(halfK, actualK - offset);
-                    auto gmTile = GetTile(bGlobal, tla::MakeCoord(kLoopIdx * kL1Size + offset, 0),
-                                          tla::MakeShape(count, actualBlockShape.n()));
-                    auto l1Tile =
-                        GetTile(tensorL1B, tla::MakeCoord(offset, 0), tla::MakeShape(count, actualBlockShape.n()));
-                    ProcessL1Nz(l1Tile, gmTile, offset == 0U);
-                    ubListId = (ubListId + 1U) % UB_STAGES;
-                }
-            } else {
-                const auto plan = MegaMoeImpl::GmmKernel::MakeFp8NzCopyPlan(
-                    tla::get<1>(params.layoutPrologueB.originShape()), weightN, kLoopIdx * kL1Size, actualK,
-                    actualBlockShape.n());
-                CopyFp8NzToL1(tensorL1B, bGlobal, plan, actualK * actualBlockShape.n());
+            for (uint32_t offset = 0; offset < actualK; offset += halfK) {
+                const uint32_t count = Min(halfK, actualK - offset);
+                auto gmTile = GetTile(bGlobal, tla::MakeCoord(kLoopIdx * kL1Size + offset, 0),
+                                      tla::MakeShape(count, actualBlockShape.n()));
+                auto l1Tile =
+                    GetTile(tensorL1B, tla::MakeCoord(offset, 0), tla::MakeShape(count, actualBlockShape.n()));
+                ProcessL1Nz(l1Tile, gmTile, offset == 0U);
+                ubListId = (ubListId + 1U) % UB_STAGES;
             }
-            // Publish after the complete B tile reaches the L1 page.
+            // Publish only after both halves are stored in the same L1 B slot.
             AscendC::CrossCoreSetFlag<SYNC_MODE, PIPE_MTE3>(AIV_SYNC_AIC_FLAG + l1BListId);
             l1BListId = (l1BListId + 1) % L1B_STAGES;
         }
-    }
-
-    template <class TensorOut, class TensorIn>
-    __aicore__ inline void CopyFp8NzToL1(const TensorOut& out, const TensorIn& in,
-                                         const MegaMoeImpl::GmmKernel::Fp8NzCopyPlan& plan, uint32_t elements)
-    {
-        const uint16_t event = ubEventList[l1BListId];
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(event);
-        AscendC::DataCopyExtParams copy{};
-        copy.blockCount = plan.blocks;
-        copy.blockLen = plan.blockBytes;
-        copy.srcStride = plan.sourceGapBytes;
-        AscendC::DataCopyPadExtParams<ElementOut> padding{};
-        AscendC::DataCopyPad(ubCastOutTensor[l1BListId], in.data()[plan.sourceOffset], copy, padding);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(event);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(event);
-        // AIC releases the L1 page after its last read. The local DMA event protects only UB reuse.
-        AscendC::CrossCoreWaitFlag<SYNC_MODE, PIPE_MTE3>(AIC_SYNC_AIV_FLAG + l1BListId);
-        AscendC::DataCopy(out.data(), ubCastOutTensor[l1BListId], elements);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(event);
     }
 
     template <class TensorOut, class TensorIn>

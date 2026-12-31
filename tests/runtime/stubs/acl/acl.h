@@ -9,9 +9,15 @@ using aclrtDrvMemHandle = void*;
 constexpr int ACL_MEM_HANDLE_TYPE_NONE = 0;
 constexpr int ACL_MEM_ALLOCATION_TYPE_PINNED = 1;
 constexpr int ACL_HBM_MEM_HUGE1G = 2;
+constexpr int ACL_HBM_MEM_HUGE = 3;
 constexpr int ACL_MEM_LOCATION_TYPE_DEVICE = 1;
 constexpr int ACL_RT_MEM_ALLOC_GRANULARITY_MINIMUM = 0;
 constexpr int ACL_RT_MEM_ACCESS_FLAGS_READWRITE = 3;
+constexpr uint64_t ACL_RT_VMM_EXPORT_FLAG_DISABLE_PID_VALIDATION = 1;
+constexpr int ACL_MEM_SHARE_HANDLE_TYPE_FABRIC = 1;
+struct aclrtMemFabricHandle {
+    uint64_t words[8]{};
+};
 struct aclrtMemLocation {
     int type = 0;
     int id = -1;
@@ -37,6 +43,8 @@ int aclrtUnmapMem(void*);
 int aclrtReleaseMemAddress(void*);
 int aclrtFreePhysical(aclrtDrvMemHandle);
 int aclrtGetCurrentContext(aclrtContext*);
+int aclrtSetCurrentContext(aclrtContext);
+int aclrtMemExportToShareableHandleV2(aclrtDrvMemHandle, uint64_t, int, aclrtMemFabricHandle*);
 const char* aclrtGetSocName();
 int aclrtMemset(void*, size_t, int, size_t);
 

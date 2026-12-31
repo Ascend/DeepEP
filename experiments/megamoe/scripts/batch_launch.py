@@ -10,7 +10,7 @@ import ipaddress
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import signal
@@ -126,7 +126,7 @@ def make_plan(args):
     if missing:
         raise ValueError("Set remote environment explicitly: " + ", ".join(missing))
     for name in ("CONDA_BASE", "ASCEND_ENV"):
-        if not Path(environment[name]).is_absolute():
+        if not PurePosixPath(environment[name]).is_absolute():
             raise ValueError(f"{name} must be an absolute path on each remote host")
     wheel = str(args.wheel.resolve(strict=True)) if args.wheel else None
     return dict(
@@ -160,12 +160,13 @@ def make_plan(args):
 
 def remote_script(plan, run_dir, rank, stage, bs=None):
     q = shlex.quote
+    root = Path(plan["root"]).as_posix()
     command = '"$PYTHON" -I ' + shlex.join(
         [
-            str(Path(plan["root"]) / "experiments/megamoe/scripts/batch_node.py"),
+            str(PurePosixPath(root) / "experiments/megamoe/scripts/batch_node.py"),
             stage,
             "--run-dir",
-            str(run_dir),
+            Path(run_dir).as_posix(),
             "--node-rank",
             str(rank),
         ]
@@ -179,7 +180,7 @@ TASK_CONDA_PREFIX="${{CONDA_PREFIX:?Conda activation failed}}"
 source {q(plan["ascend_env"])}
 export PYTHON="$TASK_CONDA_PREFIX/bin/python"
 export PATH="$TASK_CONDA_PREFIX/bin:$PATH"
-export LD_LIBRARY_PATH={q(plan["root"] + "/third-party/shmem/install/shmem/lib:")}"$TASK_CONDA_PREFIX/lib:${{LD_LIBRARY_PATH:-}}"
+export LD_LIBRARY_PATH={q(root + "/third-party/shmem/install/shmem/lib:")}"$TASK_CONDA_PREFIX/lib:${{LD_LIBRARY_PATH:-}}"
 unset PYTHONHOME PYTHONPATH ASCEND_LAUNCH_BLOCKING
 cd /tmp
 set -m

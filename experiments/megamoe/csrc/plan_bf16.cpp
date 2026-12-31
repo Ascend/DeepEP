@@ -3,20 +3,25 @@
 
 #include "kernels/mega_moe/mc2_common/mc2_moe_context.hpp"
 #include "plan.hpp"
+#include "planner_status_readback.hpp"
 
 #include <algorithm>
-#include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <string_view>
 #include <vector>
 
 #include <acl/acl.h>
 #include "check.hpp"
+#include "context_upload.hpp"
 #include "kernel_launch.hpp"
 #include "shmem.h"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
 #include "kernels/mega_moe/common/mega_moe_bf16_wave_plan.hpp"
+#include "kernels/mega_moe/common/mega_moe_transport.hpp"
 #include "kernels/mega_moe/timer/ascend_timer.hpp"
 
 namespace {
@@ -75,47 +80,14 @@ float ClampLimit(double limit)
     return limit > 0.0 ? static_cast<float>(limit) : kMegaMoeSwigluLimitDisabled;
 }
 
-MegaMoeImpl::MegaMoeActMode ActMode(const std::string& activation)
-{
-    if (activation == "swiglu") return MegaMoeImpl::MegaMoeActMode::SWIGLU;
-    TORCH_CHECK(activation == "situglu", "activation must be 'swiglu' or 'situglu'");
-    return MegaMoeImpl::MegaMoeActMode::SITU;
-}
-
-// Activation-family view of (activation, beta1, beta2). SwiGLU maps beta1
-// through the dsv4 clamp normalization (<=0 disables the clamp); SiTU-GLU
-// requires a positive beta1 (beta_gate) and encodes the linear up branch as
-// beta2 == 0 (beta_up).
-struct ActivationParams {
-    MegaMoeImpl::MegaMoeActMode actMode;
-    float beta1;
-    float beta2;
-};
-
-ActivationParams ResolveActivation(const std::string& activation, double activation_beta1, double activation_beta2)
-{
-    const auto mode = ActMode(activation);
-    if (mode == MegaMoeImpl::MegaMoeActMode::SITU) {
-        TORCH_CHECK(activation_beta1 > 0.0, "SiTU-GLU requires activation_beta1 (beta_gate) > 0");
-        TORCH_CHECK(activation_beta2 >= 0.0, "SiTU-GLU beta_up must be 0 (linear up) or positive");
-        TORCH_CHECK(std::isfinite(activation_beta1) && std::isfinite(activation_beta2) &&
-                        static_cast<float>(activation_beta1) < 1.0e30F &&
-                        static_cast<float>(activation_beta2) < 1.0e30F,
-                    "SiTU-GLU betas must be finite and far from the FLT_MAX clamp sentinel");
-        return {mode, static_cast<float>(activation_beta1), static_cast<float>(activation_beta2)};
-    }
-    return {mode, ClampLimit(activation_beta1), 0.0F};
-}
-
 BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, int64_t f, int64_t topk,
                            int64_t world_size, int64_t expert_per_rank, int64_t max_recv_tokens, int rank,
                            double swiglu_limit, const std::string& save_gmm1_output, uint32_t topk_weight_type,
-                           const std::string& activation, double activation_beta2,
                            const deepep::megamoe::PlatformInfo& platform)
 {
     using namespace MegaMoeBF16Impl;
     constexpr int64_t maxDim = std::numeric_limits<int32_t>::max();
-    TORCH_CHECK(m > 0 && m <= 16384 && max_recv_tokens > 0 && max_recv_tokens <= maxDim, "invalid BF16 token capacity");
+    TORCH_CHECK(m > 0 && m <= 65536 && max_recv_tokens > 0 && max_recv_tokens <= maxDim, "invalid BF16 token capacity");
     TORCH_CHECK(k > 0 && k <= maxDim && k % 256 == 0 && f > 0 && f <= maxDim / 2 && f % 256 == 0,
                 "BF16 hidden and intermediate dimensions must be positive multiples of 256 within tiling limits");
     TORCH_CHECK(world_size >= 2 && world_size <= static_cast<int64_t>(kMaxEpRanks) && expert_per_rank > 0 &&
@@ -134,15 +106,12 @@ BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, 
                     "MegaMoe BF16 count reset chunk exceeds device UB capacity");
     }
 
-    const ActivationParams act = ResolveActivation(activation, swiglu_limit, activation_beta2);
+    const float normalizedSwigluLimit = ClampLimit(swiglu_limit);
     const uint32_t saveMode = SaveMode(save_gmm1_output);
-    TORCH_CHECK(act.actMode != MegaMoeImpl::MegaMoeActMode::SITU || saveMode != kSaveMxFp8,
-                "SiTU-GLU with gmm1_save_type='mxfp8' is not supported yet");
     if (saveMode == kSaveMxFp8) {
-        const uint64_t quantUbBytes =
-            (act.actMode == MegaMoeImpl::MegaMoeActMode::SWIGLU && SaveGateUpClipMasks(act.beta1, saveMode))
-                ? SavedGateUpQuantUbLayout::totalBytesWithClipMasks
-                : SavedGateUpQuantUbLayout::totalBytes;
+        const uint64_t quantUbBytes = SaveGateUpClipMasks(normalizedSwigluLimit, saveMode)
+                                          ? SavedGateUpQuantUbLayout::totalBytesWithClipMasks
+                                          : SavedGateUpQuantUbLayout::totalBytes;
         const uint64_t ubBudget = std::min<uint64_t>(ub_size, 248ULL * 1024ULL);
         TORCH_CHECK(quantUbBytes <= ubBudget, "MegaMoe BF16 saved MXFP8 epilogue requires ", quantUbBytes,
                     " UB bytes, have ", ubBudget);
@@ -162,9 +131,7 @@ BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, 
     tiling.dispatchRows = 2;
     tiling.groupListType = 1;
     tiling.transW = tiling.transW2 = true;
-    tiling.actMode = act.actMode;
-    tiling.activationBeta1 = act.beta1;
-    tiling.activationBeta2 = act.beta2;
+    tiling.swigluLimit = normalizedSwigluLimit;
     tiling.savedGateUpMode = saveMode;
     TORCH_CHECK(topk_weight_type <= kTopkWeightFp32, "unsupported TopK weight type");
     tiling.topkWeightType = topk_weight_type;
@@ -176,32 +143,65 @@ BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, 
     tiling.compactTokenCountExchange = UseCompactTokenCountExchange(world_size, expert_per_rank);
     const auto workspaceBytes = optiling::CalcWorkspaceSize(tiling);
     const CompactTokenCountExchangeLayout counts(world_size, expert_per_rank, tiling.compactTokenCountExchange != 0);
-    const PeerPayloadLayout payload(counts.payloadOffset, m, k, topk, TopkWeightBytes(topk_weight_type));
-    const auto peerBytes = tiling.routeWeightBeforeGmm2 ? payload.totalBytes : payload.topkGradOffset;
+    // buffer_size() runs before the transport and save mode are known.
+    // Reserve both the local dY plane and the remote X slots for eligible
+    // buffers only. BindHomeWeights disables their use on ordinary calls.
+#ifdef DEEPEP_MEGAMOE_UDMA
+    const char* relay = std::getenv("DEEPEP_MEGAMOE_DENSE_X_RELAY");
+    const bool relayOn = relay != nullptr &&
+                         (std::string_view(relay) == "x" || std::string_view(relay) == "X" ||
+                          std::string_view(relay) == "1" || std::string_view(relay) == "on" ||
+                          std::string_view(relay) == "ON" || std::string_view(relay) == "true" ||
+                          std::string_view(relay) == "TRUE");
+    const bool reserveRelay = relayOn && tiling.routeWeightBeforeGmm2 &&
+                              world_size == 64 && expert_per_rank == 16 && m >= 8192 &&
+                              k == 1536 && f == 1536 && topk == 16;
+#else
+    constexpr bool reserveRelay = false;
+#endif
+    const PeerPayloadLayout payload(counts.payloadOffset, m, k, topk, TopkWeightBytes(topk_weight_type), reserveRelay);
+    uint64_t peerBytes = tiling.routeWeightBeforeGmm2 ? payload.totalBytes : payload.topkGradOffset;
+    tiling.denseXRelayBase = 0;
+    if (reserveRelay) {
+        constexpr uint32_t ranksPerNode = 8;
+        const uint64_t base = MegaMoeBF16Impl::AlignUp(peerBytes, MegaMoeBF16Impl::kAlignment512);
+        peerBytes = base + (world_size / ranksPerNode) * 8192ULL * k * MegaMoeBF16Impl::kBf16Bytes;
+        if (m == 8192 && !tiling.kimiSiTU &&
+            tiling.dispatchRanksPerNode == ranksPerNode &&
+            tiling.udmaStages == 31 && tiling.udmaQps > 0 && tiling.savedGateUpMode == kSaveNone) {
+            TORCH_CHECK(aic_num == 32, "dense X relay requires 32 AIC groups");
+            tiling.denseXRelayBase = base;
+        }
+    }
     return {workspaceBytes + optiling::CalcBf16EarlyTopkWeightWorkspaceSize(tiling), peerBytes};
 }
 
 constexpr std::size_t kDeviceLargePageBytes = 2 * 1024 * 1024;
 
-void InitializeMegaMoeBF16Context(torch::Tensor context, void* symmetric_buffer, int rank, int world_size)
+void CheckBF16Reference(const torch::Tensor& like)
+{
+    TORCH_CHECK(like.defined(), "MegaMoe BF16 context reference tensor must be defined");
+    TORCH_CHECK(like.device().type() == c10::DeviceType::PrivateUse1,
+                "MegaMoe BF16 context reference tensor must be an NPU tensor");
+    TORCH_CHECK(like.is_contiguous(), "MegaMoe BF16 context reference tensor must be contiguous");
+    TORCH_CHECK(like.scalar_type() == torch::kBFloat16, "MegaMoe BF16 context reference tensor must be bfloat16");
+}
+
+torch::Tensor MakeBF16Context(const torch::Tensor& like, void* symmetric_buffer, int rank, int world_size)
 {
     TORCH_CHECK(symmetric_buffer != nullptr, "symmetric_buffer must not be null");
-    const std::size_t context_bytes = static_cast<std::size_t>(context.numel()) * context.element_size();
-    TORCH_CHECK(context_bytes >= sizeof(Mc2Aclnn::Bf16MoeContext), "MegaMoe BF16 context tensor is too small");
     TORCH_CHECK(world_size <= 1024, "MegaMoe BF16 supports at most 1024 EP ranks");
     Mc2Aclnn::Bf16MoeContext host_context{};
     host_context.epRankId = static_cast<uint32_t>(rank);
     host_context.rankSizePerServer = static_cast<uint32_t>(world_size);
     deepep::megamoe::FillPeerAddresses(host_context.epHcclBuffer, symmetric_buffer, world_size);
-    auto host_tensor = torch::from_blob(&host_context, {static_cast<int64_t>(sizeof(host_context))},
-                                        torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU));
-    context.narrow(0, 0, static_cast<int64_t>(sizeof(host_context))).copy_(host_tensor, /*non_blocking=*/false);
+    return deepep::megamoe::UploadContext(host_context, like);
 }
 
 uint64_t ForwardTransientWorkspaceBytes(const MegaMoeBf16TilingData& tiling)
 {
     using namespace MegaMoeBF16Impl;
-    const Wave::ForwardScratch scratch(tiling.maxOutputSize, tiling.mGroupsPerWave, tiling.forwardSchedule);
+    const Wave::ForwardScratch scratch(tiling.maxOutputSize, tiling.mGroupsPerWave);
     const ForwardTransientWorkspaceLayout transient(tiling.n, tiling.expertPerRank, scratch.hpRows);
     const auto expertWeightBytes = tiling.routeWeightBeforeGmm2 ? TopkWeightBytes(tiling.topkWeightType) : 0U;
     const Wave::ForwardWorkspaceLayout layout(transient.totalBytes, tiling.maxOutputSize, tiling.expertPerRank,
@@ -243,11 +243,10 @@ MegaMoeBF16Impl::TrainingSavedStateLayout BF16Plan::MakeSavedStateLayout(const M
 {
     using namespace MegaMoeBF16Impl;
     const auto mode = tiling.savedGateUpMode;
-    return TrainingSavedStateLayout(
-        tiling.m, k, tiling.topK, tiling.epWorldSize, tiling.expertPerRank, max_recv_tokens, n, mode == kSaveMxFp8,
-        mode != kSaveNone,
-        tiling.actMode == MegaMoeImpl::MegaMoeActMode::SWIGLU && SaveGateUpClipMasks(tiling.activationBeta1, mode),
-        false, TopkWeightBytes(tiling.topkWeightType));
+    return TrainingSavedStateLayout(tiling.m, k, tiling.topK, tiling.epWorldSize, tiling.expertPerRank, max_recv_tokens,
+                                    n, mode == kSaveMxFp8, mode != kSaveNone,
+                                    SaveGateUpClipMasks(tiling.swigluLimit, mode), false,
+                                    TopkWeightBytes(tiling.topkWeightType));
 }
 
 BF16Plan::WeightLayout BF16Plan::ResolveWeightLayout(const torch::Tensor& weight1, const torch::Tensor& weight2,
@@ -290,7 +289,7 @@ void BF16Plan::ClearWindowControl() const
 
 torch::Tensor BF16Plan::AllocateTimer(const torch::Tensor& like, const torch::Tensor& weights,
                                       const torch::Tensor& weight1, const torch::Tensor& weight2, int64_t maxRecv,
-                                      int phase, const std::string& mode)
+                                      int phase, const std::string& mode, bool replicaStripes)
 {
 #ifndef DEEPEP_MEGAMOE_TIMER
     TORCH_CHECK(false, "Rebuild with DEEPEP_MEGAMOE_TIMER=ON before capturing training timers");
@@ -308,7 +307,8 @@ torch::Tensor BF16Plan::AllocateTimer(const torch::Tensor& like, const torch::Te
     const int64_t gemmTasks = CeilDiv(std::max(tiles, phase == 0 ? int64_t(0) : dwTiles), groups);
     // Budget dP send events across all peer/expert pairs, independently of their AIV assignment.
     const int64_t sendTasks = phase == 0 ? 0 : int64_t(world_size_) * e;
-    const int64_t bound = std::max(gemmTasks, sendTasks) + 4 * e + 32;
+    const int64_t stripeTasks = replicaStripes ? e * CeilDiv(std::max(h, f), int64_t{256}) : 0;
+    const int64_t bound = std::max({gemmTasks, sendTasks, stripeTasks}) + 4 * e + 32;
     const int capacity = static_cast<int>(CeilDiv(std::max(bound, int64_t(128)), int64_t{64}) * 64);
     TORCH_CHECK(capacity <= kMaxCapacity, "training Timer task capacity exceeds supported bound");
     const Layout layout{static_cast<int>(groups * 3), capacity};
@@ -341,15 +341,42 @@ torch::Tensor BF16Plan::AllocateTimer(const torch::Tensor& like, const torch::Te
     return timer;
 }
 
+BF16SessionContext::BF16SessionContext(const torch::Tensor& like, uintptr_t address, int64_t bytes, int rank, int world)
+    : table_(MakeBF16Context(like, reinterpret_cast<void*>(address), rank, world)),
+      address_(address),
+      bytes_(bytes),
+      rank_(rank),
+      world_(world),
+      origin_(c10_npu::getCurrentNPUStream(like.get_device()).unwrap())
+{
+    ready_.record(c10_npu::getCurrentNPUStream(like.get_device()));
+}
+
+uintptr_t BF16SessionContext::data_ptr() const
+{
+    TORCH_CHECK(table_.defined(), "BF16 session context has been released");
+    return reinterpret_cast<uintptr_t>(table_.data_ptr());
+}
+
 BF16Plan::BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, torch::Tensor like,
-                   bool weight_before_gmm2, int ranks_per_node)
+                   bool weight_before_gmm2, int ranks_per_node, uint32_t udma_stages, uint32_t udma_qps,
+                   c10::optional<std::shared_ptr<BF16SessionContext>> context)
     : address_(address),
       bytes_(bytes),
       rank_(rank),
       world_size_(world_size),
       weight_before_gmm2_(weight_before_gmm2),
-      ranks_per_node_(ranks_per_node)
+      ranks_per_node_(ranks_per_node),
+      udma_stages_(udma_stages),
+      udma_qps_(udma_qps)
 {
+    const uint32_t stage_bits = udma_stages;
+    TORCH_CHECK(stage_bits <= 31U && (!stage_bits || udma_qps > 0U) &&
+                    (weight_before_gmm2 || (stage_bits & ~3U) == 0U),
+                "invalid BF16 transport");
+#ifndef DEEPEP_MEGAMOE_UDMA
+    TORCH_CHECK(stage_bits == 0, "BF16 UDMA needs DEEPEP_MEGAMOE_UDMA=ON");
+#endif
     TORCH_CHECK(address != 0 && bytes > 0 && bytes % kDeviceLargePageBytes == 0, "invalid borrowed training window");
     TORCH_CHECK(rank >= 0 && rank < world_size && world_size <= 1024, "invalid training rank/world size");
     TORCH_CHECK(
@@ -358,7 +385,21 @@ BF16Plan::BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, t
     TORCH_CHECK(aclshmem_my_pe() == rank && aclshmem_n_pes() == world_size,
                 "training identity disagrees with the root Session");
     ffts_addr_ = shmemx_get_ffts_config();
-    (void)Context(like);
+    CheckBF16Reference(like);
+    if (context) {
+        const auto& shared = *context;
+        TORCH_CHECK(shared && shared->table_.defined(), "BF16 session context has been released");
+        TORCH_CHECK(shared->address_ == address && shared->bytes_ == bytes && shared->rank_ == rank &&
+                        shared->world_ == world_size,
+                    "BF16 context belongs to a different SHMEM window or rank");
+        const auto& table = shared->table_;
+        TORCH_CHECK(table.device() == like.device() && table.scalar_type() == torch::kUInt8 && table.is_contiguous() &&
+                        table.nbytes() == sizeof(Mc2Aclnn::Bf16MoeContext),
+                    "invalid BF16 session context tensor");
+        context_ = shared;
+    } else {
+        context_ = std::make_shared<BF16SessionContext>(like, address, bytes, rank, world_size);
+    }
     platform_ = GetPlatformInfo();
 }
 
@@ -368,7 +409,7 @@ int64_t buffer_size(int64_t max_tokens, int64_t hidden, int64_t intermediate, in
     MegaMoeBf16TilingData tiling{};
     tiling.routeWeightBeforeGmm2 = need_grad ? 1U : 0U;
     const auto host = MakeBf16Tiling(tiling, max_tokens, hidden, intermediate, topk, world, local_experts, max_recv, 0,
-                                     0.0, "bf16", MegaMoeBF16Impl::kTopkWeightFp32, "swiglu", 0.0, GetPlatformInfo());
+                                     0.0, "bf16", MegaMoeBF16Impl::kTopkWeightFp32, GetPlatformInfo());
     const uint64_t total = host.peer_bytes;
     TORCH_CHECK(total <= uint64_t(std::numeric_limits<int64_t>::max()) - kDeviceLargePageBytes,
                 "BF16 symmetric capacity overflow");
@@ -376,20 +417,21 @@ int64_t buffer_size(int64_t max_tokens, int64_t hidden, int64_t intermediate, in
 }
 
 void BF16Plan::prepare(int64_t m, int64_t h, int64_t f, int64_t topk, int64_t local_experts, int64_t max_recv,
-                       double limit, const std::string& save_type, bool fp32_p, const std::string& activation,
-                       double activation_beta2)
+                       double limit, const std::string& save_type, bool fp32_p)
 {
     TORCH_CHECK(address_ != 0, "BF16 Plan has been closed");
     MegaMoeBf16TilingData tiling{};
-    static_assert(DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE == 0 || DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE == 1,
-                  "BF16 training forward schedule must be 0 (interleaved) or 1 (staged)");
+    TORCH_CHECK(!kimi_situ_ || (limit == 0 && save_type != "mxfp8"), "SiTU needs unclipped BF16");
+    tiling.kimiSiTU = kimi_situ_ ? 1U : 0U;
     tiling.routeWeightBeforeGmm2 = weight_before_gmm2_ ? 1U : 0U;
     tiling.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node_);
-    tiling.forwardSchedule = weight_before_gmm2_ ? DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE : 0U;
-    const auto host = MakeBf16Tiling(tiling, m, h, f, topk, world_size_, local_experts, max_recv, rank_, limit,
-                                     weight_before_gmm2_ ? save_type : "none",
-                                     fp32_p ? MegaMoeBF16Impl::kTopkWeightFp32 : MegaMoeBF16Impl::kTopkWeightBf16,
-                                     activation, activation_beta2, platform_);
+    tiling.udmaStages = udma_stages_;
+    tiling.udmaQps = udma_qps_;
+    tiling.forwardSchedule = 0U;
+    const auto host =
+        MakeBf16Tiling(tiling, m, h, f, topk, world_size_, local_experts, max_recv, rank_, limit,
+                       weight_before_gmm2_ ? save_type : "none",
+                       fp32_p ? MegaMoeBF16Impl::kTopkWeightFp32 : MegaMoeBF16Impl::kTopkWeightBf16, platform_);
     TORCH_CHECK(host.peer_bytes <= SymmetricBufferBytes(), "BF16 symmetric window is too small");
     const auto savedStateLayout = MakeSavedStateLayout(tiling, h, tiling.n, max_recv);
     const MegaMoeBF16Impl::DispatchOutputLayout dispatchOutputLayout(
@@ -404,28 +446,27 @@ void BF16Plan::prepare(int64_t m, int64_t h, int64_t f, int64_t topk, int64_t lo
                 "MegaMoe BF16 split workspace layout does not match the legacy "
                 "forward workspace capacity");
 
-    auto workspace = AllocateForwardTransientWorkspace(context_, tiling);
+    TORCH_CHECK(context_ && context_->table_.defined(), "BF16 session context has been released");
+    auto workspace = AllocateForwardTransientWorkspace(context_->table_, tiling);
     workspace_stream_ = c10_npu::getCurrentNPUStream(workspace.get_device()).unwrap();
+    peer_bytes_ = host.peer_bytes;
     tiling_ = tiling;
     workspace_ = std::move(workspace);
 }
 
 MegaMoeBf16TilingData BF16Plan::TilingForCall(int64_t m, int64_t k, int64_t n, int64_t topk, int64_t experts,
                                               int64_t max_recv, double limit, const std::string& mode,
-                                              uint32_t weight_type, bool trans_w, const std::string& activation,
-                                              double activation_beta2)
+                                              uint32_t weight_type, bool trans_w)
 {
-    const ActivationParams act = ResolveActivation(activation, limit, activation_beta2);
     if (!workspace_.defined() || tiling_.m != m || tiling_.k != k || tiling_.n != n || tiling_.topK != topk ||
         tiling_.expertPerRank != experts || tiling_.maxOutputSize != max_recv ||
         tiling_.topkWeightType != weight_type || tiling_.savedGateUpMode != SaveMode(mode) ||
-        tiling_.actMode != act.actMode || tiling_.activationBeta1 != act.beta1 ||
-        tiling_.activationBeta2 != act.beta2) {
-        prepare(m, k, n / 2, topk, experts, max_recv, limit, mode, weight_type == MegaMoeBF16Impl::kTopkWeightFp32,
-                activation, activation_beta2);
+        tiling_.swigluLimit != ClampLimit(limit)) {
+        prepare(m, k, n / 2, topk, experts, max_recv, limit, mode, weight_type == MegaMoeBF16Impl::kTopkWeightFp32);
     }
     auto tiling = tiling_;
     tiling.transW = tiling.transW2 = trans_w;
+    tiling.bf16Switches = kMegaMoeBf16SkewPeerCut;
     return tiling;
 }
 
@@ -452,42 +493,34 @@ void BF16Plan::RecordIfForeign(const torch::Tensor& tensor) const
     c10_npu::NPUCachingAllocator::recordStream(storage.data_ptr(), stream);
 }
 
+BF16Plan::~BF16Plan() = default;
+
 void BF16Plan::close()
 {
+    planner_readback_.reset();
     allocations_.clear();
     address_ = 0;
-    context_ = torch::Tensor();
+    context_.reset();
     workspace_ = torch::Tensor();
-    context_stream_.reset();
+    backward_workspace_ = torch::Tensor();
+    owner_dw_scratch_ = torch::Tensor();
+    context_ready_stream_.reset();
     workspace_stream_.reset();
+    backward_workspace_stream_.reset();
 }
 
-torch::Tensor BF16Plan::Context(const torch::Tensor& like)
+torch::Tensor BF16Plan::Context(const torch::Tensor& like, const c10_npu::NPUStream& stream)
 {
-    TORCH_CHECK(like.defined(), "MegaMoe BF16 context reference tensor must be defined");
-    TORCH_CHECK(like.device().type() == c10::DeviceType::PrivateUse1,
-                "MegaMoe BF16 context reference tensor must be an NPU tensor");
-    TORCH_CHECK(like.is_contiguous(), "MegaMoe BF16 context reference tensor must be contiguous");
-    TORCH_CHECK(like.scalar_type() == torch::kBFloat16, "MegaMoe BF16 context reference tensor must be bfloat16");
-    const int rank = rank_;
-    const int world_size = world_size_;
-    if (!context_.defined()) {
-        auto new_context =
-            torch::empty({static_cast<int64_t>(sizeof(Mc2Aclnn::Bf16MoeContext))}, like.options().dtype(torch::kUInt8));
-        InitializeMegaMoeBF16Context(new_context, SymmetricBuffer(), rank, world_size);
-        // Publish the persistent state only after initialization succeeds.
-        // A failed first call must remain retryable instead of leaving a
-        // defined but partially initialized context behind.
-        context_stream_ = c10_npu::getCurrentNPUStream(new_context.get_device()).unwrap();
-        context_ = new_context;
-        context_rank_ = rank;
-        context_world_size_ = world_size;
-    } else {
-        TORCH_CHECK(context_.device() == like.device(), "MegaMoe BF16 context device changed across calls");
-        TORCH_CHECK(context_rank_ == rank && context_world_size_ == world_size,
-                    "MegaMoe BF16 SHMEM rank/world size changed across calls");
+    CheckBF16Reference(like);
+    TORCH_CHECK(context_ && context_->table_.defined(), "BF16 session context has been released");
+    TORCH_CHECK(context_->table_.device() == like.device(), "MegaMoe BF16 context device changed across calls");
+    // Visibility follows the upload event. Allocator lifetime still follows
+    // the original allocation stream, even for a plan constructed elsewhere.
+    if (stream.unwrap() != context_->origin_ && stream.unwrap() != context_ready_stream_) {
+        context_->ready_.block(stream);
+        context_ready_stream_ = stream.unwrap();
     }
-    return context_;
+    return context_->table_;
 }
 
 void* BF16Plan::SymmetricBuffer() const

@@ -2,21 +2,28 @@
 // Modified by SimpleBright_Man 2026
 
 #include "plan.hpp"
-#include "plan_urma.hpp"
+#include "balance.hpp"
+#include "planner_status_readback.hpp"
 
-#include <cmath>
 #include <limits>
 
 #include <ATen/MemoryOverlap.h>
 #include "kernel_launch.hpp"
+#include "shared_bf16.hpp"
+#include "home_weights.hpp"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "kernels/mega_moe/common/ascend_timer_v2.hpp"
 #include "kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
+#include "kernels/mega_moe/common/mega_moe_replica_forward.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
+#if DEEPEP_MEGAMOE_BUILD_INFERENCE
+#include "plan_urma.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants_quant.hpp"
 #include "mega_moe_optimized_tiling.hpp"
+#endif
 
+#if DEEPEP_MEGAMOE_BUILD_INFERENCE
 namespace deepep::megamoe {
 
 std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
@@ -27,8 +34,21 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     c10::optional<torch::Tensor> shared_weight_scales2, c10::optional<torch::Tensor> out, bool use_optimized,
     c10::optional<double> activation_clamp, c10::optional<torch::Tensor> routed_table,
     c10::optional<torch::Tensor> shared_table, bool shared_is_nz, c10::optional<torch::Tensor> x_fp4,
-    c10::optional<torch::Tensor> x_fp4_sf, c10::optional<torch::Tensor> rms_weight, double rms_eps, bool soft_clamp)
+    c10::optional<torch::Tensor> x_fp4_sf, c10::optional<torch::Tensor> rms_weight, double rms_eps, bool soft_clamp,
+    const std::vector<torch::Tensor>& shared_mx, uint32_t udma_stages, c10::optional<torch::Tensor> shared_x,
+    c10::optional<torch::Tensor> shared_out)
 {
+    TORCH_CHECK(!w8a8_training_, "Use training_forward on the W8A8 training plan");
+    if (!urma_plan_ && !use_optimized && !is_a4w4_ && !routed_table && !shared_table && !rms_weight && !soft_clamp &&
+        (tiling_.topkWeightsPrefetch || weight1.scalar_type() == c10::ScalarType::Float8_e4m3fn)) {
+        last_launched_backend_ = "mte_legacy";
+        return ForwardW8A8Inference(std::move(x), std::move(x_scales), std::move(topk_ids), std::move(topk_weights),
+                                    std::move(weight1), std::move(weight2), std::move(weight_scales1),
+                                    std::move(weight_scales2), std::move(timer), std::move(shared_weight1),
+                                    std::move(shared_weight2), std::move(shared_weight_scales1),
+                                    std::move(shared_weight_scales2), std::move(out), std::move(activation_clamp),
+                                    shared_mx, udma_stages, std::move(shared_x), std::move(shared_out));
+    }
     TORCH_CHECK(!(soft_clamp || rms_weight) || (use_optimized && optimized_tiling_ && !compute_replay_ && !urma_plan_ &&
                                                 !optimized_tiling_->panelPipeline),
                 "Extended epilogues require an ordinary optimized Wave plan");
@@ -306,12 +326,14 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
 }
 
 }  // namespace deepep::megamoe
+#endif
 
+#if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
 namespace deepep::megamoe::bf16 {
 namespace {
 
 torch::Tensor AllocateTrainingSavedState(const MegaMoeBF16Impl::TrainingSavedStateLayout& savedStateLayout,
-                                         const torch::Tensor& like)
+                                         const torch::Tensor& like, bool clearInKernel)
 {
     // The compact ordinary-BF16 layout begins at cumsumOffset=0. Embedded
     // layouts still skip their ptrA payload here. Keep only
@@ -326,23 +348,35 @@ torch::Tensor AllocateTrainingSavedState(const MegaMoeBF16Impl::TrainingSavedSta
 
     auto savedState =
         torch::empty({static_cast<int64_t>(savedStateLayout.totalBytes)}, like.options().dtype(torch::kUInt8));
-    savedState.narrow(0, static_cast<int64_t>(initOffset), static_cast<int64_t>(initBytes)).zero_();
+    if (!clearInKernel)
+        savedState.narrow(0, static_cast<int64_t>(initOffset), static_cast<int64_t>(initBytes)).zero_();
     return savedState;
 }
 
 }  // namespace
 
 ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tensor topkIds, torch::Tensor topkWeights,
-                                torch::Tensor weight1, torch::Tensor weight2, int64_t maxRecvTokens,
-                                double activationBeta1, const std::string& save_gmm1_output, bool captureTimer,
-                                bool saveDispatchedX, const std::string& activation, double activationBeta2)
+                                torch::Tensor weight1, torch::Tensor weight2, int64_t maxRecvTokens, double swigluLimit,
+                                const std::string& save_gmm1_output, bool captureTimer, bool saveDispatchedX,
+                                c10::optional<torch::Tensor> replicaDescriptor,
+                                const std::vector<torch::Tensor>& shared, const std::vector<torch::Tensor>& homeWeights,
+                                c10::optional<torch::Tensor> plannerStatus, bool compactReplicaWeights,
+                                BalancePlan* rankPlanner, const std::vector<torch::Tensor>& plannerInputs,
+                                uint64_t plannerSignature, bool rankProportional, bool rankPrefix, bool asyncPlanner)
 {
+    TORCH_CHECK(rankPlanner ? plannerStatus && plannerInputs.size() == 3 : plannerInputs.empty(),
+                "a fused BF16 rank launch requires status, logical IDs, mapping and workspace");
     TORCH_CHECK(address_ != 0, "training operator has been closed");
     TORCH_CHECK(out.defined(), "y must be a defined output tensor");
+    if (compactReplicaWeights) {
+        TORCH_CHECK(homeWeights.size() == 2, "compact_replica_weights requires two home_weights tensors");
+        CheckTensor(homeWeights[0], 3, "home weight");
+    }
     const torch::Tensor timer =
-        captureTimer ? AllocateTimer(x, topkWeights, weight1, weight2, maxRecvTokens, 0, save_gmm1_output)
+        captureTimer ? AllocateTimer(x, topkWeights, weight1, weight2, maxRecvTokens, 0, save_gmm1_output, replicaDescriptor.has_value())
                      : torch::Tensor();
-    auto context = Context(x);
+    const auto stream = c10_npu::getCurrentNPUStream();
+    auto context = Context(x, stream);
     CheckTensor(x, 2, "x");
     CheckTensor(topkIds, 2, "topk_ids");
     CheckTensor(topkWeights, 2, "topk_weights");
@@ -368,13 +402,26 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     const int64_t m = x.size(0);
     const int64_t k = x.size(1);
     const int64_t topk = topkIds.size(1);
-    const int64_t expertPerRank = weight1.size(0);
+    const int64_t expertPerRank = compactReplicaWeights ? (homeWeights[0].size(0) + weight1.size(0)) : weight1.size(0);
     const auto weightLayout = ResolveWeightLayout(weight1, weight2, k);
     const int64_t n = weightLayout.n;
-    const auto tiling = TilingForCall(m, k, n, topk, expertPerRank, maxRecvTokens, activationBeta1,
-                                      weight_before_gmm2_ ? save_gmm1_output : "none", topkWeightType,
-                                      weightLayout.transW, activation, activationBeta2);
+    auto tiling =
+        TilingForCall(m, k, n, topk, expertPerRank, maxRecvTokens, swigluLimit,
+                      weight_before_gmm2_ ? save_gmm1_output : "none", topkWeightType, weightLayout.transW);
+    if (replicaDescriptor.has_value()) {
+        CheckTensor(*replicaDescriptor, 1, "replica_descriptor");
+        TORCH_CHECK(replicaDescriptor->scalar_type() == torch::kInt64 &&
+                        replicaDescriptor->numel() == MegaMoeReplicaForward::kDescriptorWords &&
+                        replicaDescriptor->device() == x.device(),
+                    "replica_descriptor must be eight contiguous int64 values on the input NPU");
+        TORCH_CHECK(weight_before_gmm2_, "replica transfers require a BF16 training Plan");
+        TORCH_CHECK(MegaMoeReplicaForward::ScratchFits(tiling.k, tiling.epWorldSize, tiling.expertPerRank),
+                    "replica weight copy buffer exceeds the AIV1 UB budget");
+        at::assert_no_overlap(out, *replicaDescriptor);
+    }
 
+    BindHomeWeights(tiling, homeWeights, weight1, weight2, compactReplicaWeights);
+    for (const auto& home : homeWeights) at::assert_no_overlap(out, home);
     const auto savedStateLayout = MakeSavedStateLayout(tiling, k, n, maxRecvTokens);
     const MegaMoeBF16Impl::DispatchOutputLayout dispatchOutputLayout(k, maxRecvTokens, topkWeightBytes);
     // Both unpermute implementations overwrite every output token row once.
@@ -382,8 +429,10 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
     // returned tensors do not need a device-wide pre-clear.
     auto expertTokenNums = torch::empty({expertPerRank}, topkIds.options().dtype(torch::kInt32));
     // Inference uses only the working route indices and prefixes up to this offset.
+    TORCH_CHECK(!plannerStatus || weight_before_gmm2_, "BF16 planner status requires training");
+    const bool clearInKernel = weight_before_gmm2_ && plannerStatus && !shared.empty();
     auto routingState = weight_before_gmm2_
-                            ? AllocateTrainingSavedState(savedStateLayout, x)
+                            ? AllocateTrainingSavedState(savedStateLayout, x, clearInKernel)
                             : torch::zeros({static_cast<int64_t>(savedStateLayout.savedTokenCountsOffset)},
                                            x.options().dtype(torch::kUInt8));
     torch::Tensor dispatchOutput;
@@ -391,28 +440,54 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
         dispatchOutput =
             torch::empty({static_cast<int64_t>(dispatchOutputLayout.totalBytes)}, x.options().dtype(torch::kUInt8));
     }
-    ClearWindowControl();
+    if (!clearInKernel) ClearWindowControl();
 
-    const auto stream = c10_npu::getCurrentNPUStream();
     auto ptr = [](const torch::Tensor& t) { return static_cast<uint8_t*>(t.data_ptr()); };
+    auto* replica = replicaDescriptor.has_value() ? ptr(*replicaDescriptor) : nullptr;
     const uint32_t block_dim = platform_.aic;
+    if (plannerStatus) {
+        CheckTensor(*plannerStatus, 1, "planner status");
+        TORCH_CHECK(plannerStatus->device() == x.device() && plannerStatus->scalar_type() == torch::kInt32 &&
+                        plannerStatus->numel() == tiling.epWorldSize, "expected one planner status word per rank");
+        at::assert_no_overlap(out, *plannerStatus);
+        tiling.plannerStatus = reinterpret_cast<uint64_t>(plannerStatus->data_ptr());
+        c10_npu::NPUCachingAllocator::recordStream(plannerStatus->storage().data_ptr(), stream);
+    }
+    SharedBF16Launch local(shared, x, swigluLimit, false, false, block_dim, clearInKernel);
+    tiling.shared = local.args;
+    bool statusRecorded = false;
+    if (rankPlanner) {
+        if (!asyncPlanner && !planner_readback_) {
+            auto readback = std::make_unique<PlannerStatusReadback>(x.device());
+            if (readback->initialize(plannerStatus->numel())) planner_readback_ = std::move(readback);
+        }
+        rankPlanner->rank_plan(plannerInputs[0], topkIds, plannerInputs[1], plannerInputs[2], maxRecvTokens,
+                               rankProportional, plannerSignature, topkWeights, rankPrefix, true, false);
+        // Still launch MegaMoE if the event fails. Peers must enter the same
+        // forward, and Python can read the status on the caller stream.
+        if (!asyncPlanner && planner_readback_) statusRecorded = planner_readback_->record(stream.stream());
+    }
     if (timer.defined()) {
         mega_moe_bf16_forward_timer_kernel_do(block_dim, stream.stream(), ptr(context), ptr(x), ptr(topkIds),
                                               ptr(topkWeights), ptr(weight1), ptr(weight2), ptr(out),
                                               ptr(expertTokenNums), ptr(routingState),
                                               dispatchOutput.defined() ? ptr(dispatchOutput) : nullptr, ptr(workspace_),
-                                              reinterpret_cast<const uint8_t*>(&tiling), ffts_addr_, ptr(timer));
+                                              reinterpret_cast<const uint8_t*>(&tiling), ffts_addr_, ptr(timer), replica);
     } else {
         mega_moe_bf16_forward_kernel_do(block_dim, stream.stream(), ptr(context), ptr(x), ptr(topkIds),
                                         ptr(topkWeights), ptr(weight1), ptr(weight2), ptr(out), ptr(expertTokenNums),
                                         ptr(routingState), dispatchOutput.defined() ? ptr(dispatchOutput) : nullptr,
-                                        ptr(workspace_), reinterpret_cast<const uint8_t*>(&tiling), ffts_addr_);
+                                        ptr(workspace_), reinterpret_cast<const uint8_t*>(&tiling), ffts_addr_, replica);
     }
+    const bool statusEnqueued = statusRecorded && planner_readback_->enqueue(*plannerStatus);
     // The remaining outputs and scratch were allocated on the kernel stream.
     for (const auto* tensor : {&x, &topkIds, &topkWeights, &weight1, &weight2, &out}) {
         c10_npu::NPUCachingAllocator::recordStream(tensor->storage().data_ptr(), stream);
     }
-    if (stream.unwrap() != context_stream_) {
+    if (replicaDescriptor.has_value()) {
+        c10_npu::NPUCachingAllocator::recordStream(replicaDescriptor->storage().data_ptr(), stream);
+    }
+    if (stream.unwrap() != context_->origin_) {
         c10_npu::NPUCachingAllocator::recordStream(context.storage().data_ptr(), stream);
     }
     if (stream.unwrap() != workspace_stream_) {
@@ -422,7 +497,15 @@ ForwardResult BF16Plan::forward(torch::Tensor out, torch::Tensor x, torch::Tenso
         RememberAllocation(routingState);
         if (dispatchOutput.defined()) RememberAllocation(dispatchOutput);
     }
-    return {out, expertTokenNums, weight_before_gmm2_ ? routingState : torch::Tensor(), dispatchOutput, timer};
+    ForwardResult result{out, expertTokenNums, weight_before_gmm2_ ? routingState : torch::Tensor(),
+                         dispatchOutput, timer, c10::nullopt, false};
+    if (statusEnqueued) {
+        const auto [minimum, hasReplicas] = planner_readback_->finish();
+        result.planner_min_status = minimum;
+        result.planner_has_replicas = hasReplicas;
+    }
+    return result;
 }
 
 }  // namespace deepep::megamoe::bf16
+#endif

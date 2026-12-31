@@ -36,7 +36,12 @@ cmdclass = {
     "sdist": SourceDistribution,
 }
 licenses = ["LICENSE", "third-party/deepseek-deepep.LICENSE", "third-party/cann.LICENSE"]
-if dispatch_jit or megamoe_enabled:
+if megamoe_enabled:
+    licenses += [
+        "experiments/megamoe/csrc/kernels/mega_moe/moonep_rank.LICENSE",
+        "experiments/megamoe/csrc/kernels/mega_moe/LICENSE.DeepSeek",
+    ]
+if dispatch_jit:
     licenses += ["third-party/deepseek-deepjit.LICENSE", "third-party/fmt/LICENSE"]
 if ep_gmm_fused:
     packages += ["deep_ep_experimental", "deep_ep_experimental.ep_gmm_fused"]

@@ -99,17 +99,26 @@ def prepare(csrc, output, catlass, shmem):
         view_root = output / view / "kernels"
         if view_root.exists():
             shutil.rmtree(view_root)
-        for path in headers:
+        pending = list(headers)
+        seen = {path.resolve() for path in pending}
+        while pending:
+            path = pending.pop(0)
             relative = path.relative_to(kernels)
             target = view_root / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             text = path.read_text(encoding="utf-8")
-            target.write_text(normalize_file(text, path, csrc, backend, external_roots), encoding="utf-8", newline="\n")
+            normalized = normalize_file(text, path, csrc, backend, external_roots)
+            target.write_text(normalized, encoding="utf-8", newline="\n")
+            for match in re.finditer(r"^\s*#\s*include\s+<(?P<name>kernels/[^>\n]+)>", normalized, re.MULTILINE):
+                dep = (csrc / match.group("name")).resolve()
+                if dep.is_file() and dep.is_relative_to(kernels) and dep not in seen:
+                    seen.add(dep)
+                    pending.append(dep)
         protocol = csrc.parents[2] / "csrc/common/megamoe_combine_config.hpp"
         if protocol.is_file():
             shutil.copyfile(protocol, view_root / "megamoe_combine_config.hpp")
         verify(view_root)
-    print(f"Prepared URMA device header view for {len(headers)} headers under {output}")
+    print(f"Prepared URMA device header view for {len(seen)} headers under {output}")
 
 
 def verify(view_root):

@@ -22,6 +22,7 @@ def test_peer_row_mapping_round_trip(tmp_path, fast_path):
             "-O2",
             f"-DMEGAMOE_PREFILL_PEER_FAST_PATH={fast_path}",
             f"-iquote{root}",
+            f"-iquote{root / 'csrc'}",
             f"-iquote{root / 'experiments/megamoe/csrc/kernels/mega_moe'}",
             str(Path(__file__).with_name("megamoe_peer_rows_test.cpp")),
             "-o",
@@ -34,3 +35,4 @@ def test_peer_row_mapping_round_trip(tmp_path, fast_path):
     )
     result = subprocess.run([str(output)], check=True, capture_output=True, text=True, timeout=90)
     assert "PASS peer rows:" in result.stdout
+    assert "P64 EP2/4/8" in result.stdout

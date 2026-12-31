@@ -6,7 +6,7 @@
 #define ASCEND_DEEPEP_MEGA_MOE_ASCEND_TIMER_V2_DEVICE_H
 
 #include "ascend_timer_v2.hpp"
-#include "csrc/kernels/common/timer/ascend_timer_device.hpp"
+#include "kernels/common/timer/ascend_timer_device.hpp"
 
 struct MegaMoeTimerSchema {
     using FixedTiming = AscendTimer::FixedTiming;

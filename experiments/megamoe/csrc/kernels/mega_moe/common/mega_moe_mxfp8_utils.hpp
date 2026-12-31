@@ -15,13 +15,21 @@ using namespace AscendC;
 
 namespace Mxfp8 {
 
-template <typename InputType, typename Fp8Type>
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+constexpr bool kTrainingDispatch = true;
+#else
+constexpr bool kTrainingDispatch = false;
+#endif
+
+template <typename InputType, typename Fp8Type, bool TrainingDispatch = kTrainingDispatch>
 __aicore__ inline void ComputeFp8Token(__ubuf__ InputType* srcAddr, __ubuf__ uint16_t* maxExpAddr,
                                        __ubuf__ uint16_t* mxScaleAddr, __ubuf__ uint16_t* halfScaleAddr,
                                        __ubuf__ int8_t* outDataAddr, uint32_t processLen, uint32_t scaleNum)
 {
     Quant::ComputeMaxExp(srcAddr, maxExpAddr, processLen);
-    Quant::ComputeScale<Fp8Type>(maxExpAddr, mxScaleAddr, halfScaleAddr, scaleNum);
+    // Match CANN scaleAlg=1: only exact-zero groups use a zero multiplier.
+    constexpr bool zeroTiny = false;
+    Quant::ComputeScale<Fp8Type, zeroTiny>(maxExpAddr, mxScaleAddr, halfScaleAddr, scaleNum);
     Quant::ComputeFp8Data<InputType, Fp8Type, AscendC::RoundMode::CAST_TRUNC, AscendC::RoundMode::CAST_RINT>(
         srcAddr, halfScaleAddr, outDataAddr, processLen);
 }
@@ -43,8 +51,9 @@ __aicore__ inline void QuantMxFp8(LocalTensor<ExpandXType>& outLocal, LocalTenso
     uint32_t tokenStorageElementCount =
         Ops::Base::CeilAlign(static_cast<uint32_t>(processLen), static_cast<uint32_t>(ALIGN_256));
     __ubuf__ uint16_t* mxScaleLocalAddr = (__ubuf__ uint16_t*)castFp8LocalTensor[tokenStorageElementCount].GetPhyAddr();
-    ComputeFp8Token<ExpandXType, Fp8Type>(srcAddr, maxExpAddr, mxScaleLocalAddr, halfScaleLocalAddr, outLocalAddr,
-                                          static_cast<uint32_t>(processLen), mxScaleNum);
+    // Combine does not feed the training X replay.
+    ComputeFp8Token<ExpandXType, Fp8Type, false>(srcAddr, maxExpAddr, mxScaleLocalAddr, halfScaleLocalAddr,
+                                                 outLocalAddr, static_cast<uint32_t>(processLen), mxScaleNum);
 }
 
 // 将一条 MXFP8 token 记录反量化为 FP32，供 Unpermute 累加。

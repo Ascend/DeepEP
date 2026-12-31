@@ -30,7 +30,10 @@ constexpr uint64_t kInt32Bytes = 4;
 constexpr uint64_t kIntCacheline = 16;
 constexpr uint32_t kSwigluNHalf = 2U;
 constexpr uint64_t kMaxEpRanks = 1024;
-constexpr uint64_t kMaxLocalExperts = 32;
+// Execution slots include fixed-owner experts and temporary replicas. All
+// count/prefix/ready/saved-state layouts below are sized from expertPerRank;
+// the independent compact-count protocol retains its <=8-slot guard.
+constexpr uint64_t kMaxLocalExperts = 64;
 constexpr uint64_t kMaxTotalExperts = 2048;
 
 MEGA_MOE_BF16_HOST_DEVICE constexpr uint64_t TopkWeightBytes(uint32_t type)
@@ -113,8 +116,8 @@ struct PeerPayloadLayout {
     uint64_t routeIndexOffset, weightOffset, returnOffset, topkGradOffset, totalBytes;
 
     MEGA_MOE_BF16_HOST_DEVICE constexpr PeerPayloadLayout(uint64_t base, uint64_t m, uint64_t h, uint64_t topK,
-                                                          uint64_t weightBytes)
-        : routeIndexOffset(base + m * h * kBf16Bytes),
+                                                          uint64_t weightBytes, bool separateDy = false)
+        : routeIndexOffset(base + m * h * kBf16Bytes * (separateDy ? 2ULL : 1ULL)),
           weightOffset(routeIndexOffset + AlignUp(m * topK * kInt32Bytes, kAlignment512)),
           returnOffset(weightOffset + AlignUp(m * topK * weightBytes, kAlignment512)),
           topkGradOffset(returnOffset + m * topK * h * kBf16Bytes),
@@ -228,13 +231,14 @@ MEGA_MOE_BF16_HOST_DEVICE constexpr bool SaveGateUpClipMasks(float tilingLimit, 
 }
 
 // AIV0 epilogue only. Dispatch and GMM2 own UB in different phases.
-template <uint32_t RawRows, uint32_t ChunkRows = RawRows, uint32_t Columns = 256>
+template <uint32_t RawRows, uint32_t ChunkRows = RawRows, uint32_t Columns = 256,
+          uint32_t ScratchOffset = 2 * RawRows * Columns * kBf16Bytes>
 struct SavedGateUpQuantUbLayoutFor {
     static constexpr uint32_t kRows = ChunkRows;
     static constexpr uint32_t kColumns = Columns;
     static constexpr uint32_t kElements = kRows * kColumns;
     static constexpr uint32_t kGroups = kElements / 32;
-    static constexpr uint32_t gateData = 2 * RawRows * kColumns * kBf16Bytes;
+    static constexpr uint32_t gateData = ScratchOffset;
     static constexpr uint32_t upData = gateData + kElements;
     static constexpr uint32_t compactScale = upData + kElements;
     static constexpr uint32_t gateScale = compactScale + kGroups * 2;

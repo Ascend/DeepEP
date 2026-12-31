@@ -123,8 +123,7 @@ struct ForwardWorkspaceInfo {
             tilingData->m, tilingData->k, tilingData->topK, tilingData->epWorldSize, tilingData->expertPerRank,
             tilingData->maxOutputSize, tilingData->n, tilingData->savedGateUpMode == MegaMoeBF16Impl::kSaveMxFp8,
             tilingData->savedGateUpMode != MegaMoeBF16Impl::kSaveNone,
-            tilingData->actMode == MegaMoeImpl::MegaMoeActMode::SWIGLU &&
-                MegaMoeBF16Impl::SaveGateUpClipMasks(tilingData->activationBeta1, tilingData->savedGateUpMode),
+            MegaMoeBF16Impl::SaveGateUpClipMasks(tilingData->swigluLimit, tilingData->savedGateUpMode),
             embeddedDispatchOutput, MegaMoeBF16Impl::TopkWeightBytes(tilingData->topkWeightType));
         ptrA = embeddedDispatchOutput ? savedStateBase + savedLayout.ptrAOffset : nullptr;
         ptrcumsumMM = savedStateBase + savedLayout.cumsumOffset;
@@ -178,8 +177,7 @@ struct ForwardWorkspaceInfo {
             tilingData->k, tilingData->maxOutputSize, MegaMoeBF16Impl::TopkWeightBytes(tilingData->topkWeightType));
         ptrA = dispatchOutputBase;
         ptrDispatchedTopkWeights = dispatchOutputBase ? dispatchOutputBase + dispatchLayout.topkWeightsOffset : nullptr;
-        const MegaMoeBF16Impl::Wave::ForwardScratch scratch(tilingData->maxOutputSize, tilingData->mGroupsPerWave,
-                                                            tilingData->forwardSchedule);
+        const MegaMoeBF16Impl::Wave::ForwardScratch scratch(tilingData->maxOutputSize, tilingData->mGroupsPerWave);
         const MegaMoeBF16Impl::ForwardTransientWorkspaceLayout transientLayout(tilingData->n, tilingData->expertPerRank,
                                                                                scratch.hpRows);
         ptrA2 = transientWorkspaceBase + transientLayout.ptrA2Offset;
@@ -226,6 +224,10 @@ struct BackwardWorkspaceInfo {
     GM_ADDR ptrBwFlagAiv1Ready;
     GM_ADDR ptrBwFlagHDone;
     GM_ADDR ptrStagedReady;
+    GM_ADDR ptrRestoreReady;
+    GM_ADDR ptrSharedSync;
+    GM_ADDR ptrDynamicSchedule;
+    GM_ADDR ptrOwnerAssist;
     int64_t workspaceSize;
 
     __aicore__ inline BackwardWorkspaceInfo() = default;
@@ -250,6 +252,10 @@ struct BackwardWorkspaceInfo {
         ptrDX = layout.gmDataGrad ? ptrDO : nullptr;
         ptrBwFlagDOReleased = layout.gmDataGrad ? base + layout.doReleasedOffset : nullptr;
         ptrStagedReady = layout.stagedReadyOffset ? base + layout.stagedReadyOffset : nullptr;
+        ptrRestoreReady = layout.restoreReadyOffset ? base + layout.restoreReadyOffset : nullptr;
+        ptrSharedSync = base + layout.sharedSyncOffset;
+        ptrDynamicSchedule = base + layout.dynamicScheduleOffset;
+        ptrOwnerAssist = layout.ownerAssistOffset ? base + layout.ownerAssistOffset : nullptr;
         workspaceSize = layout.totalBytes;
     }
 };
@@ -281,7 +287,8 @@ struct Bf16PeermemInfo {
         tokenCountsOffset = countLayout.tokenCountsOffset;
         payloadOffset = countLayout.payloadOffset;
         const MegaMoeBF16Impl::PeerPayloadLayout layout(payloadOffset, tilingData->m, tilingData->k, tilingData->topK,
-                                                        MegaMoeBF16Impl::TopkWeightBytes(tilingData->topkWeightType));
+                                                        MegaMoeBF16Impl::TopkWeightBytes(tilingData->topkWeightType),
+                                                        tilingData->denseXRelayBase != 0);
         ptrTokenPerExpert = base + tokenCountsOffset;
         sourceTokens = base + payloadOffset;
         routeIndices = base + layout.routeIndexOffset;

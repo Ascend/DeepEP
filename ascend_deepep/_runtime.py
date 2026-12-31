@@ -84,6 +84,10 @@ class Runtime:
 
     _megamoe = False
     _megamoe_train = False
+    _submissions_frozen = False
+    _megamoe_udma_qps = 0
+    _use_caller_stream = False
+    _weight_arena = None
 
     def __init__(
         self,
@@ -120,7 +124,10 @@ class Runtime:
                 raise ValueError("MPI bootstrap requires an MPICH launcher with PMI_RANK/PMI_SIZE") from exc
             if (rank, world_size) != (mpi_rank, mpi_size):
                 raise ValueError("Explicit rank/world_size disagree with MPI_COMM_WORLD")
-        address = "" if bootstrap == "mpi" else endpoint()
+        megamoe = self._megamoe or self._megamoe_train
+        # Explicit endpoints keep the DEFAULT bootstrap, including its input validation.
+        megamoe_uid = megamoe and group is not None and "DEEPEP_SHMEM_ENDPOINT" not in os.environ
+        address = "" if bootstrap == "mpi" or megamoe_uid else endpoint()
         if type(combine_only) is not bool or (combine_only and not udma):
             raise ValueError("combine_only requires a UDMA runtime and a bool value")
         self.combine_only = combine_only
@@ -136,7 +143,6 @@ class Runtime:
         if dense_qps not in ("0", "1"):
             raise ValueError("DEEPEP_SHMEM_DENSE_QPS must be 0 or 1")
         self.bootstrap = bootstrap
-        megamoe = self._megamoe or self._megamoe_train
         store_group = megamoe and isinstance(group, StoreGroup)
         if self._megamoe and (group is None or udma):
             raise ValueError("MegaMoE requires a ProcessGroup or StoreGroup and the MTE runtime")
@@ -161,6 +167,10 @@ class Runtime:
                 factory = partial(factory, bf16=True)
             elif megamoe_backend != "mte":
                 factory = partial(factory, backend=megamoe_backend)
+            if self._megamoe_udma_qps:
+                factory = partial(factory, udma_qps=self._megamoe_udma_qps)
+            if self._weight_arena is not None:
+                factory = partial(factory, weight_arena=self._weight_arena)
         else:
             from .buffers._elastic_layout import WORLD_SIZES
 
@@ -229,10 +239,10 @@ class Runtime:
                             _physical_device_id(self.device, visible_devices),
                         ]
                     )
-                # Reserve eight flag bits: MegaMoE URMA and SHMEM metadata
-                # mode must not alias each other or the runtime instance ID.
+                    local_values.append(self._weight_arena.size if self._weight_arena is not None else 0)
+                # Keep engine, JIT metadata, training QPs and instance ID disjoint.
                 local_values.append(
-                    256 * instance_id
+                    ((1 << 24) if megamoe else 256) * instance_id
                     + int(udma)
                     + 2 * int(combine_only)
                     + 4 * int(dense_qps)
@@ -241,6 +251,7 @@ class Runtime:
                     + 32 * int(self._megamoe_train)
                     + 64 * int(self._megamoe and megamoe_backend == "urma")
                     + 128 * int(dynamic_meta)
+                    + (1 << 8) * int(self._megamoe_udma_qps)
                 )
                 if store_group:
                     values = group.all_gather(local_values, "runtime configuration")
@@ -270,6 +281,8 @@ class Runtime:
                         "debug_collectives or SHMEM metadata mode"
                     )
                 if megamoe:
+                    if any(value[-2] != values[0][-2] for value in values):
+                        raise ValueError("Ranks disagree on the symmetric weight arena size")
                     invalid_hosts = [i for i, value in enumerate(values) if value[4] == 0]
                     if invalid_hosts:
                         raise RuntimeError(
@@ -289,24 +302,32 @@ class Runtime:
                             )
                         devices[key] = peer_rank
             uid = []
-            if group is not None and not megamoe:
+            if group is not None and (not megamoe or megamoe_uid):
                 result = None
                 if rank == 0:
                     try:
                         result = (native.instance_unique_id(), None)
                     except Exception as exc:
                         result = (None, str(exc))
-                gathered = [None] * size
-                dist.all_gather_object(gathered, result, group=group)
+                if store_group:
+                    gathered = group.all_gather(result, "SHMEM unique ID")
+                else:
+                    gathered = [None] * size
+                    with torch.inference_mode(False), torch.no_grad():
+                        dist.all_gather_object(gathered, result, group=group)
                 uid, error = gathered[0]
-                if error:
+                if error is not None:
                     raise RuntimeError(f"SHMEM UID creation failed: {error}")
+                if megamoe_uid:
+                    if not uid:
+                        raise RuntimeError("SHMEM UID creation returned an empty ID")
+                    factory = partial(factory, uid=uid)
             self.rank, self.world_size = rank, size
             self.capacity = capacity
             self.notify_lock = threading.RLock()
             self.notify_failed = False
             self.notify_inflight = None
-            self.stream = npu.current_stream(self.device) if self._megamoe_train else npu.Stream(device=self.device)
+            self.stream = npu.current_stream(self.device) if self._use_caller_stream else npu.Stream(device=self.device)
             hosts = placement_hosts(group) if udma and group is not None else ()
             self.cross_host = bool(hosts)
             placement = (hosts,) if hosts else ()
@@ -351,8 +372,26 @@ class Runtime:
     def ensure_alive(self):
         if self.closed:
             raise RuntimeError("Buffer runtime has been destroyed")
+        if self._submissions_frozen:
+            raise RuntimeError("FORCE STOP: MegaMoE submissions are frozen")
         if npu_api().current_device() != self.device:
             raise RuntimeError("Use Buffer on its creating NPU device")
+
+    def abort_local(self):
+        """Retire a stopped training session without waiting on the old device streams."""
+        if not self._megamoe_train:
+            raise RuntimeError("Local abort requires a MegaMoE training runtime")
+        self._submissions_frozen = True
+        with self.notify_lock, _LOCK:
+            if self.closed:
+                return
+            # On failure retain ownership and reject both submissions and collective close.
+            self.native.abort_local()
+            self.closed = True
+            _OWNERS.discard(self)
+            self.notify_inflight = self.stream = self._weight_arena = None
+            self.ht_dispatch_program = None
+            self.low_latency_comm_args = None
 
     def close(self):
         global _OWNERS

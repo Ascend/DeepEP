@@ -5,30 +5,64 @@ Modified by Joyce_An 2026
 
 # MegaMoE
 
-MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。三条路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。 构建和多机批量测试脚本位于 [scripts/](scripts/)。
+MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。各路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。构建和多机批量测试脚本位于 [scripts/](scripts/)。
 
 | 路径 | `mma_type` | 公开接口 | 共享专家 |
 | --- | --- | --- | --- |
 | W4A8 推理 | `"fp8xfp4"` | `fp8_fp4_mega_moe` | 每卡 0～8 个 |
-| W8A8 推理 | `"fp8xfp8"` | `fp8_fp4_mega_moe` | 不支持 |
-| BF16 推理与训练 | `"bf16xbf16"` | `bf16_mega_moe` | 不支持 |
+| W8A8 推理与训练（Native / FlexBal） | `"fp8xfp8"`（`need_grad` / `flexbal` / `route_weight_before_gmm2`） | `fp8_fp4_mega_moe`、`fp8_fp8_mega_moe`、`mega_moe` | 每卡 0～8 个（BF16 或 MXFP8）；训练支持融合共享专家 |
+| BF16 推理与训练（Native / FlexBal） | `"bf16xbf16"`（`need_grad` / `flexbal` / `route_weight_before_gmm2`） | `bf16_mega_moe`、`mega_moe` | 每卡 0～8 个 BF16 共享专家；训练支持融合共享专家 |
+
+BF16 与 W8A8 两条路径均已统一到 `SymmBuffer` + 单一 `_C` 扩展 + 单一 `libmegamoe_kernel.so`：
+- **训推一体**：推理（`need_grad=False`）默认使用后乘（`route_weight_before_gmm2=False`，通信与计算更轻）；显式传入 `route_weight_before_gmm2=True` 时切换为前乘，与对应路径的 Native 训练前向保持逐 bit 一致（W4A8 保持原有后乘推理不变）。
+- **负载均衡与非负载均衡统一**：BF16 与 W8A8 训练均通过 `SymmBuffer(..., need_grad=True, flexbal=False|True)` 切换 Native 与 FlexBal 路径，并共用 `bf16_mega_moe` / `fp8_fp4_mega_moe` / `mega_moe`。
+
+## 训练构建模式与快速迭代
+
+`DEEPEP_MEGAMOE_BUILD_MODE` 仅保留三种构建模式，所有模式均产出**单一 `_C` 扩展与单一 `libmegamoe_kernel.so`**：
+
+| 构建模式 | 包含路径 | 说明 |
+| --- | --- | --- |
+| `full`（默认） | BF16 推理/训练（含 FlexBal）+ W8A8 推理/训练（含 FlexBal）+ W4A8 推理 | 全功能发布包 |
+| `w8a8_train` | W8A8 训练（Native + FlexBal，含共享专家融合与在线均衡） | W8A8 快速迭代训练包；调用推理或 BF16 时明确报错 |
+| `bf16_train` | BF16 训练（Native + FlexBal，含共享专家融合与在线均衡） | BF16 快速迭代训练包；调用量化推理或 W8A8 时明确报错 |
+
+切换模式时请分开保存 wheel，避免同名文件覆盖。安装后可在 `deep_ep/_build_info.json` 查看 `megamoe.build_mode`。
+
+在已准备好原有 CANN、Torch、SHMEM 和 CATLASS 的仓库根目录执行以下命令。
+重复执行最后一条命令即可增量构建，保留 build 目录，优先使用本地磁盘。
+
+```bash
+export DEEPEP_NPU_ARCH=Ascend950 DEEPEP_BUILD_MEGAMOE=ON
+export DEEPEP_MEGAMOE_UDMA=ON
+export DEEPEP_MEGAMOE_BUILD_MODE=bf16_train DEEPEP_MEGAMOE_TIMER=OFF
+export DEEPEP_MEGAMOE_OBJECT_CACHE="$HOME/.cache/deepep-bf16"
+mkdir -p -m 700 "$DEEPEP_MEGAMOE_OBJECT_CACHE"
+export CMAKE_BUILD_PARALLEL_LEVEL=8
+python -m pip wheel -v --no-deps --no-build-isolation . -w "dist/$DEEPEP_MEGAMOE_BUILD_MODE"
+```
+
+前向、反向和 moonep_rank 各有独立设备对象。Bisheng 分别提取 Vector、Cube 和 Host
+的依赖，公共头变更会重新检查相关对象。可选缓存需使用私有绝对路径，命中时显示
+`[MegaMoE] hit`。编译器、参数、源码或依赖内容变化会更换缓存键。跨容器复用时保持源码和 SDK
+挂载路径一致。直接替换同路径工具链或系统头时应使用全新构建目录和缓存。
 
 ## 1. 输入、输出与公开接口
 
-下文用 `B` 表示每卡输入 token 数，`H` 表示隐藏维度，`I` 表示 SwiGLU 输出宽度（BF16 测试中的 `--ffn`），`K` 表示 TopK。`E` 为全局路由专家数，`L = E / EP` 为每卡路由专家数，`S` 为每卡共享专家数。两个接口均原地写入调用方分配的 BF16 输出 `y[B,H]`，返回 `None`。
+下文用 `B` 表示每卡输入 token 数，`H` 表示隐藏维度，`I` 表示 SwiGLU 输出宽度（BF16 测试中的 `--ffn`），`K` 表示 TopK。`E` 为全局路由专家数，`L = E / EP` 为每卡路由专家数，`S` 为每卡共享专家数。两个原位接口默认写入调用方分配的 BF16 输出 `y[B,H]`，返回 `None`。分离输出见下文。
 
 ### 量化推理接口（W4A8、W8A8）
 
 ```python
-# 公开调用签名；原位写入 y，返回 None。
+# 常用参数，默认原位写入 y。
 def fp8_fp4_mega_moe(
     y, l1_weights, l2_weights, sym_buffer,
     shared_l1_weights=None, shared_l2_weights=None,
     cumulative_local_expert_recv_stats=None,
     recipe=(1, 1, 32), activation="swiglu",
     activation_clamp=None, fast_math=True,
-    *, x=None, timer=None,
-) -> None: ...
+    *, x=None, timer=None, shared_x=None, shared_out=None,
+): ...
 ```
 
 | 参数/输入 | 类型、形状与用途 |
@@ -39,7 +73,7 @@ def fp8_fp4_mega_moe(
 | `sym_buffer.topk_idx` | int32 `[B,K]`，全局专家 ID，同 token 不重复且不能为 -1 |
 | `sym_buffer.topk_weights` | FP32 `[B,K]` 路由权重；BF16/FP8 输入均从 buffer 读取路由 |
 | `l1_weights / l2_weights` | 两对 `(weight, scale)`，W4A8 使用 FP4 E2M1，W8A8 使用 FP8 E4M3，两者的 scale 均为 E8M0 |
-| `shared_l1_weights / shared_l2_weights` | 仅 W4A8 支持。两对共享权重须同时传入，可同为打包 FP4 或原生 FP8 E4M3，scale 均为 E8M0。数量与 buffer 的 S 一致，默认不使用 |
+| `shared_l1_weights / shared_l2_weights` | 两份共享权重须同时提供，数量与 S 一致。W4A8 使用 FP4 权重对，W8A8 见下文 |
 | `cumulative_local_expert_recv_stats` | 可选 int32 `[L]`，在原值上累加专家接收 token 数 |
 | `timer` | 可选，仅 W4A8 支持。单独诊断时传入新分配的 `buffer.allocate_timer()` |
 
@@ -53,7 +87,7 @@ def fp8_fp4_mega_moe(
 | GMM1 | `[L,2I,H/2]` | `[L,2I,H]` | `[L,2I,H/64,2]` |
 | GMM2 | `[L,H,I/2]` | `[L,H,I]` | `[L,H,I/64,2]` |
 
-原始 GMM1 权重沿输出维先放 Gate，再放 Up。W4A8 优化入口使用按计算块打包的路由权重和 E8M0 scale，将 Gate 与 Up 按 128 列配对，所有支持的 BS 都沿用这套执行布局。与 GitCode 一致，`keep_planar` 默认为 `True`，准备融合 GMM1 布局时也保留一份 planar 布局。传入 `keep_planar=False` 可只保留执行所需的布局。W8A8 的 FP8 权重保持原布局。
+原始 GMM1 权重沿输出维先放 Gate，再放 Up。W4A8 转换为 Ascend NZ 格式，路由 GMM1 同时保留两套权重和 scale：实际 B≤256 使用 `[gate128, up128]` 融合布局，B>256 使用 `[gate | up]` 配对布局。GMM2 只保留一份。W8A8 的 FP8 权重保持原布局。
 
 默认准备的路由权重可与 FP4 共享专家一起使用。首次调用会为实际 BS 准备并缓存兼容布局。图捕获前，先用同一组权重和批量范围（BS≤256 或 BS>256）执行一次普通前向。若需在模型加载阶段完成转换，可显式使用 `layout="legacy", legacy_batch_size=BS`。显式 `layout="tiled"` 要求使用优化入口。
 
@@ -217,7 +251,24 @@ python experiments/megamoe/scripts/run_flash_ep64.py --hosts-file "$HOSTS_FILE" 
 
 完整结果写入 `benchmark-runs/flash_ep64_<编号>.json`，其中 `case_count=24`（仅筛选一个精度时为 12）。混合精度层间切换由 `tests/w4a4/mixed_ll_ep64.py` 单独验证。
 
-#### 共享专家策略
+#### BF16 与 W8A8 融合共享推理
+
+使用 `full` 构建，设置 `need_grad=False` 与 `num_shared_experts=S`。S 为 0 时省略共享权重。S 为 1～8 时，每个共享专家使用相同的 Hs 和 Fs，两者可以独立于路由 H 和 I。权重形状为 `[S,2*Fs,Hs]` 与 `[S,Hs,Fs]`，也支持两者最后两维同时转置。W1 在每个专家内部按 Gate、Up 排列。多专家在提交前折叠为一个宽度为 `S*Fs` 的 FFN，所有 Gate 在前，所有 Up 在后。W2 沿输入维拼接。共享与路由计算在同一设备核中执行。
+
+- **同 H** 默认把共享结果加到路由结果。显式传入 `shared_x` 或 `shared_out` 会改为分离输出。**异 H** 必须传入 `shared_x[B,Hs]`。分离模式下两个入口都返回 `(y, shared_output)`，省略 `shared_out` 时自动分配 BF16 输出。输出不得与输入或彼此重叠。
+- BF16 使用 BF16 权重和输入，Hs 和 `S*Fs` 按 64 对齐。负载均衡训练 buffer 可以在 `torch.no_grad()` 下执行，保留其训练侧路由权重语义。
+- W8A8 要求 Hs、Fs 各按 64 对齐。`shared_precision="bf16"` 使用 BF16 权重和 BF16 共享输入。`"mxfp8"` 支持 BF16 权重自动量化，也可传入两个预量化的 `(E4M3, E8M0)` 权重对。尺度按逻辑 `[S,N,K/64,2]` 或 `[S,N,K/32]` 排列，数据转置时尺度仍按逻辑顺序提供。折叠仅重排量化字节和尺度，不重新量化权重。
+- W8A8 路由输入可显式传 BF16 或 `(E4M3[B,H], E8M0[B,H/32])`。MXFP8 共享输入也接受对应 Hs 的二元组。需要 BF16 共享计算且路由输入已量化时，请另外传 BF16 `shared_x`。使用位置参数入口且启用共享专家时，须显式提供 `x` 或 `shared_x`。传入 BF16 共享权重选择 MXFP8 时，量化准备带来额外开销。
+
+```python
+# buffer 已配置 S=2，sw1 和 sw2 是两个共享专家的 BF16 权重。
+y, shared_output = mega_moe(
+    x, ids, p, w1, w2, buffer, shared_l1_weights=sw1, shared_l2_weights=sw2,
+    shared_x=x_shared,
+)
+```
+
+#### W4A8 共享专家策略
 
 W4A8 路由专家沿用 Prefill 的 Wave 调度。当 S>0 时，共享专家按本次实际 B 选择小 BS 或 Prefill 策略，容量 `num_max_tokens_per_rank` 不参与判断。
 
@@ -247,16 +298,21 @@ B>256 保留 Prefill 输入协议，所有路径保留输出跨卡同步。
 
 ### BF16 接口
 
-推理和训练调用同一个 `bf16_mega_moe`。`SymmBuffer.need_grad` 决定路由权重的乘法位置和反向语义。BF16 只计算路由专家，`num_shared_experts` 取 0，两个共享权重参数均留空。
+推理和训练调用同一个 `bf16_mega_moe`。`SymmBuffer.need_grad` 决定路由权重的乘法位置和反向语义。仅含路由专家的推理和训练使用 `num_shared_experts=0`，两个共享权重参数留空。
+
+单共享专家融合训练配置 `num_shared_experts=1`、`need_grad=True`、`shared_gmm1_save_type="bf16"`。共享权重分别为连续 BF16 张量 `[1,2F_shared,H]` 和 `[1,H,F_shared]`，共享宽度为 64 的倍数。使用 `redispatch_x=True` 时，反向从保留的源 X 和路由状态在核内重派发。单共享专家下 `save_dispatched_x=False` 也会启用这条路径。选择保存已派发的 X 时使用 `save_dispatched_x=True, redispatch_x=False`。不融合时，原有的 `dispatch_rebuilder` 用法仍然有效。
+
+显式输入接口 `y, counts = mega_moe(x, ids, p, w1, w2, buffer, shared_l1_weights=sw1, shared_l2_weights=sw2)` 保持缓冲区输入不变。两种接口均可传入 `weight_grad_out=(dw1, dw2)`，融合训练还支持 `(dw1, dw2, dsw1, dsw2)`。这些张量须与对应权重的形状、设备和 BF16 类型一致，连续、无重叠且不要求梯度。反向覆盖指定输出，相应权重不再通过 autograd 累加梯度。
 
 ```python
-# 公开调用签名；原位写入 y，返回 None。
+# 常用参数，默认原位写入 y。
 def bf16_mega_moe(
     y, l1_weights, l2_weights, sym_buffer,
     shared_l1_weights=None, shared_l2_weights=None,
     cumulative_local_expert_recv_stats=None,
     activation="swiglu", activation_clamp=None, fast_math=True,
-) -> None: ...
+    *, weight_grad_out=None, shared_x=None, shared_out=None,
+): ...
 ```
 
 | 参数 | 类型、形状与用途 |
@@ -268,10 +324,11 @@ def bf16_mega_moe(
 | `cumulative_local_expert_recv_stats` | 可选的 int32 `[L]`，在原值上累加各本地专家接收的行数 |
 | `activation_clamp` | `None` 或 0 表示不截断；正值对 Gate 作上界截断、对 Up 作双侧截断。激活使用 `"swiglu"`，`fast_math=True` |
 
-| `need_grad` | 前向乘权位置 | 反向 |
+| `need_grad` / `route_weight_before_gmm2` | 前向乘权位置 | 反向 |
 | --- | --- | --- |
-| `False`（默认，推理） | SwiGLU 输出以 BF16 进入 GMM2，源 rank 按 TopK slot 在 FP32 中乘 `p` 并累加 | 仅前向；开启 autograd 且任一输入要求梯度时会报错 |
-| `True`（训练） | `Hp = BF16(SiLU_FP32(Gate) × Up × FP32(p))`，随后进入 GMM2 | 通过 `y.backward(grad_y)` 计算所需的 `dX`、`dP`、`dW1`、`dW2` |
+| `need_grad=False`, `route_weight_before_gmm2=False`（推理默认，后乘） | SwiGLU 输出进入 GMM2，源 rank 在 Combine 中乘 `p` 并累加（通信与计算更轻） | 仅前向；开启 autograd 且任一输入要求梯度时会报错 |
+| `need_grad=False`, `route_weight_before_gmm2=True`（推理前乘，训推一体） | `Hp = SiLU_FP32(Gate) × Up × FP32(p)` 后进入 GMM2，与对应 Native 训练前向逐 bit 一致 | 仅前向（BF16 与 W8A8 均支持；W4A8 不支持） |
+| `need_grad=True`（训练，固定前乘） | 同前乘；`flexbal=False` 走 Native，`flexbal=True` 走 FlexBal 负载均衡 | 通过 `y.backward(grad_y)` 计算 `dX`、`dP`、`dW1`、`dW2`（及融合共享梯度） |
 
 各 rank 先设置当前 NPU、使用相同的 SHMEM endpoint，再传入已初始化的 PyTorch EP 通信组，或使用 `StoreGroup.from_env(bf16=True)`。下面以 EP8、每卡 4 个专家为例。传入原始 `x`、`topk_weights`、`w1`、`w2` 张量，每个张量可独立设置 `requires_grad`。示例在前向前对需要梯度的张量设置 `requires_grad=True`。
 
@@ -299,7 +356,9 @@ buffer.destroy()                  # 所有反向完成后，所有 rank 同序�
 
 推理时构造 `need_grad=False` 的 buffer，填入相同的输入和权重，调用 `bf16_mega_moe(y, w1, w2, buffer)` 即可。连续推理若复用预分配的 `y`，应在调用流上先排入对上一份结果的读取，再发起下一次前向。其他流也在读取该结果时，调用流须先等待这些读取完成。训练 buffer 在 `torch.no_grad()` 下仍按训练顺序乘权，同时跳过构图和跨调用保存。
 
-BF16 支持 EP=2～1024，E 须能被 EP 整除，每卡 1～32 个路由专家，E≤2048。B=1～16384，1≤K≤min(32,E)，H 和 I 均为 256 的倍数，具体形状还须满足 Dispatch 和激活的 UB 容量。`max_recv_tokens` 按单个 rank 接收的路由行数配置。训练必须显式传入；推理和 W4A8 使用相同的默认上限 `num_max_tokens_per_rank × EP × min(K,L)`。每个 token 的 TopK 专家互不重复，最多有 `min(K,L)` 条路由落到同一 rank，因此该值覆盖路由集中到热卡的情况。已知峰值时可指定较紧的容量。
+BF16 支持 EP=2～1024，E 须能被 EP 整除，本分支将每卡物理专家槽位上限扩至 64，E≤2048。负载均衡接口进一步限定为每卡最多 32 个 Home 和 32 个副本，在线均衡器默认支持 EP2～128（每卡副本槽数等于 Home 数）。B=1～65536，1≤K≤min(32,E)，H 和 I 均为 256 的倍数，具体形状还须满足 Dispatch 和激活的 UB 容量。`max_recv_tokens` 按单个 rank 接收的路由行数配置。训练必须显式传入；推理和 W4A8 使用相同的默认上限 `num_max_tokens_per_rank × EP × min(K,L)`。每个 token 的 TopK 专家互不重复，最多有 `min(K,L)` 条路由落到同一 rank，因此该值覆盖路由集中到热卡的情况。已知峰值时可指定较紧的容量。
+
+`num_max_tokens_per_rank` 是每个 EP rank 单次输入 `x[B,H]` 的最大行数，不乘 EP 或 TopK。扩容到 65536 需要同时更新 Python 和 Host 扩展并重新编译安装。较大的 B 仍受显存容量限制。对于各 rank 都为 B=49152、K=10 的 EP8 `moonep_rank_proportional` 训练，`max_recv_tokens=565248` 覆盖现有 115% Home 直通门槛及目标均衡负载，保持与更大接收容量相同的配额和副本选择；其他策略不能直接套用这一容量。
 
 #### 训练保存状态
 
@@ -318,7 +377,7 @@ BF16 前反向在框架当前 NPU 流上执行。同一 `SymmBuffer` 切换调�
 
 #### BF16 前向缓冲
 
-前向按 Wave 从多个源 rank 取行，供 GMM1 和 SwiGLU 连续计算。推理固定使用模式 0，训练默认也使用模式 0；训练构建时设置 `DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE=1` 可切到模式 1。接收容量超过 8 个 Wave 时，临时 X 和 GMM2 输出共用 8 个循环槽，可借用的 Y 空间计入槽容量。每个槽容纳一个 Wave 的全部专家切片。
+前向按 Wave 从多个源 rank 取行，供 GMM1 和 SwiGLU 连续计算。推理与训练统一使用交错流水模式（与 W8A8 交错 Wave 调度对齐，不再区分 0/1 编译开关）。接收容量超过 8 个 Wave 时，临时 X 和 GMM2 输出共用 8 个循环槽，可借用的 Y 空间计入槽容量。每个槽容纳一个 Wave 的全部专家切片。
 
 量化与 BF16 共用专家内的路由索引、peer 映射和行区间计算。量化路径搬运 token 和 scale，BF16 训练搬运 X 和配对的路由权重 p；源 rank 按原 TopK slot 顺序用 FP32 累加各路结果。两者的 SwiGLU 共用数学公式，量化路径使用默认除法，BF16 使用高精度除法。
 
@@ -346,7 +405,7 @@ AIV 写完本块 dO 后发布 ready。AIC 等本块就绪再算 dHp；SwiGLUGrad
 W4A8、W8A8 和 BF16 使用同一个 wheel，包含一个 MegaMoE Host 扩展和设备库 `libmegamoe_kernel.so`，沿用根仓选定的 SHMEM 运行库。先准备 Linux、Ascend950、CANN 9.2.0、Python ≥3.11 及匹配的 Torch/torch_npu 环境，再在该环境中运行：
 
 ```bash
-git clone https://github.com/Ascend/DeepEP.git
+git clone https://github.com/lueelu/DeepEP.git
 cd DeepEP
 source /path/to/cann/set_env.sh
 bash experiments/megamoe/scripts/build.sh
@@ -378,8 +437,8 @@ python -m pip install --force-reinstall --no-deps dist/*.whl
 
 ```json
 {
-  "hosts": ["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"],
-  "master": "192.0.2.1"
+  "hosts": ["<node-1>", "<node-2>", "<node-3>", "<node-4>"],
+  "master": "<node-1>"
 }
 ```
 
