@@ -97,6 +97,7 @@ public:
     using ArchTag = typename BlockMmad::ArchTag;
     using L1TileShape = typename BlockMmad::L1TileShape;
     using ElementA = typename BlockMmad::ElementA;
+    using WireA = std::conditional_t<std::is_same_v<ElementA, float8_e4m3_t>, uint8_t, ElementA>;
     using LayoutA = typename BlockMmad::LayoutA;
     using ElementB = typename BlockMmad::ElementB;
     using LayoutB = typename BlockMmad::LayoutB;
@@ -204,6 +205,16 @@ public:
         uint32_t selfCopyCores{0};
     };
 
+    CATLASS_HOST_DEVICE static layout::DistRowMajor StagingLayout(MatrixCoord shape, uint32_t ranks)
+    {
+        // MX rows already have a 256-byte aligned pitch. Adding another gap
+        // here would turn a single contiguous peer PUT into one PUT per row.
+        if constexpr (std::is_same_v<ElementA, float8_e4m3_t>) {
+            return layout::DistRowMajor{shape, ranks};
+        }
+        return layout::DistRowMajor::MakeAlignedLayout<ElementA>(shape, ranks);
+    }
+
     static Params ToUnderlyingArguments(Arguments const& args, uint8_t* workspace = nullptr)
     {
         LayoutTagA tagA{args.gemmShape.m(), args.gemmShape.k()};
@@ -278,7 +289,7 @@ public:
 
         auto rankSize = params.problemShape.rankSize();
         // Match the AIV staging stride while retaining the logical K for tail tiles.
-        auto layoutComm = layout::DistRowMajor::MakeAlignedLayout<ElementA>(commShape, rankSize);
+        auto layoutComm = StagingLayout(commShape, rankSize);
         auto layoutTagSymmetric =
             layoutComm.GetTileLayout(MatrixCoord{WORKSPACE_STAGES * rankSize * commShapeM, params.problemShape.k()});
         auto layoutSymmetricRowLogicShape = Catlass::MakeCoord<int>(WORKSPACE_STAGES, rankSize, commShapeM);
@@ -363,13 +374,13 @@ public:
         BlockCommScheduler scheduler{params.problemShape, commShapeM, blockShape};
 
         auto const& layoutA = params.layoutTagA;
-        AscendC::GlobalTensor<ElementA> gmA;
-        gmA.SetGlobalBuffer(params.ptrA);
+        AscendC::GlobalTensor<WireA> gmA;
+        gmA.SetGlobalBuffer(reinterpret_cast<__gm__ WireA*>(params.ptrA));
 
         auto rankSize = params.problemShape.rankSize();
-        auto layoutTagSymmetric = layout::DistRowMajor::MakeAlignedLayout<ElementA>(commShape, rankSize);
-        AscendC::GlobalTensor<ElementA> gmSymmetricList[WORKSPACE_STAGES];
-        auto ptrSymmetric = reinterpret_cast<__gm__ ElementA*>(params.ptrSymmetric);
+        auto layoutTagSymmetric = StagingLayout(commShape, rankSize);
+        AscendC::GlobalTensor<WireA> gmSymmetricList[WORKSPACE_STAGES];
+        auto ptrSymmetric = reinterpret_cast<__gm__ WireA*>(params.ptrSymmetric);
         for (int stageIdx = 0; stageIdx < WORKSPACE_STAGES; ++stageIdx) {
             gmSymmetricList[stageIdx].SetGlobalBuffer(ptrSymmetric + stageIdx * layout::Capacity(layoutTagSymmetric));
         }
@@ -637,13 +648,13 @@ public:
 private:
     template <class ExportCopy>
     CATLASS_DEVICE void ExportCurrentStage(Params const& params, uint32_t commIdx, uint32_t commShapeM,
-                                           AscendC::GlobalTensor<ElementA> const& gmSymmetric,
+                                           AscendC::GlobalTensor<WireA> const& gmSymmetric,
                                            layout::DistRowMajor const& layoutTagSymmetric, ExportCopy& blockExport)
     {
         static_assert(EXPORT_ALLTOALLV, "AllToAllV export is only available in the export kernel variant");
 
-        AscendC::GlobalTensor<ElementA> gmOutput;
-        gmOutput.SetGlobalBuffer(params.ptrAllToAllVOutput);
+        AscendC::GlobalTensor<WireA> gmOutput;
+        gmOutput.SetGlobalBuffer(reinterpret_cast<__gm__ WireA*>(params.ptrAllToAllVOutput));
         Catlass::layout::RowMajor layoutOutput{tla::get<0>(params.layoutC.shape()), params.problemShape.k()};
 
         auto blockShape = params.blockCommParams.BlockShape();

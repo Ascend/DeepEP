@@ -8,12 +8,11 @@
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "torch_npu/csrc/framework/OpCommand.h"
 
-#include "grouped_mat_mul_all_to_allv_udma_device.hpp"
+#include "../../launch.hpp"
 #include "../../all_to_allv_grouped_mat_mul_udma/ascend950/udma_runtime.hpp"
 #include "../../tiling_validation.hpp"
 #include "../../tensor_validation.hpp"
 
-#include "catccos/dgemm/device/kernel_adapter.hpp"
 #include "platform/platform_ascendc.h"
 
 #include <algorithm>
@@ -23,32 +22,7 @@
 namespace deepep::ep_gmm_fused {
 namespace {
 
-enum class KernelVariant {
-    kM0_128,
-    kM0_256,
-    kM0_256N0_256,
-};
-
-template <class T>
-struct TypeTag {
-    using type = T;
-};
-
-struct TilingProfile {
-    KernelVariant kernelVariant;
-    uint32_t m0;
-    uint32_t n0;
-    uint32_t k0;
-    uint32_t commInterval;
-    uint32_t commTileM;
-    uint32_t commBlockM;
-    uint32_t commNpuSplit;
-    uint32_t commDataSplit;
-    uint32_t stageRows;
-    uint32_t workspaceStages;
-    uint32_t localCopyTileRows;
-    uint32_t selfCopyCores;
-};
+using TilingProfile = CombineTiling;
 
 constexpr TilingProfile kDefaultTiling{KernelVariant::kM0_128, 128, 256, 256, 10, 64, 64, 1, 16, 0, 2, 32, 1};
 // 2026-09-09 Ascend950DT_9582 search winners, with commTileM = 2 * local copy rows.
@@ -132,25 +106,16 @@ void CheckNpuTensor(const at::Tensor& tensor, const char* name, at::ScalarType d
     TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
 }
 
-template <class Kernel, class Params>
-void LaunchGroupedMatMulAllToAllVUdma(const Params& params, uint32_t blockDim, aclrtStream stream, uint64_t fftsAddress)
-{
-    if (fftsAddress == 0) {
-        Catccos::DGemm::Device::KernelAdapter<Kernel><<<blockDim, nullptr, stream>>>(params, nullptr);
-    } else {
-        Catccos::DGemm::Device::KernelAdapter<Kernel><<<blockDim, nullptr, stream>>>(params, fftsAddress, nullptr);
-    }
-}
-
 at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor& weight,
                                           const at::Tensor& localTokensPerExpert,
                                           const at::Tensor& globalTokensPerLocalExpert, int64_t epSize,
                                           int64_t expertNum, const c10::optional<at::Tensor>& outputOptional,
-                                          at::IntArrayRef tilingValues)
+                                          at::IntArrayRef tilingValues, bool mx = false)
 {
     const c10::OptionalDeviceGuard guard(x.device());
-    CheckNpuTensor(x, "x", at::kBFloat16);
-    CheckNpuTensor(weight, "weight", at::kBFloat16);
+    const auto inputType = mx ? at::kByte : at::kBFloat16;
+    CheckNpuTensor(x, "x", inputType);
+    CheckNpuTensor(weight, "weight", inputType);
     CheckNpuTensor(localTokensPerExpert, "local_tokens_per_expert", at::kLong);
     CheckNpuTensor(globalTokensPerLocalExpert, "global_tokens_per_local_expert", at::kLong);
     TORCH_CHECK(weight.device() == x.device(), "weight and x must be on the same NPU");
@@ -171,13 +136,13 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
 
     const int64_t inputRows64 = x.size(0);
     const int64_t k64 = x.size(1);
-    const int64_t n64 = weight.size(2);
-    TORCH_CHECK(inputRows64 > 0 && k64 > 0 && n64 > 0, "input rows, k and n must be positive");
+    const int64_t n64 = weight.size(mx ? 1 : 2);
+    TORCH_CHECK((mx || inputRows64 > 0) && k64 > 0 && n64 > 0, "input rows, k and n must be positive");
     TORCH_CHECK(inputRows64 <= std::numeric_limits<uint32_t>::max() && k64 <= std::numeric_limits<uint32_t>::max() &&
                     n64 <= std::numeric_limits<uint32_t>::max(),
                 "shape exceeds the kernel's uint32 range");
-    TORCH_CHECK(weight.size(0) == localExpertNum && weight.size(1) == k64,
-                "weight must have shape [expert_num / ep_size, k, n]");
+    TORCH_CHECK(weight.size(0) == localExpertNum && weight.size(mx ? 2 : 1) == k64,
+                "weight expert count or contraction dimension mismatch");
     TORCH_CHECK(localTokensPerExpert.numel() == expertNum, "local_tokens_per_expert must contain expert_num elements");
     TORCH_CHECK(globalTokensPerLocalExpert.numel() == worldSize * localExpertNum,
                 "global_tokens_per_local_expert must contain world_size * local_expert_num elements");
@@ -189,8 +154,12 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
     const uint32_t m = static_cast<uint32_t>(inputRows64);
     const uint32_t k = static_cast<uint32_t>(k64);
     const uint32_t n = static_cast<uint32_t>(n64);
-    const TilingProfile tiling = ResolveTiling(
-        SelectTiling(k, n, static_cast<uint32_t>(worldSize), static_cast<uint32_t>(expertNum)), tilingValues);
+    // A fixed stage count avoids deriving the collective geometry from local rows.
+    constexpr TilingProfile mxTiling{KernelVariant::kM0_128, 128, 256, 256, 4, 64, 64, 1, 16, 512, 2, 32, 1};
+    const TilingProfile tiling =
+        mx ? mxTiling
+           : ResolveTiling(SelectTiling(k, n, static_cast<uint32_t>(worldSize), static_cast<uint32_t>(expertNum)),
+                           tilingValues);
     uint64_t ubBytes = 0;
     platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubBytes);
     const uint32_t localCopyColumns = TargetOrderLocalCopyColumns(n);
@@ -231,9 +200,9 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
     const uint64_t requiredWorkspaceBytes = static_cast<uint64_t>(tiling.workspaceStages) * stageRows *
                                             static_cast<uint64_t>(worldSize) * static_cast<uint64_t>(n64) *
                                             sizeof(uint16_t);
-    TORCH_CHECK(requiredWorkspaceBytes <= GroupedMatMulAllToAllVUdmaDefaultConfig::kSymmetricDataBytes,
-                "kernel tiling requires ", requiredWorkspaceBytes, " symmetric workspace bytes, exceeding ",
-                GroupedMatMulAllToAllVUdmaDefaultConfig::kSymmetricDataBytes);
+    TORCH_CHECK(requiredWorkspaceBytes <= TilingValidation::kSymmetricDataBytes, "kernel tiling requires ",
+                requiredWorkspaceBytes, " symmetric workspace bytes, exceeding ",
+                TilingValidation::kSymmetricDataBytes);
 
     // This fused direction consumes sum(global_tokens) rows and returns
     // sum(local_tokens) rows. Use the caller-provided capacity on the reusable
@@ -262,66 +231,30 @@ at::Tensor GroupedMatMulAllToAllVUdmaImpl(const at::Tensor& x, const at::Tensor&
 
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream(false);
     runtime.RecordStream(stream);
-    Catlass::GemmCoord shape{m, n, k};
-    Catlass::MatrixCoord commCoreSplit{tiling.commDataSplit, tiling.commNpuSplit};
-    Catlass::MatrixCoord commBlockShape{tiling.commBlockM, static_cast<uint32_t>(n64)};
-    Catlass::MatrixCoord commTileShape{localCopyRows, localCopyColumns};
-    const uint64_t fftsAddress = runtime.FftsAddress();
-    auto launchWithConfig = [&](auto configTag) {
-        using SelectedConfig = typename decltype(configTag)::type;
-        using SelectedDeviceOp = typename SelectedConfig::Device;
-        using SelectedKernel = typename SelectedConfig::Kernel;
-        TORCH_CHECK(tiling.m0 == SelectedConfig::kM0 && tiling.n0 == SelectedConfig::kN0 &&
-                        tiling.k0 == SelectedConfig::kK0 && tiling.workspaceStages == SelectedConfig::kWorkspaceStages,
-                    "tiling profile does not match the selected kernel instance");
-        typename SelectedDeviceOp::Arguments arguments{
-            shape,
-            static_cast<uint32_t>(runtime.Rank()),
-            static_cast<uint32_t>(worldSize),
-            tiling.commInterval,
-            static_cast<uint32_t>(epSize),
-            static_cast<uint32_t>(expertNum),
-            reinterpret_cast<uint8_t*>(x.data_ptr()),
-            reinterpret_cast<uint8_t*>(weight.data_ptr()),
-            reinterpret_cast<uint8_t*>(output.data_ptr()),
-            reinterpret_cast<uint8_t*>(localTokensPerExpert.data_ptr()),
-            reinterpret_cast<uint8_t*>(globalTokensPerLocalExpert.data_ptr()),
-            runtime.Workspace(),
-            commCoreSplit,
-            commBlockShape,
-            commTileShape,
-            static_cast<uint32_t>(outputRows64),
-            static_cast<uint32_t>(stageRows),
-            tiling.selfCopyCores,
-        };
-
-        SelectedDeviceOp deviceOp;
-        const Catlass::Status initializeStatus = deviceOp.Initialize(arguments);
-        TORCH_CHECK(initializeStatus == Catlass::Status::kSuccess, "failed to initialize the CatCCOS device operator");
-        const typename SelectedDeviceOp::Params params = deviceOp.params();
-        auto launch = [=]() -> int {
-            LaunchGroupedMatMulAllToAllVUdma<SelectedKernel>(params, blockDim, stream, fftsAddress);
-            return 0;
-        };
-        at_npu::native::OpCommand::RunOpApi("GroupedMatMulAllToAllVUdma", launch);
+    auto resolved = tiling;
+    resolved.localCopyTileRows = localCopyRows;
+    resolved.stageRows = static_cast<uint32_t>(stageRows);
+    const LaunchArgs args{
+        m,
+        n,
+        k,
+        static_cast<uint32_t>(runtime.Rank()),
+        static_cast<uint32_t>(worldSize),
+        static_cast<uint32_t>(expertNum),
+        static_cast<uint32_t>(outputRows64),
+        blockDim,
+        stream,
+        runtime.FftsAddress(),
+        mx,
+        static_cast<uint8_t*>(x.data_ptr()),
+        static_cast<uint8_t*>(weight.data_ptr()),
+        static_cast<uint8_t*>(output.data_ptr()),
+        static_cast<uint8_t*>(localTokensPerExpert.data_ptr()),
+        static_cast<uint8_t*>(globalTokensPerLocalExpert.data_ptr()),
+        runtime.Workspace(),
     };
-    if (tiling.kernelVariant == KernelVariant::kM0_256N0_256) {
-        if (tiling.workspaceStages == 3) {
-            launchWithConfig(TypeTag<GroupedMatMulAllToAllVUdmaM0_256N0_256WS3Config>{});
-        } else {
-            launchWithConfig(TypeTag<GroupedMatMulAllToAllVUdmaM0_256N0_256Config>{});
-        }
-    } else if (tiling.kernelVariant == KernelVariant::kM0_256) {
-        if (tiling.workspaceStages == 3) {
-            launchWithConfig(TypeTag<GroupedMatMulAllToAllVUdmaM0_256WS3Config>{});
-        } else {
-            launchWithConfig(TypeTag<GroupedMatMulAllToAllVUdmaM0_256Config>{});
-        }
-    } else if (tiling.workspaceStages == 3) {
-        launchWithConfig(TypeTag<GroupedMatMulAllToAllVUdmaDefaultWS3Config>{});
-    } else {
-        launchWithConfig(TypeTag<GroupedMatMulAllToAllVUdmaDefaultConfig>{});
-    }
+    auto launch = [=]() { return LaunchCombine(args, resolved, localCopyColumns); };
+    at_npu::native::OpCommand::RunOpApi("GroupedMatMulAllToAllVUdma", launch);
     return output;
 }
 
@@ -343,10 +276,27 @@ at::Tensor GroupedMatMulAllToAllVUdmaOutNpu(const at::Tensor& x, const at::Tenso
                                           expertNum, output, tiling);
 }
 
+at::Tensor MxCombineMeta(const at::Tensor& x, const at::Tensor& weight, const at::Tensor& send, const at::Tensor& recv,
+                         int64_t epSize, int64_t expertNum, int64_t rows)
+{
+    CheckPackedMx(x, weight, send, recv, epSize, expertNum, rows, false);
+    return at::empty({rows, weight.size(1)}, x.options().dtype(at::kBFloat16));
+}
+
+at::Tensor MxCombineNpu(const at::Tensor& x, const at::Tensor& weight, const at::Tensor& send, const at::Tensor& recv,
+                        int64_t epSize, int64_t expertNum, int64_t rows)
+{
+    auto out = MxCombineMeta(x, weight, send, recv, epSize, expertNum, rows);
+    return GroupedMatMulAllToAllVUdmaImpl(x, weight, send, recv, epSize, expertNum, out, {}, true);
+}
+
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(EXTENSION_MODULE_NAME, m)
 {
+    m.def(
+        "mxfp8_gmm_alltoallv(Tensor x, Tensor weight, Tensor local_tokens_per_expert, "
+        "Tensor global_tokens_per_local_expert, int ep_size, int expert_num, int output_rows) -> Tensor");
     m.def(
         "grouped_mat_mul_all_to_allv_udma(Tensor x, Tensor weight, Tensor local_tokens_per_expert, "
         "Tensor global_tokens_per_local_expert, int ep_size, int expert_num, int[] tiling=[]) -> Tensor");
@@ -358,12 +308,14 @@ TORCH_LIBRARY_FRAGMENT(EXTENSION_MODULE_NAME, m)
 
 TORCH_LIBRARY_IMPL(EXTENSION_MODULE_NAME, PrivateUse1, m)
 {
+    m.impl("mxfp8_gmm_alltoallv", MxCombineNpu);
     m.impl("grouped_mat_mul_all_to_allv_udma", GroupedMatMulAllToAllVUdmaNpu);
     m.impl("grouped_mat_mul_all_to_allv_udma_out", GroupedMatMulAllToAllVUdmaOutNpu);
 }
 
 TORCH_LIBRARY_IMPL(EXTENSION_MODULE_NAME, Meta, m)
 {
+    m.impl("mxfp8_gmm_alltoallv", MxCombineMeta);
     m.impl("grouped_mat_mul_all_to_allv_udma", GroupedMatMulAllToAllVUdmaMeta);
     m.impl("grouped_mat_mul_all_to_allv_udma_out", GroupedMatMulAllToAllVUdmaOutMeta);
 }

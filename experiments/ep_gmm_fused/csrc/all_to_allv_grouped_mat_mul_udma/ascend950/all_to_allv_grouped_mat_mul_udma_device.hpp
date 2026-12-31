@@ -26,8 +26,9 @@
 #include "catccos/detail/remote_copy_type.hpp"
 #include "catccos/dgemm/alltoallv_allgather_problem_shape.hpp"
 #include "catccos/dgemm/block/block_scheduler_alltoallv_allgather.hpp"
-#include "catccos/dgemm/device/device_dgemm.hpp"
 #include "catccos/dgemm/kernel/ascend950_alltoallv_grouped_matmul.hpp"
+
+#include "../../packed_mxfp8.hpp"
 
 namespace deepep::ep_gmm_fused {
 
@@ -35,7 +36,7 @@ template <class ElementA, class LayoutA, class ElementB, class LayoutB, class El
           uint32_t N0, uint32_t K0, bool ExportAllToAllV = false, uint32_t WorkspaceStages = 2, uint32_t MSplit = 1>
 struct AllToAllVGroupedMatMulUdmaConfig {
     static_assert(WorkspaceStages == 2 || WorkspaceStages == 3,
-                  "Ascend950 BF16 UDMA MoE supports two or three workspace stages");
+                  "Ascend950 UDMA MoE supports two or three workspace stages");
     using ArchTag = Catlass::Arch::Ascend950;
     static_assert(ArchTag::UB_SIZE == TilingValidation::kCompiledUbBytes, "Update the Host and Python UB budgets");
     static constexpr uint32_t kM0 = M0;
@@ -46,13 +47,17 @@ struct AllToAllVGroupedMatMulUdmaConfig {
     using MmadDispatchPolicy = Catlass::Gemm::MmadPingpong<ArchTag, true>;
     using L1TileShape = tla::Shape<tla::Int<M0>, tla::Int<N0>, tla::Int<K0>>;
     using L0TileShape = tla::Shape<tla::Int<M0>, tla::Int<N0>, tla::Int<64>>;
-    using AType = Catlass::Gemm::GemmType<ElementA, LayoutA>;
+    // UDMA, local copy and export operate on bytes, including the scale suffix.
+    // Only the Cube consumes the payload as E4M3.
+    using WireA = std::conditional_t<std::is_same_v<ElementA, float8_e4m3_t>, uint8_t, ElementA>;
+    using AType = Catlass::Gemm::GemmType<WireA, LayoutA>;
     using BType = Catlass::Gemm::GemmType<ElementB, LayoutB>;
     using CType = Catlass::Gemm::GemmType<ElementC, LayoutC>;
     using TileCopy =
         Catlass::Gemm::Tile::PackedTileCopyTla<ArchTag, ElementA, LayoutA, ElementB, LayoutB, ElementC, LayoutC>;
-    using BlockMmad = Catlass::Gemm::Block::BlockMmadTla<MmadDispatchPolicy, L1TileShape, L0TileShape, ElementA,
-                                                         ElementB, ElementC, void, TileCopy>;
+    using PlainBlock = Catlass::Gemm::Block::BlockMmadTla<MmadDispatchPolicy, L1TileShape, L0TileShape, ElementA,
+                                                          ElementB, ElementC, void, TileCopy>;
+    using BlockMmad = std::conditional_t<std::is_same_v<ElementA, float8_e4m3_t>, PackedMxBlock, PlainBlock>;
 
     static constexpr bool kIsDynamic = true;
     static constexpr uint32_t kUbStages = 2;
@@ -83,7 +88,6 @@ struct AllToAllVGroupedMatMulUdmaConfig {
         Catccos::DGemm::Kernel::Ascend950AllToAllVGroupedMatmul<ProblemShape, BlockMmad, BlockComm, BlockMmadScheduler,
                                                                 BlockScheduler, WorkspaceStages, true, ExportAllToAllV,
                                                                 BlockExport>;
-    using Device = Catccos::DGemm::Device::DeviceDGemm<Kernel>;
 };
 
 template <uint32_t M0, uint32_t N0, uint32_t K0, bool ExportAllToAllV = false, uint32_t WorkspaceStages = 2,
@@ -93,21 +97,10 @@ using Bf16AllToAllVGroupedMatMulUdmaConfig =
                                      bfloat16_t, Catlass::layout::RowMajor, M0, N0, K0, ExportAllToAllV,
                                      WorkspaceStages, MSplit>;
 
-using AllToAllVGroupedMatMulUdmaDefaultConfig =
-    AllToAllVGroupedMatMulUdmaConfig<bfloat16_t, Catlass::layout::RowMajor, bfloat16_t, Catlass::layout::RowMajor,
-                                     bfloat16_t, Catlass::layout::RowMajor, 128, 256, 256>;
-
-using AllToAllVGroupedMatMulUdmaM0_256Config =
-    AllToAllVGroupedMatMulUdmaConfig<bfloat16_t, Catlass::layout::RowMajor, bfloat16_t, Catlass::layout::RowMajor,
-                                     bfloat16_t, Catlass::layout::RowMajor, 256, 128, 256>;
-
-using AllToAllVGroupedMatMulUdmaDefaultExportConfig =
-    AllToAllVGroupedMatMulUdmaConfig<bfloat16_t, Catlass::layout::RowMajor, bfloat16_t, Catlass::layout::RowMajor,
-                                     bfloat16_t, Catlass::layout::RowMajor, 128, 256, 256, true>;
-
-using AllToAllVGroupedMatMulUdmaM0_256ExportConfig =
-    AllToAllVGroupedMatMulUdmaConfig<bfloat16_t, Catlass::layout::RowMajor, bfloat16_t, Catlass::layout::RowMajor,
-                                     bfloat16_t, Catlass::layout::RowMajor, 256, 128, 256, true>;
+using MxAllToAllVGroupedMatMulUdmaConfig =
+    AllToAllVGroupedMatMulUdmaConfig<float8_e4m3_t, Catlass::layout::RowMajor, float8_e4m3_t,
+                                     Catlass::layout::ColumnMajor, bfloat16_t, Catlass::layout::RowMajor, 128, 256, 256,
+                                     true>;
 
 }  // namespace deepep::ep_gmm_fused
 

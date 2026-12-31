@@ -36,8 +36,12 @@ macro(add_sources ARGS)
     set(COMPILE_FLAGS "${ARGS} -xasc ")
     message(STATUS "COMPILE FLAGS: ${COMPILE_FLAGS}")
 
-    # recursively get source files
-    file(GLOB_RECURSE SOURCE_FILES RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
+    # Mixed Host/AscendC directories pass only the files compiled with -xasc.
+    if(${ARGC} GREATER 1)
+        set(SOURCE_FILES ${ARGN})
+    else()
+        file(GLOB_RECURSE SOURCE_FILES RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
+    endif()
     message(STATUS "SOURCE FILES: ${SOURCE_FILES}")
     if(SOURCE_FILES STREQUAL "")
         message(FATAL_ERROR "No source files found in ${CMAKE_CURRENT_SOURCE_DIR}")
