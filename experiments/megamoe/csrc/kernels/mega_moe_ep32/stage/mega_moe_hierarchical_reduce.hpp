@@ -88,9 +88,6 @@ __aicore__ inline void InitializeHierarchicalReducedCombine(const MoeStageCommon
     auto* ready = reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.closurePtr + RETURN_PLAN_SLOT * HIERARCHICAL_FLAG_BYTES);
     if (static_cast<uint32_t>(ReadGmByPassDCache(ready)) != params.tilingData->hierarchicalSequence) return;
     DataSyncBarrier<MemDsbT::DDR>();
-    // This plan follows the peer's next full rail. Its prior kernel acquired every posted
-    // partial before exit. Empty rows have no WQE, and input tickets use a disjoint ring.
-    progress.sourcesReady = true;
 #endif
 #ifdef DEEPEP_EP32_NATIVE
     // Take one coherent snapshot after the count (or independent return-plan) acquire.
@@ -447,9 +444,7 @@ __aicore__ inline ReturnProgress TryProgressHierarchicalReducedCombine(const Moe
             if (activation && ReadGmByPassDCache(activation) > sequence) {
                 progress.nextRow = candidate;
 #ifdef DEEPEP_EP32_DIRECT96
-                // Hold the ready candidate, but count a turn without a post toward the next CQ poll.
                 if (posts) return ReturnPosted;
-                if (progress.missed < progress.owned) ++progress.missed;
 #endif
                 return ReturnYielded;
             }
@@ -461,9 +456,6 @@ __aicore__ inline ReturnProgress TryProgressHierarchicalReducedCombine(const Moe
 #endif
             ReduceAndPostHierarchicalToken(common, params, token, mask, lane, roceScratch, sourceSlot);
 
-#ifdef DEEPEP_EP32_NATIVE
-            progress.missed = 0U;
-#endif
             pending = 0U;
 #if   defined(DEEPEP_EP32_PACK_GROUP)
             PostReturnGroup(params,progress,cursor ? cursor-1 : progress.owned-1,lane,
@@ -476,9 +468,6 @@ __aicore__ inline ReturnProgress TryProgressHierarchicalReducedCombine(const Moe
         if (bounded && --checks == 0U) break;
 #endif
     }
-#ifdef DEEPEP_EP32_NATIVE
-    if (!posts && progress.missed < progress.owned) ++progress.missed;
-#endif
     progress.nextRow = cursor;
     return posts ? ReturnPosted : ReturnIdle;
 }

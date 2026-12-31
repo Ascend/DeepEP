@@ -222,7 +222,12 @@ __aicore__ inline void PostPriorityRuns(const MoeStageCommonConfig& c, const Par
     const auto& m = p.peermemInfo;
     const unsigned peer = c.rankId ^ 16U, workers = lane == 7 ? 5 : 6;
     const unsigned seq = p.tilingData->hierarchicalSequence;
-    auto* scratch = HierarchicalRoceScratch(p);
+    // Only the transmitting AIV1 owns this region. Row buckets and return
+    // buffers finish below 192 KiB. Reserve all five batches until QP quiet.
+    constexpr unsigned base = 208U * 1024U, stride = 384U;
+    static_assert(stride >= 64U + 128U * 2U && ACLSHMEM_ROCE_QP_AGGREGATE_MAX_OPS >= 2U);
+    if (base + 5U * stride > p.tilingData->roceScratchUbOffset)
+        trap();
     auto home = HeadBase(m, c.rankId);
     auto dst = HeadBase(m, peer);
     unsigned cursor = begin;
@@ -239,28 +244,35 @@ __aicore__ inline void PostPriorityRuns(const MoeStageCommonConfig& c, const Par
         if (cursor + count > end)
             trap();
         DataSyncBarrier<MemDsbT::DDR>();
-        if (g < 5) {
+        const unsigned start = cursor;
+        cursor += count;
+        if (g < 5U) {
 #ifdef DEEPEP_MEGAMOE_TIMER
-            unsigned event = 12500U + lane * 5U + g;
+            const unsigned event = 12500U + lane * 5U + g;
             m.tick(event, 0);
 #endif
-            if (count)
-                RocePutBytes(HyRx(m) + cursor * HEAD_ROW, HyTx(m) + cursor * HEAD_ROW, count * HEAD_ROW, peer, scratch,
-                             lane + 1);
+            const unsigned off = g * 8U + lane;
+            auto* tx = home + 65536U + off * 512U;
+            WriteGmByPassDCache(reinterpret_cast<__gm__ uint64_t*>(tx), (uint64_t(seq) << 32) | (cursor - begin));
+            DataSyncBarrier<MemDsbT::DDR>();
+            LocalTensor<uint8_t> area(TPosition::VECCALC, base + g * stride, stride);
+            auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(area.GetPhyAddr());
+            if (count) {
+                aclshmemx_submit_state_t batch{};
+                aclshmemx_roce_qp_put_nbi<uint8_t>(HyRx(m) + start * HEAD_ROW, HyTx(m) + start * HEAD_ROW, scratch,
+                                                    count * HEAD_ROW, peer, lane + 1U, MEGAMOE_ROCE_EVENT_ID,
+                                                    aclshmemx_defer_t(batch));
+                aclshmemx_roce_qp_put_nbi<uint8_t>(dst + 90112U + off * 512U, tx, scratch, 8U, peer, lane + 1U,
+                                                    MEGAMOE_ROCE_EVENT_ID, aclshmemx_submit_t(batch));
+            } else {
+                RocePutBytes(dst + 90112U + off * 512U, tx, 8U, peer, scratch, lane + 1U);
+            }
 #ifdef DEEPEP_MEGAMOE_TIMER
             m.tick(event, 1);
             m.flow(event, 2, count);
             m.flow(event, 3, count ? 1U : 0U);
             m.flow(event, 4, GetBlockIdx());
 #endif
-        }
-        cursor += count;
-        if (g < 5U) {
-            unsigned off = g * 8U + lane;
-            auto tx = home + 65536U + off * 512U;
-            WriteGmByPassDCache(reinterpret_cast<__gm__ uint64_t*>(tx), (uint64_t(seq) << 32) | (cursor - begin));
-            DataSyncBarrier<MemDsbT::DDR>();
-            RocePutBytes(dst + 90112U + off * 512U, tx, 8U, peer, scratch, lane + 1U);
         }
     }
     if (cursor != end)

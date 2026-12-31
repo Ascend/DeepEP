@@ -134,6 +134,11 @@ __aicore__ inline I32 allocWord(GM_ADDR h, unsigned i)
 {
     return reinterpret_cast<I32>(h + 60032U + i * 64U);
 }
+// One dedicated QP per peer. The runtime disables shared jetties before SHMEM init.
+// Only the final ordered record requests a CQE and submits the entire batch.
+inline constexpr aclshmemx_udma_op_config_t deferRow{0U, 0U, 0U, ACLSHMEMX_UDMA_ODR_RO};
+inline constexpr aclshmemx_udma_op_config_t deferRecord{0U, 0U, 0U, ACLSHMEMX_UDMA_ODR_SO};
+
 struct Producer {
     const Params& p;
     const PeermemInfo& m;
@@ -222,33 +227,6 @@ struct Producer {
         m.tick(14300U + (d & 15U), side);
 #endif
     }
-    // A later WQE cannot certify an earlier one. At most one probe per pending
-    // phase per lane in a turn. Append a contiguous prefix only after every
-    // individual nonempty WQE is locally certified. No repeated TopK lookup.
-    __aicore__ inline void ahead()
-    {
-        if (asked & 2U)
-            return;
-        unsigned done = 0;
-        for (unsigned q = 0; q < 8; ++q) {
-            unsigned k = classified[q], lo = bs * q / 8U, sz = bs * (q + 1) / 8U - lo, limit = cursor[q];
-            while (k < 5U) {
-                unsigned end = tail(m, home, k, q, lo, limit, sz, seq);
-                if (end > sz)
-                    break;
-                limit = end;
-                ++k;
-            }
-            if (k > classified[q]) {
-                append(1, lo + cursor[q], limit - cursor[q], classified[q]);
-                cursor[q] = limit;
-                classified[q] = k;
-            }
-            done += k == 5U;
-        }
-        if (done == 8U)
-            ask(1U);
-    }
     __aicore__ inline void advance(unsigned phase)
     {
         unsigned pending = 255U;
@@ -291,116 +269,83 @@ struct Producer {
         DataSyncBarrier<MemDsbT::DDR>();
         txRecord(m, peers, d, ctrl(e, s), record, n > 16U ? 1U : n + 1U);
     }
-    // RO(s0) -> SO(s0) -> RO(s1) -> SO(s1), with no DB in between.
-    // 16+16 SGE worst case: two (3+3+1) BB chains and one CQE.
+
     unsigned localSent = 6U;
-    bool verified = false;
-    __aicore__ inline void checkOwner()
-    {
-        if (verified)
-            return;
-        auto id = aclshmemx_udma_qp_identity(d, 0U);
-        if (!id)
-            trap();
-        for (unsigned i = 0; i < 16; ++i) {
-            unsigned pe = (rank & 16U) | i;
-            if (pe != d && pe != rank && aclshmemx_udma_qp_identity(pe, 0U) == id)
-                trap();
-        }
-        verified = true;
-    }
-    __aicore__ inline void submit(unsigned e, unsigned sides)
+
+    // Adjacent experts share one doorbell. Each active source keeps its own
+    // ordered control record. A delayed second grant cannot delay an early send.
+    static constexpr unsigned batchExperts = 2U;
+    __aicore__ inline void submit(unsigned first, unsigned end, bool ahead)
     {
         const unsigned group = d & 15U;
+        // Each side contributes at most 16 row writes plus one ordered control write.
+        // The SDK owns the descriptor format. Buckets begin at 64 KiB.
         constexpr unsigned base = 49152U;
-        LocalTensor<uint32_t> h(TPosition::VECCALC, base, 16U);
-        LocalTensor<uint32_t> desc(TPosition::VECCALC, base + 64U, 224U);
-        LocalTensor<uint32_t> meta(TPosition::VECCALC, base + 1024U, 128U);
-        LocalTensor<uint32_t> scale(TPosition::VECCALC, base + 1536U, 128U);
-        unsigned bb = 0;
-        aclshmemx_udma_qp_context_t ctx;
-        aclshmemx_udma_qp_prepare_put(ctx, reinterpret_cast<__ubuf__ uint8_t*>(h.GetPhyAddr()), HyBase(m), d, 0U);
-        for (unsigned remote = 0; remote < 2U; ++remote) {
-            if (!(sides & (1U << remote)))
-                continue;
-            const unsigned s = rank ^ (16U * remote), li = e * 32U + s, count = num[remote * 20U + e];
-            const unsigned permit = rxValue(m, grant(d, remote), seq, e - 4U);
-            const unsigned start = permit & 65535U;
-            if ((permit >> 16) != count)
-                trap();
-            if (count > 16U || (start & 32768U)) {
-                tell(remote, e);
-                continue;
-            }
-            if (start < e * pitch || start + count > (e + 1U) * pitch)
-                trap();
-            if (!count)
-                continue;
-            auto index = bucket(remote, e);
-            for (unsigned j = 0; j < count; j += 8U) {
-                const unsigned n = count - j > 8U ? 8U : count - j, at = bb * 16U;
-                for (unsigned i = 0; i < 10; ++i)
-                    desc.SetValue(at + i, h.GetValue(i));
-                desc.SetValue(at + 2U, (h.GetValue(2U) & 0xFFFFFFU) | (n << 24));
-                uint64_t dest = (uint64_t(h.GetValue(11U)) << 32) + h.GetValue(10U) + uint64_t(start + j) * 4096U;
-                desc.SetValue(at + 10U, uint32_t(dest));
-                desc.SetValue(at + 11U, uint32_t(dest >> 32));
-                for (unsigned a = 0; a < n; ++a) {
-                    unsigned id = index.GetValue(j + a), t = (id >> 3U) & 511U;
-                    auto src = (remote ? HyRx(m) : HyTx(m)) + (id >> 17U) * rowBytes;
-                    const unsigned field = at + 12U + 4U * a;
-                    auto va = reinterpret_cast<uint64_t>(src);
-                    desc.SetValue(field, 4096U);
-                    desc.SetValue(field + 1U, 0U);
-                    desc.SetValue(field + 2U, uint32_t(va));
-                    desc.SetValue(field + 3U, uint32_t(va >> 32));
+        constexpr unsigned descriptorBytes = batchExperts * 2U * (16U + 1U) * 64U;
+        static_assert(base + 1024U + descriptorBytes <= 65536U);
+        LocalTensor<uint32_t> meta(TPosition::VECCALC, base, 128U);
+        LocalTensor<uint32_t> scale(TPosition::VECCALC, base + 512U, 128U);
+        LocalTensor<uint8_t> batch(TPosition::VECCALC, base + 1024U, descriptorBytes);
+        auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(batch.GetPhyAddr());
+        aclshmemx_submit_state_t state{};
+        GM_ADDR lastDst = nullptr;
+        GM_ADDR lastSrc = nullptr;
+        for (unsigned e = first; e < end; ++e) {
+            const unsigned sides = ahead ? 1U : (e < localSent ? 2U : 3U);
+            for (unsigned remote = 0; remote < 2U; ++remote) {
+                if (!(sides & (1U << remote)))
+                    continue;
+                const unsigned s = rank ^ (16U * remote), li = e * 32U + s, count = num[remote * 20U + e];
+                const unsigned permit = rxValue(m, grant(d, remote), seq, e - 4U);
+                const unsigned start = permit & 65535U;
+                if ((permit >> 16) != count)
+                    trap();
+                if (count > 16U || (start & 32768U)) {
+                    tell(remote, e);
+                    continue;
+                }
+                if (start < e * pitch || start + count > (e + 1U) * pitch)
+                    trap();
+                if (!count)
+                    continue;
+                auto index = bucket(remote, e);
+                // An empty or MTE-only second side must not strand the first side's checkpoint.
+                if (lastDst != nullptr)
+                    aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, deferRecord>(
+                        lastDst, lastSrc, scratch, 512U, d, 0U, EVENT_ID5, aclshmemx_defer_t(state));
+                for (unsigned j = 0; j < count; ++j) {
+                    const unsigned id = index.GetValue(j);
+                    auto* src = (remote ? HyRx(m) : HyTx(m)) + (id >> 17U) * rowBytes;
                     GlobalTensor<uint32_t> scales;
                     scales.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(src + 4096U));
-                    DataCopy(scale[(j + a) * 8U], scales, 8U);
-                    meta.SetValue((j + a) * 8U + RANK_ID, s);
-                    meta.SetValue((j + a) * 8U + TOKEN_ID, t);
-                    meta.SetValue((j + a) * 8U + TOPK_INDEX, id & 7U);
+                    DataCopy(scale[j * 8U], scales, 8U);
+                    aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, deferRow>(
+                        HyBase(m) + (start + j) * 4096U, src, scratch, 4096U, d, 0U, EVENT_ID5, aclshmemx_defer_t(state));
+                    meta.SetValue(j * 8U + RANK_ID, s);
+                    meta.SetValue(j * 8U + TOKEN_ID, (id >> 3U) & 511U);
+                    meta.SetValue(j * 8U + TOPK_INDEX, id & 7U);
                 }
-                bb += (12U + n * 4U + 15U) / 16U;
+                SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID2>();
+                for (unsigned i = 0; i < count; ++i)
+                    meta.SetValue(i * 8U + 4U, scale.GetValue(i * 8U));
+                meta.SetValue(125U, start);
+                meta.SetValue(126U, count);
+                meta.SetValue(127U, seq);
+                auto* srcControl = HyCtl(m) + HM + (e * 32U + remote * 16U + group) * 512U;
+                GlobalTensor<uint32_t> send;
+                send.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(srcControl));
+                SyncFuncStatic<HardEvent::S_MTE3, SYNC_EVENT_ID2>();
+                DataCopy(send, meta, 128U);
+                SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID2>();
+                DataSyncBarrier<MemDsbT::DDR>();
+                lastDst = HyCtl(m) + li * 512U;
+                lastSrc = srcControl;
+                SyncFuncStatic<HardEvent::S_MTE2, SYNC_EVENT_ID3>();
             }
-            SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID2>();
-            for (unsigned i = 0; i < count; ++i)
-                meta.SetValue(i * 8U + 4U, scale.GetValue(i * 8U));
-            meta.SetValue(125U, start);
-            meta.SetValue(126U, count);
-            meta.SetValue(127U, seq);
-            auto* srcControl = HyCtl(m) + HM + (e * 32U + remote * 16U + group) * 512U;
-            GlobalTensor<uint32_t> send;
-            send.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(srcControl));
-            SyncFuncStatic<HardEvent::S_MTE3, SYNC_EVENT_ID2>();
-            DataCopy(send, meta, 128U);
-            SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID2>();
-            DataSyncBarrier<MemDsbT::DDR>();
-            if (bb >= 14U)
-                trap();
-            const uint32_t at = bb * 16U;
-            static_assert(ACLSHMEMX_UDMA_ODR_RO == 5U && ACLSHMEMX_UDMA_ODR_SO == 6U);
-            desc.SetValue(at, (h.GetValue(0) & ~(7U << 16)) | (uint32_t(ACLSHMEMX_UDMA_ODR_SO) << 16));
-            for (uint32_t i = 1; i < 10; ++i)
-                desc.SetValue(at + i, h.GetValue(i));
-            const uint64_t ctrlDst =
-                ((uint64_t(h.GetValue(11)) << 32) | h.GetValue(10)) + uint64_t(HyCtl(m) - HyBase(m)) + li * 512U;
-            const uint64_t ctrlSrc = reinterpret_cast<uint64_t>(srcControl);
-            desc.SetValue(at + 10, uint32_t(ctrlDst));
-            desc.SetValue(at + 11, uint32_t(ctrlDst >> 32));
-            desc.SetValue(at + 12, 512U);
-            desc.SetValue(at + 13, 0U);
-            desc.SetValue(at + 14, uint32_t(ctrlSrc));
-            desc.SetValue(at + 15, uint32_t(ctrlSrc >> 32));
-            ++bb;
-            SyncFuncStatic<HardEvent::S_MTE2, SYNC_EVENT_ID3>();
         }
-        if (bb) {
-            if (bb > 14U)
-                trap();
-            aclshmemx_udma_qp_submit_put_batch(ctx, reinterpret_cast<__ubuf__ uint8_t*>(desc.GetPhyAddr()), bb, 5U,
-                                               true, bb - 1U);
-        }
+        if (lastDst != nullptr)
+            aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, ACLSHMEMX_UDMA_OP_CONFIG_SO>(
+                lastDst, lastSrc, scratch, 512U, d, 0U, EVENT_ID5, aclshmemx_submit_t(state));
     }
 
     // No wait for a grant here. A posted SO always has its immutable
@@ -409,12 +354,18 @@ struct Producer {
     {
         if (rank == d || !(asked & 1U))
             return;
-        for (unsigned turn = 0; turn < budget && localSent < 20U; ++turn) {
-            if (!rxReady(m, grant(d, 0U) + (localSent - 4U) * 8U, seq))
+        // Only batch grants already visible on this PE. Never wait for the
+        // next expert while early input is still arriving.
+        while (budget && localSent < 20U) {
+            unsigned first = localSent;
+            while (budget && localSent < 20U && localSent - first < batchExperts &&
+                   rxReady(m, grant(d, 0U) + (localSent - 4U) * 8U, seq)) {
+                ++localSent;
+                --budget;
+            }
+            if (localSent == first)
                 break;
-            checkOwner();
-            submit(localSent, 1U);
-            ++localSent;
+            submit(first, localSent, true);
         }
     }
     __aicore__ inline void recordOutputSlots()
@@ -448,9 +399,8 @@ struct Producer {
         }
         if (rank == d)
             return;
-        checkOwner();
-        for (unsigned e = 4; e < 20; ++e)
-            submit(e, e < localSent ? 2U : 3U);
+        for (unsigned e = 4; e < 20U; e += batchExperts)
+            submit(e, e + batchExperts < 20U ? e + batchExperts : 20U, false);
         // Quiet is performed by the same owner below after the MTE-only burst.
     }
 };
@@ -873,7 +823,7 @@ __aicore__ inline void run(const Params& p, const MoeStageCommonConfig& c, unsig
         // Before a return can reuse any low-UB bytes. All outstanding URMA
         // descriptors refer to registered GM, not the local routing buckets.
         tx.recordOutputSlots();
-        // No Wait/Prepare/Publish is outstanding. All RO/SO were published.
+        // All nonempty UDMA batches have been submitted. Only registered GM sources remain live.
         (void)await(home, 55040U, seq);
         PipeBarrier<PIPE_ALL>();
 #ifdef DEEPEP_MEGAMOE_TIMER

@@ -236,6 +236,20 @@ I1536、TopK8 预量化 INT8×INT4 的唯一前向入口。所有 rank 每轮使
   [跨机规约](csrc/kernels/mega_moe_ep32/packtail/reduce.hpp)检查每个有效贡献的全部 17 个分片，
   按固定槽序加权并量化为 INT8。[输出](csrc/kernels/mega_moe_ep32/packtail/output.hpp)合入本机贡献并写回 BF16。
 
+#### SHMEM 接口和升级
+
+MegaMoE 使用锁定版本 SHMEM 的公开设备 API。运行时 JIT 从 SDK 原始头文件获取内联实现。
+`ACLSHMEMI_RDMA_K_BACKEND_HNS_1825` 和 `ACLSHMEMI_HNS_1825_PI_ON_CHIP` 是 SDK 构建开关，
+后者必须与 SDK 记录的固件门铃模式一致。算子不再解析 SHMEM 的设备状态、SQ 和 CQ，也不自行编码 UDMA WQE。
+
+每个同机目标使用独立的 UDMA QP，初始化时关闭共享 jetty。专属 AIV1 使用
+`aclshmemx_udma_qp_put_nbi` 的 defer 和 submit 形式提交就绪行，显式指定 RO 数据和 SO 控制记录。
+每个非空批次只提交一次。控制记录完成本地写回后才发布，源区由队列所有者执行 quiet 后再复用。
+RoCE 的接收完成依据仍是本卡 epoch 和完整分片检查。发送方使用公开的 QP quiet 确认本地完成。
+
+本分支的独立 EP16 Dispatch 若仍使用旧接口，构建会为通用 EP 的 JIT 单独生成兼容头。
+这一目录不在 MegaMoE 的包含路径中。更新到使用公开 API 的 EP16 Dispatch 后将跳过该兼容步骤。
+
 #### 双机复验
 
 在两端设好 `NODE_RANK`（0 或 1）、`MASTER_ADDR`、`DEEPEP_SHMEM_ENDPOINT`。
@@ -266,7 +280,9 @@ launch=(torchrun --nnodes=2 --nproc-per-node=16 --node-rank="$NODE_RANK"
 CATLASS_ROOT="$PWD/third-party/catlass" DEEPEP_MEGAMOE_TIMER=OFF bash experiments/megamoe/scripts/build.sh --rdma-backend HNS_1825
 ```
 
-若现场 HNS 网络使用 SGID 3，两机在构建前设置 `export DEEPEP_HNS_1825_SGID_INDEX=3`。构建在独立目录复制已校验 SDK 的头文件，只覆盖 EP32 设备门铃的 SGID。默认使用 SDK 的 SGID 1，PI 模式沿用 SDK manifest。
+MegaMoE 直接使用所选 SHMEM SDK 的 HNS SGID 和门铃模式。默认 SDK 使用 SGID 1。
+需要其他 SGID 时，请安装与现场网络匹配的 SDK 并去掉 `DEEPEP_HNS_1825_SGID_INDEX`。
+构建会拒绝旧的非默认覆盖值，避免静默使用错误的网络配置。
 
 两版使用同一份验收脚本和输入，每次切换 wheel 后重新启动作业。生成用例使用固定种子，在共享目录准备一次 CPU golden。
 以下命令中的 `NODE_RANK` 在两机分别为 0 和 1，`MASTER_ADDR` 指向第 0 节点。两机设置相同的 `DEEPEP_SHMEM_ENDPOINT=tcp://<第 0 节点数据网 IPv4>:<空闲端口>`，端口与 torchrun 的主端口分开。

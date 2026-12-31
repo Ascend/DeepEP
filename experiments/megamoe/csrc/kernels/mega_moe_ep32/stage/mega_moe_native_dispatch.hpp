@@ -280,13 +280,10 @@ __aicore__ inline void SendNativeLane(const MoeStageCommonConfig& c, const Param
 #ifdef DEEPEP_EP32_BS96
     if (bytes == 4U) {
 #ifdef DEEPEP_EP32_DIRECT96
-        const auto ticket = NativeSqTicket(paired, lane + 1U, roce, Direct96::tickets);
-        tail = mem.combinePartialSendPtr + Direct96::ticketOffset +
-               (lane * Direct96::tickets + ticket % Direct96::tickets) * sizeof(uint32_t);
+        // Each lane writes one sequence word per launch. Its final QP quiet precedes reuse.
+        tail = mem.combinePartialSendPtr + Direct96::ticketOffset + lane * Direct96::tickets * sizeof(uint32_t);
 #else
-        constexpr uint32_t slots = HIERARCHICAL_FLAG_BYTES / sizeof(uint32_t);
-        const uint32_t ticket = NativeSqTicket(paired, lane + 1U, roce, slots);
-        tail = mem.closurePtr + (PLAN_FLAG_SLOTS + 1U + lane) * HIERARCHICAL_FLAG_BYTES + (ticket % slots) * 4U;
+        tail = mem.closurePtr + (PLAN_FLAG_SLOTS + 1U + lane) * HIERARCHICAL_FLAG_BYTES;
 #endif
         WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(tail), static_cast<int32_t>(p.tilingData->hierarchicalSequence));
         DataSyncBarrier<MemDsbT::DDR>();

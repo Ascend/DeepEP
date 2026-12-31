@@ -138,6 +138,8 @@ std::vector<fs::path> MegaMoEIncludeDirs(const std::string& package_root, const 
     AppendInclude(mega_src / (urma ? "urma" : "mte"), directories);
     AppendInclude(mega_src / "catlass/include", directories);
     AppendInclude(mega_src / "catlass/examples/common", directories);
+    // shmem.h includes the SDK's inline device implementation. Use only the
+    // original header roots, never the generic EP compatibility include root.
     AppendInclude(kernel_src / "shmem/include", directories);
     AppendInclude(kernel_src / "shmem/src", directories);
     AppendInclude(kernel_src / "shmem/src/device", directories);
@@ -179,7 +181,6 @@ std::shared_ptr<Kernel> CompiledKernel(const std::string& key, const std::string
         auto& flags = options.extra_bisheng_flags;
         flags.emplace_back("-DDEEPEP_MEGAMOE_ROCE=1");
         flags.emplace_back("-DACLSHMEMI_RDMA_K_BACKEND_HNS_1825=1");
-        flags.emplace_back("-DDEEPEP_EP32_SGID=" + std::to_string(DEEPEP_EP32_SGID));
         if (wide_ids) flags.emplace_back("-DDEEPEP_EP32_INT64_IDS=1");
     }
     return (urma ? urma_jit : mte_jit)->compile(key, source, options);

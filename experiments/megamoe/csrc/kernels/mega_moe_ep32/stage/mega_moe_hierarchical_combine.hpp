@@ -24,35 +24,13 @@ struct HierarchicalCombineProgress {
     uint32_t expectedRows = 0U;
     uint32_t sentRows = 0U;
     uint32_t nextRow = 0U;
-#ifdef DEEPEP_EP32_NATIVE
-    uint32_t missed = 0U;
 #ifdef DEEPEP_EP32_DIRECT96
     uint32_t sourceSlots[capacity]{};
-    bool sourcesReady = false;
-    bool needsProgress = true;  // Direct96 stops idle polling after its first complete batch.
-#else
-    uint64_t lastPoll = 0U;
-#endif
 #endif
     uint32_t owned = 0U;
     uint32_t tokens[capacity]{};
     bool initialized = false;
 };
-
-#ifdef DEEPEP_EP32_DIRECT96
-// Only the AIV1 owner advances its paired CQ. Direct96 also has a peer-consumption
-// proof for source reuse, so CQ maintenance there can stay in idle scheduler turns.
-__aicore__ inline bool ProgressNativeCq(HierarchicalCombineProgress& p, uint32_t peer, uint32_t lane,
-                                        __ubuf__ uint8_t* scratch, bool* retired = nullptr)
-{
-    if (p.needsProgress) {
-        const uint32_t n = RoceProgressReady(peer, lane + 1U, scratch, MEGAMOE_ROCE_EVENT_ID, &p.needsProgress);
-        if (retired) *retired = n != 0U;
-        if (!p.needsProgress) p.sourcesReady = true;
-    }
-    return p.sourcesReady;
-}
-#endif
 
 #ifndef DEEPEP_EP32_NATIVE
 // The caller has already acquired the paired source's metadata during Dispatch.

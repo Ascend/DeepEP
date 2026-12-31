@@ -1874,11 +1874,10 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
             timer_.End(AscendTimer::AIV_UNPERMUTE);
         }
 #ifdef DEEPEP_EP32_NATIVE
-#ifndef DEEPEP_EP32_DIRECT96
-        // Local completion protects the next launch's payload, rail, ACK and partial source slots.
+        // Retire the paired QP once after the final post. The same lane may then reuse
+        // its private dispatch sequence word on the next launch without inspecting SQ state.
         if (GetSubBlockIdx() == 1U)
-            NativeSqTicket(HierarchicalGateway(rankId_), blockIdx_ + 1U, HierarchicalRoceScratch(params_), 1U);
-#endif
+            RoceFinishOutstanding(HierarchicalGateway(rankId_), HierarchicalRoceScratch(params_), blockIdx_ + 1U);
 #ifndef DEEPEP_EP32_DIRECT96
         // Unpermute acquired only its row producers. Close the rank before source reuse.
         WaitUntilGmFlagEquals(ClosureSlot(params_, 97U), params_.tilingData->hierarchicalSequence);

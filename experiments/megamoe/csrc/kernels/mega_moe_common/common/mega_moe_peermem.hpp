@@ -217,7 +217,7 @@ HOST_DEVICE uint32_t HierarchicalPackJob()
 }
 
 #ifdef DEEPEP_EP32_DIRECT96
-// Normal SQ tickets use these lines. Direct96 has its own persistent ticket ring.
+// Reserve the existing per-lane dispatch sequence layout for native and Direct96 launches.
 constexpr uint32_t LANE_STAGED_SLOT = PLAN_FLAG_SLOTS + 1U;
 static_assert(LANE_STAGED_SLOT + HIERARCHICAL_DISPATCH_QPS == RETURN_PLAN_SLOT && HIERARCHICAL_FLAG_BYTES == 512U);
 HOST_DEVICE uint32_t DirectRouteSource(uint32_t job)

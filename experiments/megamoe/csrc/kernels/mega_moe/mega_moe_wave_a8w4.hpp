@@ -980,24 +980,6 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
 #else
                 if (result != ReturnIdle) continue;
 #endif
-                if (!hasActivation && shared.done && progress.initialized &&
-                    (progress.sentRows == progress.expectedRows || progress.missed >= progress.owned)) {
-#ifdef DEEPEP_EP32_DIRECT96
-                    if (progress.needsProgress) {
-                        progress.missed = 0;
-                        // A bounded CQ attempt consumes this idle turn, even with an empty prefix.
-                        ProgressNativeCq(progress, HierarchicalGateway(commonConfig_.rankId), lane, scratch);
-                        continue;
-                    }
-#else
-                    const uint64_t now = AscendC::GetSystemCycle();
-                    if (now - progress.lastPoll >= MEGAMOE_ROCE_PROGRESS_INTERVAL_CYCLES) {
-                        progress.missed = 0;
-                        progress.lastPoll = now;
-                        if (RoceTryProgress(HierarchicalGateway(commonConfig_.rankId), scratch, lane + 1U)) continue;
-                    }
-#endif
-                }
             }
 #else
             DrainCombine();
