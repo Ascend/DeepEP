@@ -984,7 +984,16 @@ public:
         // Request one CQE on the last existing data WQE, preserving RO.
         // Direct WQEs have three BBs except the truncated last WQE.
         const uint32_t final_bb_offset = final && count > 1U ? (count - 1U) * (bb_count == count ? 1U : 3U) : 0U;
-        aclshmemx_udma_qp_submit_put_batch(contexts_[slot], wqes, bb_count, EVENT_ID5, final, final_bb_offset);
+        // Relay has one physical SQ per worker. Retire its ready prefix during
+        // the first WQE copy and publish both tails with the new SQ head.
+        if (qp_ >= kSenderCount && !(progressed_ & (1U << slot))) {
+            auto pending = aclshmemx_udma_qp_prepare_put_batch_progress(contexts_[slot], wqes, bb_count, EVENT_ID5,
+                                                                        final, final_bb_offset, kProgressBudget);
+            progressed_ |= 1U << slot;
+            aclshmemx_udma_qp_publish_put_batch(pending);
+        } else {
+            aclshmemx_udma_qp_submit_put_batch(contexts_[slot], wqes, bb_count, EVENT_ID5, final, final_bb_offset);
+        }
         if (final) signaled_ |= 1U << slot;
         submitted_ |= 1U << slot;
     }
@@ -998,9 +1007,35 @@ public:
             // Retire the SIMD producer before changing this one header word.
             ep16_sync<PIPE_V, PIPE_S>(EVENT_ID5);
         }
-        pending_ = aclshmemx_udma_qp_prepare_put_batch(contexts_[slot], wqe, 1U, EVENT_ID5, final);
+        if (progressed_ & (1U << slot)) {
+            pending_ = aclshmemx_udma_qp_prepare_put_batch(contexts_[slot], wqe, 1U, EVENT_ID5, final);
+        } else {
+            pending_ =
+                aclshmemx_udma_qp_prepare_put_batch_window(contexts_[slot], wqe, pending_window_, 1U, EVENT_ID5, final);
+        }
         if (final) signaled_ |= 1U << slot;
         prepared_index_ = index;
+    }
+
+    // Direct sender: no outstanding prepare while the VF compacts routes.
+    __aicore__ inline void progress_ready(uint32_t index)
+    {
+        EP_DEVICE_ASSERT(prepared_index_ == UINT32_MAX);
+        const uint32_t slot = context_index(index);
+        if (progressed_ & (1U << slot)) return;
+        progressed_ |= 1U << slot;
+        (void)aclshmemx_udma_qp_progress(contexts_[slot], kProgressBudget);
+    }
+
+    // Paired sender: prepare may already have reserved the final CQE. Only
+    // consume completions covered by the snapshot taken before that prepare.
+    __aicore__ inline void progress_pending(uint32_t index)
+    {
+        EP_DEVICE_ASSERT(prepared_index_ == index);
+        const uint32_t slot = context_index(index);
+        if (progressed_ & (1U << slot)) return;
+        progressed_ |= 1U << slot;
+        (void)aclshmemx_udma_qp_progress_window(pending_window_, kProgressBudget);
     }
 
     __aicore__ inline void publish_prepared_wqe(uint32_t index)
@@ -1021,6 +1056,10 @@ public:
 
 private:
     static constexpr uint32_t kContextCount = 4U;
+    // One completion per used SQ per invocation. Extra budget absorbs short lags.
+    static constexpr uint32_t kProgressBudget = 4U;
+    aclshmemx_udma_qp_progress_window_t pending_window_;
+    uint32_t progressed_ = 0U;
     __aicore__ inline uint32_t context_index(uint32_t index)
     {
         return qp_ == 0U ? index : 0U;
@@ -1391,6 +1430,7 @@ __aicore__ inline void ep16_send_prepacked(__gm__ uint8_t* expert_ids, __gm__ co
                 ep16_sync<PIPE_S, PIPE_V>(EVENT_ID6);
                 asc_vf_call<ep16_wait_prepack_range_vf<L>>(dim3(32U), peers[rank], epoch, (group + 1U) * 32U, bs,
                                                            offset, sq_batch);
+                urma.progress_pending(queue);
                 ep16_sync<PIPE_V, PIPE_S>(EVENT_ID6);
                 cleanup.step();
                 urma.publish_prepared_wqe(queue);
@@ -1400,6 +1440,7 @@ __aicore__ inline void ep16_send_prepacked(__gm__ uint8_t* expert_ids, __gm__ co
         auto* tokens = ub->state.selected;
         ep16_sync<PIPE_S, PIPE_V>();
         ep16_compact_direct_tokens_simd_vf<L>(tokens, ub->state.poll.result, ub->state.routes, peer, bs);
+        if (bs) urma.progress_ready(0U);
         ep16_sync<PIPE_V, PIPE_S>();
         const uint32_t count = ub->state.poll.result[0];
         if (count) {
