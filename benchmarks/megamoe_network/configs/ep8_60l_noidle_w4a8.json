@@ -1,0 +1,25 @@
+{
+  "model": {
+    "hidden": 5120,
+    "intermediate_hidden": 2048,
+    "num_experts": 64,
+    "num_topk": 6,
+    "num_shared_experts": 1
+  },
+  "bs": 512,
+  "seed": 1234,
+  "warmup": 5,
+  "rounds": 50,
+  "layers": 60,
+  "weight_sets": 8,
+  "routing_sets": 1,
+  "routing": "balanced",
+  "activation_clamp": 10.0,
+  "route_weight_before_quant": true,
+  "round_idle_us": 0,
+  "round_sync": "none",
+  "steps": [
+    {"name": "moe8", "op": "w4a8", "idle_us": 0}
+  ],
+  "profile": {"ranks": [0]}
+}
