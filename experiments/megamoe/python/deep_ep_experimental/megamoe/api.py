@@ -35,7 +35,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 19:
+    if getattr(extension, "api_protocol", None) != 20:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     # Device code is compiled on demand from the sources bundled in the core
     # wheel, so bind the runtime compiler to that installation exactly once.
@@ -77,6 +77,14 @@ _DEFAULT_TIMEOUT = 120
 _EP32_PROTOCOL = 1
 
 
+def _group_size(group):
+    import torch.distributed as dist
+
+    if not isinstance(group, (StoreGroup, dist.ProcessGroup)):
+        raise TypeError("Pass a StoreGroup or an initialized ProcessGroup explicitly")
+    return group.size()
+
+
 class SymmBuffer:
     """Collective resource owner. All ranks construct/call/destroy in the same order.
 
@@ -84,6 +92,13 @@ class SymmBuffer:
     This Beta supports nonempty calls (with per-rank variable BS on URMA) and one in-flight operation per buffer.
     Use base to share one symmetric allocation and local Plan workspace across sequential configs.
     """
+
+    def __new__(cls, group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
+                num_shared_experts=0, mma_type="fp8xfp4", activation="swiglu", base=None, *,
+                ranks_per_node=0, topk_weights_type=0, **kwargs):
+        if cls is SymmBuffer and mma_type == "mxfp4xfp4_int8xint4":
+            return object.__new__(_LiquidBuffer)
+        return object.__new__(cls)
 
     def __init__(
         self,
@@ -102,11 +117,8 @@ class SymmBuffer:
         topk_weights_type: int = 0,
     ):
         import torch
-        import torch.distributed as dist
 
-        if not isinstance(group, (StoreGroup, dist.ProcessGroup)):
-            raise TypeError("Pass a StoreGroup or an initialized ProcessGroup explicitly")
-        size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
+        size = _group_size(group)
         from .backend import select_backend
 
         self._backend_name = select_backend(group, num_max_tokens_per_rank, ranks_per_node)
@@ -273,15 +285,14 @@ class SymmBuffer:
     def _allocate_inputs(self):
         import torch
 
-        self.x = torch.empty(
-            (self.num_max_tokens_per_rank, self.hidden), dtype=torch.float8_e4m3fn, device=self._device
-        )
-        self.x_sf = torch.empty(
-            (self.num_max_tokens_per_rank, self.hidden // 64), dtype=torch.int16, device=self._device
-        )
-        self.topk_idx = torch.empty(
-            (self.num_max_tokens_per_rank, self.num_topk), dtype=torch.int64, device=self._device
-        )
+        b, h, k = self.num_max_tokens_per_rank, self.hidden, self.num_topk
+        if self._backend_name == "liquid":
+            x_dtype, sf_dtype, sf_cols, idx_dtype = torch.int8, torch.float32, 1, torch.int32
+        else:
+            x_dtype, sf_dtype, sf_cols, idx_dtype = torch.float8_e4m3fn, torch.int16, h // 64, torch.int64
+        self.x = torch.empty((b, h), dtype=x_dtype, device=self._device)
+        self.x_sf = torch.empty((b, sf_cols), dtype=sf_dtype, device=self._device)
+        self.topk_idx = torch.empty((b, k), dtype=idx_dtype, device=self._device)
         self.topk_weights = torch.empty_like(self.topk_idx, dtype=torch.float32)
 
     def _ensure_alive(self):
@@ -951,3 +962,222 @@ def fp8_fp4_mega_moe(
         cumulative_stats=cumulative_local_expert_recv_stats,
         activation_clamp=activation_clamp,
     )
+
+
+class _LiquidRuntime:
+    """Single-rank plan owns its local window; no SHMEM session to close."""
+    world_size = 1
+
+    def __init__(self, capacity, device):
+        self.capacity = capacity
+        self.stream = npu_api().current_stream(device)
+        self.closed = False
+
+    def ensure_alive(self):
+        if self.closed:
+            raise RuntimeError("Buffer runtime has been destroyed")
+
+    def close(self):
+        self.stream.synchronize()
+        self.closed = True
+
+
+class _LiquidBuffer(SymmBuffer):
+    def __init__(
+        self, group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
+        num_shared_experts=0, mma_type="mxfp4xfp4_int8xint4", activation="swiglu", base=None, *,
+        ranks_per_node=0, topk_weights_type=0, rotate_block=None, timeout=120, debug_collectives=False,
+        need_grad=False,
+    ):
+        import torch
+
+        size = _group_size(group)
+        rank = group.rank()
+        error = None
+        try:
+            integer("num_experts", num_experts, 1, 16384)
+            integer("num_max_tokens_per_rank", num_max_tokens_per_rank, 1, 65536)
+            integer("num_topk", num_topk, 1, min(8, num_experts))
+            integer("hidden", hidden, 128, 16384)
+            integer("intermediate_hidden", intermediate_hidden, 128, 16384)
+            integer("num_shared_experts", num_shared_experts, 0, 0)
+            integer("world_size", size, 1, 128)
+            integer("ranks_per_node", ranks_per_node, 0, size)
+            integer("timeout", timeout, 1, 3600)
+            if activation != "swiglu":
+                raise ValueError("mxfp4xfp4_int8xint4 supports SwiGLU only")
+            if need_grad:
+                raise ValueError("mxfp4xfp4_int8xint4 is inference-only")
+            if base is not None or topk_weights_type != 0:
+                raise ValueError("Liquid requires its own symmetric window and post-GMM2 routing")
+            if hidden % 128 or intermediate_hidden % 128:
+                raise ValueError("hidden and intermediate_hidden must be divisible by 128")
+            if rotate_block is not None:
+                if type(rotate_block) is not int or rotate_block not in (32, 64, 128, 256):
+                    raise ValueError("rotate_block must be 32, 64, 128 or 256")
+                if hidden % rotate_block:
+                    raise ValueError("hidden must be divisible by rotate_block")
+            if num_experts % size or not 1 <= num_experts // size <= 128:
+                raise ValueError("Experts must divide EP, with 1..128 local experts")
+            if ranks_per_node and size % ranks_per_node:
+                raise ValueError("ranks_per_node must divide EP")
+            if type(debug_collectives) is not bool:
+                raise TypeError("debug_collectives must be bool")
+        except (ValueError, TypeError) as failure:
+            error = str(failure)
+        collective_check(group, "configuration", error, (
+            num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
+            mma_type, rotate_block, ranks_per_node, timeout, debug_collectives,
+        ))
+        self._device = torch.device(f"npu:{npu_api().current_device()}")
+        ext = _extension()
+        capacity = ext.buffer_size(size, num_experts // size, num_max_tokens_per_rank, num_topk,
+                                   hidden, backend="liquid", intermediate=intermediate_hidden)
+        self._lock = threading.RLock()
+        self._backend_name = "liquid"
+        self._destroyed = False
+        self._owns_runtime = True
+        self._plan = self._plan_bs = None
+        self._liquid_last_backend = ""
+        self.group, self.num_experts = group, num_experts
+        self.num_max_tokens_per_rank, self.num_topk = num_max_tokens_per_rank, num_topk
+        self.hidden, self.intermediate_hidden = hidden, intermediate_hidden
+        self.num_shared_experts, self.mma_type = num_shared_experts, mma_type
+        self.ranks_per_node, self.rotate_block = ranks_per_node, rotate_block
+        self.need_grad = False
+        self.x = self.x_sf = self.topk_idx = self.topk_weights = None
+        error = None
+        try:
+            self.allocate_inputs()
+        except Exception as failure:
+            error = str(failure)
+        collective_check(group, "input allocation", error)
+        if size > 1:
+            self._runtime = _MegaRuntime(group, capacity, timeout, debug_collectives=debug_collectives)
+        else:
+            self._runtime = _LiquidRuntime(capacity, self._device)
+        try:
+            self._check_ready()
+            address = require_native("MegaMoE").megamoe_workspace_address(self._runtime.native) if size > 1 else 0
+            self._plan = ext.Plan(
+                self.x, intermediate_hidden, num_topk, num_experts // size, size, num_max_tokens_per_rank,
+                False, 0, ranks_per_node, 0, address, capacity, local_rank=rank, backend="liquid",
+            )
+        except Exception as failure:
+            error = str(failure)
+        try:
+            collective_check(group, "Liquid plan allocation", error)
+        except Exception:
+            self.destroy()
+            raise
+
+    def _check_ready(self):
+        self._ensure_alive()
+        runtime = self._runtime
+        caller = npu_api().current_stream(self._device)
+        if caller != runtime.stream:
+            caller.wait_stream(runtime.stream)
+            runtime.stream = caller
+
+    def allocate_inputs(self):
+        if hasattr(self, "_runtime"):
+            self._ensure_alive()
+        if self.x is None:
+            self._allocate_inputs()
+        return self
+
+    def prepare(self, bs):
+        """Compatibility only: validate BS without rebuilding the capacity-sized plan."""
+        with self._lock:
+            error = None
+            try:
+                self._check_ready()
+                integer("BS", bs, 1, self.num_max_tokens_per_rank)
+            except (ValueError, RuntimeError) as failure:
+                error = str(failure)
+            collective_check(self.group, "prepare", error, bs)
+            self._plan_bs = bs
+        return self
+
+    def validate_inputs(self, bs, *, x=None, x_scale=None):
+        from .validation import _validate_liquid_inputs
+        with self._lock:
+            error = None
+            try:
+                self._check_ready()
+                _validate_liquid_inputs(self, bs, x=x, x_scale=x_scale)
+            except Exception as failure:
+                error = str(failure)
+            collective_check(self.group, "input preflight", error, (bs, x is not None))
+            self._plan_bs = bs
+
+    @property
+    def last_launched_backend(self):
+        return self._liquid_last_backend
+
+    @property
+    def workspace_bytes(self):
+        return self._plan.workspace_bytes if self._plan is not None else 0
+
+    @property
+    def symmetric_buffer_bytes(self):
+        return getattr(self._runtime, "capacity", 0)
+
+    num_bytes = symmetric_buffer_bytes
+
+    @property
+    def timer_enabled(self):
+        return True
+
+    def allocate_timer(self, *, bs=None):
+        return super().allocate_timer()
+
+    def destroy(self):
+        with self._lock:
+            if self._destroyed:
+                return
+            self._runtime.close()
+            self._plan = self._plan_bs = None
+            self.x = self.x_sf = self.topk_idx = self.topk_weights = None
+            self._liquid_last_backend = ""
+            self._destroyed = True
+
+
+def liquid_mega_moe(
+    y, weights, sym_buffer, cumulative_local_expert_recv_stats=None, *,
+    x=None, x_scale=None, activation_clamp=None, timer=None,
+) -> None:
+    """Write BF16 y using the buffer's capacity-sized plan; x/x_scale may override its INT8 input."""
+    import torch
+    from .weights import _Mxfp4LiquidWeights
+    from .validation import _validate_liquid_inputs, _validate_weights_for_buffer
+
+    if activation_clamp not in (None, 0, 0.0):
+        raise NotImplementedError("mxfp4 liquid recipe fixes the default SwiGLU formula")
+    if getattr(sym_buffer, "mma_type", None) != "mxfp4xfp4_int8xint4":
+        raise TypeError("Liquid forward requires mma_type='mxfp4xfp4_int8xint4'")
+    if not isinstance(weights, _Mxfp4LiquidWeights):
+        raise TypeError("Use prepare_weights_for_mega_moe(w1, w2, smooth2) for Liquid")
+    with sym_buffer._lock, torch.no_grad():
+        runtime = sym_buffer._runtime
+        sym_buffer._check_ready()
+        if y.ndim != 2 or y.dtype != torch.bfloat16 or y.requires_grad or not y.is_contiguous() or y.device != sym_buffer._device:
+            raise ValueError("y must be contiguous inference-only BF16 [BS,H] on the buffer device")
+        bs = int(y.shape[0])
+        if not 1 <= bs <= sym_buffer.num_max_tokens_per_rank or y.shape[1] != sym_buffer.hidden:
+            raise ValueError("y must be [BS,H] within buffer capacity")
+        # As for the other collectives, ranks switch batch sizes together. A verified
+        # batch can be launched repeatedly (including graph capture) without a host round trip.
+        if runtime.world_size > 1 and sym_buffer._plan_bs != bs:
+            if getattr(npu_api(), "is_current_stream_capturing", lambda: False)():
+                raise RuntimeError("Validate this BS collectively with validate_inputs before graph capture")
+            collective_check(sym_buffer.group, "Liquid forward BS", None, bs)
+            sym_buffer._plan_bs = bs
+        _validate_liquid_inputs(sym_buffer, bs, x=x, x_scale=x_scale, check_values=False)
+        _validate_weights_for_buffer(weights, sym_buffer, sym_buffer.num_experts // runtime.world_size)
+        sym_buffer._plan.mxfp4_liquid_mega_moe(
+            y, x if x is not None else sym_buffer.x, x_scale if x_scale is not None else sym_buffer.x_sf,
+            sym_buffer.topk_idx, sym_buffer.topk_weights, *weights.device_native(sym_buffer._device),
+            weights.w1_rotate_block, cumulative_local_expert_recv_stats, timer,
+        )
+        sym_buffer._liquid_last_backend = "fused_mxfp4_liquid"

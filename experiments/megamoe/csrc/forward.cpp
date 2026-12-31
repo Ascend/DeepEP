@@ -2,6 +2,8 @@
 // Modified by SimpleBright_Man 2026
 
 #include "forward.hpp"
+#include "plan_liquid.hpp"
+#include "kernels/mega_moe/liquid/cycle_trace.hpp"
 #include "csrc_ep32/forward.hpp"
 #include "kernel_launch.hpp"
 #include "urma_dual_path.hpp"
@@ -584,7 +586,7 @@ struct UrmaWorkspace {
 Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
            uint64_t symmetric_address, int64_t symmetric_bytes, const std::string& backend, int64_t topk_weights_type,
-           int64_t private_offset, uint32_t domain, Plan* base_plan)
+           int64_t private_offset, uint32_t domain, Plan* base_plan, int64_t local_rank)
     : backend_(backend == "urma" ? Backend::Urma : Backend::Mte),
       topk_weights_type_(topk_weights_type),
       ffts_(ffts),
@@ -601,6 +603,10 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
       symmetric_bytes_(symmetric_bytes)
 {
     TORCH_CHECK(topk_weights_type == 0 || topk_weights_type == 1, "topk_weights_type must be 0 or 1");
+    if (backend == "liquid") {
+        init_liquid(example, max_tokens, intermediate, topk, experts, local_rank, world, symmetric_address, symmetric_bytes);
+        return;
+    }
     TORCH_CHECK(backend == "mte" || backend == "urma" || backend == "ep32", "Unknown MegaMoE backend");
     CheckTensor(example, 2, "plan input");
     TORCH_CHECK(example.size(0) > 0 && example.size(0) <= max_tokens, "BS outside allocated capacity");
@@ -711,6 +717,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     float activation_clamp, c10::optional<torch::Tensor> routed_table, c10::optional<torch::Tensor> shared_table,
     bool shared_is_nz, c10::optional<torch::Tensor> cumulative)
 {
+    TORCH_CHECK(!liquid_, "Use deep_ep_experimental.megamoe.liquid_mega_moe for a Liquid plan");
     CheckTensor(x, 2, "x");
     CheckTensor(topk_ids, 2, "topk_ids");
     CheckTensor(topk_weights, 2, "topk_weights");
@@ -1011,6 +1018,11 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
 
 torch::Tensor allocate_timer(torch::Tensor example, const std::string& backend)
 {
+    if (backend == "liquid") {
+        CheckTensor(example, 2, "Liquid timer example");
+        return torch::zeros({3 * int64_t(GetPlatformInfo().aic), int64_t(MegaMoeLiquid::cycleTraceStride)},
+                            example.options().dtype(torch::kInt64));
+    }
 #ifndef DEEPEP_MEGAMOE_TIMER
     TORCH_CHECK(false, "Rebuild with DEEPEP_MEGAMOE_TIMER=ON before allocating timer");
 #endif
@@ -1028,8 +1040,9 @@ torch::Tensor allocate_timer(torch::Tensor example, const std::string& backend)
 }
 
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,
-                    const std::string& backend, int64_t topk_weights_type)
+                    const std::string& backend, int64_t topk_weights_type, int64_t intermediate)
 {
+    if (backend == "liquid") return liquid_buffer_size(tokens, hidden, intermediate, topk, experts, world);
     if (backend == "ep32") return megamoe_ep32::layout(experts, tokens, topk, hidden)[0];
     TORCH_CHECK(topk_weights_type == 0 || topk_weights_type == 1, "topk_weights_type must be 0 or 1");
     TORCH_CHECK(backend == "mte" || backend == "urma" || backend == "ep32", "Unknown MegaMoE backend");

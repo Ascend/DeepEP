@@ -3,7 +3,7 @@
 
 # MegaMoE is an optional Torch-bound extension. Its device code is compiled at
 # runtime through DeepJIT from the kernel sources shipped in the wheel, so this
-# target only builds the Host module; no Bisheng device library is produced.
+# target builds their Host module. Liquid adds its AOT device library below.
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Headers.cmake")
 ascend_deepep_find_mega_moe_headers()
 execute_process(COMMAND "${Python_EXECUTABLE}" -c
@@ -111,4 +111,56 @@ target_link_libraries(megamoe_ext PRIVATE ${TORCH_LIBRARIES} "${TORCH_PYTHON_LIB
 target_link_directories(megamoe_ext PRIVATE "${ASCEND_HOME_PATH}/lib64")
 target_link_libraries(megamoe_ext PRIVATE platform tiling_api hcomm c_sec ${CMAKE_DL_LIBS})
 target_link_options(megamoe_ext PRIVATE -Wl,-z,relro,-z,now,-z,noexecstack)
+
+# Liquid is compiled ahead of time: the three shape variants have distinct device symbols.
+set(liquid_dir "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/liquid")
+find_program(liquid_bisheng bisheng PATHS "${ASCEND_HOME_PATH}/tools/bisheng_compiler/bin" "${ASCEND_HOME_PATH}/bin" NO_DEFAULT_PATH REQUIRED)
+set(liquid_flags -O2 -std=c++17 -fPIC -xasc --npu-arch=dav-3510
+    --cce-auto-infer-kernel-type=false --cce-auto-sync=off -ffp-contract=off
+    -DCATLASS_ARCH=3510 -DL2_CACHE_HINT -DENABLE_TENSOR_API -DNOT_DYNAMIC_COMPILE
+    -DHIGH_PERFORMANCE=1 -DDETERMINISTIC_MODE=0)
+foreach(path IN LISTS beta_include)
+    list(APPEND liquid_flags "-I${path}")
+endforeach()
+list(APPEND liquid_flags "-I${ASCEND_HOME_PATH}/${DEEPEP_HOST_PROCESSOR}-linux/asc/include")
+find_file(liquid_api_version ascendc_api_version.h PATHS "${ASCEND_HOME_PATH}/compiler/tikcpp/tikcfw/lib"
+    "${ASCEND_HOME_PATH}/${DEEPEP_HOST_PROCESSOR}-linux/tikcpp/tikcfw/lib" NO_DEFAULT_PATH)
+if(liquid_api_version)
+    file(STRINGS "${liquid_api_version}" line REGEX "^#define ASCENDC_API_VERSION [0-9]+")
+    string(REGEX REPLACE ".*ASCENDC_API_VERSION ([0-9]+).*" "\\1" version "${line}")
+    list(APPEND liquid_flags "-DASCENDC_API_VERSION=${version}")
+endif()
+option(DEEPEP_LIQUID_FINE_TRACE "Enable Liquid per-core diagnostic events" OFF)
+if(DEEPEP_LIQUID_FINE_TRACE)
+    list(APPEND liquid_flags -DDEEPEP_LIQUID_FINE_TRACE=1)
+    target_compile_definitions(megamoe_ext PRIVATE DEEPEP_LIQUID_FINE_TRACE=1)
+endif()
+
+file(GLOB liquid_headers CONFIGURE_DEPENDS "${liquid_dir}/*.hpp")
+set(liquid_objects)
+foreach(role IN ITEMS kept small large)
+    set(role_flags "-Dmega_moe_liquid_kernel_do=mega_moe_liquid_${role}_do")
+    if(role STREQUAL "small")
+        list(APPEND role_flags -DDEEPEP_LIQUID_LOCAL_A2=1 -DMegaMoeLiquid=MegaMoeLiquidSmall)
+    elseif(role STREQUAL "large")
+        list(APPEND role_flags -DDEEPEP_LIQUID_PRIVATE_ROWS=1 -DMegaMoeLiquid=MegaMoeLiquidLarge)
+    endif()
+    set(obj "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_liquid_${role}.o")
+    add_custom_command(OUTPUT "${obj}" COMMAND "${liquid_bisheng}" ${liquid_flags} ${role_flags}
+        -c "${liquid_dir}/mega_moe_liquid.cpp" -o "${obj}"
+        DEPENDS "${liquid_dir}/mega_moe_liquid.cpp" ${liquid_headers}
+            "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_common/catlass_gmm/resource.hpp" VERBATIM)
+    list(APPEND liquid_objects "${obj}")
+endforeach()
+set(liquid_lib "${CMAKE_CURRENT_BINARY_DIR}/libmegamoe_kernel.so")
+add_custom_command(OUTPUT "${liquid_lib}"
+    COMMAND "${liquid_bisheng}" -shared --cce-fatobj-link ${liquid_objects}
+        "-L${ASCEND_HOME_PATH}/lib64" -Wl,--no-as-needed -lruntime -lascendcl -Wl,--as-needed
+        -Wl,-soname,libmegamoe_kernel.so -o "${liquid_lib}"
+    DEPENDS ${liquid_objects} VERBATIM)
+add_custom_target(megamoe_liquid_device DEPENDS "${liquid_lib}")
+add_dependencies(megamoe_ext megamoe_liquid_device)
+target_sources(megamoe_ext PRIVATE csrc/plan_liquid.cpp "${liquid_dir}/shape_dispatch.cpp")
+target_link_libraries(megamoe_ext PRIVATE "${liquid_lib}")
+install(FILES "${liquid_lib}" DESTINATION ../deep_ep_experimental/megamoe)
 install(TARGETS megamoe_ext LIBRARY DESTINATION ../deep_ep_experimental/megamoe)

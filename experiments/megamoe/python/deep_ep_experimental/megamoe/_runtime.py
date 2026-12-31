@@ -9,7 +9,7 @@ from deep_ep._runtime import Runtime
 class _MegaRuntime(Runtime):
     _megamoe = True
 
-    def __init__(self, group, capacity, timeout=120, *, backend="mte"):
+    def __init__(self, group, capacity, timeout=120, *, backend="mte", debug_collectives=False):
         self._megamoe_backend = backend
         self._ranks_per_node = 16 if backend == "ep32" else 0
-        super().__init__(group, capacity, timeout)
+        super().__init__(group, capacity, timeout, debug_collectives=debug_collectives)

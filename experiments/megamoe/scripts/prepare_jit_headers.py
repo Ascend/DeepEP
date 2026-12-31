@@ -104,6 +104,7 @@ def prepare(csrc, output, catlass, shmem):
             external_roots.append(shmem / sub)
     headers = sorted(
         path for path in kernels.rglob("*") if path.is_file() and path.suffix in {".h", ".hpp"}
+        and not path.is_relative_to(kernels / "mega_moe/liquid")
     )
     if not headers:
         raise RuntimeError(f"no device headers under {kernels}")
