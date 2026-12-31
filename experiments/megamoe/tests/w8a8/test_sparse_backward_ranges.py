@@ -86,6 +86,7 @@ struct FusedTrain {
     std::vector<U> count, replayed;
     U GetBlockNum() const { return workers; }
     bool HasSavedGateUp(U) const { return false; }
+    template <class Args> bool UsesWaveBackwardParams(const Args&) const { return false; }
     U Begin(U) const { return 0; }
     U Rows(U e) const { return e == 1 ? 0 : a.world * perPeer; }
     U I32(U, uint64_t row) const { return row / perPeer; }

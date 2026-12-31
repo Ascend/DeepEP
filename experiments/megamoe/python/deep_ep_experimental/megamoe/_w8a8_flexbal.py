@@ -235,7 +235,7 @@ def _physical_weight_planes(
         shapes = tuple(value.shape for value in inputs)
     # GMM1 recompute saves the invocation's physical (or guest-only) W1 in autograd.
     # Allocate W1/S1 independently so retaining it does not pin W2/S2 or get overwritten.
-    save_for_recompute = not backward and owner.gmm1_save_type == "none"
+    save_for_recompute = not backward and getattr(owner, "gmm1_save_type", "bf16") == "none"
 
     def alloc_group(sub_shapes, sub_inputs, persistent):
         sub_key = tuple((tuple(shape), value.dtype) for shape, value in zip(sub_shapes, sub_inputs))

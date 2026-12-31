@@ -3,6 +3,8 @@
 
 """Autograd and per-call state for the W8A8 training path."""
 
+from __future__ import annotations
+
 from typing import NamedTuple
 
 import torch

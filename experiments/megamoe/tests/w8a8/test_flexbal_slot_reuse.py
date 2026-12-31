@@ -578,7 +578,7 @@ def test_flexbal_raw_registration_and_recompute_bytes(backend, monkeypatch, f):
                 np.testing.assert_array_equal(a.data, e.data)
         buf.gmm1_save_type = "none"
         mapping = Tensor(np.array([[0, 1, -1, -1], [2, 3, -1, -1]], np.int32), "int32")
-        assert not api._flexbal_direct_home(buf)
+        assert api._flexbal_direct_home(buf)
         physical, _, _ = flex._physical_weight_planes(buf, mapping, staged[0].forward_pair, staged[1].forward_pair)
         # Emulate a guest pull into the retained physical W1. Reusing the
         # symmetric slot for dgrad must leave both halves of this snapshot intact.
@@ -737,8 +737,10 @@ def test_flexbal_route_b_ordinary_weights_auto_staged_to_single_slot(backend, mo
             if recompute:
                 received = bwd_plan.backward.call_args.args[7]
                 assert len(received) == 6
-                for value, ref in zip(received[4:], ord_prepared[0].forward_pair, strict=True):
-                    np.testing.assert_array_equal(value.data[:home], ref.data)
+                home_weights = bwd_plan.backward.call_args.kwargs["home_weights"]
+                assert len(home_weights) == 6
+                for value, ref in zip(home_weights[4:], ord_prepared[0].forward_pair, strict=True):
+                    np.testing.assert_array_equal(value.data, ref.data)
             expected_fill = 61 if layer_idx == 1 else 21
             assert np.all(backing[:w1_dgrad_bytes] == expected_fill)
 
