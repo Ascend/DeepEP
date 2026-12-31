@@ -34,13 +34,8 @@ def test_no_group_does_not_read_inputs():
     assert make_buffer()._notify_low_latency(object(), 32) is None
 
 
-@pytest.mark.parametrize("h,e,k", [(32, 16, 1), (3584, 384, 7), (3840, 384, 2), (4096, 640, 8), (8192, 1024, 8)])
-@pytest.mark.parametrize("smooth", [False, True])
-@pytest.mark.parametrize("capturing", [False, True])
-@pytest.mark.parametrize(
-    "b,capacity", [(0, 16), (1, 16), (7, 16), (10, 16), (32, 32), (10, 80), (448, 512), (512, 512)]
-)
-def test_ep16_dispatch_for_every_shape(monkeypatch, h, e, k, smooth, capturing, b, capacity):
+def _mock_ll_buffer(monkeypatch, capturing, world):
+    from deep_ep.backends.ubx import elastic as ubx
 
     device = SimpleNamespace(type="npu", index=0)
     caller = SimpleNamespace(device=0, npu_stream=1)
@@ -50,6 +45,11 @@ def test_ep16_dispatch_for_every_shape(monkeypatch, h, e, k, smooth, capturing, 
     class Tensor:
         def __init__(self, shape, dtype="torch.bfloat16", device=device):
             self.shape, self.dtype, self.device = shape, dtype, device
+
+        requires_grad = False
+
+        def is_contiguous(self):
+            return True
 
         def record_stream(self, stream):
             pass
@@ -75,12 +75,25 @@ def test_ep16_dispatch_for_every_shape(monkeypatch, h, e, k, smooth, capturing, 
         finally:
             active[0] = previous
 
-    npu = SimpleNamespace(stream=stream, current_device=lambda: 0,
-                          current_stream=lambda _: active[0], Event=Event,
-                          is_current_stream_capturing=lambda: capturing)
-    torch = SimpleNamespace(Tensor=Tensor, empty=Tensor, int8="torch.int8", int32="torch.int32",
-                            int64="torch.int64", float32="torch.float32")
+    npu = SimpleNamespace(
+        stream=stream,
+        current_device=lambda: 0,
+        current_stream=lambda _: active[0],
+        Event=Event,
+        is_current_stream_capturing=lambda: capturing,
+    )
+    torch = SimpleNamespace(
+        Tensor=Tensor,
+        empty=Tensor,
+        int8="torch.int8",
+        int32="torch.int32",
+        int64="torch.int64",
+        float32="torch.float32",
+    )
+    torch.bfloat16, torch.float16 = "torch.bfloat16", "torch.float16"
     monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setattr(ubx, "npu_api", lambda: npu)
+    monkeypatch.setattr(ubx, "require_native", lambda _: native)
     monkeypatch.setattr(elastic, "npu_api", lambda: npu)
     monkeypatch.setattr(events, "npu_api", lambda: npu)
 
@@ -89,16 +102,40 @@ def test_ep16_dispatch_for_every_shape(monkeypatch, h, e, k, smooth, capturing, 
         assert len(args) == 9
         launches.append(tensors)
 
-    native = SimpleNamespace(dispatch_low_latency=launch)
+    native = SimpleNamespace(
+        dispatch_low_latency=launch,
+        low_latency_put_route_tag=ubx._PUT_ROUTE_TAG,
+        low_latency_core_config=lambda: {"active_aiv": 56},
+    )
     monkeypatch.setattr(elastic, "require_native", lambda _: native)
     runtime = SimpleNamespace(
-        rank=0, world_size=16, closed=True, ll_backend="rdma", native=object(), stream=comm,
-        notify_lock=threading.Lock(), notify_failed=False, notify_inflight=None,
+        rank=0,
+        world_size=world,
+        closed=True,
+        ll_backend="rdma",
+        native=object(),
+        stream=comm,
+        ensure_alive=lambda: None,
+        device=0,
+        notify_lock=threading.Lock(),
+        notify_failed=False,
+        notify_inflight=None,
         low_latency_comm_args=Tensor((1024,), "torch.uint8"),
         prepare_low_latency_dispatch=lambda *args: initializations.append(args),
     )
     buffer = elastic.ElasticBuffer.__new__(elastic.ElasticBuffer)
     buffer._runtime, buffer._handle_token = runtime, object()
+    return buffer, runtime, native, Tensor, launches, initializations
+
+
+@pytest.mark.parametrize("h,e,k", [(32, 16, 1), (3584, 384, 7), (3840, 384, 2), (4096, 640, 8), (8192, 1024, 8)])
+@pytest.mark.parametrize("smooth", [False, True])
+@pytest.mark.parametrize("capturing", [False, True])
+@pytest.mark.parametrize(
+    "b,capacity", [(0, 16), (1, 16), (7, 16), (10, 16), (32, 32), (10, 80), (448, 512), (512, 512)]
+)
+def test_ep16_dispatch_for_every_shape(monkeypatch, h, e, k, smooth, capturing, b, capacity):
+    buffer, runtime, _, Tensor, launches, initializations = _mock_ll_buffer(monkeypatch, capturing, 16)
     hidden = Tensor((b, h), "torch.bfloat16" if smooth else "torch.float8_e4m3fn")
     scales = None if smooth else Tensor((b, (h + 127) // 128), "torch.float32")
     table = Tensor((1, h), "torch.float32") if smooth else None
@@ -134,6 +171,74 @@ def test_ep16_dispatch_for_every_shape(monkeypatch, h, e, k, smooth, capturing, 
     assert not {"token_type", "relay_read_index", "source_mask"}.intersection(tensors)
     assert all(getattr(handle, name) is None for name in ("token_type", "relay_read_index", "source_mask"))
     assert initializations and not runtime.notify_failed and runtime.notify_inflight is None
+
+
+@pytest.mark.parametrize("b,h", [(1, 32), (32, 3840), (127, 4064), (511, 4096), (512, 8192)])
+def test_ep32_smooth_dispatch_handle_drives_bf16_combine(monkeypatch, b, h):
+    from deep_ep.backends.ubx import elastic as ubx
+
+    buffer, runtime, native, Tensor, launches, _ = _mock_ll_buffer(monkeypatch, True, 32)
+    capacity, experts, k = 512, 640, 8
+    rows = 32 * capacity * k
+    received, _, _, handle, _ = buffer._dispatch_low_latency(
+        Tensor((b, h)),
+        Tensor((b, k), "torch.int64"),
+        Tensor((b, k), "torch.float32"),
+        experts,
+        capacity,
+        True,
+        False,
+        {"capacity_rows": rows},
+        Tensor((1, h), "torch.float32"),
+    )
+    assert received[0].dtype == "torch.int8" and received[1].shape == (rows, 1)
+
+    def combine(session, tensors, *args):
+        assert args == (b, h, k, experts, capacity, "bfloat16", runtime.stream.npu_stream)
+        assert tensors["ep32_folds"] is launches[0]["relay_read_index"]
+        for name in ("destination_index", "send_counts"):
+            assert tensors[name] is launches[0][name]
+        assert "source_weights" not in tensors and "tiling" not in tensors
+        launches.append(tensors)
+
+    native.combine_low_latency = combine
+    for dtype in ("torch.int8", "torch.float16"):
+        with pytest.raises(ValueError, match="contiguous BF16 expert output"):
+            ubx.combine(buffer, Tensor((rows, h), dtype), handle, None, None, 0, 0, None, None, False, False)
+        assert not runtime.notify_failed and runtime.notify_inflight is None and len(launches) == 1
+    out, _, _ = ubx.combine(buffer, Tensor((rows, h)), handle, None, None, 0, 0, None, None, False, False)
+    assert len(launches) == 2 and out.shape == (b, h)
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_ep32_without_smooth_keeps_original_combine(monkeypatch, fp8):
+    from deep_ep.backends.ubx import elastic as ubx
+
+    buffer, runtime, native, Tensor, launches, _ = _mock_ll_buffer(monkeypatch, True, 32)
+    b, h, k, experts = 32, 4096, 8, 640
+    rows = 32 * b * k
+    x = Tensor((b, h))
+    if fp8:
+        x = (Tensor((b, h), "torch.float8_e4m3fn"), Tensor((b, h // 128), "torch.float32"))
+    _, _, _, handle, _ = buffer._dispatch_low_latency(
+        x,
+        Tensor((b, k), "torch.int64"),
+        Tensor((b, k), "torch.float32"),
+        experts,
+        b,
+        True,
+        False,
+        {"capacity_rows": rows},
+    )
+    tiling = Tensor((16,), "torch.uint8")
+    native.low_latency_combine_tiling = lambda *args, **kwargs: tiling
+    buffer._upload_low_latency = lambda data, device: data
+    native.combine_low_latency = lambda session, tensors, *args: launches.append(tensors)
+    ubx.combine(buffer, Tensor((rows, h)), handle, None, None, 0, 0, None, None, False, False)
+    assert launches[1]["tiling"] is tiling
+    assert "ep32_folds" not in launches[1]
+    for name in ("token_type", "relay_read_index", "source_mask", "source_weights"):
+        assert launches[1][name] is launches[0][name]
 
 
 def test_ep16_source_weights_live_prefix_and_bits(tmp_path):
