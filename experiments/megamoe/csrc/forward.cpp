@@ -16,9 +16,8 @@
 #include "kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe/common/mega_moe_dedup_layout.hpp"
-#include "kernels/mega_moe/quantized/mega_moe_optimized_launch.hpp"
-#include "kernels/mega_moe/quantized/common/mega_moe_constants.hpp"
-#include "kernels/mega_moe/quantized/mega_moe_optimized_tiling.hpp"
+#include "kernels/mega_moe/common/mega_moe_constants_quant.hpp"
+#include "mega_moe_optimized_tiling.hpp"
 
 namespace deepep::megamoe {
 

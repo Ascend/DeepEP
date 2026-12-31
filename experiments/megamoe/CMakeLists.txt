@@ -87,10 +87,10 @@ file(GLOB_RECURSE megamoe_headers CONFIGURE_DEPENDS
 list(FILTER megamoe_headers EXCLUDE REGEX "csrc/kernels/mega_moe_urma/|csrc/kernels/mega_moe_common/")
 # Keep device-only panel dependencies out of the ordinary Wave and training builds.
 file(GLOB panel_headers CONFIGURE_DEPENDS
-    "csrc/kernels/mega_moe/quantized/cube/*.hpp"
-    "csrc/kernels/mega_moe/quantized/*panel*.hpp"
-    "csrc/kernels/mega_moe/quantized/common/*panel*.hpp"
-    "csrc/kernels/mega_moe/quantized/stage/*panel*.hpp")
+    "csrc/kernels/mega_moe/cube/*.hpp"
+    "csrc/kernels/mega_moe/*panel*.hpp"
+    "csrc/kernels/mega_moe/common/*panel*.hpp"
+    "csrc/kernels/mega_moe/stage/*panel*.hpp")
 list(REMOVE_ITEM megamoe_headers ${panel_headers})
 set(megamoe_objects)
 list(APPEND megamoe_headers
@@ -104,8 +104,8 @@ add_custom_command(OUTPUT "${object}"
     DEPENDS "${entry_source}" ${megamoe_headers} VERBATIM)
 list(APPEND megamoe_objects "${object}")
 
-set(optimized_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/quantized/mega_moe.cpp")
-set(panel_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/quantized/mega_moe_panel.cpp")
+set(optimized_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/mega_moe_quant.cpp")
+set(panel_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/mega_moe_panel.cpp")
 # Each Wave entry links only its own panel launchers. Keep the original
 # template signatures and symbols for the default build.
 foreach(cores IN ITEMS 32 28)
