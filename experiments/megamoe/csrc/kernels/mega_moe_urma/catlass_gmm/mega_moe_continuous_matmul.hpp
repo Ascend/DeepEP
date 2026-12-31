@@ -66,49 +66,50 @@ struct ContinuousComputeRows {
         UrmaMegaMoeImpl::GmmKernel::StoreUb(source, rows, columns, 0b11);
     }
 
+    template <bool ReuseNz>
     __aicore__ inline void GatherDirect(AscendC::LocalTensor<uint8_t>& output, uint32_t alignedM, uint32_t tileBegin,
-                                        uint32_t tileRows, uint32_t columnBegin, uint32_t columns) const
+                                        uint32_t tileRows, uint32_t columnBegin, uint32_t columns,
+                                        UrmaMegaMoeImpl::GmmKernel::Mte2NzState& nz) const
     {
         AscendC::GlobalTensor<uint8_t> input;
         input.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(inputX));
-        if (gather) {
-            for (uint32_t i = 0U; i < gatherSegCount; ++i) {
-                const auto& seg = gatherSegs[i];
-                const auto part =
-                    UrmaMegaMoeImpl::GmmKernel::SegmentedRows::Intersect(seg.tileRow, seg.rows, tileBegin, tileRows);
-                if (part.rows == 0U) continue;
+        if constexpr (ReuseNz) nz.Configure(1U, 1U, alignedM, 0U);
+        auto copy = [&](uint32_t offset, uint64_t sourceRow, uint32_t rows) __aicore__ {
+            auto src = input[sourceRow * inputStride + columnBegin];
+            if constexpr (ReuseNz) {
+                nz.CopyA(output[offset], src, inputStride, rows, columns);
+            } else {
                 AscendC::Nd2NzParams params{};
                 params.ndNum = 1U;
-                params.nValue = part.rows;
+                params.nValue = rows;
                 params.dValue = columns;
-                params.srcNdMatrixStride = 0U;
                 params.srcDValue = inputStride;
                 params.dstNzC0Stride = alignedM;
                 params.dstNzNStride = 1U;
-                params.dstNzMatrixStride = 0U;
-                const auto offset = UrmaMegaMoeImpl::GmmKernel::SegmentedRows::AOffset(part.tileRow, 0U, tileRows);
-                const uint64_t sourceRow = seg.receiveRow + part.segmentRow;
-                AscendC::DataCopy(output[offset], input[sourceRow * inputStride + columnBegin], params);
+                AscendC::DataCopy(output[offset], src, params);
             }
+        };
+        if (!gather) {
+            copy(0U, tileBegin, tileRows);
             return;
         }
-        AscendC::Nd2NzParams params{};
-        params.ndNum = 1U;
-        params.nValue = tileRows;
-        params.dValue = columns;
-        params.srcDValue = inputStride;
-        params.dstNzC0Stride = alignedM;
-        params.dstNzNStride = 1U;
-        AscendC::DataCopy(output, input[static_cast<uint64_t>(tileBegin) * inputStride + columnBegin], params);
+        for (uint32_t i = 0U; i < gatherSegCount; ++i) {
+            const auto& seg = gatherSegs[i];
+            const auto part =
+                UrmaMegaMoeImpl::GmmKernel::SegmentedRows::Intersect(seg.tileRow, seg.rows, tileBegin, tileRows);
+            if (part.rows == 0U) continue;
+            const auto offset = UrmaMegaMoeImpl::GmmKernel::SegmentedRows::AOffset(part.tileRow, 0U, tileRows);
+            copy(offset, seg.receiveRow + part.segmentRow, part.rows);
+        }
     }
 
-    template <class TensorL1>
+    template <bool ReuseNz, class TensorL1>
     __aicore__ inline void Gather(TensorL1& dst, uint32_t tileBegin, uint32_t tileRows, uint32_t columnBegin,
-                                  uint32_t columns) const
+                                  uint32_t columns, UrmaMegaMoeImpl::GmmKernel::Mte2NzState& nz) const
     {
         auto output = dst.data().template ReinterpretCast<uint8_t>();
         const uint32_t c0Stride = tla::get<1, 1>(dst.stride()) / 32U;
-        GatherDirect(output, c0Stride, tileBegin, tileRows, columnBegin, columns);
+        GatherDirect<ReuseNz>(output, c0Stride, tileBegin, tileRows, columnBegin, columns, nz);
     }
 };
 
@@ -141,14 +142,23 @@ public:
         halfN_ = config.outputN;
     }
 
+    template <bool MnScale = false, bool ReuseNz = false>
     __aicore__ inline void Compute(uint32_t m, uint32_t n, uint32_t rows, uint32_t columns,
                                    uint64_t aCacheTag = UINT64_MAX, uint32_t nextN = UINT32_MAX)
     {
+        if constexpr (MnScale) {
+            // Only the routed down projection consumes pair-major ScaleA.
+            if (!gateUp_) {
+                Pipeline::template ComputeProjection<true, ReuseNz>(m, n, rows, columns, n, aCacheTag, nextN);
+                return;
+            }
+        }
         if (fused_) {
             // n/columns describe the logical gate (and up) width. The packed
             // weight columns and physical result contain both adjacent halves.
             const uint32_t nextWeightN = (nextN != UINT32_MAX) ? (nextN * 2U) : UINT32_MAX;
-            Pipeline::ComputeProjection(m, n * 2U, rows, columns * 2U, n * 2U, aCacheTag, nextWeightN);
+            Pipeline::template ComputeProjection<false, ReuseNz>(m, n * 2U, rows, columns * 2U, n * 2U, aCacheTag,
+                                                                 nextWeightN);
         } else {
             const uint32_t nextWeightN = gateUp_ ? UINT32_MAX : nextN;
             Pipeline::ComputeProjection(m, n, rows, columns, n, aCacheTag, nextWeightN);

@@ -25,6 +25,7 @@
 #include "kernels/mega_moe_common/epilogue/quant/mx_quant_compute_scale.hpp"
 #include "kernels/mega_moe_common/epilogue/quant/mxfp4_quant.hpp"
 #include "kernels/mega_moe_common/epilogue/quant/mxfp8_quant.hpp"
+#include "kernels/mega_moe/epilogue/quant/deepinfer_swiglu_quant.hpp"
 
 namespace ActivationQuantMsg {
 using ActMode = UrmaMegaMoeImpl::MegaMoeActMode;
@@ -86,6 +87,45 @@ public:
     __aicore__ inline void WaitAsync();
     __aicore__ inline void UpdateGlobalAddr(const BlockCoord& baseOffset);
     __aicore__ inline void UpdateNextProblem(const ProblemShape& problemShape);
+
+    // Paired routed tiles are [gate128,up128]. Shared tiles use two planar
+    // 64x256 inputs. Keep FP32 until the single E4M3 rounding in both cases.
+    template <uint32_t ScratchBase, uint32_t ScratchEnd, bool MnScale = false>
+    __aicore__ inline void StoreFp32SwiGlu(uint32_t rows, uint64_t offset, uint64_t scaleOffset)
+    {
+        static_assert(TileN == 256U && (IsInterleaved_ ? TileM == 256U : TileM == 64U));
+        constexpr uint32_t cols = IsInterleaved_ ? TileN / 2U : TileN;
+        constexpr uint32_t elements = TileM * cols;
+        static_assert(ScratchBase + elements + elements / 32U <= ScratchEnd);
+        LocalTensor<int8_t> output(TPosition::VECOUT, ScratchBase, elements);
+        LocalTensor<int8_t> scales(TPosition::VECOUT, ScratchBase + elements, elements / 32U);
+        auto* gate = reinterpret_cast<__ubuf__ bfloat16_t*>(l0cOutUbFirst_.GetPhyAddr());
+        auto* up = IsInterleaved_ ? gate + cols : reinterpret_cast<__ubuf__ bfloat16_t*>(l0cOutUbSecond_.GetPhyAddr());
+        __ubuf__ float* route = nullptr;
+        if constexpr (TopkWeightsPrefetch) {
+            route = reinterpret_cast<__ubuf__ float*>(weightUb_.GetPhyAddr());
+        }
+        MegaMoeOptimizedImpl::DeepInferSwiGluQuant<TopkWeightsPrefetch, false, false, false, 8U, 0U, MnScale>(
+            gate, up, reinterpret_cast<__ubuf__ uint8_t*>(output.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ int16_t*>(scales.GetPhyAddr()), route, rows, cols, TileN, cols, clampLimit_);
+        SetFlag<HardEvent::V_MTE3>(0);
+        WaitFlag<HardEvent::V_MTE3>(0);
+        StoreQuantOutput(quantOutputGlobal_, output, rows, offset, intermediateHiddenSize_, cols);
+        if constexpr (MnScale) {
+            // [K/64, actual M, 2] inside this fragment. The GM base already
+            // includes the activation ring slot. No extra padding for M tails.
+            static_assert(IsInterleaved_ && cols % 64U == 0U);
+            const AscendC::DataCopyExtParams params{1U, rows * (cols / 32U), 0U, 0U, 0U};
+            AscendC::DataCopyPad(quantScaleGlobal_[scaleOffset * rows], scales, params);
+        } else {
+            StoreQuantScaleCompact(quantScaleGlobal_, scales, rows, scaleOffset, intermediateHiddenScaleElements_,
+                                   cols);
+        }
+        SetFlag<HardEvent::MTE3_V>(0);
+        WaitFlag<HardEvent::MTE3_V>(0);
+        SetFlag<HardEvent::MTE3_S>(0);
+        WaitFlag<HardEvent::MTE3_S>(0);
+    }
 
 private:
     __aicore__ inline void StoreActivationTile(const BlockShape& blockShape, const BlockCoord& blockCoord,

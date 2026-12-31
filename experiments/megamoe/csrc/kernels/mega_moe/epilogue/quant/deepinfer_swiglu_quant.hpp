@@ -191,7 +191,10 @@ __simd_callee__ inline void SmoothMxLane(vector_float& x, float limit, vector_bo
     asc_select(x, z, cubic, regular);
 }
 
-template <bool ApplyRouteWeight, bool PackedFp4 = false, bool Smooth = false, bool PanelLayout = false>
+// Non-panel callers provide their own metadata stride and weight slot. URMA
+// gathers a weight in slot 0, while MTE passes the model's metadata layout.
+template <bool ApplyRouteWeight, bool PackedFp4 = false, bool Smooth = false, bool PanelLayout = false,
+          uint32_t WeightStride = 0U, uint32_t WeightIndex = 0U, bool MnScale = false>
 __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __ubuf__ bfloat16_t* upInput,
                                              __ubuf__ uint8_t* output, __ubuf__ int16_t* scales,
                                              __ubuf__ float* routeWeights, uint32_t rows, uint32_t columns,
@@ -199,6 +202,8 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
 {
     const vector_bool groupMask = asc_create_mask_b32(PAT_VL32);
     const vector_bool pairMask = asc_create_mask_b32(PAT_VL64);
+    static_assert(!ApplyRouteWeight || PanelLayout || WeightIndex < WeightStride);
+    static_assert(!MnScale || (!PackedFp4 && !PanelLayout));
     const auto upperMask = asc_not(groupMask, pairMask);
     vector_bfloat16_t zero;
     asc_duplicate_scalar(zero, 0);
@@ -225,7 +230,7 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
                 if constexpr (PanelLayout && PackedFp4) {
                     asc_loadalign_brc_postupdate(routeWeight[r], routeWeights, 1);
                 } else {
-                    const uint32_t index = PanelLayout ? (r ? second : row) : row * META_INFO_SIZE + WEIGHT_INDEX;
+                    const uint32_t index = PanelLayout ? (r ? second : row) : row * WeightStride + WeightIndex;
                     auto pointer = routeWeights + index;
                     asc_loadalign_brc_postupdate(routeWeight[r], pointer, 1);
                 }
@@ -324,9 +329,12 @@ __simd_vf__ inline void DeepInferSwiGluQuant(__ubuf__ bfloat16_t* gateInput, __u
                 vector_uint8_t packed, unused;
                 asc_intlv(packed, unused, reinterpret_cast<vector_uint8_t&>(bits[0]),
                           reinterpret_cast<vector_uint8_t&>(bits[1]));
-                // The LL projection consumes the pair plane directly in L1.
-                const uint32_t index =
-                    PanelLayout ? half * 128U + dstRow : row * (outputStride / 64U) + col / 64U + pair;
+                // Each int16 holds two E8M0 scales. Transpose whole pairs so
+                // ND2NZ sees contiguous M rows, including short fragments.
+                const uint32_t kPair = col / 64U + pair;
+                const uint32_t index = PanelLayout
+                                           ? half * 128U + dstRow
+                                           : (MnScale ? kPair * rows + row : row * (outputStride / 64U) + kPair);
                 if (valid) asc_storealign_1st(scales + index, reinterpret_cast<vector_int16_t&>(packed), 0);
             }
 #if DEEPEP_MEGAMOE_WAVE_28

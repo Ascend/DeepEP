@@ -94,6 +94,8 @@ def prepare(csrc, output, catlass, shmem):
             )
     if not headers:
         raise RuntimeError(f"no URMA device headers under {kernels}")
+    # Share the exact FP32-to-MXFP8 epilogue with the optimized AOT path.
+    headers.append(kernels / "mega_moe/epilogue/quant/deepinfer_swiglu_quant.hpp")
     output = output.resolve()
     for view, backend in BACKENDS:
         view_root = output / view / "kernels"

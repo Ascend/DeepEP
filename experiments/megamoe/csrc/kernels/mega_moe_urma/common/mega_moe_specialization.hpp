@@ -55,6 +55,13 @@ struct MegaMoeSpec {
     static constexpr uint32_t kReduceWorkers = VectorCores - kCommunicationWorkers;
     static constexpr bool kSharedBf16 = SharedMode == 1U;
     static constexpr bool kSharedFp8Nz = SharedMode == 2U;
+
+    // Select the producer and both GMM2 readers together. Capacity is the JIT
+    // plan's maximum number of routes, independent of this launch's live BS.
+    static constexpr bool kMnScaleA =
+        Ep == 8U && CubeCores == 32U && WeightsType == 1U && kSharedFp8Nz && Hidden == 5120U && Intermediate == 2304U &&
+        TopKCount == 6U && LocalExperts == 48U && (Capacity == 1024U * TopKCount || Capacity == 4096U * TopKCount);
+    static constexpr bool kReuseNz = kMnScaleA && Capacity == 1024U * TopKCount;
 };
 
 }  // namespace MegaMoeUrma

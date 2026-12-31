@@ -164,6 +164,8 @@ set(_mega_jit_identity "")
 file(GLOB_RECURSE _mega_jit_urma CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_urma/*.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_common/*.hpp")
+list(APPEND _mega_jit_urma
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/epilogue/quant/deepinfer_swiglu_quant.hpp")
 file(GLOB_RECURSE _mega_jit_catlass CONFIGURE_DEPENDS
     "${CATLASS_ROOT}/include/*.h" "${CATLASS_ROOT}/include/*.hpp"
     "${CATLASS_ROOT}/examples/common/*.h" "${CATLASS_ROOT}/examples/common/*.hpp")

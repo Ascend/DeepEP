@@ -1309,8 +1309,14 @@ public:
                     SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
                     SetCtrlSpr<60, 60>(0);
-                    op({actual, 256U, 0, 0},
-                       {int64_t(m + sub) * inter + n, int64_t(m + sub) * (inter / 32U) + n / 32U, 0, 0, 0, 0});
+                    const int64_t offset = int64_t(m + sub) * inter + n;
+                    if constexpr (S::kMnScaleA) {
+                        // Two planar input tiles end at 192 KiB. Do not alias unread up rows.
+                        op.template StoreFp32SwiGlu<highUb + 2U * planeBytes, kAiv1PersistentUbBase>(actual, offset,
+                                                                                                     offset / 32U);
+                    } else {
+                        op({actual, 256U, 0, 0}, {offset, offset / 32U, 0, 0, 0, 0});
+                    }
                 }
             }
             // The original M128 task/ready-count contract is unchanged: both

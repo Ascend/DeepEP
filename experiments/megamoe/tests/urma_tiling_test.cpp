@@ -11,6 +11,17 @@ using namespace MegaMoeUrma;
 template <uint32_t Ep, uint32_t Weights = 0>
 using Flash = MegaMoeSpec<kMaxTokensPerRank * 6, 5120, 2304, 6, 384 / Ep, Ep, Weights, 32, 64, 2>;
 
+// The activation writer and both ScaleA copy paths share a JIT policy.
+// In particular, a smaller live BS does not change a plan's GM layout.
+template <uint32_t Tokens, uint32_t Ep = 8, uint32_t Weights = 1, uint32_t Cores = 32, uint32_t Shared = 2>
+using Preweighted = MegaMoeSpec<Tokens * 6, 5120, 2304, 6, 384 / Ep, Ep, Weights, Cores, 2 * Cores, Shared>;
+
+static_assert(Preweighted<1024>::kMnScaleA && Preweighted<1024>::kReuseNz);
+static_assert(Preweighted<4096>::kMnScaleA && !Preweighted<4096>::kReuseNz);
+static_assert(!Preweighted<2048>::kMnScaleA && !Preweighted<2048>::kReuseNz);
+static_assert(!Preweighted<1024, 4>::kMnScaleA && !Preweighted<1024, 8, 0>::kMnScaleA);
+static_assert(!Preweighted<1024, 8, 1, 28>::kMnScaleA && !Preweighted<1024, 8, 1, 32, 1>::kMnScaleA);
+
 static void CheckDispatchAndReorder()
 {
     Arguments a{};
