@@ -8,7 +8,7 @@ torch = pytest.importorskip("torch")
 
 from experiments.megamoe.tests.bf16 import npu_baseline as bf  # noqa: E402
 from experiments.megamoe.tests.w8a8 import training_reference as mx  # noqa: E402
-from experiments.megamoe.tests.w8a8.run_training import clip_shared_inputs  # noqa: E402
+from experiments.megamoe.tests.w8a8.run_flexbal_training import clip_shared_inputs  # noqa: E402
 
 
 def test_w8a8_saved_state_ceil_does_not_change_bf16_reference():

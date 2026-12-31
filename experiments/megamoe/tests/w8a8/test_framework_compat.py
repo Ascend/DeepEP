@@ -9,21 +9,21 @@ from unittest.mock import Mock
 import pytest
 
 from deep_ep_experimental import megamoe
-from deep_ep_experimental.megamoe import api, _w8a8_api as w8a8_api
+from deep_ep_experimental.megamoe import api, _w8a8 as w8a8_api
 
 
 torch = pytest.importorskip("torch")
 
 
 def test_framework_import_paths():
-    from deep_ep_experimental.megamoe import _w8a8, _w8a8_flexbal
+    from deep_ep_experimental.megamoe import _w8a8_autograd
 
     assert not hasattr(megamoe, "FlexBalTrain")
-    assert hasattr(_w8a8, "PreparedW8A8Weight")
-    assert hasattr(_w8a8, "_quantize")
-    assert hasattr(_w8a8, "enqueue_shared_forward")
-    assert hasattr(_w8a8, "enqueue_shared_backward")
-    assert hasattr(_w8a8_flexbal, "_PreparedWeightsWithShared")
+    assert hasattr(_w8a8_autograd, "PreparedW8A8Weight")
+    assert hasattr(_w8a8_autograd, "_quantize")
+    assert hasattr(_w8a8_autograd, "enqueue_shared_forward")
+    assert hasattr(_w8a8_autograd, "enqueue_shared_backward")
+    assert hasattr(_w8a8_autograd, "_PreparedWeightsWithShared")
 
 
 def test_framework_signature_detection():
@@ -93,12 +93,12 @@ def test_unbalanced_buffer_accepts_framework_config(monkeypatch, mode):
 @pytest.mark.parametrize("bs,override", [(4, False), (2, False), (2, True)])
 def test_ordinary_training_views(monkeypatch, bs, override):
     """Full-batch autograd must receive the leaves; short batches still scatter gradients."""
-    from deep_ep_experimental.megamoe import _w8a8 as fast
+    from deep_ep_experimental.megamoe import _w8a8_autograd as fast
 
     monkeypatch.setattr(w8a8_api.W8A8Buffer, "__del__", lambda self: None)
     b = object.__new__(w8a8_api.W8A8Buffer)
     b.flexbal, b._w8a8_training, b.hidden = False, True, 128
-    b._training_api = w8a8_api._calls
+    b._training_api = w8a8_api
     b._runtime = SimpleNamespace(ensure_alive=lambda: None, closed=True)
     b.x = torch.ones(4, b.hidden, dtype=torch.bfloat16, requires_grad=True)
     b.topk_idx = torch.arange(8, dtype=torch.int32).reshape(4, 2)
@@ -122,7 +122,7 @@ def test_ordinary_training_views(monkeypatch, bs, override):
 
 @pytest.mark.parametrize("balanced", [False, True])
 def test_fast_wheel_dispatches_both_training_calls(monkeypatch, balanced):
-    from deep_ep_experimental.megamoe import _w8a8, _w8a8_flexbal
+    from deep_ep_experimental.megamoe import _w8a8_autograd
 
     monkeypatch.setattr(api, "build_mode", lambda: "w8a8_train")
     monkeypatch.setattr(w8a8_api.W8A8Buffer, "__init__", lambda *args, **kwargs: None)
@@ -130,13 +130,13 @@ def test_fast_wheel_dispatches_both_training_calls(monkeypatch, balanced):
     b = api.SymmBuffer(mma_type="fp8xfp8", need_grad=True, flexbal=balanced)
     assert type(b) is w8a8_api.W8A8Buffer
     b.flexbal, b._w8a8_training, b.hidden = balanced, True, 128
-    b._training_api = w8a8_api._calls
+    b._training_api = w8a8_api
     b._runtime = SimpleNamespace(ensure_alive=lambda: None, closed=True)
     b.x = torch.empty(4, b.hidden, dtype=torch.bfloat16)
     b.topk_weights = b.topk_idx = torch.empty(4, 2)
     y, w1, w2, provider = torch.empty_like(b.x), object(), object(), Mock()
     run = Mock(return_value=(y, object()))
-    monkeypatch.setattr(_w8a8_flexbal if balanced else _w8a8, "run", run)
+    monkeypatch.setattr(_w8a8_autograd, "run", run)
     assert api.mega_moe(b.x, b.topk_idx, b.topk_weights, w1, w2, b) is run.return_value
     assert api.fp8_fp4_mega_moe(y, w1, w2, b, backward_weights_provider=provider) is None
     assert run.call_count == 2
@@ -156,8 +156,8 @@ def test_fast_wheel_dispatches_both_training_calls(monkeypatch, balanced):
 @pytest.mark.parametrize("row_major", [False, True])
 @pytest.mark.parametrize("phase", ["both", "backward_recompute"])
 def test_shared_quantized_weight_views(monkeypatch, h, f, row_major, phase):
-    from deep_ep_experimental.megamoe import _w8a8 as impl
-    from deep_ep_experimental.megamoe._w8a8 import PreparedW8A8Weight
+    from deep_ep_experimental.megamoe import _w8a8_autograd as impl
+    from deep_ep_experimental.megamoe._w8a8_autograd import PreparedW8A8Weight
 
     if not hasattr(torch, "float8_e8m0fnu"):
         pytest.skip("MX scale dtype unavailable")

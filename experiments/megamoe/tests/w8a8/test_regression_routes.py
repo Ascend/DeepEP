@@ -6,7 +6,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from experiments.megamoe.tests.w8a8.run_training import regression_routes  # noqa: E402
+from experiments.megamoe.tests.w8a8.run_flexbal_training import regression_routes  # noqa: E402
 
 
 @pytest.mark.parametrize("mode", ["rank-balanced-random", "rank-balanced-empty", "rank-balanced-tails"])

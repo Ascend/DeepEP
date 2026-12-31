@@ -73,25 +73,14 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
         ? 2 * CeilDiv(like.size(0), int64_t{MegaMoeImpl::kBf16SharedDownRows}) : 0;
     const int64_t bound = backward ? std::max({coreTiles + dw2Tiles + sharedBackwardTiles, dw1Tiles, dispatchTiles})
                                    : 2 * activationTiles + sharedTiles;
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-    // Flag polls and dX peer retirement can outnumber cube tasks.
-    const int64_t diagnosticBound = flexbal
-        ? std::max<int64_t>(bound + 16, backward ? 4096 : 2048)
-        : std::max<int64_t>(bound + 16, backward ? 768 : 64);
-#else
     const int64_t diagnosticBound = bound + 16;
-#endif
     const int64_t capacity = AlignUp(std::max(diagnosticBound, int64_t{64}), int64_t{64});
     TORCH_CHECK(capacity <= kMaxCapacity, "W8A8 Timer task capacity requires ", capacity,
                 " records per type, limit ", kMaxCapacity);
     const Layout layout{static_cast<int>(groups * 3), static_cast<int>(capacity),
                         flexbal ? DYNAMIC_TYPE_COUNT : kUpstreamDynamicTypes};
     const int64_t elements = layout.Elements(!backward || !recompute);
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-    const int64_t budgetMiB = flexbal ? 1536 : 512;
-#else
     const int64_t budgetMiB = 640;
-#endif
     const int64_t requiredBytes = elements * sizeof(int64_t);
     const int64_t limitBytes = budgetMiB * 1024 * 1024;
     TORCH_CHECK(requiredBytes <= limitBytes, "W8A8 Timer exceeds its per-phase budget (",

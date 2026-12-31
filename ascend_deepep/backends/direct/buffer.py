@@ -1102,10 +1102,6 @@ class Buffer(BufferLifecycle):
         )
         return aggregated_x, aggregated_values, event
 
-    # The FlexBal API used the same arguments and handle before the upstream rename.
-    expand = permute
-    aggregate = unpermute
-
     @staticmethod
     def capture() -> EventOverlap:
         """Record an event on the current NPU stream."""

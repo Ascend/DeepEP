@@ -9,7 +9,6 @@ from .dtypes import topk_idx_t
 from .elastic import EPHandle, ElasticBuffer
 from .event import EventHandle, EventOverlap
 from ascend_deepep.token_layout import PermuteHandle
-from .expand import ExpandHandle
 from .resources import Handle, Slot, SlotState
 
 
@@ -37,7 +36,6 @@ __all__ = [
     "EventHandle",
     "EventOverlap",
     "PermuteHandle",
-    "ExpandHandle",
     "Handle",
     "Slot",
     "SlotState",

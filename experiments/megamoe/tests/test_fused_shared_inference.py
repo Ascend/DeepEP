@@ -10,7 +10,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 from deep_ep_experimental import megamoe  # noqa: E402
-from deep_ep_experimental.megamoe import api, _w8a8, _w8a8_api as w8a8_api  # noqa: E402
+from deep_ep_experimental.megamoe import api, _w8a8_autograd as _w8a8, _w8a8 as w8a8_api  # noqa: E402
 
 
 def _pair(s, n, k):
@@ -144,11 +144,11 @@ def test_merged_inference_preserves_forward_abi(inference, s, precision):
     else:
         assert args[9].shape == (1, 256, 1024) and args[10].shape == (1, 1024, 128)
     stats = torch.ones_like(counts)
-    assert megamoe.fp8_fp8_mega_moe(y, *t.weights, b, sw1, sw2, stats, x=t.x) is None
+    assert megamoe.fp8_fp4_mega_moe(y, *t.weights, b, sw1, sw2, stats, x=t.x) is None
     assert torch.equal(stats, counts + 1)
     if s:
         with pytest.raises(ValueError, match="original BF16"):
-            megamoe.fp8_fp8_mega_moe(y, *t.weights, b, sw1, sw2)
+            megamoe.fp8_fp4_mega_moe(y, *t.weights, b, sw1, sw2)
 
 
 @pytest.mark.parametrize("s", range(1, 9))
@@ -162,7 +162,7 @@ def test_separate_inference_folds_gate_and_up_before_quantization(inference, s, 
     sx = torch.full((3, h), 9, dtype=t.x.dtype)
     sy = torch.empty_like(sx) if legacy else None
     if legacy:
-        y, shared = megamoe.fp8_fp8_mega_moe(t.y, *t.weights, b, sw1, sw2, shared_x=sx, shared_out=sy)
+        y, shared = megamoe.fp8_fp4_mega_moe(t.y, *t.weights, b, sw1, sw2, shared_x=sx, shared_out=sy)
         assert shared is sy
     else:
         y, shared = megamoe.mega_moe(
@@ -203,7 +203,7 @@ def test_shared_out_only_uses_routed_input(inference):
     b = t.create(2)
     sy = torch.empty_like(t.y)
     stats = torch.zeros_like(t.counts)
-    y, shared = megamoe.fp8_fp8_mega_moe(t.y, *t.weights, b, *_shared(2, 1024, 64), stats, x=t.x, shared_out=sy)
+    y, shared = megamoe.fp8_fp4_mega_moe(t.y, *t.weights, b, *_shared(2, 1024, 64), stats, x=t.x, shared_out=sy)
     assert y is t.y and shared is sy
     assert t.forward.call_args.kwargs["shared_x"] is t.x and torch.equal(stats, t.counts)
 
@@ -212,7 +212,7 @@ def test_explicit_mx_routed_input_is_reused_for_merged_shared_inference(inferenc
     t = inference
     b = t.create(2, "mxfp8")
     x = (b.x.clone(), b.x_sf.clone())
-    assert megamoe.fp8_fp8_mega_moe(t.y, *t.weights, b, *_shared(2, 1024, 64), x=x) is None
+    assert megamoe.fp8_fp4_mega_moe(t.y, *t.weights, b, *_shared(2, 1024, 64), x=x) is None
     args = t.forward.call_args.args
     kwargs = t.forward.call_args.kwargs
     assert len(args) == 16 and args[0] is x[0] and args[1] is x[1]
@@ -231,7 +231,7 @@ def test_prequantized_shared_mx_preserves_weight_and_scale_bytes(inference, pair
     sw1, sw2 = _pair(2, 128, 192), _pair(2, 192, 64)
     for i, plane in enumerate((*sx, *sw1, *sw2)):
         plane.view(torch.uint8).random_(1, 120, generator=torch.Generator().manual_seed(i))
-    y, shared = megamoe.fp8_fp8_mega_moe(t.y, *t.weights, b, sw1, sw2, x=t.x, shared_x=sx)
+    y, shared = megamoe.fp8_fp4_mega_moe(t.y, *t.weights, b, sw1, sw2, x=t.x, shared_x=sx)
     assert y is t.y and shared.shape == (3, 192) and shared.dtype == torch.bfloat16
     t.quantize.assert_not_called()
     assert t.forward.call_args.kwargs["shared_x"] is sx[0]
@@ -257,7 +257,7 @@ def test_invalid_inference_requests_do_not_launch(inference):
 
     def reject(*weights, **kwargs):
         with pytest.raises(ValueError):
-            megamoe.fp8_fp8_mega_moe(t.y, *t.weights, b, *weights, x=t.x, **kwargs)
+            megamoe.fp8_fp4_mega_moe(t.y, *t.weights, b, *weights, x=t.x, **kwargs)
 
     reject(*sw)  # H differs without an independent input.
     reject(None, None, shared_x=sx)

@@ -56,7 +56,7 @@ def make_rebuilder(group, x, ids, p, local_experts, *, dispatch_bf16=True):
         weights = exchange(p.detach().reshape(-1).index_select(0, order))
         if dispatch_bf16:
             return exchange(x.detach().index_select(0, token_indices)), weights
-        from deep_ep_experimental.megamoe._w8a8 import _quantize
+        from deep_ep_experimental.megamoe._w8a8_autograd import _quantize
 
         values, scales = _quantize(x.detach())
         h = x.shape[1]
@@ -133,7 +133,7 @@ def compare_dispatch(group, config, tensors, ids, rebuild, expected_counts, outp
     )
 
     def measure(keep, kind="bf16"):
-        from deep_ep_experimental.megamoe._w8a8 import _quantize
+        from deep_ep_experimental.megamoe._w8a8_autograd import _quantize
 
         def pack(value):
             if value.ndim == 2 and value.dtype == torch.bfloat16 and value.shape[1] == h:

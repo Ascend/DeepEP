@@ -120,11 +120,6 @@ __aicore__ inline void FusedTrain::GradientTile(uint32_t e, uint32_t localRow, u
         if (publishFeature) SetFlag<HardEvent::MTE3_S>(EVENT_ID7);
         if (publishHp) {
             WaitFlag<HardEvent::MTE3_S>(EVENT_ID6);
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-            MegaMoeTrainTimerRestoreTask restore(timer_);
-            MegaMoeTrainTimerPassiveScope published(timer_, MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD, e,
-                localRow + base, batch, col, 128, 256, Rows(e), cols, 0x4276);
-#endif
             DataSyncBarrier<MemDsbT::ALL>();
             AscendC::AtomicAdd(HpStripeLine(e, col / 256U), static_cast<int32_t>(batch));
             DataSyncBarrier<MemDsbT::ALL>();
@@ -635,9 +630,6 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
     uint32_t dpSlot = 0U;
     DpWindow window(dpBatch ? dpBatch : DpUb::batch);
     uint32_t pendingTake = 0U;
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-    uint32_t pendingRow = 0U;
-#endif
     const auto waitCompact = []() __aicore__ {
         WaitFlag<HardEvent::V_S>(EVENT_ID4);
         WaitFlag<HardEvent::MTE2_S>(EVENT_ID4);
@@ -719,11 +711,6 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
             }
 #endif
         }
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        const bool traceDp = timer_ && FlexPipeline(MegaMoeTransport::kFlexDp);
-        MegaMoeBalance::GradientPoll reduce;
-        if (traceDp) reduce.Start(timer_, MegaMoeTrainTimer::AIV_BW_DP_SEND, 0, row, take, 0x4404);
-#endif
         LocalTensor<float> sums{TPosition::VECCALC, DpUb::sums + (stageFp32 ? shift : sendShift), kMaxBatchRows};
         if (stageFp32) SyncFunc<HardEvent::S_V>();
         PipeBarrier<PIPE_V>();
@@ -762,42 +749,22 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
                 Cast(compact, sums, RoundMode::CAST_RINT, take);
             }
             SetFlag<HardEvent::V_S>(EVENT_ID4);
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-            reduce.Stop();
-#endif
             if (pendingTake) {
                 const uint32_t prev = dpSlot ^ 1U;
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-                if (traceDp)
-                    reduce.Start(timer_, MegaMoeTrainTimer::AIV_BW_DP_SEND, 0, pendingRow, pendingTake, 0x4405);
-#endif
                 const uint32_t prevShift = sendShift + prev * DpUb::stageBytes;
                 LocalTensor<float> prevSums{TPosition::VECCALC, DpUb::sums + prevShift, kMaxBatchRows};
                 SendFlexDpRows(pendingTake, prevSums, prev, prevShift, !stageFp32);
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-                reduce.Stop();
-#endif
             }
             pendingTake = take;
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-            pendingRow = row;
-#endif
             // Never carry a staged batch across a dX poll, an assist pass
             // or the final drain. Both MTE3_S credits are joined below.
             if (pollDx || next >= rows) {
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-                if (traceDp) reduce.Start(timer_, MegaMoeTrainTimer::AIV_BW_DP_SEND, 0, row, take, 0x4405);
-#endif
                 waitCompact();
                 SendFlexDpRows(take, sums, dpSlot, shift, !stageFp32);
                 pendingTake = 0U;
             }
         } else {
             SyncFunc<HardEvent::V_S>();
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-            reduce.Stop();
-            if (traceDp) reduce.Start(timer_, MegaMoeTrainTimer::AIV_BW_DP_SEND, 0, row, take, 0x4405);
-#endif
             if (prefetchMaps) {
                 WaitFlag<HardEvent::MTE2_S>(EVENT_ID4);
             } else {
@@ -806,9 +773,6 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
             }
             SendFlexDpRows(take, sums, dpSlot, sendShift);
         }
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        reduce.Stop();
-#endif
         if (pollDx) {
             // Release both MTE3_S credits, including event 3 used for UDMA
             // submissions. The dX payload stays in GM until the final quiet.

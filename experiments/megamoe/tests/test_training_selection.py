@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from deep_ep_experimental.megamoe import api, balancing, _w8a8_api as w8a8_api
+from deep_ep_experimental.megamoe import api, balancing, _w8a8 as w8a8_api
 
 
 @pytest.mark.parametrize("positional", [True, False])
@@ -113,11 +113,11 @@ def test_route_weight_before_gmm2_validation(monkeypatch):
 @pytest.mark.parametrize("phase", ["both", "forward", "backward", "backward_recompute"])
 def test_offline_shared_phase_reaches_both_quantizers(monkeypatch, phase):
     pytest.importorskip("torch")
-    from deep_ep_experimental.megamoe import _w8a8, _w8a8_flexbal
+    from deep_ep_experimental.megamoe import _w8a8_autograd
 
     routed, shared = Mock(), Mock()
-    monkeypatch.setattr(_w8a8, "prepare_weights", routed)
-    monkeypatch.setattr(_w8a8_flexbal, "prepare_shared_weights", shared)
+    monkeypatch.setattr(_w8a8_autograd, "prepare_weights", routed)
+    monkeypatch.setattr(_w8a8_autograd, "prepare_bundled_shared_weights", shared)
     w1, w2 = SimpleNamespace(device="cpu"), object()
     pair = (object(), object())
     assert api.prepare_w8a8_weights(w1, w2, phase=phase, shared_weights=pair) is shared.return_value

@@ -222,8 +222,8 @@ int main()
     static_assert(ForwardReplicaOutstanding(24, 32, 3584, 1792) == (window ? 28 : 32 * 56));
     static_assert(ForwardReplicaOutstanding(24, 3, 7168, 2304) == (window ? 56 : 3 * 92));
     static_assert(ForwardReplicaOutstanding(15, 3, 7168, 2304) == 3 * 92);
-    // EP32 P90, six M groups per wave. R22 first needs the replica partway
-    // through wave 5. R6 finishes wave 8 exactly on the Home boundary.
+    // EP32 skewed routing, six M groups per wave. The first sample needs the
+    // replica partway through wave 5; the second finishes wave 8 on the Home boundary.
     WaveEnd r22[23], r6[23];
     BuildWaves({1654, 2387, 452, 678, 64, 1993, 247, 284, 22867, 2142}, r22);
     BuildWaves({239, 288, 301, 29, 1046, 911, 9486, 6, 13051, 7411}, r6);

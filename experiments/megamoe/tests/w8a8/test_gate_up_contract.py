@@ -5,7 +5,7 @@
 import pytest
 
 torch = pytest.importorskip("torch")
-from deep_ep_experimental.megamoe import _gate_up as unified_state, _w8a8 as unified_w8a8  # noqa: E402
+from deep_ep_experimental.megamoe import _gate_up as unified_state, _w8a8_autograd as unified_w8a8  # noqa: E402
 from deep_ep_experimental.megamoe.validation import training_clamp  # noqa: E402
 
 

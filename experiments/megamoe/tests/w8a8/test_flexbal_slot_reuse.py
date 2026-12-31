@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from deep_ep_experimental.megamoe import api as primary_api
-from deep_ep_experimental.megamoe import _w8a8_api as api
+from deep_ep_experimental.megamoe import _w8a8 as api
 from experiments.megamoe.tests.api_test_support import DTYPES, Tensor, quantized_backend as quantized_backend
 
 
@@ -157,7 +157,7 @@ def _setup_flexbal_buffer(backend, monkeypatch, *, h=1024, f=256, home=2, layers
     backend.ext.w8a8_backward_buffer_size = Mock(return_value=2 << 20)
     backend.ext.w8a8_default_udma_stages = 31
     backend.ext.training_udma_qps = Mock(return_value=32)
-    backend.ext.w8a8_balance_protocol = 5
+    backend.ext.w8a8_balance_protocol = 1
     backend.ext.bf16_balance_buffer_size = Mock(return_value=2 << 20)
     backend.ext.rank_planner_window_size = Mock(return_value=8192)
     backend.ext._StreamAllocations = lambda: SimpleNamespace(remember=lambda tensors: None)
@@ -313,16 +313,13 @@ def _setup_flexbal_buffer(backend, monkeypatch, *, h=1024, f=256, home=2, layers
             Tensor(np.zeros((rows // 64, cols, 2), np.uint8), "float8_e8m0fnu"),
         )
 
-    w8a8 = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
-    flex = importlib.import_module("deep_ep_experimental.megamoe._w8a8_flexbal")
+    flex = importlib.import_module("deep_ep_experimental.megamoe._w8a8_autograd")
     # CPU autograd tests may have imported these names before the fake backend was installed.
-    for module in (w8a8, flex):
-        monkeypatch.setattr(module, "torch", torch)
-        monkeypatch.setattr(module, "_extension", api._extension)
+    monkeypatch.setattr(flex, "torch", torch)
+    monkeypatch.setattr(flex, "_extension", api._extension)
     monkeypatch.setattr(
         flex.W8A8Function, "apply", torch.autograd.Function.apply.__func__.__get__(flex.W8A8Function, type)
     )
-    monkeypatch.setattr(w8a8, "_block_quant", quant_weight)
     monkeypatch.setattr(flex, "_block_quant", quant_weight)
     monkeypatch.setattr(flex, "validate_inputs", lambda buf, bs, x, ids, p: lambda *a, **kw: None)
 
@@ -495,7 +492,7 @@ def test_flexbal_recompute_w1_does_not_pin_w2_replica_arena(backend, monkeypatch
 
 
 def _make_ordinary_prepared(stream, home, f, h, tag):
-    w8a8 = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+    w8a8 = importlib.import_module("deep_ep_experimental.megamoe._w8a8_autograd")
 
     def pair(n, k, fill):
         return (
@@ -638,7 +635,7 @@ def test_megatron_shared_snapshot(backend, monkeypatch, phase, forward_count, dg
             return quant(weight)
 
         monkeypatch.setattr(flex, "_block_quant", observe)
-        prepared = flex.prepare_shared_weights((), masters, masters[0].device, phase=phase)
+        prepared = flex.prepare_bundled_shared_weights((), masters, masters[0].device, phase=phase)
         for actual, source in zip(calls, masters, strict=True):
             np.testing.assert_array_equal(actual, source.data[0])
             assert np.shares_memory(actual, source.data)

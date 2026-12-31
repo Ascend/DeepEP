@@ -70,9 +70,6 @@ for name in ("buffer", "elastic", "config", "_native", "event", "resources", "dt
 assert issubclass(_clos_adapter.Buffer, clos.Buffer)
 assert issubclass(_clos_adapter.ElasticBuffer, clos.ElasticBuffer)
 assert ascend_deepep.PermuteHandle is clos.PermuteHandle
-assert ascend_deepep.ExpandHandle is clos.PermuteHandle
-assert clos.Buffer.expand is clos.Buffer.permute
-assert clos.Buffer.aggregate is clos.Buffer.unpermute
 assert ascend_deepep.Config(num_sms=32).num_sms == 32
 assert isinstance(object.__new__(clos.EPHandle), ascend_deepep.EPHandle)
 assert not any(n == "deep_ep" or n.startswith("deep_ep.") for n in sys.modules)

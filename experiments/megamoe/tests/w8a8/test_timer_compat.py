@@ -24,7 +24,7 @@ KERNELS = Path(__file__).resolve().parents[2] / "csrc/kernels/mega_moe"
 
 def test_device_timer_enums():
     header = read_source(KERNELS / "timer/ascend_timer.hpp")
-    for kind, expected in (("FixedTiming", p.UNIFIED_FIXED_NAMES), ("DynamicTimingType", p.dynamic_names(55))):
+    for kind, expected in (("FixedTiming", p.UNIFIED_FIXED_NAMES), ("DynamicTimingType", p.dynamic_names(51))):
         body = re.search(r"enum " + kind + r"\s*\{(.*?)\};", header, re.S)[1]
         assert re.findall(r"^    ([A-Z0-9_]+)", body, re.M)[:-1] == expected
 

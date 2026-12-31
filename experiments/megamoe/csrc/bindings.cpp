@@ -64,16 +64,11 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(_C, module)
 {
-    module.attr("api_protocol") = 17;
+    module.attr("api_protocol") = 18;
     module.attr("build_mode") = DEEPEP_MEGAMOE_BUILD_MODE;
     module.attr("inference_enabled") = bool(DEEPEP_MEGAMOE_BUILD_INFERENCE);
     module.attr("w8a8_training_enabled") = bool(DEEPEP_MEGAMOE_BUILD_W8A8_TRAIN);
     module.attr("bf16_training_enabled") = bool(DEEPEP_MEGAMOE_BUILD_BF16_TRAIN);
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-    module.attr("timer_detail_enabled") = true;
-#else
-    module.attr("timer_detail_enabled") = false;
-#endif
     module.attr("quantized_enabled") = bool(DEEPEP_MEGAMOE_BUILD_INFERENCE);
     module.attr("jit_enabled") = bool(DEEPEP_MEGAMOE_BUILD_INFERENCE);
     module.attr("bf16_enabled") = bool(DEEPEP_MEGAMOE_BUILD_BF16_TRAIN);
@@ -109,7 +104,7 @@ PYBIND11_MODULE(_C, module)
 #undef DEEPEP_RANK_LABEL
     module.attr("rank_timer_lanes") = MegaMoeBalance::kRankBlocks;
 #endif
-    module.attr("w8a8_balance_protocol") = 5;
+    module.attr("w8a8_balance_protocol") = 1;
     module.def("rank_window_size", [](uint32_t world, uint32_t home) {
         return MegaMoeBalance::RankWindow(world, world == 8 ? MegaMoeBalance::kMaxHomeExperts : home).bytes;
     });
@@ -279,7 +274,7 @@ PYBIND11_MODULE(_C, module)
 #endif
 
 #if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
-    module.attr("balance_protocol") = 4;
+    module.attr("balance_protocol") = 1;
     module.attr("_k3_balanced_situ") = 1;
     module.attr("bf16_forward_schedule") = 0;
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),

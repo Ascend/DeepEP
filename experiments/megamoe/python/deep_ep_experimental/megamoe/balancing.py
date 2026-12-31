@@ -22,11 +22,6 @@ from ascend_deepep._runtime import integer
 from ascend_deepep._store import StoreGroup
 from . import api
 from ._rank_plan import DeviceRankPlan, RANK_PLANNERS
-from .balancing_plan import (
-    FixedOwnerPlan,
-    proportional_rank_plan,
-    plan_expert_balance,
-)
 from .validation import collective_check
 
 
@@ -121,52 +116,6 @@ def _dense_x_relay_enabled(owner, bs, online_rank, peer_home_weights):
         and b._udma_stages == 31
         and not getattr(b, "_replica_weight_udma", False)
     )
-
-
-def _gather(group, value, stage):
-    if isinstance(group, StoreGroup):
-        return group.all_gather(value, stage)
-    import torch.distributed as dist
-
-    values = [None] * dist.get_world_size(group)
-    dist.all_gather_object(values, value, group=group)
-    return values
-
-
-def remap_routes_device(logical_ids, plan: FixedOwnerPlan, source_rank: int):
-    """Stable source-local assignment ordinal; callers validate actual counts.
-
-    Each original token/TopK slot keeps its position and probability. Only its
-    destination ID changes. This function has no D2H copy or scalar .item().
-    """
-    import numpy as np
-    import torch
-
-    integer("source_rank", source_rank, 0, plan.world_size - 1)
-    if logical_ids.ndim != 2 or logical_ids.dtype != torch.int32 or not logical_ids.is_contiguous():
-        raise ValueError("logical_ids must be contiguous int32 [B,K]")
-    flat = logical_ids.reshape(-1).to(torch.int64)
-    order = torch.argsort(flat, stable=True)
-    sorted_ids = flat[order]
-    counts = torch.as_tensor(plan.source_counts[source_rank].copy(), device=flat.device, dtype=torch.int64)
-    starts = counts.cumsum(0) - counts
-    ordinal = torch.arange(flat.numel(), device=flat.device, dtype=torch.int64) - starts[sorted_ids]
-    ends = torch.as_tensor(
-        plan.source_quota[source_rank].astype(np.int64).cumsum(axis=1), device=flat.device, dtype=torch.int64
-    )
-    # Comparison avoids a backend-specific batched searchsorted requirement
-    # while preserving exact quota boundaries.
-    destination = (ordinal[:, None] >= ends[sorted_ids]).sum(dim=1)
-    slots = np.full((plan.num_experts, plan.world_size), -1, dtype=np.int64)
-    for rank in range(plan.world_size):
-        for slot, expert in enumerate(plan.physical_to_logical[rank]):
-            if expert >= 0:
-                slots[int(expert), rank] = slot
-    table = torch.as_tensor(slots, device=flat.device, dtype=torch.int64)
-    mapped = destination * plan.physical_slots + table[sorted_ids, destination]
-    physical = torch.empty_like(flat)
-    physical.scatter_(0, order, mapped)
-    return physical.reshape(logical_ids.shape).to(torch.int32)
 
 
 class BalancedBF16Buffer(api.SymmBuffer):
@@ -292,8 +241,8 @@ class BalancedBF16Buffer(api.SymmBuffer):
             signature += (symmetric_weight_layers,)
         collective_check(group, "balanced configuration", error, signature)
         ext = api._extension()
-        if getattr(ext, "balance_protocol", None) != 4:
-            raise RuntimeError("Rebuild the complete wheel from feature/megamoe-flexbal (balance protocol 4)")
+        if getattr(ext, "balance_protocol", None) != 1:
+            raise RuntimeError("Rebuild the complete MegaMoE wheel (balance protocol 1)")
         if world > 8:
             error = None
             if world > getattr(ext, "max_balance_ep_ranks", 8):
@@ -422,50 +371,6 @@ class BalancedBF16Buffer(api.SymmBuffer):
         if not bool(torch.isfinite(self.topk_weights[:bs]).all().item()):
             raise ValueError("route weights must be finite")
 
-    def _plan(self, bs, supplied=None):
-        import numpy as np
-        import torch
-
-        prefix_snapshot = supplied is None and self.planner == "moonep_rank_prefix_proportional"
-        error, counts = None, None
-        try:
-            self._validate_inputs(bs)
-            if prefix_snapshot:
-                ids = self.topk_idx[:bs]
-                if ids.numel() > self.max_recv_tokens:
-                    raise ValueError("average execution count exceeds the receive capacity")
-                outputs = self._balance.rank_outputs(ids)
-            else:
-                counts = torch.bincount(self.topk_idx[:bs].reshape(-1).to(torch.int64), minlength=self.num_experts)
-                counts = counts.cpu().tolist()
-            if supplied is not None and not isinstance(supplied, FixedOwnerPlan):
-                raise TypeError("plan must be a FixedOwnerPlan")
-        except Exception as failure:
-            error = str(failure)
-        collective_check(self.group, "balanced routes", error, bs)
-        if prefix_snapshot:
-            return self._rank_plan(bs, outputs).snapshot
-        sources = np.asarray(_gather(self.group, counts, "balanced source counts"), dtype=np.int64)
-        error, result = None, supplied
-        try:
-            if result is None:
-                result = proportional_rank_plan(
-                    sources, home_experts=self.home_experts, max_recv_tokens=self.max_recv_tokens
-                )
-            result.validate()
-            if (
-                result.world_size != self.world_size
-                or result.home_experts != self.home_experts
-                or result.replica_slots != self.replica_slots
-                or result.max_recv_tokens > self.max_recv_tokens
-                or not np.array_equal(result.source_counts, sources)
-            ):
-                raise ValueError("plan resources/counts do not match this invocation")
-        except Exception as failure:
-            error = str(failure)
-        collective_check(self.group, "balanced plan", error, None if result is None else result.digest)
-        return result
-
     def _rank_plan(self, bs, outputs, signature=None, probabilities=None, *, defer_status=False):
         physical, mapping, work = outputs
         prefix = self.planner == "moonep_rank_prefix_proportional"
@@ -487,17 +392,6 @@ class BalancedBF16Buffer(api.SymmBuffer):
         return DeviceRankPlan(
             physical, mapping, work, self.home_experts, self.max_recv_tokens, proportional, defer_status
         )
-
-    def make_plan(self, bs=None):
-        """Collect current route counts and build a frozen, deterministic plan.
-
-        This explicitly synchronizes count data to the host. Passing the result
-        to a forward freezes the placement; that call still validates its counts.
-        """
-        with self._buffer._lock:
-            self._buffer._runtime.ensure_alive()
-            bs = self.x.shape[0] if bs is None else bs
-            return self._plan(bs)
 
     def prepare(self, bs):
         """Prepare native per-shape scratch outside a timed invocation."""
@@ -629,7 +523,6 @@ def balanced_bf16_mega_moe(
     l2_weights,
     sym_buffer,
     *,
-    plan=None,
     activation_clamp=None,
     shared_l1_weights=None,
     shared_l2_weights=None,
@@ -644,17 +537,12 @@ def balanced_bf16_mega_moe(
 ):
     """Write BF16 Y; autograd returns dX/dP and only logical-owner dW.
 
-    NOTE: Temporary compatibility entry planned for removal before official release;
-    prefer the unified ``bf16_mega_moe(...)`` with ``SymmBuffer(mma_type="bf16xbf16", flexbal=True)``.
-
     Planning changes physical destinations without changing logical routing.
     Set weight_layout="megatron" for routed [E,H,2F], [E,F,H] storage.
     A single shared expert accepts either orientation, inferred from both matrices.
     Optional backward_weights_provider() returns ((w1,w2), (sw1,sw2) or None).
     With weight_version=int the provider must also return that integer as a third field.
     Every rank must participate, including empty owners and ranks without copies.
-    Host planning/validation and native publication/reduction are part of this
-    operator's public-call cost; no performance claim excludes them implicitly.
     """
     import torch
     from ._bf16 import prepare_plan
@@ -828,19 +716,17 @@ def balanced_bf16_mega_moe(
                 str(dw_dtype),
             )
         )
-        rank_mode = owner.planner in RANK_PLANNERS
-        online_rank = rank_mode and plan is None
         b._runtime.use_bf16_caller_stream()
         save_type = owner.gmm1_save_type if gradients else "none"
-        dense_x_relay = error is None and _dense_x_relay_enabled(owner, bs, online_rank, peer_home_weights)
-        call_key = (signature, online_rank, owner.planner, dense_x_relay)
+        dense_x_relay = error is None and _dense_x_relay_enabled(owner, bs, True, peer_home_weights)
+        call_key = (signature, True, owner.planner, dense_x_relay)
         recompute_shared = fused and getattr(owner, "shared_gmm1_save_type", "bf16") == "none"
-        direct_home = online_rank
+        direct_home = True
         # Registered home weights need no host-side identity decision or publication.
         # Enqueue the planner on the caller stream and let the routed kernel check admission.
         async_home = bool(getattr(owner, "async_dispatch", False)) and peer_home_weights is not None
-        defer_status = direct_home and (fused or async_home)
-        if online_rank and error is None:
+        defer_status = fused or async_home
+        if error is None:
             try:
                 owner._validate_inputs(bs, device_validation=True)
                 ids = owner.topk_idx[:bs]
@@ -862,81 +748,53 @@ def balanced_bf16_mega_moe(
                 )
             except Exception as failure:
                 error = str(failure)
-        if online_rank and error is None:
-            async_fast = bool(getattr(owner, "async_dispatch", False)) and defer_status
-            signature_id = 0 if async_fast else call_signature("rank call", call_key)
-            rank_launch = None
-            if defer_status:
-                if fused and (not getattr(b, "_replica_weight_udma", False) or peer_home_weights is not None):
-                    prefix = owner.planner == "moonep_rank_prefix_proportional"
-                    proportional = prefix or owner.planner == "moonep_rank_proportional"
-                    physical, mapping, work = outputs
-                    placement = DeviceRankPlan(
-                        physical,
-                        mapping,
-                        work,
-                        owner.home_experts,
-                        owner.max_recv_tokens,
-                        proportional,
-                        defer_status=True,
-                    )
-                    rank_launch = (owner.topk_idx[:bs], mapping, work, signature_id, proportional, prefix)
-                else:
-                    placement = owner._rank_plan(bs, outputs, signature_id, owner.topk_weights[:bs], defer_status=True)
-                # The main kernel checks admission and selects the replica descriptor on device.
-                has_replicas = True
-            else:
-                placement = owner._rank_plan(bs, outputs, signature_id, owner.topk_weights[:bs])
-                has_replicas = not placement.is_identity
-            if not has_replicas:
-                execution = (*execution[:2], None, None)
-            call = _BalancedCall(
-                owner.max_recv_tokens,
-                limit,
-                save_type,
-                has_replicas,
-                execution,
-                direct_home,
-                placement if defer_status else None,
-                peer_home_weights,
-                rank_launch,
-                dense_x_relay=dense_x_relay,
-                weight_grad_out=weight_grad_out,
-                provider=backward_weights_provider,
-                weight_version=weight_version,
-                shared_width=shared_width,
-                recompute_shared=recompute_shared,
-                fp32_weight_grad=(dw_dtype == torch.float32),
-            )
-        else:
-            if rank_mode:
-                rank_control(owner, "rank call", error, call_key)
-            else:
-                collective_check(owner.group, "balanced call", error, signature)
-            placement = owner._plan(bs, plan)
-            try:
-                physical_ids = remap_routes_device(owner.topk_idx[:bs], placement, owner.rank)
-                physical_map = torch.as_tensor(
-                    placement.physical_to_logical.copy(), dtype=torch.int32, device=b._device
-                )
-                b.x, b.topk_idx, b.topk_weights = owner.x, physical_ids, owner.topk_weights
-                native = prepare_plan(b, bs, limit, save_type)
-                call = _BalancedCall(
+        if error is not None:
+            rank_control(owner, "rank call", error, call_key)
+        async_fast = bool(getattr(owner, "async_dispatch", False)) and defer_status
+        signature_id = 0 if async_fast else call_signature("rank call", call_key)
+        rank_launch = None
+        if defer_status:
+            if fused and (not getattr(b, "_replica_weight_udma", False) or peer_home_weights is not None):
+                prefix = owner.planner == "moonep_rank_prefix_proportional"
+                proportional = prefix or owner.planner == "moonep_rank_proportional"
+                physical, mapping, work = outputs
+                placement = DeviceRankPlan(
+                    physical,
+                    mapping,
+                    work,
+                    owner.home_experts,
                     owner.max_recv_tokens,
-                    limit,
-                    save_type,
-                    not placement.is_identity,
-                    peer_home_weights=peer_home_weights,
-                    weight_grad_out=weight_grad_out,
-                    provider=backward_weights_provider,
-                    weight_version=weight_version,
-                    shared_width=shared_width,
-                    recompute_shared=recompute_shared,
-                    fp32_weight_grad=(dw_dtype == torch.float32),
+                    proportional,
+                    defer_status=True,
                 )
-            except Exception as failure:
-                error = str(failure)
-            collective_check(owner.group, "balanced preparation", error)
+                rank_launch = (owner.topk_idx[:bs], mapping, work, signature_id, proportional, prefix)
+            else:
+                placement = owner._rank_plan(bs, outputs, signature_id, owner.topk_weights[:bs], defer_status=True)
+            # The main kernel checks admission and selects the replica descriptor on device.
+            has_replicas = True
+        else:
+            placement = owner._rank_plan(bs, outputs, signature_id, owner.topk_weights[:bs])
+            has_replicas = not placement.is_identity
+        if not has_replicas:
+            execution = (*execution[:2], None, None)
+        call = _BalancedCall(
+            owner.max_recv_tokens,
+            limit,
+            save_type,
+            has_replicas,
+            execution,
+            direct_home,
+            placement if defer_status else None,
+            peer_home_weights,
+            rank_launch,
+            dense_x_relay=dense_x_relay,
+            weight_grad_out=weight_grad_out,
+            provider=backward_weights_provider,
+            weight_version=weight_version,
+            shared_width=shared_width,
+            recompute_shared=recompute_shared,
+            fp32_weight_grad=(dw_dtype == torch.float32),
+        )
         x, p = owner.x[:bs], owner.topk_weights[:bs]
         if gradients:
             BalancedBF16Function.apply(
@@ -961,63 +819,3 @@ def balanced_bf16_mega_moe(
         owner._sequence += 1
         if separate:
             return y, extra[1]
-
-
-def fast_bf16_mega_moe(
-    x,
-    topk_idx,
-    topk_weights,
-    l1_weights,
-    l2_weights,
-    sym_buffer: BalancedBF16Buffer,
-    *,
-    shared_l1_weights=None,
-    shared_l2_weights=None,
-    activation_clamp=None,
-    out=None,
-    weight_grad_dtype=None,
-    weight_grad_out=None,
-    plan=None,
-    peer_home_weights=None,
-    shared_x=None,
-    shared_out=None,
-    backward_weights_provider=None,
-    weight_version=None,
-    weight_layout="canonical",
-):
-    """Performance-first functional BF16 MegaMoE entry aligned with W8A8 mega_moe().
-
-    NOTE: Temporary compatibility shim planned for removal before official release;
-    prefer the unified ``mega_moe(...)`` with ``SymmBuffer(mma_type="bf16xbf16", flexbal=True)``.
-
-    Accepts explicit (x, topk_idx, topk_weights) and optional pre-allocated (out, weight_grad_out),
-    returning the output tensor y directly so frameworks do not need stateful buffer assignments.
-    """
-    import torch
-
-    if not isinstance(sym_buffer, BalancedBF16Buffer):
-        raise TypeError("fast_bf16_mega_moe requires a balanced BF16 SymmBuffer")
-    y = torch.empty_like(x, requires_grad=False) if out is None else out
-    with getattr(sym_buffer, "_slot_lock", nullcontext()):
-        sym_buffer.x = x
-        sym_buffer.topk_idx = topk_idx
-        sym_buffer.topk_weights = topk_weights
-        result = balanced_bf16_mega_moe(
-            y,
-            l1_weights,
-            l2_weights,
-            sym_buffer,
-            plan=plan,
-            activation_clamp=activation_clamp,
-            shared_l1_weights=shared_l1_weights,
-            shared_l2_weights=shared_l2_weights,
-            peer_home_weights=peer_home_weights,
-            weight_grad_dtype=weight_grad_dtype,
-            weight_grad_out=weight_grad_out,
-            shared_x=shared_x,
-            shared_out=shared_out,
-            backward_weights_provider=backward_weights_provider,
-            weight_version=weight_version,
-            weight_layout=weight_layout,
-        )
-        return result if shared_x is not None or shared_out is not None else y

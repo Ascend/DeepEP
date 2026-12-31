@@ -10,7 +10,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 from deep_ep_experimental import megamoe  # noqa: E402
-from deep_ep_experimental.megamoe._w8a8 import PreparedSharedW8A8Weights, PreparedW8A8Weight  # noqa: E402
+from deep_ep_experimental.megamoe._w8a8_autograd import PreparedSharedW8A8Weights, PreparedW8A8Weight  # noqa: E402
 
 
 @pytest.mark.parametrize("flex", [False, True], ids=["native", "flexbal"])
@@ -27,7 +27,7 @@ from deep_ep_experimental.megamoe._w8a8 import PreparedSharedW8A8Weights, Prepar
 def test_no_grad_training_shared(monkeypatch, flex, count, width, legacy, separate, mx):
     """Keep planning, layout conversion, output selection and the actual training_forward ABI."""
     api = import_module("deep_ep_experimental.megamoe.api")
-    op = import_module("deep_ep_experimental.megamoe._w8a8_flexbal" if flex else "deep_ep_experimental.megamoe._w8a8")
+    op = import_module("deep_ep_experimental.megamoe._w8a8_autograd")
     waits, launches = [], []
     stream = SimpleNamespace(wait_event=waits.append)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device=None: stream), raising=False)
@@ -90,10 +90,10 @@ def test_no_grad_training_shared(monkeypatch, flex, count, width, legacy, separa
         launches.append(shared)
         return SimpleNamespace(counts=torch.tensor([m], dtype=torch.int32))
 
-    w8a8_api = import_module("deep_ep_experimental.megamoe._w8a8_api")
+    w8a8_api = import_module("deep_ep_experimental.megamoe._w8a8")
     monkeypatch.setattr(w8a8_api, "SymmBuffer", SimpleNamespace)
     buf = SimpleNamespace(
-        _training_api=w8a8_api._calls,
+        _training_api=w8a8_api,
         _w8a8_training=True,
         _device=x.device,
         _lock=Lock(),
@@ -134,7 +134,7 @@ def test_no_grad_training_shared(monkeypatch, flex, count, width, legacy, separa
         buf._symmetric_weight_layer_bytes = 1 << 63
 
     with torch.no_grad():
-        result = megamoe.fp8_fp8_mega_moe(
+        result = megamoe.fp8_fp4_mega_moe(
             y,
             w1,
             w2,

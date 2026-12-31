@@ -6,12 +6,10 @@ from unittest.mock import patch
 
 
 def w8a8_module(op, *, balanced=False):
-    """Resolve the implementation used by this buffer, including legacy flat wheels."""
+    """Resolve the unified W8A8 autograd module used by this buffer."""
     api = getattr(op, "_training_api", None)
     package = api.__package__ if api is not None else "deep_ep_experimental.megamoe"
-    # flexbal_train also serves unbalanced calls. Never select a package from
-    # op.flexbal alone or mask a broken split ABI by falling back to the shim.
-    return import_module("._w8a8_flexbal" if balanced else "._w8a8", package)
+    return import_module("._w8a8_autograd", package)
 
 
 def weight_cache_hooks(op, reference):
@@ -34,7 +32,7 @@ def block_quant(weight):
 def row_major_operands(weights, *, backward=False, recompute=False):
     """Derive row-major operands from the exact same 2D blocks as the canonical run."""
     import torch
-    from deep_ep_experimental.megamoe._w8a8 import PreparedW8A8Weight
+    from deep_ep_experimental.megamoe._w8a8_autograd import PreparedW8A8Weight
 
     stream = torch.npu.current_stream()
     operands = []
@@ -64,7 +62,7 @@ def raw_training_snapshot(weights, *, sym_buffer=None):
         for opnd, base in zip(row_major_operands(weights), weights, strict=True)
     )
     if hasattr(weights, "shared"):
-        from deep_ep_experimental.megamoe._w8a8_flexbal import _PreparedWeightsWithShared
+        from deep_ep_experimental.megamoe._w8a8_autograd import _PreparedWeightsWithShared
 
         raw = _PreparedWeightsWithShared(raw, weights.shared)
     if sym_buffer is not None:

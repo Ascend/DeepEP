@@ -38,7 +38,7 @@ def test_extension_protocol(inference):
         check=True,
         timeout=30,
     ).stdout
-    assert 'module.attr("api_protocol") = 17' in code
+    assert 'module.attr("api_protocol") = 18' in code
     assert ('.def("forward",' in code) == inference
     if inference:
         assert _arguments(code, "forward")[-5:] == [

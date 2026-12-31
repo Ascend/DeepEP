@@ -27,15 +27,12 @@ def test_runner_hooks_follow_buffer_abi(monkeypatch, balanced):
     package = "deep_ep_experimental.megamoe"
     op = SimpleNamespace(_training_api=SimpleNamespace(__package__=package), flexbal=balanced)
     common = SimpleNamespace(_quantize=object(), _shared_weight_operand=object(), _shared_w1_transposed=object())
-    shared = SimpleNamespace(_shared_w1_transposed=object()) if balanced else common
-    monkeypatch.setitem(sys.modules, package + "._w8a8", common)
-    if balanced:
-        monkeypatch.setitem(sys.modules, package + "._w8a8_flexbal", shared)
+    monkeypatch.setitem(sys.modules, package + "._w8a8_autograd", common)
     assert w8a8_module(op) is common
     assert weight_cache_hooks(op, reference) == [
         (common, "_quantize"),
         (reference, "feature_quant"),
-        (shared, "_shared_w1_transposed"),
+        (common, "_shared_w1_transposed"),
     ]
 
     blocks = BlockWeights()
@@ -55,14 +52,14 @@ def test_runner_legacy_wheel_fallback_does_not_mask_missing_selected_abi(monkeyp
     from experiments.megamoe.tests.w8a8.block_weights import w8a8_module
 
     flat = SimpleNamespace()
-    monkeypatch.setitem(sys.modules, "deep_ep_experimental.megamoe._w8a8", flat)
+    monkeypatch.setitem(sys.modules, "deep_ep_experimental.megamoe._w8a8_autograd", flat)
     assert w8a8_module(SimpleNamespace()) is flat
     with pytest.raises(ModuleNotFoundError):
         w8a8_module(SimpleNamespace(_training_api=SimpleNamespace(__package__="missing_training_package")))
 
 
 def test_grouped_timings_pair_backward_scopes_with_their_forward_microbatch():
-    from experiments.megamoe.tests.w8a8.flexbal_grouped_timing import record_group_samples
+    from experiments.megamoe.tests.w8a8.grouped_timing import record_group_samples
 
     samples = defaultdict(list)
     for base in (0, 100):
@@ -229,7 +226,7 @@ def test_shared_reference_wgrad_output_dtype(monkeypatch, grad_dtype):
 
 @pytest.mark.parametrize("save_gate_up", [False, True])
 def test_shared_mx_adjoint_from_original_operands(monkeypatch, save_gate_up):
-    op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+    op = importlib.import_module("deep_ep_experimental.megamoe._w8a8_autograd")
 
     # Feature- and token-axis quantizers deliberately differ for these 37 rows.
     def quant(value):
@@ -288,7 +285,7 @@ def test_autograd_shared_save_and_native_replay(
     monkeypatch, route_mode, shared_save_type, framework_backward, use_prepared, legacy, physical
 ):
     """The backward plan receives source X, forward routes and the matching shared state."""
-    op = _training_module("_w8a8_flexbal")
+    op = _training_module("_w8a8_autograd")
     save_shared = shared_save_type != "none"
     m = 3
     h = f = 64
@@ -462,6 +459,7 @@ def test_autograd_shared_save_and_native_replay(
         hidden=h,
         intermediate_hidden=f,
         max_recv_tokens=m,
+        flexbal=True,
     )
     if fast_path:
         owner._w8a8_standalone = owner.fuse_shared_and_redispatch = owner.flexbal = True
@@ -508,7 +506,7 @@ def test_autograd_shared_save_and_native_replay(
 @pytest.mark.parametrize("shared_mode", ["callback", "bf16", "mxfp8", "prepared"])
 @pytest.mark.parametrize("use_prepared", [False, True])
 @pytest.mark.parametrize("legacy", [False, True])
-@pytest.mark.parametrize("abi", ["_w8a8"])
+@pytest.mark.parametrize("abi", ["_w8a8_autograd"])
 def test_native_autograd_shared_save_and_native_replay(
     monkeypatch, route_mode, shared_save_type, shared_mode, use_prepared, legacy, abi
 ):
@@ -533,9 +531,8 @@ def test_native_autograd_shared_save_and_native_replay(
         w1, w2 = (w.detach().transpose(-1, -2).contiguous().requires_grad_() for w in canonical)
     allocations = SimpleNamespace(remember=lambda tensors: None)
 
-    def launch(owner, source, ids, prob, w1, w2, out, limit, save_z, save_dispatch, capture, shared, prepared, *layout):
-        # The standalone Native entry receives the weight layout explicitly.
-        assert layout == (legacy,)
+    def launch(owner, source, ids, prob, w1, w2, out, limit, save_z, save_dispatch, capture, shared, placement, prepared):
+        assert placement is None
         assert save_z == route_mode and not save_dispatch
         routes = torch.zeros(m, 8, dtype=torch.int32)
         routes[:, 1] = route_order
@@ -759,9 +756,13 @@ def test_native_autograd_shared_save_and_native_replay(
             torch.empty_like(x),
             sw1,
             sw2,
+            None,
+            0,
             prepared,
             dw_dtype,
             destinations,
+            None,
+            None,
             None,
         )
     if use_prepared:
@@ -803,7 +804,7 @@ def test_native_autograd_shared_save_and_native_replay(
 def test_training_selects_native_weight_grad_dtype(
     monkeypatch, requested_dtype, destination_dtype, expected_dtype, counts
 ):
-    op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+    op = importlib.import_module("deep_ep_experimental.megamoe._w8a8_autograd")
     x = torch.ones(2, 64, dtype=torch.bfloat16, requires_grad=True)
     experts = len(counts)
     ids = torch.tensor([[0], [experts - 1]], dtype=torch.int32)
@@ -819,10 +820,10 @@ def test_training_selects_native_weight_grad_dtype(
     )
     observed = []
 
-    def backward(dy, _packed_p, *args, fp32_weight_grad, weight_grad_out, token_pitch_rows):
+    def backward(dy, _packed_p, *args, transpose_weight_grad, fp32_weight_grad, weight_grad_out, token_pitch_rows):
         # One 256-row pitch per nonempty expert, even with an empty middle expert.
         assert token_pitch_rows == (256 if experts == 1 else 512)
-        assert not args[-1]
+        assert not transpose_weight_grad
         observed.append(fp32_weight_grad)
         native_dtype = torch.float32 if fp32_weight_grad else torch.bfloat16
         assert all(actual is expected for actual, expected in zip(weight_grad_out, destinations or (), strict=True))
@@ -915,7 +916,7 @@ def test_rank_plan_reads_world_sized_status_and_aligned_histograms(world, home):
 
 
 def test_weight_grad_out_allows_disjoint_views():
-    op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+    op = importlib.import_module("deep_ep_experimental.megamoe._w8a8_autograd")
     slab = torch.empty(16, dtype=torch.float32)
     first, second = slab.split(8)
     weights = tuple(torch.empty(8, dtype=torch.bfloat16) for _ in range(2))
@@ -927,7 +928,7 @@ def test_weight_grad_out_allows_disjoint_views():
 
 
 def test_zero_copy_requires_both_layouts_in_one_layer():
-    w8a8_api, op = _training_module("_w8a8_api"), _training_module("_w8a8_flexbal")
+    w8a8_api, op = _training_module("_w8a8"), _training_module("_w8a8_autograd")
 
     owner = w8a8_api.W8A8Buffer.__new__(w8a8_api.W8A8Buffer)
     slab = torch.empty(512, dtype=torch.uint8)
@@ -947,8 +948,8 @@ def test_zero_copy_requires_both_layouts_in_one_layer():
 
 
 def test_shared_weight_plane_cache_tracks_storage_version_and_layout(monkeypatch):
-    implementation = _training_module("_w8a8_flexbal")
-    owner = SimpleNamespace(_mx_shared_weight_planes={})
+    implementation = _training_module("_w8a8_autograd")
+    owner = SimpleNamespace(_mx_shared_weight_planes={}, flexbal=True)
     waits, recorded = [], []
 
     class Stream:
@@ -998,7 +999,7 @@ def test_shared_weight_plane_cache_tracks_storage_version_and_layout(monkeypatch
 
 
 def test_standalone_block_quantizes_shared_weights_in_both_directions(monkeypatch):
-    implementation = _training_module("_w8a8_flexbal")
+    implementation = _training_module("_w8a8_autograd")
     source = []
 
     def quant(weight):
@@ -1027,7 +1028,7 @@ def test_standalone_block_quantizes_shared_weights_in_both_directions(monkeypatc
 )
 @pytest.mark.parametrize("save_mode", ["bf16", "mxfp8"])
 def test_replica_buffers_keep_private_launch_flags(mask, standalone, save_mode):
-    implementation = _training_module("_w8a8_flexbal")
+    implementation = _training_module("_w8a8_autograd")
 
     def make_descriptor(mapping, ready, push, staged_udma_pull, symmetric_weights):
         assert staged_udma_pull == (standalone and mask == 31)
@@ -1065,7 +1066,7 @@ def test_replica_buffers_keep_private_launch_flags(mask, standalone, save_mode):
 
 
 def test_replica_recompute_forward_preserves_a_private_weight_snapshot():
-    op = _training_module("_w8a8_flexbal")
+    op = _training_module("_w8a8_autograd")
 
     mapping = torch.zeros(2, 2, dtype=torch.int32)
     owner = SimpleNamespace(
@@ -1082,7 +1083,7 @@ def test_replica_recompute_forward_preserves_a_private_weight_snapshot():
 
 
 def test_shared_block_dgrad_reuses_gate_and_up_scales_in_transposed_order():
-    _shared_dgrad_from_blocks = _training_module("_w8a8_flexbal")._shared_dgrad_from_blocks
+    _shared_dgrad_from_blocks = _training_module("_w8a8_autograd")._shared_dgrad_from_blocks
 
     # Stand in for the SDK's existing _block_quant contract. Each 32x32
     # block has one exponent and the output scales use source-major ordering.
@@ -1113,7 +1114,7 @@ def test_shared_block_dgrad_reuses_gate_and_up_scales_in_transposed_order():
 
 @pytest.mark.parametrize("return_counts,with_stats", [(False, False), (False, True), (True, False)])
 def test_flexbal_counts_reduce_only_when_requested(monkeypatch, return_counts, with_stats):
-    _rank_plan, op = _training_module("_rank_plan"), _training_module("_w8a8_flexbal")
+    _rank_plan, op = _training_module("_rank_plan"), _training_module("_w8a8_autograd")
 
     x = torch.ones(2, 64, dtype=torch.bfloat16)
     ids = torch.zeros(2, 1, dtype=torch.int32)
@@ -1132,7 +1133,7 @@ def test_flexbal_counts_reduce_only_when_requested(monkeypatch, return_counts, w
             launches.append("counts")
             return torch.tensor([[2, 0], [1, 1]], dtype=torch.int32)
 
-    monkeypatch.setattr(_rank_plan, "W8A8DeviceRankPlan", lambda *args, locality=False: Placement())
+    monkeypatch.setattr(_rank_plan, "W8A8DeviceRankPlan", lambda *args, **kwargs: Placement())
     monkeypatch.setattr(op, "_block_quant", lambda w: (w, w, w))
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_: None)
     from contextlib import nullcontext
@@ -1184,7 +1185,7 @@ def test_flexbal_counts_reduce_only_when_requested(monkeypatch, return_counts, w
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_prepare_1d_weights_preserves_both_quantization_axes(monkeypatch, dtype):
-    op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+    op = importlib.import_module("deep_ep_experimental.megamoe._w8a8_autograd")
     stream = SimpleNamespace(record_event=object)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device: stream), raising=False)
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_: None)
@@ -1211,7 +1212,7 @@ def test_prepare_1d_weights_preserves_both_quantization_axes(monkeypatch, dtype)
 def test_prepare_weights_per_phase(monkeypatch, mode, legacy):
     prepare_w8a8_weights = _training_module("api").prepare_w8a8_weights
 
-    op = importlib.import_module("deep_ep_experimental.megamoe._w8a8")
+    op = importlib.import_module("deep_ep_experimental.megamoe._w8a8_autograd")
     stream = SimpleNamespace(record_event=object)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device: stream), raising=False)
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_: None)
@@ -1292,8 +1293,8 @@ def test_prepared_weights_match_independent_transpose(dtype, mode, legacy):
 
 
 def test_registered_weight_planes_bypass_publication_and_reuse_temporary_storage(monkeypatch):
-    w8a8_api = _training_module("_w8a8_api")
-    implementation = _training_module("_w8a8_flexbal")
+    w8a8_api = _training_module("_w8a8")
+    implementation = _training_module("_w8a8_autograd")
 
     slab = torch.empty(8 * 32, dtype=torch.uint8)
     planes = tuple(slab[index : index + 32].view(1, 32) for index in range(0, 128, 32))
@@ -1330,7 +1331,7 @@ def test_registered_weight_planes_bypass_publication_and_reuse_temporary_storage
 
 @pytest.mark.parametrize("h,f", [(128, 64), (192, 64)])
 def test_megatron_shared_plane_views(monkeypatch, h, f):
-    flex = _training_module("_w8a8_flexbal")
+    flex = _training_module("_w8a8_autograd")
     masters = (torch.randn(1, h, 2 * f), torch.randn(1, f, h))
     produced = []
 

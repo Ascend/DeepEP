@@ -30,7 +30,7 @@ def __getattr__(name):
 
         return NotifyWaitAborted
     # Keep package import metadata-only; Direct helpers load Torch on demand.
-    if name in {"topk_idx_t", "ExpandHandle", "Handle", "Slot", "SlotState", "BufferRuntime", "ShmemInstance"}:
+    if name in {"topk_idx_t", "Handle", "Slot", "SlotState", "BufferRuntime", "ShmemInstance"}:
         from .backends import direct
 
         return getattr(direct, name)

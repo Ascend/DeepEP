@@ -164,7 +164,6 @@ def test_public_signature_and_export():
         "weight_grad_out",
         "shared_x",
         "shared_out",
-        "plan",
         "peer_home_weights",
         "backward_weights_provider",
         "weight_version",

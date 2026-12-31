@@ -1,1463 +1,1241 @@
 # Copyright (c) 2026, Lu Lu
-# Modified by xixing 2026
 
-"""Unified W8A8 training hooks, weight preparation, and Native autograd path."""
+"""Unified W8A8 buffer, symmetric weight staging, and training launch contracts."""
 
 from __future__ import annotations
 
+import math
+import os
 import sys
+import threading
+from typing import TYPE_CHECKING, Literal
 
-from typing import NamedTuple
-
-import torch
-from torch.autograd.function import once_differentiable
-
-from .api import _extension as _extension, _routed_weight_layout
-from ._gate_up import (
-    callback_gate_up as callback_gate_up,
-    finish_shared_forward as finish_shared_forward,
-    shared_buffer as shared_buffer,
-    start_shared_forward as start_shared_forward,
+from ascend_deepep._native import npu_api, require_native
+from ascend_deepep._runtime import _physical_device_id, integer
+from .api import (
+    SymmBuffer,
+    _bf16_buffer_size,
+    _check_dimensions,
+    _check_save_options,
+    _extension,
+    _routed_weight_layout,
 )
-from .validation import (
-    resolve_weight_grad_dtype as resolve_weight_grad_dtype,
-    training_clamp as training_clamp,
-    validate_flexbal_outputs,
-    validate_weight_grad_out as _validate_weight_grad_out,
-)
-class PreparedW8A8Weight(NamedTuple):
-    # A framework providing weights per phase can omit the unused direction.
-    forward_pair: tuple[torch.Tensor, torch.Tensor] | None
-    dgrad_pair: tuple[torch.Tensor, torch.Tensor] | None
-    stream: torch.Stream
-    ready: torch.Event
-    # Raw routed [E,K,N] with [E,K/64,N,2] scales. Its shape alone looks like dgrad.
-    forward_row_major: bool = False
+from .validation import collective_check
 
-    @classmethod
-    @torch.no_grad()
-    def from_block_mx(cls, data, scale):
-        """Pack one contiguous 32x32 block-quantized matrix on the producer stream.
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from ascend_deepep._store import StoreGroup
+    from torch import Tensor, dtype
+    from torch.distributed import ProcessGroup
+    from ._w8a8_autograd import PreparedSharedW8A8Weights, PreparedW8A8Weight
 
-        The supplied pair can be in either storage order. Build its other
-        direction once, without requantizing. Never use this for 1D scales.
-        """
-        if data.ndim != 3:
-            raise ValueError("Expected [E,N,K] block-quantized values")
-        e, n, k = data.shape
-        if (
-            min(e, n, k) <= 0
-            or n % 64
-            or k % 64
-            or scale.shape != (e, n, k // 64, 2)
-            or data.dtype != torch.float8_e4m3fn
-            or scale.dtype != torch.float8_e8m0fnu
-            or scale.device != data.device
-            or not data.is_contiguous()
-            or not scale.is_contiguous()
-        ):
-            raise ValueError("Expected contiguous E4M3 values and 32x32 E8M0 block scales [E,N,K/64,2]")
-        stream = torch.npu.current_stream(data.device)
-        # The same scale is repeated for all 32 rows of a block. Transpose
-        # the block grid, then expand along the new row dimension.
-        grid = scale.view(torch.uint8).view(e, n // 32, 32, k // 32)[:, :, 0, :]
-        expanded = grid.transpose(1, 2).unsqueeze(2).expand(-1, -1, 32, -1)
-        scale_t = expanded.contiguous().view(e, k, n // 64, 2).view(scale.dtype)
-        data_t = data.view(torch.uint8).transpose(1, 2).contiguous().view(data.dtype)
-        return cls((data, scale), (data_t, scale_t), stream, stream.record_event())
+    WeightPair = tuple[Tensor, Tensor]
+    BackwardWeightsProvider = Callable[
+        [], tuple[tuple[PreparedW8A8Weight, PreparedW8A8Weight] | None, PreparedSharedW8A8Weights | None]
+    ]
 
 
-class PreparedSharedW8A8Weights(NamedTuple):
-    forward: tuple[torch.Tensor, ...]
-    dgrad: tuple[torch.Tensor, ...]
-    stream: torch.Stream
-    ready: torch.Event
+def _check_shared_fp8_weight_format(weight, name):
+    import torch_npu
 
-
-def _ordered_pairs(weights):
-    """Accept either physical order of the two K-last MXFP8 matrices.
-
-    Each scale belongs to its values, including for independent 1D quantization.
-    Infer the order jointly: W1 alone is ambiguous when H == 2F. With a
-    phase-specific provider either slot can be omitted.
-    """
-    w1, w2 = weights
-    if w1.forward_row_major or w2.forward_row_major:
-        # Recompute supplies a forward pair only for W1. Dgrad pairs stay K-last.
-        if any(w.forward_row_major != (w.forward_pair is not None) for w in weights):
-            raise ValueError("All supplied routed forward pairs must use the same layout")
-        return weights
-    if w2.forward_pair is not None and w1.forward_pair is not None:
-        reverse, _ = _routed_weight_layout(w1.forward_pair[0], w2.forward_pair[0])
-    elif w2.dgrad_pair is not None and w1.dgrad_pair is not None:
-        dgrad_first, _ = _routed_weight_layout(w1.dgrad_pair[0], w2.dgrad_pair[0])
-        reverse = not dgrad_first
-    else:
-        raise ValueError("Expected both W1 and W2 in at least one prepared direction")
-    if not reverse:
-        return weights
-    return tuple(w._replace(forward_pair=w.dgrad_pair, dgrad_pair=w.forward_pair) for w in weights)
-
-
-@torch.no_grad()
-def prepare_shared_weights(w1, w2):
-    if not all(isinstance(weight, PreparedW8A8Weight) for weight in (w1, w2)):
-        raise TypeError("Expected two prepared W8A8 weights for the shared expert")
-    from ._shared_training import fold_pairs
-
-    w1, w2 = fold_pairs(_ordered_pairs((w1, w2)))
-    if (w1.dgrad_pair is None) != (w2.dgrad_pair is None):
-        raise ValueError("Provide both shared dgrad pairs or neither")
-    if w2.forward_pair is not None:
-        if w1.forward_pair is None:
-            raise ValueError("Shared W2 forward requires W1 forward")
-        w2_value = w2.forward_pair[0]
-    elif w2.dgrad_pair is not None:
-        # Backward only needs a forward W1 when recomputing Gate/Up.
-        w2_value = w2.dgrad_pair[0]
-    else:
-        raise ValueError("Missing shared W2 operands")
-    if w2_value.ndim != 3:
-        raise ValueError("Expected a 3D shared W2 operand")
-    _, h, f = w2_value.shape
-    if w2.forward_pair is None or w2.forward_row_major:
-        h, f = f, h
-    if h == 0 or f == 0 or h % 64 or f % 64:
-        raise ValueError("Shared H and F_shared must be positive multiples of 64")
-    device = w2_value.device
-
-    def validate_pair(pair, rows, width):
-        value, scale = pair
-        if (
-            value.shape != (1, rows, width)
-            or scale.shape != (1, rows, width // 64, 2)
-            or value.dtype != torch.float8_e4m3fn
-            or scale.dtype != torch.float8_e8m0fnu
-            or value.device != device
-            or scale.device != device
-            or not value.is_contiguous()
-            or not scale.is_contiguous()
-        ):
-            raise ValueError("Invalid prepared shared MXFP8 values or scales")
-
-    for weight, rows, width in ((w1, 2 * f, h), (w2, h, f)):
-        if weight.forward_pair is None:
-            continue
-        if weight.forward_row_major:
-            q, scale = weight.forward_pair
-            if (
-                q.shape != (1, width, rows)
-                or scale.shape != (1, width // 64, rows, 2)
-                or q.dtype != torch.float8_e4m3fn
-                or scale.dtype != torch.float8_e8m0fnu
-                or q.device != device
-                or scale.device != device
-                or not q.is_contiguous()
-                or not scale.is_contiguous()
-            ):
-                raise ValueError("Invalid row-major shared MXFP8 pair")
-        else:
-            validate_pair(weight.forward_pair, rows, width)
-    if w1.dgrad_pair is not None:
-        validate_pair(w1.dgrad_pair, h, 2 * f)
-        validate_pair(w2.dgrad_pair, f, h)
-    stream = torch.npu.current_stream(device)
-    for weight in (w1, w2):
-        if stream != weight.stream:
-            stream.wait_event(weight.ready)
-
-    def native_pair(pair):
-        value, scale = pair
-        return value[0], scale[0].view(torch.uint8).flatten(1)
-
-    def forward_planes(weight):
-        q, scale = weight.forward_pair
-        if weight.forward_row_major:
-            return q[0], scale[0].view(torch.uint8)
-        return native_pair(weight.forward_pair)
-
-    forward = tuple(t for w in (w1, w2) if w.forward_pair is not None for t in forward_planes(w))
-    if w1.dgrad_pair is None:
-        return PreparedSharedW8A8Weights(forward, (), stream, stream.record_event())
-    dgrad = (*native_pair(w1.dgrad_pair), *native_pair(w2.dgrad_pair))
-    return PreparedSharedW8A8Weights(forward, dgrad, stream, stream.record_event())
-
-
-def _check_routed_forward_pair(operand, experts, n, k, name):
-    pair = operand.forward_pair
-    if pair is None or len(pair) != 2:
-        raise ValueError(f"{name} requires a (data, scale) forward pair")
-    data, scale = pair
-    groups = (k + 63) // 64
-    expected_data = (experts, k, n) if operand.forward_row_major else (experts, n, k)
-    expected_scale = (experts, groups, n, 2) if operand.forward_row_major else (experts, n, groups, 2)
-    if tuple(data.shape) != expected_data or tuple(scale.shape) != expected_scale:
-        layout = "row-major" if operand.forward_row_major else "canonical"
+    actual = torch_npu.get_npu_format(weight)
+    if actual not in (29, 51):
         raise ValueError(
-            f"{name} declared forward_row_major={operand.forward_row_major} ({layout}): "
-            f"expected data {expected_data} and scale {expected_scale}, "
-            f"got data {tuple(data.shape)} and scale {tuple(scale.shape)}"
+            f"{name}: shared FP8 weights require NZ format 29 or 51 (NZ_C0_32), got format={actual}; "
+            "call transform_weights_for_mega_moe(..., shared=True) on raw ND weights once"
         )
 
 
-def _shared_backward_pairs(prepared, recompute):
-    return (*prepared.forward[:2], *prepared.dgrad) if recompute else prepared.dgrad
-
-
-class TrainingOps:
-    """Bind the calling module's hooks without sharing state between the two extensions.
-
-    Native accepts separate shared inputs. The dual-entry extension retains its
-    token slots and defers the count copy until after the offsets are ready.
-    """
-
-    def __init__(self, ops, *, native):
-        self.ops = ops
-        self.native = native
-
-    def _quantize(self, value):
-        import torch_npu
-
-        torch = self.ops.torch
-        width = value.shape[-1]
-        data, scale = torch_npu.npu_dynamic_mx_quant(
-            value.contiguous().view(-1, width), axis=-1, round_mode="rint", dst_type=torch.float8_e4m3fn, scale_alg=1
-        )
-        return data.reshape(value.shape), scale.view(torch.float8_e8m0fnu).reshape(*value.shape[:-1], width // 64, 2)
-
-    def _block_quant(self, weight):
-        import torch_npu
-
-        torch = self.ops.torch
-        q, scale, scale_t = torch_npu.npu_dynamic_block_mx_quant(
-            weight.contiguous(), dst_type=torch.float8_e4m3fn, round_mode="rint"
-        )
-        return q, scale.view(torch.float8_e8m0fnu), scale_t.view(torch.float8_e8m0fnu)
-
-    def _shared_matmul(self, left, right):
-        import torch_npu
-
-        torch = self.ops.torch
-        a, sa = left
-        w, sw = right
-        return torch_npu.npu_quant_matmul(
-            a,
-            w.T,
-            sw.view(w.shape[0], -1, 2).transpose(0, 1),
-            pertoken_scale=sa.view(a.shape[0], -1, 2),
-            output_dtype=torch.bfloat16,
-            scale_dtype=torch_npu.float8_e8m0fnu,
-            pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
-            group_sizes=[1, 1, 32],
-        )
-
-    def _saved_gate_up_planes(self, raw, rows, ffn, limit):
-        torch = self.ops.torch
-        # Planes are capacity-strided; autograd keeps their active row prefix.
-        if raw.dtype == torch.bfloat16:
-            return raw[0, :rows], raw[1, :rows]
-        capacity = raw.shape[0]
-        widths = (ffn, ffn, ffn // 32, ffn // 32) + ((ffn // 8,) * 3 if limit else ())
-        pieces = raw.view(-1).split([capacity * width for width in widths])
-        gate, up, gs, us, *masks = [plane.view(capacity, width)[:rows] for plane, width in zip(pieces, widths)]
-        return (
-            gate.view(torch.float8_e4m3fn),
-            gs.view(torch.float8_e8m0fnu),
-            up.view(torch.float8_e4m3fn),
-            us.view(torch.float8_e8m0fnu),
-            *masks,
-        )
-
-    def _validate_rebuilt_dispatch(self, result, owner, rows, padded_rows, p_dtype, recompute):
-        torch = self.ops.torch
-        # Framework callbacks may provide raw rows, H-axis packets, or prepared GEMM operands.
-        if not isinstance(result, (tuple, list)) or len(result) not in (2, 3, 5):
-            raise ValueError("Expected canonical (BF16 X, p) or two MXFP8 directions and p")
-
-        def check(value, name, shape, dtype):
-            if (
-                not isinstance(value, torch.Tensor)
-                or tuple(value.shape) != shape
-                or value.dtype != dtype
-                or value.device != owner._device
-                or not value.is_contiguous()
-            ):
-                raise ValueError(f"Rebuilt W8A8 {name} must be contiguous {dtype} {shape} on the buffer's NPU")
-
-        hidden = owner.hidden
-        p = result[-1]
-        check(p, "topk_weight", (rows,), p_dtype)
-        if len(result) == 2:
-            check(result[0], "BF16 X", (rows, hidden), torch.bfloat16)
-            return result[0], None, (), p
-        x, scale = result[:2]
-        if len(result) == 3 or recompute or x is not None or scale is not None:
-            check(x, "H-axis X", (rows, hidden), torch.float8_e4m3fn)
-            check(scale, "H-axis scale", (rows, hidden // 32), torch.float8_e8m0fnu)
-        if len(result) == 3:
-            return x, scale, (), p
-        token, ts = result[2:4]
-        check(token, "token-axis X", (padded_rows * hidden,), torch.float8_e4m3fn)
-        check(ts, "token-axis scale", (padded_rows * hidden // 32,), torch.float8_e8m0fnu)
-        return x if x is not None else token, scale, (token, ts), p
-
-    def validate_inputs(self, buffer, bs, x, ids, p):
-        torch = self.ops.torch
-
-        def match(value, shape, dtype, name, *, contiguous=True):
-            if (
-                not isinstance(value, torch.Tensor)
-                or tuple(value.shape) != shape
-                or value.dtype not in dtype
-                or value.device != buffer._device
-                or (contiguous and not value.is_contiguous())
-            ):
-                layout = "contiguous " if contiguous else ""
-                raise ValueError(f"{name} must be a {layout}{dtype} tensor with shape {shape} on the buffer's NPU")
-
-        if not 0 < bs <= buffer.num_max_tokens_per_rank:
-            raise ValueError("BS is outside the W8A8 buffer capacity")
-        match(x, (bs, buffer.hidden), (torch.bfloat16,), "x")
-        match(ids, (bs, buffer.num_topk), (torch.int32,), "topk_idx")
-        match(p, (bs, buffer.num_topk), (torch.bfloat16, torch.float32), "topk_weights")
-        return match
-
-    def _weight_directions(self, source, weight_quant, original, transposed):
-        ops = self.ops
-        if weight_quant == "1d":
-            if original is not None:
-                yield original, ops._quantize(source)
-            if transposed is not None:
-                yield transposed, ops._quantize(source.T)
-            return
-        q, scale, scale_t = ops._block_quant(source)
-        # The same block scale applies to W and W.T. The NPU returns the latter's
-        # expanded scales with the two matrix axes in source order.
-        if original is not None:
-            yield original, (q, scale)
-        if transposed is not None:
-            yield transposed, (q.T, scale_t.transpose(-3, -2))
-
-    def _prepare_local_weight(self, weight, stream, weight_quant, legacy, *, allocate=None, need_forward, need_dgrad):
-        ops, torch = self.ops, self.ops.torch
-        experts, rows, cols = weight.shape
-
-        def allocate_pair(n, k):
-            # Activation offload recognizes frozen weight operands through Parameter.
-            value_shape, scale_shape = (experts, n, k), (experts, n, k // 64, 2)
-            if allocate is None:
-                values = weight.new_empty(value_shape, dtype=torch.float8_e4m3fn)
-                scales = weight.new_empty(scale_shape, dtype=torch.float8_e8m0fnu)
-            else:
-                values = allocate(weight, value_shape, torch.float8_e4m3fn)
-                scales = allocate(weight, scale_shape, torch.float8_e8m0fnu)
-            return torch.nn.Parameter(values, requires_grad=False), torch.nn.Parameter(scales, requires_grad=False)
-
-        # Megatron stores the dgrad orientation in the original matrix.
-        need_original, need_transposed = (need_dgrad, need_forward) if legacy else (need_forward, need_dgrad)
-        original = allocate_pair(rows, cols) if need_original else None
-        transposed = allocate_pair(cols, rows) if need_transposed else None
-        weight.record_stream(stream)
-        # Cap the temporary quantized payload at 32 MiB. Keep the one-expert
-        # path for casts, strided inputs, and matrices that already fill the budget.
-        group_size = min(4, experts, (32 << 20) // (rows * cols)) if allocate is not None else 1
-        if group_size > 1 and weight_quant == "2d" and weight.dtype == torch.bfloat16 and weight.is_contiguous():
-            ops._copy_registered_blocks(weight, group_size, original, transposed)
-        else:
-            for index in range(experts):
-                source = weight[index].to(torch.bfloat16)
-                for dest, (values, scales) in ops._weight_directions(source, weight_quant, original, transposed):
-                    dest[0][index].view(torch.uint8).copy_(values.view(torch.uint8))
-                    dest[1][index].view(torch.uint8).copy_(scales.view(torch.uint8))
-                    del values, scales
-                del source
-        forward, dgrad = (transposed, original) if legacy else (original, transposed)
-        return ops.PreparedW8A8Weight(forward, dgrad, stream, stream.record_event())
-
-    def prepare_weights(self, w1, w2, weight_quant, *, allocate=None, phase="both"):
-        ops, torch = self.ops, self.ops.torch
-        if weight_quant not in ("2d", "1d"):
-            raise ValueError("weight_quant must be '2d' or '1d'")
-        if phase not in ("both", "forward", "backward", "backward_recompute"):
-            raise ValueError("phase must be 'both', 'forward', 'backward' or 'backward_recompute'")
-        if w1.device != w2.device or any(
-            w.ndim != 3
-            or not w.shape[0]
-            or w.dtype not in (torch.bfloat16, torch.float32)
-            or any(size == 0 or size % 64 for size in w.shape[-2:])
-            for w in (w1, w2)
-        ):
-            raise ValueError("Expected local BF16 or FP32 expert weights with 64-aligned matrix dimensions")
-        legacy, _ = ops._routed_weight_layout(w1, w2)
-        stream = torch.npu.current_stream(w1.device)
-        options = {} if self.native else {"allocate": allocate}
-        return tuple(
-            ops._prepare_local_weight(
-                w,
-                stream,
-                weight_quant,
-                legacy,
-                **options,
-                need_forward=phase in ("both", "forward") or (phase == "backward_recompute" and index == 0),
-                need_dgrad=phase != "forward",
-            )
-            for index, w in enumerate((w1, w2))
-        )
-
-    def _shared_operand(self, value):
-        ops, torch = self.ops, self.ops.torch
-        q, s = ops._quantize(value.reshape(-1, value.shape[-1]))
-        return q, s.view(torch.uint8).flatten(1)
-
-    def _canonical_shared_weights(self, w1, w2):
-        # Resolve both together: W1 alone is square when H == 2F. Preserve the
-        # masters in autograd and only expose canonical views to quantization.
-        ops = self.ops
-        legacy, _ = ops._routed_weight_layout(w1, w2)
-        return (w1.transpose(-1, -2), w2.transpose(-1, -2)) if legacy else (w1, w2)
-
-    def _shared_weight_operand(self, weight):
-        ops, torch = self.ops, self.ops.torch
-        matrix = weight.reshape(-1, weight.shape[-1])
-        values, scales, _ = ops._block_quant(matrix)
-        return values, scales.view(torch.uint8).flatten(1)
-
-    def _shared_w1_transposed(self, w1):
-        ops, torch = self.ops, self.ops.torch
-        gate, up = w1[0].chunk(2)
-        return ops._shared_weight_operand(torch.cat((gate.T, up.T)))
-
-    def shared_expert_backward(self, x, w1, w2, gate_up, dy, activation):
-        """Framework-side MXFP8 adjoint. The caller supplies its SwiGLU and clip gradient."""
-        ops, torch = self.ops, self.ops.torch
-        gate_weight, up_weight = w1[0].chunk(2)
-        if gate_up is None:
-            qx = ops._shared_operand(x)
-            gate, up = (ops._shared_matmul(qx, ops._shared_weight_operand(w)) for w in (gate_weight, up_weight))
-        else:
-            gate, up = gate_up.unbind()
-        dh = ops._shared_matmul(ops._shared_operand(dy), ops._shared_weight_operand(w2[0].T))
-        with torch.enable_grad():
-            gate = gate.detach().requires_grad_()
-            up = up.detach().requires_grad_()
-            hp = activation(gate.float(), up.float()).bfloat16()
-            dg, du = torch.autograd.grad(hp, (gate, up), dh)
-            # A compressed callback state with a non-BF16 clamp uses FP32 boundary values.
-            dg, du = dg.bfloat16(), du.bfloat16()
-        dw2 = ops._shared_matmul(ops._token_operand(dy), ops._token_operand(hp.detach()))
-        xt = ops._token_operand(x)
-        dw1 = torch.cat([ops._shared_matmul(ops._token_operand(dz), xt) for dz in (dg, du)])
-        dxg = ops._shared_matmul(ops._shared_operand(dg), ops._shared_weight_operand(gate_weight.T))
-        dxu = ops._shared_matmul(ops._shared_operand(du), ops._shared_weight_operand(up_weight.T))
-        return dxg + dxu, dw1.unsqueeze(0), dw2.unsqueeze(0)
-
-    def enqueue_shared_backward(self, stream, activation, x, w1, w2, gate_up, dy):
-        ops, torch = self.ops, self.ops.torch
-        caller = torch.npu.current_stream(x.device)
-        stream.wait_stream(caller)
-        with torch.npu.stream(stream):
-            for value in (x, w1, w2, gate_up, dy):
-                if value is not None:
-                    value.record_stream(stream)
-            grads = ops.shared_expert_backward(x, w1, w2, gate_up, dy, activation)
-            done = stream.record_event()
-
-        def finish():
-            caller.wait_event(done)
-            for grad in grads:
-                grad.record_stream(caller)
-            return grads
-
-        return finish
-
-    def enqueue_shared_forward(self, stream, activation, x, w1, w2, save):
-        """Run external shared projections, optionally handing Gate/Up to native backward."""
-        ops, torch = self.ops, self.ops.torch
-        caller = torch.npu.current_stream(x.device)
-        stream.wait_stream(caller)
-        with torch.npu.stream(stream):
-            for value in (x, w1, w2):
-                value.record_stream(stream)
-            qx = ops._shared_operand(x)
-            gate, up = (ops._shared_matmul(qx, ops._shared_weight_operand(w)) for w in w1[0].chunk(2))
-            hp = activation(gate.float(), up.float()).bfloat16()
-            y = ops._shared_matmul(ops._shared_operand(hp), ops._shared_weight_operand(w2[0]))
-            z = torch.stack((gate, up)) if save else None
-            done = stream.record_event()
-
-        def finish():
-            caller.wait_event(done)
-            y.record_stream(caller)
-            if z is not None:
-                z.record_stream(caller)
-            return y, z
-
-        return finish
-
-    def _launch_forward(
-        self, owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dispatch, capture, shared, prepared, legacy
-    ):
-        ops, torch = self.ops, self.ops.torch
-        allocations = ops._extension()._StreamAllocations()
-        if prepared is None:
-            if not self.native:
-                legacy, _ = ops._routed_weight_layout(w1, w2)
-            if legacy:
-                w1, w2 = w1.transpose(-1, -2), w2.transpose(-1, -2)
-            q1, q2 = ops._block_quant(w1)[:2], ops._block_quant(w2)[:2]
-            allocations.remember((*q1, *q2))
-        else:
-            caller = torch.npu.current_stream(x.device)
-            for operand in prepared:
-                if caller == operand.stream:
-                    allocations.remember(operand.forward_pair + (operand.dgrad_pair or ()))
-                else:
-                    caller.wait_event(operand.ready)
-            q1, q2 = (operand.forward_pair for operand in prepared)
-        state = owner._plan.training_forward(
-            x,
-            ids,
-            p,
-            q1[0],
-            q2[0],
-            q1[1],
-            q2[1],
-            out,
-            limit,
-            save_gate_up,
-            save_dispatch,
-            capture,
-            p.dtype == torch.float32,
-            allocations,
-            shared,
-            owner.dispatch_bf16,
-            getattr(owner, "_launch_udma_stages", owner._udma_stages),
-        )
-        return state, q1, allocations
-
-    def _provided_weights(self, ctx, device, needs_routed, recompute_shared):
-        # Resolve per graph, outside the buffer lock. Never cache a framework
-        # all-gather's result on the shared buffer or on the autograd context.
-        ops, torch = self.ops, self.ops.torch
-        result = ctx.backward_weights_provider()
-        if not isinstance(result, (tuple, list)) or len(result) != 2:
-            raise ValueError("backward_weights_provider must return (routed, shared)")
-        routed, shared = result
-        if (routed is not None) != needs_routed or (shared is not None) != ctx.has_prepared_shared:
-            raise ValueError("backward_weights_provider must match the prepared weight groups used in forward")
-        caller = torch.npu.current_stream(device)
-        weights = forward_w1 = shared_weights = ()
-        if routed is not None:
-            if (
-                not isinstance(routed, (tuple, list))
-                or len(routed) != 2
-                or not all(isinstance(w, ops.PreparedW8A8Weight) for w in routed)
-            ):
-                raise ValueError("backward_weights_provider requires both routed dgrad pairs")
-            routed = ops._ordered_pairs(routed)
-            if any(w.dgrad_pair is None or len(w.dgrad_pair) != 2 for w in routed):
-                raise ValueError("backward_weights_provider requires both routed dgrad pairs")
-            if ctx.recompute:
-                forward_w1 = routed[0].forward_pair
-                if forward_w1 is None or len(forward_w1) != 2:
-                    raise ValueError("backward_weights_provider requires forward W1 for GMM1 recompute")
-                owner = getattr(ctx, "owner", None)
-                if owner is not None:
-                    experts = owner.num_experts // owner._runtime.world_size
-                    n, k = 2 * owner.intermediate_hidden, owner.hidden
-                else:
-                    experts, k, n = tuple(routed[0].dgrad_pair[0].shape)
-                ops._check_routed_forward_pair(routed[0], experts, n, k, "W1 recompute")
-            for w in routed:
-                if caller != w.stream:
-                    caller.wait_event(w.ready)
-            weights = (*routed[0].dgrad_pair, *routed[1].dgrad_pair)
-        if shared is not None:
-            if not isinstance(shared, ops.PreparedSharedW8A8Weights) or len(shared.dgrad) != 4:
-                raise ValueError("backward_weights_provider requires both packed shared dgrad pairs")
-            if recompute_shared and len(shared.forward) < 2:
-                raise ValueError("backward_weights_provider requires forward shared W1 for Gate/Up recompute")
-            if caller != shared.stream:
-                caller.wait_event(shared.ready)
-            shared_weights = ops._shared_backward_pairs(shared, recompute_shared)
-        return weights, forward_w1, shared_weights
-
-    def _shared_forward_inputs(self, x, w1, w2, owner, prepared_shared, save_type="none", limit=0.0):
-        ops, torch = self.ops, self.ops.torch
-        if w1 is None:
-            return ()
-        state = (x, w1, w2, ops.shared_buffer(x, w2.numel() // x.shape[-1], save_type, limit))
-        if prepared_shared is not None:
-            caller = torch.npu.current_stream(x.device)
-            if caller != prepared_shared.stream:
-                caller.wait_event(prepared_shared.ready)
-            state += prepared_shared.forward
-        elif owner.shared_precision == "mxfp8":
-            w1, w2 = ops._canonical_shared_weights(w1, w2)
-            state += (*ops._shared_weight_operand(w1), *ops._shared_weight_operand(w2))
-        return state
-
-    def validate_shared(self, buffer, sw1, sw2, match, prepared_shared, shared_hidden=None):
-        ops, torch = self.ops, self.ops.torch
-        if buffer.num_shared_experts == 0:
-            if sw1 is not None or sw2 is not None or prepared_shared is not None:
-                raise ValueError("Configure num_shared_experts=1 to supply shared weights")
-            return ()
-        h = shared_hidden or buffer.hidden
-        legacy, (_, _, f) = ops._routed_weight_layout(sw1, sw2)
-        if f <= 0 or f % 64:
-            raise ValueError("Shared F_shared must be a positive multiple of 64")
-        if legacy and (
-            buffer.shared_precision != "mxfp8"
-            or buffer.shared_forward is not None
-            or buffer.shared_backward is not None
-        ):
-            raise ValueError("Megatron shared weights require fused MXFP8 shared forward and backward")
-        if prepared_shared is not None:
-            if not isinstance(prepared_shared, ops.PreparedSharedW8A8Weights):
-                raise TypeError("prepared_shared_weights must be built by prepare_shared_w8a8_weights")
-            if (
-                buffer.shared_precision != "mxfp8"
-                or buffer.shared_forward is not None
-                or buffer.shared_backward is not None
-            ):
-                raise ValueError("prepared_shared_weights requires fused MXFP8 shared forward and backward")
-            if len(prepared_shared.forward) != 4:
-                raise ValueError("prepared_shared_weights requires both forward pairs")
-            q1, scale, q2, _ = prepared_shared.forward
-            shapes = ((h, 2 * f), (f, h)) if scale.ndim == 3 else ((2 * f, h), (h, f))
-            if (q1.shape, q2.shape) != shapes or q1.device != buffer._device:
-                raise ValueError("Prepared shared weights must match the local layer shape and device")
-        types = (torch.bfloat16,) if prepared_shared is None else (torch.bfloat16, torch.float32)
-        match(
-            sw1,
-            (1, h, 2 * f) if legacy else (1, 2 * f, h),
-            types,
-            "shared_l1_weights",
-            contiguous=prepared_shared is None,
-        )
-        match(sw2, (1, f, h) if legacy else (1, h, f), types, "shared_l2_weights", contiguous=prepared_shared is None)
-        return sw1, sw2
-
-    def _copy_counts(self, ctx, counts):
-        ctx.expert_counts = counts.to("cpu", non_blocking=True)
-        ctx.counts_ready = self.ops.torch.npu.current_stream().record_event()
-
-    def forward(
-        self,
-        ctx,
-        owner,
-        limit,
-        x,
-        ids,
-        p,
-        w1,
-        w2,
-        out,
-        sw1,
-        sw2,
-        prepared,
-        weight_grad_dtype,
-        weight_grad_out,
-        prepared_shared,
-        backward_weights_provider=None,
-        legacy_weights=None,
-        extra=(),
-    ):
-        ops, torch = self.ops, self.ops.torch
-        ctx.weight_grad_dtype = weight_grad_dtype
-        ctx.weight_grad_out = weight_grad_out
-        separate = bool(extra and extra[0] is not None)
-        if self.native:
-            ctx.extended = bool(extra)
-            ctx.separate = separate
-            ctx.restore = extra[2] if extra else None
-        sx = extra[0] if separate else x
-        ctx.legacy_weights = ops._routed_weight_layout(w1, w2)[0] if legacy_weights is None else legacy_weights
-        ctx.rebuild_dispatch = None if owner.save_dispatched_x else owner.dispatch_rebuilder
-        replay_x = not owner.save_dispatched_x and ctx.rebuild_dispatch is None
-        capture = getattr(owner, "_timer_capture", None)
-        ctx.capture = capture
-        if capture is not None:
-            capture.claim()
-        recompute = owner.gmm1_save_type == "none"
-        external_forward = getattr(owner, "shared_forward", None)
-        finish_forward = None
-        if sw1 is not None and external_forward is not None:
-            finish_forward = ops.start_shared_forward(external_forward, x, sw1, sw2, owner.save_shared_gate_up, limit)
-        shared = (
-            ()
-            if sw1 is None or finish_forward is not None
-            else ops._shared_forward_inputs(sx, sw1, sw2, owner, prepared_shared, owner.shared_gmm1_save_type, limit)
-        )
-        if separate:
-            shared = ops._separate_forward(shared, extra[1])
-        ctx.shared_backward = getattr(owner, "shared_backward", None)
-        ctx.shared_mx = sw1 is not None and owner.shared_precision == "mxfp8"
-        shared_z = shared[3] if shared and owner.save_shared_gate_up else None
-        state, w1_forward, allocations = ops._launch_forward(
-            owner,
-            x,
-            ids,
-            p,
-            w1,
-            w2,
-            out,
-            limit,
-            owner.gmm1_save_type,
-            owner.save_dispatched_x,
-            capture is not None,
-            shared,
-            prepared,
-            *((ctx.legacy_weights,) if self.native else ()),
-        )
-        if finish_forward is not None:
-            shared_z = ops.finish_shared_forward(
-                finish_forward, out, sw2.numel() // x.shape[-1], owner.shared_gmm1_save_type, limit
-            )
-        if capture is not None:
-            capture.forward = state.timer
-        if self.native:
-            self._copy_counts(ctx, state.counts)
-        offsets = torch.cat((state.counts.new_zeros(1), state.counts.cumsum(0, dtype=torch.int32)))
-        ctx.dispatch_bf16 = owner.dispatch_bf16
-        ctx.source_replay = replay_x
-        routes = state.routes
-        buffers = [routes, offsets]
-        dispatch = state.dispatch if owner.save_dispatched_x else (x if replay_x else None)
-        scales = state.scales if owner.save_dispatched_x else None
-        if not self.native:
-            self._copy_counts(ctx, state.counts)
-        if owner.save_dispatched_x:
-            if self.native or dispatch is not None:
-                buffers.append(dispatch)
-            if scales is not None:
-                buffers.append(scales)
-        if shared_z is not None:
-            buffers.append(shared_z)
-        if not recompute:
-            buffers.append(state.gate_up)
-        allocations.remember(buffers)
-        ctx.allocations = allocations
-        ctx.owner, ctx.limit, ctx.recompute, ctx.p_dtype = owner, limit, recompute, p.dtype
-        ctx.backward_weights_provider = backward_weights_provider
-        ctx.has_prepared_shared = prepared_shared is not None
-        dgrad = shared_weights = ()
-        if backward_weights_provider is None:
-            if prepared is not None:
-                dgrad = (*prepared[0].dgrad_pair, *prepared[1].dgrad_pair)
-            if prepared_shared is not None:
-                shared_weights = ops._shared_backward_pairs(prepared_shared, shared_z is None)
-        elif prepared is not None:
-            # The provider supplies W1 as well when GMM1 is recomputed.
-            w1_forward = ()
-        ctx.save_for_backward(
-            w1 if prepared is None else None,
-            w2 if prepared is None else None,
-            dispatch,
-            scales,
-            *(() if self.native else (None, None)),
-            routes,
-            offsets,
-            sx if separate or (sw1 is not None and not replay_x) else None,
-            sw1,
-            sw2,
-            shared_z,
-            *dgrad,
-            *(w1_forward if recompute else (state.gate_up,)),
-            *shared_weights,
-        )
-        ctx.mark_non_differentiable(state.counts)
-        if separate:
-            ctx.set_materialize_grads(True)
-            ctx.mark_dirty(out, extra[1])
-            return out, state.counts, extra[1]
-        ctx.mark_dirty(out)
-        return out, state.counts
-
-    def backward(self, ctx, dy, _counts=None, shared_dy=None):
-        ops, torch = self.ops, self.ops.torch
-        if self.native:
-            w1, w2, dispatch, scales, routes, offsets, shared_x, sw1, sw2, shared_z, *saved = ctx.saved_tensors
-            token = ts = None
-        else:
-            (w1, w2, dispatch, scales, token, ts, routes, offsets, shared_x, sw1, sw2, shared_z, *saved) = (
-                ctx.saved_tensors
-            )
-        prepared_shared = ()
-        if ctx.backward_weights_provider is not None:
-            weights, forward_w1, prepared_shared = ops._provided_weights(ctx, dy.device, w1 is None, shared_z is None)
-            if ctx.recompute and w1 is None:
-                saved = forward_w1
-        else:
-            if ctx.has_prepared_shared:
-                count = 6 if shared_z is None else 4
-                prepared_shared, saved = saved[-count:], saved[:-count]
-            if w1 is None:
-                weights, saved = saved[:4], saved[4:]
-        owner = ctx.owner
-        source = dispatch if shared_x is None else shared_x
-        finish_shared = None
-        if sw1 is not None and ctx.shared_backward is not None:
-            external_z = ops.callback_gate_up(shared_z, source.shape[0], ctx.limit)
-            finish_shared = ctx.shared_backward(source, sw1, sw2, external_z, dy, ctx.limit)
-        capture = ctx.capture
-        runtime = owner._runtime
-        destinations = ctx.weight_grad_out
-        shared_destinations = destinations[2:]
-        with owner._lock:
-            runtime.ensure_alive()
-            counts = ctx.expert_counts
-            if self.native or isinstance(counts, torch.Tensor):
-                ctx.counts_ready.synchronize()
-                counts = counts.tolist()
-            rows = sum(counts)
-            maps = routes[:rows]
-            if not ctx.recompute:
-                saved = ops._saved_gate_up_planes(saved[0], rows, owner.intermediate_hidden, ctx.limit)
-            token_pair = () if token is None else (token, ts)
-            if ctx.rebuild_dispatch is not None:
-                padded_rows = sum((n + 63) // 64 * 64 for n in counts)
-                rebuilt = ctx.rebuild_dispatch()
-                if ctx.dispatch_bf16 and isinstance(rebuilt, (tuple, list)) and len(rebuilt) == 3:
-                    raise ValueError("dispatch_bf16 requires raw BF16 X or a directly quantized token-axis X")
-                dispatch, scales, token_pair, p = ops._validate_rebuilt_dispatch(
-                    rebuilt, owner, rows, padded_rows, ctx.p_dtype, ctx.recompute
-                )
-            else:
-                p = maps[:, 3].contiguous().view(torch.float32).to(ctx.p_dtype)
-                if dispatch is None and not self.native:
-                    dispatch = token
-                elif not ctx.source_replay:
-                    dispatch = dispatch[:rows]
-                    if scales is not None:
-                        scales = scales[:rows]
-            caller = runtime.use_caller_stream()
-            plan, contiguous_dy = ops._prepare_backward(ctx, dy, caller)
-            if w1 is not None:
-                w1.record_stream(caller)
-                w2.record_stream(caller)
-                dgrad_w1, dgrad_w2 = (w1, w2) if ctx.legacy_weights else (w1.transpose(-1, -2), w2.transpose(-1, -2))
-                weights = (*ops._block_quant(dgrad_w1)[:2], *ops._block_quant(dgrad_w2)[:2])
-                ctx.allocations.remember(weights)
-            shared = ()
-            recompute_shared = sw1 is not None and shared_z is None
-            dsw1 = dsw2 = None
-            if sw1 is not None and ctx.shared_backward is None:
-                if recompute_shared:
-                    shared_z = source.new_empty((2, source.shape[0], sw2.numel() // source.shape[-1]))
-                if shared_destinations:
-                    dsw1, dsw2 = shared_destinations
-                else:
-                    dsw1 = sw1.new_empty(sw1.shape, dtype=ctx.weight_grad_dtype)
-                    dsw2 = sw2.new_empty(sw2.shape, dtype=ctx.weight_grad_dtype)
-                shared = (source, sw1, sw2, shared_z, dsw1, dsw2)
-                if ctx.shared_mx:
-                    # Pass only weights. The kernel prepares X/dY in both directions,
-                    # including the feature-axis X needed by Gate/Up recompute.
-                    forward_w1 = ()
-                    if not prepared_shared:
-                        sw1, sw2 = ops._canonical_shared_weights(sw1, sw2)
-                    if recompute_shared:
-                        forward_w1 = prepared_shared[:2] if prepared_shared else ops._shared_weight_operand(sw1)
-                    dgrad_weights = (
-                        prepared_shared[-4:]
-                        if prepared_shared
-                        else (*ops._shared_w1_transposed(sw1), *ops._shared_weight_operand(sw2[0].T))
-                    )
-                    shared += (*forward_w1, *dgrad_weights)
-            if capture is not None:
-                capture.begin_backward()
-            if finish_shared is not None:
-                shared_dx, dsw1, dsw2 = finish_shared()
-            if self.native and ctx.separate:
-                shared_dx = torch.empty_like(source)
-                up = shared_dx if ctx.shared_mx else torch.empty_like(source)
-                shared += (shared_dy.contiguous(), shared_dx, up)
-            dx, dp, dw1, dw2, timer = plan.backward(
-                contiguous_dy,
-                p,
-                dispatch,
-                scales,
-                maps,
-                offsets,
-                () if ctx.recompute else saved,
-                (*weights, *saved) if ctx.recompute else weights,
-                ctx.limit,
-                capture is not None,
-                ctx.allocations,
-                shared,
-                recompute_shared,
-                ctx.source_replay,
-                token_pair,
-                ctx.dispatch_bf16,
-                getattr(owner, "_launch_udma_stages", owner._udma_stages),
-                ctx.legacy_weights,
-                fp32_weight_grad=ctx.weight_grad_dtype == torch.float32,
-                weight_grad_out=destinations[:2],
-                # Reuse the host counts above. The GEMM reduction extent is unchanged.
-                token_pitch_rows=0 if token_pair else sum((n + 255) // 256 * 256 for n in counts),
-            )
-            if destinations:
-                # The kernel writes the storage outside PyTorch dispatch.
-                torch.autograd.graph.increment_version(destinations)
-            if capture is not None:
-                capture.backward = timer
-        if self.native and ctx.separate and not ctx.shared_mx:
-            shared_dx.add_(up)
-        if self.native and ctx.restore is not None:
-            from ._shared_training import restore_grads
-
-            restore_grads(ctx.restore, shared_destinations)
-        if finish_shared is not None:
-            dx = (dx.float() + shared_dx.float()).to(dx.dtype)
-        if destinations:
-            dw1 = dw2 = None
-        if shared_destinations:
-            dsw1 = dsw2 = None
-        gradients = (None, None, dx, None, dp, dw1, dw2, None, dsw1, dsw2, None, None, None, None, None)
-        if not self.native:
-            return gradients
-        suffix = (shared_dx if ctx.separate else None, None, None) if ctx.extended else ()
-        return *gradients, None, *suffix
-
-    def run(
-        self,
-        y,
-        x,
-        ids,
-        p,
-        w1,
-        w2,
-        buffer,
-        stats,
-        activation_clamp,
-        sw1=None,
-        sw2=None,
-        prepared=None,
-        *,
-        weight_grad_dtype=None,
-        weight_grad_out=None,
-        prepared_shared=None,
-        backward_weights_provider=None,
-        shared_x=None,
-        shared_out=None,
-    ):
-        ops, torch = self.ops, self.ops.torch
-        limit = ops.training_clamp(activation_clamp)
-        bs, h, f = y.shape[0], buffer.hidden, buffer.intermediate_hidden
-        runtime = buffer._runtime
-        e = buffer.num_experts // runtime.world_size
-        match = ops.validate_inputs(buffer, bs, x, ids, p)
-        match(y, (bs, h), (torch.bfloat16,), "y")
-        weight_types = (torch.bfloat16,) if prepared is None else (torch.float32, torch.bfloat16)
-        legacy, _ = ops._routed_weight_layout(w1, w2, (e, h, f))
-        forward_shapes = ((e, 2 * f, h), (e, h, f))
-        for weight, (experts, n, k), name in zip((w1, w2), forward_shapes, ("l1_weights", "l2_weights")):
-            match(
-                weight, (experts, k, n) if legacy else (experts, n, k), weight_types, name, contiguous=prepared is None
-            )
-        if prepared is not None:
-            if len(prepared) != 2 or not all(isinstance(w, ops.PreparedW8A8Weight) for w in prepared):
-                raise ValueError("prepared_weights must contain the two outputs of prepare_w8a8_weights")
-            prepared = ops._ordered_pairs(prepared)
-            ops._check_prepared(prepared, forward_shapes, buffer._device)
-        extra = ()
-        separate = shared_x is not None or shared_out is not None
-        if self.native and (separate or buffer.num_shared_experts > 1):
-            from ._shared_training import prepare
-
-            if buffer.shared_forward is not None or buffer.shared_backward is not None:
-                raise ValueError("Multiple or separate shared experts require the built-in training path")
-            sw1, sw2, weight_grad_out, extra = prepare(
-                buffer.num_shared_experts,
-                x,
-                y,
-                sw1,
-                sw2,
-                shared_x,
-                shared_out,
-                weight_grad_out,
-                prepared=prepared_shared is not None,
-                other=(w1, w2, ids, p, stats),
-            )
-        if self.native:
-            shared_hidden = extra[0].shape[1] if separate else None
-            shared = ops.validate_shared(buffer, sw1, sw2, match, prepared_shared, shared_hidden)
-        else:
-            shared = ops.validate_shared(buffer, sw1, sw2, match, prepared_shared)
-        inputs = (x, ids, p, w1, w2, *shared)
-        if prepared_shared is not None:
-            inputs += (*prepared_shared.forward, *prepared_shared.dgrad)
-        input_ranges = ops._check_outputs(match, inputs, y, stats, e, weight_grad_out)
-        gradients = torch.is_grad_enabled() and (
-            any(t.requires_grad for t in (x, p, w1, w2, *shared)) or (separate and extra[0].requires_grad)
-        )
-        if backward_weights_provider is not None:
-            if not callable(backward_weights_provider) or (prepared is None and prepared_shared is None):
-                raise ValueError("backward_weights_provider must be callable and requires prepared weights")
-        elif gradients and (
-            (prepared is not None and any(w.dgrad_pair is None for w in prepared))
-            or (prepared_shared is not None and not prepared_shared.dgrad)
-        ):
-            raise ValueError("Forward-only prepared weights require backward_weights_provider for training")
-        weight_grad_dtype = ops.resolve_weight_grad_dtype(weight_grad_dtype, weight_grad_out)
-        destinations = ()
-        if weight_grad_out is not None:
-            if not gradients:
-                raise ValueError("weight_grad_out requires an autograd-enabled W8A8 training call")
-            destinations = ops._gradient_outputs(
-                weight_grad_out,
-                weight_grad_dtype,
-                (w1, w2, *shared),
-                prepared,
-                bool(shared) and getattr(buffer, "shared_backward", None) is None,
-                inputs,
-                y,
-                stats,
-                input_ranges,
-            )
-        with buffer._lock:
-            runtime.ensure_alive()
-            caller = runtime.use_caller_stream()
-            buffer._prepare(bs)
-            # Record the original weights used by the Python quantization fallback.
-            if prepared is None:
-                w1.record_stream(caller)
-                w2.record_stream(caller)
-            if gradients:
-                outputs = ops.W8A8Function.apply(
-                    buffer,
-                    limit,
-                    x,
-                    ids,
-                    p,
-                    w1,
-                    w2,
-                    y,
-                    sw1,
-                    sw2,
-                    prepared,
-                    weight_grad_dtype,
-                    destinations,
-                    prepared_shared,
-                    backward_weights_provider,
-                    *((legacy, *extra) if self.native else ()),
-                )
-                y, counts = outputs[:2]
-            else:
-                provider = getattr(buffer, "shared_forward", None)
-                finish = None
-                if sw1 is not None and provider is not None:
-                    finish = ops.start_shared_forward(provider, x, sw1, sw2, False, limit)
-                shared_inputs = (
-                    ()
-                    if finish is not None
-                    else ops._shared_forward_inputs(extra[0] if separate else x, sw1, sw2, buffer, prepared_shared)
-                )
-                if separate:
-                    shared_inputs = ops._separate_forward(shared_inputs, extra[1])
-                state, _, _ = ops._launch_forward(
-                    buffer,
-                    x,
-                    ids,
-                    p,
-                    w1,
-                    w2,
-                    y,
-                    limit,
-                    "none",
-                    False,
-                    False,
-                    shared_inputs,
-                    prepared,
-                    *((legacy,) if self.native else ()),
-                )
-                counts = state.counts
-                if finish is not None:
-                    ops.finish_shared_forward(finish, y, sw2.numel() // x.shape[-1], "none", limit)
-            if stats is not None:
-                stats.add_(counts)
-                stats.record_stream(caller)
-        if separate:
-            return y, extra[1]
-        return y, counts
-
-
-_training = TrainingOps(sys.modules[__name__], native=True)
-_quantize = _training._quantize
-_block_quant = _training._block_quant
-_shared_matmul = _training._shared_matmul
-_saved_gate_up_planes = _training._saved_gate_up_planes
-_validate_rebuilt_dispatch = _training._validate_rebuilt_dispatch
-validate_inputs = _training.validate_inputs
-_weight_directions = _training._weight_directions
-_shared_operand = _training._shared_operand
-_canonical_shared_weights = _training._canonical_shared_weights
-_shared_weight_operand = _training._shared_weight_operand
-_shared_w1_transposed = _training._shared_w1_transposed
-shared_expert_backward = _training.shared_expert_backward
-enqueue_shared_backward = _training.enqueue_shared_backward
-enqueue_shared_forward = _training.enqueue_shared_forward
-_provided_weights = _training._provided_weights
-_shared_forward_inputs = _training._shared_forward_inputs
-validate_shared = _training.validate_shared
-
-
-class _RegisteredW8A8Weight(PreparedW8A8Weight):
-    """PreparedW8A8Weight tagged with its registered SymmBuffer slot and epoch."""
-
-    def __new__(
-        cls, forward_pair, dgrad_pair, stream, ready, forward_row_major=False, *, sym_slot: int, sym_epoch: int
-    ):
-        instance = super().__new__(cls, forward_pair, dgrad_pair, stream, ready, forward_row_major)
-        instance._sym_slot = sym_slot
-        instance._sym_epoch = sym_epoch
-        return instance
-
-    def _replace(self, **kwargs):
-        updated = super()._replace(**kwargs)
-        return _RegisteredW8A8Weight(*updated, sym_slot=self._sym_slot, sym_epoch=self._sym_epoch)
-
-
-def _copy_registered_blocks(weight, group_size, original, transposed):
-    """Quantize consecutive, 64-aligned experts without merging their matrix axes on write."""
-    experts, rows, cols = weight.shape
-    for start in range(0, experts, group_size):
-        end = min(start + group_size, experts)
-        count = end - start
-        q, scale, scale_t = _block_quant(weight[start:end].view(count * rows, cols))
-        values = q.view(torch.uint8).view(count, rows, cols)
-        if original is not None:
-            original[0][start:end].view(torch.uint8).copy_(values)
-            original[1][start:end].view(torch.uint8).copy_(scale.view(torch.uint8).view(count, rows, cols // 64, 2))
-        if transposed is not None:
-            transposed[0][start:end].view(torch.uint8).copy_(values.transpose(1, 2))
-            transposed[1][start:end].view(torch.uint8).copy_(
-                scale_t.view(torch.uint8).view(count, rows // 64, cols, 2).transpose(1, 2)
-            )
-        del values, q, scale, scale_t
-
-
-@torch.no_grad()
-def _prepare_local_weight(weight, stream, weight_quant, legacy, *, allocate=None, need_forward, need_dgrad):
-    return _training._prepare_local_weight(
-        weight,
-        stream,
-        weight_quant,
-        legacy,
-        allocate=allocate,
-        need_forward=need_forward,
-        need_dgrad=need_dgrad,
-    )
-
-
-def prepare_weights(w1, w2, weight_quant, *, allocate=None, phase="both"):
-    if allocate is None:
-        return _training.prepare_weights(w1, w2, weight_quant, phase=phase)
-    # Use _prepare_local_weight directly with the symmetric slot allocator.
-    if weight_quant not in ("2d", "1d"):
-        raise ValueError("weight_quant must be '2d' or '1d'")
-    if phase not in ("both", "forward", "backward", "backward_recompute"):
-        raise ValueError("phase must be 'both', 'forward', 'backward' or 'backward_recompute'")
-    if w1.device != w2.device or any(
-        w.ndim != 3
-        or not w.shape[0]
-        or w.dtype not in (torch.bfloat16, torch.float32)
-        or any(size == 0 or size % 64 for size in w.shape[-2:])
-        for w in (w1, w2)
-    ):
-        raise ValueError("Expected local BF16 or FP32 expert weights with 64-aligned matrix dimensions")
-    legacy, _ = _routed_weight_layout(w1, w2)
-    stream = torch.npu.current_stream(w1.device)
-    return tuple(
-        _prepare_local_weight(
-            w,
-            stream,
-            weight_quant,
-            legacy,
-            allocate=allocate,
-            need_forward=phase in ("both", "forward") or (phase == "backward_recompute" and index == 0),
-            need_dgrad=phase != "forward",
-        )
-        for index, w in enumerate((w1, w2))
-    )
-
-
-def _pack_shared_dgrad(q1, st1, q2, st2):
-    rows, hidden = q1.shape
-    w1 = q1.view(torch.uint8).view(2, rows // 2, hidden).transpose(1, 2).contiguous()
-    s1 = st1.view(torch.uint8).reshape(2, -1, hidden, 2).transpose(1, 2).contiguous()
+def _flexbal_direct_home(owner):
+    # Direct home weights cover both saved Gate/Up and compact FlexBal recompute
+    # (which retains only the guest W1 slots per call plus direct home W1).
     return (
-        w1.view(2 * hidden, rows // 2).view(q1.dtype),
-        s1.view(2 * hidden, -1),
-        q2.view(torch.uint8).T.contiguous().view(q2.dtype),
-        st2.view(torch.uint8).transpose(0, 1).contiguous().flatten(1),
-    )
-
-
-def _quantized_pair(pair, name):
-    if not isinstance(pair, (tuple, list)) or len(pair) != 2:
-        raise TypeError(f"{name} requires a (data, scale) pair")
-    data, scale = pair
-    if not isinstance(data, torch.Tensor) or not isinstance(scale, torch.Tensor):
-        raise TypeError(f"{name} requires two tensors")
-    if data.dtype != torch.float8_e4m3fn or scale.dtype != torch.float8_e8m0fnu:
-        raise TypeError(f"{name} requires E4M3 data and E8M0 scales")
-    if data.ndim != 3 or not data.is_contiguous() or not scale.is_contiguous():
-        raise ValueError(f"{name} requires contiguous [E,R,C] data and contiguous scales")
-    return data, scale
-
-
-@torch.no_grad()
-def prepare_quantized_weights(w1, w2, expert_kind, phase, forward_w1):
-    if expert_kind not in ("routed", "shared"):
-        raise ValueError("expert_kind must be 'routed' or 'shared'")
-    if phase not in ("forward", "backward", "backward_recompute"):
-        raise ValueError("phase must be 'forward', 'backward' or 'backward_recompute'")
-    if (forward_w1 is not None) != (phase == "backward_recompute"):
-        raise ValueError("forward_w1 is required exactly for backward_recompute")
-
-    routed = expert_kind == "routed"
-    forward = phase == "forward"
-    w1 = _quantized_pair(w1, "W1")
-    w2 = _quantized_pair(w2, "W2")
-    device = w2[0].device
-    experts, rows, cols = w2[0].shape
-    hidden, ffn = (cols, rows) if routed else (rows, cols)
-    if min(experts, hidden, ffn) <= 0 or hidden % 64 or ffn % 64 or (not routed and experts != 1):
-        raise ValueError("Expected positive 64-aligned H and F and one expert for shared weights")
-    first_shape = (experts, hidden, 2 * ffn) if routed else (1, 2 * ffn, hidden)
-
-    def check(pair, name, shape, column):
-        value, scale = pair
-        e, r, c = shape
-        scales = (e, r // 64, c, 2) if column else (e, r, c // 64, 2)
-        if value.device != device or scale.device != device:
-            raise ValueError(f"{name} and both weight pairs must be on {device}")
-        if value.shape != shape or scale.shape != scales:
-            raise ValueError(f"{name} expects data {tuple(shape)} and scale {scales}")
-
-    check(w1, "W1", first_shape, routed == forward)
-    check(w2, "W2", w2[0].shape, routed == forward)
-    if forward_w1 is not None:
-        forward_w1 = _quantized_pair(forward_w1, "forward_w1")
-        check(forward_w1, "forward_w1", first_shape, routed)
-
-    stream = torch.npu.current_stream(device)
-    if routed:
-        ready = stream.record_event()
-        first = w1 if forward else forward_w1
-        return (
-            PreparedW8A8Weight(first, None if forward else w1, stream, ready, forward_row_major=first is not None),
-            PreparedW8A8Weight(
-                w2 if forward else None, None if forward else w2, stream, ready, forward_row_major=forward
-            ),
+        (
+            owner.fuse_shared_and_redispatch
+            or (getattr(owner, "num_shared_experts", 1) == 0 and not getattr(owner, "save_dispatched_x", True))
         )
-
-    def planes(pair):
-        value, scale = pair
-        return value[0], scale[0].view(torch.uint8).flatten(1)
-
-    if forward:
-        shared_forward = (*planes(w1), *planes(w2))
-        dgrad = ()
-    else:
-        shared_forward = planes(forward_w1) if forward_w1 is not None else ()
-        (q1, st1), (q2, st2) = w1, w2
-        dgrad = _pack_shared_dgrad(q1[0], st1[0], q2[0], st2[0])
-    return PreparedSharedW8A8Weights(shared_forward, dgrad, stream, stream.record_event())
-
-
-def quantize_dispatched_x(x, expert_counts, recompute):
-    """Pack expert-local X for wgrad. Each expert starts a new 32-row scale group."""
-    import torch.nn.functional as F
-
-    if x.ndim != 2 or x.dtype != torch.bfloat16 or not x.is_contiguous():
-        raise ValueError("Expected contiguous canonical BF16 X [rows, hidden]")
-    if sum(expert_counts) != x.shape[0] or any(n < 0 for n in expert_counts):
-        raise ValueError("Expert counts must partition the dispatched rows")
-    width = x.shape[1]
-    data, scales = [], []
-    for part in x.split(expert_counts):
-        if part.shape[0]:
-            padded = F.pad(part.T.contiguous(), (0, -part.shape[0] % 64))
-            q, scale = _quantize(padded)
-            data.append(q.reshape(-1).view(torch.uint8))
-            scales.append(scale.reshape(-1).view(torch.uint8))
-    token = (torch.cat(data) if data else x.new_empty(0, dtype=torch.uint8)).view(torch.float8_e4m3fn)
-    token_scale = (torch.cat(scales) if scales else x.new_empty(0, dtype=torch.uint8)).view(torch.float8_e8m0fnu)
-    h, hs = None, None
-    if recompute:
-        if x.numel():
-            h, hs = _quantize(x)
-            hs = hs.reshape(-1, width // 32)
-        else:
-            h = x.new_empty((0, width), dtype=torch.float8_e4m3fn)
-            hs = x.new_empty((0, width // 32), dtype=torch.float8_e8m0fnu)
-    return h, hs, token, token_scale
-
-
-def _token_operand(x):
-    from torch.nn.functional import pad
-
-    return _shared_operand(pad(x.T.contiguous(), (0, -x.shape[0] % 64)))
-
-
-def _separate_forward(state, output):
-    if len(state) == 8:
-        state = (*state[:4], *_shared_operand(state[0]), *state[4:])
-    return (*state, output)
-
-
-def _launch_forward(
-    owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dispatch, capture, shared, prepared=None, legacy=None
-):
-    return _training._launch_forward(
-        owner,
-        x,
-        ids,
-        p,
-        w1,
-        w2,
-        out,
-        limit,
-        save_gate_up,
-        save_dispatch,
-        capture,
-        shared,
-        prepared,
-        legacy,
+        and owner.gmm1_save_type in ("bf16", "mxfp8", "none")
+        and not owner.dispatch_bf16
     )
 
 
-def _prepare_backward(ctx, dy, caller):
-    owner = ctx.owner
-    plan = owner._prepare_w8a8_backward(dy)
-    contiguous_dy = dy.contiguous()
-    if contiguous_dy is not dy:
-        dy.record_stream(caller)
-        ctx.allocations.remember((contiguous_dy,))
-    return plan, contiguous_dy
+class W8A8Buffer(SymmBuffer):
+    """Unified W8A8 buffer covering inference, Native training, and FlexBal training."""
 
+    _w8a8_buffer = True
 
-class W8A8Function(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx,
-        owner,
-        limit,
-        x,
-        ids,
-        p,
-        w1,
-        w2,
-        out,
-        sw1,
-        sw2,
-        prepared,
-        weight_grad_dtype,
-        weight_grad_out,
-        prepared_shared,
-        backward_weights_provider=None,
-        legacy_weights=None,
-        *extra,
+    def __init__(
+        self,
+        group: ProcessGroup | StoreGroup,
+        num_experts: int,
+        num_max_tokens_per_rank: int,
+        num_topk: int,
+        hidden: int,
+        intermediate_hidden: int,
+        num_shared_experts: int = 0,
+        mma_type: str = "fp8xfp4",
+        activation: str = "swiglu",
+        *,
+        ranks_per_node: int | None = None,
+        timeout: int = 120,
+        need_grad: bool = False,
+        gmm1_save_type: str | None = None,
+        max_recv_tokens: int | None = None,
+        debug_collectives: bool = False,
+        save_dispatched_x: bool = False,
+        save_shared_gate_up: bool = True,
+        shared_gmm1_save_type: str | None = None,
+        dispatch_bf16: bool = False,
+        shared_precision: str = "mxfp8",
+        shared_weight_quant: Literal["1d", "2d"] | None = None,
+        flexbal: bool = False,
+        flexbal_proportional: bool | None = None,
+        symmetric_weight_layers: int | None = None,
+        fuse_shared_and_redispatch: bool | None = None,
+        forward_dispatch: str | None = None,
+        forward_combine: str | None = None,
+        backward_redispatch: str | None = None,
+        backward_dispatch: str | None = None,
+        backward_combine: str | None = None,
+        route_weight_before_gmm2: bool | None = None,
+        route_weight_before_quant: bool = False,
+        variable_token_counts: bool = False,
     ):
-        return _training.forward(
-            ctx,
-            owner,
-            limit,
-            x,
-            ids,
-            p,
-            w1,
-            w2,
-            out,
-            sw1,
-            sw2,
-            prepared,
-            weight_grad_dtype,
-            weight_grad_out,
-            prepared_shared,
-            backward_weights_provider,
-            legacy_weights,
-            extra,
+        import torch
+        import torch.distributed as dist
+
+        api = self._buffer_api
+        if not isinstance(group, (api.StoreGroup, dist.ProcessGroup)):
+            raise TypeError("Pass a StoreGroup or an initialized ProcessGroup explicitly")
+        size = group.size() if isinstance(group, api.StoreGroup) else dist.get_world_size(group)
+        bf16 = mma_type == "bf16xbf16"
+        bf16_training = bf16 and need_grad is True
+        w8a8_training = mma_type == "fp8xfp8" and need_grad is True
+        self._training_api = sys.modules[__name__] if w8a8_training else None
+        zero_copy = bool(w8a8_training and flexbal)
+        if symmetric_weight_layers is None:
+            symmetric_weight_layers = int(zero_copy)
+        if (
+            type(symmetric_weight_layers) is not int
+            or symmetric_weight_layers < 0
+            or bool(symmetric_weight_layers) != zero_copy
+        ):
+            raise ValueError("W8A8 FlexBal requires at least one symmetric weight layer, other modes require zero")
+        if ranks_per_node is None:
+            ranks_per_node = min(size, 8) if size <= 8 or size % 8 == 0 else 0
+        stages = (forward_dispatch, forward_combine, backward_redispatch, backward_dispatch, backward_combine)
+        udma_stages = token_qps = udma_qps = 0
+        if gmm1_save_type is None:
+            gmm1_save_type = "bf16"
+        error = None
+        try:
+            api.integer("world_size", size, 2, 1024 if bf16 else 128)
+            if type(flexbal) is not bool:
+                raise TypeError("flexbal and fuse_shared_and_redispatch must be bool")
+            if not flexbal and (
+                (flexbal_proportional is not None and flexbal_proportional is not False)
+                or (fuse_shared_and_redispatch is not None and fuse_shared_and_redispatch is not False)
+                or (shared_weight_quant is not None and shared_weight_quant != "1d")
+            ):
+                raise ValueError("Non-default FlexBal options require flexbal=True")
+            if flexbal_proportional is None:
+                flexbal_proportional = flexbal
+            if fuse_shared_and_redispatch is None:
+                fuse_shared_and_redispatch = bool(
+                    w8a8_training and flexbal and num_shared_experts >= 1 and not save_dispatched_x
+                )
+            if shared_gmm1_save_type is None:
+                shared_gmm1_save_type = "bf16" if save_shared_gate_up else "none"
+            elif shared_gmm1_save_type not in ("bf16", "mxfp8", "none"):
+                raise ValueError("shared_gmm1_save_type must be bf16, mxfp8 or none")
+            elif not (bf16_training or w8a8_training):
+                raise ValueError("shared_gmm1_save_type requires BF16 or W8A8 training")
+            elif not save_shared_gate_up and shared_gmm1_save_type != "none":
+                raise ValueError("save_shared_gate_up=False conflicts with saving shared GMM1")
+            stage_transport = bf16 or mma_type == "fp8xfp8"
+            udma_available = stage_transport and hasattr(api._extension(), "training_udma_qps")
+            if udma_available:
+                ext = api._extension()
+                if need_grad:
+                    udma_stages = ext.w8a8_default_udma_stages if w8a8_training else ext.bf16_default_udma_stages
+                else:
+                    # Default inference to ForwardDispatch | ForwardCombine UDMA.
+                    # Small-BS Decode callers can explicitly pass forward_dispatch="mte", forward_combine="mte".
+                    udma_stages = 3
+            for i, engine in enumerate(stages):
+                if engine not in (None, "mte", "udma"):
+                    raise ValueError("Stage transport must be mte or udma")
+                if engine is not None and (not stage_transport or (i >= 2 and not need_grad)):
+                    raise ValueError("Transport settings require W8A8 or BF16; backward stages require training")
+                if engine == "udma" and not udma_available:
+                    raise ValueError("UDMA requires a wheel built with DEEPEP_MEGAMOE_UDMA=ON")
+                if engine == "udma":
+                    udma_stages |= 1 << i
+                elif engine == "mte":
+                    udma_stages &= ~(1 << i)
+            _check_dimensions(
+                api.integer,
+                num_experts,
+                num_max_tokens_per_rank,
+                num_topk,
+                hidden,
+                intermediate_hidden,
+                num_shared_experts,
+                mma_type,
+                activation,
+                size,
+                ranks_per_node,
+                timeout,
+                max_tokens=16384 if bf16 else 65536,
+                check_world=False,
+            )
+            if type(flexbal_proportional) is not bool or (flexbal_proportional and not flexbal):
+                raise ValueError("flexbal_proportional requires FlexBal")
+            if type(flexbal) is not bool or type(fuse_shared_and_redispatch) is not bool:
+                raise TypeError("flexbal and fuse_shared_and_redispatch must be bool")
+            if flexbal and (not w8a8_training or num_experts // size > 32 or hidden % 256 or intermediate_hidden % 256):
+                raise ValueError("FlexBal requires W8A8 training, a supported home layout and H/F aligned to 256")
+            if flexbal and max_recv_tokens is None:
+                max_recv_tokens = api._default_flexbal_max_recv_tokens(
+                    num_max_tokens_per_rank, num_topk, size, num_experts // size
+                )
+            if fuse_shared_and_redispatch:
+                if not flexbal or num_shared_experts < 1:
+                    raise ValueError(
+                        "FlexBal fused shared and redispatch requires at least one W8A8 training shared expert"
+                    )
+                save_dispatched_x = False
+            if shared_weight_quant is None:
+                shared_weight_quant = "2d" if (fuse_shared_and_redispatch and shared_precision == "mxfp8") else "1d"
+            if shared_weight_quant not in ("1d", "2d") or (
+                shared_weight_quant == "2d" and not (fuse_shared_and_redispatch and shared_precision == "mxfp8")
+            ):
+                raise ValueError("2D shared weight quantization requires fused MXFP8 shared and redispatch")
+            if type(dispatch_bf16) is not bool:
+                raise ValueError("dispatch_bf16 must be a bool")
+            if type(save_shared_gate_up) is not bool:
+                raise TypeError("save_shared_gate_up must be bool")
+            if shared_precision not in ("mxfp8", "bf16"):
+                raise ValueError("shared_precision must be mxfp8 or bf16")
+            if type(route_weight_before_quant) is not bool or type(variable_token_counts) is not bool:
+                raise TypeError("route_weight_before_quant and variable_token_counts must be bool")
+            if variable_token_counts and mma_type != "fp8xfp4":
+                raise ValueError("Variable token counts require FP8xFP4")
+            if route_weight_before_quant and (mma_type != "fp8xfp4" or num_topk > 8):
+                raise ValueError("Pre-quantization route weighting requires FP8xFP4 with TopK <= 8")
+            if num_experts % size or num_experts // size > (64 if bf16 else 128):
+                raise ValueError(f"Experts must divide EP, with at most {64 if bf16 else 128} local experts")
+            _check_save_options(need_grad, debug_collectives, save_dispatched_x, gmm1_save_type)
+            if route_weight_before_gmm2 is None:
+                route_weight_before_gmm2 = bool(need_grad)
+            elif type(route_weight_before_gmm2) is not bool:
+                raise TypeError("route_weight_before_gmm2 must be bool or None")
+            if need_grad and not route_weight_before_gmm2:
+                raise ValueError("Training requires route_weight_before_gmm2=True")
+            api._check_build_mode(bf16_training, w8a8_training)
+            if bf16:
+                if max_recv_tokens is None and not need_grad:
+                    max_recv_tokens = api._extension()._inference_max_recv_tokens(
+                        num_max_tokens_per_rank, size, num_topk, num_experts // size
+                    )
+                api.integer("max_recv_tokens", max_recv_tokens, 1, (1 << 31) - 1)
+            elif w8a8_training:
+                if max_recv_tokens is not None:
+                    api.integer("max_recv_tokens", max_recv_tokens, 1, (1 << 31) - 1)
+            elif save_dispatched_x or need_grad or max_recv_tokens is not None or gmm1_save_type != "bf16":
+                raise ValueError("Training and receive-capacity settings require BF16 or W8A8 training")
+            if ranks_per_node and size % ranks_per_node:
+                raise ValueError("ranks_per_node must divide EP (contiguous node-major ranks)")
+            token_qps = api._extension().training_udma_qps() if udma_stages else 0
+            udma_qps = token_qps
+            if w8a8_training and flexbal and udma_stages & 1:
+                # ACLSHMEM_MAX_QP_NUM in the pinned Ascend 950 SDK is 56.
+                # Preserve every original token QP and use spare IDs for forward weights.
+                udma_qps = max(udma_qps, min(2 * udma_qps, 56))
+        except (TypeError, ValueError, ImportError, RuntimeError) as failure:
+            error = str(failure)
+        # 在进入 SHMEM 之前共同校验布局，不能各 rank 各自选择通信偏移。
+        config = (
+            num_experts,
+            num_max_tokens_per_rank,
+            num_topk,
+            hidden,
+            intermediate_hidden,
+            num_shared_experts,
+            mma_type,
+            activation,
+            ranks_per_node,
+            timeout,
+            need_grad,
+            route_weight_before_gmm2,
+            gmm1_save_type,
+            max_recv_tokens,
+            debug_collectives,
+            save_dispatched_x,
+            shared_gmm1_save_type,
+            dispatch_bf16,
+            shared_precision,
+            udma_stages,
+            route_weight_before_quant,
+            variable_token_counts,
+        )
+        if flexbal:
+            config += (
+                symmetric_weight_layers,
+                shared_weight_quant,
+                flexbal_proportional,
+                fuse_shared_and_redispatch,
+            )
+        if udma_stages:
+            config += (token_qps, udma_qps)
+        api.collective_check(group, "configuration", error, config)
+        ext = api._extension()
+        if bf16:
+            capacity = _bf16_buffer_size(
+                ext,
+                num_max_tokens_per_rank,
+                hidden,
+                intermediate_hidden,
+                num_topk,
+                size,
+                num_experts // size,
+                max_recv_tokens,
+                need_grad,
+            )
+        elif w8a8_training:
+            home = num_experts // size
+            dimensions = (size, home * (2 if flexbal else 1), num_max_tokens_per_rank, num_topk, hidden)
+            forward_bytes = ext.w8a8_training_buffer_size(*dimensions, save_dispatched_x and dispatch_bf16)
+            backward_bytes = ext.w8a8_backward_buffer_size(*dimensions, not save_dispatched_x)
+            capacity = forward_bytes + backward_bytes
+            if flexbal:
+                if getattr(ext, "w8a8_balance_protocol", None) != 1:
+                    raise RuntimeError("Install the W8A8 FlexBal native extension for this Python package")
+                balance_offset = (capacity + (1 << 21) - 1) // (1 << 21) * (1 << 21)
+                capacity = (
+                    balance_offset
+                    + ext.bf16_balance_buffer_size(size, hidden, intermediate_hidden, home, home, True, 4)
+                    + ext.rank_planner_window_size(size, home)
+                )
+                capacity = (capacity + (1 << 21) - 1) // (1 << 21) * (1 << 21)
+        else:
+            if not getattr(ext, "quantized_enabled", True):
+                raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
+            if route_weight_before_gmm2:
+                capacity = int(
+                    ext.w8a8_training_buffer_size(
+                        size,
+                        num_experts // size,
+                        num_max_tokens_per_rank,
+                        num_topk,
+                        hidden,
+                        False,
+                    )
+                )
+            else:
+                capacity = int(
+                    ext.buffer_size(
+                        size,
+                        num_experts // size,
+                        num_max_tokens_per_rank,
+                        num_topk,
+                        hidden,
+                        route_weight_before_quant or variable_token_counts,
+                    )
+                )
+        self._lock = threading.Lock()
+        self._device = torch.device(f"npu:{api.npu_api().current_device()}")
+        self._plan = self._plan_bs = None
+        self.group, self.num_experts = group, num_experts
+        self.num_max_tokens_per_rank, self.num_topk = num_max_tokens_per_rank, num_topk
+        self.hidden, self.intermediate_hidden = hidden, intermediate_hidden
+        self.num_shared_experts, self.mma_type = num_shared_experts, mma_type
+        self.route_weight_before_quant = route_weight_before_quant
+        self.variable_token_counts = variable_token_counts
+        self.ranks_per_node = ranks_per_node
+        self.shared_gmm1_save_type = shared_gmm1_save_type
+        self.save_shared_gate_up = shared_gmm1_save_type != "none"
+        self.shared_precision = "bf16" if bf16 else shared_precision
+        # Bound per forward so interleaved microbatches keep their own shared backward provider.
+        self.shared_backward = None
+        self.shared_forward = None
+        self.dispatch_bf16 = dispatch_bf16
+        self.need_grad, self.gmm1_save_type = need_grad, gmm1_save_type
+        self.route_weight_before_gmm2 = route_weight_before_gmm2
+        self.flexbal = flexbal
+        self.save_dispatched_x = save_dispatched_x
+        if flexbal:
+            self._init_flexbal(
+                shared_weight_quant,
+                flexbal_proportional,
+                fuse_shared_and_redispatch,
+                udma_stages,
+                save_dispatched_x,
+                balance_offset - forward_bytes,
+            )
+        self._udma_stages = udma_stages
+        self.dispatch_rebuilder = None
+        self._w8a8_training = w8a8_training
+        self._w8a8_forward_bytes = forward_bytes if w8a8_training else 0
+        self._w8a8_backward_plan = None
+        self.max_recv_tokens = max_recv_tokens
+        self._plan_key = None
+        self._graph_plans = {}
+        self.x = self.x_sf = self.topk_idx = self.topk_weights = None
+        error = None
+        self._symmetric_weight_layers = symmetric_weight_layers
+        self._symmetric_weight_arena = None
+        self._symmetric_weight_range = None
+        self._symmetric_weight_slot_epochs = [0] * symmetric_weight_layers
+        self._symmetric_weight_slot_ready = [None] * symmetric_weight_layers
+        try:
+            self.allocate_inputs()
+            if symmetric_weight_layers:
+                self._allocate_weight_arena(home)
+        except Exception as failure:
+            error = str(failure)
+        # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
+        api.collective_check(group, "input allocation", error)
+        self._launch_udma_stages = udma_stages
+        self._runtime = api._MegaRuntime(
+            group,
+            capacity,
+            timeout,
+            bf16=bf16,
+            bf16_training=bf16_training,
+            w8a8_training=w8a8_training,
+            udma_qps=udma_qps,
+            debug_collectives=debug_collectives,
+            weight_arena=self._symmetric_weight_arena,
+        )
+        if self._symmetric_weight_arena is not None:
+            arena = self._symmetric_weight_arena
+            self._symmetric_weight_range = arena.local_address(0, 1), arena.symmetric_address(0, 1), arena.size
+        if flexbal:
+            self._setup_balance(ext, capacity, balance_offset, size, home)
+        if bf16 or flexbal:
+            self._runtime.barrier()
+
+    def _init_flexbal(
+        self,
+        shared_weight_quant,
+        flexbal_proportional,
+        fuse_shared_and_redispatch,
+        udma_stages,
+        save_dispatched_x,
+        balance_offset,
+    ):
+        import torch
+
+        self._shared_weight_quant = shared_weight_quant
+        self.flexbal_proportional = flexbal_proportional
+        self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
+        self.dispatch_rebuilder_factory = None
+        self._balance = self.last_plan = None
+        self._mx_replica_ready = None
+        self._w8a8_standalone = True
+        # FlexBal configuration validation already requires 256-aligned H/F.
+        self._p1_udma_replica_pipeline = (
+            udma_stages == 31
+            and _flexbal_direct_home(self)
+            and not save_dispatched_x
+            and (self.num_shared_experts == 0 or self.shared_precision == "mxfp8")
+        )
+        self._mx_shared_weight_planes = {}
+        self._weight_stream = torch.npu.Stream(device=self._device)
+        self._sequence = self._gradient_epoch = 0
+        self._balance_offset = balance_offset
+
+    def _allocate_weight_arena(self, home):
+        # W1 and W2 in two orientations plus one E8M0 scale per 32 values.
+        self._symmetric_weight_layer_bytes = 6 * home * self.hidden * self.intermediate_hidden * 33 // 32
+        physical_device = _physical_device_id(self._device.index, os.environ.get("ASCEND_RT_VISIBLE_DEVICES", ""))
+        self._symmetric_weight_arena = require_native("MegaMoE")._SymmetricWeightArena(
+            self._symmetric_weight_layers * self._symmetric_weight_layer_bytes, physical_device
         )
 
+    def _setup_balance(self, ext, capacity, balance_offset, size, home):
+        address = require_native("MegaMoE").megamoe_workspace_address(self._runtime.native)
+        error = None
+        try:
+            self._balance = ext.BalancePlan(
+                address,
+                capacity,
+                balance_offset,
+                self._runtime.rank,
+                size,
+                self.x,
+                self.hidden,
+                self.intermediate_hidden,
+                home,
+                home,
+                True,
+                4,
+            )
+            self._balance.enable_rank_planner()
+        except Exception as failure:
+            error = str(failure)
+        try:
+            collective_check(self.group, "FlexBal window setup", error)
+            if self._w8a8_training:
+                self._prepare_w8a8_backward(self.x)
+        except Exception:
+            self.destroy()
+            raise
+
+    def _close_balance(self):
+        if getattr(self, "_balance", None) is not None:
+            self._balance.close()
+            self._balance = self.last_plan = None
+        self._mx_replica_ready = None
+        self._replica_execution_arena = (None, {})
+        self._symmetric_weight_range = self._symmetric_weight_arena = None
+        self._symmetric_weight_slot_epochs = []
+        self._symmetric_weight_slot_ready = []
+        self._runtime._weight_arena = None
+        if hasattr(self, "_host_plan_cache"):
+            self._host_plan_cache.clear()
+        if hasattr(self, "_mx_shared_weight_planes"):
+            self._mx_shared_weight_planes.clear()
+        self._weight_stream = None
+        self.dispatch_rebuilder_factory = None
+        self._v4_last_opts = None
+        self._sequence = self._gradient_epoch = 0
+
+    def _symmetric_weight_addresses(self, planes):
+        if self._symmetric_weight_range is None:
+            return ()
+        local, symmetric, size = self._symmetric_weight_range
+        offsets = tuple(plane.data_ptr() - local for plane in planes)
+        registered = tuple(0 <= offset <= size - plane.nbytes for offset, plane in zip(offsets, planes))
+        if all(registered):
+            return tuple(symmetric + offset for offset in offsets)
+        if any(registered):
+            raise ValueError("All four MXFP8 planes must belong to the same registered weight arena")
+        return ()
+
+    def _wait_symmetric_slot_free(self, slot: int, stream) -> None:
+        ready = getattr(self, "_symmetric_weight_slot_ready", ())
+        if 0 <= slot < len(ready) and ready[slot] is not None:
+            consumer_stream, done_event = ready[slot]
+            if stream != consumer_stream:
+                stream.wait_event(done_event)
+
+    def _record_symmetric_slot_ready(self, slot: int, stream, event=None) -> None:
+        ready = getattr(self, "_symmetric_weight_slot_ready", ())
+        if 0 <= slot < len(ready):
+            ready[slot] = (stream, event if event is not None else stream.record_event())
+
+    def _mark_symmetric_slot_used(self, slot: int, stream) -> None:
+        self._record_symmetric_slot_ready(slot, stream)
+
+    def _slot_allocator(self, slot: int):
+        arena = self._symmetric_weight_arena
+        keepalive = arena.keepalive()
+        offset = slot * self._symmetric_weight_layer_bytes
+        end = offset + self._symmetric_weight_layer_bytes
+        view = _extension()._symmetric_weight_view
+
+        def allocate(weight, shape, dtype):
+            nonlocal offset
+            size = math.prod(shape)
+            if offset + size > end:
+                raise ValueError("Prepared weight planes exceed the registered layer slot")
+            tensor = view(weight, arena.local_address(offset, size), shape, dtype, keepalive)
+            offset += size
+            return tensor
+
+        return allocate
+
+    def _stage_symmetric_weights(
+        self,
+        prepared,
+        *,
+        slot: int = 0,
+        need_forward: bool,
+        need_dgrad: bool,
+        caller_stream=None,
+    ):
+        """D2D-copy already-quantized MXFP8 weight directions into a registered slot."""
+        import torch
+        from ._w8a8_autograd import PreparedW8A8Weight, _RegisteredW8A8Weight
+
+        if (
+            self._symmetric_weight_arena is None
+            or type(slot) is not int
+            or not 0 <= slot < self._symmetric_weight_layers
+        ):
+            raise ValueError("Select a registered symmetric weight layer slot")
+        if (
+            not isinstance(prepared, (tuple, list))
+            or len(prepared) != 2
+            or not all(isinstance(w, PreparedW8A8Weight) for w in prepared)
+        ):
+            raise ValueError("prepared_weights must contain the two outputs of prepare_w8a8_weights")
+        if not need_forward and not need_dgrad:
+            raise ValueError("Symmetric weight staging requires forward or dgrad operands")
+
+        home = self.num_experts // self._runtime.world_size
+        h, f = self.hidden, self.intermediate_hidden
+        if need_forward and prepared[0].forward_row_major != prepared[1].forward_row_major:
+            raise ValueError("Both forward pairs must use the same layout")
+        expected_fwd = (
+            (
+                ((home, h, 2 * f), (home, h // 64, 2 * f, 2)),
+                ((home, f, h), (home, f // 64, h, 2)),
+            )
+            if prepared[0].forward_row_major
+            else (
+                ((home, 2 * f, h), (home, 2 * f, h // 64, 2)),
+                ((home, h, f), (home, h, f // 64, 2)),
+            )
+        )
+        expected_bwd = (
+            ((home, h, 2 * f), (home, h, f // 32, 2)),
+            ((home, f, h), (home, f, h // 64, 2)),
+        )
+
+        def check_pair(pair, shapes, name):
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ValueError(f"Prepared routed {name} weights must contain (data, scale)")
+            for tensor, shape, expected_dtype in zip(pair, shapes, (torch.float8_e4m3fn, torch.float8_e8m0fnu)):
+                if (
+                    not isinstance(tensor, torch.Tensor)
+                    or tensor.device != self._device
+                    or tensor.dtype != expected_dtype
+                    or tuple(tensor.shape) != shape
+                    or not tensor.is_contiguous()
+                ):
+                    raise ValueError(
+                        f"Prepared routed {name} weights must be contiguous on {self._device} with shape {shape}"
+                    )
+
+        for weight, fwd_shapes, bwd_shapes in zip(prepared, expected_fwd, expected_bwd):
+            if need_forward:
+                check_pair(weight.forward_pair, fwd_shapes, "forward")
+            if need_dgrad:
+                check_pair(weight.dgrad_pair, bwd_shapes, "dgrad")
+
+        stream = caller_stream if caller_stream is not None else npu_api().current_stream(self._device)
+        for weight in prepared:
+            if weight.ready is not None and stream != weight.stream:
+                stream.wait_event(weight.ready)
+        self._wait_symmetric_slot_free(slot, stream)
+        epoch = self._bump_symmetric_slot_epoch(slot)
+        allocate = self._slot_allocator(slot)
+
+        sources, destinations = [], []
+
+        def reserve_pair(pair):
+            with torch.no_grad():
+                copied = []
+                for src in pair:
+                    dst = allocate(src, tuple(src.shape), src.dtype)
+                    sources.append(src)
+                    destinations.append(dst)
+                    src.record_stream(stream)
+                    copied.append(dst)
+                return tuple(copied)
+
+        staged_specs = [
+            (
+                reserve_pair(weight.forward_pair) if need_forward else None,
+                reserve_pair(weight.dgrad_pair) if need_dgrad else None,
+            )
+            for weight in prepared
+        ]
+        stage = getattr(_extension(), "_stage_mx_replica", None)
+        with npu_api().stream(stream):
+            if stage is not None:
+                stage(sources, destinations)
+            else:
+                # Compatibility with older wheels.
+                with torch.no_grad():
+                    for src, dst in zip(sources, destinations):
+                        dst.view(torch.uint8).copy_(src.view(torch.uint8))
+        ready_evt = stream.record_event()
+        self._record_symmetric_slot_ready(slot, stream, ready_evt)
+        staged = tuple(
+            _RegisteredW8A8Weight(
+                fwd_pair,
+                bwd_pair,
+                stream,
+                ready_evt,
+                forward_row_major=need_forward and weight.forward_row_major,
+                sym_slot=slot,
+                sym_epoch=epoch,
+            )
+            for weight, (fwd_pair, bwd_pair) in zip(prepared, staged_specs)
+        )
+        bundled = getattr(prepared, "shared", None)
+        if bundled is not None:
+            from ._w8a8_autograd import _PreparedWeightsWithShared
+
+            return _PreparedWeightsWithShared(staged, bundled)
+        return staged
+
+    def _bump_symmetric_slot_epoch(self, slot: int) -> int:
+        self._symmetric_weight_slot_epochs[slot] += 1
+        return self._symmetric_weight_slot_epochs[slot]
+
+    def _check_symmetric_slot_epoch(self, slot: int, epoch: int, stage: str) -> None:
+        epochs = getattr(self, "_symmetric_weight_slot_epochs", None)
+        if epochs is not None and 0 <= slot < len(epochs) and epochs[slot] != epoch:
+            raise ValueError(
+                f"Symmetric weight slot {slot} was overwritten before {stage}; "
+                "pass backward_weights_provider to reuse one slot across layers, or increase symmetric_weight_layers"
+            )
+
+    def _prepare(self, bs, limit=0.0, save_type=None, experts=None, *, capturing=None):
+        integer("BS", bs, 1, self.num_max_tokens_per_rank)
+        if self.mma_type == "bf16xbf16":
+            from ._bf16 import prepare_plan, validate_buffer_inputs
+
+            validate_buffer_inputs(self, bs)
+            return prepare_plan(self, bs, limit, save_type)
+        if self._w8a8_training:
+            return self._prepare_w8a8_training(bs, experts)
+        return self._prepare_inference(bs, capturing)
+
+    def _prepare_w8a8_training(self, bs, experts=None):
+        # Shared training planes are folded into one physical FFN.
+        shared_experts = int(self.num_shared_experts > 0)
+        if self.shared_forward is not None:
+            shared_experts = 0
+        experts = experts if self.flexbal and experts is not None else self.num_experts // self.group.size()
+        key = (bs, self.max_recv_tokens, shared_experts)
+        if self.flexbal:
+            key += (experts,)
+        if self._plan_key == key:
+            return
+        self._create_training_plan(bs, shared_experts, key, experts)
+
     @staticmethod
-    @once_differentiable
-    def backward(ctx, dy, _counts=None, shared_dy=None):
-        return _training.backward(ctx, dy, _counts, shared_dy)
+    def _stream_is_capturing():
+        return bool(getattr(npu_api(), "is_current_stream_capturing", lambda: False)())
+
+    def _prepare_inference(self, bs, capturing):
+        if capturing is None:
+            capturing = self._stream_is_capturing()
+        if self._plan_bs == bs:
+            if capturing:
+                if self._plan.compute_replay_enabled:
+                    raise RuntimeError("Compute replay cannot run during graph capture")
+                self._graph_plans[bs] = self._plan
+            return
+        previous = self._plan
+        plan = self._graph_plans.get(bs)
+        if plan is None:
+            # A captured graph can later write its scratch without going through this method.
+            workspace_hint = None
+            if previous is not None and self._plan_bs not in self._graph_plans:
+                workspace_hint = previous.workspace_tensor
+            runtime = self._runtime
+            address = self._buffer_api.require_native("MegaMoE").megamoe_workspace_address(runtime.native)
+            ext = self._buffer_api._extension()
+            plan = ext.Plan(
+                self.x[:bs],
+                self.intermediate_hidden,
+                self.num_topk,
+                self.num_experts // self.group.size(),
+                self.group.size(),
+                self.num_max_tokens_per_rank,
+                self.mma_type == "fp8xfp4",
+                # W8A8 folds all local shared experts into one physical FFN.
+                int(self.num_shared_experts > 0) if self.mma_type == "fp8xfp8" else self.num_shared_experts,
+                self.ranks_per_node,
+                ext.ffts_config(),
+                address,
+                runtime.native.capacity,
+                -1,
+                self.route_weight_before_quant,
+                self.variable_token_counts,
+                workspace_hint,
+                route_weight_before_gmm2=self.route_weight_before_gmm2,
+            )
+        if previous is not None:
+            previous.disable_compute_replay()
+        self._plan, self._plan_bs = plan, bs
+        if capturing:
+            self._graph_plans[bs] = self._plan
+
+    def _create_training_plan(self, bs, shared_experts, key, experts):
+        # 只保留当前 BS 的计划，不让不同 BS 的最坏容量 workspace 累积占满 HBM。
+        self._plan = self._plan_bs = self._plan_key = None
+        runtime = self._runtime
+        address = self._buffer_api.require_native("MegaMoE").megamoe_workspace_address(runtime.native)
+        ext = self._buffer_api._extension()
+        self._plan = ext.Plan(
+            self.x[:bs],
+            self.intermediate_hidden,
+            self.num_topk,
+            experts,
+            self.group.size(),
+            self.num_max_tokens_per_rank,
+            self.mma_type == "fp8xfp4",
+            shared_experts,
+            self.ranks_per_node,
+            ext.ffts_config(),
+            address,
+            self._w8a8_forward_bytes,
+            w8a8_training=True,
+            max_recv_tokens=self.max_recv_tokens or 0,
+        )
+        self._plan_bs = bs
+        self._plan_key = key
+
+    def _prepare_w8a8_backward(self, value):
+        if self._w8a8_backward_plan is None:
+            runtime = self._runtime
+            address = self._buffer_api.require_native("MegaMoE").megamoe_workspace_address(runtime.native)
+            ext = self._buffer_api._extension()
+            plan = None
+            error = None
+            try:
+                plan = ext.W8A8BackwardPlan(
+                    address + self._w8a8_forward_bytes,
+                    runtime.native.capacity - self._w8a8_forward_bytes,
+                    self.num_max_tokens_per_rank,
+                    self.hidden,
+                    self.intermediate_hidden,
+                    self.num_topk,
+                    self.num_experts // runtime.world_size,
+                    runtime.world_size,
+                    value,
+                    ext.ffts_config(),
+                    self.ranks_per_node,
+                )
+            except (TypeError, ValueError, RuntimeError) as failure:
+                error = str(failure)
+            self._buffer_api.collective_check(self.group, "W8A8 backward plan", error)
+            self._w8a8_backward_plan = plan
+        return self._w8a8_backward_plan
+
+    def retain_prepared_plan(self):
+        """Keep a prepared quantized plan alive for graph replay on its work stream."""
+        with self._lock:
+            self._runtime.ensure_alive()
+            if self.mma_type == "bf16xbf16" or self._plan is None:
+                raise RuntimeError("Prepare a quantized MegaMoE plan before retaining it")
+            self._graph_plans[self._plan_bs] = self._plan
+
+    def enable_compute_replay(self):
+        """Replay local expert compute using a priming forward's dispatch data."""
+        with self._lock:
+            self._runtime.ensure_alive()
+            if self.mma_type == "bf16xbf16" or self._plan is None:
+                raise RuntimeError("Compute replay requires a quantized plan and a priming forward")
+            if self._stream_is_capturing():
+                raise RuntimeError("Compute replay cannot be enabled during graph capture")
+            self._buffer_api._check_build_mode(bf16_training=False, w8a8_training=False)
+            self._plan.enable_compute_replay()
+
+    def disable_compute_replay(self):
+        """Restore complete forwards and require a new one before re-enabling replay."""
+        with self._lock:
+            self._runtime.ensure_alive()
+            if self.mma_type == "bf16xbf16" or self._plan is None:
+                raise RuntimeError("Compute replay requires a prepared quantized plan")
+            self._buffer_api._check_build_mode(bf16_training=False, w8a8_training=False)
+            self._plan.disable_compute_replay()
+
+    def validate_inputs(self, bs: int, *, x: Tensor | None = None) -> None:
+        """Collective, synchronizing routing scan. Run after filling inputs, outside timing."""
+        self._reject_frozen()
+        if not self._w8a8_training:
+            return super().validate_inputs(bs, x=x)
+        api = self._buffer_api
+        from ._w8a8_autograd import validate_inputs
+
+        error = None
+        try:
+            self._runtime.ensure_alive()
+            api.integer("BS", bs, 1, self.num_max_tokens_per_rank)
+            value = self.x[:bs] if x is None else x
+            ids, p = self.topk_idx[:bs], self.topk_weights[:bs]
+            validate_inputs(self, bs, value, ids, p)
+            api.check_routing(ids.cpu().tolist(), p.detach().cpu().tolist(), self.num_experts, self.num_topk)
+        except (ValueError, RuntimeError, TypeError) as failure:
+            error = str(failure)
+        api.collective_check(self.group, "input preflight", error, bs)
+
+    def _release_local(self):
+        if getattr(self, "flexbal", False):
+            self._close_balance()
+        self._plan = self._plan_bs = self._plan_key = None
+        self._w8a8_backward_plan = None
+        self._graph_plans.clear()
+        self._symmetric_weight_arena = self._symmetric_weight_range = None
+        self.x = self.x_sf = self.topk_idx = self.topk_weights = None
 
 
-def _check_prepared(prepared, forward_shapes, device):
-    for operand, shape in zip(prepared, forward_shapes):
-        if operand.forward_row_major:
-            _check_routed_forward_pair(operand, *shape, "Routed weight")
-        elif operand.forward_pair is None or tuple(operand.forward_pair[0].shape) != shape:
-            raise ValueError("Prepared routed weights must match the local layer shape and device")
-        if operand.forward_pair[0].device != device:
-            raise ValueError("Prepared routed weights must match the local layer shape and device")
-
-
-def _check_outputs(match, inputs, y, stats, e, weight_grad_out):
-    if stats is not None:
-        match(stats, (e,), (torch.int32,), "cumulative_local_expert_recv_stats")
-    return validate_flexbal_outputs(inputs, y, stats, collect_ranges=weight_grad_out is not None)
-
-
-def _gradient_outputs(
-    weight_grad_out, weight_grad_dtype, weights, prepared, allow_shared, inputs, y, stats, input_ranges
-):
-    routed = (t for w in (prepared or ()) for t in (*w.forward_pair, *(w.dgrad_pair or ())))
-    return _validate_weight_grad_out(
-        weight_grad_out,
-        weight_grad_dtype,
-        weights,
-        routed,
-        allow_shared,
-        input_ranges=input_ranges,
-    )
-
-
-def run(
-    y,
+def mega_moe(
     x,
-    ids,
-    p,
-    w1,
-    w2,
-    buffer,
-    stats,
-    activation_clamp,
-    sw1=None,
-    sw2=None,
-    prepared=None,
+    topk_idx,
+    topk_weights,
+    l1_weights,
+    l2_weights,
+    sym_buffer,
     *,
+    shared_l1_weights=None,
+    shared_l2_weights=None,
+    out=None,
+    timer=None,
+    activation_clamp=None,
     weight_grad_dtype=None,
     weight_grad_out=None,
-    prepared_shared=None,
-    backward_weights_provider=None,
     shared_x=None,
     shared_out=None,
 ):
-    return _training.run(
-        y,
+    """Explicit-input convenience API; prefer fp8_fp4_mega_moe for DeepGEMM-style use.
+
+    x: BF16 [B,H], or (FP8 E4M3 [B,H], E8M0 [B,H/32]).
+    FP8 is copied into the original communication record, never dequantized/requantized.
+    With an FP8xFP8 training buffer, x and the original weights are BF16.
+    The weight gradient options follow fp8_fp4_mega_moe.
+    """
+    return _run(
         x,
-        ids,
-        p,
-        w1,
-        w2,
-        buffer,
-        stats,
-        activation_clamp,
-        sw1,
-        sw2,
-        prepared,
+        topk_idx,
+        topk_weights,
+        l1_weights,
+        l2_weights,
+        sym_buffer,
+        shared_l1_weights=shared_l1_weights,
+        shared_l2_weights=shared_l2_weights,
+        out=out,
+        timer=timer,
+        activation_clamp=activation_clamp,
         weight_grad_dtype=weight_grad_dtype,
         weight_grad_out=weight_grad_out,
-        prepared_shared=prepared_shared,
-        backward_weights_provider=backward_weights_provider,
         shared_x=shared_x,
         shared_out=shared_out,
     )
+
+
+def _run(
+    x,
+    topk_idx,
+    topk_weights,
+    l1_weights,
+    l2_weights,
+    sym_buffer,
+    *,
+    shared_l1_weights=None,
+    shared_l2_weights=None,
+    out=None,
+    timer=None,
+    cumulative_stats=None,
+    activation_clamp=None,
+    weight_grad_dtype=None,
+    weight_grad_out=None,
+    shared_x=None,
+    shared_out=None,
+):
+    import torch
+
+    if not isinstance(sym_buffer, SymmBuffer):
+        raise TypeError("sym_buffer must be this installation's MegaMoE SymmBuffer")
+    if sym_buffer._w8a8_training:
+        run, options = _training_entry(sym_buffer, shared_x, shared_out)
+        if timer is not None:
+            raise ValueError("Use TimerCapture for W8A8 training")
+        if out is None:
+            out = torch.empty_like(x)
+        return run(
+            out,
+            x,
+            topk_idx,
+            topk_weights,
+            l1_weights,
+            l2_weights,
+            sym_buffer,
+            cumulative_stats,
+            activation_clamp,
+            shared_l1_weights,
+            shared_l2_weights,
+            weight_grad_dtype=weight_grad_dtype,
+            weight_grad_out=weight_grad_out,
+            **options,
+        )
+    raise TypeError("Expected a W8A8 training buffer")
+
+
+def prepare_shared_w8a8_weights(l1: PreparedW8A8Weight, l2: PreparedW8A8Weight) -> PreparedSharedW8A8Weights:
+    """Pack framework-quantized shared weights once per weight version.
+
+    Pass the routed format with one expert. W1 [1,2F,H]/[1,H,2F] and
+    W2 [1,H,F]/[1,F,H] can both be given in the reverse order. Each direction has
+    contiguous E4M3 values and E8M0 scales of shape [1,N,K/64,2]. Scales
+    may come from 32x32 weight tiles or independent K-axis groups in
+    each orientation. The helper waits on producer events and preserves the
+    original W1 dgrad [H,2F] storage. Pass the result as prepared_shared_weights.
+    With backward_weights_provider, forward can omit both dgrad pairs.
+    The backward pack can omit both forward pairs unless Gate/Up must be
+    recomputed, in which case include the forward W1 pair as well.
+    """
+    from ._w8a8_autograd import prepare_shared_weights
+
+    return prepare_shared_weights(l1, l2)
+
+
+def fp8_fp4_mega_moe(
+    y: Tensor,
+    l1_weights: WeightPair | Tensor,
+    l2_weights: WeightPair | Tensor,
+    sym_buffer: SymmBuffer,
+    shared_l1_weights: WeightPair | Tensor | None = None,
+    shared_l2_weights: WeightPair | Tensor | None = None,
+    cumulative_local_expert_recv_stats: Tensor | None = None,
+    recipe: tuple[int, int, int] = (1, 1, 32),
+    activation: str = "swiglu",
+    activation_clamp: float | None = None,
+    fast_math: bool = True,
+    *,
+    x: Tensor | None = None,
+    timer: Tensor | None = None,
+    prepared_weights: tuple[PreparedW8A8Weight, PreparedW8A8Weight] | None = None,
+    prepared_shared_weights: PreparedSharedW8A8Weights | None = None,
+    backward_weights_provider: BackwardWeightsProvider | None = None,
+    weight_grad_dtype: dtype | None = None,
+    weight_grad_out: tuple[Tensor, ...] | None = None,
+    shared_x: Tensor | None = None,
+    shared_out: Tensor | None = None,
+):
+    """Write BF16 y in place, return None; accumulate stats if supplied.
+
+    Positional parameters follow DeepGEMM. Ascend-only keyword extensions:
+    x is optional BF16 [BS,H] (quantized internally, NOT BF16 GEMM);
+    timer is a fresh buffer.allocate_timer() for a separate diagnostic call.
+    Inference applies route weights after GMM2.
+    With mma_type="fp8xfp8" and need_grad=True, pass BF16 x and routed
+    weights. Unprepared BF16 weights use 32x32 block quantization before
+    kernel launch. Pass prepared_weights to reuse prequantized routed weights
+    and bind BF16 or FP32 master weights. In fused MXFP8 shared mode,
+    prepared_shared_weights supplies the shared operands and leaves the
+    BF16 or FP32 shared weight slots available for autograd. Frameworks
+    can use same-shaped placeholders for prepared weights and consume
+    FP32 gradients directly via weight_grad_out.
+    To release prepared operands after forward, pass a per-call zero-argument
+    backward_weights_provider. At backward it returns (routed, shared) for
+    the same weight version, with None for each unprepared group. Supply
+    dgrad operands and, for Gate/Up recomputation, the forward W1 pair.
+    The provider must not capture the forward tensors. Without a provider
+    autograd saves the prepared operands needed by backward.
+    Native dW defaults to FP32. Select BF16 with weight_grad_dtype or supply
+    BF16 output buffers and omit weight_grad_dtype.
+    weight_grad_out optionally supplies (dW1, dW2) or (dW1, dW2, dSW1, dSW2).
+    The backward overwrites these buffers and omits their autograd gradient
+    returns. The caller must order subsequent reads and reuse across streams.
+    Use these buffers to consume a gradient at a different dtype than its
+    autograd weight. Training applies route weights before GMM2.
+    W8A8 routed weights use either [E,2F,H]/[E,H,F] or [E,H,2F]/[E,F,H].
+    Prepared W8A8 training accepts K-last pairs in either order. Each scale
+    follows its data. With prepared_shared_weights, the shared master slots
+    support both layouts as well. Each dW follows its own master slot.
+    Inference scales stay in [E,N,ceil(K/64),2] order for both layouts.
+    """
+    if recipe != (1, 1, 32) or activation != "swiglu" or fast_math is not True:
+        raise NotImplementedError("Beta supports recipe=(1,1,32), SwiGLU and default math")
+    if not isinstance(sym_buffer, SymmBuffer):
+        raise TypeError("sym_buffer must be this installation's MegaMoE SymmBuffer")
+    import torch
+
+    sym_buffer._runtime.ensure_alive()
+    if y.ndim != 2 or y.dtype != torch.bfloat16:
+        raise ValueError("y must be BF16 [BS,H]")
+    bs = y.shape[0]
+    if x is not None and (x.dtype != torch.bfloat16 or tuple(x.shape) != (bs, sym_buffer.hidden)):
+        raise ValueError("x override must be BF16 [BS,H]; omit x for buffered FP8 input")
+    if sym_buffer._w8a8_training:
+        run, options = _training_entry(sym_buffer, shared_x, shared_out)
+        if timer is not None:
+            raise ValueError("Use TimerCapture for W8A8 training")
+        ids, p = sym_buffer.topk_idx, sym_buffer.topk_weights
+        # Identity slices add a full-buffer clear and copy in SliceBackward
+        # for both dX and dP. Short batches still need the zero-padded gradient.
+        if x is None:
+            x = sym_buffer.x
+            if x.shape[0] != bs:
+                x = x[:bs]
+        if sym_buffer.flexbal:
+            options["return_counts"] = False
+        result = run(
+            y,
+            x,
+            ids if ids.shape[0] == bs else ids[:bs],
+            p if p.shape[0] == bs else p[:bs],
+            l1_weights,
+            l2_weights,
+            sym_buffer,
+            cumulative_local_expert_recv_stats,
+            activation_clamp,
+            shared_l1_weights,
+            shared_l2_weights,
+            prepared_weights,
+            weight_grad_dtype=weight_grad_dtype,
+            weight_grad_out=weight_grad_out,
+            prepared_shared=prepared_shared_weights,
+            backward_weights_provider=backward_weights_provider,
+            **options,
+        )
+        return result if shared_x is not None or shared_out is not None else None
+    raise TypeError("Expected a W8A8 training buffer")
+
+
+def _training_entry(buffer, shared_x, shared_out):
+    from ._w8a8_autograd import run
+
+    return run, {"shared_x": shared_x, "shared_out": shared_out}
+
+
+def prepare_w8a8_weights(
+    l1_weights: Tensor,
+    l2_weights: Tensor,
+    *,
+    weight_quant: str = "2d",
+    phase: Literal["both", "forward", "backward", "backward_recompute"] = "both",
+    sym_buffer: SymmBuffer | None = None,
+    symmetric_layer: int | None = None,
+    shared_weights: tuple[Tensor, Tensor] | None = None,
+) -> tuple[PreparedW8A8Weight, PreparedW8A8Weight]:
+    """Build the requested MXFP8 orientations from local FP32 or BF16 weights.
+
+    "2d" uses one E8M0 scale per 32x32 block and transposes the same FP8
+    values for backward. "1d" quantizes each orientation separately along K.
+    The default "both" prepares forward and dgrad pairs for reuse. With
+    backward_weights_provider, use "forward" for prepared_weights and
+    "backward" in the provider for the same parameter version. Use
+    "backward_recompute" when recomputing Gate/Up to include forward W1
+    alongside both dgrad pairs. Omitted pairs are None.
+    Storage contains quantized values and scales only. The positional weight
+    tensors in fp8_fp4_mega_moe carry gradients back to the model parameters.
+    Accepts both canonical and Megatron weights. The resulting pairs always
+    use GEMM order. Reuse them until the source weight version changes.
+
+    W8A8 FlexBal requires sym_buffer and symmetric_layer together to prepare into a registered
+    layer slot. All EP ranks must select the same slot. Leave its contents
+    intact until every backward that uses this snapshot has finished, or use
+    phase="forward"/"backward" with backward_weights_provider to safely reuse a
+    single slot (symmetric_weight_layers=1) across layers.
+
+    Pass shared_weights=(sw1, sw2) to include an explicit native 2D MXFP8
+    shared expert snapshot for fused FlexBal. Shared BF16 masters may use
+    [1,2F,H]/[1,H,F] or [1,H,2F]/[1,F,H]. Keep this result with the routed
+    snapshot and build it again after updating the shared parameters.
+    """
+    from ._w8a8_autograd import _RegisteredW8A8Weight, prepare_weights
+
+    if phase not in ("both", "forward", "backward", "backward_recompute"):
+        raise ValueError("phase must be 'both', 'forward', 'backward' or 'backward_recompute'")
+
+    def finish(routed):
+        if shared_weights is None:
+            return routed
+        from ._w8a8_autograd import prepare_bundled_shared_weights
+
+        return prepare_bundled_shared_weights(routed, shared_weights, l1_weights.device, phase=phase)
+
+    if sym_buffer is None and symmetric_layer is None:
+        return finish(prepare_weights(l1_weights, l2_weights, weight_quant, phase=phase))
+    if (
+        not isinstance(sym_buffer, W8A8Buffer)
+        or type(symmetric_layer) is not int
+        or not 0 <= symmetric_layer < sym_buffer._symmetric_weight_layers
+    ):
+        raise ValueError("Select a registered symmetric weight layer slot")
+    with sym_buffer._lock:
+        sym_buffer._runtime.ensure_alive()
+        if l1_weights.device != sym_buffer.x.device or l2_weights.device != sym_buffer.x.device:
+            raise ValueError("Symmetric weights must be on the buffer's device")
+        home = sym_buffer.num_experts // sym_buffer._runtime.world_size
+        _routed_weight_layout(l1_weights, l2_weights, (home, sym_buffer.hidden, sym_buffer.intermediate_hidden))
+        stream = npu_api().current_stream(sym_buffer._device)
+        sym_buffer._wait_symmetric_slot_free(symmetric_layer, stream)
+        epoch = sym_buffer._bump_symmetric_slot_epoch(symmetric_layer)
+        routed = prepare_weights(
+            l1_weights,
+            l2_weights,
+            weight_quant,
+            allocate=sym_buffer._slot_allocator(symmetric_layer),
+            phase=phase,
+        )
+        sym_buffer._record_symmetric_slot_ready(symmetric_layer, stream, routed[-1].ready)
+        routed = tuple(_RegisteredW8A8Weight(*w, sym_slot=symmetric_layer, sym_epoch=epoch) for w in routed)
+        return finish(routed)
+
+
+def register_w8a8_weights(
+    prepared_weights: tuple[PreparedW8A8Weight, PreparedW8A8Weight],
+    *,
+    sym_buffer: SymmBuffer,
+    symmetric_layer: int = 0,
+) -> tuple[PreparedW8A8Weight, PreparedW8A8Weight]:
+    """D2D-stage framework-quantized MXFP8 weights into a registered FlexBal slot without re-quantizing.
+
+    Intended for frameworks that already quantize weights into ordinary NPU memory and want
+    to overlap staging into slot 0/1 with Attention or MoE compute on an async stream.
+    For raw routed [E,K,N] data and [E,K/64,N,2] scales, set forward_row_major=True
+    on both PreparedW8A8Weight objects. All ranks must use the same layout.
+    Dgrad pairs remain K-last. Recompute reads W1 in its original forward layout.
+    """
+    from ._w8a8_autograd import PreparedW8A8Weight, _ordered_pairs
+
+    if (
+        not isinstance(sym_buffer, W8A8Buffer)
+        or type(symmetric_layer) is not int
+        or not 0 <= symmetric_layer < sym_buffer._symmetric_weight_layers
+    ):
+        raise ValueError("Select a registered symmetric weight layer slot")
+    if (
+        not isinstance(prepared_weights, (tuple, list))
+        or len(prepared_weights) != 2
+        or not all(isinstance(w, PreparedW8A8Weight) for w in prepared_weights)
+    ):
+        raise ValueError("prepared_weights must contain the two outputs of prepare_w8a8_weights")
+    if all(w.forward_pair is not None for w in prepared_weights) or all(
+        w.dgrad_pair is not None for w in prepared_weights
+    ):
+        prepared_weights = _ordered_pairs(prepared_weights)
+    need_forward = all(w.forward_pair is not None for w in prepared_weights)
+    need_dgrad = all(w.dgrad_pair is not None for w in prepared_weights)
+    if not need_forward and not need_dgrad:
+        raise ValueError("register_w8a8_weights requires at least one complete forward or dgrad pair")
+    with sym_buffer._lock:
+        sym_buffer._runtime.ensure_alive()
+        stream = npu_api().current_stream(sym_buffer._device)
+        return sym_buffer._stage_symmetric_weights(
+            prepared_weights,
+            slot=symmetric_layer,
+            need_forward=need_forward,
+            need_dgrad=need_dgrad,
+            caller_stream=stream,
+        )
+
+
+def prepare_quantized_w8a8_weights(
+    w1: WeightPair,
+    w2: WeightPair,
+    *,
+    expert_kind: Literal["routed", "shared"],
+    phase: Literal["forward", "backward", "backward_recompute"],
+    forward_w1: WeightPair | None = None,
+) -> tuple[PreparedW8A8Weight, PreparedW8A8Weight] | PreparedSharedW8A8Weights:
+    """Consume one expert group's already quantized (E4M3 data, E8M0 scale) pairs.
+
+    Routed W1/W2 use [E,H,2F] / [E,F,H] with column scales for forward,
+    row scales for backward. Shared W1/W2 use [1,2F,H] / [1,H,F] with
+    row scales for forward, column scales for backward. For [E,R,C] data,
+    row scales are [E,R,C/64,2] and column scales are [E,R/64,C,2].
+    All inputs must be contiguous. Shared dgrad is packed on the current
+    stream. The other operands borrow their input storage.
+
+    Call on the producer stream after all inputs are ready. Pass the results
+    as prepared_weights and prepared_shared_weights for forward. Return
+    (routed, shared) from backward_weights_provider for the same parameter
+    version. Only backward_recompute takes an extra forward_w1 pair, in
+    forward layout. Do not overwrite borrowed storage while it is in use.
+    """
+    from ._w8a8_autograd import prepare_quantized_weights
+
+    return prepare_quantized_weights(w1, w2, expert_kind, phase, forward_w1)

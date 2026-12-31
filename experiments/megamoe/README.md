@@ -10,7 +10,7 @@ MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和
 | 路径 | `mma_type` | 公开接口 | 共享专家 |
 | --- | --- | --- | --- |
 | W4A8 推理 | `"fp8xfp4"` | `fp8_fp4_mega_moe` | 每卡 0～8 个 |
-| W8A8 推理与训练（Native / FlexBal） | `"fp8xfp8"`（`need_grad` / `flexbal` / `route_weight_before_gmm2`） | `fp8_fp4_mega_moe`、`fp8_fp8_mega_moe`、`mega_moe` | 每卡 0～8 个（BF16 或 MXFP8）；训练支持融合共享专家 |
+| W8A8 推理与训练（Native / FlexBal） | `"fp8xfp8"`（`need_grad` / `flexbal` / `route_weight_before_gmm2`） | `fp8_fp4_mega_moe`、`mega_moe` | 每卡 0～8 个（BF16 或 MXFP8）；训练支持融合共享专家 |
 | BF16 推理与训练（Native / FlexBal） | `"bf16xbf16"`（`need_grad` / `flexbal` / `route_weight_before_gmm2`） | `bf16_mega_moe`、`mega_moe` | 每卡 0～8 个 BF16 共享专家；训练支持融合共享专家 |
 
 BF16 与 W8A8 两条路径均已统一到 `SymmBuffer` + 单一 `_C` 扩展 + 单一 `libmegamoe_kernel.so`：

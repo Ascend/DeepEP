@@ -89,16 +89,6 @@ __aicore__ inline void NotifyGmm1TileStatus(const GMMAddrInfo& gmmAddrInfo, uint
     AscendC::WriteGmByPassDCache(statusAddr, static_cast<int32_t>(expertIdx + 1));
 }
 
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-template <bool IsWaveFlagGrained>
-__aicore__ inline void NotifyGmm2InputReady(const GMMAddrInfo& info, uint32_t slot)
-{
-    auto* timer = info.trainingTimer;
-    MegaMoeTrainTimerFlagScope publication(timer, true, 0x81, 0,
-        timer != nullptr ? uint32_t(timer->PhysicalCoreId()) : 0, 1, true);
-    NotifyGmm2InputReady<IsWaveFlagGrained>(info.activationToGmm2Flag, slot);
-}
-#endif
 
 // 计算一个 Prefetch GMM1 tile 并直接写入 GM。
 struct EmptyMidTileCallback {
@@ -226,9 +216,6 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
     uint32_t fixSlot = 0U;
     auto retirePendingFix = [&]() __aicore__ {
         if (!hasPendingFix) return;
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        MegaMoeTrainTimerFlagScope fix(gmmAddrInfo.trainingTimer, true, 0x82, expertIdx, GetBlockIdx(), 1, true);
-#endif
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
         AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         NotifyGmm1TileStatus(gmmAddrInfo, expertIdx, pendingLoop);
@@ -237,10 +224,6 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
     };
     auto retireBatchSlot = [&](uint32_t slot) __aicore__ {
         if (pendingCount[slot] == 0U) return;
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        MegaMoeTrainTimerFlagScope fix(gmmAddrInfo.trainingTimer, true, 0x82, expertIdx, GetBlockIdx(),
-                                        pendingCount[slot], true);
-#endif
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(slot ? EVENT_ID7 : EVENT_ID6);
         AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         for (uint32_t pi = 0U; pi < pendingCount[slot]; ++pi) {
@@ -265,10 +248,6 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
             if (gmmAddrInfo.fixCarry) gmmAddrInfo.fixCarry->Retire();
             if (eagerPublish) retirePendingFix();
             else retireBatchSlot(batchSlot ^ 1U);
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-            MegaMoeTrainTimerFlagScope weight(gmmAddrInfo.trainingTimer, false, 0x88, expertIdx,
-                                               GetBlockIdx(), stripes);
-#endif
             visibleStripes = gmmAddrInfo.replica.Wait(0, gmmAddrInfo.replicaSlot, stripes);
             if (prefixes) prefixes->Observe(0U, gmmAddrInfo.replicaSlot, visibleStripes);
         }
@@ -281,11 +260,6 @@ __aicore__ inline void Gmm1AicPrefetchMmadGeneric(WorkSet& workSet, const Params
          */
         auto gmBlockScaleA =
             workSet.gmScaleA.Slice(Te::MakeCoord(mLoc, 0), Te::MakeShape(Get<M_VALUE>(actualShape), config.scaleK));
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        MegaMoeTrainTimerWaitTask waitTask(gmmAddrInfo.trainingTimer, mLoc, nLoc,
-            Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape), Get<K_VALUE>(actualShape),
-            mLoc / config.tileM);
-#endif
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
         if (loopIdx == startLoopIdx) {
             auto b = workSet.gmB.Slice(Te::MakeCoord(kLoc, nLoc),
@@ -607,11 +581,7 @@ __aicore__ inline void Gmm1Aiv0PrefetchInterleavedEpilogueTileGeneric(
             0};
         AscendC::SetCtrlSpr<60, 60>(0);
         activationQuantOp(epilogueShape, epilogueOffset, 0U);
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo, subMLoc / L1_TILE_M_256);
-#else
         NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo.activationToGmm2Flag, subMLoc / L1_TILE_M_256);
-#endif
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(0);
     }
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0);
@@ -641,11 +611,7 @@ __aicore__ inline void Gmm1Aiv0InterleavedEpilogueTileGeneric(const Config& conf
         0};
     AscendC::SetCtrlSpr<60, 60>(0);
     activationQuantOp(epilogueShape, epilogueOffset, pingpongIdx);
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-    NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo, mLoc / L1_TILE_M_256);
-#else
     NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo.activationToGmm2Flag, mLoc / L1_TILE_M_256);
-#endif
 }
 
 // The activation consumes Wave order. Save contiguous canonical runs from the
@@ -788,11 +754,7 @@ __aicore__ inline void Gmm1Aiv0PrefetchEpilogueTileGeneric(const Config& config,
             0};
         AscendC::SetCtrlSpr<60, 60>(0);
         activationQuantOp(epilogueShape, epilogueOffset, 0, rawSavePending);
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo, subMLoc / L1_TILE_M_256);
-#else
         NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo.activationToGmm2Flag, subMLoc / L1_TILE_M_256);
-#endif
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(0);
     }
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0);
@@ -819,11 +781,7 @@ __aicore__ inline void Gmm1Aiv0EpilogueTileGeneric(const Config& config, Activat
         0};
     AscendC::SetCtrlSpr<60, 60>(0);
     activationQuantOp(epilogueShape, epilogueOffset);
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-    NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo, mLoc / L1_TILE_M_256);
-#else
     NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo.activationToGmm2Flag, mLoc / L1_TILE_M_256);
-#endif
 }
 
 // Prefetch 路径的 AIV1 从 GM 取回 A8W4 GMM1 子 tile，执行 SwiGLU/量化并发布完成状态。
@@ -881,11 +839,7 @@ __aicore__ inline void Gmm1Aiv1PrefetchEpilogueTileA8W4(ActivationQuantOp& activ
             0};
         AscendC::SetCtrlSpr<60, 60>(0);
         activationQuantOp(epilogueShape, epilogueOffset);
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo, subMLoc / L1_TILE_M_256);
-#else
         NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo.activationToGmm2Flag, subMLoc / L1_TILE_M_256);
-#endif
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(0);
     }
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0);
@@ -933,11 +887,7 @@ __aicore__ inline void Gmm1Aiv1EpilogueTileA8W4(ActivationQuantOp& activationQua
         0};
     AscendC::SetCtrlSpr<60, 60>(0);
     activationQuantOp(epilogueShape, epilogueOffset);
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-    NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo, mLoc / L1_TILE_M_256);
-#else
     NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo.activationToGmm2Flag, mLoc / L1_TILE_M_256);
-#endif
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
     AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
 }
@@ -979,9 +929,6 @@ __aicore__ inline void WaitGmm1TileStatus(const GMMAddrInfo& gmmAddrInfo, uint32
 #endif
     }
     AscendTimerWaitScope wait(gmmAddrInfo.timer, AscendTimer::AIV_SWIGLU_WAIT);
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-    MegaMoeTrainTimerFlagScope tile(gmmAddrInfo.trainingTimer, false, 0x8a, expertIdx, GetBlockIdx(), loopIdx);
-#endif
     WaitUntilGmFlagEquals(statusAddr, roundTag);
 }
 

@@ -1351,9 +1351,3 @@ def test_megamoe_mode_isolates_wheel_staging_and_preserves_full_cache(build, mon
         else:
             assert key not in keys.values()
             keys[selected] = key
-
-
-@pytest.mark.parametrize("value", ["yes", "1", "ON"])
-def test_full_timer_requires_explicit_timer_build(build, value):
-    with pytest.raises(RuntimeError, match="TIMER_DETAIL"):
-        build.build_configuration({"DEEPEP_NPU_ARCH": "Ascend950", "DEEPEP_MEGAMOE_TIMER_DETAIL": value})

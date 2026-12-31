@@ -410,9 +410,6 @@ def build_configuration(environment=None):
     if timer == "ON" and not megamoe_enabled:
         raise RuntimeError("MegaMoE timer requires DEEPEP_BUILD_MEGAMOE=ON")
 
-    timer_detail = env.get("DEEPEP_MEGAMOE_TIMER_DETAIL", "OFF")
-    if timer_detail not in {"ON", "OFF"} or (timer_detail == "ON" and timer != "ON"):
-        raise RuntimeError("DEEPEP_MEGAMOE_TIMER_DETAIL requires MegaMoE TIMER=ON")
     ep_gmm_fused = enabled("DEEPEP_BUILD_EP_GMM_FUSED", env)
     lineinfo = ep_gmm_fused and enabled("DEEPEP_LINEINFO", env)
     result = {"arch": "Ascend950", "python": sys.version, "machine": platform.machine()}
@@ -477,7 +474,6 @@ def build_configuration(environment=None):
     result["megamoe"] = {
         "enabled": megamoe_enabled,
         "build_mode": build_mode,
-        "timer_detail": timer_detail == "ON",
         "udma": megamoe_enabled and enabled("DEEPEP_MEGAMOE_UDMA", env),
         "timer": timer == "ON",
     }
@@ -754,7 +750,6 @@ class CMakeBuild(build_ext):
             f"-DSHMEM_ROOT={configuration['SHMEM_ROOT']}",
             f"-DDEEPEP_BUILD_MEGAMOE={'ON' if megamoe.get('enabled', False) else 'OFF'}",
             f"-DDEEPEP_MEGAMOE_BUILD_MODE={megamoe.get('build_mode', 'full')}",
-            f"-DDEEPEP_MEGAMOE_TIMER_DETAIL={'ON' if megamoe.get('timer_detail') else 'OFF'}",
             f"-DDEEPEP_MEGAMOE_UDMA={'ON' if megamoe.get('udma') else 'OFF'}",
             f"-DDEEPEP_MEGAMOE_TIMER={'ON' if megamoe.get('timer', False) else 'OFF'}",
             f"-DCATLASS_ROOT={configuration.get('CATLASS_ROOT', '')}",

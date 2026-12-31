@@ -10,12 +10,6 @@ __aicore__ inline void FusedTrain::RetireDxWindow(DxPutWindow& window, DxQuiet r
     if (window.peer < 0) return;
 #ifdef DEEPEP_MEGAMOE_TIMER
     uint32_t outstanding = 0, flags = 0x4231;
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-    if (timer_ && FlexPipeline(MegaMoeTransport::kFlexDx)) {
-        for (const auto& live : pendingDx_) outstanding += live.rows;
-        flags = reason;
-    }
-#endif
     MegaMoeTrainTimerPassiveScope retire(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE_WAIT, window.expert,
                                          window.row, window.rows, window.column, 256, 256, outstanding, window.width, flags,
                                          window.peer);

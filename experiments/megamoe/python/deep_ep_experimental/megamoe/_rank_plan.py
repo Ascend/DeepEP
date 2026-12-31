@@ -134,27 +134,3 @@ class W8A8DeviceRankPlan(_RankWorkspace):
     def snapshot(self):
         self._status
         return self._snapshot(plan_from_quota)
-
-
-class HostRankPlan:
-    """Host-solved FixedOwnerPlan materialized onto NPU with the same contract as W8A8DeviceRankPlan."""
-
-    def __init__(self, plan, physical_ids, device):
-        import torch
-
-        self.snapshot = plan
-        self.physical_ids = physical_ids
-        self.mapping = torch.from_numpy(np.ascontiguousarray(plan.physical_to_logical, dtype=np.int32).copy()).to(
-            device
-        )
-        self._source_counts = torch.from_numpy(np.ascontiguousarray(plan.source_counts, dtype=np.int32).copy()).to(
-            device
-        )
-        self.uses_physical = True
-
-    @property
-    def is_identity(self):
-        return self.snapshot.is_identity
-
-    def source_counts(self):
-        return self._source_counts

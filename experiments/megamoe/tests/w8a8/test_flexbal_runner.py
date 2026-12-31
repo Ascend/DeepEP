@@ -26,13 +26,10 @@ def parse(monkeypatch, *flags):
     return runner.arguments()
 
 
-@pytest.mark.parametrize("script", ["run_training", "run_flexbal_training"])
-def test_routed_weight_layout_cli(monkeypatch, script):
-    launch = load_runner(script)
-
+def test_routed_weight_layout_cli(monkeypatch):
     def parse_layout(*args):
         monkeypatch.setattr(sys, "argv", ["runner", "--output", "unused", *args])
-        return launch.arguments()
+        return runner.arguments()
 
     flag = ("--routed-weight-layout", "row-major")
     assert parse_layout().routed_weight_layout == "canonical"
@@ -40,12 +37,6 @@ def test_routed_weight_layout_cli(monkeypatch, script):
     assert parse_layout(*flag, "--skip", "precision").routed_weight_layout == "row-major"
     with pytest.raises(SystemExit):
         parse_layout(*flag, "--weight-quant", "1d")
-    if script == "run_training":
-        assert parse_layout("--check-row-major-routed").check_row_major_routed
-        with pytest.raises(SystemExit):
-            parse_layout(*flag, "--check-row-major-routed")
-        with pytest.raises(SystemExit):
-            parse_layout("--skip", "precision", "--check-row-major-routed")
 
 
 @pytest.mark.parametrize("routed", ["bf16", "mxfp8", "none"])
@@ -104,7 +95,7 @@ def test_framework_half_honors_call_time_clamp(monkeypatch, external):
         return activation(1, 2), args
 
     fake = SimpleNamespace(enqueue_shared_forward=enqueue, enqueue_shared_backward=enqueue)
-    monkeypatch.setitem(sys.modules, "deep_ep_experimental.megamoe._w8a8", fake)
+    monkeypatch.setitem(sys.modules, "deep_ep_experimental.megamoe._w8a8_autograd", fake)
     args = parse(
         monkeypatch,
         "--shared-expert",

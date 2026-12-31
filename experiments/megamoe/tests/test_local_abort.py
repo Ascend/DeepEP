@@ -7,7 +7,7 @@ import pytest
 
 from ascend_deepep._runtime import _OWNERS
 from deep_ep_experimental.megamoe.api import _MegaRuntime
-from deep_ep_experimental.megamoe._w8a8_api import W8A8Buffer as SymmBuffer
+from deep_ep_experimental.megamoe._w8a8 import W8A8Buffer as SymmBuffer
 
 
 class LocalSession:

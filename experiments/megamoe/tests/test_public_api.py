@@ -181,12 +181,14 @@ def test_ll_prepared_weight_layout(backend, monkeypatch, table):
 @pytest.mark.parametrize("row_major", [False, True])
 @pytest.mark.parametrize("shared_precision", [None, "bf16", "mxfp8"])
 def test_full_w8_inference_uses_original_forward_abi(backend, monkeypatch, row_major, shared_precision):
-    from deep_ep_experimental.megamoe import _w8a8_api as w8a8_api
+    from deep_ep_experimental.megamoe import _w8a8 as w8a8_api
 
     monkeypatch.setattr(sys.modules["torch"], "Tensor", Tensor, raising=False)
     shared_mx = tuple(object() for _ in range(4))
     quantize = Mock(side_effect=[shared_mx[:2], shared_mx[2:]])
-    monkeypatch.setitem(sys.modules, "deep_ep_experimental.megamoe._w8a8", SimpleNamespace(_shared_operand=quantize))
+    monkeypatch.setitem(
+        sys.modules, "deep_ep_experimental.megamoe._w8a8_autograd", SimpleNamespace(_shared_operand=quantize)
+    )
     x = Tensor(np.zeros((17, 1024)), "bfloat16")
     y = Tensor(np.empty_like(x.data), x.dtype)
     counts = Tensor([12, 22], "int32")

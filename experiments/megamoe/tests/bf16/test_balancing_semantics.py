@@ -15,11 +15,10 @@ import sys
 import numpy as np
 import pytest
 
-from deep_ep_experimental.megamoe.balancing import remap_routes_device
 from deep_ep_experimental.megamoe.balancing_plan import (
     identity_plan,
-    plan_expert_balance,
     plan_from_quota,
+    proportional_rank_plan,
     remap_physical_ids,
 )
 
@@ -32,49 +31,7 @@ def _counts(routes, experts):
     return np.stack([np.bincount(ids.ravel(), minlength=experts) for ids in routes])
 
 
-@pytest.mark.parametrize("ep", [2, 4, 8, 16, 32])
-def test_torch_remap_matches_independent_numpy_oracle(ep):
-    torch = _torch()
-    rng = np.random.default_rng(6017 + ep)
-    for case in range(40):
-        home = int(rng.choice([1, 3, 32]))
-        slots = int(rng.choice([0, 1, 4, 32]))
-        experts = ep * home
-        topk = min(int(rng.integers(1, 5)), experts)
-        routes = []
-        for source in range(ep):
-            tokens = int(rng.integers(0, 33))
-            probability = rng.random(experts) ** 3
-            probability /= probability.sum()
-            ids = np.array(
-                [rng.choice(experts, topk, replace=False, p=probability) for _ in range(tokens)], dtype=np.int32
-            ).reshape(tokens, topk)
-            routes.append(ids)
-        source_counts = _counts(routes, experts)
-        plan = plan_expert_balance(
-            source_counts,
-            home_experts=home,
-            replica_slots=slots,
-            max_recv_tokens=max(1, int(source_counts.sum())),
-            tile_rows=int(rng.choice([1, 4, 16, 256])),
-            min_transfer_rows=1,
-        )
-        histogram = np.zeros(ep * plan.physical_slots, dtype=np.int64)
-        for source, ids in enumerate(routes):
-            tensor = torch.from_numpy(ids.copy())
-            original = tensor.clone()
-            actual = remap_routes_device(tensor, plan, source)
-            expected = remap_physical_ids(plan, source, ids)
-            assert actual.dtype == torch.int32 and actual.shape == tensor.shape
-            assert torch.equal(tensor, original), f"input mutated in case {case}"
-            np.testing.assert_array_equal(actual.numpy(), expected)
-            np.testing.assert_array_equal(plan.physical_to_logical.ravel()[actual.numpy()], ids)
-            histogram += np.bincount(actual.numpy().ravel(), minlength=histogram.size)
-        np.testing.assert_array_equal(histogram.reshape(plan.execution_counts.shape), plan.execution_counts)
-
-
 def test_remap_exact_tail_boundaries_and_empty_owner():
-    torch = _torch()
     source = np.array([[1, 0, 0, 0], [2, 0, 0, 0], [3, 0, 0, 0], [7, 0, 0, 0]], dtype=np.int32)
     quota = np.zeros((4, 4, 4), dtype=np.int32)
     quota[:, 0, :] = [[0, 1, 0, 0], [0, 2, 0, 0], [0, 1, 2, 0], [0, 0, 1, 6]]
@@ -82,8 +39,8 @@ def test_remap_exact_tail_boundaries_and_empty_owner():
     expected = ([3], [3, 3], [3, 5, 5], [5, 7, 7, 7, 7, 7, 7])
     assert plan.contributors[0] == ((1, 1), (2, 1), (3, 1))
     for rank, count in enumerate([1, 2, 3, 7]):
-        ids = torch.zeros((count, 1), dtype=torch.int32)
-        assert remap_routes_device(ids, plan, rank).flatten().tolist() == expected[rank]
+        ids = np.zeros((count, 1), dtype=np.int32)
+        assert remap_physical_ids(plan, rank, ids).flatten().tolist() == expected[rank]
 
 
 def _logical_moe(torch, x, ids, probability, w1, w2):
@@ -160,7 +117,7 @@ def _assert_moe_gradients_match(routes, plan, seed):
                 execution_w2[rank, slot] = w2_values[int(expert)]
     execution_w1.requires_grad_()
     execution_w2.requires_grad_()
-    physical_ids = [remap_routes_device(torch.from_numpy(ids), plan, rank) for rank, ids in enumerate(routes)]
+    physical_ids = [torch.from_numpy(remap_physical_ids(plan, rank, ids)) for rank, ids in enumerate(routes)]
     actual = _physical_moe(torch, copied_xs, copied_ps, physical_ids, plan, execution_w1, execution_w2)
     physical_loss = sum((y * dy).sum() for y, dy in zip(actual, upstream))
     physical_grad = torch.autograd.grad(physical_loss, [*copied_xs, *copied_ps, execution_w1, execution_w2])
@@ -179,25 +136,16 @@ def _assert_moe_gradients_match(routes, plan, seed):
         torch.testing.assert_close(result, reference, rtol=1e-11, atol=1e-12)
 
 
-@pytest.mark.parametrize("ep,home,slots", [(2, 2, 2), (4, 2, 2), (8, 2, 2), (8, 32, 32), (16, 4, 4), (32, 2, 2)])
-def test_physical_replicas_match_logical_forward_backward(ep, home, slots):
+@pytest.mark.parametrize("ep,home", [(2, 2), (4, 2), (8, 2), (16, 4)])
+def test_physical_replicas_match_logical_forward_backward(ep, home):
     experts = ep * home
     routes = [
-        np.array([[0, 1 + (token + rank) % (experts - 1)] for token in range(31 + rank % 3)], dtype=np.int32)
+        np.array([[0, 1 + (token + rank) % (experts - 1)] for token in range(260)], dtype=np.int32)
         for rank in range(ep)
     ]
     counts = _counts(routes, experts)
-    plan = plan_expert_balance(
-        counts,
-        home_experts=home,
-        replica_slots=slots,
-        max_recv_tokens=int(counts.sum()),
-        tile_rows=4,
-        min_transfer_rows=1,
-    )
+    plan = proportional_rank_plan(counts, home_experts=home, max_recv_tokens=int(counts.sum()))
     assert not plan.is_identity
-    if home == 32:
-        assert plan.physical_slots == 64
     _assert_moe_gradients_match(routes, plan, seed=1700 + ep + home)
 
 

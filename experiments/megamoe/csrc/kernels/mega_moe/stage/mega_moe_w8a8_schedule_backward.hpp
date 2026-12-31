@@ -83,9 +83,6 @@ __aicore__ inline void FusedTrain::PublishFlag(uint32_t section, uint32_t e, uin
     } else {
         SyncFunc<HardEvent::MTE3_S>();
     }
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-    MegaMoeTrainTimerFlagScope publication(timer_, true, section, e, worker, value);
-#endif
     DataSyncBarrier<MemDsbT::ALL>();
     if (UsesCompletionCount(section)) {
         // A fast dZ producer must not contribute to the activation count.
@@ -104,14 +101,6 @@ __aicore__ inline void FusedTrain::PublishFlag(uint32_t section, uint32_t e, uin
 __aicore__ inline void FusedTrain::WaitFlagValue(uint32_t section, uint32_t e, uint32_t worker, uint32_t value)
 {
     auto ptr = reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, worker));
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-    // Already-ready dependencies have zero blocking time and need no interval.
-    if (ReadGmByPassDCache(ptr) >= int32_t(value)) {
-        DataSyncBarrier<MemDsbT::ALL>();
-        return;
-    }
-    MegaMoeTrainTimerFlagScope dependency(timer_, false, section, e, worker, value);
-#endif
     while (ReadGmByPassDCache(ptr) < int32_t(value)) {
         const uint64_t begin = GetSystemCycle();
         while (GetSystemCycle() - begin < 64) {
@@ -128,10 +117,6 @@ __aicore__ inline void FusedTrain::WaitWorkers(uint32_t section, uint32_t e, uin
     }
     for (uint32_t worker = 0; worker < count; ++worker) {
         auto ptr = reinterpret_cast<__gm__ int32_t*>(FlagAddress(section, e, worker));
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        if (ReadGmByPassDCache(ptr) >= int32_t(value)) continue;
-        MegaMoeTrainTimerFlagScope dependency(timer_, false, section, e, worker, value);
-#endif
         while (ReadGmByPassDCache(ptr) < int32_t(value)) {
             const uint64_t begin = GetSystemCycle();
             while (GetSystemCycle() - begin < 64) {
@@ -216,11 +201,6 @@ __aicore__ inline void FusedTrain::PublishReplayRows(uint32_t expert, uint32_t f
 __aicore__ inline void FusedTrain::WaitReplayRows(uint32_t expert, uint32_t group, uint32_t count)
 {
     auto* counter = reinterpret_cast<__gm__ int32_t*>(ReplayRowsReadyAddress(expert, group));
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-    MegaMoeTrainTimerPassiveScope replayWait(FlexPipeline(MegaMoeTransport::kFlexGrad) &&
-        ReadGmByPassDCache(counter) < int32_t(count) ? timer_ : nullptr, MegaMoeTrainTimer::AIV_BW_DISPATCH,
-        expert, group * 256U, count, UINT32_MAX, 256, 256, 0, a.hidden, 0x4263);
-#endif
     while (ReadGmByPassDCache(counter) < static_cast<int32_t>(count)) {
         const uint64_t begin = GetSystemCycle();
         while (GetSystemCycle() - begin < 64) {
@@ -708,9 +688,6 @@ __aicore__ inline bool FusedTrain::TryRunEarlyGuestDx(uint32_t e, uint32_t rows,
     DataSyncBarrier<MemDsbT::ALL>();
 #ifdef DEEPEP_MEGAMOE_TIMER
     bool detail = false;
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-    detail = FlexPipeline(MegaMoeTransport::kFlexGrad);
-#endif
     // Keep FIRST and COUNT for existing trace readers. Also time subsequent
     // borrowed tiles, otherwise they look like idle Cube intervals.
     const bool traceAllDx = detail || (readyGrad_ && UsesAlignedFullDxReplay());
@@ -777,11 +754,6 @@ __aicore__ inline void FusedTrain::ComputeOwnerDx(uint32_t e, uint32_t rows, boo
                 if (borrowed(job)) continue;
                 auto* counters = reinterpret_cast<__gm__ int32_t*>(
                     FlagAddress(DISPATCH_ROW_READY, e, job / DxColumns()));
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-                const uint32_t row = job / DxColumns() * 256U;
-                MegaMoeTrainTimerPassiveScope ready(timer_, MegaMoeTrainTimer::AIC_BW_DX, e, row,
-                    rows - row < 256 ? rows - row : 256, job % DxColumns() * 256U, 256, 256, 0, 256, 0x4239);
-#endif
                 AscendC::AtomicAdd(counters + DxDoneWord(job % DxColumns()), int32_t(1));
             }
             DataSyncBarrier<MemDsbT::ALL>();
@@ -982,12 +954,6 @@ __aicore__ inline bool FusedTrain::SendFlexDxGroup(uint32_t expert, uint32_t row
         if (band.count) {
             auto* done = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, expert, tile)) + 1;
             if (ReadGmByPassDCache(done) < columns) continue;
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-            if (delta) {
-                MegaMoeTrainTimerPassiveScope hit(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE, expert,
-                    row + band.start, band.count, 0, 256, 256, delta, a.hidden, 0x426d);
-            }
-#endif
             DataSyncBarrier<MemDsbT::ALL>();
             SendDxRows(expert, row + band.start, band.count, 0, a.hidden, wait);
         }
@@ -1000,10 +966,6 @@ __aicore__ inline bool FusedTrain::SendFlexDxGroup(uint32_t expert, uint32_t row
     const uint32_t row = tile * 256U, extent = rows - row < 256U ? rows - row : 256U;
     auto* done = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, expert, tile)) + 1;
     {
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        MegaMoeTrainTimerPassiveScope blocked(timer_, MegaMoeTrainTimer::AIV_BW_COMBINE_WAIT, expert,
-                                              row, extent, 0, 256, 256, 0, a.hidden, 0x426c);
-#endif
         while (ReadGmByPassDCache(done) < columns) {}
     }
     DataSyncBarrier<MemDsbT::ALL>();
@@ -1394,11 +1356,6 @@ __aicore__ inline void FusedTrain::PublishDzFeature(uint32_t e, uint32_t row, ui
     // Word 3 counts valid rows across all dGate+dUp feature pairs.
     // Words 0..2 still belong to incoming dY and outgoing dX.
     auto* ready = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, row / kEarlyDxRow));
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-    MegaMoeTrainTimerRestoreTask restore(timer_);
-    MegaMoeTrainTimerPassiveScope publish(FlexPipeline(MegaMoeTransport::kFlexGrad) ? timer_ : nullptr,
-        MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD, e, row, rows, col, 128, 256, DzStripes(), 256, 0x4264);
-#endif
     DataSyncBarrier<MemDsbT::ALL>();
     AscendC::AtomicAdd(ready + kEarlyDxDzWord, static_cast<int32_t>(rows));
     DataSyncBarrier<MemDsbT::ALL>();
@@ -1413,11 +1370,6 @@ __aicore__ inline void FusedTrain::ConsumeGradientTile(uint32_t e, uint32_t row,
     // Both token planes (and any padded K tail) must be in GM for dW1.
     SyncFunc<HardEvent::MTE3_S>();
     if (DzStripes()) {
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        MegaMoeTrainTimerRestoreTask restore(timer_);
-        MegaMoeTrainTimerPassiveScope publish(readyGrad_ ? timer_ : nullptr,
-            MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD, e, row, rows, col, 128, 256, Rows(e), columns, 0x4277);
-#endif
         DataSyncBarrier<MemDsbT::ALL>();
         AscendC::AtomicAdd(DzStripeReady(e, col / 256), static_cast<int32_t>(rows));
         DataSyncBarrier<MemDsbT::ALL>();
@@ -1725,11 +1677,6 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                 }
             }
             {
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-                MegaMoeTrainTimerPassiveScope wait(flexGrad && ReadGmByPassDCache(db) < int32_t(sequence)
-                    ? timer_ : nullptr, MegaMoeTrainTimer::AIV_BW_SWIGLU_GRAD_WAIT, e, row, extent,
-                    col, 256, 256, 0, columns, 0x4260);
-#endif
                 WaitFlagValue(DB_SEQUENCE, e, worker, sequence);
                 SyncFunc<HardEvent::S_MTE2>();
             }
@@ -1745,10 +1692,6 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                 if (overlapNext) finishReplay(nextVisit, nextExpert, prefetched);
                 if (early && !window.more && !prefetched.started && PeerwiseSourceReady() && Rows(nextExpert)) {
                     prefetched.started = true;
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-                    MegaMoeTrainTimerPassiveScope prime(flexGrad ? timer_ : nullptr, MegaMoeTrainTimer::AIV_BW_DISPATCH,
-                        nextExpert, 0, Rows(nextExpert), UINT32_MAX, 256, 256, nextVisit - visit, 0, 0x426e);
-#endif
                     ReplaySourceRows<true>(worker, workers, nextExpert, true, nextVisit, nullptr, nullptr, &prefetched);
                     if (!prefetched.pending && !prefetched.more) publishReplay(nextVisit, nextExpert, Rows(nextExpert));
                 }
@@ -2008,20 +1951,10 @@ __aicore__ inline void FusedTrain::PrepareDExpert(uint32_t e, bool rowsReady)
     } else if (!rowsReady) {
         for (uint32_t row = 0; row < m; row += 256) {
             const uint32_t rows = m - row < 256 ? m - row : 256;
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-            auto* ready = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, row / 256U));
-            MegaMoeTrainTimerPassiveScope wait(FlexPipeline(MegaMoeTransport::kFlexGrad) &&
-                ReadGmByPassDCache(ready) < int32_t(rows) ? timer_ : nullptr, MegaMoeTrainTimer::AIV_BW_DISPATCH,
-                e, row, rows, UINT32_MAX, 256, 256, 0, a.hidden, 0x4265);
-#endif
             WaitFlagValue(DISPATCH_ROW_READY, e, row / 256, rows);
         }
     }
     {
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        MegaMoeTrainTimerPassiveScope quantize(FlexPipeline(MegaMoeTransport::kFlexGrad) ? timer_ : nullptr,
-            MegaMoeTrainTimer::AIV_BW_DISPATCH, e, 0, m, UINT32_MAX, 128, 256, 0, a.hidden, 0x4261);
-#endif
         if (DispatchBf16())
             TokenQuantRange(a.deff, a.dt, a.sdt, a.hidden, worker, workers, e);
         else {
@@ -2229,9 +2162,6 @@ __aicore__ inline bool FusedTrain::TryRunLocalDw1(MegaMoeBalance::GradientPoll& 
 
 __aicore__ inline void FusedTrain::RunReadyDw1Tile(bool prefetch, bool borrowed, BorrowedFix* pending)
 {
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-    MegaMoeTrainTimerRestoreTask restoreBorrower(timer_);
-#endif
     const uint32_t e = readyGrad_ ? readyDw1_.expert : dw1Expert_;
     const uint32_t job = readyGrad_ ? readyDw1_.job : dw1Job_;
     const uint32_t k = (Rows(e) + 63) / 64 * 64;
@@ -2576,11 +2506,7 @@ __aicore__ inline void FusedTrain::PrepareXExpert(uint32_t e, bool forward)
         TokenQuantRange(a.replayRows, a.xt, a.sxt, a.hidden, worker, workers, e);
     } else if (!a.tokenXProvided) {
 #ifdef DEEPEP_MEGAMOE_TIMER
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        const bool traceX = FlexPipeline(MegaMoeTransport::kFlexGrad);
-#else
         const bool traceX = readyGrad_ && UsesAlignedFullDxReplay();
-#endif
         MegaMoeTrainTimerPassiveScope quantize(!forward && traceX ? timer_ : nullptr,
             MegaMoeTrainTimer::AIV_BW_DISPATCH, e, 0, Rows(e), UINT32_MAX, 128, 128, 0, a.hidden, 0x4262);
 #endif
@@ -3444,11 +3370,6 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             const bool splitDxAndDp = UsesWaveBackwardParams(a);
             if (earlyOwner ? OwnsDxCombine() : (!splitDxAndDp || !OwnsDxCombine())) {
                 {
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-                    MegaMoeTrainTimerPassiveScope wait(FlexPipeline(MegaMoeTransport::kFlexDp) ? timer_ : nullptr,
-                        MegaMoeTrainTimer::AIV_BW_DP_SEND, BackwardExpert(a.experts - 1), 0, Total(),
-                        UINT32_MAX, 1, 1, 0, 0, 0x426f);
-#endif
                     WaitWorkers(DZ_DONE, BackwardExpert(a.experts - 1), VCores());
                 }
                 if (ownerDp && !(a.backwardTransportFlags & kDpHandoff)) {
@@ -3556,10 +3477,6 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             DataSyncBarrier<MemDsbT::ALL>();
             int32_t status = 0;
             {
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-                MegaMoeTrainTimerPassiveScope ack(flexOwner ? timer_ : nullptr,
-                    MegaMoeTrainTimer::AIV_BW_OWNER_DW1_WAIT, 0, worker, 1, UINT32_MAX, 1, 1, 0, 0, 0x4503);
-#endif
                 do {
                     status = ReadGmByPassDCache(handoff.aiv0Done);
                 } while (status == 0);

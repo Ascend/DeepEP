@@ -77,7 +77,7 @@ def finish_shared_forward(finish, out, width, mode, limit):
 
 def pack_external(raw, limit):
     """Bridge a framework forward to the same native byte layout."""
-    from ._w8a8 import _quantize
+    from ._w8a8_autograd import _quantize
 
     q, scale = _quantize(raw)
     planes = [q.view(torch.uint8).reshape(-1), scale.view(torch.uint8).reshape(-1)]

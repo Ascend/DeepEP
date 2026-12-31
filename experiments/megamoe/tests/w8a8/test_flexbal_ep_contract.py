@@ -377,7 +377,7 @@ def test_shared_down_and_input_handshake_acquire_before_load():
     assert _body(utils, "void SyncTopkValidIndexSendCores(").endswith(_ACQUIRE)
 
 
-def test_p2_host_and_diagnostic_guards() -> None:
+def test_host_and_diagnostic_guards() -> None:
     """Verify diagnostic stageActivation guard, 32B planner alignment checks, and late generation increments."""
     csrc = Path(__file__).resolve().parents[2] / "csrc"
     wave = (csrc / "kernels" / "mega_moe" / "mega_moe_wave_a8w8.hpp").read_text(encoding="utf-8")

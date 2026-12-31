@@ -649,10 +649,6 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
     auto retirePendingFix = [&]() __aicore__ {
         if constexpr (NotifyCombineTileReady && !IsShared) {
             if (!hasPendingFix) return;
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-            MegaMoeTrainTimerFlagScope fix(gmmAddrInfo.trainingTimer, true, 0x83, gmmAddrInfo.replicaSlot,
-                                            GetBlockIdx(), 1, true);
-#endif
             AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(fixSlot ? EVENT_ID7 : EVENT_ID6);
             AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             AscendC::AtomicAdd(gmmAddrInfo.combineRowsReady + pendingFixGroup * INT_CACHELINE, int32_t(1));
@@ -663,10 +659,6 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
     auto retireBatchSlot = [&](uint32_t slot) __aicore__ {
         if constexpr (NotifyCombineTileReady && !IsShared) {
             if (pendingCount[slot] == 0U) return;
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-            MegaMoeTrainTimerFlagScope fix(gmmAddrInfo.trainingTimer, true, 0x83, gmmAddrInfo.replicaSlot,
-                                            GetBlockIdx(), pendingCount[slot], true);
-#endif
             AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(slot ? EVENT_ID7 : EVENT_ID6);
             AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             for (uint32_t pi = 0U; pi < pendingCount[slot]; ++pi) {
@@ -701,10 +693,6 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
             if (gmmAddrInfo.fixCarry) gmmAddrInfo.fixCarry->Retire();
             if (eagerPublish) retirePendingFix();
             else retireBatchSlot(batchSlot ^ 1U);
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-            MegaMoeTrainTimerFlagScope weight(gmmAddrInfo.trainingTimer, false, 0x89, gmmAddrInfo.replicaSlot,
-                                               GetBlockIdx(), stripes);
-#endif
             visibleStripes = gmmAddrInfo.replica.Wait(1, gmmAddrInfo.replicaSlot, stripes);
             if (prefixes) prefixes->Observe(1U, gmmAddrInfo.replicaSlot, visibleStripes);
         }
@@ -718,10 +706,6 @@ __aicore__ inline void Gmm2AicMmadGeneric(BlockMmad& blockMmad, WorkSet& workSet
         auto gmBlockScaleA =
             workSet.gmScaleA.Slice(Te::MakeCoord(mLoc, 0), Te::MakeShape(Get<M_VALUE>(actualShape), config.scaleK));
 
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        MegaMoeTrainTimerWaitTask waitTask(gmmAddrInfo.trainingTimer, mLoc, nLoc, Get<M_VALUE>(actualShape),
-                                           Get<N_VALUE>(actualShape), Get<K_VALUE>(actualShape), mLoc / config.tileM);
-#endif
         typename BlockMmad::BlockShape singleShape{Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape),
                                                    Get<K_VALUE>(actualShape), 0};
 

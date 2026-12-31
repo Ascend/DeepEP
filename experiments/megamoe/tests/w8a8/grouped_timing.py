@@ -3,7 +3,7 @@
 
 from collections import defaultdict
 from contextlib import contextmanager, ExitStack
-from time import sleep
+from time import perf_counter_ns, sleep
 from unittest.mock import patch
 
 import torch
@@ -84,6 +84,15 @@ def aligned_native_launches(op, report_group):
         yield
 
 
+
+def record_group_samples(samples, forward, backward):
+    """Store all scopes in forward microbatch order, including nested backward events."""
+    samples["forward"].extend(forward)
+    for name, durations in backward.items():
+        samples[name].extend(reversed(durations))
+    samples["complete"].extend(fwd + bwd for fwd, bwd in zip(forward, reversed(backward["backward"]), strict=True))
+
+
 def grouped_samples(args, report, forward, backward, weights, branch, report_group, kernel_samples, op):
     from experiments.megamoe.tests.w8a8 import training_reference
     from experiments.megamoe.tests.w8a8.block_weights import weight_cache_hooks
@@ -125,50 +134,60 @@ def grouped_samples(args, report, forward, backward, weights, branch, report_gro
         return launch
 
     samples = defaultdict(list)
+    wall_samples = defaultdict(list)
 
     def group(measure=False, capture=None, check=False):
         from experiments.megamoe.tests.w8a8.dispatch_rebuild import digest
 
-        outputs, forward_ms, backward_ms = [], [], []
+        outputs, forward_ms, backward_ms = [], [], defaultdict(list)
+        forward_wall, backward_wall = [], []
         for i in range(args.microbatches):
             pace(0.002)
             branch.events = {} if measure else None
             if measure:
+                wall_start = perf_counter_ns()
                 start = stamp()
             selected = check and i == args.microbatches - 1
             if selected and capture is not None:
-                with capture:
-                    y, counts = forward(with_counts=True)
+                with capture, torch.profiler.record_function("P1/full_forward"):
+                    y, counts = forward(with_counts=True, microbatch=i)
+                    torch.npu.synchronize()
             else:
-                y, counts = forward(with_counts=selected)
+                y, counts = forward(with_counts=selected, microbatch=i)
             if selected:
                 selected_y, selected_counts = y, counts
             outputs.append(y)
             if measure:
                 end = stamp()
                 end.synchronize()
+                forward_wall.append((perf_counter_ns() - wall_start) / 1e6)
                 forward_ms.append(start.elapsed_time(end))
                 branch.record(start, samples)
         for i in range(args.microbatches):
             pace(0.010 if i == 0 else 0.002)
             branch.events = {} if measure else None
             if measure:
+                wall_start = perf_counter_ns()
                 start = stamp()
-            grads = backward(outputs.pop())
+            if capture is not None and i == 0:
+                with torch.profiler.record_function("P1/full_backward"):
+                    grads = backward(outputs.pop())
+                    torch.npu.synchronize()
+            else:
+                grads = backward(outputs.pop())
             if check and i == 0:
                 selected_grad_hashes = tuple(digest(tensor) for tensor in grads)
             del grads
             if measure:
                 end = stamp()
                 end.synchronize()
-                backward_ms.append(start.elapsed_time(end))
-                branch.record(start, samples)
+                backward_wall.append((perf_counter_ns() - wall_start) / 1e6)
+                backward_ms["backward"].append(start.elapsed_time(end))
+                branch.record(start, backward_ms)
         branch.events = None
         if measure:
-            backward_ms.reverse()
-            samples["forward"].extend(forward_ms)
-            samples["backward"].extend(backward_ms)
-            samples["complete"].extend(a + b for a, b in zip(forward_ms, backward_ms, strict=True))
+            record_group_samples(wall_samples, forward_wall, {"backward": backward_wall})
+            record_group_samples(samples, forward_ms, backward_ms)
 
         if check:
             return digest(selected_y), digest(selected_counts), *selected_grad_hashes
@@ -214,6 +233,8 @@ def grouped_samples(args, report, forward, backward, weights, branch, report_gro
                 k: stats[k] for k in ("allocated_bytes.all.peak", "active_bytes.all.peak", "reserved_bytes.all.peak")
             }
             report["event_ms"] = dict(samples)
+            report["event_ms_order"] = "forward_microbatch"
+            report["wall_ms"] = dict(wall_samples)
             with aligned_native_launches(op, report_group):
                 report["kernel_ms"] = kernel_samples(
                     group,
@@ -227,9 +248,15 @@ def grouped_samples(args, report, forward, backward, weights, branch, report_gro
         if args.timer:
             from deep_ep_experimental.megamoe.timer.bf16.capture import TimerCapture
 
-            with aligned_native_launches(op, report_group):
-                plain = group(check=True)
-                capture = TimerCapture(op)
+            from torch_npu import profiler
+
+            plain = group(check=True)
+            capture = TimerCapture(op)
+            # Preserve the real planner-to-forward handoff in this pass. The
+            # separate kernel benchmark still aligns native launches across ranks.
+            with profiler.profile(activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.NPU]) as prof:
                 timed = group(capture=capture, check=True)
-            capture.export(args.output / "timer")
+            directory = args.output / "timer"
+            capture.export(directory, parse=False)
+            prof.export_chrome_trace(str(directory / f"rank_{report['rank']}_linked.json"))
             report["timer_exact"] = plain == timed

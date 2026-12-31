@@ -184,10 +184,6 @@ UNIFIED_DYNAMIC_NAMES = DYNAMIC_NAMES[:32] + [
     "AIC_BW_REPLICA_WAIT",
     "AIC_BW_SHARED_MX_GRAD",
     "AIV_BW_SHARED_TOKEN_QUANT",
-    "AIC_PIPELINE_WAIT",
-    "AIV_PIPELINE_WAIT",
-    "AIC_PIPELINE_PUBLISH",
-    "AIV_PIPELINE_PUBLISH",
 ]
 
 
@@ -201,8 +197,10 @@ def dynamic_names(count):
     before_shared_tokens = W8A8_DYNAMIC_NAMES.index("AIV_BW_SHARED_TOKEN_QUANT")
     if count == before_shared_tokens + 4:
         return W8A8_DYNAMIC_NAMES[:before_shared_tokens] + W8A8_DYNAMIC_NAMES[-4:]
-    if count in (51, 55):
-        return UNIFIED_DYNAMIC_NAMES[:count]
+    if count == 51:
+        return list(UNIFIED_DYNAMIC_NAMES)
+    if count == 55:
+        return UNIFIED_DYNAMIC_NAMES + W8A8_DYNAMIC_NAMES[-4:]
     if count not in (
         32,
         W8A8_DYNAMIC_NAMES.index("AIV_OWNER_W1_PUSH"),

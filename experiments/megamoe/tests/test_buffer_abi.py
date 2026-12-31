@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 from api_test_support import quantized_backend as quantized_backend
-from deep_ep_experimental.megamoe import api, validation, _w8a8_api as w8a8_api
+from deep_ep_experimental.megamoe import api, validation, _w8a8 as w8a8_api
 
 
 def test_plan_cache_and_captured_workspace_ownership(backend, monkeypatch):

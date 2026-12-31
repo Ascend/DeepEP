@@ -35,7 +35,7 @@ def test_flexbal_storage_spans():
 
 
 def test_flexbal_forward_addresses_are_invocation_local(monkeypatch):
-    from deep_ep_experimental.megamoe import _w8a8_api as w8a8_api, _w8a8_flexbal as op
+    from deep_ep_experimental.megamoe import _w8a8 as w8a8_api, _w8a8_autograd as op
 
     slab = torch.empty(512, dtype=torch.uint8)
     owner = w8a8_api.W8A8Buffer.__new__(w8a8_api.W8A8Buffer)

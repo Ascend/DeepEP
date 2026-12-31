@@ -909,9 +909,6 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
 #ifdef DEEPEP_MEGAMOE_UDMA
         const bool empty = wideUrmaPeers ? dirtyUrmaPeers.Empty<true>() : dirtyUrmaPeers.Empty<false>();
         if (empty && !noticeCount) return;
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        MegaMoeTrainTimerFlagScope quiet(trainingTimer_, false, 0x85, sent.expertIdx, blockIdx_, wave);
-#endif
         const uint32_t qp = ForwardUdmaQueueForOwner(params_, blockIdx_);
         if (!empty) {
             if (wideUrmaPeers) MegaMoeUrma::DrainForwardPeers<true>(dirtyUrmaPeers, qp);
@@ -1082,10 +1079,6 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                 // A nonblocking hit already saw every FIX for this logical
                 // group. The counter is monotonic even when the data slot is reused.
                 if (blocking) {
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-                    MegaMoeTrainTimerFlagScope ready(trainingTimer_, false, 0x84, e, blockIdx_,
-                                                       candidate.tokenIndexInExpert / L1_TILE_M_256);
-#endif
                     WaitUntilGmFlagAtLeast(flag, gmm2TilesPerMGroup_);
                 } else {
                     DataSyncBarrier<MemDsbT::ALL>();
@@ -1286,9 +1279,6 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         SetSharedFlag(SharedWaveFlag::RoutedTilePending, blockIdx_, 1);
     }
     if (parkSends) {
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-        MegaMoeTrainTimerFlagScope diag(trainingTimer_, false, 0x8d, 0, blockIdx_, 1);
-#endif
         WaitForAllCoreFlags(SharedFlag(SharedWaveFlag::RoutedTilePending), blockNum_);
     }
     while (sentWaves < producedWaves) send(true, false);
@@ -2022,9 +2012,6 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             // The fused direct row path can reuse this ticket for a guest
             // stripe. Retire it before a replica wait or FIX slot reuse.
             carry.allowGuest = params_.tilingData->multiPeerDirect;
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-            carry.timer = trainingTimer_ && trainingTimer_->Enabled() ? trainingTimer_ : nullptr;
-#endif
         }
     }
     uint32_t gmm2StartBlock = startBlockIdx_;
@@ -2058,9 +2045,6 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 
     if constexpr (g_coreType == AIC) {
         if (stageInputs) {
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-            MegaMoeTrainTimerFlagScope diag(trainingTimer_, false, 0x8b, 0, blockIdx_, 1);
-#endif
             WaitForAllCoreFlags(SharedFlag(SharedWaveFlag::RoutedTilePending), blockNum_);
         }
     }
@@ -2213,9 +2197,6 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             SetSharedFlag(SharedWaveFlag::RoutedTilePending, blockIdx_, 1);
         } else {
             {
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-                MegaMoeTrainTimerFlagScope diag(trainingTimer_, false, 0x8c, 0, blockIdx_, 1);
-#endif
                 WaitForAllCoreFlags(SharedFlag(SharedWaveFlag::RoutedTilePending), blockNum_);
             }
             // Dense diagnostic buffers retain the entire activation. Replay
@@ -2312,9 +2293,6 @@ DEEPEP_MEGAMOE_FLEX_STAGE
 __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::RunSharedMxDown(bool gap)
 {
     const auto& s = *shared_;
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-    MegaMoeTrainTimerFlagScope downTimer(trainingTimer_, true, 0x86, 0, GetBlockIdx(), gap ? 1U : 2U);
-#endif
     auto project = [&](auto layout) __aicore__ {
         using Layout = decltype(layout);
         MegaMoeTrainW8A8::KernelGemmFor<Layout> gemm(*sharedResource_);
@@ -2476,9 +2454,6 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::FoldRea
                 if (cutoff && ReadGmByPassDCache(sent) >= kFoldSenderDone) return;
                 DataSyncBarrier<MemDsbT::ALL>();
             }
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-            MegaMoeTrainTimerFlagScope reduce(trainingTimer_, true, 0x87, g, aivCoreIdx_, final ? 2U : 1U);
-#endif
             // The final sweep did not probe shared Down. Keep its first wait.
             UnpermuteW8A8Packed(tokenUnpermuteConfig_, commonConfig_, params_, begin, rows, true,
                                 final ? -1 : static_cast<int32_t>(g));

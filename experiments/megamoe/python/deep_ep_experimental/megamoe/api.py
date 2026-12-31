@@ -48,7 +48,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 17:
+    if getattr(extension, "api_protocol", None) != 18:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     if getattr(extension, "jit_enabled", False):
         from pathlib import Path
@@ -960,7 +960,7 @@ class SymmBuffer:
             if mma_type == "fp8xfp8":
                 if kwargs.get("need_grad", False) is False:
                     _check_build_mode(False, False)
-                from ._w8a8_api import W8A8Buffer
+                from ._w8a8 import W8A8Buffer
 
                 return object.__new__(W8A8Buffer)
             if mma_type == "bf16xbf16" and flexbal:
@@ -2334,25 +2334,28 @@ def mega_moe(
         if weight_grad_dtype not in (None, torch.float32, torch.bfloat16):
             raise ValueError("weight_grad_dtype must be torch.float32 or torch.bfloat16")
         if getattr(sym_buffer, "flexbal", False):
-            from .balancing import fast_bf16_mega_moe
+            from contextlib import nullcontext
+            from .balancing import balanced_bf16_mega_moe
 
-            y = fast_bf16_mega_moe(
-                x,
-                topk_idx,
-                topk_weights,
-                l1_weights,
-                l2_weights,
-                sym_buffer,
-                shared_l1_weights=shared_l1_weights,
-                shared_l2_weights=shared_l2_weights,
-                activation_clamp=activation_clamp,
-                out=out,
-                weight_grad_dtype=weight_grad_dtype,
-                weight_grad_out=weight_grad_out,
-                shared_x=shared_x,
-                shared_out=shared_out,
-            )
-            return y if shared_x is not None or shared_out is not None else (y, sym_buffer.last_counts)
+            y = torch.empty_like(x, requires_grad=False) if out is None else out
+            with getattr(sym_buffer, "_slot_lock", nullcontext()):
+                sym_buffer.x = x
+                sym_buffer.topk_idx = topk_idx
+                sym_buffer.topk_weights = topk_weights
+                result = balanced_bf16_mega_moe(
+                    y,
+                    l1_weights,
+                    l2_weights,
+                    sym_buffer,
+                    activation_clamp=activation_clamp,
+                    shared_l1_weights=shared_l1_weights,
+                    shared_l2_weights=shared_l2_weights,
+                    weight_grad_dtype=weight_grad_dtype,
+                    weight_grad_out=weight_grad_out,
+                    shared_x=shared_x,
+                    shared_out=shared_out,
+                )
+            return result if shared_x is not None or shared_out is not None else (y, sym_buffer.last_counts)
         from ._bf16 import run
 
         y = torch.empty_like(x) if out is None else out
@@ -2753,7 +2756,7 @@ def _run(
                 b._prepare(data.shape[0], capturing=capturing)
                 shared_mx = ()
                 if shared[0] is not None and b.shared_precision == "mxfp8":
-                    from ._w8a8 import _shared_operand
+                    from ._w8a8_autograd import _shared_operand
 
                     # Only a routed BF16 input is quantized by the inline dispatch stage.
                     if separate_io and not mx_input:
@@ -3016,26 +3019,26 @@ def fp4_fp4_mega_moe(
 
 def prepare_shared_w8a8_weights(*args, **kwargs):
     """Expose shared MXFP8 planes to W8A8 training without repacking W1 dgrad."""
-    from ._w8a8_api import prepare_shared_w8a8_weights as prepare
+    from ._w8a8 import prepare_shared_w8a8_weights as prepare
 
     return prepare(*args, **kwargs)
 
 
 def prepare_w8a8_weights(*args, **kwargs):
     """Prepare local weights or register them with the selected training buffer."""
-    from ._w8a8_api import prepare_w8a8_weights as prepare
+    from ._w8a8 import prepare_w8a8_weights as prepare
 
     return prepare(*args, **kwargs)
 
 
 def register_w8a8_weights(*args, **kwargs):
-    from ._w8a8_api import register_w8a8_weights as register
+    from ._w8a8 import register_w8a8_weights as register
 
     return register(*args, **kwargs)
 
 
 def prepare_quantized_w8a8_weights(*args, **kwargs):
-    from ._w8a8_api import prepare_quantized_w8a8_weights as prepare
+    from ._w8a8 import prepare_quantized_w8a8_weights as prepare
 
     return prepare(*args, **kwargs)
 
@@ -3166,7 +3169,6 @@ def bf16_mega_moe(
     weight_grad_out=None,
     shared_x=None,
     shared_out=None,
-    plan=None,
     peer_home_weights=None,
     backward_weights_provider=None,
     weight_version=None,
@@ -3183,7 +3185,6 @@ def bf16_mega_moe(
             l1_weights,
             l2_weights,
             sym_buffer,
-            plan=plan,
             activation_clamp=activation_clamp,
             shared_l1_weights=shared_l1_weights,
             shared_l2_weights=shared_l2_weights,

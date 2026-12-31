@@ -100,12 +100,6 @@ enum DynamicTimingType {
     AIC_BW_REPLICA_WAIT,
     AIC_BW_SHARED_MX_GRAD,
     AIV_BW_SHARED_TOKEN_QUANT,
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-    AIC_PIPELINE_WAIT,
-    AIV_PIPELINE_WAIT,
-    AIC_PIPELINE_PUBLISH,
-    AIV_PIPELINE_PUBLISH,
-#endif
     DYNAMIC_TYPE_COUNT
 };
 
@@ -119,11 +113,7 @@ constexpr int64_t kForwardWaveVersion = 2;
 constexpr int64_t kBackwardWaveVersion = 3;
 // Header[15]: low 8 bits retain path flags. Bit 8 is an explicit
 // detail indicator. High byte identifies the issue-time capture schema.
-#ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
-constexpr int64_t kProtocolFlags = (1LL << 16) | (1LL << 8);
-#else
 constexpr int64_t kProtocolFlags = 1LL << 16;
-#endif
 constexpr int kHeaderWords = 16;
 constexpr int kMetadataWords = 7;
 constexpr int kMaxCoreGroups = 64;

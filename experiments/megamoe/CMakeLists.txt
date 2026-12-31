@@ -22,13 +22,6 @@ endif()
 if(DEEPEP_MEGAMOE_TIMER)
     list(APPEND megamoe_definitions DEEPEP_MEGAMOE_TIMER=1)
 endif()
-option(DEEPEP_MEGAMOE_TIMER_DETAIL "Record every training wait and pipeline flag identity" OFF)
-if(DEEPEP_MEGAMOE_TIMER_DETAIL)
-    if(NOT DEEPEP_MEGAMOE_TIMER)
-        message(FATAL_ERROR "TIMER_DETAIL requires TIMER=ON")
-    endif()
-    list(APPEND megamoe_definitions DEEPEP_MEGAMOE_TIMER_DETAIL=1)
-endif()
 
 set(quantized_include_dirs
     "${PROJECT_SOURCE_DIR}"

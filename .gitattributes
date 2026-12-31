@@ -10,4 +10,3 @@
 *.whl binary
 # Preserve upstream whitespace in the hashed CATLASS/TLA header snapshot.
 csrc/direct/vendor/** whitespace=-blank-at-eol
-third-party/patches/*.patch whitespace=-blank-at-eol
