@@ -73,7 +73,7 @@ def run_mixed(group, args, config, path):
         view.destroy()
         group.barrier(f"single-mode {mode} released")
     (path / "standalone.json").write_text(json.dumps(cases, indent=2), encoding="utf-8")
-    owner = SymmBuffer.mixed_ll(
+    owner = SymmBuffer.mixed_model(
         group,
         **config["model"],
         num_max_tokens_per_rank=max(BATCHES),

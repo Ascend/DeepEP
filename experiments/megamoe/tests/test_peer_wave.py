@@ -471,7 +471,7 @@ def test_mte_keeps_legacy_hidden_alignment_for_post_weighting(backend):
 def test_mixed_views_share_main_mte_runtime_without_ll(backend):
     backend.ext.ll_device_supported = lambda: False
     backend.ext.buffer_size = lambda *args, **kwargs: 2 << 20
-    owner = api.SymmBuffer.mixed_ll(backend.buffer.group, 4, 32, 2, 1024, 384)
+    owner = api.SymmBuffer.mixed_model(backend.buffer.group, 4, 32, 2, 1024, 384)
     try:
         assert owner.draft is None
         for i, view in enumerate((owner.a8w4, owner.a4w4, owner.a8w8)):
@@ -488,7 +488,7 @@ def mixed(backend):
     backend.ext.buffer_size = lambda *args, **kwargs: 2 << 20
 
     def create(capacity=1024, **kwargs):
-        return api.SymmBuffer.mixed_ll(backend.buffer.group, 4, capacity, 2, 1024, 384, **kwargs)
+        return api.SymmBuffer.mixed_model(backend.buffer.group, 4, capacity, 2, 1024, 384, **kwargs)
 
     return create
 
@@ -825,7 +825,7 @@ def test_mixed_draft_rejects_cross_rank_prepare_order(backend, mixed, view_only)
 
 
 @pytest.mark.parametrize("prepacked", [False, True])
-def test_mixed_ll_warmup_distinguishes_weight_layout_from_view(backend, mixed, monkeypatch, prepacked):
+def test_mixed_model_warmup_distinguishes_weight_layout_from_view(backend, mixed, monkeypatch, prepacked):
     owner = mixed(33, modes=("a8w4",), draft={})
     monkeypatch.setattr(ll_weights, "streams", lambda *args: object())
     try:
@@ -924,7 +924,7 @@ def test_mixed_draft_fixed_legacy_width_requires_equal_prepare(backend, mixed):
     ],
 )
 def test_shared_ll_heap_geometry(monkeypatch, bank_mib, ordinary, expected):
-    from deep_ep_experimental.megamoe.mixed_ll import _layout_views
+    from deep_ep_experimental.megamoe.mixed_model import _layout_views
 
     monkeypatch.setattr(api, "_extension", lambda: SimpleNamespace(_ll_control_bytes=38 << 20))
     views = [SimpleNamespace(uses_ll=True, _mte_symm_bytes=(38 + 2 * size) << 20, _wave_rows=0) for size in bank_mib]
@@ -1356,7 +1356,7 @@ def test_flash_prefill_backend(backend, monkeypatch, ep, cores, capacity, overri
         (16384, 4096, 2048),
     ],
 )
-def test_single_model_compact_prefill(backend, monkeypatch, cores, mma, capacity, a8_rows, a4_rows):
+def test_single_model_prefill_layout(backend, monkeypatch, cores, mma, capacity, a8_rows, a4_rows):
     physical = a4_rows if mma == "fp4xfp4" else a8_rows
     if cores == 28:
         physical = 8192 if capacity == 16384 else 0
@@ -1394,28 +1394,6 @@ def test_single_model_compact_prefill(backend, monkeypatch, cores, mma, capacity
         buf.destroy()
 
 
-@pytest.mark.parametrize("mma,rows", [("fp8xfp4", 4096), ("fp4xfp4", 2048)])
-def test_28_core_single_prefill_explicit_compact(backend, monkeypatch, mma, rows):
-    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
-    backend.ext._is_28_core = lambda: True
-    backend.ext._prefix_capacity = lambda *args: pytest.fail("explicit compact prefill must keep two banks")
-
-    def size(world, experts, n, *args, **kwargs):
-        assert n == rows and kwargs["double_combine"]
-        return 100 << 20
-
-    backend.ext.buffer_size = size
-    buf = api.SymmBuffer(
-        backend.buffer.group, 16, 16384, 6, 5120, 2304, 1, mma, route_weight_before_quant=True, compact_prefill=True
-    )
-    try:
-        buf.prepare(16384)
-        assert buf._plan.plan_kwargs["wave_rows"] == rows
-        assert not buf._prefix_capable
-    finally:
-        buf.destroy()
-
-
 @pytest.mark.parametrize("mma", ["fp4xfp4", "fp8xfp4"])
 @pytest.mark.parametrize("capacity, expected", [(1025, [1025]), (2051, [2051, 1026]), (4097, [4097, 2049, 1025])])
 def test_wave_reuses_physical_window(backend, monkeypatch, mma, capacity, expected):
@@ -1443,7 +1421,6 @@ def test_wave_reuses_physical_window(backend, monkeypatch, mma, capacity, expect
         mma,
         ranks_per_node=2,
         route_weight_before_quant=False,
-        compact_prefill=False,
     )
     try:
         assert sizes == expected
@@ -1466,24 +1443,28 @@ def test_single_prefill_caps_return_banks_and_retries_only_capacity(backend, mon
     seen = []
 
     def size(world, experts, rows, topk, hidden, *args, **kwargs):
-        assert kwargs["double_combine"] and rows * hidden * topk * 4 <= 1 << 30
         seen.append(rows)
-        if len(seen) == 1:
+        if not kwargs.get("double_combine"):
+            assert cores == 28 and rows == 4097
+            raise RuntimeError("Wave window exceeds symmetric heap capacity")
+        assert rows * hidden * topk * 4 <= 1 << 30
+        if cores == 32 and rows == 1024:
             raise RuntimeError("Wave window exceeds symmetric heap capacity")
         return 100 << 20
 
     backend.ext.buffer_size = size
-    b = api.SymmBuffer(backend.buffer.group, 64, 4097, 32, 8192, 512, 1, "fp4xfp4", compact_prefill=True)
+    b = api.SymmBuffer(backend.buffer.group, 64, 4097, 32, 8192, 512, 1, "fp4xfp4")
     try:
-        assert seen == [1024, 512] and b._wave_rows == 512
+        expected = [4097, 820] if cores == 28 else [1024, 512]
+        assert seen == expected and b._wave_rows == expected[-1]
         b.prepare(4097)
-        assert b._plan.plan_kwargs["wave_rows"] == 512
+        assert b._plan.plan_kwargs["wave_rows"] == expected[-1]
     finally:
         b.destroy()
 
 
 @pytest.mark.parametrize("cores", [28, 32])
-def test_single_prefill_explicit_mte_and_opt_out(backend, monkeypatch, cores):
+def test_single_prefill_respects_backend(backend, monkeypatch, cores):
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "auto")
     monkeypatch.setattr("deep_ep_experimental.megamoe.backend._board_supports_udma", lambda: True)
     backend.ext._is_28_core = lambda: cores == 28
@@ -1491,25 +1472,23 @@ def test_single_prefill_explicit_mte_and_opt_out(backend, monkeypatch, cores):
     backend.ext.buffer_size = lambda *a, **kw: 20 << 20
     group = api.StoreGroup(None, 0, 8, prefix="compact-prefill")
     group.all_gather = lambda value, label: [value] * 8
-    for explicit, path, rows in [(None, "urma", 0), (True, "mte", 4096), (False, "urma", 0)]:
-        b = api.SymmBuffer(group, 384, 8192, 6, 5120, 2304, 1, route_weight_before_quant=True, compact_prefill=explicit)
+    for override, path, rows in (("auto", "urma", 0), ("urma", "urma", 0), ("mte", "mte", 0 if cores == 28 else 4096)):
+        monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", override)
+        b = api.SymmBuffer(group, 384, 8192, 6, 5120, 2304, 1, route_weight_before_quant=True)
         try:
             assert b._session_backend == path and b._wave_rows == rows
             b.prepare(8192)
             assert b._plan_key[1] == path
         finally:
             b.destroy()
-    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "urma")
-    with pytest.raises(ValueError, match="compact_prefill"):
-        api.SymmBuffer(group, 384, 8192, 6, 5120, 2304, 1, compact_prefill=True)
 
 
 @pytest.mark.parametrize("cores", [28, 32])
-def test_single_prefill_preserves_legacy_replay_and_explicit_policy(backend, monkeypatch, cores):
+def test_single_prefill_preserves_legacy_and_replay(backend, monkeypatch, cores):
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
     backend.ext._is_28_core = lambda: cores == 28
     backend.ext.buffer_size = lambda *a, **kw: 60 << 20
-    for shared, pre, compact in [(0, True, None), (1, False, None), (1, True, False)]:
+    for shared, pre in [(0, True), (1, False)]:
         b = api.SymmBuffer(
             backend.buffer.group,
             16,
@@ -1520,7 +1499,6 @@ def test_single_prefill_preserves_legacy_replay_and_explicit_policy(backend, mon
             shared,
             variable_token_counts=False,
             route_weight_before_quant=pre,
-            compact_prefill=compact,
         )
         try:
             assert not b._wave_rows
@@ -1609,7 +1587,6 @@ def test_wave_combine_budget(backend, monkeypatch, capacity, rows, mma):
         mma,
         ranks_per_node=2,
         route_weight_before_quant=False,
-        compact_prefill=False,
     )
     try:
         assert requests == ([(capacity, 1), (rows, 2)] if rows < capacity else [(capacity, 1)])
@@ -1795,5 +1772,20 @@ def test_dual_can_segment_an_oversized_view(backend, mixed, cores):
             for view in views:
                 assert view._plan.plan_kwargs["wave_rows"] == 256
                 assert view._plan.workspace_tensor is workspace
+    finally:
+        owner.destroy()
+
+
+def test_mixed_different_capacity_protocol_bound(backend, mixed):
+    owner = mixed(1024, modes=("a8w4",), draft={"num_max_tokens_per_rank": 80})
+    try:
+
+        def gather(out, value, **kwargs):
+            out[:] = [value, (None, 65, False, "both") if len(value) == 4 else value]
+
+        backend.dist.all_gather_object = gather
+        owner.prepare(40)
+        assert owner.main.a8w4._prepared_protocol.bound == 128
+        assert owner.draft.a8w4._prepared_protocol.bound == 80
     finally:
         owner.destroy()

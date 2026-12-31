@@ -12,7 +12,7 @@ URMA_MAX_BS: int = 16384
 
 
 def default_preweight(mma_type: str, capacity: int) -> bool:
-    """Ordinary W4 placement. MixedLL and model presets specify their own defaults."""
+    """Ordinary W4 placement. Mixed_model and model presets specify their own defaults."""
     return mma_type in ("fp8xfp4", "fp4xfp4") and capacity <= 1024
 
 

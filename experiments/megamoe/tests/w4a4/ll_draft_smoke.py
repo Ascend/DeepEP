@@ -97,7 +97,7 @@ def check(group, case, main, draft, main_refs):
     draft_refs = {mode: reference(group, draft_model, mode, 177, masked=True) for mode in draft_modes}
     if draft_modes != main_modes:
         overrides = dict(overrides, modes=draft_modes)
-    owner = SymmBuffer.mixed_ll(
+    owner = SymmBuffer.mixed_model(
         group,
         **main,
         num_max_tokens_per_rank=CAPACITY,
