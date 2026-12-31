@@ -48,7 +48,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("timer"), py::arg("shared_weight1"), py::arg("shared_weight2"), py::arg("shared_weight_scales1"),
              py::arg("shared_weight_scales2"), py::arg("out"), py::arg("generation") = 0,
              py::arg("activation_clamp") = std::numeric_limits<float>::max(), py::arg("routed_table") = py::none(),
-             py::arg("shared_table") = py::none(), py::arg("shared_is_nz") = false, py::arg("cumulative") = py::none())
+             py::arg("shared_table") = py::none(), py::arg("shared_is_nz") = false, py::arg("cumulative") = py::none(),
+             py::arg("int4_weights") = py::none())
         .def_property_readonly("native_enabled", &Plan::native_enabled)
         .def_property_readonly("ep32_variant", &Plan::ep32_variant)
         .def("ep32_drain", &Plan::ep32_drain)

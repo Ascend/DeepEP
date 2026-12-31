@@ -1,11 +1,19 @@
 """Prepared expert weights. Updates run outside capture under caller-owned stream ordering."""
 
-from functools import wraps
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import cached_property, wraps
+import hashlib
+from typing import TYPE_CHECKING
 from threading import RLock
 
 from . import api
 from .api import _SharedFp8Pair, _check_fp4_weight_format, _interleave_gate_up_128, _transform_nd_pairs
 
+
+if TYPE_CHECKING:
+    from torch import Tensor
 
 _MISSING = object()
 
@@ -878,6 +886,152 @@ class PreparedWeights:
             for d, value in zip(dst, updated):
                 _copy_prepared(d, value)
         self.commit_prepared_update()
+
+
+@dataclass(frozen=True)
+class Int4Projection:
+    """一层 G64 设备权重。分组步长和偏移按通道成对保存。"""
+
+    tiles: Tensor
+    scales: Tensor
+    gate_up: bool
+    params: Tensor
+    smooth: Tensor
+    smooth_hash: str
+
+    @cached_property
+    def fixpipe_scales(self):
+        # 在预热阶段按 Fixpipe 的每列 64 位格式打包一次，图回放时直接使用。
+        import torch_npu
+
+        return torch_npu.npu_trans_quant_param(self.scales.flatten()).contiguous()
+
+    def __getstate__(self):
+        # 只保存模型权重。与设备相关的列系数在加载后的首次预热时生成。
+        return {key: value for key, value in vars(self).items() if key != "fixpipe_scales"}
+
+    # 返回本层投影持有的设备张量，便于统一管理存储和生命周期。
+    def tensors(self):
+        return self.tiles, self.scales, self.params, self.smooth
+
+    # 恢复模型原始的低位优先编码，便于逐元素核对设备布局。
+    def unpack(self):
+        experts, nb, groups = self.tiles.shape[:3]
+        pairs = self.tiles.permute(0, 1, 4, 2, 3, 5)
+        even, odd = pairs[..., ::2], pairs[..., 1::2]
+        packed = pairs.new_empty((*pairs.shape[:-1], 2, 16))
+        packed[..., 0, :] = (even & 15) | (odd << 4)
+        packed[..., 1, :] = (even >> 4) | (odd & 240)
+        values = [packed.view(experts, nb * 256, groups * 128), self.scales.reshape(experts, nb * 256)]
+        for tensor in self.params.unbind(-1):
+            values.append(tensor.transpose(2, 3).reshape(experts, nb * 256, -1))
+        if self.gate_up:
+            values = [_deinterleave_gate_up_128(value) for value in values]
+        return tuple(value.contiguous() for value in values)
+
+
+def _pack_g64(packed):
+    """Pair q[k] and q[k+32] within a channel before uploading each K256 tile."""
+    experts, n, half_k = packed.shape
+    tiles = packed.new_empty((experts, n // 256, half_k // 128, 4, 256, 32))
+    # Bound scratch space to one expert, even for large local expert counts.
+    for src, dst in zip(packed, tiles):
+        planes = src.view(n // 256, 256, half_k // 128, 4, 2, 16).permute(0, 2, 3, 1, 4, 5)
+        first, second = planes.unbind(-2)
+        dst[..., ::2] = (first & 15) | (second << 4)
+        dst[..., 1::2] = (first >> 4) | (second & 240)
+    return tiles
+
+
+def _transform_g64(raw, smooth, *, gate_up):
+    """将原始 G64 或 Golden 已交错的权重转换成统一的 256×256 设备块。"""
+    import torch
+
+    name = "W1" if gate_up else "W2"
+    fused = hasattr(raw, "fused_weight")
+    if fused:
+        packed, scales = raw.fused_weight, raw.channel_scale
+        step, offset = raw.group_scale, raw.group_bias
+        if smooth is None:
+            smooth = raw.input_smooth_scale
+    else:
+        packed, scales, step, offset = raw
+    tensors = packed, scales, step, offset
+    if not all(isinstance(t, torch.Tensor) for t in tensors):
+        raise TypeError(f"{name} requires four G64 weight tensors")
+    dtype = torch.int8 if fused else torch.uint8
+    if packed.ndim != 3 or packed.dtype != dtype:
+        raise ValueError(f"{name} requires {dtype} [E,N,K/2]")
+    experts, n, half_k = packed.shape
+    if min(packed.shape) <= 0 or n % 256 or half_k % 128:
+        raise ValueError(f"{name} requires positive dimensions and N,K divisible by 256, got {packed.shape}")
+    if any(t.device != packed.device or not t.is_contiguous() for t in tensors):
+        raise ValueError(f"{name} tensors must be contiguous and on one device")
+    if scales.shape != (experts, n) or scales.dtype != torch.float32:
+        raise ValueError(f"{name} expected FP32 channel scales [E,N]")
+    if not (torch.isfinite(scales) & (scales > 0)).all().item():
+        raise ValueError(f"{name} scales must be finite and positive")
+    k = 2 * half_k
+    groups = k // 64
+    meta_shape = (experts, groups, n) if fused else (experts, n, groups)
+    if any(t.dtype != torch.uint8 or t.shape != meta_shape for t in (step, offset)):
+        raise ValueError(f"{name} requires G64 UINT8 step and offset {meta_shape}")
+
+    # 每次乘加同时处理两个相邻字节。低字节越界会向高字节进位，必须在打包时拦截。
+    if (step > 17).any().item():
+        raise ValueError(f"{name} requires G64 group_scale in [0,17]")
+    pairs = packed.view(torch.uint8).view(-1, 32)
+    checks = []
+    for start in range(0, pairs.size(0), 65536):
+        block = pairs[start : start + 65536]
+        maximum = torch.maximum(block & 15, block >> 4).amax(1).int()
+        span = slice(start, start + block.size(0))
+        value = maximum * step.view(-1)[span].int() + offset.view(-1)[span].int()
+        checks.append((value <= 255).all())
+    if not torch.stack(checks).all().item():
+        raise ValueError(f"{name} G64 code would overflow a byte")
+
+    if smooth is None:
+        smooth = torch.ones(k, dtype=torch.float32, device=packed.device)
+    if not isinstance(smooth, torch.Tensor) or smooth.shape != (k,) or smooth.dtype != torch.float32:
+        raise ValueError(f"{name} requires a shared FP32 Smooth multiplier [{k}]")
+    if smooth.device != packed.device or not smooth.is_contiguous():
+        raise ValueError(f"{name} Smooth must be contiguous on the weight device")
+    smooth = smooth.detach().clone()
+    host = smooth.cpu()
+    if not (torch.isfinite(host) & (host > 0)).all().item():
+        raise ValueError(f"{name} Smooth must be finite and positive")
+    digest = hashlib.sha256(host.numpy().tobytes()).hexdigest()
+
+    def physical(tensor):
+        return _interleave_gate_up_128(tensor) if gate_up else tensor
+
+    def metadata(tensor):
+        if fused:
+            tensor = tensor.transpose(1, 2)
+        return physical(tensor).reshape(experts, n // 256, 256, groups).transpose(2, 3)
+
+    if fused:
+        # Golden 的数据按 [E,K/64,N,32] 存放，组内 q[k] 与 q[k+32] 已在同一字节中。
+        planes = packed.view(torch.uint8).view(experts, groups, n, 32).transpose(1, 2)
+        tiles = physical(planes).reshape(experts, n // 256, 256, k // 256, 4, 32)
+        tiles = tiles.permute(0, 1, 3, 4, 2, 5).contiguous()
+    else:
+        tiles = _pack_g64(physical(packed))
+    params = torch.stack((metadata(step), metadata(offset)), dim=-1)
+    channel = physical(scales).reshape(experts, n // 256, 256).contiguous()
+    return Int4Projection(tiles, channel, gate_up, params, smooth, digest)
+
+
+def _deinterleave_gate_up_128(tensor):
+    """Restore the planar [gate | up] column order."""
+    experts, columns, *tail = tensor.shape
+    return (
+        tensor.reshape((experts, columns // 256, 2, 128, *tail))
+        .transpose(1, 2)
+        .contiguous()
+        .reshape((experts, columns, *tail))
+    )
 
 
 def prepare_weights_for_mega_moe(l1_weights, l2_weights, *, shared=False, input_layout="nd", planar_l1=None,

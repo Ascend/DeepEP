@@ -238,9 +238,9 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         }
         if (megamoe_roce_) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, options.roce_qps), "MegaMoE RoCE QPs");
         if (options.dedicated_peer_qp) {
-            // MegaMoE owns one UDMA QP per peer and does not use shared Clos
-            // SQs.  This branch is selected only by the MegaMoE factory.
-            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, 1U), "aclshmemx_set_qp_num(MegaMoE)");
+            // Each dedicated MegaMoE backend selects its own queue count per peer.
+            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, options.dedicated_udma_qps),
+                  "aclshmemx_set_qp_num(MegaMoE)");
             attr.runtime_config.udma_shared_jetty = ACLSHMEM_CONFIG_DISABLED;
             if (set_masks) check(set_masks(nullptr, 0U), "aclshmemx_set_udma_peer_qp_masks(clear, MegaMoE)");
         } else if (udma) {

@@ -21,6 +21,7 @@
 #include "kernels/mega_moe_common/common/mega_moe_constants.hpp"
 #include "kernels/mega_moe_common/mega_moe_tiling.hpp"
 #include "kernels/mega_moe_urma/mega_moe_urma_tiling.hpp"
+#include "kernels/mega_moe_urma/mega_moe_int4_tiling.hpp"
 
 #ifndef DEEPEP_MEGAMOE_PI_ON_CHIP
 #error "DEEPEP_MEGAMOE_PI_ON_CHIP must be forwarded from the SHMEM SDK identity"
@@ -279,6 +280,25 @@ std::string UrmaSource(bool shared, const std::string& spec)
     return source;
 }
 
+// 和原生 URMA 一样，每份设备源码只导出一个入口。阶段类型和分组参数在编译期展开。
+std::string Int4Source(const Int4Stage& stage, int fixpipe, int trace_stages)
+{
+    std::string source = "#define DEEPEP_EP16_FIXPIPE_MODE " + std::to_string(fixpipe) + "\n";
+    if (trace_stages) source += "#define DEEPEP_LIQUID_TRACE 1\n";
+    if (trace_stages == 24) source += "#define DEEPEP_LIQUID_TRACE_DETAIL 1\n";
+    source += "#define DEEPEP_INT4_" + std::string(stage.name) + " 1\n";
+    source += "#include <kernels/mega_moe_urma/mega_moe_int4_entry.hpp>\n"
+              "extern \"C\" ";
+    if (stage.ordered) source += "__schedmode__(1) ";
+    source += stage.blocks == MegaMoeUrma::kAic ? "__global__ __mix__(1, 2) void " : "__global__ __vector__ void ";
+    source += std::string(stage.name) + "(MegaMoeUrma::Int4Arguments args)\n{\n"
+              "    MegaMoeUrma::Int4Arguments local = args;\n"
+              "    util_set_ffts_config(local.ffts);\n"
+              "    MegaMoeInt4Entry::Run<" +
+              std::to_string(stage.variant) + ">(local);\n}\n";
+    return source;
+}
+
 }  // namespace
 
 void init_mega_moe_jit(const std::string& package_root, const std::string& ascend_home)
@@ -431,6 +451,31 @@ void launch_mega_moe_urma_jit(uint32_t block_dim, uint32_t ub_bytes, void* strea
     const std::string variant = shared ? "mega_moe_urma_shared" : "mega_moe_urma_routed";
     auto kernel = CompiledKernel(variant, UrmaSource(shared, UrmaSpec(args->config)), true);
     urma_jit->launch(kernel, MegaLaunchOptions(block_dim, ub_bytes, stream), *args);
+}
+
+// 先备齐本次前向的所有设备核，再依次提交，避免在通信已经开始后编译下一阶段。
+void launch_mega_moe_int4_jit(void* stream, const MegaMoeUrma::Int4Arguments& args,
+                             const std::vector<Int4Stage>& stages, int fixpipe, int trace_stages)
+{
+    EnsureMegaJit();
+    deep_jit::ascend::CompilerOptions options;
+    // 保留整数内核的浮点舍入和流水同步方式，编译、加载、缓存与启动均走原生 URMA。
+    options.bisheng_flags = std::vector<std::string>{
+        "--cce-aicore-only", "--cce-auto-infer-kernel-type=false", "-std=c++17", "-ffp-contract=off",
+        "-DDEEPEP_MEGAMOE_URMA=1", "-DACLSHMEMI_HNS_1825_PI_ON_CHIP=" + std::to_string(DEEPEP_MEGAMOE_PI_ON_CHIP)};
+    std::vector<std::shared_ptr<Kernel>> kernels;
+    kernels.reserve(stages.size());
+    for (const auto& stage : stages) {
+        kernels.push_back(urma_jit->compile(stage.name, Int4Source(stage, fixpipe, trace_stages), options));
+    }
+    // 整数内核编译时已分配片上缓冲区。再次申请动态 UB 会使两者之和超过单核上限。
+    LaunchOptions launch;
+    launch.stream = static_cast<aclrtStream>(stream);
+    launch.num_ubuf_bytes = 0;
+    for (size_t i = 0; i < stages.size(); ++i) {
+        launch.num_blocks = stages[i].blocks;
+        urma_jit->launch(kernels[i], launch, args);
+    }
 }
 
 }  // namespace deepep::megamoe

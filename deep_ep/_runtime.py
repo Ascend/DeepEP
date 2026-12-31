@@ -33,6 +33,8 @@ _MEGAMOE_PROFILES = {
     "ep32": _MegaMoEProfile(1 << 30, False, False, (32,)),
     "mte": _MegaMoEProfile(1 << 30, False, False, None),
     "urma": _MegaMoEProfile(32 << 30, True, True, (4, 8, 16)),
+    # The integer backend is opt-in and intentionally restricted to EP16.
+    "urma_int4": _MegaMoEProfile(32 << 30, True, True, (16,)),
 }
 
 

@@ -986,3 +986,42 @@ def test_urma_clos_env_validation_and_consensus(backend, monkeypatch):
             urma_buffer(backend, monkeypatch)
     finally:
         backend.dist.all_gather_object = orig_gather
+
+
+@pytest.mark.parametrize("mma_type", ["fp8xfp4", "int8xint4"])
+def test_w4_timer_and_entry_contracts(backend, monkeypatch, mma_type):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "urma")
+    monkeypatch.setattr(backend.dist, "get_backend", lambda group: "hccl", raising=False)
+    monkeypatch.setattr(backend.ext.Plan, "native_enabled", False, raising=False)
+    b = api.SymmBuffer(backend.group_type(16), 384, 17, 8, 3840, 1280, mma_type=mma_type)
+    try:
+        for bs in (0, 18):
+            with pytest.raises(ValueError, match="BS"):
+                b.allocate_timer(bs=bs)
+        if mma_type == "int8xint4":
+            with pytest.raises(TypeError, match="Use mega_moe"):
+                api.fp8_fp4_mega_moe(None, None, None, b)
+            for detail, stages in (("1", 24), ("0", 12)):
+                monkeypatch.setenv("DEEPEP_LIQUID_TRACE_DETAIL", detail)
+                assert b.allocate_timer(bs=17).shape == (stages, 84, 192)
+        backend.ext.timer_enabled = False
+        assert not b.timer_enabled
+        with pytest.raises(RuntimeError, match="DEEPEP_MEGAMOE_TIMER"):
+            b.allocate_timer(bs=1)
+    finally:
+        b.destroy()
+
+
+@pytest.mark.parametrize("product,clos,resource,reason", [
+    ("mte", "0", "dedicated", "URMA backend"),
+    ("urma", "invalid", "dedicated", "CLOS"),
+    ("urma", "1", "dedicated", "CLOS"),
+    ("urma", "0", "elastic", "dedicated"),
+])
+def test_int4_rejects_incompatible_transport(backend, monkeypatch, product, clos, resource, reason):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", product)
+    monkeypatch.setenv("DEEPEP_MEGAMOE_URMA_CLOS", clos)
+    monkeypatch.setenv("DEEPEP_MEGAMOE_RESOURCE_MODE", resource)
+    monkeypatch.setattr(backend.dist, "get_backend", lambda group: "hccl", raising=False)
+    with pytest.raises(ValueError, match=reason):
+        api.SymmBuffer(backend.group_type(16), 384, 512, 8, 3840, 1280, mma_type="int8xint4")

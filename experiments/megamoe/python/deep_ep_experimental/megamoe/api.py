@@ -5,9 +5,10 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 import importlib
+import logging
 import os
 import threading
 from typing import TYPE_CHECKING
@@ -16,12 +17,13 @@ from deep_ep._runtime import integer, warn_unclosed
 from ._runtime import _MegaRuntime
 from deep_ep._native import npu_api, require_native
 from deep_ep._store import StoreGroup
-from .validation import collective_check
+from .validation import INT4_SHAPES, check_int4_config, check_int4_forward, collective_check, int4_trace_shape
 from .numerics import normalize_clamp
 
 if TYPE_CHECKING:
     from torch import Tensor
     from torch.distributed import ProcessGroup
+    from .weights import Int4Projection
 
     WeightPair = tuple[Tensor, Tensor]
 
@@ -82,7 +84,16 @@ class SymmBuffer:
 
     num_experts is global; intermediate_hidden is the post-SwiGLU width.
     This Beta supports nonempty calls (with per-rank variable BS on URMA) and one in-flight operation per buffer.
-    Use base to share one symmetric allocation and local Plan workspace across sequential configs.
+    FP8 buffers support base for sequential configurations. Their x, x_sf and topk_idx
+    hold FP8 [B,H], packed INT16 [B,H/64] and INT64 [B,K], respectively.
+
+    INT8xINT4 requires an EP16 HCCL ProcessGroup and a dedicated URMA session
+    (no StoreGroup, base, elastic allocation or CLOS). Its x, x_sf and topk_idx hold
+    INT8 [B,H], FP32 [B] and INT32 [B,8]. B is the allocated row capacity.
+    Both layouts store topk_weights as FP32 [B,K]. All ranks must agree on each
+    active INT4 batch, input type, Smooth coefficients and trace format.
+    Set DEEPEP_MEGAMOE_VALIDATE_INPUTS=1 before construction for collective
+    eager preflight, including value checks that synchronize the host.
     """
 
     def __init__(
@@ -109,18 +120,22 @@ class SymmBuffer:
         size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
         from .backend import select_backend
 
-        self._backend_name = select_backend(group, num_max_tokens_per_rank, ranks_per_node)
+        selected = select_backend(group, num_max_tokens_per_rank, ranks_per_node)
+        int4 = mma_type == "int8xint4"
+        self._backend_name = "urma_int4" if int4 and selected == "urma" else selected
         urma = self._backend_name == "urma"
         self._urma_clos = False
         error = None
         try:
-            if urma:
-                import os
-
+            if int4 and selected != "urma":
+                raise ValueError("INT8xINT4 requires the URMA backend")
+            if urma or int4:
                 urma_clos = os.environ.get("DEEPEP_MEGAMOE_URMA_CLOS", "").strip()
                 if urma_clos not in ("", "0", "1"):
                     raise ValueError("DEEPEP_MEGAMOE_URMA_CLOS must be 0 or 1")
                 self._urma_clos = urma_clos == "1"
+                if int4 and self._urma_clos:
+                    raise ValueError("INT8xINT4 does not support URMA CLOS")
             integer("num_experts", num_experts, 1, 16384)
             integer("num_max_tokens_per_rank", num_max_tokens_per_rank, 1, 16384 if urma else 65536)
             integer("num_topk", num_topk, 1, min(8 if urma else 32, num_experts))
@@ -131,14 +146,22 @@ class SymmBuffer:
             integer("ranks_per_node", ranks_per_node, 0, size)
             integer("topk_weights_type", topk_weights_type, 0, 1)
             h_align, i_align = (256, 256) if urma else (64, 128)
+            if int4:
+                # 当前整数路径独立建链，分组读取会使用额外的队列，暂不复用其他会话。
+                if base is not None or topk_weights_type != 0 or ranks_per_node not in (0, 16):
+                    raise ValueError("INT8xINT4 requires a standalone EP16 buffer and post-GMM2 weights")
+                check_int4_config(group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden)
+                if os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "") not in ("", "dedicated"):
+                    raise ValueError("INT8xINT4 requires dedicated UDMA queues")
+                self._validate_inputs = os.getenv("DEEPEP_MEGAMOE_VALIDATE_INPUTS") == "1"
             if hidden % h_align or intermediate_hidden % i_align:
                 raise ValueError(f"hidden must be divisible by {h_align}; intermediate_hidden by {i_align}")
             if self._backend_name == "ep32" and (mma_type != "fp8xfp4" or topk_weights_type != 0):
                 raise ValueError("EP32 hierarchical decode requires FP8xFP4 with post-GMM2 routing weights")
             if urma and (size not in (4, 8, 16) or mma_type != "fp8xfp4"):
                 raise ValueError("URMA supports EP4/EP8/EP16 and routed FP8xFP4")
-            if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8"}:
-                raise ValueError("Only SwiGLU with FP8xFP4/FP8xFP8 is implemented; no BF16xBF16")
+            if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "int8xint4"}:
+                raise ValueError("Only SwiGLU with FP8xFP4/FP8xFP8 or INT8xINT4 is implemented; no BF16xBF16")
             if mma_type != "fp8xfp4" and num_shared_experts:
                 raise ValueError("Shared experts currently require FP8xFP4 weights")
             if num_experts % size or num_experts // size > 128:
@@ -174,11 +197,14 @@ class SymmBuffer:
             base is not None,
             self._urma_clos,
         )
+        if int4 and error is None:
+            config += (self._validate_inputs,)
         collective_check(group, "configuration", error, config)
         ext = _extension()
         capacity = int(
             ext.buffer_size(
-                size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden, backend=self._backend_name, topk_weights_type=topk_weights_type
+                size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden,
+                backend=self._backend_name, topk_weights_type=topk_weights_type,
             )
         )
         if base is not None and self._backend_name != "ep32" and capacity > base.num_bytes:
@@ -241,6 +267,12 @@ class SymmBuffer:
                 if base is not None:
                     base._sync_ep32()
             self._allocate_inputs()
+            if int4:
+                # 不同批量可以分开预热、再统一捕获。图引用随缓冲区一起释放。
+                self._captured = {}
+                self._warmed = set()
+                log_rank = os.getenv("DEEPEP_MEGAMOE_LOG_RANK")
+                self._log_int4 = os.getenv("DEEPEP_MEGAMOE_RUN_LOG") == "1" and log_rank in (None, str(group.rank()))
         except Exception as failure:
             error = str(failure)
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
@@ -252,36 +284,37 @@ class SymmBuffer:
             self._runtime = _MegaRuntime(group, capacity, _DEFAULT_TIMEOUT, backend=self._backend_name)
         else:
             self._runtime = base._runtime
-        if self._backend_name == "ep32":
-            # Register every view's scratch requirement before its first eager or captured launch.
+        if int4 or self._backend_name == "ep32":
+            # 在首次调用和捕获前建立原生 Plan。任一卡失败时所有卡一起释放通信资源。
             try:
                 with npu_api().stream(self._runtime.stream):
                     self._prepare(num_max_tokens_per_rank)
             except Exception as failure:
                 error = str(failure)
             try:
-                collective_check(group, "EP32 plan", error, None if error else self._plan.native_enabled)
+                collective_check(group, "INT4 plan" if int4 else "EP32 plan", error,
+                                 None if error else self._plan.native_enabled)
             except BaseException:
                 self._plan = None
                 if base is None:
                     self._runtime.close()
                 self._destroyed = True
                 raise
-            self._arena[domain] = offset, controls, payload
-            self._runtime._ep32_views = getattr(self._runtime, "_ep32_views", 0) + 1
+            if self._backend_name == "ep32":
+                self._arena[domain] = offset, controls, payload
+                self._runtime._ep32_views = getattr(self._runtime, "_ep32_views", 0) + 1
 
     def _allocate_inputs(self):
         import torch
 
-        self.x = torch.empty(
-            (self.num_max_tokens_per_rank, self.hidden), dtype=torch.float8_e4m3fn, device=self._device
-        )
-        self.x_sf = torch.empty(
-            (self.num_max_tokens_per_rank, self.hidden // 64), dtype=torch.int16, device=self._device
-        )
-        self.topk_idx = torch.empty(
-            (self.num_max_tokens_per_rank, self.num_topk), dtype=torch.int64, device=self._device
-        )
+        int4 = self.mma_type == "int8xint4"
+        rows = self.num_max_tokens_per_rank
+        self.x = torch.empty((rows, self.hidden), dtype=torch.int8 if int4 else torch.float8_e4m3fn, device=self._device)
+        if int4:
+            self.x_sf = torch.empty((rows,), dtype=torch.float32, device=self._device)
+        else:
+            self.x_sf = torch.empty((rows, self.hidden // 64), dtype=torch.int16, device=self._device)
+        self.topk_idx = torch.empty((rows, self.num_topk), dtype=torch.int32 if int4 else torch.int64, device=self._device)
         self.topk_weights = torch.empty_like(self.topk_idx, dtype=torch.float32)
 
     def _ensure_alive(self):
@@ -309,7 +342,7 @@ class SymmBuffer:
             self.num_experts // self._world_size,
             self._world_size,
             self.num_max_tokens_per_rank,
-            self.mma_type == "fp8xfp4",
+            self.mma_type in ("fp8xfp4", "int8xint4"),
             self.num_shared_experts,
             self.ranks_per_node,
             ext.ffts_config(),
@@ -331,13 +364,19 @@ class SymmBuffer:
 
     @property
     def timer_enabled(self) -> bool:
-        return bool(_extension().timer_enabled and self.mma_type == "fp8xfp4")
+        return bool(_extension().timer_enabled and self.mma_type in ("int8xint4", "fp8xfp4"))
 
-    def allocate_timer(self) -> Tensor:
-        """Fresh zeroed device trace; pass only to a separate diagnostic invocation."""
+    def allocate_timer(self, *, bs=None) -> Tensor:
+        """Allocate a zeroed trace. Optional bs checks capacity on both W4 paths."""
         self._ensure_alive()
+        if bs is not None:
+            integer("BS", bs, 1, self.num_max_tokens_per_rank)
         if not self.timer_enabled:
             raise RuntimeError("W4A8 timer requires DEEPEP_MEGAMOE_TIMER=ON")
+        if self.mma_type == "int8xint4":
+            import torch
+
+            return torch.zeros(int4_trace_shape(), dtype=torch.int64, device=self._device)
         return _extension().allocate_timer(self.x, backend=self._backend_name)
 
     def _sync_ep32(self, drain=False):
@@ -357,7 +396,14 @@ class SymmBuffer:
             if self._destroyed:
                 return
             close = self._owns_runtime
-            if self._backend_name == "ep32":
+            if self.mma_type == "int8xint4":
+                # 普通前向在专属流上执行，图回放还会在调用方的流上使用这些地址。
+                if self._captured:
+                    npu_api().synchronize(self._device)
+                else:
+                    self._runtime.stream.synchronize()
+                self._captured.clear()
+            elif self._backend_name == "ep32":
                 self._sync_ep32(drain=len(self._arena) == 1 or (not close and self._plan.native_enabled))
                 self._captured.clear()
                 del self._arena[self._plan_options["domain"]]
@@ -447,9 +493,13 @@ class _RoutedWeightPair(tuple):
 
 
 def transform_weights_for_mega_moe(
-    l1_weights: WeightPair, l2_weights: WeightPair, activation: str = "swiglu"
-) -> tuple[WeightPair, WeightPair]:
-    """Convert raw Ascend packed weights to NZ once, without quantizing again.
+    l1_weights, l2_weights, activation: str = "swiglu", *, smooth1=None, smooth2=None
+) -> tuple[WeightPair, WeightPair] | tuple[Int4Projection, Int4Projection]:
+    """将两层模型权重一次性转换成对应的设备布局，返回可直接传给 mega_moe 的两层权重。
+
+    INT4 固定为 G64。每层传 (packed, channel_scale, step, offset)，packed 为
+    UINT8 [E,N,K/2]，低四位对应偶数 K。smooth1、smooth2 为各层共享的 FP32 [K]。
+    也可直接传 Golden 的 G64Int4WeightPack，已交错的编码直接按设备块重排。
 
     Raw inputs use [gate | up]. 3D inputs [E, N, K/2] are routed weights (FP4 GMM1
     prepares both planar Prefill and [gate128, up128] Decode layouts; keep the
@@ -459,16 +509,32 @@ def transform_weights_for_mega_moe(
     int32 [..., N, K/128].
     """
     import torch
-    from .weights import _expert_group, prepare_weights_for_mega_moe
+    from .weights import PreparedWeights, _expert_group, _transform_g64
 
     if activation != "swiglu":
         raise NotImplementedError("Only SwiGLU is supported")
+    # 四元组是按 K 相邻打包的原始权重。Golden 对象已经做过 G64 半字节交错。
+    def is_g64(value):
+        return (isinstance(value, tuple) and len(value) == 4) or hasattr(value, "fused_weight")
+
+    if is_g64(l1_weights) or is_g64(l2_weights) or smooth1 is not None or smooth2 is not None:
+        if not (is_g64(l1_weights) and is_g64(l2_weights)):
+            raise ValueError("Both projections must use G64 weights")
+        first = _transform_g64(l1_weights, smooth1, gate_up=True)
+        second = _transform_g64(l2_weights, smooth2, gate_up=False)
+        experts, double_i, hidden = first.tiles.shape[:3]
+        if second.tiles.shape[:3] != (experts, hidden, double_i // 2) or double_i % 2:
+            raise ValueError("W1 and W2 must represent [E,2I,H] and [E,H,I]")
+        if first.tiles.device != second.tiles.device:
+            raise ValueError("W1 and W2 must be on the same device")
+        return first, second
+
     g1, g2 = _expert_group(l1_weights), _expert_group(l2_weights)
     if g1 is not None or g2 is not None:
         is_bf16_shared = (
             g1 is not None and isinstance(g1[0][0], torch.Tensor) and g1[0][0].dtype == torch.bfloat16
         )
-        owner = prepare_weights_for_mega_moe(l1_weights, l2_weights, shared=is_bf16_shared)
+        owner = PreparedWeights(l1_weights, l2_weights, is_bf16_shared, "nd", None)
         return owner.l1, owner.l2
 
     def _weight_pair(value, name):
@@ -608,10 +674,24 @@ def mega_moe(
     out=None,
     timer=None,
     activation_clamp=None,
+    cumulative_local_expert_recv_stats=None,
 ):
     """Explicit-input convenience API; prefer fp8_fp4_mega_moe for DeepGEMM-style use.
 
     x: BF16 [B,H], or (FP8 E4M3 [B,H], E8M0 [B,H/32]).
+    INT8xINT4 takes (INT8 [B,H] in [-127,127], finite positive FP32 [B]) or finite
+    BF16 [B,H]. Use transform_weights_for_mega_moe for both G64 projections.
+    Supply distinct in-range expert IDs (INT32 or INT64, converted to INT32) and
+    finite weights. Mask unused slots with (-1, 0). These constraints apply to
+    every call and graph replay. Replay cannot run Python preflight checks.
+    Returns (out, cumulative_local_expert_recv_stats) on INT4. Omit the counters
+    to skip their writes and receive None. Captured tensors live until destroy().
+
+    Case3 uses per-peer folding at B<=16. Larger batches return per expert.
+    Prequantized case3 at B>=60 uses Fixpipe FP16 channel scaling and early
+    routing weights. Rounding may change across these boundaries. Validate each
+    configuration against Golden (cosine > 0.999 and SNR > 35 dB).
+    Pass active slices of the input and routing buffers. B may vary up to the buffer capacity.
     FP8 is copied into the original communication record, never dequantized/requantized.
     Routed work uses the prefill scheduler; W4 shared strategy switches at B=256.
     No backward or graph guarantee yet.
@@ -628,6 +708,7 @@ def mega_moe(
         out=out,
         timer=timer,
         activation_clamp=activation_clamp,
+        cumulative_stats=cumulative_local_expert_recv_stats,
     )
 
 
@@ -641,6 +722,19 @@ def _run(x, topk_idx, topk_weights, l1_weights, l2_weights, sym_buffer, **option
         for owner in sorted(owners, key=id):
             stack.enter_context(owner._lock)
         return _run_locked(x, topk_idx, topk_weights, l1_weights, l2_weights, sym_buffer, **options)
+
+
+@contextmanager
+def _forward_stream(caller, stream):
+    """专属流先等输入就绪，再通知调用流使用输出。图捕获在同一条流上直接提交。"""
+    if caller != stream:
+        stream.wait_stream(caller)
+    try:
+        with npu_api().stream(stream):
+            yield
+    finally:
+        if caller != stream:
+            caller.wait_stream(stream)
 
 
 def _run_locked(
@@ -663,6 +757,75 @@ def _run_locked(
     if not isinstance(sym_buffer, SymmBuffer):
         raise TypeError("sym_buffer must be this installation's MegaMoE SymmBuffer")
     data, scales = _pair(x, "x") if isinstance(x, tuple) else (x, None)
+    if sym_buffer.mma_type == "int8xint4":
+        if shared_l1_weights is not None or shared_l2_weights is not None or activation_clamp is not None:
+            raise ValueError("INT8xINT4 expects routed experts and unclamped SwiGLU")
+        with sym_buffer._lock, torch.no_grad():
+            sym_buffer._ensure_alive()
+            if out is None:
+                out = torch.empty_like(data, dtype=torch.bfloat16)
+            b = sym_buffer
+            if b._failure is not None:
+                raise RuntimeError(f"MegaMoE buffer failed; restart the distributed job: {b._failure}")
+            npu = npu_api()
+            capture = npu.is_current_stream_capturing()
+            caller = npu.current_stream(b._device)
+            stream = caller if capture else b._runtime.stream
+            preflight = b._validate_inputs and not capture
+            error = signature = None
+            try:
+                if timer is not None and not b.timer_enabled:
+                    raise RuntimeError("W4A8 timer requires DEEPEP_MEGAMOE_TIMER=ON")
+                bs = check_int4_forward(b, data, scales, topk_idx, topk_weights, l1_weights,
+                                        l2_weights, out, cumulative_stats, timer, preflight)
+                trace_stages = timer.size(0) if timer is not None else 0
+                signature = (bs, scales is None, l1_weights.smooth_hash, l2_weights.smooth_hash, trace_stages)
+                variant = (bs, scales is None, id(l1_weights), id(l2_weights), trace_stages)
+                if capture and variant not in b._warmed:
+                    raise RuntimeError("Warm up this INT8xINT4 batch, input mode, weights and timer before capture")
+                # 仅融合分发使用提前加权，权重转换产生的列比例由权重对象缓存。
+                joint = scales is not None and bs * b.num_topk >= (b._world_size - 1) * 32 and (
+                    b.hidden == INT4_SHAPES["case3"][0]
+                )
+                extra = tuple((w.params, w.smooth, w.fixpipe_scales if joint else None)
+                              for w in (l1_weights, l2_weights))
+                ids = topk_idx.int()
+            except Exception as failure:
+                if not preflight:
+                    raise
+                error = str(failure)
+            if preflight:
+                collective_check(b.group, "integer forward", error, signature)
+            if b._log_int4:
+                logging.getLogger(__name__).info(
+                    "MegaMoE rank=%s BS=%s G64 joint=%s trace_stages=%s capture=%s",
+                    b.group.rank(), bs, joint, trace_stages, capture,
+                )
+            # 记录转换产生的临时编号及跨流张量，防止专属流执行结束前存储被回收。
+            with _forward_stream(caller, stream):
+                try:
+                    if not capture and caller != stream:
+                        for tensor in (data, scales, ids, topk_weights, out, timer, cumulative_stats,
+                                       l1_weights.tiles, l2_weights.tiles, l1_weights.scales, l2_weights.scales,
+                                       *extra[0], *extra[1]):
+                            if tensor is not None:
+                                tensor.record_stream(stream)
+                    b._plan.forward(
+                        data, scales, ids, topk_weights, l1_weights.tiles, l2_weights.tiles,
+                        l1_weights.scales, l2_weights.scales, timer, None, None, None, None, out,
+                        cumulative=cumulative_stats, int4_weights=extra,
+                    )
+                except Exception as failure:
+                    b._failure = str(failure)
+                    raise
+            if capture:
+                for value in (data, scales, ids, topk_idx, topk_weights, l1_weights, l2_weights,
+                              out, cumulative_stats, timer):
+                    if value is not None:
+                        b._captured[id(value)] = value
+            else:
+                b._warmed.add(variant)
+            return out, cumulative_stats
     from .weights import WeightHandle
 
     managed_routed = isinstance(l1_weights, WeightHandle)
@@ -859,10 +1022,8 @@ def _run_locked(
                     raise RuntimeError("warm up this EP32 kernel variant before graph capture")
                 if getattr(runtime, "_capture_stream", stream) != stream:
                     raise RuntimeError("capture graphs sharing an EP32 root on one stream")
-        if caller != stream:
-            stream.wait_stream(caller)
         # 同一 owner 的调用串行进入专属流，禁止不同流覆盖仍在使用的对称空间。
-        with npu_api().stream(stream):
+        with _forward_stream(caller, stream):
             try:
                 b._prepare(data.shape[0])
                 generation = b._generation + 1
@@ -895,8 +1056,6 @@ def _run_locked(
                 if not fused_stats:
                     cumulative_stats.add_(result[1])
                 cumulative_stats.record_stream(stream)
-        if caller != stream:
-            caller.wait_stream(stream)
         for tensor in result:
             tensor.record_stream(caller)
         return result
@@ -932,6 +1091,8 @@ def fp8_fp4_mega_moe(
     import torch
 
     sym_buffer._ensure_alive()
+    if sym_buffer.mma_type == "int8xint4":
+        raise TypeError("Use mega_moe for INT8xINT4")
     if y.ndim != 2 or y.dtype != torch.bfloat16:
         raise ValueError("y must be BF16 [BS,H]")
     bs = y.shape[0]

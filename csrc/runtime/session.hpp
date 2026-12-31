@@ -27,6 +27,8 @@ struct SessionOptions {
     bool combine_only = false;
     bool use_1g_huge_pages = false;
     unsigned roce_qps = 0;
+    // 专用通信默认只用一条队列。整数算子可以为每张卡多开两条队列，让读取下一批和发回结果同时进行。
+    unsigned dedicated_udma_qps = 1;
 };
 
 // The framework owns ACL initialization, device and context. Only this workspace
