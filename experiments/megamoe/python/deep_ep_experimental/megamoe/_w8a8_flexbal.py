@@ -233,9 +233,9 @@ def _physical_weight_planes(
     compact = direct_home and not owner_push and (not backward or staged_udma_pull)
     if compact:
         shapes = tuple(value.shape for value in inputs)
-    # GMM1 recompute saves the invocation's physical W1 in autograd.
-    # Allocate W1/S1 independently so retaining it does not pin W2/S2.
-    save_for_recompute = not backward and not direct_home and owner.gmm1_save_type == "none"
+    # GMM1 recompute saves the invocation's physical (or guest-only) W1 in autograd.
+    # Allocate W1/S1 independently so retaining it does not pin W2/S2 or get overwritten.
+    save_for_recompute = not backward and owner.gmm1_save_type == "none"
 
     def alloc_group(sub_shapes, sub_inputs, persistent):
         sub_key = tuple((tuple(shape), value.dtype) for shape, value in zip(sub_shapes, sub_inputs))
@@ -321,6 +321,7 @@ def _launch_forward(
             w1, w2 = w1.transpose(-1, -2), w2.transpose(-1, -2)
         q1, q2 = _block_quant(w1)[:2], _block_quant(w2)[:2]
     direct_home = placement is not None and placement.uses_physical and _flexbal_direct_home(owner)
+    home_q1 = q1
     home = (*q1, *q2) if direct_home else ()
     q1, q2, replica = _execution_weights(
         owner,
@@ -355,7 +356,8 @@ def _launch_forward(
     )
     if rank_launch:
         placement.rank_launch = ()
-    return state, q1, allocations
+    w1_saved = (*q1, *home_q1) if (direct_home and save_gate_up == "none") else q1
+    return state, w1_saved, allocations
 
 
 def _provided_flexbal_weights(ctx, owner, device, sw1, sw2, recompute_shared):
@@ -493,16 +495,17 @@ class W8A8Function(torch.autograd.Function):
             placement,
             prepared,
         )
-        if (
-            recompute
-            and backward_weights_provider is not None
-            and weight_slot is not None
-            and not (placement is not None and placement.uses_physical)
-        ):
-            # Physical execution already has a per-call home+guest arena.
-            # A bypassed plan must snapshot W1 before slot 0 can be restaged.
-            w1_forward = tuple(t.view(torch.uint8).clone().view(t.dtype) for t in w1_forward)
-            allocations.remember(w1_forward)
+        if recompute and backward_weights_provider is not None and weight_slot is not None:
+            if not (placement is not None and placement.uses_physical):
+                # A bypassed plan must snapshot W1 before slot 0 can be restaged.
+                w1_forward = tuple(t.view(torch.uint8).clone().view(t.dtype) for t in w1_forward)
+                allocations.remember(w1_forward)
+            elif len(w1_forward) == 4:
+                # Guest slots in w1_forward[:2] are freshly allocated per call;
+                # snapshot direct home W1/S1 before slot 0 can be restaged.
+                home_snap = tuple(t.view(torch.uint8).clone().view(t.dtype) for t in w1_forward[2:])
+                w1_forward = (*w1_forward[:2], *home_snap)
+                allocations.remember(home_snap)
         if weight_slot is not None and hasattr(owner, "_mark_symmetric_slot_used"):
             owner._mark_symmetric_slot_used(weight_slot, torch.npu.current_stream(x.device))
         prepared_shared = getattr(placement, "prepared_shared", None)
@@ -668,8 +671,7 @@ class W8A8Function(torch.autograd.Function):
                 owner._p1_udma_replica_pipeline and w1 is None and dy.shape[0] % 64 == 0
             )
             shared_fast_ok = (
-                (ctx.shared_mx and owner.fuse_shared_and_redispatch and ctx.shared_backward is None
-                 and shared_z is not None)
+                (ctx.shared_mx and owner.fuse_shared_and_redispatch and ctx.shared_backward is None)
                 if owner.num_shared_experts > 0
                 else (sw1 is None and ctx.shared_backward is None)
             )
@@ -679,7 +681,6 @@ class W8A8Function(torch.autograd.Function):
                 and ctx.source_replay
                 and not ctx.dispatch_bf16
                 and replica_pipeline
-                and not ctx.recompute
                 and w1 is None
             )
             source = dispatch if shared_x is None else shared_x
@@ -742,6 +743,10 @@ class W8A8Function(torch.autograd.Function):
                 backward=True,
             )
             weights = (*q1, *q2)
+            recompute_w1 = saved
+            if ctx.recompute and len(saved) == 4:
+                recompute_w1 = saved[:2]
+                home_weights = (*home_weights, *saved[2:])
             shared = ()
             recompute_shared = sw1 is not None and shared_z is None
             dsw1 = dsw2 = None
@@ -816,7 +821,7 @@ class W8A8Function(torch.autograd.Function):
                 maps,
                 offsets,
                 () if ctx.recompute else saved,
-                (*weights, *saved) if ctx.recompute else weights,
+                (*weights, *recompute_w1) if ctx.recompute else weights,
                 ctx.limit,
                 capture is not None,
                 ctx.allocations,

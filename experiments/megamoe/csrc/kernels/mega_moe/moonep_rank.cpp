@@ -1617,7 +1617,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
     RANK_STAMP(OWNER_JOIN);
 
     const bool useV4Device =
-        (planner_mode == 1) && row_ns == 0 && !fixed_owner && R >= 2 && R <= MegaMoeBalance::kV4MaxRanks &&
+        (planner_mode == 1 || planner_mode == 3) && row_ns == 0 && !fixed_owner && R >= 2 && R <= MegaMoeBalance::kV4MaxRanks &&
         epn >= 1 && epn <= MegaMoeBalance::kV4MaxHome && logicalExperts <= MegaMoeBalance::kV4MaxExperts &&
         core_num >= MegaMoeBalance::kV4NumStarts;
 
@@ -1657,6 +1657,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void mega_moe_moo
             cfg.hidden = hidden > 0 ? hidden : 7168;
             cfg.ffn = ffn > 0 ? ffn : 2560;
             cfg.topk = topk > 0 ? topk : 8;
+            cfg.isBf16 = (planner_mode == 3);
             cfg.fp32Dw = fp32_dw;
             cfg.hasShared = has_shared;
             cfg.udmaReplicaPull = true;

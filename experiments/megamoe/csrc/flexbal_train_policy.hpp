@@ -39,7 +39,8 @@ constexpr uint32_t DefaultBackwardFlags(const TrainParams& a)
         ? ((a.udmaStages & kFlexGrad) != 0U)
         : (a.shared.f % 256U == 0U && a.shared.m == a.tokens &&
            (a.shared.quantizeBackwardTokens || HasExternalSharedBackwardOperands(a.shared)));
-    const bool replay = packed && a.flexbalFastPath && HasSavedGateUp(a.saveMode) && !a.shared.recompute &&
+    const bool flexWave = HasSavedGateUp(a.saveMode) || (a.balanceMap && a.replaySourceX && !a.dispatchBf16);
+    const bool replay = packed && a.flexbalFastPath && flexWave &&
         sharedOk && a.tokens && a.tokens % 256U == 0 && FitsDpPage(a.ffn, a.mapStride);
     if (replay) {
         // Large expert weights (H>=5120, F>=2048: DS Pro / P1 / Flash) exceed

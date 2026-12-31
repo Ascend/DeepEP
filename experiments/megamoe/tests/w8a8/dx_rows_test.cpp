@@ -149,7 +149,10 @@ void CheckRows(uint32_t world, bool fp32, bool external = false, bool sparse = f
                         a.fp32WeightGrad = 0U;
                         a.backwardTransportFlags = flags;
                         a.saveMode = kSaveNone;
+                        assert(op.UsesDxTeamBurst() && op.UsesDxTeams());
+                        a.replaySourceX = 0;
                         assert(!op.UsesDxTeamBurst() && !op.UsesDxTeams());
+                        a.replaySourceX = 1;
                         a.saveMode = kSaveMxFp8;
                     }
                 }

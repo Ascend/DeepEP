@@ -49,11 +49,11 @@ def _check_shared_fp8_weight_format(weight, name):
 
 
 def _flexbal_direct_home(owner):
-    # Routed recompute retains a private physical W1 and scales across
-    # microbatches. Only saved Gate/Up can reuse the compact replica arena.
+    # Direct home weights cover both saved Gate/Up and compact FlexBal recompute
+    # (which retains only the guest W1 slots per call plus direct home W1).
     return (
         (owner.fuse_shared_and_redispatch or (owner.num_shared_experts == 0 and not owner.save_dispatched_x))
-        and owner.gmm1_save_type in ("bf16", "mxfp8")
+        and owner.gmm1_save_type in ("bf16", "mxfp8", "none")
         and not owner.flexbal_owner_push
         and not owner.dispatch_bf16
     )
@@ -518,7 +518,7 @@ class W8A8Buffer(SymmBuffer):
             udma_stages == 31
             and _flexbal_direct_home(self)
             and not save_dispatched_x
-            and (self.num_shared_experts == 0 or (self.shared_precision == "mxfp8" and self.save_shared_gate_up))
+            and (self.num_shared_experts == 0 or self.shared_precision == "mxfp8")
         )
         self._mx_shared_weight_planes = {}
         self._weight_stream = torch.npu.Stream(device=self._device)

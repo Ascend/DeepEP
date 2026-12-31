@@ -85,7 +85,7 @@ __aicore__ inline void FusedTrain::DispatchDy(uint32_t e, uint32_t first, uint32
     // DispatchTiles assigns a single source per band when every peer has a dedicated lane.
     // Match the X prefetch limit. Keep the original segmentation on mixed-peer teams.
     const bool wideDy = paceGets && MegaMoeTransport::UseW8A8UdmaSchedule(a.udmaStages) &&
-                        !DispatchBf16() && HasSavedGateUp(SaveMode()) && !a.dispatchQpPlan && a.world <= GetBlockNum();
+                        !DispatchBf16() && UsesWaveBackwardParams(a) && !a.dispatchQpPlan && a.world <= GetBlockNum();
     const uint32_t mapBatch = (wideDy ? kDispatchMapElements : 768U) / a.mapStride;
     for (uint32_t mapBegin = 0; mapBegin < rows; mapBegin += mapBatch) {
         const uint32_t count = rows - mapBegin < mapBatch ? rows - mapBegin : mapBatch;

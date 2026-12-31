@@ -51,6 +51,7 @@ struct FusedTrain {
     bool DispatchBf16() const { return false; }
     U SaveMode() const { return 1; }
     bool HasSavedGateUp(U) const { return true; }
+    bool UsesWaveBackwardParams(const Params&) const { return true; }
     U BackwardExpert(U v) const { return (v + firstBackwardExpert_) % a.experts; }
     U Rows(U e) const { return rows.at(e); }
     U Begin(U e) const { U n = 0; for (U i = 0; i < e; ++i) n += Rows(i); return n; }

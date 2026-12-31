@@ -255,13 +255,13 @@ void check_backward_transport(int expected, bool defaults = false) {
                     largeTrain.shared = {};
                     assert(FlexBackwardTransport(largeTrain) == largePolicy);
                     train.saveMode = kSaveNone;
-                    assert(FlexBackwardTransport(train) == (2560516U | kOwnerAllPeerGet));
+                    assert(FlexBackwardTransport(train) == (train.balanceMap && train.replaySourceX ? policy : (2560516U | kOwnerAllPeerGet)));
                     train.saveMode = kSaveBf16;
                     train.shared.transposeWeightGrad = 1;
                     assert(FlexBackwardTransport(train) == policy);
                     train.shared.transposeWeightGrad = 0;
                     train.shared.recompute = 1;
-                    assert(FlexBackwardTransport(train) == (2560516U | kOwnerAllPeerGet));
+                    assert(FlexBackwardTransport(train) == policy);
                     train.shared.recompute = 0;
                     train.shared.mxXToken.scale = 0;
                     assert(!FlexBackwardTransport(train));
@@ -575,7 +575,7 @@ void check_training_schedule() {
             constexpr auto pair = kOwnerBalance | kOwnerFold | kDpHandoff | kTailX;
             assert((flags & pair) == pair);
             a.shared.recompute = 1;
-            assert(!(FlexBackwardTransport(a) & (pair | kReplicaW1Mte)));
+            assert((FlexBackwardTransport(a) & pair) == pair);
             a.shared.recompute = 0;
         }
     }

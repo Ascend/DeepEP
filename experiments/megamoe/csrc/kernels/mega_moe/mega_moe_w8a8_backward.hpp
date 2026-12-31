@@ -347,7 +347,7 @@ private:
     }
     __aicore__ inline bool HasRoutedFlexReplay() const
     {
-        return a.balanceMap && a.flexbalFastPath && HasSavedGateUp(SaveMode()) &&
+        return a.balanceMap && a.flexbalFastPath && UsesWaveBackwardParams(a) &&
                a.replaySourceX && !DispatchBf16();
     }
     __aicore__ inline bool UsesReplicaSchedule() const
@@ -359,7 +359,7 @@ private:
                  (a.shared.mxDy.data &&
                   (a.shared.quantizeBackwardTokens || HasExternalSharedBackwardOperands(a.shared)))) &&
                 a.replaySourceX && !DispatchBf16() &&
-                HasSavedGateUp(SaveMode()) && a.tokens % 64U == 0 &&
+                UsesWaveBackwardParams(a) && a.tokens % 64U == 0 &&
                 a.hidden % 256U == 0 && a.ffn % 256U == 0);
     }
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -375,7 +375,7 @@ private:
     {
         // The replay/gradient producer can send completed rows between its tiles.
         bool useAiv1 = UsesWholeDxRows() && (a.shared.f || HasRoutedFlexReplay()) &&
-                       HasSavedGateUp(SaveMode()) && a.replaySourceX;
+                       UsesWaveBackwardParams(a) && a.replaySourceX;
 #ifdef DEEPEP_MEGAMOE_UDMA
         useAiv1 = useAiv1 || (a.udmaStages & MegaMoeTransport::BackwardCombine);
 #endif
@@ -455,7 +455,7 @@ private:
             }
             // Guests have their own early-dX alias and weight-ready protocol.
             // Partial dX sends require the original scheduler tile order.
-            if (HasSavedGateUp(SaveMode()) && !DispatchBf16() && a.experts > 1U &&
+            if (UsesWaveBackwardParams(a) && !DispatchBf16() && a.experts > 1U &&
                 (!a.balanceMap || (UsesWholeDxRows() && (readyGrad_ || !UsesUdmaDxHalves())))) {
                 // Select at most one expert. Preserve the majority trigger for
                 // small expert counts, otherwise require >2x the local mean.
@@ -608,7 +608,7 @@ private:
                                             bool paired128, bool publishFeature);
     __aicore__ inline bool UsesFlexVectorPath() const
     {
-        return a.balanceMap && a.flexbalFastPath && HasSavedGateUp(SaveMode()) &&
+        return a.balanceMap && a.flexbalFastPath && UsesWaveBackwardParams(a) &&
                (a.shared.f || !DispatchBf16()) &&
                a.replaySourceX && UsesBackwardUdma() && UsesReplicaSchedule();
     }
@@ -653,7 +653,7 @@ private:
     {
         if constexpr (MegaMoeFlexTrain::kOnly) return true;
         return UsesFlexVectorPath() && !DispatchBf16() &&
-               (a.shared.f == 0U || (a.shared.mxDy.data && !a.shared.recompute));
+               (a.shared.f == 0U || a.shared.mxDy.data);
     }
     __aicore__ inline bool UsesAlignedFullDxReplay() const
     {
@@ -742,7 +742,7 @@ private:
     }
     __aicore__ inline uint32_t DzStripes() const
     {
-        return HasSavedGateUp(SaveMode()) && a.ffn % 256 == 0 ? a.ffn / 256 : 0;
+        return UsesWaveBackwardParams(a) && a.ffn % 256 == 0 ? a.ffn / 256 : 0;
     }
     __aicore__ inline bool AggregatesDzDone() const
     {
@@ -780,6 +780,9 @@ private:
     __aicore__ inline uint32_t DispatchTiles(uint32_t firstVisit, uint32_t endVisit, uint32_t precedingTiles);
     __aicore__ inline void ConsumeGradientTile(uint32_t expert, uint32_t row, uint32_t rows, uint32_t col,
                                                uint32_t columns, bool publishEarlyDx);
+    template <class BLayout>
+    __aicore__ inline void RecomputeGateUpExpert(KernelGemmFor<BLayout>& gemm, uint32_t e, uint32_t visit,
+                                                 bool waitForReplay, uint32_t& recomputePhase);
     template <class BLayout>
     __aicore__ inline void RecomputeGateUp(KernelGemmFor<BLayout>& gemm, bool waitForReplay);
     __aicore__ inline void ComputeOutputExpert(uint32_t e, bool dzChecked);
@@ -880,6 +883,8 @@ private:
     // Per-Cube, indexed by ordinal within this Cube's rotated 32-stride range.
     uint32_t stripedDw2Done_ = 0;
     uint32_t lateGradFence_ = 0;
+    uint32_t earlyDw1Done_ = 0;
+    __aicore__ inline void RunExpertDw1(uint32_t e);
     __aicore__ inline uint32_t DxColumns() const { return a.hidden / 256U; }
     __aicore__ inline uint32_t Dw2Jobs() const { return DxColumns() * (a.ffn / 256U); }
     __aicore__ inline uint32_t HotDyMarks(uint32_t e, uint32_t rows) const

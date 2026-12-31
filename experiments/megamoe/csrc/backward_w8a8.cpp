@@ -37,9 +37,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     operands.CheckDispatch(device, e, h, k, world_, max_tokens_, window_bytes_, source_replay, recompute,
                            route_weights_from_maps ? 0 : r);
     const auto mapStride = maps.size(1);
-    const bool replicaPipeline = MegaMoeTransport::W8A8StageMask(udma_stages) == MegaMoeTransport::kW8A8Default && balance_map &&
-                                 source_replay && !dispatch_bf16 && !recompute && !recompute_shared &&
-                                 home_weights.size() == 4 &&
+    const bool compactRecompute = balance_map && recompute && home_weights.size() == 6;
+    const bool replicaPipeline = MegaMoeTransport::W8A8StageMask(udma_stages) == MegaMoeTransport::kW8A8Default &&
+                                 balance_map && source_replay && !dispatch_bf16 &&
+                                 (home_weights.size() == 4 || compactRecompute) &&
                                  n % 64 == 0 && h % 256 == 0 && f % 256 == 0;
     TORCH_CHECK(!route_weights_from_maps ||
                     (balance_map && source_replay && mapStride == MegaMoeImpl::META_INFO_SIZE),
@@ -47,9 +48,12 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     TORCH_CHECK(weight_pairs.size() == (recompute ? 6 : 4), "Wrong weight directions for W8A8 backward");
     const int64_t home = balance_map ? e / 2 : e;
     const int64_t dgradSlots = weight_pairs[0].size(0);
-    TORCH_CHECK(dgradSlots == e || (balance_map && !recompute && home_weights.size() == 4 && dgradSlots == e - home),
-                "Compact replica dgrad planes require saved activations and direct home weights");
-    const bool rowMajorRecompute = operands.CheckWeights(device, e, h, f, dgradSlots, save_mode, limit);
+    const int64_t fwdSlots = recompute ? weight_pairs[4].size(0) : e;
+    TORCH_CHECK(dgradSlots == e || (balance_map && (home_weights.size() == 4 || compactRecompute) && dgradSlots == e - home),
+                "Compact replica dgrad planes require direct home weights");
+    TORCH_CHECK(!recompute || fwdSlots == e || (compactRecompute && fwdSlots == e - home),
+                "Compact recompute W1 planes require direct home forward W1");
+    const bool rowMajorRecompute = operands.CheckWeights(device, e, h, f, dgradSlots, fwdSlots, save_mode, limit);
 
     const auto stream = c10_npu::getCurrentNPUStream();
     auto address = [](const torch::Tensor& tensor) { return reinterpret_cast<uint64_t>(tensor.data_ptr()); };
@@ -77,6 +81,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.transposeWeightGrad = transpose_weight_grad;
     a.flexbalFastPath = flexbal_fast_path;
     a.dgradSlotBase = e - dgradSlots;
+    a.fwdW1SlotBase = recompute ? (e - fwdSlots) : 0;
     if (balance_map) {
         CheckTensor(device, *balance_map, {world_, e}, torch::kInt32, "FlexBal placement");
         TORCH_CHECK(MegaMoeBalance::SupportsWorldSize(world_) && e == 2 * home && home > 0 &&
@@ -96,12 +101,20 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
         a.balanceEpoch = balance_epoch;
     }
     if (!home_weights.empty()) {
-        TORCH_CHECK(balance_map && home_weights.size() == 4, "Home planes require four FlexBal dgrad tensors");
+        TORCH_CHECK(balance_map && (home_weights.size() == 4 || (recompute && home_weights.size() == 6)),
+                    "Home planes require four FlexBal dgrad tensors (plus optional home W1/S1 for recompute)");
         CheckTensor(device, home_weights[0], {home, h, 2 * f}, fp8, "home W1 dgrad");
         CheckTensor(device, home_weights[1], {home, h, f / 32, 2}, e8m0, "home W1 dgrad scales");
         CheckTensor(device, home_weights[2], {home, f, h}, fp8, "home W2 dgrad");
         CheckTensor(device, home_weights[3], {home, f, h / 64, 2}, e8m0, "home W2 dgrad scales");
-        for (size_t i = 0; i < home_weights.size(); ++i) a.homeWeights[i] = inputAddress(home_weights[i]);
+        for (size_t i = 0; i < 4; ++i) a.homeWeights[i] = inputAddress(home_weights[i]);
+        if (home_weights.size() == 6) {
+            TORCH_CHECK(CheckW8A8ForwardWeight(home_weights[4], home_weights[5], device, home, h, 2 * f,
+                                               "home W1 recompute") == rowMajorRecompute,
+                        "Home and guest experts must use the same W8A8 forward recompute layout");
+            a.homeW1Fwd = inputAddress(home_weights[4]);
+            a.homeS1Fwd = inputAddress(home_weights[5]);
+        }
     }
     const bool reuseSharedFeatures = !dispatch_bf16 &&
         h % MegaMoeTrainW8A8::SavedGateUpQuantUbLayout::kColumns == 0;
@@ -247,7 +260,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     reserveScratch(a.szt, padded * 2 * f / 32);
     reserveScratch(a.bt, padded * f);
     reserveScratch(a.sbt, padded * f / 32);
-    const int64_t dz_stripes = !recompute && f % 256 == 0 ? f / 256 : 0;
+    const bool flexRecompute = recompute && balance_map && flexbal_fast_path && source_replay && !dispatch_bf16;
+    const int64_t dz_stripes = (!recompute || flexRecompute) && f % 256 == 0 ? f / 256 : 0;
     const bool has_replay_flags = a.shared.f || source_replay;
     const int64_t flags =
         e * (CeilDiv(r, int64_t{256}) + 11 * 2 * platform_.aic + dz_stripes) + (has_replay_flags ? 3 * platform_.aic : 0);

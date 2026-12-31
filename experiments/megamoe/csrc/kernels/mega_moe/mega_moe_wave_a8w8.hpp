@@ -179,13 +179,13 @@ private:
         const bool hasShared = shared_ != nullptr;
         if (!TopkWeightsPrefetch || CombineQuantMode != COMBINE_NO_QUANT || t.scratchWaveSlots ||
             !replica_.desc || (hasShared && !shared_->mxW2.data) || !ws.savedRoutesPtr ||
-            !ws.combineRowsReady || !ws.savedGateUpPtr || t.numMaxTokensPerRank != commonConfig_.tokenNum)
+            !ws.combineRowsReady || t.numMaxTokensPerRank != commonConfig_.tokenNum)
             return 0U;
         // Host has already filtered feature bits. Leave public transport
         // and diagnostic bits intact when repeating the device bounds.
         uint32_t allowed = MegaMoeTransport::FlexForwardCapabilities(
             worldSize_, moeExpertPerRank_, commonConfig_.tokenNum, commonConfig_.topK, k_,
-            t.hiddenDim / 2U, blockNum_, mGroupsPerWave_, !ws.saveGateUpBf16);
+            t.hiddenDim / 2U, blockNum_, mGroupsPerWave_, ws.savedGateUpPtr != nullptr && !ws.saveGateUpBf16);
         if (!hasShared) {
             allowed &= ~(MegaMoeTransport::kFlexShared | MegaMoeTransport::kFlexFold |
                          MegaMoeTransport::kFlexFoldCutoff | MegaMoeTransport::kFlexFinalPacked |

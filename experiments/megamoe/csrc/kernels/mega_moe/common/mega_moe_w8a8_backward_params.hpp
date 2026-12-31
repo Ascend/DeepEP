@@ -125,9 +125,30 @@ struct TrainParams {
     uint16_t rowMajorRecomputeWeight;
     uint64_t dispatchQpPlan;  // Local physical-QP to logical lane map, followed by weight prefixes.
     uint64_t ownerDwScratch;  // Two 128x256 FP32 partials per participating owner lane.
+    uint64_t homeW1Fwd;       // Direct home forward W1 for compact FlexBal recompute.
+    uint64_t homeS1Fwd;       // Direct home forward W1 scales for compact FlexBal recompute.
+    uint32_t fwdW1SlotBase;   // First physical expert represented in w1/s1 recompute planes.
+    uint32_t fwdW1Reserved;
 };
-static_assert(sizeof(TrainParams) == 584 + sizeof(MegaMoeBalance::ReplicaDescriptor) + sizeof(MegaMoeImpl::SharedBF16Args),
+static_assert(sizeof(TrainParams) == 608 + sizeof(MegaMoeBalance::ReplicaDescriptor) + sizeof(MegaMoeImpl::SharedBF16Args),
               "Host/device training ABI size mismatch");
+
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr bool FlexRecomputeParams(const TrainParams& a)
+{
+    return a.saveMode == kSaveNone && a.balanceMap && a.flexbalFastPath &&
+           a.replaySourceX && !a.dispatchBf16;
+}
+
+#if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
+__host_aicore__
+#endif
+constexpr bool UsesWaveBackwardParams(const TrainParams& a)
+{
+    return HasSavedGateUp(a.saveMode) || FlexRecomputeParams(a);
+}
 
 struct PeerLayout {
     uint64_t signals, numTokens, xq, result, dp, replayX, total;

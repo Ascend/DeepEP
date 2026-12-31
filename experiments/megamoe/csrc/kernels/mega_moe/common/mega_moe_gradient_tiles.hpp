@@ -968,8 +968,9 @@ struct GradientTiles {
                                        uint32_t i, uint32_t workers, uint64_t epoch) const
     {
         const uint32_t step = QueueStep(q, workers);
+        const uint32_t maxEnd = (i == 0U && fp32) ? 16U : 8U;
         uint32_t count = 1;  // The caller already validated q.head + i * step.
-        for (uint32_t j = i + 1U; j < 8U; ++j) {
+        for (uint32_t j = i + 1U; j < maxEnd; ++j) {
             const uint64_t pos = q.head + uint64_t(j) * step;
             if (pos >= q.limit || (q.completed & (1U << j)) ||
                 !TileReady(table, q.expert, q.local, q.matrix, QueueTile(q, pos), epoch)) break;

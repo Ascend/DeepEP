@@ -289,10 +289,8 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     }
     SharedW8A8Launch local(shared, x, limit, inputs, false, false, platform_.block_dim);
     const bool hasShared = local.args.f != 0;
-    // Recompute retains a private full W1 for backward. Do not select the
-    // compact direct-home protocol merely because no activation is written.
     const bool direct = replica.has_value() && home.size() == 4 && (!hasShared || local.args.mxW2.data) &&
-                        !dispatch_bf16 && !save_dispatched_x && saved.gate_up.defined() &&
+                        !dispatch_bf16 && !save_dispatched_x &&
                         !tiling.scratchWaveSlots && tiling.numMaxTokensPerRank == m;
     uint32_t capabilities = direct ? MegaMoeTransport::FlexForwardCapabilities(
         tiling.epWorldSize, e, m, k, h, n / 2, platform_.aic, tiling.mGroupsPerWave, save_gate_up == "mxfp8") : 0U;

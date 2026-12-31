@@ -121,7 +121,7 @@ struct W8A8BackwardInputs {
 
     }
 
-    bool CheckWeights(c10::Device device, int64_t e, int64_t h, int64_t f, int64_t dgrad_slots,
+    bool CheckWeights(c10::Device device, int64_t e, int64_t h, int64_t f, int64_t dgrad_slots, int64_t fwd_slots,
                       uint32_t save_mode, double limit) const
     {
         using namespace MegaMoeTrainW8A8;
@@ -134,7 +134,7 @@ struct W8A8BackwardInputs {
         CheckTensor(device, weight_pairs[2], {dgrad_slots, f, h}, fp8, "W2 dgrad");
         CheckTensor(device, weight_pairs[3], {dgrad_slots, f, h / 64, 2}, e8m0, "W2 dgrad scales");
         const bool rowMajorRecompute = recompute && CheckW8A8ForwardWeight(
-            weight_pairs[4], weight_pairs[5], device, e, h, 2 * f, "W1 recompute");
+            weight_pairs[4], weight_pairs[5], device, fwd_slots, h, 2 * f, "W1 recompute");
         if (compressed.size() == 1) {
             const auto& saved = compressed.front();
             CheckTensor(saved, 2, "packed saved Gate/Up");

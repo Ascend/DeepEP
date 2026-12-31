@@ -35,7 +35,7 @@ from .validation import collective_check
 
 _SUPPORTED_EP_SIZES = (2, 4, 8, 16, 32, 64, 128)
 _PROPORTIONAL_EP_SIZES = (8, 16, 32, 64, 128)
-_PLANNER_MODES = {"default": 0, "device_v4": 1, "owner_cost": 2}
+_PLANNER_MODES = {"default": 0, "device_v4": 3, "owner_cost": 2}
 
 
 @dataclass(frozen=True)

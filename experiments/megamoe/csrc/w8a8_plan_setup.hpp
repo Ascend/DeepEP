@@ -349,6 +349,7 @@ void Plan::InitW8A8Plan(torch::Tensor example, int64_t intermediate, int64_t top
 }
 
 #if !DEEPEP_MEGAMOE_BUILD_INFERENCE
+class UrmaPlan {};
 Plan::~Plan() = default;
 
 Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,

@@ -151,7 +151,27 @@ public:
                         parallel ? bwWs_.ptrSharedSync + 13U * 64U : nullptr, blockIdx_, !TransposedWeights(),
                         params_.tilingData->fp32WeightGrad != 0U);
         prioritizeReplicas_ = (params_.tilingData->replaySourceX || params_.tilingData->shared.w1) &&
-                              gradients_.map && MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_);
+                              gradients_.map && UseGmDxPhase();
+    }
+    __aicore__ inline bool UseRecomputeReuseDO() const
+    {
+        return savedGateUpMode_ == MegaMoeBF16Impl::kSaveNone && !Hy4Pipe() &&
+               MegaMoeBF16Impl::UseWholeRowTopkGrad(savedGateUpMode_, n_ / 2);
+    }
+    __aicore__ inline bool UseGmDxPhase() const
+    {
+        return MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_) || UseRecomputeReuseDO();
+    }
+    __aicore__ inline __gm__ int32_t* DoReleasedFlag(uint32_t expert) const
+    {
+        if (bwWs_.ptrBwFlagDOReleased != nullptr) {
+            return reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDOReleased) + expert * INT_CACHELINE;
+        }
+        return reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDXReady) + expert * INT_CACHELINE + 8;
+    }
+    __aicore__ inline GM_ADDR DxGmBase() const
+    {
+        return bwWs_.ptrDX != nullptr ? bwWs_.ptrDX : bwWs_.ptrDO;
     }
     __aicore__ inline void Process(bool dyPublishedDuringShared, bool doDispatchedDuringShared = false,
                                    bool w2PreRestored = false, bool w1PreRestored = false,
@@ -1624,11 +1644,12 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1RecomputePhase()
     Get<N_VALUE>(problemShape_) = n_;
     Get<K_VALUE>(problemShape_) = k_;
     uint32_t ordinal = 0;
-    for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; expertIdx++) {
-        const int64_t expertRowBase = cumMRows_;
-        if (!UpdateGroupParams(expertIdx)) {
+    for (uint32_t visit = 0; visit < ExpertVisits(); ++visit) {
+        uint32_t expertIdx;
+        if (!UpdateScheduledExpert(visit, expertIdx)) {
             continue;
         }
+        const int64_t expertRowBase = cumMRows_;
         if constexpr (g_coreType == AscendC::AIC) {
             if (Hy4Pipe()) {
                 MegaMoeTrainTimerWaitScope wait(timer_, MegaMoeTrainTimer::AIC_SYNC_WAIT);
@@ -1637,7 +1658,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1RecomputePhase()
                 DataSyncBarrier<MemDsbT::ALL>();
             }
         }
-        UpdateGlobalBuffer(gmmAddrInfo, BW_PHASE_RECOMPUTE, expertIdx);
+        UpdateGlobalBuffer(gmmAddrInfo, BW_PHASE_RECOMPUTE, expertIdx, expertRowBase);
         const int64_t planeOffset =
             expertRowBase * (n_ / MegaMoeBF16BackwardCatlassImpl::SWIGLU_N_HALF) * sizeof(bfloat16_t);
         GroupMatmulRecompute(gmm1Params, problemShape_, gmmAddrInfo, bwWs_.ptrRecomputeGate + planeOffset,
@@ -1930,7 +1951,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
         uint32_t expertIdx;
         if (!UpdateScheduledExpert(visit, expertIdx)) continue;
         auto* dzReady = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDZReady) + expertIdx * INT_CACHELINE;
-        auto* doReleased = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDOReleased) + expertIdx * INT_CACHELINE;
+        auto* doReleased = DoReleasedFlag(expertIdx);
         auto* dxReady = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDXReady) + expertIdx * INT_CACHELINE;
         const int64_t rows = Get<M_VALUE>(problemShape_);
         const int64_t rowBase = cumMRows_;
@@ -2018,9 +2039,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                 // Stagger GM dX by 1 expert: dW2[expertIdx] already hid the 32-core
                 // doReleased barrier for pendingDxExpert, eliminating AIC_BW_DO_REUSE_WAIT.
                 if (hasPendingDx) {
-                    auto* pendingDoReleased =
-                        reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDOReleased) +
-                        pendingDxExpert * INT_CACHELINE;
+                    auto* pendingDoReleased = DoReleasedFlag(pendingDxExpert);
                     auto* pendingDxReady =
                         reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDXReady) +
                         pendingDxExpert * INT_CACHELINE;
@@ -2041,7 +2060,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                     BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true, true, true> dxParams;
                     GMM1GradCombineGM<WeightLayout>(
                         dxParams, params_, dxShape, dxAddr,
-                        bwWs_.ptrDX + pendingDxRowBase * k_ * sizeof(bfloat16_t), dxStartBlockIdx,
+                        DxGmBase() + pendingDxRowBase * k_ * sizeof(bfloat16_t), dxStartBlockIdx,
                         pendingDxExpert, pendingDxReady);
                 }
                 hasPendingDx = true;
@@ -2061,7 +2080,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
         } else {
             BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true, true, true> dxParams;
             GMM1GradCombineGM<WeightLayout>(dxParams, params_, problemShape_, dxAddr,
-                                           bwWs_.ptrDX + rowBase * k_ * sizeof(bfloat16_t), dxStartBlockIdx,
+                                           DxGmBase() + rowBase * k_ * sizeof(bfloat16_t), dxStartBlockIdx,
                                            expertIdx, dxReady);
         }
         cumMRows_ += rows;
@@ -2092,9 +2111,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                 }
                 PipeBarrier<PIPE_ALL>();
             }
-            auto* pendingDoReleased =
-                reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDOReleased) +
-                pendingDxExpert * INT_CACHELINE;
+            auto* pendingDoReleased = DoReleasedFlag(pendingDxExpert);
             auto* pendingDxReady =
                 reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDXReady) +
                 pendingDxExpert * INT_CACHELINE;
@@ -2115,7 +2132,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
             BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true, true, true> dxParams;
             GMM1GradCombineGM<WeightLayout>(
                 dxParams, params_, dxShape, dxAddr,
-                bwWs_.ptrDX + pendingDxRowBase * k_ * sizeof(bfloat16_t), dxStartBlockIdx,
+                DxGmBase() + pendingDxRowBase * k_ * sizeof(bfloat16_t), dxStartBlockIdx,
                 pendingDxExpert, pendingDxReady);
             AicBarrier(1U);
         }
@@ -2143,8 +2160,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1DWPhase()
                 int64_t rowBase = 0;
                 const int64_t me = ExpertRows(expertIdx, rowBase);
                 if (me <= 0) continue;
-                if ((gradients_.map && MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_) &&
-                     expertIdx >= gradients_.home) ||
+                if ((gradients_.map && UseGmDxPhase() && expertIdx >= gradients_.home) ||
                     static_cast<int32_t>(expertIdx) == epilogueDw1Expert_) {
                     continue;
                 }
@@ -3170,7 +3186,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
     // UB output: AIC alternates dHp tiles between paired AIV slots, with a
     // completion handshake before reuse. Gate/Up comes from P0-C scratch.
     // P0 staging is disjoint from both work paths.
-    const bool useGmDataGrad = MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_);
+    const bool useGmDataGrad = UseGmDxPhase();
     // For recompute, only P1 needs GM dHp so one AIV can reduce a full row.
     // The later dX/Combine and dW phases keep their existing ownership.
     if (useGmDataGrad || MegaMoeBF16Impl::UseWholeRowTopkGrad(savedGateUpMode_, n_ / 2)) {
@@ -3365,7 +3381,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
             // The saved path consumes every expert's dX release in Combine.
             // This also fences its dP partials. Both return planes are disjoint,
             // so publish them together before reading either one.
-            const bool publishTogether = savedGateUpMode_ == MegaMoeBF16Impl::kSaveBf16;
+            const bool publishTogether = savedGateUpMode_ == MegaMoeBF16Impl::kSaveBf16 || UseRecomputeReuseDO();
             if (subBlockIdx_ == 0) {
                 auto sendDp = [&]() __aicore__ {
                     TPipe topkGradPipe;
