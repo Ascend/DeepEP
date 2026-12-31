@@ -197,7 +197,7 @@ async function markPending({ github, context }) {
   for (const name of contextsFor('default').filter(name => !initialized.has(name))) {
     await github.rest.repos.createCommitStatus({
       ...context.repo, sha: pr.head.sha, context: name, state: 'pending', target_url: pr.html_url,
-      description: 'Awaiting a collaborator to run /run-npu-ci',
+      description: 'Awaiting the PR author or a write collaborator to run /run-npu-ci',
     });
   }
 }
@@ -223,17 +223,23 @@ async function getReadyPullRequest(github, repo, pull_number, defaultBranch) {
   return pr;
 }
 
+async function requireCommentRequester(github, repo, username, pr) {
+  if (username && pr.user?.login?.toLowerCase() === username.toLowerCase()) return;
+  await requireTriggerAccess(github, repo, username, 'write');
+}
+
 async function dispatchFromComment({ github, context }) {
   const match = context.payload.comment.body.trim().match(/^\/run-npu-ci(?:\s+(auto))?$/);
   if (!match) return;
 
   const { actor, issue, repo } = context;
-  await requireTriggerAccess(github, repo, actor, 'write');
+  const mode = match[1] || 'default';
   const { data } = await github.rest.repos.get(repo);
-  await getReadyPullRequest(github, repo, issue.number, data.default_branch);
+  const pr = await getReadyPullRequest(github, repo, issue.number, data.default_branch);
+  await requireCommentRequester(github, repo, actor, pr);
   await github.rest.actions.createWorkflowDispatch({
     ...repo, workflow_id: 'npu-ci.yml', ref: data.default_branch,
-    inputs: { pr_number: String(issue.number), ci_mode: match[1] || 'default', requested_by: actor },
+    inputs: { pr_number: String(issue.number), ci_mode: mode, requested_by: actor },
   });
 }
 
@@ -241,11 +247,11 @@ async function prepare({ github, context, core, env }) {
   const { pull_number, mode } = request(env);
   const actor = env.CI_TRIGGERING_ACTOR || context.actor;
   const dispatchedByBot = actor === 'github-actions[bot]';
-  const username = dispatchedByBot ? env.CI_REQUESTED_BY : actor;
-  await requireTriggerAccess(github, context.repo, username, dispatchedByBot ? 'write' : 'admin');
+  if (!dispatchedByBot) await requireTriggerAccess(github, context.repo, actor, 'admin');
   const { data: repo } = await github.rest.repos.get(context.repo);
   if (context.ref !== `refs/heads/${repo.default_branch}`) throw new Error('Run the default branch CI definition');
   const pr = await getReadyPullRequest(github, context.repo, pull_number, repo.default_branch);
+  if (dispatchedByBot) await requireCommentRequester(github, context.repo, env.CI_REQUESTED_BY, pr);
   const { data: branch } = await github.rest.repos.getBranch({ ...context.repo, branch: pr.base.ref });
   for (const sha of [pr.head.sha, branch.commit.sha]) {
     if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error('Invalid source revision');

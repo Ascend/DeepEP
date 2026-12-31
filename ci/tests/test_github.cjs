@@ -80,6 +80,7 @@ function mocks() {
   const outputs = {};
   const pr = {
     state: 'open', draft: false, html_url: 'https://github.com/owner/DeepEP/pull/8',
+    user: { login: 'pr-author' },
     head: { sha: env.CI_HEAD_SHA, repo: { full_name: 'fork/DeepEP' } }, base: { ref: 'main' },
   };
   const github = { rest: {
@@ -196,7 +197,29 @@ test('write collaborators can request the default suite or optional Auto suite',
   }
 });
 
-test('comment dispatch requires a valid command, write access and a ready PR', async () => {
+test('the PR author can run either NPU suite without write access', async () => {
+  for (const [command, mode] of [['/run-npu-ci', 'default'], ['/run-npu-ci auto', 'auto']]) {
+    const m = mocks();
+    m.context.actor = 'PR-Author';
+    m.context.payload.comment.body = command;
+    m.github.rest.repos.getCollaboratorPermissionLevel = async () => assert.fail('unexpected collaborator lookup');
+    await dispatchFromComment(m);
+    assert.deepEqual(m.dispatches[0].inputs, {
+      pr_number: '8', ci_mode: mode, requested_by: 'PR-Author',
+    });
+
+    m.context.actor = 'github-actions[bot]';
+    m.env = { ...env, CI_MODE: mode, CI_TRIGGERING_ACTOR: m.context.actor, CI_REQUESTED_BY: 'PR-Author' };
+    await prepare(m);
+    assert.equal(m.outputs.head_sha, env.CI_HEAD_SHA);
+
+    m.env.CI_REQUESTED_BY = 'other-user';
+    m.github.rest.repos.getCollaboratorPermissionLevel = async () => ({ data: { permission: 'none' } });
+    await assert.rejects(prepare(m), /write access/);
+  }
+});
+
+test('comment dispatch requires a valid command, an authorized requester and a ready PR', async () => {
   const m = mocks();
   for (const suffix of ['quick', 'full', 'direct', 'default', 'unsupported', 'auto extra']) {
     m.context.payload.comment.body = `/run-npu-ci ${suffix}`;
@@ -211,7 +234,7 @@ test('comment dispatch requires a valid command, write access and a ready PR', a
       await assert.rejects(dispatchFromComment(m), /write access/);
     }
   }
-  m.github.rest.repos.getCollaboratorPermissionLevel = async () => ({ data: { permission: 'write' } });
+  m.context.actor = 'pr-author';
   m.pr.draft = true;
   await assert.rejects(dispatchFromComment(m), /ready PR/);
   assert.equal(m.dispatches.length, 0);

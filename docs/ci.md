@@ -159,7 +159,7 @@ Nightly 和正式版构建另需 `actions: read` 查询当天的构建序号。�
 
 ## 触发方式及执行范围
 
-具有仓库写权限的协作者可在 PR 下单独评论以下任一命令。PR 必须处于打开、非草稿状态，指向默认分支并包含该分支的最新提交。
+PR 作者可以在自己的 PR 下单独评论下表任一命令，无需主仓写权限。有主仓写权限的协作者也可以使用这两条命令。PR 必须处于打开、非草稿状态，指向默认分支并包含该分支的最新提交。
 
 | PR 评论 | `ci_mode` | 执行范围 |
 | --- | --- | --- |
@@ -392,7 +392,7 @@ Dispatch 测试沿用默认的 1 GiB 大页配置，请为专用 runner 预留�
 
 | 提示 | 当前进度 |
 | --- | --- |
-| `Awaiting a collaborator to run /run-npu-ci` | 等待有写权限的协作者评论 `/run-npu-ci`。 |
+| `Awaiting the PR author or a write collaborator to run /run-npu-ci` | 等待 PR 作者或有写权限的协作者评论 `/run-npu-ci`。 |
 | `Single-host NPU checks queued` | 已接受测试请求，点击检查链接可查看排队或执行进度。 |
 
 例如，提交 A 测试期间推送了提交 B，A 的结果只写回 A。请在 B 的检查面板确认等待提示，再次评论 `/run-npu-ci`。
@@ -411,7 +411,7 @@ Dispatch 测试沿用默认的 1 GiB 大页配置，请为专用 runner 预留�
 | `auto` | `DeepEP / Auto HT` | 可选检查，汇总上述三个 Auto 分项 |
 
 同一 PR 的 `default` 和 `auto` 使用独立并发组。共享宿主机资源的任务通过机器锁串行执行。
-需要重跑时，有写权限的成员可重新评论相应命令。只有管理员可以在 Actions 选择 **Re-run all jobs** 重跑 PR 检查。
+需要重跑时，PR 作者和有写权限的协作者可以重新评论对应的命令。只有管理员可以在 Actions 选择 **Re-run all jobs** 重跑 PR 检查。
 单独重跑汇总步骤无法复用上一个 attempt 的归档。
 
 在 PR 的 **Conversation** 页查看每次 NPU CI 的结果。发布汇总状态后，`finalize` 会新增一条评论，
