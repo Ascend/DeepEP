@@ -888,6 +888,7 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(build["shell"], "bash")
         self.assertEqual(build["env"]["CI_MODE"], "${{ inputs.ci_mode }}")
         self.assertIn('if [[ "$CI_MODE" == auto ]]', build["run"])
+        self.assertIn('git -C source cat-file -e "$CI_BASE_SHA^{commit}"', build["run"])
         self.assertIn("exec bash source/ci/run_a5.sh", build["run"])
         self.assertIn("bash source/ci/run_a5_container.sh source", build["run"])
         attempt = "deepep-${{ github.run_id }}-${{ github.run_attempt }}"

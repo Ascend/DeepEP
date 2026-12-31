@@ -84,6 +84,10 @@ jobs:
         shell: bash
         run: |
           if [[ "$CI_MODE" == auto ]]; then
+            # The host launcher compares the PR and base SHMEM pins.
+            if ! git -C source cat-file -e "$CI_BASE_SHA^{commit}" 2>/dev/null; then
+              git -C source fetch --no-tags --no-recurse-submodules "https://github.com/$GITHUB_REPOSITORY.git" "$CI_BASE_SHA"
+            fi
             exec bash source/ci/run_a5.sh "$GITHUB_WORKSPACE/source" "$RUNNER_TEMP/deepep-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           fi
           bash source/ci/run_a5_container.sh source

@@ -2,6 +2,7 @@
 const fs = require('node:fs');
 const crypto = require('node:crypto');
 const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
 const standardChecks = {
   // Preserve the existing required context configured in branch protection.
   gate: 'DeepEP / A5 HT',
@@ -197,7 +198,7 @@ async function markPending({ github, context }) {
   for (const name of contextsFor('default').filter(name => !initialized.has(name))) {
     await github.rest.repos.createCommitStatus({
       ...context.repo, sha: pr.head.sha, context: name, state: 'pending', target_url: pr.html_url,
-      description: 'Awaiting a collaborator to run /run-npu-ci',
+      description: 'Awaiting the PR author or a write collaborator to run /run-npu-ci',
     });
   }
 }
@@ -223,17 +224,39 @@ async function getReadyPullRequest(github, repo, pull_number, defaultBranch) {
   return pr;
 }
 
+async function requireCommentRequester(github, repo, username, pr) {
+  if (username && pr.user?.login?.toLowerCase() === username.toLowerCase()) return;
+  await requireTriggerAccess(github, repo, username, 'write');
+}
+
+async function requireMergeablePullRequest(github, repo, pull_number, defaultBranch, pr) {
+  // A null result means GitHub is still computing mergeability.
+  for (let retry = 0; pr.mergeable === null && retry < 3; retry++) {
+    await delay(1000);
+    pr = await getReadyPullRequest(github, repo, pull_number, defaultBranch);
+  }
+  if (pr.mergeable === false) {
+    throw new Error('PR has merge conflicts with the default branch. Resolve them and request NPU CI again.');
+  }
+  if (pr.mergeable !== true) {
+    throw new Error('GitHub has not confirmed PR mergeability yet. Request NPU CI again shortly.');
+  }
+  return pr;
+}
+
 async function dispatchFromComment({ github, context }) {
   const match = context.payload.comment.body.trim().match(/^\/run-npu-ci(?:\s+(auto))?$/);
   if (!match) return;
 
   const { actor, issue, repo } = context;
-  await requireTriggerAccess(github, repo, actor, 'write');
+  const mode = match[1] || 'default';
   const { data } = await github.rest.repos.get(repo);
-  await getReadyPullRequest(github, repo, issue.number, data.default_branch);
+  const pr = await getReadyPullRequest(github, repo, issue.number, data.default_branch);
+  await requireCommentRequester(github, repo, actor, pr);
+  await requireMergeablePullRequest(github, repo, issue.number, data.default_branch, pr);
   await github.rest.actions.createWorkflowDispatch({
     ...repo, workflow_id: 'npu-ci.yml', ref: data.default_branch,
-    inputs: { pr_number: String(issue.number), ci_mode: match[1] || 'default', requested_by: actor },
+    inputs: { pr_number: String(issue.number), ci_mode: mode, requested_by: actor },
   });
 }
 
@@ -241,11 +264,12 @@ async function prepare({ github, context, core, env }) {
   const { pull_number, mode } = request(env);
   const actor = env.CI_TRIGGERING_ACTOR || context.actor;
   const dispatchedByBot = actor === 'github-actions[bot]';
-  const username = dispatchedByBot ? env.CI_REQUESTED_BY : actor;
-  await requireTriggerAccess(github, context.repo, username, dispatchedByBot ? 'write' : 'admin');
+  if (!dispatchedByBot) await requireTriggerAccess(github, context.repo, actor, 'admin');
   const { data: repo } = await github.rest.repos.get(context.repo);
   if (context.ref !== `refs/heads/${repo.default_branch}`) throw new Error('Run the default branch CI definition');
-  const pr = await getReadyPullRequest(github, context.repo, pull_number, repo.default_branch);
+  const requestedPr = await getReadyPullRequest(github, context.repo, pull_number, repo.default_branch);
+  if (dispatchedByBot) await requireCommentRequester(github, context.repo, env.CI_REQUESTED_BY, requestedPr);
+  const pr = await requireMergeablePullRequest(github, context.repo, pull_number, repo.default_branch, requestedPr);
   const { data: branch } = await github.rest.repos.getBranch({ ...context.repo, branch: pr.base.ref });
   for (const sha of [pr.head.sha, branch.commit.sha]) {
     if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error('Invalid source revision');
@@ -489,11 +513,6 @@ async function finalize({ github, context, core, env }) {
       if (pr.state !== 'open' || pr.draft || pr.head.sha !== env.CI_HEAD_SHA || pr.base.ref !== env.CI_BASE_REF) {
         stale = true;
         throw new Error('PR changed during CI; run again after updating the PR');
-      }
-      const { data: base } = await github.rest.repos.getBranch({ ...context.repo, branch: env.CI_BASE_REF });
-      if (base.commit.sha !== env.CI_BASE_SHA) {
-        stale = true;
-        throw new Error('Base changed during CI; update the PR and run again');
       }
     },
   });

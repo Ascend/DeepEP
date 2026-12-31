@@ -79,7 +79,8 @@ function mocks() {
   const failures = [];
   const outputs = {};
   const pr = {
-    state: 'open', draft: false, html_url: 'https://github.com/owner/DeepEP/pull/8',
+    state: 'open', draft: false, mergeable: true, html_url: 'https://github.com/owner/DeepEP/pull/8',
+    user: { login: 'pr-author' },
     head: { sha: env.CI_HEAD_SHA, repo: { full_name: 'fork/DeepEP' } }, base: { ref: 'main' },
   };
   const github = { rest: {
@@ -196,7 +197,29 @@ test('write collaborators can request the default suite or optional Auto suite',
   }
 });
 
-test('comment dispatch requires a valid command, write access and a ready PR', async () => {
+test('the PR author can run either NPU suite without write access', async () => {
+  for (const [command, mode] of [['/run-npu-ci', 'default'], ['/run-npu-ci auto', 'auto']]) {
+    const m = mocks();
+    m.context.actor = 'PR-Author';
+    m.context.payload.comment.body = command;
+    m.github.rest.repos.getCollaboratorPermissionLevel = async () => assert.fail('unexpected collaborator lookup');
+    await dispatchFromComment(m);
+    assert.deepEqual(m.dispatches[0].inputs, {
+      pr_number: '8', ci_mode: mode, requested_by: 'PR-Author',
+    });
+
+    m.context.actor = 'github-actions[bot]';
+    m.env = { ...env, CI_MODE: mode, CI_TRIGGERING_ACTOR: m.context.actor, CI_REQUESTED_BY: 'PR-Author' };
+    await prepare(m);
+    assert.equal(m.outputs.head_sha, env.CI_HEAD_SHA);
+
+    m.env.CI_REQUESTED_BY = 'other-user';
+    m.github.rest.repos.getCollaboratorPermissionLevel = async () => ({ data: { permission: 'none' } });
+    await assert.rejects(prepare(m), /write access/);
+  }
+});
+
+test('comment dispatch requires a valid command, an authorized requester and a ready PR', async () => {
   const m = mocks();
   for (const suffix of ['quick', 'full', 'direct', 'default', 'unsupported', 'auto extra']) {
     m.context.payload.comment.body = `/run-npu-ci ${suffix}`;
@@ -211,10 +234,42 @@ test('comment dispatch requires a valid command, write access and a ready PR', a
       await assert.rejects(dispatchFromComment(m), /write access/);
     }
   }
-  m.github.rest.repos.getCollaboratorPermissionLevel = async () => ({ data: { permission: 'write' } });
+  m.context.actor = 'pr-author';
   m.pr.draft = true;
   await assert.rejects(dispatchFromComment(m), /ready PR/);
   assert.equal(m.dispatches.length, 0);
+});
+
+test('both NPU suites accept a behind PR and reject conflicts before dispatch or device checks', async () => {
+  for (const [command, mode] of [['/run-npu-ci', 'default'], ['/run-npu-ci auto', 'auto']]) {
+    const m = mocks();
+    m.context.actor = 'pr-author';
+    m.context.payload.comment.body = command;
+    m.env = { ...env, CI_MODE: mode, CI_TRIGGERING_ACTOR: 'github-actions[bot]', CI_REQUESTED_BY: 'pr-author' };
+    m.pr.mergeable_state = 'behind';
+    await dispatchFromComment(m);
+    await prepare(m);
+    assert.equal(m.dispatches.length, 1);
+    assert.equal(m.outputs.head_sha, env.CI_HEAD_SHA);
+
+    m.pr.mergeable = false;
+    m.pr.mergeable_state = 'dirty';
+    m.statuses.length = 0;
+    await assert.rejects(dispatchFromComment(m), /merge conflicts/);
+    await assert.rejects(prepare(m), /merge conflicts/);
+    assert.equal(m.dispatches.length, 1);
+    assert.deepEqual(m.statuses, []);
+  }
+});
+
+test('comment dispatch waits for GitHub to compute mergeability', async () => {
+  const m = mocks();
+  m.context.payload.comment.body = '/run-npu-ci';
+  let reads = 0;
+  m.github.rest.pulls.get = async () => ({ data: { ...m.pr, mergeable: ++reads === 1 ? null : true } });
+  await dispatchFromComment(m);
+  assert.equal(reads, 2);
+  assert.equal(m.dispatches.length, 1);
 });
 
 test('prepare checks the current authorizer and default branch definition', async () => {
@@ -809,8 +864,8 @@ test('publish failures for missing artifacts, canceled jobs and changed PRs', as
     const getBranch = m.github.rest.repos.getBranch;
     m.github.rest.repos.getBranch = async () => ({ data: { commit: { sha: 'c'.repeat(40) } } });
     await finalize(m);
-    assert.match(m.statuses.at(-1).description, /Base changed/);
-    assert.match(m.comments.at(-1).body, /已过期/);
+    assert.ok(m.statuses.slice(-defaultContexts.length).every(s => s.state === 'success' && s.sha === env.CI_HEAD_SHA));
+    assert.doesNotMatch(m.comments.at(-1).body, /已过期/);
     m.github.rest.repos.getBranch = getBranch;
     const rankReport = path.join(workspace, 'reports/default/mesh_pcie-combine-t257/rank-1.json');
     const rank = JSON.parse(fs.readFileSync(rankReport, 'utf8'));
