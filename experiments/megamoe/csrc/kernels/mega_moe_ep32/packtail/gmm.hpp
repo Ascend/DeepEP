@@ -61,10 +61,6 @@ struct Plan {
     __aicore__ inline void tick(unsigned, unsigned) {}
     __aicore__ inline void log(unsigned, unsigned, unsigned) {}
 #endif
-    __aicore__ inline unsigned active() const
-    {
-        return units;
-    }
     __aicore__ inline unsigned smallCount(unsigned width) const
     {
         return (units * width + lanes - 1U - lane) / lanes;
@@ -73,36 +69,26 @@ struct Plan {
     {
         return units < 20U ? smallCount(12U) : (lane < 6U ? 7U : 9U);
     }
-    __aicore__ inline unsigned earlyD() const
-    {
-        return 25U;
-    }
+    static constexpr unsigned earlyDownTiles = 25U;
     __aicore__ inline unsigned dcount() const
     {
         if (units < 20U)
             return smallCount(16U);
-        const unsigned tail = 320 - 6 * earlyD();
-        return lane < 6 ? earlyD() : tail / 22 + (lane - 6 < tail % 22);
+        const unsigned tail = 320 - 6 * earlyDownTiles;
+        return lane < 6 ? earlyDownTiles : tail / 22 + (lane - 6 < tail % 22);
     }
     __aicore__ inline unsigned utile(unsigned j) const
     {
         if (units < 20U)
             return j * lanes + lane;
-        // Preserve every N256 block and the original whole M dimension.
-        constexpr unsigned allRounds = 0U;
-        if (j < allRounds)
-            return j * 28U + lane;
-        const unsigned b = allRounds * 28U;
-        const unsigned offset = j - allRounds;
-        if (lane < 6U)
-            return b + 6U * offset + lane;
-        return b + (7U - allRounds) * 6U + 22U * offset + lane - 6U;
+        // First six lanes take seven tiles each, the remaining 22 take nine.
+        return lane < 6U ? 6U * j + lane : 42U + 22U * j + lane - 6U;
     }
     __aicore__ inline unsigned dtile(unsigned j) const
     {
         if (units < 20U)
             return j * lanes + lane;
-        const unsigned head = 6U * earlyD(), suffix = head - 144U;
+        const unsigned head = 6U * earlyDownTiles, suffix = head - 144U;
         unsigned t = lane < 6U ? 6U * j + lane : head + 22U * j + lane - 6U;
         if (t < 144U)
             return t;
@@ -123,7 +109,7 @@ struct Plan {
     {
         // Do not assign fractional quantization owners to empty row slices.
         if (units < 20U)
-            return {0U, lane < active() ? 1U : 0U, lane};
+            return {0U, lane < units ? 1U : 0U, lane};
         const unsigned lanes = lane < 6 ? 6 : 22, l = lane < 6 ? lane : lane - 6, ne = lane < 6 ? cut : 20 - cut,
                        base = lane < 6 ? 0 : cut;
         const unsigned a = l * ne, b = a + ne;
@@ -407,8 +393,8 @@ struct QuantWork {
             hi = p.rows[e] + h * (half + 1U) / 2U;
             return;
         }
-        bool head = p.lane < 6;
-        unsigned n = head ? 6 : 22, l = head ? p.lane : p.lane - 6, range = head ? 9 : 11, base = head ? 0 : 9;
+        constexpr unsigned n = 22U, range = 11U, base = 9U;
+        const unsigned l = p.lane - 6U;
         unsigned x = l * range, y = x + range, local = x / n + object;
         e = base + local;
         unsigned a = x > local * n ? x - local * n : 0U, b = y > local * n + n ? n : y - local * n;
@@ -645,9 +631,7 @@ template <bool U> struct Produce {
                     q.cur = q.skip = 0U;
                 } else {
                     // A lane's D jobs 0..7 need Q0..2 and 8..15 need Q3..5.
-                    // Q6 is fully published while supplying job 14. Q7 and
-                    // Q8 may defer by zero or two more jobs per pair.
-                    const unsigned deadline = (13U + 0U * (p.lane / 2U)) * 6U + p.lane;
+                    const unsigned deadline = 13U * 6U + p.lane;
                     if (prev < deadline)
                         q.offer(p, 5U);
                     else if (prev == deadline)

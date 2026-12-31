@@ -201,9 +201,7 @@ __aicore__ inline void FirstPack(const AivJobContext& job, const MoeStageCommonC
         // One immutable publication per nonempty worker. Worker 0 also
         // certifies empty groups. Different workers never share a cacheline.
         if (a.count || !part) {
-#ifdef DEEPEP_MEGAMOE_TIMER
-            m.tick(13600 + q * 6 + g, part);
-#endif
+            PACKTAIL_TRACE(m.tick(13600 + q * 6 + g, part));
             WriteGmByPassDCache(FirstReady(m, c.rankId, q, g, part),
                                 (uint64_t(p.tilingData->hierarchicalSequence) << 32) | count);
         }

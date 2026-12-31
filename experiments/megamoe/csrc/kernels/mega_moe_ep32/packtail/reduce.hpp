@@ -117,30 +117,19 @@ __aicore__ inline void ReduceAndPostHierarchicalToken(const MoeStageCommonConfig
             auto* coeff = reinterpret_cast<__ubuf__ float*>(weights.GetPhyAddr());
             auto* out = reinterpret_cast<__ubuf__ float*>(sum.GetPhyAddr());
             switch (used) {
-            case 1:
-                asc_vf_call<SparseRemoteVF<1U>>(data, coeff, out, ids);
-                break;
-            case 2:
-                asc_vf_call<SparseRemoteVF<2U>>(data, coeff, out, ids);
-                break;
-            case 3:
-                asc_vf_call<SparseRemoteVF<3U>>(data, coeff, out, ids);
-                break;
-            case 4:
-                asc_vf_call<SparseRemoteVF<4U>>(data, coeff, out, ids);
-                break;
-            case 5:
-                asc_vf_call<SparseRemoteVF<5U>>(data, coeff, out, ids);
-                break;
-            case 6:
-                asc_vf_call<SparseRemoteVF<6U>>(data, coeff, out, ids);
-                break;
-            case 7:
-                asc_vf_call<SparseRemoteVF<7U>>(data, coeff, out, ids);
-                break;
-            case 8:
-                asc_vf_call<SparseRemoteVF<8U>>(data, coeff, out, ids);
-                break;
+#define REDUCE_CASE(N) \
+    case N: \
+        asc_vf_call<SparseRemoteVF<N>>(data, coeff, out, ids); \
+        break
+            REDUCE_CASE(1);
+            REDUCE_CASE(2);
+            REDUCE_CASE(3);
+            REDUCE_CASE(4);
+            REDUCE_CASE(5);
+            REDUCE_CASE(6);
+            REDUCE_CASE(7);
+            REDUCE_CASE(8);
+#undef REDUCE_CASE
             default:
                 trap();
             }

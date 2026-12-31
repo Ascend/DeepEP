@@ -47,9 +47,7 @@ struct PackTailOutput {
         if (tokenRange.count == 0U) {
             WaitUntilGmFlagEquals(ClosureSlot(params, 97U), params.tilingData->hierarchicalSequence);
             DataSyncBarrier<MemDsbT::DDR>();
-#ifdef DEEPEP_MEGAMOE_TIMER
-            params.peermemInfo.tick(14520U + GetBlockIdx(), 5);
-#endif
+            PACKTAIL_TRACE(params.peermemInfo.tick(14520U + GetBlockIdx(), 5));
             return;
         }
 
@@ -100,9 +98,7 @@ struct PackTailOutput {
         DataCopy(cached, localWeights[tokenRange.start * 8U], tokenRange.count * 8U);
         WaitUntilGmFlagEquals(ClosureSlot(params, 97U), params.tilingData->hierarchicalSequence);
         DataSyncBarrier<MemDsbT::DDR>();
-#ifdef DEEPEP_MEGAMOE_TIMER
-        params.peermemInfo.tick(14520U + GetBlockIdx(), 5);
-#endif
+        PACKTAIL_TRACE(params.peermemInfo.tick(14520U + GetBlockIdx(), 5));
         int32_t jobLen = static_cast<int32_t>(tokenRange.count);
         int32_t jobOffset = static_cast<int32_t>(tokenRange.start);
         GlobalTensor<bfloat16_t> output;
@@ -167,20 +163,14 @@ struct PackTailOutput {
                     unsigned location;
                     auto base = LocateResult(gm, common.rankId, seq, key, location);
                     mapped.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(base));
-#ifdef DEEPEP_MEGAMOE_TIMER
-                    reads += base != gm.combineSendPtr;
-#endif
+                    PACKTAIL_TRACE(reads += base != gm.combineSendPtr);
                     DataCopy(dst, mapped[location * 4096U], 4096U);
-#ifdef DEEPEP_MEGAMOE_TIMER
-                    ++localRows;
-#endif
+                    PACKTAIL_TRACE(++localRows);
                 }
                 if (incoming) {
                     RoceWaitCommit(commit, seq, HierarchicalGateway(common.rankId), nullptr, ~0U, t);
                     DataCopy(codes, part[uint64_t(t) * PartialStride(4096U)], RETURN_BYTES / 4U);
-#ifdef DEEPEP_MEGAMOE_TIMER
-                    ++arrivals;
-#endif
+                    PACKTAIL_TRACE(++arrivals);
                 }
                 SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID2>();
                 if (used >= banks)
@@ -193,61 +183,31 @@ struct PackTailOutput {
                 auto* rowPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(rows.GetPhyAddr());
                 auto* wPtr = reinterpret_cast<__ubuf__ float*>(weights.GetPhyAddr()) + i * 8U;
                 auto* codePtr = reinterpret_cast<__ubuf__ int8_t*>(codes.GetPhyAddr());
+                // A constant count lets the VF keep all eight weights in registers.
+#define FINISH_CASE(N, REMOTE) \
+    case (N) + 9U * (REMOTE): \
+        asc_vf_call<CompactFinishVF<N, 4128U, REMOTE>>(rowPtr, wPtr, partial, codePtr, positions); \
+        break
                 switch (rowCount + 9U * unsigned(incoming)) {
-                case 0:
-                    asc_vf_call<CompactFinishVF<0U, 4128U, false>>(rowPtr, wPtr, partial, codePtr, positions);
-                    break;
-                case 1:
-                    asc_vf_call<CompactFinishVF<1U, 4128U, false>>(rowPtr, wPtr, partial, codePtr, positions);
-                    break;
-                case 2:
-                    asc_vf_call<CompactFinishVF<2U, 4128U, false>>(rowPtr, wPtr, partial, codePtr, positions);
-                    break;
-                case 3:
-                    asc_vf_call<CompactFinishVF<3U, 4128U, false>>(rowPtr, wPtr, partial, codePtr, positions);
-                    break;
-                case 4:
-                    asc_vf_call<CompactFinishVF<4U, 4128U, false>>(rowPtr, wPtr, partial, codePtr, positions);
-                    break;
-                case 5:
-                    asc_vf_call<CompactFinishVF<5U, 4128U, false>>(rowPtr, wPtr, partial, codePtr, positions);
-                    break;
-                case 6:
-                    asc_vf_call<CompactFinishVF<6U, 4128U, false>>(rowPtr, wPtr, partial, codePtr, positions);
-                    break;
-                case 7:
-                    asc_vf_call<CompactFinishVF<7U, 4128U, false>>(rowPtr, wPtr, partial, codePtr, positions);
-                    break;
-                case 8:
-                    asc_vf_call<CompactFinishVF<8U, 4128U, false>>(rowPtr, wPtr, partial, codePtr, positions);
-                    break;
-                case 9:
-                    asc_vf_call<CompactFinishVF<0U, 4128U, true>>(rowPtr, wPtr, partial, codePtr, positions);
-                    break;
-                case 10:
-                    asc_vf_call<CompactFinishVF<1U, 4128U, true>>(rowPtr, wPtr, partial, codePtr, positions);
-                    break;
-                case 11:
-                    asc_vf_call<CompactFinishVF<2U, 4128U, true>>(rowPtr, wPtr, partial, codePtr, positions);
-                    break;
-                case 12:
-                    asc_vf_call<CompactFinishVF<3U, 4128U, true>>(rowPtr, wPtr, partial, codePtr, positions);
-                    break;
-                case 13:
-                    asc_vf_call<CompactFinishVF<4U, 4128U, true>>(rowPtr, wPtr, partial, codePtr, positions);
-                    break;
-                case 14:
-                    asc_vf_call<CompactFinishVF<5U, 4128U, true>>(rowPtr, wPtr, partial, codePtr, positions);
-                    break;
-                case 15:
-                    asc_vf_call<CompactFinishVF<6U, 4128U, true>>(rowPtr, wPtr, partial, codePtr, positions);
-                    break;
-                case 16:
-                    asc_vf_call<CompactFinishVF<7U, 4128U, true>>(rowPtr, wPtr, partial, codePtr, positions);
-                    break;
-                case 17:
-                    asc_vf_call<CompactFinishVF<8U, 4128U, true>>(rowPtr, wPtr, partial, codePtr, positions);
-                    break;
+                FINISH_CASE(0, false);
+                FINISH_CASE(1, false);
+                FINISH_CASE(2, false);
+                FINISH_CASE(3, false);
+                FINISH_CASE(4, false);
+                FINISH_CASE(5, false);
+                FINISH_CASE(6, false);
+                FINISH_CASE(7, false);
+                FINISH_CASE(8, false);
+                FINISH_CASE(0, true);
+                FINISH_CASE(1, true);
+                FINISH_CASE(2, true);
+                FINISH_CASE(3, true);
+                FINISH_CASE(4, true);
+                FINISH_CASE(5, true);
+                FINISH_CASE(6, true);
+                FINISH_CASE(7, true);
+                FINISH_CASE(8, true);
+#undef FINISH_CASE
                 default:
                     trap();
                 }
@@ -269,9 +229,7 @@ struct PackTailOutput {
         if (unsigned(AscendC::AtomicAdd(readers, int32_t(1))) >= 28U)
             trap();
         scratch.releasedInputs = true;
-#ifdef DEEPEP_MEGAMOE_TIMER
-        gm.tick(14520U + GetBlockIdx(), 6);
-#endif
+        PACKTAIL_TRACE(gm.tick(14520U + GetBlockIdx(), 6));
         for (unsigned k = 0; k < banks && k < used; ++k) {
             WaitFlag<HardEvent::V_MTE2>(static_cast<TEventID>(k));
             WaitFlag<HardEvent::MTE3_V>(static_cast<TEventID>(k));

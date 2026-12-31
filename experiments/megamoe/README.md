@@ -232,7 +232,7 @@ I1536、TopK8 预量化 INT8×INT4 的唯一前向入口。所有 rank 每轮使
 - [计算](csrc/kernels/mega_moe_ep32/packtail/gmm.hpp)按实际行数推进。首块到齐即可启动，
   无需等待其他专家。只有超出计算块容量才增加 M 块。28 个 AIC 与 AIV0 配合解码权重和计算，
   AIV1 推进通信。计算释放后，AIV0 与 AIV1 动态领取已就绪的回传任务。
-- [回传](csrc/kernels/mega_moe_ep32/packtail/return.hpp)保留原 token 身份和 TopK 槽。
+- [回传](csrc/kernels/mega_moe_ep32/stage/mega_moe_combine_pipeline.hpp)保留原 token 身份和 TopK 槽。
   [跨机规约](csrc/kernels/mega_moe_ep32/packtail/reduce.hpp)检查每个有效贡献的全部 17 个分片，
   按固定槽序加权并量化为 INT8。[输出](csrc/kernels/mega_moe_ep32/packtail/output.hpp)合入本机贡献并写回 BF16。
 

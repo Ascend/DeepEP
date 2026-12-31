@@ -16,9 +16,17 @@
 #include "kernels/mega_moe/catlass_gmm/liquid_gemm.hpp"
 #include "kernels/mega_moe/catlass_gmm/liquid_packtail.hpp"
 #include "kernels/mega_moe/stage/mega_moe_gmm2_combine.hpp"
+
+// Exclude the entire expression, including clock and metadata reads, from production kernels.
+#ifdef DEEPEP_MEGAMOE_TIMER
+#define PACKTAIL_TRACE(statement) statement
+#else
+#define PACKTAIL_TRACE(statement) ((void)0)
+#endif
+
 #include "kernels/mega_moe_ep32/packtail/input.hpp"
 #include "kernels/mega_moe_ep32/packtail/reduce.hpp"
-#include "kernels/mega_moe_ep32/packtail/return.hpp"
+#include "kernels/mega_moe_ep32/stage/mega_moe_combine_pipeline.hpp"
 #include "kernels/mega_moe_ep32/packtail/dispatch.hpp"
 #include "kernels/mega_moe_ep32/packtail/gmm.hpp"
 #include "kernels/mega_moe_ep32/packtail/output.hpp"
@@ -145,7 +153,7 @@ class PackTailForward
 #endif
         SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID2>();
     }
-    PackTailReturnPipeline combinePipeline_;
+    CrossExpertCombinePipeline combinePipeline_;
     // Reset on this core at the beginning of the invocation. No communication
     // scratch survives from the previous launch. Never inspect a peer's state.
     uint32_t openReturns_ = 0, returnCursor_ = 0, nextPage_[20]{};
@@ -163,8 +171,27 @@ class PackTailForward
     unsigned held_ = 0, queued_[20]{};
 #ifdef DEEPEP_MEGAMOE_TIMER
     uint64_t whenObserved_[20]{}, whenWon_[20]{};
-#endif
-#ifdef DEEPEP_MEGAMOE_TIMER
+    __aicore__ inline int64_t BeginReturn(unsigned rec, unsigned worker, unsigned role, unsigned e,
+                                          unsigned first, unsigned count, uint64_t observed, uint64_t won)
+    {
+        const auto& gm = params_.peermemInfo;
+        const unsigned seq = params_.tilingData->hierarchicalSequence;
+        gm.flow(rec, 0, seq);
+        gm.flow(rec, 1, worker * 2U + role + 1U);
+        gm.flow(rec, 2, first);
+        gm.flow(rec, 3, count);
+        gm.flow(rec, 4, observed);
+        gm.flow(rec, 5, won);
+        timer_.SetWave(e);
+        timer_.SetSlice(e, first, count);
+        return timer_.IssueStart();
+    }
+    __aicore__ inline void EndReturn(unsigned rec, int64_t issue)
+    {
+        params_.peermemInfo.tick(rec, 6);
+        timer_.RecordIssue(AscendTimer::AIV_COMBINE, issue);
+        timer_.ClearSlice();
+    }
     unsigned localRetire_[2]{};
 #endif
     __aicore__ inline void ReleaseGroup(unsigned bank)
@@ -214,15 +241,7 @@ class PackTailForward
         output.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(GetRankWinAddrWithOffset(peer, offset)));
 #ifdef DEEPEP_MEGAMOE_TIMER
         const unsigned rec = 13100U + e * 16U + s;
-        gm.flow(rec, 0, seq);
-        gm.flow(rec, 1, worker * 2U + role + 1U);
-        gm.flow(rec, 2, at);
-        gm.flow(rec, 3, count);
-        gm.flow(rec, 4, observed);
-        gm.flow(rec, 5, won);
-        timer_.SetWave(e);
-        timer_.SetSlice(e, at, count);
-        const auto issue = timer_.IssueStart();
+        const auto issue = BeginReturn(rec, worker, role, e, at, count, observed, won);
 #endif
         // Keep one-shot peer reads on the original bounded half mesh.
         // Only AIV0's late work may lend a result. Other groups remain pushes.
@@ -233,9 +252,7 @@ class PackTailForward
                                 (uint64_t(seq) << 32U) | (count << 16U) | at);
             DataSyncBarrier<MemDsbT::DDR>();
 #ifdef DEEPEP_MEGAMOE_TIMER
-            gm.tick(rec, 6);
-            timer_.RecordIssue(AscendTimer::AIV_COMBINE, issue);
-            timer_.ClearSlice();
+            EndReturn(rec, issue);
             gm.tick(rec, 7);
 #endif
             return true;
@@ -259,9 +276,7 @@ class PackTailForward
                 ++localTurn_;
             }
 #ifdef DEEPEP_MEGAMOE_TIMER
-            gm.tick(rec, 6);
-            timer_.RecordIssue(AscendTimer::AIV_COMBINE, issue);
-            timer_.ClearSlice();
+            EndReturn(rec, issue);
 #endif
             return true;
         }
@@ -286,17 +301,13 @@ class PackTailForward
             ++turns;
         }
 #ifdef DEEPEP_MEGAMOE_TIMER
-        gm.tick(rec, 6);
-        timer_.RecordIssue(AscendTimer::AIV_COMBINE, issue);
-        timer_.ClearSlice();
+        EndReturn(rec, issue);
 #endif
         for (unsigned bank = 0; bank < turns && bank < 2U; ++bank)
             WaitFlag<HardEvent::MTE3_MTE2>(static_cast<TEventID>(4U + bank));
         SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID2>();
 
-#ifdef DEEPEP_MEGAMOE_TIMER
-        gm.tick(rec, 7);
-#endif
+        PACKTAIL_TRACE(gm.tick(rec, 7));
         return true;
     }
     __aicore__ inline bool OfferReturn(unsigned worker, unsigned role)
@@ -428,22 +439,11 @@ class PackTailForward
                 trap();
 #ifdef DEEPEP_MEGAMOE_TIMER
             const unsigned rec = 14600U + 28U * e + piece;
-            gm.flow(rec, 0, seq);
-            gm.flow(rec, 1, worker * 2U + role + 1U);
-            gm.flow(rec, 2, owned.start);
-            gm.flow(rec, 3, owned.count);
-            gm.flow(rec, 4, observed);
-            gm.flow(rec, 5, won);
-
-            timer_.SetWave(e);
-            timer_.SetSlice(e, owned.start, owned.count);
-            const auto issue = timer_.IssueStart();
+            const auto issue = BeginReturn(rec, worker, role, e, owned.start, owned.count, observed, won);
 #endif
             combinePipeline_.IssueSlice(commonConfig_, params_, state, 0U, owned, step);
 #ifdef DEEPEP_MEGAMOE_TIMER
-            gm.tick(rec, 6);
-            timer_.RecordIssue(AscendTimer::AIV_COMBINE, issue);
-            timer_.ClearSlice();
+            EndReturn(rec, issue);
 #endif
             return true;
         }
@@ -458,9 +458,7 @@ class PackTailForward
         const auto start = timer_.IssueStart();
 #endif
         combinePipeline_.Drain();
-#if defined(DEEPEP_MEGAMOE_TIMER)
-        timer_.RecordIssue(AscendTimer::AIV_COMBINE_DRAIN, start);
-#endif
+        PACKTAIL_TRACE(timer_.RecordIssue(AscendTimer::AIV_COMBINE_DRAIN, start));
     }
     __aicore__ inline void ProgressReturns()
     {
@@ -497,9 +495,7 @@ class PackTailForward
 #endif
                 if (TryProgressHierarchicalReducedCombine(commonConfig_, params_, progress, lane, scratch, 1U,
                                                           issued ? 4U : 1U)) {
-#ifdef DEEPEP_MEGAMOE_TIMER
-                    timer_.RecordIssue(AscendTimer::AIV_GATEWAY_PROGRESS, progressStart);
-#endif
+                    PACKTAIL_TRACE(timer_.RecordIssue(AscendTimer::AIV_GATEWAY_PROGRESS, progressStart));
                     continue;
                 }
             }
@@ -625,9 +621,7 @@ class PackTailForward
                 auto* readyRole = PackTailDispatch::word(HyMap(params_.peermemInfo), 409600U + 64U * plan.lane);
                 WriteGmByPassDCache(readyRole, (uint64_t(plan.seq) << 32U) | uint64_t(1));
                 DataSyncBarrier<MemDsbT::DDR>();
-#ifdef DEEPEP_MEGAMOE_TIMER
-                params_.peermemInfo.tick(14432U + plan.lane, 0);
-#endif
+                PACKTAIL_TRACE(params_.peermemInfo.tick(14432U + plan.lane, 0));
                 while (openReturns_)
                     OfferReturn(plan.lane, 0U);
                 DrainCombine();
@@ -689,9 +683,7 @@ class PackTailForward
                 m.flow(1024 + q, 4, commonConfig_.tokenNum * (q + 1) / 8 - commonConfig_.tokenNum * q / 8);
 #endif
                 PostHierarchicalPayloadLane(commonConfig_, params_, q);
-#ifdef DEEPEP_MEGAMOE_TIMER
-                m.tick(1024 + q, 1);
-#endif
+                PACKTAIL_TRACE(m.tick(1024 + q, 1));
             }
             PipeBarrier<PIPE_ALL>();
             timer_.End(AscendTimer::AIV_QUANT);
@@ -742,18 +734,14 @@ class PackTailForward
                 for (unsigned k = 0; k < shards; ++k)
                     WaitUntilGmFlagEquals(joins + 16U * k, required);
                 DataSyncBarrier<MemDsbT::DDR>();
-#ifdef DEEPEP_MEGAMOE_TIMER
-                gateGm.tick(14520U + gateJob, 2);
-#endif
+                PACKTAIL_TRACE(gateGm.tick(14520U + gateJob, 2));
                 const unsigned host = (rankId_ & 16U);
                 const uint64_t off = params_.peermemInfo.closurePtr - params_.peermemInfo.rankSyncInWorldPtr +
                                      (80U + (rankId_ & 15U)) * HIERARCHICAL_FLAG_BYTES;
                 for (unsigned pid = blockIdx_; pid < 16U; pid += fan)
                     WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(g_winRankAddr_[host + pid] + off),
                                         int32_t(seq));
-#ifdef DEEPEP_MEGAMOE_TIMER
-                gateGm.tick(14520U + gateJob, 3);
-#endif
+                PACKTAIL_TRACE(gateGm.tick(14520U + gateJob, 3));
                 // Poll exclusively local GM. One writer per remote epoch line.
                 for (unsigned pid = blockIdx_; pid < 16U; pid += fan)
                     WaitUntilGmFlagEquals(ClosureSlot(params_, 80U + pid), seq);
@@ -766,9 +754,7 @@ class PackTailForward
                     WriteGmByPassDCache(ClosureSlot(params_, 97U), int32_t(seq));
                 }
             }
-#ifdef DEEPEP_MEGAMOE_TIMER
-            gateGm.tick(14520U + gateJob, 4);
-#endif
+            PACKTAIL_TRACE(gateGm.tick(14520U + gateJob, 4));
             if (IsHierarchicalCombineOwner(params_.tilingData, aivJob_.jobIndex)) {
                 // Routed and shared producers have released their local L1/UB resources.
                 // Finish this QP's reductions before export, including on BF16 AIV1 owners.
@@ -779,9 +765,7 @@ class PackTailForward
                 DrainHierarchicalReducedCombine(commonConfig_, params_, hierarchicalCombine_,
                                                 HierarchicalCombineLane(params_.tilingData, aivJob_.jobIndex),
                                                 HierarchicalRoceScratch(params_));
-#if defined(DEEPEP_MEGAMOE_TIMER)
-                timer_.RecordIssue(AscendTimer::AIV_GATEWAY_DRAIN, drainStart);
-#endif
+                PACKTAIL_TRACE(timer_.RecordIssue(AscendTimer::AIV_GATEWAY_DRAIN, drainStart));
             }
             timer_.Start(AscendTimer::AIV_EXPORT_SYNC);
             ExportCounts();
@@ -798,9 +782,7 @@ class PackTailForward
             if (aivJob_.jobIndex == 1U) {
                 WaitUntilGmFlagEquals(ClosureSlot(params_, 97U), params_.tilingData->hierarchicalSequence);
                 DataSyncBarrier<MemDsbT::DDR>();
-#ifdef DEEPEP_MEGAMOE_TIMER
-                params_.peermemInfo.tick(14520U + aivJob_.jobIndex, 5);
-#endif
+                PACKTAIL_TRACE(params_.peermemInfo.tick(14520U + aivJob_.jobIndex, 5));
             }
             if (aivJob_.jobIndex == 1U) {
                 auto* scratch = HierarchicalRoceScratch(params_);
@@ -823,9 +805,7 @@ class PackTailForward
                 RoceFinishOutstanding(HierarchicalGateway(rankId_), HierarchicalRoceScratch(params_),
                                       HierarchicalCombineLane(params_.tilingData, aivJob_.jobIndex) + 1U);
 
-#if defined(DEEPEP_MEGAMOE_TIMER)
-                timer_.RecordIssue(AscendTimer::AIV_RETURN_CQ, cqStart);
-#endif
+                PACKTAIL_TRACE(timer_.RecordIssue(AscendTimer::AIV_RETURN_CQ, cqStart));
             } else {
 
                 timer_.Start(AscendTimer::AIV_UNPERMUTE);
@@ -850,9 +830,7 @@ class PackTailForward
             }
             DataSyncBarrier<MemDsbT::DDR>();
             if (g < 16U && BorrowedResult(rankId_, dst)) {
-#ifdef DEEPEP_MEGAMOE_TIMER
-                m.tick(15300U + g, 0);
-#endif
+                PACKTAIL_TRACE(m.tick(15300U + g, 0));
                 // Local readers only. No host-wide or cross-host SyncAll.
                 WaitUntilGmFlagEquals(endReads, 28);
                 DataSyncBarrier<MemDsbT::DDR>();
@@ -864,13 +842,9 @@ class PackTailForward
                 SyncFuncStatic<HardEvent::S_MTE3, SYNC_EVENT_ID2>();
                 DataCopy(out, release, 4U);
                 SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID2>();
-#ifdef DEEPEP_MEGAMOE_TIMER
-                m.tick(15300U + g, 1);
-#endif
+                PACKTAIL_TRACE(m.tick(15300U + g, 1));
                 (void)PackTailDispatch::await(HyMap(m), ack + g * 64U, seq);
-#ifdef DEEPEP_MEGAMOE_TIMER
-                m.tick(15300U + g, 2);
-#endif
+                PACKTAIL_TRACE(m.tick(15300U + g, 2));
             }
         }
 #endif
@@ -882,3 +856,5 @@ class PackTailForward
 };
 
 } // namespace MegaMoeImpl
+
+#undef PACKTAIL_TRACE

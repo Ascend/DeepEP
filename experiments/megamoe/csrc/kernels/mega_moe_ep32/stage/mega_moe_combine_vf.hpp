@@ -165,108 +165,45 @@ constexpr AscendC::Reg::CastTrait FINAL_BF16 = {
     AscendC::Reg::MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};
 
 #ifdef DEEPEP_EP32_TOKEN_INT8
-template <unsigned N>
+// Keep named registers in the VF. Both reductions walk the packed three-bit
+// slot indices in order. The final merge reserves row zero for the result.
+#define PACKTAIL_SLOTS(F, ...) \
+    F(0, __VA_ARGS__) F(1, __VA_ARGS__) F(2, __VA_ARGS__) F(3, __VA_ARGS__) \
+    F(4, __VA_ARGS__) F(5, __VA_ARGS__) F(6, __VA_ARGS__) F(7, __VA_ARGS__)
+#define PACKTAIL_WEIGHT(K, LOAD) \
+    RegTensor<float> w##K; \
+    if constexpr (Count > K) LOAD<float, LoadDist::DIST_BRC_B32>(w##K, weights + ((positions >> (3U * K)) & 7U));
+#define PACKTAIL_ADD(K, STRIDE, BASE) \
+    if constexpr (Count > K) AddOutputRow<(BASE == 1U && K == 0)>(sum, rows + (BASE + K) * STRIDE + i, w##K, active);
+
+template <unsigned Count>
 __simd_vf__ inline void SparseRemoteVF(__ubuf__ bfloat16_t* rows, __ubuf__ float* weights, __ubuf__ float* out,
-                                       uint32_t ids)
+                                       uint32_t positions)
 {
     using namespace AscendC::Reg;
-    static_assert(N >= 1 && N <= 8 && RETURN_H == 4096U);
+    static_assert(Count >= 1 && Count <= 8 && RETURN_H == 4096U);
     auto active = CreateMask<float, MaskPattern::ALL>();
-    RegTensor<float> w0;
-    if constexpr (N > 0U)
-        LoadAlign<float, LoadDist::DIST_BRC_B32>(w0, weights + ((ids >> 0U) & 7U));
-    RegTensor<float> w1;
-    if constexpr (N > 1U)
-        LoadAlign<float, LoadDist::DIST_BRC_B32>(w1, weights + ((ids >> 3U) & 7U));
-    RegTensor<float> w2;
-    if constexpr (N > 2U)
-        LoadAlign<float, LoadDist::DIST_BRC_B32>(w2, weights + ((ids >> 6U) & 7U));
-    RegTensor<float> w3;
-    if constexpr (N > 3U)
-        LoadAlign<float, LoadDist::DIST_BRC_B32>(w3, weights + ((ids >> 9U) & 7U));
-    RegTensor<float> w4;
-    if constexpr (N > 4U)
-        LoadAlign<float, LoadDist::DIST_BRC_B32>(w4, weights + ((ids >> 12U) & 7U));
-    RegTensor<float> w5;
-    if constexpr (N > 5U)
-        LoadAlign<float, LoadDist::DIST_BRC_B32>(w5, weights + ((ids >> 15U) & 7U));
-    RegTensor<float> w6;
-    if constexpr (N > 6U)
-        LoadAlign<float, LoadDist::DIST_BRC_B32>(w6, weights + ((ids >> 18U) & 7U));
-    RegTensor<float> w7;
-    if constexpr (N > 7U)
-        LoadAlign<float, LoadDist::DIST_BRC_B32>(w7, weights + ((ids >> 21U) & 7U));
+    PACKTAIL_SLOTS(PACKTAIL_WEIGHT, LoadAlign)
     for (uint32_t i = 0; i < RETURN_H; i += AscendC::GetVecLen() / sizeof(float)) {
         RegTensor<float> sum;
         Duplicate(sum, 0.0F, active);
-        if constexpr (N > 0U)
-            AddOutputRow<false>(sum, rows + 0U * 4352U + i, w0, active);
-        if constexpr (N > 1U)
-            AddOutputRow<false>(sum, rows + 1U * 4352U + i, w1, active);
-        if constexpr (N > 2U)
-            AddOutputRow<false>(sum, rows + 2U * 4352U + i, w2, active);
-        if constexpr (N > 3U)
-            AddOutputRow<false>(sum, rows + 3U * 4352U + i, w3, active);
-        if constexpr (N > 4U)
-            AddOutputRow<false>(sum, rows + 4U * 4352U + i, w4, active);
-        if constexpr (N > 5U)
-            AddOutputRow<false>(sum, rows + 5U * 4352U + i, w5, active);
-        if constexpr (N > 6U)
-            AddOutputRow<false>(sum, rows + 6U * 4352U + i, w6, active);
-        if constexpr (N > 7U)
-            AddOutputRow<false>(sum, rows + 7U * 4352U + i, w7, active);
+        PACKTAIL_SLOTS(PACKTAIL_ADD, 4352U, 0U)
         StoreAlign(out + i, sum, active);
     }
 }
+
+// The code-buffer argument is kept in the VF ABI. DecodeReturnVF has already populated remote.
 template <unsigned Count, unsigned Step, bool Incoming>
 __simd_vf__ inline void CompactFinishVF(__ubuf__ bfloat16_t* rows, __ubuf__ float* weights, __ubuf__ float* remote,
                                         __ubuf__ int8_t* codes, uint32_t positions)
 {
     using namespace AscendC::Reg;
     auto active = CreateMask<float, MaskPattern::ALL>();
-    RegTensor<float> w0;
-    if constexpr (Count > 0U)
-        AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w0, weights + ((positions >> 0U) & 7U));
-    RegTensor<float> w1;
-    if constexpr (Count > 1U)
-        AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w1, weights + ((positions >> 3U) & 7U));
-    RegTensor<float> w2;
-    if constexpr (Count > 2U)
-        AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w2, weights + ((positions >> 6U) & 7U));
-    RegTensor<float> w3;
-    if constexpr (Count > 3U)
-        AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w3, weights + ((positions >> 9U) & 7U));
-    RegTensor<float> w4;
-    if constexpr (Count > 4U)
-        AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w4, weights + ((positions >> 12U) & 7U));
-    RegTensor<float> w5;
-    if constexpr (Count > 5U)
-        AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w5, weights + ((positions >> 15U) & 7U));
-    RegTensor<float> w6;
-    if constexpr (Count > 6U)
-        AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w6, weights + ((positions >> 18U) & 7U));
-    RegTensor<float> w7;
-    if constexpr (Count > 7U)
-        AscendC::Reg::DataCopy<float, LoadDist::DIST_BRC_B32>(w7, weights + ((positions >> 21U) & 7U));
+    PACKTAIL_SLOTS(PACKTAIL_WEIGHT, AscendC::Reg::DataCopy)
     for (uint32_t i = 0; i < 4096U; i += AscendC::GetVecLen() / sizeof(float)) {
         RegTensor<float> sum, value;
         RegTensor<bfloat16_t> raw;
-        if constexpr (Count > 0U)
-            AddOutputRow<true>(sum, rows + 1U * Step + i, w0, active);
-        if constexpr (Count > 1U)
-            AddOutputRow<false>(sum, rows + 2U * Step + i, w1, active);
-        if constexpr (Count > 2U)
-            AddOutputRow<false>(sum, rows + 3U * Step + i, w2, active);
-        if constexpr (Count > 3U)
-            AddOutputRow<false>(sum, rows + 4U * Step + i, w3, active);
-        if constexpr (Count > 4U)
-            AddOutputRow<false>(sum, rows + 5U * Step + i, w4, active);
-        if constexpr (Count > 5U)
-            AddOutputRow<false>(sum, rows + 6U * Step + i, w5, active);
-        if constexpr (Count > 6U)
-            AddOutputRow<false>(sum, rows + 7U * Step + i, w6, active);
-        if constexpr (Count > 7U)
-            AddOutputRow<false>(sum, rows + 8U * Step + i, w7, active);
+        PACKTAIL_SLOTS(PACKTAIL_ADD, Step, 1U)
         if constexpr (Incoming) {
             if constexpr (Count == 0U)
                 LoadAlign(sum, remote + i);
@@ -280,6 +217,9 @@ __simd_vf__ inline void CompactFinishVF(__ubuf__ bfloat16_t* rows, __ubuf__ floa
         AscendC::Reg::DataCopy<bfloat16_t, StoreDist::DIST_PACK_B32>(rows + i, raw, active);
     }
 }
+#undef PACKTAIL_ADD
+#undef PACKTAIL_WEIGHT
+#undef PACKTAIL_SLOTS
 #endif
 
 __simd_vf__ inline void OutputStripeVF(__ubuf__ bfloat16_t* rows, __ubuf__ float* weights, __ubuf__ float* remote,

@@ -223,9 +223,7 @@ struct Producer {
             sizes.SetValue(e - 4U, (uint64_t(seq) << 32) | (direct(d, s, e) ? sizeWord(side, e) : 0U));
         txRecord(m, peers, d, request(s), sizes, 16U);
         asked |= 1U << side;
-#ifdef DEEPEP_MEGAMOE_TIMER
-        m.tick(14300U + (d & 15U), side);
-#endif
+        PACKTAIL_TRACE(m.tick(14300U + (d & 15U), side));
     }
     __aicore__ inline void advance(unsigned phase)
     {
@@ -458,9 +456,7 @@ struct Consumer {
             trap();
         if (done != 11U)
             return;
-#ifdef DEEPEP_MEGAMOE_TIMER
-        m.tick(14100 + e, 0);
-#endif
+        PACKTAIL_TRACE(m.tick(14100 + e, 0));
         DataSyncBarrier<MemDsbT::DDR>();
         unsigned both = ReadGmByPassDCache(counter(home, e));
         unsigned n = (both & 65535U) + (both >> 16);
@@ -771,11 +767,7 @@ __aicore__ inline void returns(const Params& p, HierarchicalCombineProgress& pro
     DataSyncBarrier<MemDsbT::DDR>();
     prog.initialized = true;
 }
-#ifdef DEEPEP_MEGAMOE_TIMER
-#define PACKTAIL_MARK(i) m.tick(14000U + g, i)
-#else
-#define PACKTAIL_MARK(i) ((void)0)
-#endif
+#define PACKTAIL_MARK(i) PACKTAIL_TRACE(m.tick(14000U + g, i))
 template <typename Send>
 __aicore__ inline void run(const Params& p, const MoeStageCommonConfig& c, unsigned g, GM_ADDR* peers,
                            HierarchicalCombineProgress& prog, const BlockWorkspaceContext& workspace, Send& send)
@@ -816,9 +808,7 @@ __aicore__ inline void run(const Params& p, const MoeStageCommonConfig& c, unsig
             trap();
         tx.advance(4);
         PACKTAIL_MARK(5);
-#ifdef DEEPEP_MEGAMOE_TIMER
-        m.flow(14300 + g, 2, tx.localSent - 6U);
-#endif
+        PACKTAIL_TRACE(m.flow(14300 + g, 2, tx.localSent - 6U));
         tx.late();
         // Before a return can reuse any low-UB bytes. All outstanding URMA
         // descriptors refer to registered GM, not the local routing buckets.
@@ -826,13 +816,9 @@ __aicore__ inline void run(const Params& p, const MoeStageCommonConfig& c, unsig
         // All nonempty UDMA batches have been submitted. Only registered GM sources remain live.
         (void)await(home, 55040U, seq);
         PipeBarrier<PIPE_ALL>();
-#ifdef DEEPEP_MEGAMOE_TIMER
-        m.tick(15360U + g, 0);
-#endif
+        PACKTAIL_TRACE(m.tick(15360U + g, 0));
         send(g);
-#ifdef DEEPEP_MEGAMOE_TIMER
-        m.tick(15360U + g, 1);
-#endif
+        PACKTAIL_TRACE(m.tick(15360U + g, 1));
         if (rank != d)
             aclshmemx_udma_qp_quiet(int(d), 0U);
         PACKTAIL_MARK(6);
