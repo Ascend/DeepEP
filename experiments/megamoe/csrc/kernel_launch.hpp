@@ -39,6 +39,16 @@ extern "C" void mega_moe_w8a8_training_forward_do(uint32_t block_dim, uint32_t u
 extern "C" void mega_moe_w8a8_backward_do(uint32_t blocks, uint32_t ub_bytes, void* stream,
                                           const MegaMoeTrainW8A8::TrainParams* params, uint64_t ffts, uint8_t* timer);
 
+extern "C" void mega_moe_optimized_kernel_do(
+    uint32_t block_dim, uint32_t ub_bytes, void* stream, bool is_a8w4, uint8_t* context, uint8_t* x, uint8_t* x_scales,
+    uint8_t* topk_ids, uint8_t* topk_weights, uint8_t* weight1, uint8_t* weight2, uint8_t* weight_scales1,
+    uint8_t* weight_scales2, uint8_t* shared_weight1, uint8_t* shared_weight2, uint8_t* shared_weight_scales1,
+    uint8_t* shared_weight_scales2, uint8_t* y, uint8_t* expert_token_nums, uint8_t* workspace, uint8_t* timer,
+    const uint8_t* tiling_host, uint64_t ffts_addr, bool compute_replay, uint8_t* x_fp4, uint8_t* x_fp4_sf);
+#if !DEEPEP_MEGAMOE_WAVE_28
+extern "C" decltype(mega_moe_optimized_kernel_do) mega_moe_optimized_kernel_do_28;
+#endif
+
 extern "C" void mega_moe_bf16_forward_kernel_do(uint32_t block_dim, void* stream, uint8_t* context, uint8_t* x,
                                                 uint8_t* topk_ids, uint8_t* topk_weights, uint8_t* weight1,
                                                 uint8_t* weight2, uint8_t* y, uint8_t* expert_token_nums,
