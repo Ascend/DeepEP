@@ -357,9 +357,21 @@ public:
                           uint64_t(expert) * elements * sizeof(bfloat16_t);
         GM_ADDR dstBase = windows[peer] + desc_.baseOffset + desc_.weightOffset[matrix_] +
                           uint64_t(slot) * elements * sizeof(bfloat16_t);
-        CopyStripePingPong(dstBase, srcBase, cursor.Plane(), uint64_t(stripe_) * kStripeColumns * cursor.Depth(),
+        const uint64_t stripeOffset = uint64_t(stripe_) * kStripeColumns * cursor.Depth();
+        CopyStripePingPong(dstBase, srcBase, cursor.Plane(), stripeOffset,
                            cursor.HalfElements(), matrix_ ? 1U : 2U, worker_, desc_.workers, hidden_, world_,
                            desc_.physical, true);
+        // On multi-node fabrics, fence posted remote MTE3 stripe writes in peer
+        // HBM with a non-posted readback before publishing InboxReady via Scalar.
+        const StripeSlice slice = WorkerStripeSlice(cursor.HalfElements(), worker_, desc_.workers);
+        if (slice.count > 0ULL) {
+            const uint64_t lastHalf = matrix_ ? 0ULL : 1ULL;
+            const uint64_t lastElem =
+                (lastHalf * cursor.Plane() + stripeOffset + slice.begin + slice.count - 1ULL) & ~1ULL;
+            const uint32_t fence =
+                AscendC::ReadGmByPassDCache(reinterpret_cast<__gm__ uint32_t*>(dstBase) + (lastElem / 2ULL));
+            if (fence == 0x5a5a5a5aU) AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+        }
         AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
         AscendC::WriteGmByPassDCache(desc_.InboxReady(windows[peer], matrix_, slot, worker_), int32_t(stripe_ + 1));
         AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
@@ -426,7 +438,10 @@ public:
                 peerWindows[rank_], matrix, slot - descriptor_.home, worker_)) < static_cast<int32_t>(cursor_.stripe + 1)) {
             return false;  // The caller can dispatch, push or release credits meanwhile.
         }
-        if (pushed) AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+        if (pushed) {
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
+            AscendC::SyncFunc<AscendC::HardEvent::S_MTE2>();
+        }
         const auto stage = matrix ? MegaMoeTrainTimer::AIV_W2_STRIPE_READY : MegaMoeTrainTimer::AIV_W1_STRIPE_READY;
         const uint32_t stripeStart = cursor_.stripe * kStripeColumns;
         const uint32_t source = static_cast<uint32_t>(logical) / descriptor_.home;
@@ -444,10 +459,12 @@ public:
             GM_ADDR srcSlot = sourceBase + uint64_t(pushed ? slot - descriptor_.home : expert) * elements * sizeof(bfloat16_t);
             GM_ADDR dstSlot = (matrix == 0U ? weight1 : weight2) +
                               uint64_t(slot - replicaWeightOffset) * elements * sizeof(bfloat16_t);
+            // Remote OwnerPush writes into our local symmetric inbox bypassing
+            // local L2 cache; always read pushed stripes with CACHE_MODE_DISABLE.
             CopyStripePingPong(dstSlot, srcSlot, cursor_.Plane(),
                                uint64_t(cursor_.stripe) * kStripeColumns * cursor_.Depth(), cursor_.HalfElements(),
                                matrix ? 1U : 2U, worker_, descriptor_.workers, hidden_, world_, descriptor_.physical,
-                               pushed || source == rank_);
+                               !pushed && source == rank_);
             AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
             AscendC::WriteGmByPassDCache(descriptor_.Ready(matrix, slot, worker_),
                                          static_cast<int32_t>(cursor_.stripe + 1));

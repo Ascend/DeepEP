@@ -1028,7 +1028,7 @@ __aicore__ inline void MegaMoeBF16Forward<TopkWeightT>::CopyWavePayload(uint32_t
         if (params_.workspaceInfo.ptrA) {
             MegaMoeReplicaForward::CopyContiguousPingPong(
                 params_.workspaceInfo.ptrA + savedRow * k_ * sizeof(bfloat16_t), dst,
-                uint64_t(rows) * k_, k_, worldSize_, expertPerRank_, true);
+                uint64_t(rows) * k_, k_, worldSize_, expertPerRank_, false);
         }
         if (waveWeights_ && !paired) {
             auto* weights = params_.peermemInfo.ptrRoutedTopkWeights + uint64_t(sourceRow) * sizeof(TopkWeightT);

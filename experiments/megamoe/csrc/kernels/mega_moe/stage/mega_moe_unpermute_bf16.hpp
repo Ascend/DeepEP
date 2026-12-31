@@ -146,6 +146,7 @@ __aicore__ inline bool TryUnpermute(GM_ADDR indicesAddr, GM_ADDR expandedXAddr, 
     GlobalTensor<bfloat16_t> output, shared;
     indicesGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(indicesAddr));
     expandedX.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(expandedXAddr));
+    expandedX.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(outputAddr));
 
     if (sharedAddr) shared.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(sharedAddr));
@@ -265,6 +266,7 @@ __aicore__ inline void UnpermuteByHiddenChunk(GM_ADDR indicesAddr, GM_ADDR expan
     GlobalTensor<bfloat16_t> output, shared;
     indices.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(indicesAddr));
     expandedX.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(expandedXAddr));
+    expandedX.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(outputAddr));
 
     if (sharedAddr) shared.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(sharedAddr));
