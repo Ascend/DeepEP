@@ -930,7 +930,7 @@ def test_shared_ll_heap_geometry(monkeypatch, bank_mib, ordinary, expected):
     views = [SimpleNamespace(uses_ll=True, _mte_symm_bytes=(38 + 2 * size) << 20, _wave_rows=0) for size in bank_mib]
     other = SimpleNamespace(uses_ll=False, _mte_symm_bytes=ordinary << 20, _wave_rows=0)
     layers = [views[0], other, *views[1:]] if ordinary else views
-    total, _ = _layout_views(layers, True, 1 << 30)
+    total, _ = _layout_views(layers, 1 << 30)
     assert total == expected << 20
     if ordinary:
         assert other._ll_heap_offset + other._mte_symm_bytes == total
@@ -1787,5 +1787,22 @@ def test_mixed_different_capacity_protocol_bound(backend, mixed):
         owner.prepare(40)
         assert owner.main.a8w4._prepared_protocol.bound == 128
         assert owner.draft.a8w4._prepared_protocol.bound == 80
+    finally:
+        owner.destroy()
+
+
+@pytest.mark.parametrize("cores", [28, 32])
+@pytest.mark.parametrize("full", [500, 600])
+def test_multi_precision_main_partitions_only_when_needed(backend, mixed, cores, full):
+    backend.ext._is_28_core = lambda: cores == 28
+    backend.ext.max_workspace_bytes = lambda *a, **kw: a[5] * 2
+    backend.ext.buffer_size = lambda *a, **kw: (300 if kw.get("double_combine") else full) << 20
+    owner = mixed(4096, modes=("a8w4", "a4w4"))
+    try:
+        owner.prepare(4096)
+        assert owner.symmetric_buffer_bytes == (1000 if full == 500 else 600) << 20
+        for view in owner._layers:
+            assert view._wave_rows == (0 if full == 500 else 2048)
+            assert view._plan.bs == 4096
     finally:
         owner.destroy()

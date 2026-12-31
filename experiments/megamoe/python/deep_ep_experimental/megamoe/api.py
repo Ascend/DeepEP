@@ -218,7 +218,6 @@ class SymmBuffer:
     """
 
     _mixed_view = False
-    _dual_view = False
     _is_draft = False
     _workspace_peers = None
     _destroyed = False
@@ -546,7 +545,7 @@ class SymmBuffer:
                     and num_max_tokens_per_rank >= 4096
                     and (mma_type == "fp4xfp4" or (num_shared_experts and not self._allow_legacy))
                 )
-                can_slice = eligible and (self._use_28_core or self._dual_view or single)
+                can_slice = eligible and (self._use_28_core or self._mixed_view or single)
                 if prefer_compact:
                     # Keep two physical BF16 return banks within 1 GiB even
                     # for high fan-out shapes. buffer_size also checks metadata.

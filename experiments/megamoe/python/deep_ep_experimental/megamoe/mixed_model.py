@@ -31,11 +31,6 @@ class _View(api.SymmBuffer):
         raise RuntimeError("Destroy the mixed_model owner, not an individual layer")
 
 
-class _DualView(_View):
-    # Only dual sessions may partition an oversized 32-core MTE window.
-    _dual_view = True
-
-
 class _Views:
     """Prepare a single model or the complete session as one transaction."""
 
@@ -118,10 +113,9 @@ class _Model(_Views):
         self._scope = scope
         self.a8w4 = self.a4w4 = self.a8w8 = None
         shared = shape["num_shared_experts"]
-        view_type = _DualView if scope is not None else _View
         for name in modes:
             w4 = name != "a8w8"
-            view = view_type(
+            view = _View(
                 group,
                 **dict(shape, num_shared_experts=shared if w4 else 0),
                 **common,
@@ -134,7 +128,7 @@ class _Model(_Views):
         self._layers = tuple(getattr(self, name) for name in modes)
 
 
-def _layout_views(views, dual, budget):
+def _layout_views(views, budget):
     """Keep private LL prefixes contiguous, followed by one physical result pair.
 
     Ordinary Wave windows are outside the registered region. Account for the
@@ -151,12 +145,12 @@ def _layout_views(views, dual, budget):
         stride = max(pairs) // 2
         saved = sum(pairs) - 2 * stride
     windows = tuple((v._mte_symm_bytes, v._wave_rows) for v in views)
-    if dual:
+    if sum(size for size, _ in windows) > budget + saved:
         # The partitioner counts a result pair per LL view. Only one pair is
         # physical, so credit the saved bytes for both candidate layouts.
         available = budget + saved
         partition = api._partition_windows(views, available)
-        if partition != windows and views[0]._use_28_core:
+        if views[0]._use_28_core and any(v._is_draft for v in views):
             # Keep the main model's full windows when the draft's existing
             # split suffices. Never add extra draft passes to achieve this.
             keep_main = tuple(
@@ -265,7 +259,7 @@ class Mixed_model(_Views):
             # Keep the entire MTE/LL prefix within the device's 1 GiB limit.
             # Only main A8W4 can own URMA. Its queue metadata follows all views,
             # including the shared LL result banks and the main MTE fallback.
-            total, windows = _layout_views(self._layers, dual, 1 << 30)
+            total, windows = _layout_views(self._layers, 1 << 30)
             urma = self.main.a8w4
             if urma is not None and urma._urma_capable:
                 backend = "urma"
