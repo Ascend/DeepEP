@@ -22,6 +22,7 @@ from .numerics import normalize_clamp
 if TYPE_CHECKING:
     from torch import Tensor
     from torch.distributed import ProcessGroup
+    from .weights import Int4Projection
 
     WeightPair = tuple[Tensor, Tensor]
 
@@ -100,7 +101,6 @@ class SymmBuffer:
         *,
         ranks_per_node: int = 0,
         topk_weights_type: int = 0,
-        quant_spec=None,
     ):
         import torch
         import torch.distributed as dist
@@ -137,17 +137,13 @@ class SymmBuffer:
                 # 当前整数路径独立建链，分组读取会使用额外的队列，暂不复用其他会话。
                 if base is not None or topk_weights_type != 0 or ranks_per_node not in (0, 16):
                     raise ValueError("INT8xINT4 requires a standalone EP16 buffer and post-GMM2 weights")
-                check_int4_config(group, num_experts, num_max_tokens_per_rank, num_topk,
-                                  hidden, intermediate_hidden, quant_spec)
-                self.quant_spec = quant_spec
+                check_int4_config(group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden)
                 self._grouped_reads = num_experts == 384 and os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE") != "elastic"
                 mode = os.getenv("DEEPEP_EP16_FIXPIPE", "joint")
                 fixpipe_modes = {"0": 0, "1": 1, "joint": 2}
                 if mode not in fixpipe_modes:
                     raise ValueError("DEEPEP_EP16_FIXPIPE must be 0, 1 or joint")
-                self.ep16_fixpipe = mode if self._grouped_reads and quant_spec[0].group_k == 64 else "0"
-            elif quant_spec is not None:
-                raise ValueError("quant_spec requires int8xint4")
+                self.ep16_fixpipe = mode if self._grouped_reads else "0"
             if hidden % h_align or intermediate_hidden % i_align:
                 raise ValueError(f"hidden must be divisible by {h_align}; intermediate_hidden by {i_align}")
             if self._backend_name == "ep32" and (mma_type != "fp8xfp4" or topk_weights_type != 0):
@@ -192,7 +188,7 @@ class SymmBuffer:
             self._urma_clos,
         )
         if int4 and error is None:
-            config += (tuple(vars(spec) for spec in quant_spec), self._grouped_reads, self.ep16_fixpipe)
+            config += (self._grouped_reads, self.ep16_fixpipe)
         collective_check(group, "configuration", error, config)
         ext = _extension()
         capacity = int(
@@ -263,9 +259,7 @@ class SymmBuffer:
             self._allocate_inputs()
             if int4:
                 # 只传入固定配置，C++ Plan 在建立通信后按最大容量一次分配工作区。
-                self._plan_options = dict(int4_config=(
-                    quant_spec[0].group_k, self._grouped_reads, fixpipe_modes[self.ep16_fixpipe],
-                ))
+                self._plan_options = dict(int4_config=(self._grouped_reads, fixpipe_modes[self.ep16_fixpipe]))
                 self._captured = {}
                 self._warmed = None
                 log_rank = os.getenv("DEEPEP_MEGAMOE_LOG_RANK")
@@ -490,9 +484,13 @@ class _RoutedWeightPair(tuple):
 
 
 def transform_weights_for_mega_moe(
-    l1_weights: WeightPair, l2_weights: WeightPair, activation: str = "swiglu"
-) -> tuple[WeightPair, WeightPair]:
-    """Convert raw Ascend packed weights to NZ once, without quantizing again.
+    l1_weights, l2_weights, activation: str = "swiglu", *, smooth1=None, smooth2=None
+) -> tuple[WeightPair, WeightPair] | tuple[Int4Projection, Int4Projection]:
+    """将两层模型权重一次性转换成对应的设备布局，返回可直接传给 mega_moe 的两层权重。
+
+    INT4 固定为 G64。每层传 (packed, channel_scale, step, offset)，packed 为
+    UINT8 [E,N,K/2]，低四位对应偶数 K。smooth1、smooth2 为各层共享的 FP32 [K]。
+    也可直接传 Golden 的 G64Int4WeightPack，已交错的编码直接按设备块重排。
 
     Raw inputs use [gate | up]. 3D inputs [E, N, K/2] are routed weights (FP4 GMM1
     prepares both planar Prefill and [gate128, up128] Decode layouts; keep the
@@ -502,16 +500,32 @@ def transform_weights_for_mega_moe(
     int32 [..., N, K/128].
     """
     import torch
-    from .weights import _expert_group, prepare_weights_for_mega_moe
+    from .weights import PreparedWeights, _expert_group, _transform_g64
 
     if activation != "swiglu":
         raise NotImplementedError("Only SwiGLU is supported")
+    # 四元组是按 K 相邻打包的原始权重。Golden 对象已经做过 G64 半字节交错。
+    def is_g64(value):
+        return (isinstance(value, tuple) and len(value) == 4) or hasattr(value, "fused_weight")
+
+    if is_g64(l1_weights) or is_g64(l2_weights) or smooth1 is not None or smooth2 is not None:
+        if not (is_g64(l1_weights) and is_g64(l2_weights)):
+            raise ValueError("Both projections must use G64 weights")
+        first = _transform_g64(l1_weights, smooth1, gate_up=True)
+        second = _transform_g64(l2_weights, smooth2, gate_up=False)
+        experts, double_i, hidden = first.tiles.shape[:3]
+        if second.tiles.shape[:3] != (experts, hidden, double_i // 2) or double_i % 2:
+            raise ValueError("W1 and W2 must represent [E,2I,H] and [E,H,I]")
+        if first.tiles.device != second.tiles.device:
+            raise ValueError("W1 and W2 must be on the same device")
+        return first, second
+
     g1, g2 = _expert_group(l1_weights), _expert_group(l2_weights)
     if g1 is not None or g2 is not None:
         is_bf16_shared = (
             g1 is not None and isinstance(g1[0][0], torch.Tensor) and g1[0][0].dtype == torch.bfloat16
         )
-        owner = prepare_weights_for_mega_moe(l1_weights, l2_weights, shared=is_bf16_shared)
+        owner = PreparedWeights(l1_weights, l2_weights, is_bf16_shared, "nd", None)
         return owner.l1, owner.l2
 
     def _weight_pair(value, name):
@@ -754,7 +768,7 @@ def _run_locked(
             if not capture:
                 collective_check(b.group, "integer forward", error, signature)
             if b._log_int4:
-                print(f"[MegaMoE rank={b.group.rank()}] BS={bs} G{b.quant_spec[0].group_k} "
+                print(f"[MegaMoE rank={b.group.rank()}] BS={bs} G64 "
                       f"FixpipeConfig={b.ep16_fixpipe} trace={timer is not None} capture={capture}", flush=True)
             # 输入、路由、权重和输出复用原有参数位置，整数专用参数放在末尾。
             with _forward_stream(caller, stream):

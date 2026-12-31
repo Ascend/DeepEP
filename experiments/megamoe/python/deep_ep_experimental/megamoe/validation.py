@@ -57,10 +57,9 @@ def check_int4_batch(bs, capacity):
         raise ValueError(f"Expected integer BS in [1, 512] within capacity {capacity}, got {bs}")
 
 
-# 在建立通信资源前核对 EP 规模、专家布局、TopK、矩阵形状和量化约定。
-def check_int4_config(group, experts, capacity, topk, hidden, intermediate, spec):
+# 在建立通信资源前核对 EP 规模、专家布局、TopK和矩阵形状。
+def check_int4_config(group, experts, capacity, topk, hidden, intermediate):
     import torch.distributed as dist
-    from .weights import IntWeightSpec
 
     if not isinstance(group, dist.ProcessGroup) or dist.get_backend(group) != "hccl":
         raise ValueError("int8xint4 requires an HCCL ProcessGroup")
@@ -68,10 +67,6 @@ def check_int4_config(group, experts, capacity, topk, hidden, intermediate, spec
         raise ValueError(f"Expected EP16, TopK=8, capacity in [1, 512], got {group.size()}, {topk}, {capacity}")
     if experts % 16 or (hidden, intermediate, experts // 16) not in INT4_SHAPES.values():
         raise ValueError(f"Expected case3 or case4, got H={hidden}, I={intermediate}, E={experts}")
-    if not isinstance(spec, tuple) or len(spec) != 2 or not all(isinstance(s, IntWeightSpec) for s in spec):
-        raise TypeError("quant_spec must be the prepared integer weights.spec")
-    if not all(s.is_liquid for s in spec) or spec[0].group_k != spec[1].group_k:
-        raise ValueError("INT8xINT4 requires two LiquidQuant projections of the same group size")
 
 
 # 核对一个张量的设备、数据类型和形状，提前报告不匹配的输入。
@@ -108,20 +103,19 @@ def check_int4_forward(buf, data, scales, ids, probs, w1, w2, out, stats, timer,
             raise ValueError("Expected INT8 [-127,127] with finite positive FP32 scales")
         check_routing(ids.cpu().tolist(), probs.cpu().tolist(), buf.num_experts, 8, allow_mask=True, zero_mask=True)
 
-    if not isinstance(w1, Int4Projection) or not isinstance(w2, Int4Projection) or (w1.spec, w2.spec) != buf.quant_spec:
-        raise ValueError("Expected prepared INT4 projections matching buffer.quant_spec")
+    if not isinstance(w1, Int4Projection) or not isinstance(w2, Int4Projection):
+        raise ValueError("Expected two G64 projections from transform_weights_for_mega_moe")
     local = buf.num_experts // 16
     for layer, n, k, gate in (
         (w1, 2 * buf.intermediate_hidden, buf.hidden, True),
         (w2, buf.hidden, buf.intermediate_hidden, False),
     ):
         shape = (local, n // 256, k // 256)
-        layout = (4, 256, 32) if layer.spec.group_k == 64 else (8, 16, 16, 16)
-        _tensor(layer.tiles, "tiles", buf._device, (torch.uint8,), (*shape, *layout))
-        if layer.gate_up != gate or layer.zeros is not None:
-            raise ValueError("INT4 projection layout or zero mode mismatch")
+        _tensor(layer.tiles, "tiles", buf._device, (torch.uint8,), (*shape, 4, 256, 32))
+        if layer.gate_up != gate:
+            raise ValueError("INT4 gate/up layout mismatch")
         _tensor(layer.scales, "channel_scale", buf._device, (torch.float32,), (*shape[:2], 256))
-        meta_shape = (*shape[:2], k // layer.spec.group_k, 256, 2)
+        meta_shape = (*shape[:2], k // 64, 256, 2)
         _tensor(layer.params, "step/offset", buf._device, (torch.uint8,), meta_shape)
         _tensor(layer.smooth, "smooth", buf._device, (torch.float32,), (k,))
         if not layer.smooth_hash:

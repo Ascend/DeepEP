@@ -4,12 +4,13 @@
 from dataclasses import replace
 import pickle
 import sys
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
-from deep_ep_experimental.megamoe import IntWeightSpec, prepare_weights_for_mega_moe
+from deep_ep_experimental.megamoe import transform_weights_for_mega_moe
 from deep_ep_experimental.megamoe.reference import (
     int4_forward,
     liquid_quantize,
@@ -216,7 +217,7 @@ def test_fixpipe_scales_rebuilt_after_loading(monkeypatch):
     convert = Mock(side_effect=lambda scales: scales.to(torch.int64))
     monkeypatch.setitem(sys.modules, "torch_npu", Mock(npu_trans_quant_param=convert))
     scales = torch.arange(256, dtype=torch.float32).reshape(1, 1, 256)
-    layer = Int4Projection(torch.empty(0), scales, None, IntWeightSpec.liquid64(0, "out"), False)
+    layer = Int4Projection(torch.empty(0), scales, False, torch.empty(0), torch.ones(256), "test")
     packed = layer.fixpipe_scales
     assert torch.equal(packed, scales.flatten().long())
     assert layer.fixpipe_scales is packed
@@ -236,29 +237,12 @@ def _decode_groups(weight, expert):
     """Expand one expert from its physical tiles to [groups,N,256]."""
     tiles = weight.tiles[expert]
     nb, groups = tiles.shape[:2]
-    if weight.tiles.ndim == 6:
-        pairs = tiles.permute(1, 0, 3, 2, 4)
-        codes = torch.cat((pairs & 15, pairs >> 4), dim=-1).reshape(groups, nb * 256, 256)
-    else:
-        pairs = tiles.permute(1, 0, 3, 4, 2, 5).reshape(groups, nb * 256, 128)
-        codes = torch.stack((pairs & 15, pairs >> 4), dim=-1).reshape(groups, nb * 256, 256)
-    if weight.params is not None:
-        # K256 tiles contain four consecutive K64 parameter rows per output channel.
-        group_k = weight.spec.group_k
-        codes = codes.view(groups, nb * 256, 256 // group_k, group_k)
-        params = weight.params[expert].reshape(nb, groups, 256 // group_k, 256, 2)
-        params = params.permute(1, 0, 3, 2, 4).reshape(groups, nb * 256, 256 // group_k, 1, 2)
-        step, offset = params.unbind(-1)
-        # Preparation checked every code against the byte carry bound.
-        return ((codes * step + offset) ^ 128).view(torch.int8).flatten(2)
-    if weight.spec.encoding == "signed_group":
-        codes = (codes ^ 8).to(torch.int8) - 8
-    else:
-        codes = codes.to(torch.int8)
-    if weight.zeros is not None:
-        zeros = weight.zeros[expert].transpose(0, 1).reshape(groups, nb * 256, 1)
-        codes = codes - zeros.to(torch.int8)
-    return codes
+    pairs = tiles.permute(1, 0, 3, 2, 4)
+    codes = torch.cat((pairs & 15, pairs >> 4), dim=-1).reshape(groups, nb * 256, 4, 64)
+    params = weight.params[expert].reshape(nb, groups, 4, 256, 2)
+    params = params.permute(1, 0, 3, 2, 4).reshape(groups, nb * 256, 4, 1, 2)
+    step, offset = params.unbind(-1)
+    return ((codes * step + offset) ^ 128).view(torch.int8).flatten(2)
 
 
 def _project(q, scales, weight, expert):
@@ -273,44 +257,33 @@ def _project(q, scales, weight, expert):
     return result
 
 
-@pytest.mark.parametrize("group_k", [64, 256])
-@pytest.mark.parametrize("high_first", [False, True])
 @requires_torch
-def test_liquid_forward(high_first, group_k):
-    """比较两种半字节顺序和分组大小下的前向结果与独立参考。"""
+def test_liquid_forward():
+    """从公开转换入口读取 G64 设备布局，和独立 CPU 参考前向对照。"""
     generator = torch.Generator().manual_seed(195)
     x = torch.randn(5, 512, generator=generator).bfloat16()
     x[0].zero_()
     m1 = torch.linspace(0.25, 1.5, 512)
     m2 = torch.linspace(1.25, 0.25, 256)
-    w1 = liquid_quantize(torch.randn(2, 512, 512, generator=generator) / 32, group_k=group_k, high_first=high_first)
-    w2 = liquid_quantize(torch.randn(2, 512, 256, generator=generator) / 32, group_k=group_k)
-    spec = IntWeightSpec.liquid64 if group_k == 64 else IntWeightSpec.liquid256
-    order = "high_first" if high_first else "low_first"
-    weights = prepare_weights_for_mega_moe(
-        w1,
-        w2,
-        spec1=spec(2, "in", nibble_order=order),
-        spec2=spec(2, "down"),
-        smooth1=m1,
-        smooth2=m2,
-    )
-    for raw, layer in ((w1, weights.w1), (w2, weights.w2)):
+    w1 = liquid_quantize(torch.randn(2, 512, 512, generator=generator) / 32)
+    w2 = liquid_quantize(torch.randn(2, 512, 256, generator=generator) / 32)
+    first, second = transform_weights_for_mega_moe(w1, w2, smooth1=m1, smooth2=m2)
+    for raw, layer in ((w1, first), (w2, second)):
         for logical, inverse in zip(raw, layer.unpack(), strict=True):
             assert torch.equal(logical, inverse)
     ids = torch.tensor([[0, 1], [1, -1], [-1, -1], [1, 0], [0, 1]])
     probs = torch.randn(5, 2, generator=generator).masked_fill(ids < 0, 0.0)
-    expected = int4_forward(x, ids, probs, w1, w2, m1, m2, high_first=(high_first, False))
-    q, sx = _quantize_rows(x.float() * weights.w1.smooth)
+    expected = int4_forward(x, ids, probs, w1, w2, m1, m2)
+    q, sx = _quantize_rows(x.float() * first.smooth)
     assert sx[0] == torch.tensor(1e-12) / 127
     slots = torch.zeros(5, 2, 512, dtype=torch.int8)
     scales = torch.zeros(5, 2)
     for e in (0, 1):
         rows, cols = torch.where(ids == e)
-        gate, up = _project(q[rows], sx[rows], weights.w1, e).float().chunk(2, -1)
+        gate, up = _project(q[rows], sx[rows], first, e).float().chunk(2, -1)
         activation = (gate * torch.sigmoid(gate) * up).bfloat16()
-        qa, sa = _quantize_rows(activation.float() * weights.w2.smooth)
-        slots[rows, cols], scales[rows, cols] = _quantize_rows(_project(qa, sa, weights.w2, e))
+        qa, sa = _quantize_rows(activation.float() * second.smooth)
+        slots[rows, cols], scales[rows, cols] = _quantize_rows(_project(qa, sa, second, e))
     restored = (slots.float() * scales[..., None]).bfloat16()
     actual = (restored.float() * probs[..., None]).sum(dim=1).bfloat16()
     assert torch.equal(actual, expected)
@@ -320,51 +293,37 @@ def test_liquid_forward(high_first, group_k):
 @requires_torch
 def test_liquid64_paired_planes_and_saved_projection():
     """核对 G64 高低半字节的物理布局及权重序列化往返。"""
-    raw = liquid_quantize(torch.zeros(1, 512, 256), group_k=64)
-    down = liquid_quantize(torch.zeros(1, 256, 256), group_k=64)
+    raw = liquid_quantize(torch.zeros(1, 512, 256))
+    down = liquid_quantize(torch.zeros(1, 256, 256))
     down[0][0, 17, :32] = torch.tensor([0x21] * 16 + [0x43] * 16)
     down[2].fill_(1)
     down[3].fill_(128)
-    weights = prepare_weights_for_mega_moe(
-        raw,
-        down,
-        spec1=IntWeightSpec.liquid64(0, "in"),
-        spec2=IntWeightSpec.liquid64(0, "out"),
-        smooth1=torch.ones(256),
-        smooth2=torch.ones(256),
-    )
-    assert weights.w2.tiles.shape == (1, 1, 1, 4, 256, 32)
-    assert weights.w2.tiles[0, 0, 0, 0, 17].tolist() == [0x31, 0x42] * 16
+    _, second = transform_weights_for_mega_moe(raw, down)
+    assert second.tiles.shape == (1, 1, 1, 4, 256, 32)
+    assert second.tiles[0, 0, 0, 0, 17].tolist() == [0x31, 0x42] * 16
     legacy = down[0].view(1, 1, 16, 16, 1, 8, 16).permute(0, 1, 4, 5, 2, 3, 6).contiguous()
-    saved = pickle.dumps(replace(weights.w2, tiles=legacy))
+    saved = pickle.dumps(replace(second, tiles=legacy))
     restored = pickle.loads(saved)
-    assert torch.equal(restored.tiles, weights.w2.tiles)
+    assert torch.equal(restored.tiles, second.tiles)
     assert torch.equal(restored.unpack()[0], down[0])
 
 
 @requires_torch
 def test_liquid64_subgroups_and_carry():
     """用不同的分组参数检查每 64 列的解码边界和进位。"""
-    raw = liquid_quantize(torch.zeros(1, 512, 256), group_k=64)
-    down = liquid_quantize(torch.zeros(1, 256, 256), group_k=64)
-    cfg = dict(
-        spec1=IntWeightSpec.liquid64(0, "in"),
-        spec2=IntWeightSpec.liquid64(0, "out"),
-        smooth1=torch.ones(256),
-        smooth2=torch.ones(256),
-    )
+    raw = liquid_quantize(torch.zeros(1, 512, 256))
+    down = liquid_quantize(torch.zeros(1, 256, 256))
+    cfg = dict(smooth1=torch.ones(256), smooth2=torch.ones(256))
     raw[0].fill_(0xF1)
     raw[2][0, 0] = torch.tensor([1, 2, 3, 4])
     raw[3][0, 0] = torch.tensor([125, 120, 110, 100])
-    weights = prepare_weights_for_mega_moe(raw, down, **cfg)
-    decoded = _decode_groups(weights.w1, 0)[0, 0]
+    first, _ = transform_weights_for_mega_moe(raw, down, **cfg)
+    decoded = _decode_groups(first, 0)[0, 0]
     assert torch.equal(decoded, restore(raw, 0)[0])
     assert decoded.view(4, 64)[:, :2].tolist() == [[-2, 12], [-6, 22], [-15, 27], [-24, 32]]
     raw[3][0, 0, 3] = 196
     with pytest.raises(ValueError, match="overflow"):
-        prepare_weights_for_mega_moe(raw, down, **cfg)
-    with pytest.raises(ValueError, match="same layer"):
-        prepare_weights_for_mega_moe(raw, down, **{**cfg, "spec2": IntWeightSpec.liquid256(0, "out")})
+        transform_weights_for_mega_moe(raw, down, **cfg)
 
 
 @requires_torch
@@ -372,36 +331,60 @@ def test_liquid_carry_and_smooth_checks():
     """校验解码溢出及非法平滑系数的处理。"""
     raw = liquid_quantize(torch.zeros(1, 512, 256))
     down = liquid_quantize(torch.zeros(1, 256, 256))
-    cfg = dict(
-        spec1=IntWeightSpec.liquid256(0, "in"),
-        spec2=IntWeightSpec.liquid256(0, "out"),
-        smooth1=torch.ones(256),
-        smooth2=torch.ones(256),
-    )
+    cfg = dict(smooth1=torch.ones(256), smooth2=torch.ones(256))
     raw[0][0, 0, 0] = 0xEF
     raw[2][0, 0, 0] = 15
     raw[3][0, 0, 0] = 24
-    weights = prepare_weights_for_mega_moe(raw, down, **cfg)
+    first, _ = transform_weights_for_mega_moe(raw, down, **cfg)
     assert restore(raw, 0)[0, :2].tolist() == [121, 106]
-    assert _decode_groups(weights.w1, 0)[0, 0, :2].tolist() == [121, 106]
+    assert _decode_groups(first, 0)[0, 0, :2].tolist() == [121, 106]
     raw[3][0, 0, 0] = 31
     with pytest.raises(ValueError, match="overflow"):
-        prepare_weights_for_mega_moe(raw, down, **cfg)
+        transform_weights_for_mega_moe(raw, down, **cfg)
     raw[3][0, 0, 0] = 24
     for bad in (torch.ones(1, 256), torch.zeros(256), torch.full((256,), float("nan"))):
         with pytest.raises(ValueError, match="Smooth"):
-            prepare_weights_for_mega_moe(raw, down, **{**cfg, "smooth2": bad})
-    with pytest.raises(ValueError, match="same layer"):
-        prepare_weights_for_mega_moe(raw, down, **{**cfg, "spec2": IntWeightSpec.liquid256(1, "out")})
+            transform_weights_for_mega_moe(raw, down, **{**cfg, "smooth2": bad})
 
 
 @requires_torch
-def test_integer_group_compatibility():
-    """检查通用整数组量化权重的解包和最小负数。"""
-    packed = torch.full((1, 512, 128), 0x78, dtype=torch.uint8)
-    scales = torch.ones(1, 512, 1)
-    weights = prepare_weights_for_mega_moe(
-        (packed, scales), (packed[:, :256], scales[:, :256]), spec1=IntWeightSpec(), spec2=IntWeightSpec()
-    )
-    assert _decode_groups(weights.w1, 0)[0, 0, :2].tolist() == [-8, 7]
-    assert torch.equal(weights.w1.unpack()[0], packed)
+def test_g64_golden_layout():
+    """Golden 的组内交错数据直接分块，避免将已配对的半字节再交换一次。"""
+    import deep_ep_experimental.megamoe as api
+
+    assert not hasattr(api, "IntWeightSpec")
+    generator = torch.Generator().manual_seed(79)
+
+    def layer(n, k):
+        values = torch.randint(16, (2, n, k), generator=generator, dtype=torch.uint8)
+        packed = values[..., ::2] | (values[..., 1::2] << 4)
+        planes = values.reshape(2, n, k // 64, 64).transpose(1, 2)
+        fused = (planes[..., :32] | (planes[..., 32:] << 4)).contiguous().view(torch.int8)
+        step = torch.randint(1, 5, (2, n, k // 64), generator=generator, dtype=torch.uint8)
+        offset = 128 - 8 * step
+        scales = torch.rand(2, n, generator=generator) + 1
+        golden = SimpleNamespace(
+            fused_weight=fused.reshape(2, n, k // 2), channel_scale=scales,
+            group_scale=step.transpose(1, 2).contiguous(), group_bias=offset.transpose(1, 2).contiguous(),
+            input_smooth_scale=None,
+        )
+        return (packed, scales, step, offset), golden
+
+    raw1, pack1 = layer(1024, 768)
+    raw2, pack2 = layer(768, 512)
+    layers = transform_weights_for_mega_moe(pack1, pack2)
+    for raw, layer in zip((raw1, raw2), layers, strict=True):
+        assert all(torch.equal(a, b) for a, b in zip(raw, layer.unpack(), strict=True))
+        assert torch.all(layer.smooth == 1)
+
+
+@requires_torch
+def test_g64_rejects_other_groups_and_mixed_formats():
+    raw = liquid_quantize(torch.zeros(1, 512, 256))
+    down = liquid_quantize(torch.zeros(1, 256, 256))
+    with pytest.raises(ValueError, match="G64"):
+        transform_weights_for_mega_moe(
+            raw, (down[0], down[1], down[2][..., :1].contiguous(), down[3][..., :1].contiguous())
+        )
+    with pytest.raises(ValueError, match="G64"):
+        transform_weights_for_mega_moe(raw, down[:2])

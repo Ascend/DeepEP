@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/mega_moe_urma/mega_moe_int4_tiling.hpp"
 #include <kernel_operator.h>
 #include <c_api/asc_simd.h>
 #include <simt_api/device_functions.h>
@@ -12,9 +13,7 @@
 namespace liquid256 {
 using namespace AscendC;
 
-constexpr int groupK = DEEPEP_LIQUID_GROUP_K;
-static_assert(groupK == 64 || groupK == 256);
-constexpr int groupsPerTile = 256 / groupK;
+constexpr int groupsPerTile = 256 / MegaMoeUrma::kInt4GroupSize;
 constexpr int threads = 256;
 constexpr int blocks = 56;
 constexpr int firstReadExpert = 6;
@@ -42,9 +41,9 @@ constexpr uint32_t tileBytes = tile * tile;
 constexpr uint32_t halfBytes = tileBytes / 2;
 constexpr uint32_t packedBytes = halfBytes / 2;
 constexpr uint32_t metaBytes = groupsPerTile * tile * 2;
-// 每次取 128 个权重。每 64 个一组时要读两份参数，每 256 个一组时前后两次可共用一份参数。
+// 每次读取半个权重块，每个通道对应两组 G64 参数。
 struct WeightLayout {
-    static constexpr uint32_t paramBytes = groupK == 64 ? metaBytes / 2 : metaBytes;
+    static constexpr uint32_t paramBytes = metaBytes / 2;
     static constexpr uint32_t inputBytes = packedBytes + paramBytes;
 };
 

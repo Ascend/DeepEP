@@ -281,10 +281,9 @@ std::string UrmaSource(bool shared, const std::string& spec)
 }
 
 // 和原生 URMA 一样，每份设备源码只导出一个入口。阶段类型和分组参数在编译期展开。
-std::string Int4Source(const Int4Stage& stage, int group_k, int fixpipe, int trace_stages)
+std::string Int4Source(const Int4Stage& stage, int fixpipe, int trace_stages)
 {
-    std::string source = "#define DEEPEP_LIQUID_GROUP_K " + std::to_string(group_k) + "\n";
-    source += "#define DEEPEP_EP16_FIXPIPE_MODE " + std::to_string(fixpipe) + "\n";
+    std::string source = "#define DEEPEP_EP16_FIXPIPE_MODE " + std::to_string(fixpipe) + "\n";
     if (trace_stages) source += "#define DEEPEP_LIQUID_TRACE 1\n";
     if (trace_stages == 24) source += "#define DEEPEP_LIQUID_TRACE_DETAIL 1\n";
     source += "#include <kernels/mega_moe_urma/mega_moe_int4_entry.hpp>\n"
@@ -455,7 +454,7 @@ void launch_mega_moe_urma_jit(uint32_t block_dim, uint32_t ub_bytes, void* strea
 
 // 先备齐本次前向的所有设备核，再依次提交，避免在通信已经开始后编译下一阶段。
 void launch_mega_moe_int4_jit(void* stream, const MegaMoeUrma::Int4Arguments& args,
-                             const std::vector<Int4Stage>& stages, int group_k, int fixpipe, int trace_stages)
+                             const std::vector<Int4Stage>& stages, int fixpipe, int trace_stages)
 {
     EnsureMegaJit();
     deep_jit::ascend::CompilerOptions options;
@@ -466,7 +465,7 @@ void launch_mega_moe_int4_jit(void* stream, const MegaMoeUrma::Int4Arguments& ar
     std::vector<std::shared_ptr<Kernel>> kernels;
     kernels.reserve(stages.size());
     for (const auto& stage : stages) {
-        kernels.push_back(urma_jit->compile(stage.name, Int4Source(stage, group_k, fixpipe, trace_stages), options));
+        kernels.push_back(urma_jit->compile(stage.name, Int4Source(stage, fixpipe, trace_stages), options));
     }
     // 整数内核编译时已分配片上缓冲区。再次申请动态 UB 会使两者之和超过单核上限。
     LaunchOptions launch;

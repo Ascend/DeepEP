@@ -44,7 +44,7 @@ struct Int4Stage {
     bool ordered = false;
 };
 void launch_mega_moe_int4_jit(void* stream, const MegaMoeUrma::Int4Arguments& args,
-                             const std::vector<Int4Stage>& stages, int group_k, int fixpipe, int trace_stages);
+                             const std::vector<Int4Stage>& stages, int fixpipe, int trace_stages);
 void launch_mega_moe_urma_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream,
                               const MegaMoeUrma::Arguments* args);
 

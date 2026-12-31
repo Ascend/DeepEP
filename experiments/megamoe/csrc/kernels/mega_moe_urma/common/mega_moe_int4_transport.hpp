@@ -12,10 +12,10 @@ namespace liquid256 {
 // 每张卡先把本卡输入按专家排好，再把它们送到负责这些专家的卡。
 // 大批量时，发送卡先送一小段让第一层开算，接收卡随后按需取回其余行。
 // 计算完成后，结果按原路发回。来源卡按选中专家的顺序加权求和，得到每条输入的输出。
-// 根据本地专家数和权重分组大小，确定一次处理多少条路由以内适合使用短批流程。
+// 根据本地专家数确定短批流程的路由行数上限。
 __aicore__ constexpr inline int StandaloneSlots(int local)
 {
-    return MegaMoeUrma::Int4StandaloneRows(local, groupK) * 8;
+    return MegaMoeUrma::Int4StandaloneRows(local) * 8;
 }
 
 // 每条输入会选中八个专家。发送卡只把目标卡负责的那些专家的累计行数发给它。

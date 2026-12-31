@@ -3,9 +3,7 @@
 #include "kernels/mega_moe_urma/mega_moe_int4_tiling.hpp"
 #include "kernels/mega_moe_urma/stage/mega_moe_int4_gmm.hpp"
 #include "kernels/mega_moe_urma/stage/mega_moe_int4_reduce.hpp"
-#if DEEPEP_LIQUID_GROUP_K == 64
 #include "kernels/mega_moe_urma/stage/mega_moe_int4_short_gmm.hpp"
-#endif
 
 namespace MegaMoeInt4Entry {
 using namespace liquid256;
@@ -35,7 +33,6 @@ __aicore__ inline void Run(const MegaMoeUrma::Int4Arguments& a)
 #ifdef DEEPEP_LIQUID_TRACE
     auto* trace = a.trace;
 #endif
-#if DEEPEP_LIQUID_GROUP_K == 64
     if constexpr (stage == Stage::LiquidQuantRow) {
         // 浮点短包先量化输入，直接传入 INT8 时省去此阶段。
         LiquidQuantRow<3840, true>(static_cast<__gm__ bfloat16_t*>(a.input), a.smooth1, packed,
@@ -47,9 +44,7 @@ __aicore__ inline void Run(const MegaMoeUrma::Int4Arguments& a)
         gmm::LiquidRouteShortPeerFold<variant>(ws.rx, a.w1, a.params1, ws.groups, ws.dot, a.channels1, ws.rxScale,
             ws.expertIds, a.smooth2, ws.activation, ws.activationScale, ws.completion, a.base, input, scale,
             a.stats, ws.index, a.w2, a.params2, a.channels2, a.ids, a.weights, output, w LIQUID_TRACE_ARG);
-    } else
-#endif
-    if constexpr (stage == Stage::LiquidRoutePack) {
+    } else if constexpr (stage == Stage::LiquidRoutePack) {
         // 两种输入共用路由和打包逻辑，浮点输入同时完成平滑与量化。
         if constexpr (variant == 1) {
             row_quant::LiquidRoutePack<int8_t>(a.ids, ws.inverse, ws.ends, static_cast<__gm__ int8_t*>(a.input),

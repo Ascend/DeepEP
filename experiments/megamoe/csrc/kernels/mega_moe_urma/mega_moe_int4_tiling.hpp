@@ -11,14 +11,15 @@ template <typename T> using Int4Ptr = __gm__ T*;
 template <typename T> using Int4Ptr = T*;
 #endif
 
+constexpr int kInt4GroupSize = 64;
+
 // 分发侧和主机调度必须使用相同的短批量上限，否则会等待另一侧没有发送的数据。
 #ifdef __NPU_DEVICE__
 __aicore__
 #endif
-constexpr int Int4StandaloneRows(int local, int group_k)
+constexpr int Int4StandaloneRows(int local)
 {
-    if (local != 24) return 80;
-    return group_k == 64 ? 16 : 24;
+    return local == 24 ? 16 : 80;
 }
 
 struct Int4Workspace {

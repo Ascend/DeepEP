@@ -216,7 +216,7 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
     const auto policy = !linear && ends[e] - expertBegin > tile ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
                                                                 : asc_load_l2_cache_mode::NOTALLOC_KEEP;
     // 更换输出列或切换到下一批时，之前发起的读取仍然有效。两层权重格式相同，可以按原顺序接着搬。
-    if constexpr (!single && groupK == 64) {
+    if constexpr (!single) {
         // 只有专家和列号都与预读时相同，才能复用第一层已经准备好的权重。
         // 检查本核预取的内容是否刚好对应当前专家和输出列。
         if (projection.shortPrime && sequence == 0 && get_block_idx() >= 8 && e * columns + col == get_block_idx()) {
@@ -237,7 +237,7 @@ __aicore__ inline void IssueColumn(Projection& projection, __gm__ int64_t* ends,
             return;
         }
     }
-    if constexpr (banks == 5 && !single && groupK == 64) {
+    if constexpr (banks == 5 && !single) {
         // 3840 和 1280 都能分成若干组，每组恰好五块 256 列的权重，因此可以按固定顺序轮换五个位置。
         for (uint32_t p = 0; p < groups; p += 5) {
 #pragma unroll
@@ -560,7 +560,7 @@ __aicore__ inline void RunGmm(Projection& projection, __gm__ int64_t* ends, __gm
             taskStride = 1;
         }
     }
-    if constexpr (banks == 5 && !single && groupK == 64)
+    if constexpr (banks == 5 && !single)
         if (projection.smallRank) {
             uint32_t previous = 0, mask = 0;
 #pragma unroll 4

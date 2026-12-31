@@ -14,7 +14,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from deep_ep_experimental.megamoe import IntWeightSpec, SymmBuffer, mega_moe
+from deep_ep_experimental.megamoe import SymmBuffer, mega_moe
 from deep_ep_experimental.megamoe.validation import check_int4_batch, check_int4_config, check_routing
 from deep_ep_experimental.megamoe.reference import (
     dequantize_input,
@@ -302,16 +302,14 @@ def test_batch_ranges_and_capacity():
 
 
 def test_int4_weight_config(monkeypatch):
-    """在分配设备资源前检查两层的分组大小。"""
+    """在分配设备资源前检查整数路径的专家布局。"""
     dist = torch.distributed
     group = Mock(spec=dist.ProcessGroup)
     group.size.return_value = 16
     monkeypatch.setattr(dist, "get_backend", lambda group: "hccl")
-    spec = (IntWeightSpec.liquid64(0, "in"), IntWeightSpec.liquid64(0, "out"))
-    args = (group, 384, 512, 8, 3840, 1280)
-    check_int4_config(*args, spec)
-    with pytest.raises(ValueError, match="LiquidQuant"):
-        check_int4_config(*args, (IntWeightSpec(), IntWeightSpec()))
+    check_int4_config(group, 384, 512, 8, 3840, 1280)
+    with pytest.raises(ValueError, match="case3 or case4"):
+        check_int4_config(group, 384, 512, 8, 4096, 1280)
 
 
 def test_integer_buffer_and_mask_contract():
@@ -352,14 +350,13 @@ def test_int4_single_launch_and_capacity(monkeypatch, setting, expected):
     ext = Mock()
     ext.buffer_size.return_value = 34 << 20
     monkeypatch.setattr(api, "_extension", lambda: ext)
-    spec = (IntWeightSpec.liquid64(0, "in"), IntWeightSpec.liquid64(0, "out"))
-    buf = SymmBuffer(group, 384, 64, 8, 3840, 1280, mma_type="int8xint4", quant_spec=spec)
+    buf = SymmBuffer(group, 384, 64, 8, 3840, 1280, mma_type="int8xint4")
     try:
         assert buf.ep16_fixpipe == expected
         assert expected in api.collective_check.call_args_list[0].args[3]
         ext.buffer_size.assert_called_once_with(16, 24, 64, 8, 3840, backend="urma_int4", topk_weights_type=0)
         assert api._MegaRuntime.call_args.args[1] == ext.buffer_size.return_value
-        assert ext.Plan.call_args.kwargs["int4_config"] == (64, True, {"0": 0, "1": 1, "joint": 2}[expected])
+        assert ext.Plan.call_args.kwargs["int4_config"] == (True, {"0": 0, "1": 1, "joint": 2}[expected])
         launch = ext.Plan.return_value.forward
         caller = npu.current_stream.return_value
         stream = buf._runtime.stream

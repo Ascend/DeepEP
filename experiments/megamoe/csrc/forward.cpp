@@ -586,7 +586,6 @@ struct UrmaWorkspace {
 struct Int4Plan {
     MegaMoeUrma::Int4Workspace workspace{};
     std::vector<torch::Tensor> buffers;
-    int group_k;
     bool grouped;
     int fixpipe;
     int rank;
@@ -595,9 +594,9 @@ struct Int4Plan {
     // 收发、激活和点积同时在流水中使用，各自保留独立的对齐地址。
     Int4Plan(const torch::Tensor& example, int64_t capacity, int64_t local, int64_t intermediate, Int4Config config)
     {
-        std::tie(group_k, grouped, fixpipe) = config;
-        TORCH_CHECK((group_k == 64 || group_k == 256) && (!grouped || local == 24) &&
-                    (fixpipe == 0 || (grouped && group_k == 64 && (fixpipe == 1 || fixpipe == 2))),
+        std::tie(grouped, fixpipe) = config;
+        TORCH_CHECK((!grouped || local == 24) &&
+                    (fixpipe == 0 || (grouped && (fixpipe == 1 || fixpipe == 2))),
                     "Invalid INT4 mode");
         rank = aclshmem_my_pe();
         TORCH_CHECK(rank >= 0 && rank < 16 && aclshmem_n_pes() == 16, "Expected EP16 runtime");
@@ -641,7 +640,7 @@ struct Int4Plan {
         const auto bind = [&](const Int4Projection& layer, int64_t n, int64_t k, uint8_t*& params,
                               float*& smooth, float*& channels) {
             const auto& [metadata, multiplier, encoded] = layer;
-            TORCH_CHECK(metadata.numel() == args.local * n * (k / group_k) * 2 && multiplier.numel() == k,
+            TORCH_CHECK(metadata.numel() == args.local * n * (k / MegaMoeUrma::kInt4GroupSize) * 2 && multiplier.numel() == k,
                         "Invalid INT4 parameters");
             params = metadata.data_ptr<uint8_t>();
             smooth = multiplier.data_ptr<float>();
@@ -656,7 +655,7 @@ struct Int4Plan {
         bind(std::get<0>(weights), 2 * i, h, args.params1, args.smooth1, args.channels1);
         bind(std::get<1>(weights), h, i, args.params2, args.smooth2, args.channels2);
         args.splitReads = args.merged && split_reads;
-        launch_int4(c10_npu::getCurrentNPUStream().stream(), args, group_k, mode, stages);
+        launch_int4(c10_npu::getCurrentNPUStream().stream(), args, mode, stages);
     }
 };
 

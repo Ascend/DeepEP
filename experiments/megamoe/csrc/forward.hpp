@@ -21,7 +21,7 @@ struct Int4Plan;
 // 两层各自的分组参数、平滑系数，以及可选的 Fixpipe 通道比例。
 using Int4Projection = std::tuple<torch::Tensor, torch::Tensor, c10::optional<torch::Tensor>>;
 using Int4Weights = std::tuple<Int4Projection, Int4Projection>;
-using Int4Config = std::tuple<int, bool, int>;  // 权重分组大小、允许分组读取、Fixpipe 模式
+using Int4Config = std::tuple<bool, int>;  // 允许分组读取、Fixpipe 模式
 
 // One Host plan; backend selects private resource layout and the device entry.
 class Plan {
