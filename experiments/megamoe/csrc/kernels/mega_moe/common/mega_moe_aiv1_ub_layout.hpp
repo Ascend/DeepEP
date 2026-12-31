@@ -54,7 +54,12 @@ MEGAMOE_UB_PLAN_INLINE Aiv1ResidentUbLayout MakeAiv1ResidentUbLayout(uint32_t hi
     const auto record = MakeMxDispatchRecord(hidden, elemsPerByte, weightCount);
     constexpr uint64_t activationBytes = Aiv1ResidentUbLayout::ActivationBytes;
     const uint64_t routeBase = activationBytes + AlignResidentUb(uint64_t(world) * experts * 4U);
-    const uint64_t copyBase = routeBase + AlignResidentUb(uint64_t(routeItems) * 4U);
+    // The copy ring needs one 16-word record for each owner rank. Derive the
+    // floor from the launch instead of tying it to a model shape. Host sizing
+    // and device pointer arithmetic consume the same value.
+    const uint32_t ownerWords = world * 16U;
+    const uint32_t residentWords = routeItems < ownerWords ? ownerWords : routeItems;
+    const uint64_t copyBase = routeBase + AlignResidentUb(uint64_t(residentWords) * 4U);
     const uint64_t expertBase = copyBase + uint64_t(dispatchSlots) * tokenScaleBytes;
     const uint64_t meta = expertBase + AlignResidentUb(uint64_t(experts) * 4U);
     const uint64_t dispatchEnd = meta + uint64_t(dispatchSlots) * Aiv1ResidentUbLayout::MetaWords * 4U;

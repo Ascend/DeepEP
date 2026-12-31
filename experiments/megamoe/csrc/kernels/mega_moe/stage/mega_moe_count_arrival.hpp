@@ -18,7 +18,9 @@ __simd_vf__ inline void CheckTransposeExpertCountsVF(__ubuf__ uint32_t* sourceCo
     constexpr uint32_t LANES = AscendC::GetVecLen() / sizeof(uint32_t);
     auto full = AscendC::Reg::CreateMask<uint32_t, AscendC::Reg::MaskPattern::ALL>();
     AscendC::Reg::RegTensor<uint32_t> values, epochs, lowMask, one, staleLanes, total;
-    AscendC::Reg::RegTensor<int32_t> indices;
+    AscendC::Reg::RegTensor<int32_t> laneOffsets, indices;
+    AscendC::Reg::Arange(laneOffsets, int32_t{0});
+    AscendC::Reg::Muls(laneOffsets, laneOffsets, static_cast<int32_t>(sourceStride), full);
     AscendC::Reg::Duplicate(lowMask, 0x00FFFFFFU, full);
     AscendC::Reg::Duplicate(one, 1U, full);
     AscendC::Reg::Duplicate(staleLanes, 0U, full);
@@ -30,9 +32,7 @@ __simd_vf__ inline void CheckTransposeExpertCountsVF(__ubuf__ uint32_t* sourceCo
             count = count < LANES ? count : LANES;
             uint32_t remaining = count;
             auto active = AscendC::Reg::UpdateMask<uint32_t>(remaining);
-            AscendC::Reg::Arange(indices, static_cast<int32_t>(source));
-            AscendC::Reg::Muls(indices, indices, static_cast<int32_t>(sourceStride), full);
-            AscendC::Reg::Adds(indices, indices, static_cast<int32_t>(expert), full);
+            AscendC::Reg::Adds(indices, laneOffsets, static_cast<int32_t>(source * sourceStride + expert), full);
             AscendC::Reg::Gather(values, sourceCounts, reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(indices),
                                  active);
             AscendC::Reg::ShiftRights(epochs, values, static_cast<int16_t>(24), active);

@@ -2345,6 +2345,28 @@ def mega_moe(
     )
 
 
+def _prefer_prepacked_pro(b, bs, l1, l2, fused, replay_active, activation_clamp):
+    """Reuse an existing aligned MTE layout without repacking weights."""
+    return (
+        0 < bs <= 256
+        and b.hidden > 0
+        and b.hidden % 64 == 0
+        and b.intermediate_hidden > 0
+        and b.intermediate_hidden % 128 == 0
+        and b.num_topk > 0
+        and b.num_shared_experts == 0
+        and not b.variable_token_counts
+        and not b.route_weight_before_quant
+        and not replay_active
+        and activation_clamp is None
+        and b.group.size() == 64
+        and getattr(l1, "_allow_legacy_fallback", False)
+        and getattr(l2, "_allow_legacy_fallback", False)
+        and (l1._legacy_layouts or {}).get(fused) is not None
+        and (l2._legacy_layouts or {}).get(None) is not None
+    )
+
+
 def _run(
     x,
     topk_idx,
