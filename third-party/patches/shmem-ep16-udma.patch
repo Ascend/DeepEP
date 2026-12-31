@@ -1,8 +1,8 @@
 diff --git a/include/device/gm2gm/engine/shmem_device_udma.h b/include/device/gm2gm/engine/shmem_device_udma.h
-index 994cdca..a44b3d6 100644
+index 994cdca..68c3361 100644
 --- a/include/device/gm2gm/engine/shmem_device_udma.h
 +++ b/include/device/gm2gm/engine/shmem_device_udma.h
-@@ -34,6 +34,96 @@ inline constexpr aclshmemx_udma_op_config_t ACLSHMEMX_UDMA_OP_CONFIG_RO{1U, 0U,
+@@ -34,6 +34,121 @@ inline constexpr aclshmemx_udma_op_config_t ACLSHMEMX_UDMA_OP_CONFIG_RO{1U, 0U,
  inline constexpr aclshmemx_udma_op_config_t ACLSHMEMX_UDMA_OP_CONFIG_SO{1U, 0U, 0U, ACLSHMEMX_UDMA_ODR_SO};
  inline constexpr aclshmemx_udma_op_config_t ACLSHMEMX_UDMA_OP_CONFIG_SUBMIT_DEFAULT{1U, 0U, 0U, ACLSHMEMX_UDMA_ODR_NO};
 
@@ -41,6 +41,17 @@ index 994cdca..a44b3d6 100644
 +ACLSHMEM_DEVICE void aclshmemx_udma_qp_prepare_put(
 +    aclshmemx_udma_qp_context_t& context, __ubuf__ uint8_t* header, __gm__ uint8_t* symmetric_base,
 +    int pe, uint32_t qp_idx);
++/** Retire up to budget ready CQEs, stopping at the first unavailable entry.
++ * Requires exclusive physical-QP ownership (including all aliases) and no
++ * unpublished batch. The shared tails remain visible to quiet and later users.
++ */
++ACLSHMEM_DEVICE uint32_t aclshmemx_udma_qp_progress(
++    aclshmemx_udma_qp_context_t& context, uint32_t budget);
++// SDK-owned CQ handle and submitted count. Valid only for the corresponding
++// prepare/publish pair, under the same exclusive ownership.
++struct aclshmemx_udma_qp_progress_window_t { uint64_t opaque[2]; };
++ACLSHMEM_DEVICE uint32_t aclshmemx_udma_qp_progress_window(
++    const aclshmemx_udma_qp_progress_window_t& window, uint32_t budget);
 +/**
 + * RO batches with optional deferred CQ retirement.
 + * prepare reserves SQ credit and asynchronously copies WQEs; publish waits for
@@ -60,6 +71,20 @@ index 994cdca..a44b3d6 100644
 +ACLSHMEM_DEVICE aclshmemx_udma_qp_pending_t aclshmemx_udma_qp_prepare_put_batch(
 +    aclshmemx_udma_qp_context_t& context, __ubuf__ uint8_t* wqes,
 +    uint32_t bb_count, uint32_t sync_id = 0U, bool request_cqe = false, uint32_t final_bb_offset = 0U);
++// Same credit validation and async copy as prepare_put_batch. Captures the
++// previously submitted CQE limit before reserving the current request_cqe.
++ACLSHMEM_DEVICE aclshmemx_udma_qp_pending_t aclshmemx_udma_qp_prepare_put_batch_window(
++    aclshmemx_udma_qp_context_t& context, __ubuf__ uint8_t* wqes,
++    aclshmemx_udma_qp_progress_window_t& window, uint32_t bb_count,
++    uint32_t sync_id = 0U, bool request_cqe = false, uint32_t final_bb_offset = 0U);
++/** After credit validation and starting the WQE copy, retire only historical
++ * ready CQEs. Publish both tails and the reserved head with one state
++ * DCCI. The pending SQ doorbell is still forbidden until publish waits MTE3.
++ * Same exclusive physical-QP ownership/alias contract as ordinary prepare.
++ */
++ACLSHMEM_DEVICE aclshmemx_udma_qp_pending_t aclshmemx_udma_qp_prepare_put_batch_progress(
++    aclshmemx_udma_qp_context_t& context, __ubuf__ uint8_t* wqes, uint32_t bb_count,
++    uint32_t sync_id, bool request_cqe, uint32_t final_bb_offset, uint32_t budget);
 +ACLSHMEM_DEVICE void aclshmemx_udma_qp_publish_put_batch(aclshmemx_udma_qp_pending_t& pending);
 +ACLSHMEM_DEVICE void aclshmemx_udma_qp_submit_put_batch(
 +    aclshmemx_udma_qp_context_t& context, __ubuf__ uint8_t* wqes,
@@ -100,7 +125,7 @@ index 994cdca..a44b3d6 100644
   * @anchor udma_op_config_contract
   * @par UDMA op config contract
 diff --git a/src/device/gm2gm/engine/shmem_device_udma.hpp b/src/device/gm2gm/engine/shmem_device_udma.hpp
-index 942d9be..7c9ee9c 100644
+index 942d9be..d55e030 100644
 --- a/src/device/gm2gm/engine/shmem_device_udma.hpp
 +++ b/src/device/gm2gm/engine/shmem_device_udma.hpp
 @@ -173,16 +173,9 @@ ACLSHMEM_DEVICE uint32_t aclshmemi_udma_unwrap_wq_tail(uint32_t old_tail, uint32
@@ -122,10 +147,11 @@ index 942d9be..7c9ee9c 100644
      auto cq_base_addr = cq_ctx_entry->buf_addr;
      auto cqe_size = cq_ctx_entry->cqe_size;
      __gm__ aclshmemi_udma_queue_state_t* state = (__gm__ aclshmemi_udma_queue_state_t*)cq_ctx_entry->state_addr;
-@@ -226,6 +219,16 @@ ACLSHMEM_DEVICE uint32_t aclshmemi_udma_poll_cq(uint32_t slot, uint32_t qp_idx,
+@@ -226,7 +219,18 @@ ACLSHMEM_DEVICE uint32_t aclshmemi_udma_poll_cq(uint32_t slot, uint32_t qp_idx,
      return 0;
  }
 
+-ACLSHMEM_DEVICE void aclshmemi_udma_poll_cq_update_info(
 +ACLSHMEM_DEVICE uint32_t aclshmemi_udma_poll_cq(uint32_t slot, uint32_t qp_idx, uint32_t idx)
 +{
 +    if (idx == 0) return 0;
@@ -136,10 +162,28 @@ index 942d9be..7c9ee9c 100644
 +    return aclshmemi_udma_poll_prepared_cq(cq, idx);
 +}
 +
- ACLSHMEM_DEVICE void aclshmemi_udma_poll_cq_update_info(
++template <bool PublishState>
++ACLSHMEM_DEVICE void aclshmemi_udma_poll_cq_update_info_impl(
      uint32_t cur_tail, uint32_t entry_idx, __gm__ aclshmemi_udma_cq_ctx_t* cq_ctx_entry,
      __gm__ aclshmemi_udma_queue_state_t* state)
-@@ -1040,6 +1043,237 @@ static_assert(
+ {
+@@ -239,7 +243,14 @@ ACLSHMEM_DEVICE void aclshmemi_udma_poll_cq_update_info(
+     // per jetty group, so this stays coherent for slots landing on the same physical queue. The CQ
+     // doorbell carries cur_tail directly, so ring it before updating and publishing the state mirrors.
+     state->sq_tail = aclshmemi_udma_unwrap_wq_tail(state->sq_tail, entry_idx);
+-    dcci_cachelines((__gm__ uint8_t*)state, sizeof(*state));
++    if constexpr (PublishState) dcci_cachelines((__gm__ uint8_t*)state, sizeof(*state));
++}
++
++ACLSHMEM_DEVICE void aclshmemi_udma_poll_cq_update_info(
++    uint32_t cur_tail, uint32_t entry_idx, __gm__ aclshmemi_udma_cq_ctx_t* cq_ctx_entry,
++    __gm__ aclshmemi_udma_queue_state_t* state)
++{
++    aclshmemi_udma_poll_cq_update_info_impl<true>(cur_tail, entry_idx, cq_ctx_entry, state);
+ }
+
+ ACLSHMEM_DEVICE void aclshmemi_dump_sqe_ctx(__gm__ aclshmemi_sqe_ctx_t* sqe_ctx)
+@@ -1040,6 +1051,333 @@ static_assert(
      "UDMA WQE copy requires u64 alignment");
  static_assert(ACLSHMEM_UDMA_DATA_MOVER_WQE_SIZE == 64, "UDMA aggregate data mover WQE must be one 64B WQEBB");
 
@@ -301,9 +345,71 @@ index 942d9be..7c9ee9c 100644
 +    }
 +}
 +
-+ACLSHMEM_DEVICE aclshmemx_udma_qp_pending_t aclshmemx_udma_qp_prepare_put_batch(
++template <bool PublishState>
++ACLSHMEM_DEVICE uint32_t aclshmemi_udma_progress_ready_cq(
++    __gm__ aclshmemi_udma_cq_ctx_t* cq, __gm__ aclshmemi_udma_queue_state_t* state,
++    uint32_t cqe_limit, uint32_t budget)
++{
++    if constexpr (ACLSHMEM_UDMA_SUPPORTED) {
++        if (!budget) return 0U;
++        uint32_t tail = state->cq_tail;
++        const uint32_t available = cqe_limit - tail;
++        // Credit pressure may already have consumed the entire saved prefix.
++        // Unsigned subtraction handles counter wrap. A stale limit grants no credit.
++        if (available == 0U || available >= (1U << 31U)) return 0U;
++        const uint32_t limit = available < budget ? available : budget;
++        uint32_t retired = 0U;
++        uint32_t last_entry_idx = 0U;
++        while (retired < limit) {
++            auto* cqe = reinterpret_cast<__gm__ aclshmemi_jfc_cqe_ctx_t*>(
++                cq->buf_addr + cq->cqe_size * (tail & (shm::UDMA_CQ_DEPTH_DEFAULT - 1U)));
++            dcci_cachelines(reinterpret_cast<__gm__ uint8_t*>(cqe), sizeof(*cqe));
++            const bool owner = (tail / shm::UDMA_CQ_DEPTH_DEFAULT) & 1U;
++            if ((owner ^ cqe->owner) == 0U) break;
++            if ((cqe->status & 0xFFU) || (cqe->substatus & 0xFFU)) {
++                ACLSHMEM_DEBUG_FUNC(aclshmemi_dump_cqe, cqe);
++                trap(); return retired;
++            }
++            last_entry_idx = cqe->entry_idx;
++            ++tail;
++            ++retired;
++        }
++        if (retired) {
++            state->cq_tail = tail;
++            aclshmemi_udma_poll_cq_update_info_impl<PublishState>(tail, last_entry_idx, cq, state);
++        }
++        return retired;
++    } else {
++        trap(); return 0U;
++    }
++}
++
++ACLSHMEM_DEVICE uint32_t aclshmemx_udma_qp_progress_window(
++    const aclshmemx_udma_qp_progress_window_t& window, uint32_t budget)
++{
++    if constexpr (ACLSHMEM_UDMA_SUPPORTED) {
++        auto* cq = reinterpret_cast<__gm__ aclshmemi_udma_cq_ctx_t*>(window.opaque[0]);
++        auto* state = reinterpret_cast<__gm__ aclshmemi_udma_queue_state_t*>(cq->state_addr);
++        return aclshmemi_udma_progress_ready_cq<true>(cq, state, uint32_t(window.opaque[1]), budget);
++    } else { trap(); return 0U; }
++}
++
++ACLSHMEM_DEVICE uint32_t aclshmemx_udma_qp_progress(
++    aclshmemx_udma_qp_context_t& context, uint32_t budget)
++{
++    if constexpr (ACLSHMEM_UDMA_SUPPORTED) {
++        auto* cq = reinterpret_cast<__gm__ aclshmemi_udma_cq_ctx_t*>(context.opaque[1]);
++        auto* state = reinterpret_cast<__gm__ aclshmemi_udma_queue_state_t*>(cq->state_addr);
++        return aclshmemi_udma_progress_ready_cq<true>(cq, state, state->cqe_cnt, budget);
++    } else {
++        trap(); return 0U;
++    }
++}
++
++ACLSHMEM_DEVICE aclshmemx_udma_qp_pending_t aclshmemi_udma_qp_prepare_put_batch_impl(
 +    aclshmemx_udma_qp_context_t& context, __ubuf__ uint8_t* wqes, uint32_t bb_count, uint32_t sync_id,
-+    bool request_cqe, uint32_t final_bb_offset)
++    bool request_cqe, uint32_t final_bb_offset, aclshmemx_udma_qp_progress_window_t* window,
++    uint32_t progress_budget = 0U)
 +{
 +    if constexpr (ACLSHMEM_UDMA_SUPPORTED) {
 +        constexpr uint32_t depth = shm::UDMA_SQ_BASKBLK_CNT;
@@ -311,7 +417,9 @@ index 942d9be..7c9ee9c 100644
 +        auto* sq = reinterpret_cast<__gm__ aclshmemi_udma_wq_ctx_t*>(context.opaque[0]);
 +        auto* state = reinterpret_cast<__gm__ aclshmemi_udma_queue_state_t*>(sq->state_addr);
 +        const uint32_t head = state->sq_head;
-+        const uint32_t cqe_count = state->cqe_cnt + uint32_t(request_cqe);
++        const uint32_t submitted_cqe_count = state->cqe_cnt;
++        if (window) *window = {{context.opaque[1], submitted_cqe_count}};
++        const uint32_t cqe_count = submitted_cqe_count + uint32_t(request_cqe);
 +        if (!bb_count || bb_count >= depth - ACLSHMEM_UDMA_AGGREGATE_CREDIT_GUARD ||
 +            (request_cqe && final_bb_offset >= bb_count)) {
 +            trap(); return {};
@@ -343,12 +451,44 @@ index 942d9be..7c9ee9c 100644
 +                local, part * bytes, sync_id);
 +            copied += part;
 +        }
++        if (progress_budget) {
++            // The current descriptor copy is in flight, but its CQE is not
++            // submitted. Retire only the saved historical prefix. Keep its
++            // software tails hot and publish all queue fields in one DCCI.
++            auto* cq = reinterpret_cast<__gm__ aclshmemi_udma_cq_ctx_t*>(context.opaque[1]);
++            (void)aclshmemi_udma_progress_ready_cq<false>(cq, state, submitted_cqe_count, progress_budget);
++        }
 +        aclshmemi_udma_publish_queue_state(state, head + bb_count, cqe_count);
 +        return {{context.opaque[0], (uint64_t(sync_id) << 32U) | uint32_t(head + bb_count)}};
 +    } else {
 +        trap();
 +        return {};
 +    }
++}
++
++ACLSHMEM_DEVICE aclshmemx_udma_qp_pending_t aclshmemx_udma_qp_prepare_put_batch(
++    aclshmemx_udma_qp_context_t& context, __ubuf__ uint8_t* wqes, uint32_t bb_count, uint32_t sync_id,
++    bool request_cqe, uint32_t final_bb_offset)
++{
++    return aclshmemi_udma_qp_prepare_put_batch_impl(
++        context, wqes, bb_count, sync_id, request_cqe, final_bb_offset, nullptr);
++}
++
++ACLSHMEM_DEVICE aclshmemx_udma_qp_pending_t aclshmemx_udma_qp_prepare_put_batch_window(
++    aclshmemx_udma_qp_context_t& context, __ubuf__ uint8_t* wqes,
++    aclshmemx_udma_qp_progress_window_t& window, uint32_t bb_count, uint32_t sync_id,
++    bool request_cqe, uint32_t final_bb_offset)
++{
++    return aclshmemi_udma_qp_prepare_put_batch_impl(
++        context, wqes, bb_count, sync_id, request_cqe, final_bb_offset, &window);
++}
++
++ACLSHMEM_DEVICE aclshmemx_udma_qp_pending_t aclshmemx_udma_qp_prepare_put_batch_progress(
++    aclshmemx_udma_qp_context_t& context, __ubuf__ uint8_t* wqes, uint32_t bb_count,
++    uint32_t sync_id, bool request_cqe, uint32_t final_bb_offset, uint32_t budget)
++{
++    return aclshmemi_udma_qp_prepare_put_batch_impl(context, wqes, bb_count, sync_id,
++        request_cqe, final_bb_offset, nullptr, budget);
 +}
 +
 +ACLSHMEM_DEVICE void aclshmemx_udma_qp_publish_put_batch(aclshmemx_udma_qp_pending_t& pending)
