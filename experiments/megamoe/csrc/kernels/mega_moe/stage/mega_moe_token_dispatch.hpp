@@ -335,7 +335,7 @@ __aicore__ inline void ProgressPushedRow(const TokenDispatchConfig& context, con
     // A failed snapshot retries only this slot. Resolve the source once on admission.
     auto& input = q.inputs[slot];
     if (submit) {
-        const uint32_t token = static_cast<uint32_t>(row.route) / 6U;
+        const uint32_t token = static_cast<uint32_t>(row.route) / Direct96::Active::topK;
         const auto& mem = p.peermemInfo;
         if (row.source == q.pushRank)
             input = {mem.dispatchPacketPtr + token * Direct96::row, Direct96::data, token};
@@ -618,7 +618,7 @@ __aicore__ inline void DrainDispatchCopyBuffers(const TokenDispatchConfig& conte
 // 发布一个 source-rank 段覆盖到的 GMM1 tile ready 计数。
 __aicore__ inline void PublishGmm1TileReady(const MoeSyncWorkspaceLayout& syncLayout, const Params& params,
                                             uint32_t localExpertId, int32_t gmm1TileRowCount,
-                                            int32_t segmentExpertRowBegin, int32_t segmentExpertRowEnd)
+                                            int32_t segmentExpertRowBegin, int32_t segmentExpertRowEnd, uint32_t part = 0)
 {
     if (segmentExpertRowBegin >= segmentExpertRowEnd) {
         return;
@@ -626,7 +626,7 @@ __aicore__ inline void PublishGmm1TileReady(const MoeSyncWorkspaceLayout& syncLa
     SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID5>();
     __gm__ int32_t* gmm1TileReadyCount =
         reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.flagDispatchToGmm1Ptr) +
-        static_cast<uint64_t>(localExpertId) * syncLayout.dispatchFlagSlotCountPerExpert;
+        static_cast<uint64_t>(localExpertId) * syncLayout.dispatchFlagSlotCountPerExpert + part;
     int32_t firstTileIdx = segmentExpertRowBegin / gmm1TileRowCount;
     int32_t lastTileIdx = (segmentExpertRowEnd - 1) / gmm1TileRowCount;
     for (int32_t tileIdx = firstTileIdx; tileIdx <= lastTileIdx; ++tileIdx) {
@@ -1168,9 +1168,16 @@ __aicore__ inline void DispatchOwnedExpertRows(const TokenDispatchConfig& contex
     DrainDispatchCopyBuffers<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, scratch, progress);
 #endif
     // 所有 source-rank 子段完成后统一发布本核贡献；GMM1 按 tile 累计到完整行数后即可启动。
+    uint32_t part = 0;
+#ifdef DEEPEP_EP32_PACK_SPLIT
+    if (localExpertId < 6U) {
+        const uint32_t cut = scratch.cumsumInfoTensor.GetValue(localExpertId*32U+15U);
+        part = cut > coreRange.expertGlobalRowBegin && coreGlobalRowBegin >= cut;
+    }
+#endif
     PublishGmm1TileReady(syncLayout, params, localExpertId, gmm1TileRowCount,
                          static_cast<int32_t>(coreRange.localExpertRowBegin),
-                         static_cast<int32_t>(coreRange.localExpertRowBegin) + dispatchedRowCount);
+                         static_cast<int32_t>(coreRange.localExpertRowBegin) + dispatchedRowCount,part);
 }
 
 // 原 prefix 仍表示 [expert][source rank] 的真实路由数量，只改变 Dispatch 的目标行排列。
@@ -1350,20 +1357,21 @@ __aicore__ inline void LoadMteExpertCounts(const MoeStageCommonConfig& common, c
                                            TokenDispatchScratch<ActivationType>& scratch, uint32_t expectedEpoch)
 {
 #ifdef DEEPEP_EP32_DIRECT96
+    constexpr uint32_t pitch = Direct96::Active::countStride;
     const auto seq = params.tilingData->hierarchicalSequence;
     LocalTensor<int32_t> snapshot(TPosition::VECCALC, static_cast<uint32_t>(scratch.validTopkIndexTensor.GetPhyAddr()),
-                                  32U * 16U);
+                                  32U * pitch);
     auto* wire = reinterpret_cast<__ubuf__ uint32_t*>(snapshot.GetPhyAddr());
     auto* status = reinterpret_cast<__ubuf__ uint32_t*>(scratch.expertTokenNumsOutTensor.GetPhyAddr());
     GlobalTensor<int32_t> global;
     global.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.expertCountRecvPtr));
     SyncFuncStatic<HardEvent::V_MTE2, SYNC_EVENT_ID2>();
-    WaitDirectRecords<32, 2, 7>(snapshot, global[8U], seq);
+    WaitDirectRecords<32, pitch / 8U, 7>(snapshot, global[pitch - 8U], seq);
     // Re-read every count after acquiring all 32 full sequence words.
-    DataCopy(snapshot, global, 32U * 16U);
+    DataCopy(snapshot, global, 32U * pitch);
     SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID2>();
     asc_vf_call<CheckTransposeExpertCountsVF>(wire,
-        reinterpret_cast<__ubuf__ uint32_t*>(scratch.cumsumInfoTensor.GetPhyAddr()), status, 32U, 13U, 16U, 0U);
+        reinterpret_cast<__ubuf__ uint32_t*>(scratch.cumsumInfoTensor.GetPhyAddr()), status, 32U, Direct96::experts, pitch, 0U);
     SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID2>();
 #else
     const uint32_t stride = static_cast<uint32_t>(CalcMteExpertCountRankStride(common.moeExpertPerRank));

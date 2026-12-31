@@ -6,7 +6,6 @@
 #include <cstdint>
 #include "kernel_operator.h"
 #include "shmem.h"
-#include "mega_moe_roce_progress.hpp"
 
 namespace MegaMoeImpl {
 
@@ -26,7 +25,6 @@ constexpr uint64_t MEGAMOE_ROCE_CYCLES_PER_US = 50U;
 #else
 constexpr uint64_t MEGAMOE_ROCE_CYCLES_PER_US = 1000U;
 #endif
-constexpr uint64_t MEGAMOE_ROCE_PROGRESS_INTERVAL_CYCLES = 1000U * MEGAMOE_ROCE_CYCLES_PER_US;
 #ifdef DEEPEP_EP32_NATIVE
 constexpr uint64_t MEGAMOE_ROCE_WAIT_SECONDS = 300;
 #else
@@ -35,15 +33,8 @@ constexpr uint64_t MEGAMOE_ROCE_WAIT_SECONDS = 60;
 constexpr uint64_t MEGAMOE_ROCE_WAIT_TIMEOUT_CYCLES =
     MEGAMOE_ROCE_WAIT_SECONDS * 1000000U * MEGAMOE_ROCE_CYCLES_PER_US;
 
-__aicore__ inline uint32_t RoceTryProgress(uint32_t peer, __ubuf__ uint8_t* scratch,
-                                           uint32_t qpIndex = MEGAMOE_ROCE_QP_INDEX)
-{
-    return RoceProgressReady(peer, qpIndex, scratch, MEGAMOE_ROCE_EVENT_ID);
-}
-
 struct RoceWaitState {
     uint64_t startCycle = 0U;
-    uint64_t progressCycle = 0U;
     uint32_t checks = 0U;
     bool started = false;
 };
@@ -57,9 +48,8 @@ enum class RoceWaitKind : uint32_t {
     LocalReaders = 4U,
 };
 
-// Only failed waits call this helper. Sample the clock once per 64 attempts and
-// poll ready CQEs at most once per millisecond; a successful receive adds no CQ
-// DMA. A null scratch identifies a nonowner, which must never consume the CQ.
+// Only failed waits call this helper. Sample the clock once per 64 attempts.
+// The SDK owns queue credits and CQ state. Poll only receiver-local data here.
 // Callers may reset the state after useful producer progress to bound inactivity.
 __aicore__ inline void RoceCheckWait(RoceWaitState& state, uint32_t peer, __ubuf__ uint8_t* scratch, RoceWaitKind kind,
                                      uint32_t expected, uint32_t observed, __gm__ int32_t* flag = nullptr,
@@ -67,7 +57,7 @@ __aicore__ inline void RoceCheckWait(RoceWaitState& state, uint32_t peer, __ubuf
 {
 #if defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825) && (defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__))
     if (!state.started) {
-        state.startCycle = state.progressCycle = static_cast<uint64_t>(AscendC::GetSystemCycle());
+        state.startCycle = static_cast<uint64_t>(AscendC::GetSystemCycle());
         state.started = true;
         return;
     }
@@ -75,10 +65,7 @@ __aicore__ inline void RoceCheckWait(RoceWaitState& state, uint32_t peer, __ubuf
         return;
     }
     const uint64_t now = static_cast<uint64_t>(AscendC::GetSystemCycle());
-    if (scratch != nullptr && now - state.progressCycle >= MEGAMOE_ROCE_PROGRESS_INTERVAL_CYCLES) {
-        RoceTryProgress(peer, scratch, qpIndex);
-        state.progressCycle = now;
-    }
+    (void)scratch;
     if (now - state.startCycle >= MEGAMOE_ROCE_WAIT_TIMEOUT_CYCLES) {
         if (flag != nullptr) {
             // The failed public SHMEM test above invalidated this flag's cache
@@ -237,27 +224,6 @@ __aicore__ inline void RoceFinishOutstanding(uint32_t peer, __ubuf__ uint8_t* sc
     (void)qpIndex;
 #endif
 }
-
-#ifdef DEEPEP_EP32_NATIVE
-// SQ tickets wrap modulo 2^32. A single AIV1 owns each paired QP in both phases.
-__aicore__ inline uint32_t NativeSqTicket(uint32_t peer, uint32_t qp, __ubuf__ uint8_t* scratch, uint32_t slots)
-{
-#if defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825) && (defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__))
-    auto* info = aclshmemi_qp_info_fetch();
-    const uint64_t index = static_cast<uint64_t>(peer) * info->qp_num + qp;
-    auto* sq = reinterpret_cast<__gm__ aclshmemi_rdma_sq_ctx*>(info->sq_ptr + index * sizeof(aclshmemi_rdma_sq_ctx));
-    const uint32_t head = aclshmemi_hns_1825_read_u32_gm(sq->head_addr);
-    if (head - aclshmemi_hns_1825_read_u32_gm(sq->tail_addr) >= slots) {
-        RoceTryProgress(peer, scratch, qp);
-        if (head - aclshmemi_hns_1825_read_u32_gm(sq->tail_addr) >= slots) RoceQuiet(peer, scratch, qp);
-    }
-    return head;
-#else
-    RoceQuiet(peer, scratch, qp);
-    return 0U;
-#endif
-}
-#endif
 
 // Quiet alone is sender-side completion. Receivers wait for the ordered commit in
 // GM through SHMEM's DCache-invalidating signal APIs, then order subsequent MTE2 loads

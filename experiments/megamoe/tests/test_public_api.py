@@ -295,6 +295,15 @@ def test_ep32_requires_matching_extension_before_allocation(backend, monkeypatch
     assert not backend.events
 
 
+@pytest.mark.parametrize("capacity", [513, 1024])
+def test_ep32_rejects_oversized_capacity_before_allocation(backend, monkeypatch, capacity):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "ep32")
+    backend.events.clear()
+    with pytest.raises(ValueError, match="num_max_tokens_per_rank"):
+        api.SymmBuffer(backend.group_type(32), 352, capacity, 8, 4096, 1536)
+    assert not backend.events
+
+
 def test_ep32_rejects_different_peer_protocol_before_shmem(backend, monkeypatch):
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "ep32")
     ext, core = backend.ext, api.require_native("MegaMoE")
@@ -743,7 +752,10 @@ def test_megamoe_product_selection(monkeypatch, board, expected):
     (0x44, 32, 1, 16, ["a"] * 16 + ["b"] * 16, "ep32"),
     (0x44, 32, 256, 16, ["a", "b"] * 16, "urma"),
     (0x44, 32, 256, 0, ["a"] * 32, "urma"),
-    (0x44, 32, 257, 16, [], "urma"), (0x44, 16, 96, 16, [], "urma"),
+    (0x44, 32, 257, 16, ["a"] * 16 + ["b"] * 16, "ep32"),
+    (0x44, 32, 448, 16, ["a"] * 16 + ["b"] * 16, "ep32"),
+    (0x44, 32, 512, 0, ["a"] * 16 + ["b"] * 16, "ep32"),
+    (0x44, 32, 513, 16, [], "urma"), (0x44, 16, 96, 16, [], "urma"),
     (0x44, 8, 96, 8, [], "urma"), (0x44, 4, 96, 4, [], "urma"),
     (7, 32, 96, 16, [], "mte"),
 ])
@@ -986,3 +998,72 @@ def test_urma_clos_env_validation_and_consensus(backend, monkeypatch):
             urma_buffer(backend, monkeypatch)
     finally:
         backend.dist.all_gather_object = orig_gather
+
+
+@pytest.mark.parametrize("backend_name,cap,h,i,shared", [
+    ("ep32", 256, 4096, 1536, 1),
+    ("ep32", 448, 3584, 1536, 1),
+    ("ep32", 512, 4096, 1280, 1),
+    ("ep32", 448, 4096, 1536, 2),
+    ("mte", 448, 4096, 1536, 1),
+])
+def test_liquid_rejects_incompatible_buffer_before_allocating(backend, monkeypatch, backend_name, cap, h, i, shared):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", backend_name)
+    backend.events.clear()
+    with pytest.raises(ValueError, match="LiquidGEMM requires EP32"):
+        api.SymmBuffer(backend.group_type(32), 352, cap, 8, h, i, shared, mma_type="int8xint4", ranks_per_node=16)
+    assert not backend.events
+
+
+def test_packtail_inbox(backend, monkeypatch):
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "ep32")
+    ext, core = backend.ext, api.require_native("MegaMoE")
+    for field in ("combine_reduce_version", "combine_qps", "dispatch_qps", "dispatch_workers"):
+        setattr(ext, field, 1)
+        setattr(core, "megamoe_" + field, 1)
+    monkeypatch.setattr(api, "require_native", lambda _: core)
+    monkeypatch.setattr(api.SymmBuffer, "_sync_ep32", lambda *a, **kw: None)
+    ext.ep32_protocol = 1
+    ext._ep32_fixed_batch = lambda *args: 0
+    ext._ep32_native_bytes = lambda *args: 0
+    ext._ep32_layout = lambda *args: (2 << 20, 128, 1024)
+    ext.packtail_inbox_bytes = 104 << 20
+    ext.Plan = lambda *args, **kw: SimpleNamespace(native_enabled=False, options=kw)
+    group = backend.group_type(32)
+    def create(**kw):
+        return api.SymmBuffer(group, 640, 512, 8, 4096, 1536, mma_type="int8xint4", **kw)
+
+    b = create()
+    assert b.num_bytes == 106 << 20
+    assert b._arena[0] == (0, 128, (104 << 20) + 1024)
+    assert b._plan.options["packtail_root"]
+    assert b._runtime.backend == "ep32_packtail"
+    with pytest.raises(ValueError, match="dedicated"):
+        create(base=b)
+    b.destroy()
+
+
+def test_packtail_buffered_input(backend, monkeypatch):
+    from deep_ep_experimental.megamoe.liquid_quant import LiquidProjections, int8_int4_mega_moe
+    b = api.SymmBuffer.__new__(api.SymmBuffer)
+    b.num_max_tokens_per_rank, b.hidden, b.num_topk = 512, 4096, 8
+    b.num_experts, b.num_shared_experts, b.mma_type = 640, 0, "int8xint4"
+    b._device = Device("npu:0")
+    b._allocate_inputs()
+    assert b.x.shape == (512,4096) and b.x.dtype == "int8"
+    assert b.x_sf.shape == (512,) and b.x_sf.dtype == "float32"
+    y = Tensor(np.zeros((448,4096)), "bfloat16")
+    w = LiquidProjections((SimpleNamespace(shape=(20,3072,2176)), None), (None,None), False)
+    captured = []
+    monkeypatch.setattr(api, "_run", lambda x,*a,**kw: captured.append(x))
+    int8_int4_mega_moe(y, w, b)
+    codes, scales = captured[0]
+    assert codes.shape == y.shape and scales.shape == (448,)
+    assert np.shares_memory(codes.data, b.x.data) and np.shares_memory(scales.data, b.x_sf.data)
+    for bs in (1, 2, 63, 64, 256, 257, 448, 512):
+        int8_int4_mega_moe(Tensor(np.zeros((bs, 4096)), "bfloat16"), w, b)
+        codes, scales = captured[-1]
+        assert codes.shape == (bs, 4096) and scales.shape == (bs,)
+    b.x_sf = Tensor(np.zeros((512,1)), "float32")
+    with pytest.raises(ValueError, match="FP32"):
+        int8_int4_mega_moe(y, w, b)

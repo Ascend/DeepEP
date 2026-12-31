@@ -40,9 +40,6 @@ set(beta_include
 set(_mega_jit_identity "")
 file(GLOB_RECURSE _mega_jit_own CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/*" "${CMAKE_CURRENT_SOURCE_DIR}/csrc_ep32/*")
 list(APPEND _mega_jit_own "${PROJECT_SOURCE_DIR}/csrc/common/megamoe_combine_config.hpp")
-if(NOT DEFINED DEEPEP_HNS_1825_SGID_INDEX)
-    set(DEEPEP_HNS_1825_SGID_INDEX 1)
-endif()
 file(GLOB_RECURSE _mega_jit_catlass CONFIGURE_DEPENDS
     "${CATLASS_ROOT}/include/*.h" "${CATLASS_ROOT}/include/*.hpp"
     "${CATLASS_ROOT}/examples/common/*.h" "${CATLASS_ROOT}/examples/common/*.hpp")
@@ -71,7 +68,7 @@ set_target_properties(megamoe_ext PROPERTIES OUTPUT_NAME _C CXX_STANDARD 20 CXX_
 target_include_directories(megamoe_ext PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/csrc" ${beta_include} ${TORCH_INCLUDE_DIRS} "${torch_npu_root}/include")
 separate_arguments(torch_flags NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
 target_compile_options(megamoe_ext PRIVATE ${torch_flags} -O2 -fstack-protector-strong)
-target_compile_definitions(megamoe_ext PRIVATE CATLASS_ARCH=3510 DEEPEP_EP32_SGID=${DEEPEP_HNS_1825_SGID_INDEX}
+target_compile_definitions(megamoe_ext PRIVATE CATLASS_ARCH=3510
     "DEEPEP_MEGAMOE_PI_ON_CHIP=${DEEPEP_SHMEM_HNS_1825_PI_ON_CHIP}"
     "DEEPEP_MEGAMOE_JIT_SIGNATURE=\"${DEEPEP_MEGAMOE_JIT_SIGNATURE}\"")
 # CANN releases expose different 3510 C APIs. Check the exact, non-template

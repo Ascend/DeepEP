@@ -31,11 +31,13 @@ namespace ActivationQuantMsg {
 using ActMode = MegaMoeImpl::MegaMoeActMode;
 using ActSubMode = MegaMoeImpl::MegaMoeActSubMode;
 
-
-
 constexpr uint32_t Y_IDX = 0;
 constexpr uint32_t Y_SCALE_IDX = 1;
 }  // namespace ActivationQuantMsg
+
+#ifdef DEEPEP_EP32_LIQUID
+#include "kernels/mega_moe/catlass_gmm/liquid_gemm.hpp"
+#endif
 
 namespace MegaMoeImpl {
 
@@ -376,6 +378,10 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
                                                                                       uint32_t outputRowStrideElements)
 {
     const uint32_t dataCount = validRowCount * outputRowStrideElements;
+#ifdef DEEPEP_EP32_LIQUID
+    Liquid::Quant<0x4380>(ubPointers.activationOutput, ubPointers.quantScale, ubPointers.reciprocalScale,
+                          ubPointers.quantOutput, dataCount);
+#else
     const uint32_t scaleCount = dataCount / ONE_BLK_SIZE;
     const uint16_t dataLoopCount = static_cast<uint16_t>((dataCount + MxQuant::DATA_ELEMENT_COUNT_PER_LOOP - 1) /
                                                          MxQuant::DATA_ELEMENT_COUNT_PER_LOOP);
@@ -393,6 +399,7 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
         MxQuant::QuantizeMxFp4Data<DataTypeOut>(ubPointers.activationOutput, ubPointers.reciprocalScale,
                                                 ubPointers.quantOutput, dataCount, dataLoopCount);
     }
+#endif
 }
 
 template <typename DataTypeOut_, typename DataTypeIn_, uint32_t TileM, uint32_t TileN, bool TopkWeightsPrefetch,

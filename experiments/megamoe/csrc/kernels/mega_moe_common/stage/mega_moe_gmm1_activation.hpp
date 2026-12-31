@@ -840,6 +840,9 @@ __aicore__ inline void RunGmm1CatlassTiles(CatlassGmm1<Config>& kernel, WorkSet&
         Gmm1Aiv0PrologueA8W4(kernel, workSet.scheduler, config, startLoopIdx, tileNum);
     }
 #ifdef DEEPEP_MEGAMOE_ROCE
+#ifdef DEEPEP_EP32_PACKTAIL
+    if constexpr (!IsShared) return;  // AIC/AIV0 retain their credits across projections.
+#endif
     if (addr.routedConsumed != nullptr) return;  // The wave owns both routed projections.
 #endif
     kernel.End(g_coreType == AscendC::AIC);  // GMM1 publishes after FIX retires.
@@ -1160,6 +1163,9 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
     gmmAddrInfo.bGlobal =
         GetExpertWeightAddr<ActivationType>(weights.weight1, gmmConfig.isPerExpertWeightTensor, state.expertIdx,
                                             static_cast<uint64_t>(state.expertIdx) * n * k / weightElementsPerByte);
+#ifdef DEEPEP_EP32_PACKTAIL
+    gmmAddrInfo.bGlobal += static_cast<uint64_t>(state.expertIdx) * n * k / 32U;
+#endif
     gmmAddrInfo.bScaleGlobal =
         GetExpertWeightAddr<QuantScaleType>(weights.weightScales1, gmmConfig.isPerExpertWeightTensor, state.expertIdx,
                                             static_cast<uint64_t>(state.expertIdx) * n * scaleK);
@@ -1191,6 +1197,9 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
     if constexpr (g_coreType == AIC) {
         gmmAddrInfo.dispatchToGmm1Flag = reinterpret_cast<__gm__ int32_t*>(workspace.flagDispatchToGmm1Ptr) +
                                          expertOffset * syncLayout.dispatchFlagSlotCountPerExpert +
+#ifdef DEEPEP_EP32_PACK_SPLIT
+                                         (state.expertIdx < 6U && rowOffsetInExpert != 0U) +
+#endif
                                          static_cast<uint64_t>(expertMGroupOffset) * INT_CACHELINE;
     }
     if constexpr (EnableA8W4) {

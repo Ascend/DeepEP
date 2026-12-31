@@ -2,20 +2,22 @@
 #pragma once
 
 #include "kernels/mega_moe_common/mega_moe_tiling.hpp"
+#include "geometry.hpp"
 
 // Host and device share the canonical by-value plan, including the Direct arena.
 using Direct96Tiling = Ep32TilingData;
 static_assert(sizeof(Direct96Tiling) == 368 && alignof(Direct96Tiling) == 8);
 
 namespace MegaMoeImpl::Direct96 {
-constexpr uint32_t tokens = 96, lanes = 16, queues = 28, experts = 13, items = tokens * 6U;
-constexpr uint32_t line = 512, row = 11 * line, data = 5280, rail = 5 * line;
-constexpr uint32_t partial = 41 * line, slots = (256 + queues - 1) / queues * queues;
-constexpr uint32_t tickets = 1U << 12, ticketBytes = lanes * tickets * sizeof(uint32_t);
-constexpr uint32_t bank = 2U << 20;
-constexpr uint32_t sendBytes = ((slots * partial + line + bank - 1) / bank) * bank;
+constexpr uint32_t tokens = Active::tokens, lanes = Active::lanes, queues = Active::queues;
+constexpr uint32_t experts = Active::experts, items = Active::items;
+constexpr uint32_t line = Active::line, row = Active::row, data = Active::data, rail = Active::rail;
+constexpr uint32_t partial = Active::partial, slots = Active::slots;
+constexpr uint32_t tickets = Active::tickets, ticketBytes = Active::ticketBytes;
+constexpr uint32_t bank = Active::bank;
+constexpr uint32_t sendBytes = Active::sendBytes;
 constexpr uint32_t ticketOffset = sendBytes - line;  // Relative to first persistent partial, after ACK.
-constexpr uint32_t positionBits = 11, positionMask = (1U << positionBits) - 1;
+constexpr uint32_t positionBits = Active::positionBits, positionMask = Active::positionMask;
 // Dispatch metadata words 0..3 retain rank, token, choice and weight.
 constexpr uint32_t returnWord = 4;
 // G20 publishes one shared table. The next word fits in the unused per-core count slots.
@@ -56,5 +58,5 @@ inline constexpr uint32_t RowEnd(uint32_t token)
     return (token + 1U) * row - (token >= tokens - lanes ? 32U : 0U);
 }
 
-static_assert(items <= positionMask && slots == 280 && ticketOffset >= slots * partial);
+static_assert(items - 1U <= positionMask && slots >= tokens && ticketOffset >= slots * partial);
 }  // namespace MegaMoeImpl::Direct96

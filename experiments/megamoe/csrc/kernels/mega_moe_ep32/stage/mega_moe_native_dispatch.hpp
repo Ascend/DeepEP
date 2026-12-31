@@ -109,7 +109,7 @@ __aicore__ inline uint32_t ForwardPriority(const MoeStageCommonConfig& c, const 
 #ifndef DEEPEP_EP32_DIRECT96
     RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(end) - 1, seq, source);
 #endif
-    LocalTensor<uint32_t> tails(TPosition::VECCALC, base, 128U);
+    LocalTensor<uint32_t> tails(TPosition::VECCALC, base, FORWARD_HEAD / 4U);
     GlobalTensor<uint32_t> src;
     src.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(end - 128U));
 #ifdef DEEPEP_EP32_DIRECT96
@@ -129,7 +129,7 @@ __aicore__ inline uint32_t ForwardPriority(const MoeStageCommonConfig& c, const 
 #endif
     const uint32_t count = (c.tokenNum - lane + 15U) / 16U;
     const uint32_t rotation = main96 ? 6U : 0U;
-    uint32_t pending = tails.GetValue(lane) & ((1U << count) - 1U), issued = 0;
+    uint32_t pending = tails.GetValue(lane) & (0xffffffffU >> (32U - count)), issued = 0;
     RoceWaitState wait;
     while (pending) {
         SyncFuncStatic<HardEvent::S_MTE2, SYNC_EVENT_ID2>();
@@ -160,7 +160,7 @@ __aicore__ inline uint32_t ForwardPriority(const MoeStageCommonConfig& c, const 
             if (issued >= FORWARD_SLOTS) {
                 WaitFlag<HardEvent::MTE3_MTE2>(event);
             }
-            LocalTensor<uint8_t> row(TPosition::VECCALC, base + 512U + slot * NATIVE_ROW, NATIVE_ROW);
+            LocalTensor<uint8_t> row(TPosition::VECCALC, base + FORWARD_HEAD + slot * NATIVE_ROW, NATIVE_ROW);
             const uint32_t t = i * 16U + ((lane - rotation * i) & 15U);
             PushRow(p, peers, row, c.rankId, source, t, targets);
             SetFlag<HardEvent::MTE3_MTE2>(event);
@@ -174,11 +174,12 @@ __aicore__ inline uint32_t ForwardPriority(const MoeStageCommonConfig& c, const 
 }
 
 #ifdef DEEPEP_EP32_DIRECT96
-// Six padded rows. Keep "any remote expert" separate from the E0/E1 push set.
+// One padded stripe per lane. Keep "any remote expert" separate from the E0/E1 push set.
 __simd_vf__ inline void ClassifyLaneVF(__ubuf__ uint32_t* ids, uint32_t remoteFirst)
 {
     using namespace AscendC::Reg;
-    uint32_t rows = 6U;
+    using G = Direct96::Active;
+    uint32_t rows = G::laneRows;
     auto active = UpdateMask<uint32_t>(rows);
     RegTensor<int32_t> offsets;
     Arange(offsets, 0);
@@ -188,27 +189,27 @@ __simd_vf__ inline void ClassifyLaneVF(__ubuf__ uint32_t* ids, uint32_t remoteFi
     Duplicate(need, 0U, active);
     Duplicate(one, 1U, active);
     Duplicate(zero, 0U, active);
-    Duplicate(shift, 13U, active);
-    for (uint32_t k = 0; k < 6U; ++k) {
+    Duplicate(shift, G::rankShift, active);
+    for (uint32_t k = 0; k < G::topK; ++k) {
         RegTensor<uint32_t> id, rank, tmp;
         Gather(id, ids + k, reinterpret_cast<RegTensor<uint32_t>&>(offsets), active);
         MaskReg remote, valid, priority;
         Adds(tmp, id, 0U - remoteFirst, active);
-        Compares<uint32_t, AscendC::CMPMODE::LT>(remote, tmp, 208U, active);
+        Compares<uint32_t, AscendC::CMPMODE::LT>(remote, tmp, G::hostExperts, active);
         Select(need, one, need, remote);
-        Compares<uint32_t, AscendC::CMPMODE::LT>(valid, id, 416U, active);
+        Compares<uint32_t, AscendC::CMPMODE::LT>(valid, id, G::hostExperts * 2U, active);
         Select(id, id, zero, valid);
-        Muls(rank, id, 631U, active);  // floor(x / 13) over the full physical range
+        Muls(rank, id, G::rankMultiplier, active);
         ShiftRight(rank, rank, reinterpret_cast<RegTensor<int32_t>&>(shift), active);
-        Muls(tmp, rank, 13U, active);
+        Muls(tmp, rank, G::experts, active);
         Sub(tmp, id, tmp, active);
         Compares<uint32_t, AscendC::CMPMODE::LT>(priority, tmp, 2U, valid);
         ShiftLeft(tmp, one, reinterpret_cast<RegTensor<int32_t>&>(rank), active);
         Select(tmp, tmp, zero, priority);
         Or(targets, targets, tmp, active);
     }
-    StoreAlign(ids + 64U, targets, active);
-    StoreAlign(ids + 72U, need, active);
+    StoreAlign(ids + G::targets, targets, active);
+    StoreAlign(ids + G::needs, need, active);
 }
 #endif
 
@@ -221,12 +222,12 @@ __aicore__ inline void SendNativeLane(const MoeStageCommonConfig& c, const Param
     const uint32_t count = (c.tokenNum - lane + 15U) / 16U, last = count - 1U;
     const bool padded = NativeMain96(p.tilingData);
     const uint32_t pushed = NativePushedExperts(c.moeExpertPerRank);
-    uint32_t local[16], need = 0, priority = 0;
+    uint32_t local[32], need = 0, priority = 0;
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t t = lane + 16U * i;
 #ifdef DEEPEP_EP32_DIRECT96
-        const uint32_t targets = ids.GetValue(64U + i);
-        need |= static_cast<uint32_t>(ids.GetValue(72U + i)) << i;
+        const uint32_t targets = ids.GetValue(Direct96::Active::targets + i);
+        need |= static_cast<uint32_t>(ids.GetValue(Direct96::Active::needs + i)) << i;
 #else
         uint32_t targets = 0;
         for (uint32_t k = 0; k < c.topK; ++k) {
@@ -279,13 +280,10 @@ __aicore__ inline void SendNativeLane(const MoeStageCommonConfig& c, const Param
 #ifdef DEEPEP_EP32_BS96
     if (bytes == 4U) {
 #ifdef DEEPEP_EP32_DIRECT96
-        const auto ticket = NativeSqTicket(paired, lane + 1U, roce, Direct96::tickets);
-        tail = mem.combinePartialSendPtr + Direct96::ticketOffset +
-               (lane * Direct96::tickets + ticket % Direct96::tickets) * sizeof(uint32_t);
+        // Each lane writes one sequence word per launch. Its final QP quiet precedes reuse.
+        tail = mem.combinePartialSendPtr + Direct96::ticketOffset + lane * Direct96::tickets * sizeof(uint32_t);
 #else
-        constexpr uint32_t slots = HIERARCHICAL_FLAG_BYTES / sizeof(uint32_t);
-        const uint32_t ticket = NativeSqTicket(paired, lane + 1U, roce, slots);
-        tail = mem.closurePtr + (PLAN_FLAG_SLOTS + 1U + lane) * HIERARCHICAL_FLAG_BYTES + (ticket % slots) * 4U;
+        tail = mem.closurePtr + (PLAN_FLAG_SLOTS + 1U + lane) * HIERARCHICAL_FLAG_BYTES;
 #endif
         WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(tail), static_cast<int32_t>(p.tilingData->hierarchicalSequence));
         DataSyncBarrier<MemDsbT::DDR>();
@@ -375,21 +373,23 @@ __aicore__ inline void PostNativeNotice(const MoeStageCommonConfig& c, const Par
 #ifdef DEEPEP_EP32_BS96
 __aicore__ inline void LoadLaneIds(const Params& p, SendMaskScratch& ub, uint32_t lane)
 {
-    // Six strided TopK6 rows. DMA pads each to 32 B (64 B before int64 narrowing).
+    // One lane reads every sixteenth token. Narrow after the padded DMA.
+    constexpr uint16_t rows = Direct96::Active::laneRows;
+    constexpr uint32_t top = Direct96::Active::topK;
     GlobalTensor<int32_t> ids;
     ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(p.expertIdxGmAddr));
 #ifdef DEEPEP_EP32_INT64_IDS
-    DataCopyPad(ub.topkIndexTensor, ids[lane * 12U], {6U, 48U, 720U, 0U, 0U}, {true, 0U, 0U, 0U});
+    DataCopyPad(ub.topkIndexTensor, ids[lane * top * 2U], {rows, top * 8U, top * 8U * 15U, 0U, 0U}, {true, 0U, 0U, 0U});
     SyncFuncStatic<HardEvent::MTE2_V, SYNC_EVENT_ID2>();
     asc_vf_call<NarrowRouteIdsVF<false>>(reinterpret_cast<__ubuf__ uint32_t*>(ub.topkIdsTensor.GetPhyAddr()),
-        reinterpret_cast<__ubuf__ uint32_t*>(ub.topkIndexTensor.GetPhyAddr()), 48U);
+        reinterpret_cast<__ubuf__ uint32_t*>(ub.topkIndexTensor.GetPhyAddr()), rows * 8U);
 #ifdef DEEPEP_EP32_DIRECT96
     PipeBarrier<PIPE_V>();
 #else
     SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID2>();
 #endif
 #else
-    DataCopyPad(ub.topkIdsTensor, ids[lane * 6U], {6U, 24U, 360U, 0U, 0U}, {true, 0U, 0U, 0U});
+    DataCopyPad(ub.topkIdsTensor, ids[lane * top], {rows, top * 4U, top * 4U * 15U, 0U, 0U}, {true, 0U, 0U, 0U});
 #endif
 #ifdef DEEPEP_EP32_DIRECT96
 #ifndef DEEPEP_EP32_INT64_IDS

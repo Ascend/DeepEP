@@ -6,6 +6,10 @@
 #include "kernels/mega_moe_ep32/common/mega_moe_roce.hpp"
 #include "kernels/mega_moe/stage/mega_moe_send_mask.hpp"
 
+#ifdef DEEPEP_EP32_BS96
+#include "kernels/mega_moe_ep32/direct96/geometry.hpp"
+#endif
+
 namespace MegaMoeImpl {
 
 __aicore__ inline __ubuf__ uint8_t* HierarchicalRoceScratch(const Params& params)
@@ -308,8 +312,6 @@ __aicore__ inline void GatherAndPostHierarchicalDispatch(const AivJobContext& jo
             RoceWaitCommit(marker, params.tilingData->hierarchicalSequence,
                            HierarchicalGateway(common.rankId));
             PublishHierarchicalLocalSignal(params, HierarchicalSignal::MetaReady);
-            BuildCompactPlan(common, params,
-                             params.peermemInfo.railTopkIdsRecvPtr + otherHost * config.railTopkIdsSlotBytes);
         }
         WaitHierarchicalLocalSignal(params,
                                     pass == 0U ? HierarchicalSignal::LocalRailPacked : HierarchicalSignal::MetaReady,
@@ -318,6 +320,23 @@ __aicore__ inline void GatherAndPostHierarchicalDispatch(const AivJobContext& jo
             RelayRailTopkIdsToExperts(common, winRankAddr, config, params, scratch, sourceHost, job.jobIndex,
                                       static_cast<int32_t>(myHost * expertsPerHost + firstExpert),
                                       static_cast<int32_t>(expertCount));
+        }
+        if (pass == 1U && relayCore == 0U) {
+            // The relay has drained its route and count stores. Reuse the compact IDs
+            // to build the return plan with one vector lane per token. The reset
+            // tensor starts immediately after the two route scratch tensors.
+            const uint32_t idWords = (common.tokenNum * common.topK + 63U) & ~63U;
+            const uint32_t planWords = 2U * ((common.tokenNum + 7U) & ~7U) + 8U;
+            const uint32_t scratchWords = 2U * static_cast<uint32_t>(config.bufferConfig.routeItemsPerBatch);
+            // Both relay paths leave the last batch of IDs intact. The
+            // general relay handles E640 even when its route ring cannot
+            // hold one padded row for every expert owned by this worker.
+            const uint32_t batch = static_cast<uint32_t>(RailItemsPerBatch(config.bufferConfig));
+            const bool vectorPlan = expertCount && common.tokenNum * common.topK <= batch &&
+                                    idWords + planWords <= scratchWords;
+            BuildCompactPlan(common, params,
+                             params.peermemInfo.railTopkIdsRecvPtr + otherHost * config.railTopkIdsSlotBytes,
+                             vectorPlan ? &scratch.topkIdsTensor : nullptr);
         }
     }
 }

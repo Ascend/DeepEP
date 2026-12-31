@@ -577,6 +577,9 @@ __aicore__ inline void WaitForGmm2InputReady(const GMMAddrInfo& gmmAddrInfo, con
         constexpr uint32_t sourceNFactor = Config::SOURCE_GMM1_INTERLEAVED ? ACTIVATION_N_HALF : 1U;
         uint32_t targetLoops = Ops::Base::CeilDiv(waveM, config.activationTileM) *
                                Ops::Base::CeilDiv(config.k * sourceNFactor, Config::GMM1_TILE_N);
+#ifdef DEEPEP_EP32_PACK_SPLIT
+        targetLoops *= gmmAddrInfo.packParts;
+#endif
         uint64_t flagOffset = static_cast<uint64_t>(waveIdx) * INT_CACHELINE;
         __gm__ int32_t* flagValueAddr = gmmAddrInfo.activationToGmm2Flag + flagOffset;
         AscendTimerWaitScope wait(gmmAddrInfo.timer, AscendTimer::AIC_GMM2_WAIT);
@@ -1054,6 +1057,9 @@ __aicore__ inline void UpdateMoeExpertGmm2GlobalBuffer(const GmmExecutionConfig&
     gmmAddrInfo.bGlobal = GetExpertWeightAddr<WeightType>(
         weights.weight2, gmmConfig.isPerExpertWeightTensor, state.expertIdx,
         static_cast<uint64_t>(state.expertIdx) * tokenHiddenDim * activationOutputWidth / weightElementsPerByte);
+#ifdef DEEPEP_EP32_PACKTAIL
+    gmmAddrInfo.bGlobal += static_cast<uint64_t>(state.expertIdx) * tokenHiddenDim * activationOutputWidth / 32U;
+#endif
     gmmAddrInfo.bScaleGlobal = GetExpertWeightAddr<QuantScaleType>(
         weights.weightScales2, gmmConfig.isPerExpertWeightTensor, state.expertIdx,
         static_cast<uint64_t>(state.expertIdx) * tokenHiddenDim * activationScaleWidth);
@@ -1257,7 +1263,11 @@ __aicore__ inline __gm__ int32_t* GetTokenCombineReadyCounter(const Params& para
 {
     uint64_t slotsPerExpert = GetMGroupCountForRows(params.tilingData->maxOutputSize, L1_TILE_M_256);
     uint64_t slot = static_cast<uint64_t>(expertIdx) * slotsPerExpert + rowStart / L1_TILE_M_256;
-    return reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.gmm2ReadyPtr) + slot * INT_CACHELINE;
+    return reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.gmm2ReadyPtr) + slot * INT_CACHELINE
+#ifdef DEEPEP_EP32_PACK_SPLIT
+           + (expertIdx >= 12U && rowStart != 0U)
+#endif
+           ;
 }
 
 // 计算当前 slice 的实际 GEMM2 生产核数，而不是 tile 数或发送核数。

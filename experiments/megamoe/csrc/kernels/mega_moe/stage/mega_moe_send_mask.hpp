@@ -62,7 +62,7 @@ __aicore__ inline void StoreCompactPlan(const MoeStageCommonConfig& common, cons
     auto* count = list + stride;
 #endif
 #ifdef DEEPEP_EP32_DIRECT96
-    constexpr uint32_t shift = 10U, multiplier = 79U;  // Exact over host-relative 0..207.
+    constexpr uint32_t shift = Direct96::Active::rankShift, multiplier = Direct96::Active::rankMultiplier;
 #else
     const uint32_t e = common.moeExpertPerRank;
     const uint32_t shift = HostExpertShift(e), multiplier = HostExpertMultiplier(e);

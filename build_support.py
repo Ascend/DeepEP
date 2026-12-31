@@ -361,14 +361,9 @@ def build_configuration(environment=None):
     result["compiler_path"] = compiler
     result["megamoe"] = {"enabled": beta == "ON", "timer": timer == "ON"}
     if beta == "ON":
-        sgid = env.get("DEEPEP_HNS_1825_SGID_INDEX", "1")
-        if not re.fullmatch(r"0|[1-9][0-9]{0,2}", sgid) or int(sgid) > 127:
-            raise RuntimeError("DEEPEP_HNS_1825_SGID_INDEX must be a 7-bit HNS doorbell index")
-        if sgid != "1":
-            header = "src/device/gm2gm/engine/rdma_backends/rdma_device_backend_hns_1825.hpp"
-            if result["shmem"]["rdma_backend"] != "HNS_1825" or header not in sdk["sha256"]:
-                raise RuntimeError("EP32 SGID override requires a manifest-verified HNS_1825 device header")
-            result["megamoe"]["hns_sgid_index"] = int(sgid)
+        if env.get("DEEPEP_HNS_1825_SGID_INDEX", "1") != "1":
+            raise RuntimeError("MegaMoE uses the unmodified SHMEM SDK. Select a matching SDK for a non-default SGID "
+                               "and unset DEEPEP_HNS_1825_SGID_INDEX.")
         catlass = Path(env.get("CATLASS_ROOT", str(ROOT / "third-party/catlass")))
         if not (catlass / "include/catlass/gemm/tile/copy_l1_to_l0a.hpp").is_file():
             raise RuntimeError(
@@ -550,15 +545,6 @@ def bundle_kernel_sources(destination, configuration):
     # CATLASS closure travel with the wheel instead of a prebuilt library.
     # DeepJIT only follows angle-bracket includes with the kernels/ prefix, so
     # the bundled headers are normalized into one view per backend include order.
-    sgid = configuration["megamoe"].get("hns_sgid_index", 1)
-    if int(sgid) != 1:
-        header = kernel_src / "shmem/src/device/gm2gm/engine/rdma_backends/rdma_device_backend_hns_1825.hpp"
-        original = header.read_text(encoding="utf-8")
-        declaration = "ACLSHMEMI_HNS_1825_SQ_DB_SGID_IDX = 1;"
-        if original.count(declaration) != 1:
-            raise RuntimeError("Unrecognized HNS SGID declaration")
-        header.write_text("#ifndef DEEPEP_EP32_SGID\n#define DEEPEP_EP32_SGID 1\n#endif\n"
-                          + original.replace(declaration, declaration.replace("= 1", "= DEEPEP_EP32_SGID")), encoding="utf-8")
     catlass = Path(configuration["CATLASS_ROOT"])
     for sub in ("include", "examples/common"):
         source = catlass / sub
@@ -620,7 +606,6 @@ class CMakeBuild(build_ext):
             f"-DSHMEM_ROOT={configuration['SHMEM_ROOT']}",
             f"-DDEEPEP_BUILD_MEGAMOE={'ON' if megamoe.get('enabled', False) else 'OFF'}",
             f"-DDEEPEP_MEGAMOE_TIMER={'ON' if megamoe.get('timer', False) else 'OFF'}",
-            f"-DDEEPEP_HNS_1825_SGID_INDEX={megamoe.get('hns_sgid_index', 1)}",
             f"-DDEEPEP_LL_REFERENCE_PROFILE={'ON' if configuration.get('ll_reference_profile', False) else 'OFF'}",
             f"-DCATLASS_ROOT={configuration.get('CATLASS_ROOT', '')}",
             f"-DDEEPEP_BUILD_EP_GMM_FUSED={'ON' if ep_gmm_fused else 'OFF'}",

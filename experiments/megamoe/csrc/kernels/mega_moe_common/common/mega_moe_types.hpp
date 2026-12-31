@@ -56,6 +56,9 @@ struct ExpertTokenRange {
 using Mc2MoeContext = Mc2Aclnn::Mc2MoeContext;
 
 struct GMMAddrInfo {
+#ifdef DEEPEP_EP32_PACK_SPLIT
+    uint32_t packParts = 1;
+#endif
 #ifdef DEEPEP_EP32_N256
     // Both projections bind the same physical expert. N256 validates alignment of all four slots.
     bool panelActivation = false;

@@ -10,6 +10,10 @@
 #include "kernels/mega_moe_ep32/stage/mega_moe_dispatch_packet_vf.hpp"
 #endif
 
+#ifdef DEEPEP_EP32_LIQUID
+#include "kernels/mega_moe/catlass_gmm/liquid_gemm.hpp"
+#endif
+
 namespace MegaMoeImpl {
 
 using namespace AscendC;
@@ -204,13 +208,15 @@ __aicore__ inline void PackSenderLane(const Params& params, uint32_t lane, uint3
         SyncFuncStatic<HardEvent::V_S, SYNC_EVENT_ID2>();
         const uint32_t seq = params.tilingData->hierarchicalSequence;
 #ifdef DEEPEP_EP32_DIRECT96
-        for (uint32_t i = 0; i < 6U; ++i) {
-            const uint32_t targets = ids.GetValue(64U + i);
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t ordinal = first / Direct96::lanes + i;
+            const bool tail = ordinal + 1U == Direct96::Active::laneRows;
+            const uint32_t targets = ids.GetValue(Direct96::Active::targets + ordinal);
             const uint32_t remote = (targets >> ((1U - rank / 16U) * 16U)) & 65535U;
-            const uint32_t end = (i + 1U) * NATIVE_ROW / 4U - (i == 5U ? 8U : 0U);
+            const uint32_t end = (i + 1U) * NATIVE_ROW / 4U - (tail ? 8U : 0U);
             words.SetValue(end - 2U, remote);
             words.SetValue(end - 1U, seq);
-            if (i == 5U && !remote && ids.GetValue(72U + i)) words.SetValue(end + 7U, seq);
+            if (tail && !remote && ids.GetValue(Direct96::Active::needs + ordinal)) words.SetValue(end + 7U, seq);
         }
 #else
         for (uint32_t i = 0; i < count; ++i) words.SetValue((i + 1U) * NATIVE_ROW / 4U - 1U, seq);
@@ -218,7 +224,12 @@ __aicore__ inline void PackSenderLane(const Params& params, uint32_t lane, uint3
         SyncFuncStatic<HardEvent::S_MTE3, SYNC_EVENT_ID5>();
         DataCopy(packets[first * NATIVE_ROW], rows, DataCopyParams{count, row, 0U, 15U * row});
         SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID5>();
-#ifndef DEEPEP_EP32_DIRECT96
+#ifdef DEEPEP_EP32_DIRECT96
+        if (left > count) {
+            SyncFuncStatic<HardEvent::MTE3_MTE2, SYNC_EVENT_ID5>();
+            SyncFuncStatic<HardEvent::MTE3_V, SYNC_EVENT_ID5>();
+        }
+#else
         SyncFuncStatic<HardEvent::MTE3_MTE2, SYNC_EVENT_ID5>();
         SyncFuncStatic<HardEvent::MTE3_V, SYNC_EVENT_ID5>();
 #endif
@@ -296,8 +307,12 @@ __aicore__ inline void QuantizeLocalTokens(const AivJobContext& job, const MoeSt
             Quant::ComputeFp4Data<bfloat16_t, QuantOutType, AscendC::RoundMode::CAST_TRUNC,
                                   AscendC::RoundMode::CAST_RINT>(srcAddr, halfScaleAddr, outDataAddr, hiddenDim);
         } else {
+#ifdef DEEPEP_EP32_LIQUID
+            Liquid::Quant<0x4300>(srcAddr, mxScaleAddr, halfScaleAddr, outDataAddr, hiddenDim);
+#else
             Mxfp8::ComputeFp8Token<bfloat16_t, QuantOutType>(srcAddr, maxExpAddr, mxScaleAddr, halfScaleAddr,
                                                              outDataAddr, hiddenDim, config.quantScaleNumAlignPerToken);
+#endif
         }
         SetFlag<AscendC::HardEvent::V_MTE3>(event);
         WaitFlag<AscendC::HardEvent::V_MTE3>(event);

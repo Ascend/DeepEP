@@ -33,6 +33,10 @@ DYNAMIC_NAMES = [
     "AIC_SHARED_GMM2",
     "AIV_SHARED_GMM2_PROLOGUE",
     "AIV_SHARED_SWIGLU",
+    "AIV_GATEWAY_PROGRESS",
+    "AIV_GATEWAY_DRAIN",
+    "AIV_COMBINE_DRAIN",
+    "AIV_RETURN_CQ",
 ]
 
 # W4 动态槽保存 tile/slice；其他路径保持原有区间协议。

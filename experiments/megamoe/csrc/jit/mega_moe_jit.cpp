@@ -138,6 +138,7 @@ std::vector<fs::path> MegaMoEIncludeDirs(const std::string& package_root, const 
     AppendInclude(mega_src / (urma ? "urma" : "mte"), directories);
     AppendInclude(mega_src / "catlass/include", directories);
     AppendInclude(mega_src / "catlass/examples/common", directories);
+    // shmem.h includes the SDK's inline device implementation from these roots.
     AppendInclude(kernel_src / "shmem/include", directories);
     AppendInclude(kernel_src / "shmem/src", directories);
     AppendInclude(kernel_src / "shmem/src/device", directories);
@@ -179,7 +180,6 @@ std::shared_ptr<Kernel> CompiledKernel(const std::string& key, const std::string
         auto& flags = options.extra_bisheng_flags;
         flags.emplace_back("-DDEEPEP_MEGAMOE_ROCE=1");
         flags.emplace_back("-DACLSHMEMI_RDMA_K_BACKEND_HNS_1825=1");
-        flags.emplace_back("-DDEEPEP_EP32_SGID=" + std::to_string(DEEPEP_EP32_SGID));
         if (wide_ids) flags.emplace_back("-DDEEPEP_EP32_INT64_IDS=1");
     }
     return (urma ? urma_jit : mte_jit)->compile(key, source, options);
@@ -357,8 +357,17 @@ std::string launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream,
     std::string spec = "// EP32 v" + std::to_string(megamoe_ep32::kProtocol) + " " +
         std::to_string(s.experts) + "/" + std::to_string(s.topk) + "/" +
         std::to_string(s.h) + "/" + std::to_string(s.intermediate) + "/" + std::to_string(s.shared) +
-        (s.fp8 ? " fp8 " : " bf16 ") + std::to_string(block_dim) + "/" + std::to_string(ub_bytes) + "\n";
+        (s.tokenInt8 ? " int8 " : s.fp8 ? " fp8 " : " bf16 ") + std::to_string(block_dim) + "/" + std::to_string(ub_bytes) + "\n";
+    if (s.tokenInt8 && (!s.packTail || !s.liquid || s.fp8 || s.shared || !int64_ids ||
+                        !s.batch || s.batch > 512 || block_dim != 28 || ub_bytes < 248U * 1024U ||
+                        s.h != 4096 || s.intermediate != 1536 || s.experts != 20 || s.topk != 8))
+        throw std::invalid_argument("Invalid EP32 per-token INT8 geometry or route type");
     const auto [native, bs96, direct] = s.plan;
+    if (s.liquid) {
+        if (native || tiled || small_batch || s.fp8 || ub_bytes < 196U * 1024U)
+            throw std::invalid_argument("Invalid EP32 LiquidGEMM launch");
+        spec += "#define DEEPEP_EP32_LIQUID 1\n";
+    }
     if (tiled) {
         spec += "#define DEEPEP_EP32_N256 1\n#define DEEPEP_EP32_UP_K " + std::to_string(s.h) +
                 "U\n#define DEEPEP_EP32_DOWN_K " + std::to_string(s.intermediate) + "U\n";
@@ -366,7 +375,7 @@ std::string launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream,
         if (!direct) spec += "#define DEEPEP_EP32_FLEX 2\n";
     }
     if (native) {
-        std::string name = bs96 ? "mega_moe_ep32_fp8_bs96" : "mega_moe_ep32_fp8_main";
+        std::string name = bs96 ? "mega_moe_ep32_fp8_bs" + std::to_string(s.batch) : "mega_moe_ep32_fp8_main";
         std::string prefix = "#define DEEPEP_EP32_NATIVE 1\n#define DEEPEP_EP32_NATIVE_H " + std::to_string(s.h) +
             "U\n#define DEEPEP_EP32_NATIVE_I " + std::to_string(s.intermediate) +
             "U\n#define DEEPEP_EP32_NATIVE_E " + std::to_string(s.experts) +
@@ -376,6 +385,7 @@ std::string launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream,
             name = "mega_moe_ep32_bf16_mx";
             prefix += "#define DEEPEP_EP32_BF16_INPUT 1\n";
         }
+        if (direct) prefix += "#define DEEPEP_EP32_DIRECT_BATCH " + std::to_string(s.batch) + "U\n";
         if (bs96) prefix += "#define DEEPEP_EP32_BS96 1\n";
         if (tiled) {
             name += direct ? "_n256_direct" : "_n256";
@@ -410,10 +420,12 @@ std::string launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream,
         LaunchMte(kernel, block_dim, ub_bytes, stream, args, tiling);
         return name;
     }
-    const std::string name = tiled ? "mega_moe_ep32_n256" : "mega_moe_ep32";
+    if (s.packTail) spec += "#define DEEPEP_EP32_PACKTAIL 1\n";
+    if (s.tokenInt8) spec += "#define DEEPEP_EP32_TOKEN_INT8 1\n";
+    const std::string name = s.tokenInt8 ? "mega_moe_ep32_i8_token" : s.packTail ? "mega_moe_ep32_packtail" : s.liquid ? "mega_moe_ep32_liquid" : tiled ? "mega_moe_ep32_n256" : "mega_moe_ep32";
     if (cumulative) spec += "#define DEEPEP_EP32_ACCUMULATE 1\n";
-    auto source = MteSource(true, small_batch, false);
-    if (tiled) {
+    auto source = MteSource(true, small_batch || s.packTail, false);
+    if (tiled || s.packTail) {
         for (size_t i = 0; (i = source.find("mega_moe_jit", i)) != std::string::npos; i += name.size())
             source.replace(i, sizeof("mega_moe_jit") - 1, name);
     }

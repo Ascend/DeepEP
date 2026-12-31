@@ -74,9 +74,9 @@ buffer = SymmBuffer(
 
 约束：EP=2～128，E 可整除 EP 且每卡最多 128 个路由专家；S=0～8；B=1～65536；
 H=1024～8192 且为64的倍数，I=256～4096 且为128的倍数，1≤K≤min(32,E)。
-下面的 16 卡跨机路径另限 EP32、W4A8（A8W4）和实际 B=1～256。
+下面的 16 卡跨机路径另限 EP32、W4A8（A8W4）和容量 B=1～512。
 各 rank 同序、同 B 推理。图捕获前准备全部计划，保持输入、输出、权重 owner 和 buffer 存活至最后一次 replay 完成。
-`mma_type="fp8xfp8"` 使用 A8W8 路由专家，不支持共享专家/timer；**下文 benchmark 固定测试 W4A8，不提供权重 dtype 开关**。
+`mma_type="fp8xfp8"` 使用 A8W8 路由专家，不支持共享专家/timer；下文 benchmark 默认使用 FP8×FP4，EP32 可用 `--liquid` 选择整数 W4A8。
 
 ### 共享计划和权重更新
 
@@ -92,7 +92,7 @@ EP32 使用 `SymmBuffer(group, ..., base=root)` 为主模型和草稿模型分�
 
 ### 共享专家策略
 
-当 W4A8 的 S>0 时，由实际 B 选择策略，容量 `num_max_tokens_per_rank` 不参与判断：
+普通 MTE 的 W4A8 在 S>0 时按实际 B 选择下表的策略。EP32 跨机路径在两个 B 区间都使用双 AIV 量化同步、分层 RoCE 路由及本地 epoch 更新。共享专家的计算分块仍按表中 B 选择。
 
 | 项目 | B<=256 | B>256 |
 | --- | --- | --- |
@@ -153,9 +153,121 @@ dist.destroy_process_group()
 
 接口语义参考 [ops-transformer MegaMoE](https://gitcode.com/cann/ops-transformer/blob/master/mc2/mega_moe/docs/torchapi_mega_moe.md)。
 
-### 双机 EP32 decode
+### 双机 EP32
 
-每机 16 个连续 rank，HNS_1825，两端安装相同的 wheel 和 SHMEM SDK。仅 UBX 双机 2×16、EP32 且 `num_max_tokens_per_rank <= 256` 时使用分层 MTE + RoCE。rank 须按主机连续排列。`ranks_per_node=0` 时自动核对布局，显式 16 时也核对。其他配置沿用上游选择，UBX EP4/8/16 走 URMA。
+每机 16 个连续 rank，HNS_1825，两端安装相同的 wheel 和 SHMEM SDK。仅 UBX 双机 2×16、EP32 且 `num_max_tokens_per_rank <= 512` 时使用分层 MTE + RoCE。rank 须按主机连续排列。`ranks_per_node=0` 时自动核对布局，显式 16 时也核对。其他配置沿用上游选择，UBX EP4/8/16 走 URMA。
+
+FP8×FP4 的容量 257～512 使用普通 EP32 计划，按实际 B 选择 GMM 布局；容量不超过 256 时仍可使用原生 decode 计划。原生计划的 8 位 token 编码和 N256 专用路径继续限制容量不超过 256。容量 512 的同一 buffer 可切换 BS256/257/448/512，无需拆分输入。
+
+#### EP32 INT8×INT4 实验
+
+`mma_type="int8xint4"` 选择 [LiquidGEMM](https://arxiv.org/abs/2509.01229) 的两级 W4A8 量化和整数解码。显式传入 BF16 激活时支持 H4096、I1536、S0/1、实际 B=257～512、SwiGLU 和 GMM2 后路由加权。预量化 INT8 输入的独立约束见下文。每个 rank 的两个路由投影和共享专家投影均使用 K64 的 UINT4 码。离线打包把同一列 K 位置相差 32 的两个值放入一个字节，按 N256、K64 连续存放。AIV0 从 NZ 取数，用 16 位乘加同时展开两个字节，直接写入 L1。AIC 用 INT8 乘法和 INT32 累加，FIX 应用每通道乘数并输出 BF16。传输仍沿用原有 W4A8 缓冲区的字节布局，权重的 scale 区现在保存整数参数及通道乘数。
+
+EP32 目标用例使用 `e640` 合成分布，每个 rank 20 个路由专家。输入、SwiGLU 后的校准步长分别取 1/128 和 1/256，采用最近偶数舍入并饱和到 INT8。论文端到端服务实验使用的 SmoothQuant 动态逐 token 量化尚未接入。实际模型应先检查饱和率和输出误差。基准从同一随机种子生成原始 FP4 权重，先还原再离线重新量化，准备时间不计入设备 kernel 指标。
+
+```python
+from deep_ep_experimental.megamoe import SymmBuffer
+from deep_ep_experimental.megamoe.liquid_quant import (
+    quantize_weights, prepare_liquid_weights, int8_int4_mega_moe,
+)
+
+# w1、w2 是本卡 [20, 3072, 4096]、[20, 4096, 1536] 的 NumPy 数组。
+# sw1、sw2 省略专家维。所有 rank 传入相同的共享权重。
+buf = SymmBuffer(group, num_experts=640, num_topk=8, hidden=4096,
+                 intermediate_hidden=1536, num_shared_experts=1,
+                 num_max_tokens_per_rank=512, ranks_per_node=16, mma_type="int8xint4")
+weights = prepare_liquid_weights(quantize_weights(w1), quantize_weights(w2))
+shared = prepare_liquid_weights(quantize_weights(sw1), quantize_weights(sw2), shared=True)
+buf.topk_idx[:len(x)].copy_(ids)
+buf.topk_weights[:len(x)].copy_(coeff)
+int8_int4_mega_moe(y, weights, buf, x=x, shared_weights=shared)
+buf.destroy()
+```
+
+在两机使用相同的构建版本。整数路径的 Golden 和 benchmark 都要加 `--liquid`，并使用相同的 `--config e640 --bs-values 448,512 --input bf16 --routing balanced`。Golden 按 FIX 通道乘数的有效精度计算。数值正确性对照该路径自己的 Golden，另行报告与原 FP8×FP4 输出的差异。
+
+#### PackTail 上游已量化的 INT8 输入
+
+用 `mma_type="int8xint4"` 创建 EP32 E640 S0 缓冲区。上游直接写入 `buf.x[:bs]`（连续 INT8，形状 [BS,4096]，范围 [-127,127]）和 `buf.x_sf[:bs]`（连续 FP32，形状 [BS]，有限正数）。每行按 `real = code * scale` 解释。若上游使用平滑系数，权重必须已做对应变换。调用前确保缓冲区内容有效，同一轮所有 rank 选择相同输入模式。
+
+```python
+from deep_ep_experimental.megamoe import SymmBuffer
+from deep_ep_experimental.megamoe.liquid_quant import int8_int4_mega_moe
+from deep_ep_experimental.megamoe.packtail import prepare
+
+# 每个 rank 初始化一次。pairs 含两层的 K64 权重和 FIX 元数据。
+buf = SymmBuffer(group, num_experts=640, num_topk=8, hidden=4096,
+                 intermediate_hidden=1536, num_shared_experts=0,
+                 num_max_tokens_per_rank=512, ranks_per_node=16, mma_type="int8xint4")
+weights = prepare(pairs)
+
+# 每轮更新激活和路由。若上游直接写这两个缓冲区，可省略前两次复制。
+bs = y.shape[0]  # BF16 [BS, 4096]，1 <= BS <= 512
+buf.x[:bs].copy_(codes)
+buf.x_sf[:bs].copy_(scales)
+buf.topk_idx[:bs].copy_(ids)
+buf.topk_weights[:bs].copy_(coeff)
+int8_int4_mega_moe(y, weights, buf, x=None)
+```
+
+`x=None` 直接使用缓冲区输入。显式传入 BF16 仍走原校准路径。每个 token 的 scale 跟随输入重排，通信记录保留原始对齐。GMM1 复用现有 FIX 权重乘数和 BF16 写回，在 SwiGLU 限幅前分别将 gate 和 up 乘以 `128 * scale`，抵消已折入 FIX 的 1/128。GMM2 保留 1/256 校准。该舍入顺序与 INT32 点积直接乘两种比例后再转 BF16 略有差别。
+
+#### EP32 共享行池与通信
+
+两机各 16 卡，使用 HNS 1825 和同版本的 MegaMoE wheel。同机各卡需同时具备 MTE 和 URMA 连通性。
+创建独立的容量 512 根缓冲区，每卡另预留 104 MiB 对称空间。升级时请移除旧调用中的
+`balanced_packtail` 参数，重新构建两端 wheel 和缓冲区。
+
+[PackTailForward](csrc/kernels/mega_moe_ep32/packtail/forward.hpp) 是 EP32 E640 S0、H4096、
+I1536、TopK8 预量化 INT8×INT4 的唯一前向入口。所有 rank 每轮使用相同 BS，允许在 1–512
+之间切换。正式 JIT 源码与 BS、路由和峰均比无关。内部计时和累计计数有各自的构建选项。
+
+- 路由使用 INT64 全局专家 ID，范围为 0–639。每行选择八个不同的专家，可以位于同一张卡。
+  同卡多次命中会保留独立槽位。空专家、空目标卡和集中到单卡的路由都使用同一入口。
+- [打包](csrc/kernels/mega_moe_ep32/packtail/input.hpp)时按最早命中的远端本地专家号分成 E0、E1、
+  E2、E3 和其余五组。源 token 跨机只发一次，纯本机 token 留在本机。8 条 RoCE QP 分别发往对端同号卡。
+- [落位](csrc/kernels/mega_moe_ep32/packtail/dispatch.hpp)时使用 MTE 和 URMA，所有就绪轮询都在本卡。
+  每专家首块最多 256 行，两侧来源分别落位。超出部分按实际行数分配共享行池。
+  单源到单专家最多 BS 行，单专家最多 32×BS 行，每卡最多 32×BS×8 行。
+- [计算](csrc/kernels/mega_moe_ep32/packtail/gmm.hpp)按实际行数推进。首块到齐即可启动，
+  无需等待其他专家。只有超出计算块容量才增加 M 块。28 个 AIC 与 AIV0 配合解码权重和计算，
+  AIV1 推进通信。计算释放后，AIV0 与 AIV1 动态领取已就绪的回传任务。
+- [回传](csrc/kernels/mega_moe_ep32/stage/mega_moe_combine_pipeline.hpp)保留原 token 身份和 TopK 槽。
+  [跨机规约](csrc/kernels/mega_moe_ep32/packtail/reduce.hpp)检查每个有效贡献的全部 17 个分片，
+  按固定槽序加权并量化为 INT8。[输出](csrc/kernels/mega_moe_ep32/packtail/output.hpp)合入本机贡献并写回 BF16。
+
+#### SHMEM 接口和升级
+
+MegaMoE 使用锁定版本 SHMEM 的公开设备 API。运行时 JIT 从 SDK 原始头文件获取内联实现。
+`ACLSHMEMI_RDMA_K_BACKEND_HNS_1825` 和 `ACLSHMEMI_HNS_1825_PI_ON_CHIP` 是 SDK 构建开关，
+后者必须与 SDK 记录的固件门铃模式一致。算子不再解析 SHMEM 的设备状态、SQ 和 CQ，也不自行编码 UDMA WQE。
+
+每个同机目标使用独立的 UDMA QP，初始化时关闭共享 jetty。专属 AIV1 使用
+`aclshmemx_udma_qp_put_nbi` 的 defer 和 submit 形式提交就绪行，显式指定 RO 数据和 SO 控制记录。
+每个非空批次只提交一次。控制记录完成本地写回后才发布，源区由队列所有者执行 quiet 后再复用。
+RoCE 的接收完成依据仍是本卡 epoch 和完整分片检查。发送方使用公开的 QP quiet 确认本地完成。
+
+#### 双机复验
+
+在两端设好 `NODE_RANK`（0 或 1）、`MASTER_ADDR`、`DEEPEP_SHMEM_ENDPOINT`。
+两边都完成 CPU Golden 后再启动分布式测试。各次测试使用新的输出目录。
+`ref-balanced` 使用 moe-comm-bench 均衡路由和种子 0。
+将两边的 `routing` 同时改为 `skewed` 可验证所有 token 集中在 rank 0 的八个专家上。
+
+```bash
+routing=ref-balanced
+args=(--config e640 --bs-values 448,512 --input int8 --routing "$routing")
+ranks=0-15
+if [[ "$NODE_RANK" == 1 ]]; then ranks=16-31; fi
+python -m deep_ep_experimental.megamoe.golden "${args[@]}" --liquid --ep-size 32 \
+    --ranks "$ranks" --golden-dir "$routing-golden"
+launch=(torchrun --nnodes=2 --nproc-per-node=16 --node-rank="$NODE_RANK"
+        --master-addr="$MASTER_ADDR" -m deep_ep_experimental.megamoe.benchmark)
+"${launch[@]}" "${args[@]}" --packtail --mode accuracy --golden-dir "$routing-golden" --output-dir "$routing-accuracy"
+"${launch[@]}" "${args[@]}" --packtail --mode perf --output-dir "$routing-perf"
+```
+
+#### 原生 decode 与构建
 
 原生计划可用时，BF16 输入在同一 kernel 内完成 MX 量化、打包和同步，再由路由和共享投影读取。入口名以 `mega_moe_ep32_bf16_mx` 开头。S0 跳过共享输入写入，有共享时原生计划要求 FP8 权重。共享 FP4 走普通 EP32，BF16 共享权重仅 URMA 支持。
 
@@ -165,7 +277,9 @@ dist.destroy_process_group()
 CATLASS_ROOT="$PWD/third-party/catlass" DEEPEP_MEGAMOE_TIMER=OFF bash experiments/megamoe/scripts/build.sh --rdma-backend HNS_1825
 ```
 
-若现场 HNS 网络使用 SGID 3，两机在构建前设置 `export DEEPEP_HNS_1825_SGID_INDEX=3`。构建在独立目录复制已校验 SDK 的头文件，只覆盖 EP32 设备门铃的 SGID。默认使用 SDK 的 SGID 1，PI 模式沿用 SDK manifest。
+MegaMoE 直接使用所选 SHMEM SDK 的 HNS SGID 和门铃模式。默认 SDK 使用 SGID 1。
+需要其他 SGID 时，请安装与现场网络匹配的 SDK 并去掉 `DEEPEP_HNS_1825_SGID_INDEX`。
+构建会拒绝旧的非默认覆盖值，避免静默使用错误的网络配置。
 
 两版使用同一份验收脚本和输入，每次切换 wheel 后重新启动作业。生成用例使用固定种子，在共享目录准备一次 CPU golden。
 以下命令中的 `NODE_RANK` 在两机分别为 0 和 1，`MASTER_ADDR` 指向第 0 节点。两机设置相同的 `DEEPEP_SHMEM_ENDPOINT=tcp://<第 0 节点数据网 IPv4>:<空闲端口>`，端口与 torchrun 的主端口分开。

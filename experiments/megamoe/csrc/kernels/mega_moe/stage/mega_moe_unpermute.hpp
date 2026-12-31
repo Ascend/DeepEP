@@ -216,12 +216,12 @@ __aicore__ inline void AccumulateHierarchicalReducedToken(const TokenUnpermuteCo
 #ifdef DEEPEP_EP32_DIRECT96
     // Submit every local run before waiting on shared or remote progress.
     SyncFuncStatic<HardEvent::S_MTE2, EVENT_ID0>();
-    for (uint32_t k = 0; k < 6U;) {
+    for (uint32_t k = 0; k < Direct96::Active::topK;) {
         if (!(localMask & (1U << k))) { ++k; continue; }
         const uint32_t start = k++;
-        while (k < 6U && (localMask & (1U << k))) ++k;
-        DataCopy(scratch.dataResTensor[(start + 1U) * 5120U], expandedX[(tokenIdx * 6U + start) * 5120U],
-                 (k - start) * 5120U);
+        while (k < Direct96::Active::topK && (localMask & (1U << k))) ++k;
+        DataCopy(scratch.dataResTensor[(start + 1U) * Direct96::Active::hidden], expandedX[(tokenIdx * Direct96::Active::topK + start) * Direct96::Active::hidden],
+                 (k - start) * Direct96::Active::hidden);
     }
 #else
     bool first = true;
@@ -302,9 +302,19 @@ __aicore__ inline void AccumulateHierarchicalReducedToken(const TokenUnpermuteCo
     auto partial = scratch.dataResFp32Tensor[bufferConfig.fp32SlotElementCount];
     GlobalTensor<float> partialGm;
     partialGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params.peermemInfo.combinePartialRecvPtr));
+#if defined(DEEPEP_EP32_PACKTAIL) && !defined(DEEPEP_EP32_FP32_RETURN)
+    auto codes = scratch.dataResTensor[bufferConfig.bf16SlotElementCount].ReinterpretCast<float>();
+    DataCopy(codes, partialGm[static_cast<uint64_t>(tokenIdx) * PartialStride(common.tokenHiddenDim)],
+             RETURN_BYTES / sizeof(float));
+    SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
+    asc_vf_call<DecodeReturnVF>(reinterpret_cast<__ubuf__ int8_t*>(codes.GetPhyAddr()),
+                                reinterpret_cast<__ubuf__ float*>(partial.GetPhyAddr()));
+    PipeBarrier<PIPE_V>();
+#else
     DataCopy(partial, partialGm[static_cast<uint64_t>(tokenIdx) * PartialStride(common.tokenHiddenDim)],
              common.tokenHiddenDim);
     SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
+#endif
     if (first) {
         DataCopy(scratch.dataResFp32Tensor, partial, common.tokenHiddenDim);
     } else {
@@ -351,17 +361,7 @@ __aicore__ inline void AccumulateSharedExpertForToken(const MoeStageCommonConfig
     sharedResult.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params.workspaceInfo.sharedExpertResultPtr));
 #ifdef DEEPEP_EP32_DIRECT96
     SyncFuncStatic<HardEvent::S_MTE2, EVENT_ID0>();
-    DataCopy(scratch.dataResTensor[7U * 5120U], sharedResult[tokenIdx * 5120U], 5120U);
-    if (scratch.remote[tokenIdx - scratch.firstOutput]) {
-        auto* row = reinterpret_cast<__gm__ float*>(params.peermemInfo.combinePartialRecvPtr) +
-                    static_cast<uint64_t>(tokenIdx) * PartialStride(5120U);
-        RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(row + 5120U), params.tilingData->hierarchicalSequence,
-                       HierarchicalGateway(common.rankId), nullptr, ~0U, tokenIdx);
-        GlobalTensor<float> partial;
-        partial.SetGlobalBuffer(row);
-        DataCopy(scratch.dataResFp32Tensor, partial, 5120U);
-    }
-    SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
+    DataCopy(scratch.dataResTensor[(Direct96::Active::topK + 1U) * NATIVE_H], sharedResult[tokenIdx * NATIVE_H], NATIVE_H);
 #else
     int32_t accumulationItemIdx = localIdx * static_cast<int32_t>(common.topK + common.sharedExpertNum) +
                                   static_cast<int32_t>(common.topK + sharedExpertIdx);
@@ -431,9 +431,20 @@ __aicore__ inline void ProcessTokenUnpermuteBatch(
         }
         WaitFlag<HardEvent::MTE3_V>(outputBufferEvent);
 #ifdef DEEPEP_EP32_DIRECT96
+        // Acquire the gateway partial even when there is no shared projection.
+        if (scratch.remote[tokenIdx - scratch.firstOutput]) {
+            auto* row = reinterpret_cast<__gm__ float*>(params.peermemInfo.combinePartialRecvPtr) +
+                        static_cast<uint64_t>(tokenIdx) * PartialStride(NATIVE_H);
+            RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(row + NATIVE_H), params.tilingData->hierarchicalSequence,
+                           HierarchicalGateway(common.rankId), nullptr, ~0U, tokenIdx);
+            GlobalTensor<float> partial;
+            partial.SetGlobalBuffer(row);
+            DataCopy(scratch.dataResFp32Tensor, partial, NATIVE_H);
+        }
+        SyncFuncStatic<HardEvent::MTE2_V, EVENT_ID0>();
         const uint32_t index = tokenIdx - scratch.firstOutput;
         auto* rows = reinterpret_cast<__ubuf__ bfloat16_t*>(scratch.dataResTensor.GetPhyAddr());
-        auto* weights = reinterpret_cast<__ubuf__ float*>(scratch.topKWeightsTensor.GetPhyAddr()) + localIdx * 6U;
+        auto* weights = reinterpret_cast<__ubuf__ float*>(scratch.topKWeightsTensor.GetPhyAddr()) + localIdx * Direct96::Active::topK;
         auto* remote = reinterpret_cast<__ubuf__ float*>(scratch.dataResFp32Tensor.GetPhyAddr());
         if (scratch.remote[index]) FinishOutput<true>(rows, weights, remote, scratch.localMasks[index]);
         else FinishOutput<false>(rows, weights, remote, scratch.localMasks[index]);
@@ -488,8 +499,8 @@ __aicore__ inline MegaMoeUnpermuteBufferConfig CreateTokenUnpermuteBuffers(const
     uint32_t dataResFp32BufBytes = (bufferConfig.inputBufferCount + 1) * fp32SlotBytes;
 #ifdef DEEPEP_EP32_DIRECT96
     // One VF consumes all inputs. A second FP32 slot remains available for the initial route snapshot.
-    dataResBufBytes = 8U * 5120U * sizeof(bfloat16_t);
-    dataResFp32BufBytes = 2U * 5120U * sizeof(float);
+    dataResBufBytes = (Direct96::Active::topK + 1U + DEEPEP_EP32_NATIVE_S) * NATIVE_H * sizeof(bfloat16_t);
+    dataResFp32BufBytes = 2U * NATIVE_H * sizeof(float);
     bufferConfig.inputBufferCount = 1;
     bufferConfig.tokensPerBatch = 2;
     bufferConfig.topKWeightsBufferBytes = 64U;

@@ -7,11 +7,12 @@ __aicore__ inline void PostDirectNotice(const MoeStageCommonConfig& c, const Par
                                         const SendMaskConfig& cfg, uint32_t lane)
 {
     SendMaskScratch ub;
+    constexpr uint32_t idBytes = (Direct96::items * 4U + 511U) & ~511U;
     ub.topkIdsTensor = LocalTensor<int32_t>(TPosition::VECCALC, 0, Direct96::items);
-    ub.topkIndexTensor = LocalTensor<int32_t>(TPosition::VECCALC, 2560U, Direct96::items);
-    ub.sendCntAccTensor = LocalTensor<int32_t>(TPosition::VECCALC, 5120U, 8U);
+    ub.topkIndexTensor = LocalTensor<int32_t>(TPosition::VECCALC, idBytes, Direct96::items);
+    ub.sendCntAccTensor = LocalTensor<int32_t>(TPosition::VECCALC, 2U * idBytes, 8U);
 #ifdef DEEPEP_EP32_INT64_IDS
-    LocalTensor<int32_t> wide(TPosition::VECCALC, 5632U, 2U * Direct96::items);
+    LocalTensor<int32_t> wide(TPosition::VECCALC, 2U * idBytes + 512U, 2U * Direct96::items);
     LoadWideRouteIds<false>(ub.topkIdsTensor, wide, p.expertIdxGmAddr, 0, Direct96::items);
     PipeBarrier<PIPE_V>();
 #else

@@ -6,6 +6,14 @@
 // read the same packed parameter block through MegaMoeArgs so both launches
 // share one ABI, exactly like the LL dispatch entry.
 #pragma once
+#ifdef DEEPEP_EP32_TOKEN_INT8
+#if !defined(DEEPEP_EP32_PACKTAIL) || !defined(DEEPEP_EP32_INT64_IDS) || !defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
+#error "EP32 per-token INT8 requires PackTail, INT64 route IDs and HNS 1825"
+#endif
+#elif defined(DEEPEP_EP32_PACKTAIL)
+#define DEEPEP_EP32_PACK_GROUP 1
+#define DEEPEP_EP32_PACK_AIV0_TAIL 6U
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -19,8 +27,12 @@
 #include "kernels/mega_moe_common/common/mega_moe_constants.hpp"
 
 #if defined(__NPU_DEVICE__)
+#ifdef DEEPEP_EP32_TOKEN_INT8
+#include "kernels/mega_moe_ep32/packtail/forward.hpp"
+#else
 #include "mega_moe_wave_a8w4.hpp"
 #include "mega_moe_wave_a8w8.hpp"
+#endif
 #endif
 
 namespace MegaMoeEntry {
@@ -71,10 +83,20 @@ __aicore__ inline void MegaMoeBody(const MegaMoeArgs* args)
 {
     InitSocState();
     util_set_ffts_config(args->ffts);
+#ifdef DEEPEP_EP32_TOKEN_INT8
+    static_assert(IsA8W4 && FuseGateUp && !EarlyWeights);
+    MegaMoeImpl::PackTailForward op;
+    op.Run(*args);
+#else
     constexpr int32_t kDispatchE4M3 = 4;
     // The wave keeps its own tiling copy: Init takes a mutable pointer while the
     // SuperKernel argument block is read-only.
     MegaMoeTilingData tiling = args->tiling;
+#ifdef DEEPEP_EP32_PACKTAIL
+    // One M256 group per issue. Both projections rotate across all 28 lanes;
+    // for seven balanced experts this assigns three up and four down tiles per lane.
+    tiling.mGroupsPerWave = 1U;
+#endif
 #ifdef DEEPEP_EP32_NATIVE
     static_assert(IsA8W4 && FuseGateUp && !EarlyWeights);
     // The host supplies the full layout. Specialize arithmetic without changing B or arena strides.
@@ -88,8 +110,8 @@ __aicore__ inline void MegaMoeBody(const MegaMoeArgs* args)
     tiling.aicNum = 28U;
     tiling.blockAivNum = 56U;
     tiling.sharedFp8 = tiling.bf16Decode = true;
-#ifdef DEEPEP_EP32_BS96
-    tiling.bs = 96U;
+#ifdef DEEPEP_EP32_DIRECT96
+    tiling.bs = MegaMoeImpl::Direct96::Active::tokens;
 #endif
 #endif
     if constexpr (IsA8W4) {
@@ -111,6 +133,7 @@ __aicore__ inline void MegaMoeBody(const MegaMoeArgs* args)
                 args->workspace, &tiling, nullptr);
         op.Process();
     }
+#endif
 }
 
 template <bool IsA8W4, bool FuseGateUp, bool EarlyWeights, uint32_t kSkSlot>

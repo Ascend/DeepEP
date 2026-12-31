@@ -34,6 +34,10 @@ inline constexpr DecodePlan SelectDecode(bool native, bool fp8, bool tiled, bool
     return {native, fixed, fixed && tiled};
 }
 
-int64_t Direct96Bytes();
+inline constexpr bool LargeDirect(int64_t b, int64_t e, int64_t t, int64_t h, int64_t i, int64_t s)
+{
+    return (b == 448 || b == 512) && e == 20 && t == 8 && h == 4096 && i == 1536 && s == 0;
+}
+int64_t Direct96Bytes(uint32_t batch = 96);
 void PrepareDirect96(Direct96Tiling& plan, const Ep32TilingData& t);
 }  // namespace deepep::megamoe_ep32

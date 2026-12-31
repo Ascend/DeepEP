@@ -39,7 +39,7 @@ def select_backend(group, capacity=None, ranks_per_node=0):
     # Board 0x44 identifies the UBX product; its implementation uses URMA.
     selected = "urma" if product == 0x44 else "mte"
     if (selected == "urma" and ranks_per_node in (0, 16) and type(capacity) is int
-            and 0 < capacity <= 256 and group.size() == 32):
+            and 0 < capacity <= 512 and group.size() == 32):
         selected = "ep32"
     collective_check(group, "MegaMoE product selection", None, selected)
     if selected == "ep32" and not _two_hosts(group):

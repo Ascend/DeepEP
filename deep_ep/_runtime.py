@@ -31,6 +31,7 @@ class _MegaMoEProfile(NamedTuple):
 
 _MEGAMOE_PROFILES = {
     "ep32": _MegaMoEProfile(1 << 30, False, False, (32,)),
+    "ep32_packtail": _MegaMoEProfile(1 << 30, False, True, (32,)),
     "mte": _MegaMoEProfile(1 << 30, False, False, None),
     "urma": _MegaMoEProfile(32 << 30, True, True, (4, 8, 16)),
 }
@@ -179,7 +180,7 @@ class Runtime:
         npu = npu_api()
         self.device = npu.current_device()
         self.group = group
-        self.use_roce = self._megamoe and self._megamoe_backend == "ep32"
+        self.use_roce = self._megamoe and self._megamoe_backend in ("ep32", "ep32_packtail")
         self.host_coordinated = self.ll_backend == "rdma" or self.use_roce
         self.coordination_failed = False
         if self.host_coordinated and group is None:

@@ -83,6 +83,7 @@ class SymmBuffer:
     num_experts is global; intermediate_hidden is the post-SwiGLU width.
     This Beta supports nonempty calls (with per-rank variable BS on URMA) and one in-flight operation per buffer.
     Use base to share one symmetric allocation and local Plan workspace across sequential configs.
+    E640 S0 per-token INT8 uses a dedicated capacity-512 EP32 root for every route distribution.
     """
 
     def __init__(
@@ -122,7 +123,8 @@ class SymmBuffer:
                     raise ValueError("DEEPEP_MEGAMOE_URMA_CLOS must be 0 or 1")
                 self._urma_clos = urma_clos == "1"
             integer("num_experts", num_experts, 1, 16384)
-            integer("num_max_tokens_per_rank", num_max_tokens_per_rank, 1, 16384 if urma else 65536)
+            max_capacity = 512 if self._backend_name == "ep32" else (16384 if urma else 65536)
+            integer("num_max_tokens_per_rank", num_max_tokens_per_rank, 1, max_capacity)
             integer("num_topk", num_topk, 1, min(8 if urma else 32, num_experts))
             integer("hidden", hidden, 256 if urma else 1024, 8192)
             integer("intermediate_hidden", intermediate_hidden, 256, 16384 if urma else 4096)
@@ -133,14 +135,23 @@ class SymmBuffer:
             h_align, i_align = (256, 256) if urma else (64, 128)
             if hidden % h_align or intermediate_hidden % i_align:
                 raise ValueError(f"hidden must be divisible by {h_align}; intermediate_hidden by {i_align}")
-            if self._backend_name == "ep32" and (mma_type != "fp8xfp4" or topk_weights_type != 0):
+            packtail_root = (self._backend_name == "ep32" and mma_type == "int8xint4" and
+                             (size, num_experts, num_shared_experts, num_topk, num_max_tokens_per_rank)
+                             == (32, 640, 0, 8, 512))
+            if packtail_root and base is not None:
+                raise ValueError("EP32 per-token INT8 requires a dedicated root")
+            if mma_type == "int8xint4":
+                if (self._backend_name != "ep32" or hidden != 4096 or intermediate_hidden != 1536
+                        or num_max_tokens_per_rank <= 256 or num_shared_experts > 1 or topk_weights_type != 0):
+                    raise ValueError("LiquidGEMM requires EP32 prefill H4096/I1536, S<=1, post-GMM2 routing")
+            elif self._backend_name == "ep32" and (mma_type != "fp8xfp4" or topk_weights_type != 0):
                 raise ValueError("EP32 hierarchical decode requires FP8xFP4 with post-GMM2 routing weights")
             if urma and (size not in (4, 8, 16) or mma_type != "fp8xfp4"):
                 raise ValueError("URMA supports EP4/EP8/EP16 and routed FP8xFP4")
-            if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8"}:
-                raise ValueError("Only SwiGLU with FP8xFP4/FP8xFP8 is implemented; no BF16xBF16")
-            if mma_type != "fp8xfp4" and num_shared_experts:
-                raise ValueError("Shared experts currently require FP8xFP4 weights")
+            if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "int8xint4"}:
+                raise ValueError("Expected SwiGLU and fp8xfp4, fp8xfp8 or EP32 int8xint4")
+            if mma_type == "fp8xfp8" and num_shared_experts:
+                raise ValueError("Shared experts require a W4A8 buffer")
             if num_experts % size or num_experts // size > 128:
                 raise ValueError("Experts must divide EP, with at most 128 local experts")
             if ranks_per_node and size % ranks_per_node:
@@ -148,6 +159,8 @@ class SymmBuffer:
             if base is not None:
                 if not isinstance(base, SymmBuffer) or base._destroyed or base._runtime is None:
                     raise ValueError("Cannot reuse an invalid symmetric buffer")
+                if base._plan_options.get("packtail_root"):
+                    raise ValueError("EP32 PackTail requires a dedicated root")
                 base._runtime.ensure_alive()
                 if base._device != torch.device(f"npu:{npu_api().current_device()}"):
                     raise ValueError("base buffer must belong to the current device")
@@ -222,6 +235,13 @@ class SymmBuffer:
                     capacity = (capacity + self._native_reserved + alignment - 1) // alignment * alignment
                 _, controls, payload = ext._ep32_layout(
                     num_experts // size, num_max_tokens_per_rank, num_topk, hidden, _EP32_PROTOCOL)
+                if packtail_root:
+                    # The receiver inbox precedes the regular, right-aligned route payload.
+                    inbox = getattr(ext, "packtail_inbox_bytes", 0)
+                    if inbox != 104 << 20:
+                        raise RuntimeError("EP32 PackTail inbox mismatch; reinstall the complete wheel")
+                    capacity += inbox
+                    payload += inbox
                 # All views launch serially on the runtime stream. Each gets its own control records.
                 self._arena = base._arena if base is not None else {}
                 used = sorted((start, start + n) for start, n, _ in self._arena.values())
@@ -238,6 +258,8 @@ class SymmBuffer:
                 if domain is None:
                     raise ValueError("EP32 control domains exhausted")
                 self._plan_options = dict(private_offset=offset, domain=domain)
+                if packtail_root:
+                    self._plan_options["packtail_root"] = True
                 if base is not None:
                     base._sync_ep32()
             self._allocate_inputs()
@@ -249,7 +271,8 @@ class SymmBuffer:
             signature = (_EP32_PROTOCOL, signature, self._native_reserved, self._capture_on_caller)
         collective_check(group, "input allocation", error, signature)
         if base is None:
-            self._runtime = _MegaRuntime(group, capacity, _DEFAULT_TIMEOUT, backend=self._backend_name)
+            runtime_backend = "ep32_packtail" if packtail_root else self._backend_name
+            self._runtime = _MegaRuntime(group, capacity, _DEFAULT_TIMEOUT, backend=runtime_backend)
         else:
             self._runtime = base._runtime
         if self._backend_name == "ep32":
@@ -273,12 +296,15 @@ class SymmBuffer:
     def _allocate_inputs(self):
         import torch
 
+        integer_input = self.mma_type == "int8xint4"
         self.x = torch.empty(
-            (self.num_max_tokens_per_rank, self.hidden), dtype=torch.float8_e4m3fn, device=self._device
+            (self.num_max_tokens_per_rank, self.hidden),
+            dtype=torch.int8 if integer_input else torch.float8_e4m3fn, device=self._device,
         )
-        self.x_sf = torch.empty(
-            (self.num_max_tokens_per_rank, self.hidden // 64), dtype=torch.int16, device=self._device
+        scales_shape = (self.num_max_tokens_per_rank,) if integer_input else (
+            self.num_max_tokens_per_rank, self.hidden // 64
         )
+        self.x_sf = torch.empty(scales_shape, dtype=torch.float32 if integer_input else torch.int16, device=self._device)
         self.topk_idx = torch.empty(
             (self.num_max_tokens_per_rank, self.num_topk), dtype=torch.int64, device=self._device
         )
@@ -309,7 +335,7 @@ class SymmBuffer:
             self.num_experts // self._world_size,
             self._world_size,
             self.num_max_tokens_per_rank,
-            self.mma_type == "fp8xfp4",
+            self.mma_type in ("fp8xfp4", "int8xint4"),
             self.num_shared_experts,
             self.ranks_per_node,
             ext.ffts_config(),
@@ -331,7 +357,7 @@ class SymmBuffer:
 
     @property
     def timer_enabled(self) -> bool:
-        return bool(_extension().timer_enabled and self.mma_type == "fp8xfp4")
+        return bool(_extension().timer_enabled and self.mma_type in ("fp8xfp4", "int8xint4"))
 
     def allocate_timer(self) -> Tensor:
         """Fresh zeroed device trace; pass only to a separate diagnostic invocation."""
@@ -656,12 +682,15 @@ def _run_locked(
     out=None,
     timer=None,
     cumulative_stats=None,
+    liquid=False,
     activation_clamp=None,
 ):
     import torch
 
     if not isinstance(sym_buffer, SymmBuffer):
         raise TypeError("sym_buffer must be this installation's MegaMoE SymmBuffer")
+    if liquid != (sym_buffer.mma_type == "int8xint4"):
+        raise ValueError("Select the forward function matching the buffer's mma_type")
     data, scales = _pair(x, "x") if isinstance(x, tuple) else (x, None)
     from .weights import WeightHandle
 
@@ -687,7 +716,8 @@ def _run_locked(
         if shared:
             fused = sym_buffer._backend_name == "ep32"
         else:
-            fused = sym_buffer._backend_name == "urma" or data.shape[0] <= _extension().small_batch_max_tokens
+            fused = (sym_buffer._backend_name == "urma" or data.shape[0] <= _extension().small_batch_max_tokens
+                     or (sym_buffer._backend_name == "ep32" and owner.use_routed_n256))
         pair1, pair2, table = owner.select(fused, address_tables=sym_buffer._backend_name in ("ep32", "urma"))
         tables.append(table)
         owners.append(owner)
@@ -743,8 +773,14 @@ def _run_locked(
         raise RuntimeError("EP32 plan must be prepared before launch or capture")
     native = (ep32 and b._plan.native_enabled
               and (not b.num_shared_experts or (shared[0] is not None and shared[0].dtype == torch.float8_e4m3fn)))
-    if tiled and (not ep32 or b.hidden % 256 or b.num_max_tokens_per_rank > 256):
-        raise ValueError("N256 requires EP32 decode with H aligned to 256 and capacity <= 256")
+    pack_tail = liquid and w1.ndim == 3 and w1.shape[2] == b.hidden * 17 // 32
+    large_direct = (native and tiled and scales is not None and b.num_max_tokens_per_rank in (448, 512)
+                    and data.shape[0] == b.num_max_tokens_per_rank and b.num_experts == 640
+                    and b.hidden == 4096 and b.intermediate_hidden == 1536 and b.num_topk == 8)
+    if b.num_max_tokens_per_rank > 256:
+        native = large_direct
+    if tiled and (not ep32 or b.hidden % 256 or (b.num_max_tokens_per_rank > 256 and not large_direct)):
+        raise ValueError("N256 requires EP32 decode with H aligned to 256 and capacity <= 256 or matching E640 Direct96 FP8 inputs")
     if scales is not None and scales.dtype == torch.int16 and tuple(scales.shape) == (data.shape[0], b.hidden // 64):
         scales = scales.contiguous().view(torch.uint8).view(torch.float8_e8m0fnu).reshape((data.shape[0], b.hidden // 32))
     if data.ndim != 2 or not 0 < data.shape[0] <= b.num_max_tokens_per_rank or data.shape[1] != b.hidden:
@@ -760,12 +796,12 @@ def _run_locked(
         raise ValueError("Weight/routing shapes do not match the buffer configuration")
     if tables[1] is None and (shared[0].shape[0] if shared[0] is not None else 0) != b.num_shared_experts:
         raise ValueError("Shared expert count does not match the buffer configuration")
-    expected_dtype = torch.uint8 if b.mma_type == "fp8xfp4" else torch.float8_e4m3fn
+    expected_dtype = torch.uint8 if b.mma_type in ("fp8xfp4", "int8xint4") else torch.float8_e4m3fn
     if w1.dtype != expected_dtype:
         raise TypeError("Weight dtype differs from buffer mma_type")
     prepared_inputs = ()
     if w1.dtype == torch.uint8:
-        fused = urma or data.shape[0] <= _extension().small_batch_max_tokens
+        fused = urma or large_direct or pack_tail or data.shape[0] <= _extension().small_batch_max_tokens
         if isinstance(l1_weights, _RoutedWeightPair):
             prepared_inputs = (*l1_weights, *l1_weights._planar)
             w1, s1 = l1_weights.select(fused)
@@ -815,7 +851,7 @@ def _run_locked(
                         shared_nz_flags.append(is_nz)
                     else:
                         raise ValueError("URMA shared weights require FP8 E4M3 or BF16")
-                elif weight.dtype == torch.uint8 and not (tiled and (weight is w1 or weight is w2)):
+                elif weight.dtype == torch.uint8 and not ((tiled or pack_tail) and (weight is w1 or weight is w2)):
                     _check_fp4_weight_format(weight, name)
         if shared_nz_flags:
             if len(set(shared_nz_flags)) != 1:
@@ -848,9 +884,9 @@ def _run_locked(
         stream = caller if capture and b._capture_on_caller else runtime.stream
         fused_stats = ep32 and cumulative_stats is not None
         if ep32:
-            fixed = native and scales is not None and data.shape[0] == b._fixed_batch
+            fixed = large_direct or (native and scales is not None and data.shape[0] == b._fixed_batch)
             # Geometry and domain are immutable per buffer. Rolling B shares code within a layout.
-            variant = (native, fixed, tiled, data.dtype, topk_idx.dtype, fused_stats, timer is not None,
+            variant = (native, fixed, tiled, liquid, data.dtype, topk_idx.dtype, fused_stats, timer is not None,
                        shared[0].dtype if shared[0] is not None else None,
                        tuple(t.size(0) if t is not None else 0 for t in tables),
                        w1.dtype == torch.uint8 and fused)
@@ -869,6 +905,8 @@ def _run_locked(
                 extra_args = (*tables, False, cumulative_stats) if fused_stats else (
                     (*tables, True) if shared_is_nz else tuple(tables) if any(t is not None for t in tables) else ()
                 )
+                if liquid:
+                    extra_args = (*tables, False, cumulative_stats, True)
                 result = b._plan.forward(
                     data, scales, topk_idx, topk_weights, w1, w2, s1, s2, timer, *shared, out, generation, clamp,
                     *extra_args,

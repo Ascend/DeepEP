@@ -10,6 +10,13 @@
 #include "block_mmad_a8w4.hpp"
 #include "block_prologue_a8w4.hpp"
 
+#ifdef DEEPEP_EP32_LIQUID
+#include "kernels/mega_moe/catlass_gmm/liquid_gemm.hpp"
+#ifdef DEEPEP_EP32_PACKTAIL
+#include "kernels/mega_moe/catlass_gmm/liquid_packtail.hpp"
+#endif
+#endif
+
 namespace MegaMoeImpl::GmmKernel {
 
 // Shared CATLASS physical layout choices for grouped matmul.
@@ -146,6 +153,11 @@ class A8W4MatmulPipeline {
             op.Deactivate();
         }
     };
+#ifdef DEEPEP_EP32_PACKTAIL
+    Liquid::Packed::Pipeline liquid_;
+#elif defined(DEEPEP_EP32_LIQUID)
+    Liquid::TilePipeline liquid_;
+#endif
     Resource resource_;
     std::conditional_t<g_coreType == AscendC::AIC, Cube, Vector> block_;
     Config config_{};
@@ -249,15 +261,15 @@ public:
         // K128 down tails keep ordinary activation storage. The up panel remains independent.
         const bool compact = eligible && config.m && config.m <= 128U &&
 #ifdef DEEPEP_EP32_DIRECT96
-                             (upProjection_ ? config.k == 5120U && config.n == 4608U :
-                                              config.k == 2304U && config.n == 5120U) &&
+                             (upProjection_ ? config.k == DEEPEP_EP32_UP_K && config.n == 2U * DEEPEP_EP32_DOWN_K :
+                                              config.k == DEEPEP_EP32_DOWN_K && config.n == DEEPEP_EP32_UP_K) &&
 #endif
                              (upProjection_ ? ProblemConfig::FUSED_GATE_UP :
                                               addr.panelActivation && addr.activationToGmm2Flag != nullptr);
         SelectPanel(eligible ? addr.panel : nullptr, compact, config.m);
 #ifdef DEEPEP_EP32_DIRECT96
         if constexpr (g_coreType == AscendC::AIC)
-            block_.panelActivation = compact && config.k == 2304U && addr.panelActivation;
+            block_.panelActivation = compact && !upProjection_ && addr.panelActivation;
 #endif
 #endif
 #ifdef DEEPEP_EP32_FLEX
@@ -269,7 +281,7 @@ public:
         if constexpr (g_coreType == AscendC::AIC) {
             block_.prefix = !Next::IS_SHARED && addr.StreamDownPrefix(config.m) ? addr.activationToGmm2Flag : nullptr;
 #ifdef DEEPEP_EP32_DIRECT96
-            block_.early512 = compact && config.k == 2304U && addr.UseLateDownHalfPrefix();
+            block_.early512 = compact && !upProjection_ && addr.UseLateDownHalfPrefix();
 #else
             block_.early512 = false;
 #endif
@@ -308,7 +320,12 @@ public:
                 if (depth_ == 4) block_.template BindCompact<4>(resource_);
             }
 #endif
+#ifdef DEEPEP_EP32_LIQUID
+            liquid_.Begin();
+#endif
+#ifndef DEEPEP_EP32_PACKTAIL
             block_.Begin(depth_);
+#endif
             active_ = true;
         }
     }
@@ -317,7 +334,12 @@ public:
     __aicore__ inline void End(bool outputDrained = false)
     {
         if (active_) {
+#ifdef DEEPEP_EP32_LIQUID
+            liquid_.End();
+#endif
+#ifndef DEEPEP_EP32_PACKTAIL
             block_.End(outputDrained, depth_);
+#endif
 #ifdef DEEPEP_EP32_N256
             // Do not issue new credits on 8..15 until AIV0 has collected every old one.
             if constexpr (g_coreType == AscendC::AIC) {
@@ -334,6 +356,11 @@ protected:
     __aicore__ inline bool ComputeProjection(uint32_t m, uint32_t weightN, uint32_t rows, uint32_t cols,
                                              uint32_t outputN, __gm__ int32_t* credit = nullptr, int32_t sequence = 0)
     {
+#ifdef DEEPEP_EP32_LIQUID
+        liquid_.Compute(addr_.aGlobal, addr_.bScaleGlobal, output_, config_.n, config_.k, m, weightN,
+                        outputN, rows, cols);
+        return false;
+#else
 #ifdef DEEPEP_EP32_N256
         CheckPanelTile(weightN, cols);
         if (depth_ >= 4U) {
@@ -379,10 +406,14 @@ protected:
         const bool direct = block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB,
                                    config_.m < 256U, credit, sequence);
         return direct;
+#endif
     }
 
     __aicore__ inline void DequantizeWeight(uint32_t weightN, uint32_t rows, uint32_t cols)
     {
+#ifdef DEEPEP_EP32_LIQUID
+        liquid_.Produce(addr_.bGlobal, addr_.bScaleGlobal, config_.n, config_.k, weightN, cols);
+#else
 #ifdef DEEPEP_MEGAMOE_ROCE
         auto base = addr_.bGlobal;
 #if defined(DEEPEP_EP32_NATIVE) || defined(DEEPEP_EP32_N256)
@@ -424,6 +455,7 @@ protected:
 #endif
         auto tileB = tla::GetTile(b, tla::MakeCoord(0, weightN), tla::MakeShape(config_.k, cols));
         block_.op(tileB, Catlass::GemmCoord{rows, cols, config_.k}, block_.params, config_.m < 256U);
+#endif
     }
 };
 

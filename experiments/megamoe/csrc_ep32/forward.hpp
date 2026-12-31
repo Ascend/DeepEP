@@ -17,14 +17,17 @@ using Direct96Tiling = Ep32TilingData;
 
 namespace deepep::megamoe_ep32 {
 
+// Registered expert rows, TX/RX and control (32 MiB), then 32 x 512 nine-packet slots.
+inline constexpr int64_t kPackTailInboxBytes = (32LL << 20) + 32LL * 512 * 9 * 512;
 struct LocalScratch;
 class Plan {
 public:
     Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world, int64_t max_tokens,
          int64_t shared_experts, int64_t ranks_per_node, uint64_t symmetric_address,
-         int64_t symmetric_bytes, int64_t private_offset, uint32_t domain, Plan* base);
+         int64_t symmetric_bytes, int64_t private_offset, uint32_t domain, Plan* base, bool packtail_root = false);
 
     ~Plan();
+    bool packtail_root() const { return packtail_root_; }
     uint32_t effective_wave() const;
     bool bf16_decode_active(uint32_t bs = 0) const;
 
@@ -35,7 +38,7 @@ public:
 
     void launch(megamoe::MteLaunchArgs& args, const torch::Tensor& x, const c10_npu::NPUStream& stream,
                 const c10::optional<torch::Tensor>& routed_table, const c10::optional<torch::Tensor>& shared_table,
-                bool shared_fp8, bool int64_ids, float activation_clamp, uint64_t sequence, bool cumulative);
+                bool shared_fp8, bool int64_ids, float activation_clamp, uint64_t sequence, bool cumulative, bool liquid, bool packTail);
 
     int64_t workspace_bytes() const
     {
@@ -48,6 +51,7 @@ private:
     std::unique_ptr<Ep32TilingData> tiling_storage_, regular_;
     std::shared_ptr<LocalScratch> scratch_;
     bool native_view_ = false;
+    bool packtail_root_ = false;
     torch::Tensor workspace_;
     int64_t workspace_bytes_;
     torch::Tensor context_, native_context_, direct_context_;

@@ -201,6 +201,23 @@ public:
         }
     }
 
+    // Time scalar issue paths without draining any DMA or disturbing tile/wait state.
+    __aicore__ inline int64_t IssueStart() const
+    {
+        return Enabled() ? AscendC::GetSystemCycle() : 0;
+    }
+
+    __aicore__ inline void RecordIssue(DEEPEP_MEGAMOE_TIMER_NAMESPACE::DynamicTimingType type, int64_t begin)
+    {
+        if (!begin || !Enabled()) return;
+        const int64_t end = AscendC::GetSystemCycle();
+        const int64_t saved = activeWaveId_;
+        activeWaveId_ = waveId_;
+        const int index = BeginRaw(static_cast<int>(type), begin);
+        EndRaw(static_cast<int>(type), index, end);
+        activeWaveId_ = saved;
+    }
+
     __aicore__ inline void FlushDynamicCounts()
     {
         if (!Enabled()) {

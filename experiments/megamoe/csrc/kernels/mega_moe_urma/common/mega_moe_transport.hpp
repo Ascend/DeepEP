@@ -39,7 +39,8 @@ __aicore__ inline void Put(__gm__ uint8_t* symmetricBase, uint64_t dstOffset, __
 {
     if (bytes == 0U) return;
     if (bytes > kMaxPutBytes) {
-        aclshmemi_kernel_abort("MegaMoE URMA PUT exceeds 256 MiB: bytes=%u peer=%u\n", bytes, peer);
+        AscendC::printf("MegaMoE URMA PUT exceeds 256 MiB: bytes=%u peer=%u\n", bytes, peer);
+        trap();
         return;
     }
     aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_S, kUrmaRO>(symmetricBase + dstOffset, src, nullptr, bytes, peer,
@@ -144,8 +145,9 @@ struct DirectUrmaLane {
         const uint32_t expectedOwner = (completed & cqDepth) == 0U ? 1U : 0U;
         if (((hdr >> 2) & 1U) != expectedOwner) return false;
         if ((hdr >> 16) != 0U) {
-            aclshmemi_kernel_abort("DirectUrma CQE error: hdr=0x%x completed=%u completions=%u\n", hdr, completed,
-                                   completions);
+            AscendC::printf("DirectUrma CQE error: hdr=0x%x completed=%u completions=%u\n", hdr, completed,
+                            completions);
+            trap();
             return false;
         }
         // CQE entry_idx (DW1[15:0]) is the 16-bit monotonic next-WQE-BB index.

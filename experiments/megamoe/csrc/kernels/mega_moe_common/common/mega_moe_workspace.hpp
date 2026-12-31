@@ -222,6 +222,14 @@ private:
             flagSharedGmm1DonePtr = base + workspaceSize;
             workspaceSize += coreFlagBytes;
         }
+#ifdef DEEPEP_MEGAMOE_ROCE
+        // Direct96 uses four producer counters and one reader counter even without a shared FFN.
+        // Include all five cache lines in the input-stage reset on every invocation.
+        if (!tilingData->sharedExpertNum && tilingData->bf16Decode && UseHierarchicalRoce(tilingData)) {
+            flagRoutedFfnDonePtr = base + workspaceSize;
+            workspaceSize += 5LL * INT_CACHELINE * SIZE_INT_32;
+        }
+#endif
         flagResetElementCount = (workspaceSize - flagRegionBeginOffset) / SIZE_INT_32;
 
         // A8W4 / Combine 量化路径的条件 workspace 分配。
