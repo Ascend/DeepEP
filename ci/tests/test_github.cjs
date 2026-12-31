@@ -79,7 +79,7 @@ function mocks() {
   const failures = [];
   const outputs = {};
   const pr = {
-    state: 'open', draft: false, html_url: 'https://github.com/owner/DeepEP/pull/8',
+    state: 'open', draft: false, mergeable: true, html_url: 'https://github.com/owner/DeepEP/pull/8',
     user: { login: 'pr-author' },
     head: { sha: env.CI_HEAD_SHA, repo: { full_name: 'fork/DeepEP' } }, base: { ref: 'main' },
   };
@@ -238,6 +238,38 @@ test('comment dispatch requires a valid command, an authorized requester and a r
   m.pr.draft = true;
   await assert.rejects(dispatchFromComment(m), /ready PR/);
   assert.equal(m.dispatches.length, 0);
+});
+
+test('both NPU suites accept a behind PR and reject conflicts before dispatch or device checks', async () => {
+  for (const [command, mode] of [['/run-npu-ci', 'default'], ['/run-npu-ci auto', 'auto']]) {
+    const m = mocks();
+    m.context.actor = 'pr-author';
+    m.context.payload.comment.body = command;
+    m.env = { ...env, CI_MODE: mode, CI_TRIGGERING_ACTOR: 'github-actions[bot]', CI_REQUESTED_BY: 'pr-author' };
+    m.pr.mergeable_state = 'behind';
+    await dispatchFromComment(m);
+    await prepare(m);
+    assert.equal(m.dispatches.length, 1);
+    assert.equal(m.outputs.head_sha, env.CI_HEAD_SHA);
+
+    m.pr.mergeable = false;
+    m.pr.mergeable_state = 'dirty';
+    m.statuses.length = 0;
+    await assert.rejects(dispatchFromComment(m), /merge conflicts/);
+    await assert.rejects(prepare(m), /merge conflicts/);
+    assert.equal(m.dispatches.length, 1);
+    assert.deepEqual(m.statuses, []);
+  }
+});
+
+test('comment dispatch waits for GitHub to compute mergeability', async () => {
+  const m = mocks();
+  m.context.payload.comment.body = '/run-npu-ci';
+  let reads = 0;
+  m.github.rest.pulls.get = async () => ({ data: { ...m.pr, mergeable: ++reads === 1 ? null : true } });
+  await dispatchFromComment(m);
+  assert.equal(reads, 2);
+  assert.equal(m.dispatches.length, 1);
 });
 
 test('prepare checks the current authorizer and default branch definition', async () => {
