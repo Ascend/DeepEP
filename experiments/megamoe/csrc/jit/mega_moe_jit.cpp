@@ -138,8 +138,7 @@ std::vector<fs::path> MegaMoEIncludeDirs(const std::string& package_root, const 
     AppendInclude(mega_src / (urma ? "urma" : "mte"), directories);
     AppendInclude(mega_src / "catlass/include", directories);
     AppendInclude(mega_src / "catlass/examples/common", directories);
-    // shmem.h includes the SDK's inline device implementation. Use only the
-    // original header roots, never the generic EP compatibility include root.
+    // shmem.h includes the SDK's inline device implementation from these roots.
     AppendInclude(kernel_src / "shmem/include", directories);
     AppendInclude(kernel_src / "shmem/src", directories);
     AppendInclude(kernel_src / "shmem/src/device", directories);

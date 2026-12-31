@@ -520,39 +520,6 @@ def publish_source_native(destination):
     print(f"Prepared source native links in {package}")
 
 
-def _bundle_legacy_ep16_headers(dispatch, sdk, ep_include):
-    """Isolate pre-public EP16 Dispatch compatibility in the EP-only JIT include root.
-
-    The generic EP compiler searches _kernel_src/csrc before shmem/include.
-    MegaMoE never sees that root. Neither the installed nor the bundled SDK
-    can be modified by the compatibility patch.
-    """
-    if not dispatch.is_file() or "aclshmemx_udma_qp_prepare_put_batch(" not in dispatch.read_text():
-        return
-    api = Path("include/device/gm2gm/engine/shmem_device_udma.h")
-    impl = Path("src/device/gm2gm/engine/shmem_device_udma.hpp")
-    if "aclshmemx_udma_qp_prepare_put_batch(" in (sdk / api).read_text():
-        return
-    patch = ROOT / "third-party/patches/shmem-ep16-udma.patch"
-    with tempfile.TemporaryDirectory() as work:
-        overlay = Path(work)
-        for header in (api, impl):
-            (overlay / header).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(sdk / header, overlay / header)
-        checked_run(["patch", "-s", "-f", "-p1", "-i", patch.resolve()], cwd=overlay)
-        # shmem.h uses quoted includes. Keep the umbrella and both UDMA
-        # include spellings together, ahead of the unchanged SDK headers.
-        shutil.copyfile(sdk / "include/shmem.h", ep_include / "shmem.h")
-        for header, prefix in ((api, "include"), (impl, "src/device")):
-            dest = ep_include / header.relative_to(prefix)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(overlay / header, dest)
-        # Resolve the patched C++ header's quoted sibling includes in the
-        # legacy EP view. Do not add any new include dirs to MegaMoE.
-        for sibling in (sdk / impl).parent.glob("*udma.h"):
-            shutil.copyfile(sibling, ep_include / impl.parent.relative_to("src/device") / sibling.name)
-
-
 def bundle_kernel_sources(destination, configuration):
     """Ship the device headers the installed wheel compiles through DeepJIT."""
     kernel_src = destination / "_kernel_src"
@@ -574,7 +541,6 @@ def bundle_kernel_sources(destination, configuration):
             shutil.copytree(source, kernel_src / "shmem" / sub, dirs_exist_ok=True)
     if not configuration.get("megamoe", {}).get("enabled", False):
         return
-    _bundle_legacy_ep16_headers(include_out / "deep_ep/impls/ep/dispatch_ep16.hpp", kernel_src / "shmem", csrc_out)
     # MegaMoE device code is compiled on demand; its headers and the pinned
     # CATLASS closure travel with the wheel instead of a prebuilt library.
     # DeepJIT only follows angle-bracket includes with the kernels/ prefix, so

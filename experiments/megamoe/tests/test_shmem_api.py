@@ -8,8 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_megamoe_uses_stock_shmem_apis():
-    # Kernel sources may use the SDK's documented compiler switches, but
-    # neither private functions/types nor DeepEP's legacy EP16 header overlay.
+    # SDK compiler switches are allowed. Device code must use the public API.
     forbidden = re.compile(
         r"\baclshmemi_\w+|\baclshmemx_udma_qp_(?:identity|scope|context_t|epoch_\w+|"
         r"prepare_\w+|publish_\w+|submit_\w+)|\bdcci_cachelines\b|"
@@ -21,7 +20,8 @@ def test_megamoe_uses_stock_shmem_apis():
             if path.suffix in (".cpp", ".h", ".hpp"):
                 hits.extend((path.relative_to(ROOT), m.group()) for m in forbidden.finditer(path.read_text()))
     assert hits == []
-    assert "shmem-ep16-udma.patch" not in (ROOT / "CMakeLists.txt").read_text()
+    for config in (ROOT / "CMakeLists.txt", ROOT.parents[1] / "MANIFEST.in", ROOT.parents[1] / "build_support.py"):
+        assert "shmem-ep16-udma.patch" not in config.read_text()
     jit = (ROOT / "csrc/jit/mega_moe_jit.cpp").read_text()
     assert 'kernel_src / "csrc"' not in jit
 
@@ -153,36 +153,32 @@ int main(){
     subprocess.run([exe], check=True)
 
 
-def test_old_dispatch_compatibility_never_changes_megamoe_sdk(tmp_path):
-    """Before the EP16 public-API update, only the generic EP JIT needs an overlay."""
+def test_packaging_uses_one_unmodified_shmem_tree(tmp_path):
+    """Exercise the actual wheel staging entry with a minimal, unmodified SDK."""
     import importlib.util
-    import os
-    import shutil
 
-    root = ROOT.parents[1]
-    vendor = Path(os.environ.get("SHMEM_ROOT", root / "third-party/shmem"))
-    files = ("include/shmem.h", "include/device/gm2gm/engine/shmem_device_udma.h",
-             "src/device/gm2gm/engine/shmem_device_udma.hpp")
-    if not all((vendor / key).is_file() for key in files):
-        pytest.skip("requires the SHMEM SDK headers")
-    spec = importlib.util.spec_from_file_location("build_support", root / "build_support.py")
+    spec = importlib.util.spec_from_file_location("build_support", ROOT.parents[1] / "build_support.py")
     build = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(build)
-    sdk = tmp_path / "shmem"
-    ep = tmp_path / "csrc"
-    ep.mkdir()
-    for key in files:
-        (sdk / key).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(vendor / key, sdk / key)
-    dispatch = root / "deep_ep/include/deep_ep/impls/ep/dispatch_ep16.hpp"
-    build._bundle_legacy_ep16_headers(dispatch, sdk, ep)
-    for key in files:
-        assert (sdk / key).read_bytes() == (vendor / key).read_bytes()
-    symbol = "aclshmemx_udma_qp_prepare_put_batch("
-    if symbol in dispatch.read_text() and symbol not in (sdk / files[1]).read_text():
-        assert symbol in (ep / "device/gm2gm/engine/shmem_device_udma.h").read_text()
-    modern = tmp_path / "modern_dispatch.hpp"
-    modern.write_text("aclshmemx_udma_qp_put_nbi();")
-    pristine = tmp_path / "modern_root"
-    build._bundle_legacy_ep16_headers(modern, sdk, pristine)
-    assert not pristine.exists()
+
+    sdk = tmp_path / "sdk"
+    catlass = tmp_path / "catlass"
+    (catlass / "include").mkdir(parents=True)
+    (catlass / "examples/common").mkdir(parents=True)
+    headers = {
+        "include/shmem.h": b"// SDK interface\n",
+        "include/device/gm2gm/engine/shmem_device_udma.h": b"// public UDMA API\n",
+        "src/device/gm2gm/engine/shmem_device_udma.hpp": b"// SDK inline implementation\n",
+    }
+    for name, data in headers.items():
+        path = sdk / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    package = tmp_path / "deep_ep"
+    build.bundle_kernel_sources(package, {"SHMEM_ROOT": sdk, "CATLASS_ROOT": catlass, "megamoe": {"enabled": True}})
+    bundled = package / "_kernel_src"
+    for name, data in headers.items():
+        assert (sdk / name).read_bytes() == data
+        assert (bundled / "shmem" / name).read_bytes() == data
+        assert list(bundled.rglob(Path(name).name)) == [bundled / "shmem" / name]

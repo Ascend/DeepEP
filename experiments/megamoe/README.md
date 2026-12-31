@@ -247,9 +247,6 @@ MegaMoE 使用锁定版本 SHMEM 的公开设备 API。运行时 JIT 从 SDK 原
 每个非空批次只提交一次。控制记录完成本地写回后才发布，源区由队列所有者执行 quiet 后再复用。
 RoCE 的接收完成依据仍是本卡 epoch 和完整分片检查。发送方使用公开的 QP quiet 确认本地完成。
 
-本分支的独立 EP16 Dispatch 若仍使用旧接口，构建会为通用 EP 的 JIT 单独生成兼容头。
-这一目录不在 MegaMoE 的包含路径中。更新到使用公开 API 的 EP16 Dispatch 后将跳过该兼容步骤。
-
 #### 双机复验
 
 在两端设好 `NODE_RANK`（0 或 1）、`MASTER_ADDR`、`DEEPEP_SHMEM_ENDPOINT`。

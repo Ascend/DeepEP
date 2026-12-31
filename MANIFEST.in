@@ -13,7 +13,6 @@ recursive-include scripts *.py *.sh
 recursive-include tests *.py *.json *.cpp *.h *.md
 recursive-include benchmarks *.py *.json *.csv *.md
 include third-party/*.md third-party/*.LICENSE
-include third-party/patches/shmem-ep16-udma.patch
 prune third-party/shmem
 prune third-party/catlass
 prune deep_ep/.native-build
