@@ -18,7 +18,7 @@ __global__ __mix__(1, 2) void mega_moe_panel_kernel(GM_ADDR context, GM_ADDR inp
                                                     GM_ADDR y, GM_ADDR counts, GM_ADDR work, GM_ADDR timer, uint32_t bs,
                                                     float clamp, uint64_t channels, uint64_t ffts, uint32_t h,
                                                     uint32_t inner, uint32_t k, uint32_t local, uint32_t shared,
-                                                    uint32_t world)
+                                                    uint32_t world, uint32_t resultsOffset, uint32_t bankStride)
 {
 #if defined(__NPU_DEVICE__)
     static_assert(Four == MegaMoePanel::Packed);
@@ -63,7 +63,9 @@ __global__ __mix__(1, 2) void mega_moe_panel_kernel(GM_ADDR context, GM_ADDR inp
                                   k,
                                   local,
                                   shared,
-                                  world};
+                                  world,
+                                  resultsOffset,
+                                  bankStride};
     MegaMoePanel::run<Trace, SingleOwner, Preweight, Variable>(args);
 #endif
 }
@@ -75,7 +77,8 @@ static void LaunchOwners(void* stream, const MegaMoeOptimizedTilingData& t, uint
         <<<MegaMoePanel::Window::MatrixCores, 0, stream>>>(
             io[0], Four ? io[17] : io[1], Four ? io[18] : io[2], io[3], io[4], io[5], io[6], io[7], io[8], io[9],
             io[10], io[11], io[12], io[13], io[14], io[15], io[16], t.bs, t.clampLimit, t.peerChannels, ffts, t.h,
-            t.hiddenDim / 2U, t.topK, t.moeExpertPerRank, t.sharedExpertNum, t.epWorldSize);
+            t.hiddenDim / 2U, t.topK, t.moeExpertPerRank, t.sharedExpertNum, t.epWorldSize, t.panelResults.offset,
+            t.panelResults.stride);
 }
 
 template <bool Four, bool Trace, bool Preweight>

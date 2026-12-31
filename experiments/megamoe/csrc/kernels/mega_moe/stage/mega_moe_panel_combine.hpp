@@ -39,10 +39,8 @@ __aicore__ inline uint32_t bytesPerRow(const Flow& f)
     return f.width() * sizeof(bfloat16_t);
 }
 
-__aicore__ inline uint32_t bank(const Flow& f, uint32_t epoch)
-{
-    return Window::Results + (epoch & 1U) * Window::bankBytes(f.width(), f.routesN());
-}
+static_assert(Window::ResultState >= Window::Ready + Cores * 64U);
+static_assert(Window::ResultState + 2U * Cores * 64U <= Cache);
 
 template <class T>
 __aicore__ inline void load(__ubuf__ T* dst, __gm__ T* src, uint32_t bytes)
@@ -387,14 +385,16 @@ struct Sender {
                     const uint32_t tag = tagAt(f);
                     const uint32_t peer = tag >> 16U;
                     const uint32_t bytes = striped::bytesPerRow(f);
-                    const uint32_t offset = striped::bank(f, f.epoch) + (tag & 0xffffU) * bytes;
+                    const uint32_t offset = f.resultBank() + (tag & 0xffffU) * bytes;
                     auto* src = f.output(false, block) + cursor * f.width();
                     auto* dst = striped::ub<striped::Address>(striped::Map) + peer;
                     if (!tx.usesQueue(f.a.rank, peer)) {
                         const uint64_t base = tx.limit ? dst->base : asc_load_dev(f.a.peers + peer);
                         copy(reinterpret_cast<__gm__ bfloat16_t*>(base + offset), src, bytes);
                     } else {
-                        tx.write(dst, offset, src, bytes);
+                        // Shared CTP registrations start at Results, while
+                        // local peer pointers still address the private prefix.
+                        tx.write(dst, offset - f.a.resultsOffset, src, bytes);
                         ++sent;
                     }
                 }
@@ -460,18 +460,26 @@ static_assert(Window::Ready + Cores * 64U <= Cache && MaxRoutes * Window::Rows *
 // expose the new length to only some cores, leaving gaps between stripes.
 __aicore__ inline void rearm(const Flow& f)
 {
-    auto* ready = reinterpret_cast<__gm__ uint32_t*>(f.a.window + Window::Ready + f.core * 64U);
-    const uint32_t active = f.epoch & 1U;
-    const uint32_t length = asc_load_dev(ready + (active ^ 1U));
-    asc_store_dev(ready + active, f.a.bs);
+    uint32_t length, stride;
+    if (f.a.bankStride) {
+        // Previous H, top-k and BS may all differ. Divide the previous
+        // extent into complete segments, never round it to this view's rows.
+        length = f.previousResult / Segment;
+        stride = Segment;
+    } else {
+        auto* ready = reinterpret_cast<__gm__ uint32_t*>(f.a.window + Window::Ready + f.core * 64U);
+        const uint32_t active = f.epoch & 1U;
+        length = asc_load_dev(ready + (active ^ 1U));
+        asc_store_dev(ready + active, f.a.bs);
+        stride = f.routesN() * bytesPerRow(f);
+    }
     const uint32_t begin = length * f.core / Cores;
     const uint32_t end = length * (f.core + 1U) / Cores;
     if (begin == end) return;
     auto* stamp = ub<uint64_t>(Fill);
 #pragma unroll
     for (uint32_t i = 0; i < Marker / sizeof(uint64_t); ++i) stamp[i] = ~uint64_t{0};
-    const uint32_t stride = f.routesN() * bytesPerRow(f);
-    auto* dst = f.a.window + bank(f, f.epoch ^ 1U) + begin * stride + Segment - Marker;
+    auto* dst = f.a.window + f.resultBank(1U) + begin * stride + Segment - Marker;
     uint32_t n = (end - begin) * (stride / Segment);
     fence<PIPE_S, PIPE_MTE3>(5);
     // The largest legal frame spans more segments than a single
@@ -586,7 +594,7 @@ __aicore__ inline uint32_t lowest(uint32_t bits)
 
 __aicore__ inline __gm__ uint8_t* input(const Flow& f, uint32_t token)
 {
-    return f.a.window + bank(f, f.epoch) + token * f.routesN() * bytesPerRow(f);
+    return f.a.window + f.resultBank() + token * f.routesN() * bytesPerRow(f);
 }
 
 // One AIV owns tokens first, first + Workers, ... . Load only their real

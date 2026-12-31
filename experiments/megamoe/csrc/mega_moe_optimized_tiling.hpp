@@ -190,7 +190,15 @@ struct MegaMoeOptimizedTilingData {
 #endif
 
     // 每个 MoE 专家固定预留的 GMM2 -> Combine 同步 slot 数。
-    uint64_t combineSyncSlotCountPerExpert;
+    // LL has no MTE combine slots. Keep the 256-byte tiling ABI.
+    struct PanelResults {
+        uint32_t offset;
+        uint32_t stride;
+    };
+    union {
+        uint64_t combineSyncSlotCountPerExpert;
+        PanelResults panelResults;
+    };
 
     // Dispatch 的分核不改变 UB 布局，所有 AIV core 共用一套配置；对应 kernel DispatchBuffInit。
     MegaMoeDispatchBufferConfig dispatchBufferConfig;

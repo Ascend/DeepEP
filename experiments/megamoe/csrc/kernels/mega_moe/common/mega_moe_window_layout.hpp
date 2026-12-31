@@ -62,6 +62,28 @@ struct Window {
         return Results + 2U * bankBytes(h, k);
     }
 
+    // A shared pair follows the last view's prefix. The offset is relative
+    // to *this* view, not the start of the session. Zero/zero is the original
+    // private layout, including standalone buffers with spare fallback space.
+    MEGAMOE_WINDOW_FN bool validResults(uint32_t h, uint32_t k, int64_t span, uint32_t offset, uint32_t stride)
+    {
+        if (!offset && !stride) return span >= bytes(h, k);
+        return offset >= Results && offset % Results == 0U && stride >= bankBytes(h, k) && stride % (1U << 20) == 0U &&
+               span == int64_t(offset) + 2LL * stride && span <= (1LL << 30);
+    }
+
+    // One writer per AIV, in the unused gap before the per-view address cache.
+    // The low bit is the last physical bank. The remaining bits are its exact
+    // byte extent, always a multiple of 512. Zero is the initial state.
+    static constexpr uint32_t ResultState = Ready + 8192U;
+    MEGAMOE_WINDOW_FN uint32_t nextBank(uint32_t previous)
+    {
+        return (previous ^ 1U) & 1U;
+    }
+    MEGAMOE_WINDOW_FN uint32_t resultState(uint32_t previous, uint32_t bytesUsed)
+    {
+        return bytesUsed | nextBank(previous);
+    }
     static_assert(Records + 2 * RecordPage <= Input);
     static_assert(Input + Rows * (MaxWidth + MaxWidth / 32) <= Ready);
     static_assert(Ready + 2 * Rows * 32 <= Statistics);

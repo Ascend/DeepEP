@@ -309,12 +309,11 @@ __aicore__ inline void publish(const Flow& f, Clock<Trace>& clock)
     // Leave the first shared G1 consumers available while receivers poll counts.
     const uint32_t shift = Packed && f.sharedN() && a.bs <= 256U ? f.upCols() / 2U : 0U;
     const uint32_t owner = (f.core + routing::Owners - shift % routing::Owners) % routing::Owners;
-    asc_vf_call<routing::exchange<Short>>(
-        dim3(routing::Threads, 1, 1), a.ids, reinterpret_cast<__gm__ uint32_t*>(a.gates), a.peers, a.window,
-        f.prefix(0), f.panels(), a.counts, f.total(), a.bs * f.routesN(), a.rank, owner, f.epoch, f.locals(), a.world,
-        static_cast<uint32_t>(CheckMasks), a.bs, f.width(),
-        reinterpret_cast<__gm__ uint64_t*>(a.window + Window::Results +
-                                           (f.epoch & 1U) * Window::bankBytes(f.width(), f.routesN())));
+    asc_vf_call<routing::exchange<Short>>(dim3(routing::Threads, 1, 1), a.ids,
+                                          reinterpret_cast<__gm__ uint32_t*>(a.gates), a.peers, a.window, f.prefix(0),
+                                          f.panels(), a.counts, f.total(), a.bs * f.routesN(), a.rank, owner, f.epoch,
+                                          f.locals(), a.world, static_cast<uint32_t>(CheckMasks), a.bs, f.width(),
+                                          reinterpret_cast<__gm__ uint64_t*>(a.window + f.resultBank()));
     fence<PIPE_V, PIPE_S>(0);
     clock.stop(Metadata);
 }

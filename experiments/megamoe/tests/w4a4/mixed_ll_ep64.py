@@ -87,7 +87,15 @@ def run_mixed(group, args, config, path):
             identities[mode, bs] = identity(view)
     ranges = sorted((v._ll_heap_offset, v._ll_heap_offset + v.symmetric_buffer_bytes) for v in views.values())
     shared_runtime = all(v._runtime is owner._runtime for v in views.values())
-    windows = all(a[1] <= b[0] for a, b in pairwise(ranges)) and ranges[-1][1] <= owner.symmetric_buffer_bytes
+    ll = [v for v in views.values() if v.uses_ll]
+    stride = max(1024 * v.hidden * v.num_topk * 2 for v in ll)
+    start = max(v._ll_heap_offset + v.symmetric_buffer_bytes for v in ll)
+    ranges = sorted([*ranges, (start, start + 2 * stride)])
+    windows = (
+        all(a[1] <= b[0] for a, b in pairwise(ranges))
+        and ranges[-1][1] == owner.symmetric_buffer_bytes
+        and all(v._ll_heap_offset + v._ll_results_offset == start and v._ll_bank_stride == stride for v in ll)
+    )
     workspaces = [{identities[name, bs][3] for bs in BATCHES} for name in views]
     isolated = all(not a.intersection(b) for a, b in permutations(workspaces, 2))
     valid = shared_runtime and windows and isolated and all(case["passed"] for case in cases)

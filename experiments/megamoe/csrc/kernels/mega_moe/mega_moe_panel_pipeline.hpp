@@ -212,6 +212,12 @@ __aicore__ inline void retire(const Flow& f, uint32_t sub)
     if (sub == 1) asc_store_dev(previous.issued(), 0U);
     asc_store_dev(generation + 1, blocks);
     asc_store_dev(generation, f.epoch);
+    // The stream serializes launches. Each vector owner advances exactly
+    // once (even for an empty stripe), independently of its private epoch.
+    if (f.a.bankStride) {
+        const uint32_t bytes = f.a.bs * f.routesN() * striped::bytesPerRow(f);
+        asc_store_dev(resultStateWord(f.a, id), Window::resultState(f.previousResult, bytes));
+    }
     asc_sync_data_barrier(DSB_DDR);
 }
 
@@ -229,7 +235,8 @@ __aicore__ inline void run(const Args& a)
     } else {
         const uint32_t sub = asc_get_sub_block_id();
         const uint32_t id = core * 2 + sub;
-        const Flow f{a, core, asc_load_dev(lifetime(a, id)) + 1U};
+        const uint32_t previous = a.bankStride ? asc_load_dev(resultStateWord(a, id)) : 0U;
+        const Flow f{a, core, asc_load_dev(lifetime(a, id)) + 1U, previous};
         Clock<Trace> clock{a.timer, 3U * core + 1U + sub};
         clock.start(Lifetime);
         asc_set_gm2ub_loop_size(1, 1);
