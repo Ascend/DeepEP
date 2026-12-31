@@ -9,7 +9,7 @@ struct Arguments;
 struct Int4Arguments;
 }
 namespace deepep::megamoe {
-enum class Backend : uint8_t { Mte, Urma };
+enum class Backend : uint8_t { Mte, Urma, UrmaInt4 };
 // Host-only launch description; the device argument blocks are assembled by
 // the runtime JIT launcher from these fields.
 struct MteLaunchArgs {

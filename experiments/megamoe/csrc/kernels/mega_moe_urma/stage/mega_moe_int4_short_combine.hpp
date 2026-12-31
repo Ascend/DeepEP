@@ -1,35 +1,30 @@
 #pragma once
 
 #include "kernels/mega_moe_urma/stage/mega_moe_int4_short_dispatch.hpp"
-#include "kernels/mega_moe_urma/stage/mega_moe_int4_reduce.hpp"
+#include "kernels/mega_moe_urma/epilogue/activation/swiglu_activation_int4.hpp"
 
-namespace liquid256 {
+namespace MegaMoeInt4 {
 #ifdef __DAV_C310_VEC__
+// 单专家和多专家使用相同的舍入顺序。先还原到 BF16 再加权，不能把路由权重并入列比例。
+__simd_callee__ inline void WeightedChannels(__ubuf__ int32_t* dots, __ubuf__ float* coeff,
+                                             float scale, float weight, AscendC::Reg::RegTensor<float>& x,
+                                             AscendC::Reg::MaskReg& mask)
+{
+    using namespace AscendC::Reg;
+    row_quant::Project<true>(x, dots, coeff, scale, mask);
+    Muls(x, x, weight, mask);
+}
+
 // 先乘每列和每行的比例，把结果按模型要求保留到 BF16 精度，再乘这个专家的权重。
 template <bool first>
 __simd_vf__ inline void WeightedFC2(__ubuf__ int32_t* dots, __ubuf__ float* coeff, __ubuf__ float* values, float scale,
                                     float weight)
 {
     using namespace AscendC::Reg;
-    // 让这一组的全部通道参加计算，逐组处理整行。
     auto m = CreateMask<float, MaskPattern::ALL>();
-    for (uint16_t v = 0; v < 3840 / 64; ++v) {
-        RegTensor<int32_t> d;
-        RegTensor<float> x, ch, sum;
-        // 取出第二层当前这组输出通道的整数点积。
-        LoadAlign(d, dots + 64 * v);
-        // 取出各输出通道对应的权重比例。
-        LoadAlign(ch, coeff + 64 * v);
-        // 先把点积转成浮点数，后面才能按比例还原。
-        Cast<float, int32_t, row_quant::toFloat>(x, d, m);
-        // 恢复每个输出通道各自的权重幅度。
-        Mul(x, x, ch, m);
-        // 再按输入行的比例恢复专家实际输出。
-        Muls(x, x, scale, m);
-        // 先把专家输出舍入到模型规定的精度，再乘它的路由权重。
-        row_quant::RoundBF16(x, m);
-        // 按路由分数调整这个专家对最终结果的贡献。
-        Muls(x, x, weight, m);
+    for (uint16_t v = 0; v < case3Width / 64; ++v) {
+        RegTensor<float> x, sum;
+        WeightedChannels(dots + 64 * v, coeff + 64 * v, scale, weight, x, m);
         if constexpr (!first) {
             // 取回同一条输入在本卡其他专家上已经算出的部分和。
             LoadAlign(sum, values + 64 * v);
@@ -41,11 +36,11 @@ __simd_vf__ inline void WeightedFC2(__ubuf__ int32_t* dots, __ubuf__ float* coef
     }
 }
 
-using namespace AscendC::Reg;
 // 找出整行绝对值最大的数，用它决定压缩比例。把压缩后的整数和比例一起发回去。
-__simd_callee__ inline void StorePeerCodes(__ubuf__ float* values, __ubuf__ int8_t* packet, RegTensor<float>& peak,
-                                           MaskReg& m)
+__simd_callee__ inline void StorePeerCodes(__ubuf__ float* values, __ubuf__ int8_t* packet, AscendC::Reg::RegTensor<float>& peak,
+                                           AscendC::Reg::MaskReg& m)
 {
+    using namespace AscendC::Reg;
     RegTensor<float> sf, divisor, one;
     // 等这一行的浮点和都写完，再按共同的比例压缩。
     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
@@ -57,10 +52,9 @@ __simd_callee__ inline void StorePeerCodes(__ubuf__ float* values, __ubuf__ int8
     // 把峰值除以 127，算出每个整数单位代表的实际大小。
     Muls(sf, peak, 1.0f / 127.0f, m);
     // 把这一行的比例放在包尾，接收卡靠它还原数值。
-    StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(reinterpret_cast<__ubuf__ float*>(packet + 3840), sf, m);
+    StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(reinterpret_cast<__ubuf__ float*>(packet + case3Width), sf, m);
     // 限制除数的最小值，全零输入也能安全计算。
     Maxs(divisor, sf, 1.0e-30f, m);
-    // 准备常数 1，后面用它求缩放系数的倒数。
     Duplicate(one, 1.0f);
     RegTensor<float> reciprocal, minus;
     // 整行只需求一次倒数，后面每个通道都可以直接乘。
@@ -68,7 +62,7 @@ __simd_callee__ inline void StorePeerCodes(__ubuf__ float* values, __ubuf__ int8
     // 保存比例的相反数，用于计算整数化之前的余量。
     Muls(minus, divisor, -1.0f, m);
 #pragma unroll 4
-    for (uint16_t v = 0; v < 3840 / 64; ++v) {
+    for (uint16_t v = 0; v < case3Width / 64; ++v) {
         RegTensor<float> x, ratio;
         RegTensor<int32_t> code;
         // 读取本卡已经加权合并的这一组通道。
@@ -89,18 +83,14 @@ __simd_callee__ inline void StorePeerCodes(__ubuf__ float* values, __ubuf__ int8
 __simd_vf__ inline void EncodePeer(__ubuf__ float* values, __ubuf__ int8_t* packet)
 {
     using namespace AscendC::Reg;
-    // 让这一组的全部通道参加计算，逐组处理整行。
     auto m = CreateMask<float, MaskPattern::ALL>();
     RegTensor<float> peak;
-    // 从零开始找当前行的最大绝对值。
     Duplicate(peak, 0.0f);
-    for (uint16_t v = 0; v < 3840 / 64; ++v) {
+    for (uint16_t v = 0; v < case3Width / 64; ++v) {
         RegTensor<float> x;
         // 取回同一输入在本卡所有专家的加权和。
         LoadAlign(x, values + 64 * v);
-        // 正负数都只看幅度，避免漏掉绝对值更大的负数。
         Abs(x, x, m);
-        // 更新整行峰值，用它确定回传时的整数缩放比例。
         Max(peak, peak, x, m);
     }
     // 把多个本卡专家的和压成一行，只向来源卡回传一份。
@@ -112,34 +102,16 @@ __simd_vf__ inline void SinglePeer(__ubuf__ int32_t* dots, __ubuf__ float* ch, _
                                    __ubuf__ int8_t* packet, float scale, float weight)
 {
     using namespace AscendC::Reg;
-    // 让这一组的全部通道参加计算，逐组处理整行。
     auto m = CreateMask<float, MaskPattern::ALL>();
     RegTensor<float> peak;
-    // 从零开始找当前行的最大绝对值。
     Duplicate(peak, 0.0f);
 #pragma unroll 4
-    for (uint16_t j = 0; j < 60; ++j) {
-        RegTensor<int32_t> d;
-        RegTensor<float> x, c, mag;
-        // 取出第二层当前这组输出通道的整数点积。
-        LoadAlign(d, dots + 64 * j);
-        // 取出各输出通道对应的权重比例。
-        LoadAlign(c, ch + 64 * j);
-        // 先把点积转成浮点数，后面才能按比例还原。
-        Cast<float, int32_t, row_quant::toFloat>(x, d, m);
-        // 恢复每个输出通道各自的权重幅度。
-        Mul(x, x, c, m);
-        // 再按输入行的比例恢复专家实际输出。
-        Muls(x, x, scale, m);
-        // 先把专家输出舍入到模型规定的精度，再乘它的路由权重。
-        row_quant::RoundBF16(x, m);
-        // 按路由分数调整这个专家对最终结果的贡献。
-        Muls(x, x, weight, m);
+    for (uint16_t j = 0; j < case3Width / 64; ++j) {
+        RegTensor<float> x, mag;
+        WeightedChannels(dots + 64 * j, ch + 64 * j, scale, weight, x, m);
         // 把这一个专家的加权结果暂存起来，等整行比例确定后再压缩。
         StoreAlign(values + 64 * j, x, m);
-        // 正负数都只看幅度，避免漏掉绝对值更大的负数。
         Abs(mag, x, m);
-        // 更新整行峰值，用它确定回传时的整数缩放比例。
         Max(peak, peak, mag, m);
     }
     // 只有一个本卡专家命中，直接把加权结果写成回传包。
@@ -153,7 +125,7 @@ __aicore__ inline void SendPeerRows(__gm__ uint8_t* base, Wire w, __gm__ int32_t
                                     __gm__ float* coeffs, __gm__ float* scales, int rows, int lane, int start = 0,
                                     int lanes = 56, int owner = 0)
 {
-    constexpr int width = 3840, slots = bs * 8, nt = 16 * slots;
+    constexpr int width = case3Width, slots = bs * 8, nt = 16 * slots;
     constexpr int stride = bs * width + slots * 8 + ((bs + 7) / 8) * 32;
     // 给一行第二层整数点积留出空间。
     LocalTensor<int32_t> d(TPosition::VECCALC, 0, width);
@@ -219,8 +191,8 @@ __aicore__ inline void SendPeerRows(__gm__ uint8_t* base, Wire w, __gm__ int32_t
                 if constexpr (bs > 1)
                     if (!(mask & (1U << j))) continue;
                 // 把全局专家编号换成本卡内部编号，供后面按专家顺序累加。
-                int id = ReadGmBypassDCache(ids + j) - w.rank * 24;
-                if (id < 0 || id >= 24) continue;
+                int id = ReadGmBypassDCache(ids + j) - w.rank * case3Local;
+                if (id < 0 || id >= case3Local) continue;
                 if (leader < 0) leader = j;
                 int k = count++;
                 for (; k > 0 && hit[k - 1] > id; --k) {
@@ -297,7 +269,6 @@ __aicore__ inline void SendPeerRows(__gm__ uint8_t* base, Wire w, __gm__ int32_t
 __simd_vf__ inline void FoldPeers(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* dst, int count, int width)
 {
     using namespace AscendC::Reg;
-    // 让这一组的全部通道参加计算，逐组处理整行。
     auto m = CreateMask<float, MaskPattern::ALL>();
     auto* meta = reinterpret_cast<__ubuf__ float*>(codes + 8 * width);
     RegTensor<uint32_t> exponent;
@@ -384,8 +355,8 @@ __aicore__ inline void CombinePackets(__gm__ uint8_t* base, __gm__ int32_t* ids,
         int peers[8], slots[8], count = 0;
         for (int s = 0; s < 8; ++s) {
             const int32_t id = ids[8 * token + s];
-            if (id < 0 || id >= 384) continue;
-            int peer = id / 24, j = 0;
+            if (id < 0 || id >= case3Experts) continue;
+            int peer = id / case3Local, j = 0;
             while (j < count && peers[j] < peer) ++j;
             if (j < count && peers[j] == peer) continue;
             for (int k = count; k > j; --k) {
@@ -436,4 +407,4 @@ __aicore__ inline void CombinePackets(__gm__ uint8_t* base, __gm__ int32_t* ids,
 
 #endif
 }
-}  // namespace liquid256
+}  // namespace MegaMoeInt4

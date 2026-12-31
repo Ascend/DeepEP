@@ -1,8 +1,26 @@
 #pragma once
 
-#include "kernels/mega_moe_urma/stage/mega_moe_int4_pack.hpp"
+#include "kernels/mega_moe_urma/common/mega_moe_int4_transport.hpp"
 
-namespace liquid256 {
+namespace MegaMoeInt4 {
+// 把一行分给多个线程复制。最多分四段，输入宽度为 3840 时最后一段只复制有效列。
+__simt_callee__ inline void CopyToken(__gm__ const uint32_t* src, __gm__ uint32_t* dst, int words)
+{
+    // 用线程编号把一整行拆成多份，每个线程只搬自己的列。
+    const int lane = Simt::GetThreadIdx<0>();
+    uint32_t value[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int col = i * threads + lane;
+        if (col < words) value[i] = src[col];
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int col = i * threads + lane;
+        if (col < words) dst[col] = value[i];
+    }
+}
+
 // 发送时按来源卡摆放，计算时按专家摆放。为每个有效输入算出两种位置的对应关系。
 // 这样第一层能连续读取同一专家的数据，第二层算完也能沿原路发回。
 template <bool gather, int writers = blocks>
@@ -212,7 +230,6 @@ __aicore__ inline void GatherRuns(__gm__ uint32_t* wireQ, __gm__ float* wireS, _
     constexpr int banks = 4;
     constexpr int bankBytes = rowsPerStripe * (4096 + sizeof(float));
     static_assert(banks * bankBytes <= 248 * 1024);
-    // 初始化本核的搬运和向量指令状态，准备处理这一批数据。
     InitSocState();
     // 把常用的行号先搬到核内，再用剩余空间轮换存放几组连续行。
     constexpr int planBytes = 248 * 1024 - banks * bankBytes;
@@ -395,4 +412,4 @@ __aicore__ inline void LiquidMove(__gm__ uint8_t* base, __gm__ uint32_t* srcQ, _
                             w.slots, w.local, w.width / 4);
 #endif
 }
-}  // namespace liquid256
+}  // namespace MegaMoeInt4

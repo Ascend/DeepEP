@@ -321,17 +321,16 @@ def test_integer_buffer_and_mask_contract():
     check_routing(ids, [[1.0, 0.5, 0.0]], 384, 3, allow_mask=True)
 
 
-@pytest.mark.parametrize("setting, expected", [(None, "joint"), ("0", "0"), ("1", "1"), ("joint", "joint")])
-def test_int4_single_launch_and_capacity(monkeypatch, setting, expected):
-    """同一缓冲区反复跨越分组 GET 边界，每次只调用一次前向并复用所有工作地址。"""
+@pytest.mark.parametrize("validate", [False, True])
+def test_int4_single_launch_and_capacity(monkeypatch, validate):
+    """同一缓冲区反复跨越分组 GET 边界，预热多个 BS 后按任意顺序捕获。"""
     from contextlib import nullcontext
     from deep_ep_experimental.megamoe import api, backend
 
-    if setting is None:
-        monkeypatch.delenv("DEEPEP_EP16_FIXPIPE", raising=False)
-    else:
-        monkeypatch.setenv("DEEPEP_EP16_FIXPIPE", setting)
+    monkeypatch.setenv("DEEPEP_MEGAMOE_VALIDATE_INPUTS", str(int(validate)))
     monkeypatch.delenv("DEEPEP_MEGAMOE_RESOURCE_MODE", raising=False)
+    monkeypatch.delenv("DEEPEP_MEGAMOE_URMA_CLOS", raising=False)
+    monkeypatch.setattr(torch.Tensor, "record_stream", Mock())
     group = Mock(spec=dist.ProcessGroup)
     group.size.return_value = 16
     group.rank.return_value = 0
@@ -352,11 +351,11 @@ def test_int4_single_launch_and_capacity(monkeypatch, setting, expected):
     monkeypatch.setattr(api, "_extension", lambda: ext)
     buf = SymmBuffer(group, 384, 64, 8, 3840, 1280, mma_type="int8xint4")
     try:
-        assert buf.ep16_fixpipe == expected
-        assert expected in api.collective_check.call_args_list[0].args[3]
+        assert buf.x.dtype == torch.int8 and buf.x_sf.shape == (64,)
+        assert buf.topk_idx.dtype == torch.int32 and buf.x_sf.dtype == torch.float32
+        api.collective_check.reset_mock()
         ext.buffer_size.assert_called_once_with(16, 24, 64, 8, 3840, backend="urma_int4", topk_weights_type=0)
         assert api._MegaRuntime.call_args.args[1] == ext.buffer_size.return_value
-        assert ext.Plan.call_args.kwargs["int4_config"] == (True, {"0": 0, "1": 1, "joint": 2}[expected])
         launch = ext.Plan.return_value.forward
         caller = npu.current_stream.return_value
         stream = buf._runtime.stream
@@ -368,14 +367,117 @@ def test_int4_single_launch_and_capacity(monkeypatch, setting, expected):
             assert launch.call_args.args[0].size(0) == bs
             assert launch.call_args.args[13] is out
             assert launch.call_args.kwargs["int4_weights"][0][0] is w1.params
+            assert launch.call_args.kwargs["int4_weights"][0][2] is (w1.fixpipe_scales if bs >= 60 else None)
             assert ext.Plan.call_count == 1
             stream.wait_stream.assert_called_with(caller)
             caller.wait_stream.assert_called_with(stream)
+        assert api.collective_check.call_count == (5 if validate else 0)
         npu.is_current_stream_capturing.return_value = True
-        mega_moe((buf.x[:8], buf.x_sf[:8]), buf.topk_idx[:8], buf.topk_weights[:8], w1, w2, buf, out=out)
+        stats = torch.zeros(24, dtype=torch.int32)
+        for bs in (60, 8):
+            output, counters = mega_moe((buf.x[:bs], buf.x_sf[:bs]), buf.topk_idx[:bs], buf.topk_weights[:bs],
+                                        w1, w2, buf, cumulative_local_expert_recv_stats=stats)
+            assert output.shape == (bs, 3840) and counters is stats
+        assert api.collective_check.call_count == (5 if validate else 0)
+        with pytest.raises(RuntimeError, match="Warm up"):
+            mega_moe((buf.x[:3], buf.x_sf[:3]), buf.topk_idx[:3], buf.topk_weights[:3], w1, w2, buf)
         npu.stream.assert_called_with(caller)
         assert stream.wait_stream.call_count == 5
         assert id(w1) in buf._captured
         npu.is_current_stream_capturing.return_value = False
+        launch.side_effect = RuntimeError("launch failed")
+        with pytest.raises(RuntimeError, match="launch failed"):
+            mega_moe((buf.x, buf.x_sf), buf.topk_idx.long(), buf.topk_weights, w1, w2, buf)
+        with pytest.raises(RuntimeError, match="restart"):
+            mega_moe((buf.x, buf.x_sf), buf.topk_idx, buf.topk_weights, w1, w2, buf)
     finally:
         buf.destroy()
+    assert not buf._captured
+
+
+def _int4_boundary_worker(rank, port, shmem_port):
+    """同一组输入逐步增大 BS，跨越短包、融合分发和三缓冲边界。"""
+    import torch_npu
+    from dataclasses import replace
+    from deep_ep_experimental.megamoe import transform_weights_for_mega_moe
+    from deep_ep_experimental.megamoe.validation import INT4_SHAPES
+
+    torch.set_num_threads(1)
+    torch_npu.npu.set_device(rank)
+    os.environ["DEEPEP_MEGAMOE_BACKEND"] = "urma"
+    os.environ["DEEPEP_SHMEM_ENDPOINT"] = f"tcp://127.0.0.1:{shmem_port}"
+    dist.init_process_group("hccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=16)
+    h, i, local = INT4_SHAPES["case3"]
+    capacity = 512
+
+    def projection(n, k, scales):
+        # 所有编码为 1，步长为 1，偏移为 128。这样可直接按行求和，独立计算两层的参考值。
+        return (
+            torch.full((local, n, k // 2), 0x11, dtype=torch.uint8),
+            scales[:, None].expand(local, n).contiguous(),
+            torch.ones((local, n, k // 64), dtype=torch.uint8),
+            torch.full((local, n, k // 64), 128, dtype=torch.uint8),
+        )
+
+    def upload(layer):
+        return replace(layer, tiles=layer.tiles.npu(), scales=layer.scales.npu(),
+                       params=layer.params.npu(), smooth=layer.smooth.npu())
+
+    # 每个专家的第二层系数由全局编号决定，让不同来源和专家得到可区分的参考结果。
+    channel = (1 + torch.arange(local * 16) % 13).float() / 2048
+    raw1 = projection(2 * i, h, torch.full((local,), 1 / 4096))
+    raw2 = projection(h, i, channel.view(16, local)[rank])
+    w1, w2 = map(upload, transform_weights_for_mega_moe(raw1, raw2))
+    del raw1, raw2
+    buf = SymmBuffer(dist.group.WORLD, 384, capacity, 8, h, i, mma_type="int8xint4")
+    try:
+        row = torch.arange(capacity)
+        x = 0.5 + (row % 8).float() / 8
+        ids = (row[:, None] * 7 + rank * local + torch.arange(8) * 25) % (16 * local)
+        probs = torch.full((capacity, 8), 1 / 8)
+        gate = (x * (h / 4096)).bfloat16().float()
+        activation = (torch.nn.functional.silu(gate) * gate).bfloat16().float()
+        expected = (activation[:, None] * i * channel[ids]).bfloat16().float().mean(1).bfloat16()
+        bf16 = x[:, None].expand(capacity, h).contiguous().bfloat16().npu()
+        buf.x.fill_(127)
+        buf.x_sf.copy_(x / 127)
+        buf.topk_idx.copy_(ids)
+        buf.topk_weights.copy_(probs)
+        stats = torch.zeros(local, dtype=torch.int32, device=buf.x.device)
+        batches = (1, 2, 6, 7, 8, 9, 10, 11, 15, 16, 17, 23, 24, 25, 55, 56, 57, 59, 60, 61,
+                   79, 80, 81, 223, 224, 225, 255, 256, 257, 383, 384, 385, 447, 448, 449, 512)
+        for bs in batches:
+            if rank == 0:
+                print(f"Checking case3 INT8 and BF16 at BS={bs}", flush=True)
+            # BF16 走独立路由，覆盖 INT8 融合分发绕开的扫描分档。
+            for x_in in ((buf.x[:bs], buf.x_sf[:bs]), bf16[:bs]):
+                stats.zero_()
+                output, counts = mega_moe(x_in, buf.topk_idx[:bs], buf.topk_weights[:bs], w1, w2, buf,
+                                          cumulative_local_expert_recv_stats=stats)
+                ref = expected[:bs, None].expand(bs, h).float()
+                actual = output.cpu().float()
+                cosine = torch.nn.functional.cosine_similarity(actual.flatten(), ref.flatten(), dim=0)
+                snr = 20 * torch.log10(ref.norm() / (actual - ref).norm().clamp_min(1e-12))
+                # 各来源的专家编号只相差整卡偏移，汇总后的本卡行数等于单卡按局部编号计数。
+                wanted = torch.bincount(ids[:bs].flatten() % local, minlength=local)
+                assert torch.equal(counts.cpu(), wanted), (rank, bs, counts, wanted)
+                assert cosine > 0.999 and snr > 35, (rank, bs, cosine, snr)
+    finally:
+        buf.destroy()
+        dist.destroy_process_group()
+
+
+def test_int4_ep16_batch_boundaries():
+    if os.environ.get("DEEPEP_RUN_NPU_INT4_TEST") != "1":
+        pytest.skip("Set DEEPEP_RUN_NPU_INT4_TEST=1 for the live EP16 INT8/BF16 boundary tests")
+    import socket
+    import torch_npu
+
+    if torch_npu.npu.device_count() < 16:
+        pytest.skip("Requires 16 NPUs")
+
+    with socket.socket() as master, socket.socket() as shmem:
+        master.bind(("127.0.0.1", 0))
+        shmem.bind(("127.0.0.1", 0))
+        ports = master.getsockname()[1], shmem.getsockname()[1]
+    mp.spawn(_int4_boundary_worker, args=ports, nprocs=16, join=True)

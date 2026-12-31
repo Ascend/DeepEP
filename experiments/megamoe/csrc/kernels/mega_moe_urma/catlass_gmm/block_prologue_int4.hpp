@@ -2,7 +2,7 @@
 
 #include "kernels/mega_moe_urma/common/mega_moe_int4_compute_contract.hpp"
 
-namespace liquid256::gmm {
+namespace MegaMoeInt4::gmm {
 #ifdef __DAV_C310_VEC__
 using namespace AscendC::Reg;
 
@@ -166,4 +166,4 @@ __aicore__ inline void FinishWeights(uint32_t first, uint32_t end, __gm__ int64_
 }
 
 #endif
-}  // namespace liquid256::gmm
+}  // namespace MegaMoeInt4::gmm

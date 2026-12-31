@@ -17,7 +17,7 @@ void launch_int4(void* stream, const MegaMoeUrma::Int4Arguments& args,
     constexpr uint32_t peers = MegaMoeUrma::kCommunicationWorkers;
     const bool quantized = args.inputScale != nullptr;
     std::vector<Int4Stage> tasks;
-    if (args.local == 24 && args.bs <= 16) {
+    if (args.local == MegaMoeUrma::kInt4Case3.local && args.bs <= MegaMoeUrma::kInt4Case3.standalone) {
         // 短包只需一个混合核任务。浮点输入额外提交一次逐行量化。
         if (!quantized) tasks.push_back({"LiquidQuantRow", vector});
         tasks.push_back({"LiquidRouteShortPeerFold", cube, args.bs, true});
@@ -30,7 +30,7 @@ void launch_int4(void* stream, const MegaMoeUrma::Int4Arguments& args,
         const int standalone = MegaMoeUrma::Int4StandaloneRows(args.local);
         if (args.bs > standalone) {
             // 大批量轮换三块输入空间，其余分批路径使用双缓冲。
-            const int banks = args.local == 40 || args.bs >= 256 ? 3 : 2;
+            const int banks = args.local == MegaMoeUrma::kInt4Case4.local || args.bs >= 256 ? 3 : 2;
             tasks.push_back({"LiquidGmmActivation", cube, banks, true});
             if (args.merged) tasks.push_back({"LiquidCombineReturn", vector, 0, true});
             else tasks.push_back({"LiquidReturn", vector, 0, true});

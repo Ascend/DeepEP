@@ -3,17 +3,7 @@
 #include "kernels/mega_moe_urma/catlass_gmm/block_prologue_int4.hpp"
 #include "kernels/mega_moe_urma/catlass_gmm/block_mmad_int4.hpp"
 
-namespace liquid256::gmm {
-// 0 到 7 表示送给矩阵核的输入已经就绪，8 到 14 用于反向通知向量核读取结果。
-constexpr int headFlag = 0;
-constexpr int gatherFlag = headFlag + 1;
-constexpr int activationFlag = gatherFlag + 3;
-constexpr int sendFlag = activationFlag + parts;
-constexpr int upFlag = 8;
-constexpr int downFlag = upFlag + parts;
-constexpr int sharedWave = parts - 2;
-static_assert(activationFlag + parts <= upFlag && downFlag + parts <= 16);
-
+namespace MegaMoeInt4::gmm {
 struct Projection {
     __gm__ int8_t* input;
     __gm__ uint8_t* packed;
@@ -120,25 +110,6 @@ __aicore__ inline void PublishProjection(int flag)
 }
 #endif
 
-// 根据本卡每个专家收到的行数，判断能否逐专家穿插执行两层计算。
-// 同一张卡上的矩阵核、向量核和回传任务都要得出相同结论，其他卡可以按自己的行数选择。
-__aicore__ inline bool ExpertStream(__gm__ int64_t* ends, int experts, int merged)
-{
-    if (!merged || experts != 24 || ends[24] != ends[2]) return false;
-    // 每个专家都要有输入，且它分给每个核的那部分都要能放进片上空间。
-    bool fits = true;
-    int previous = 0;
-#pragma unroll 4
-    for (int e = 0; e < 24; ++e) {
-        const int next = ends[e];
-        fits &= static_cast<uint32_t>(next - previous - 1) < streamMaxRows;
-        previous = next;
-    }
-    return fits;
-}
-
-constexpr int streamLead = 4;
-constexpr int streamExperts = 24;
 // 把最后一批没有矩阵乘任务的核重新分组，让它们参与最后两个专家的量化。
 constexpr int tailLanes = 14;
 constexpr int tailStart = 4;
@@ -725,4 +696,4 @@ __aicore__ inline void LiquidGmm(__gm__ int8_t* x, __gm__ uint8_t* packed, __gm_
     CloseRing<banks, false>();
 #endif
 }
-}  // namespace liquid256::gmm
+}  // namespace MegaMoeInt4::gmm

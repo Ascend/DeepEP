@@ -4,7 +4,7 @@
 #include "forward.hpp"
 #include "csrc_ep32/forward.hpp"
 #include "kernel_launch.hpp"
-#include "kernels/mega_moe_urma/mega_moe_int4_tiling.hpp"
+#include "int4_plan.hpp"
 #include "urma_dual_path.hpp"
 
 #include <algorithm>
@@ -582,88 +582,11 @@ struct UrmaWorkspace {
     }
 };
 
-// 每个 Plan 持有最大批量的中间张量。执行图会记住这些地址，切换 BS 只改变有效行数。
-struct Int4Plan {
-    MegaMoeUrma::Int4Workspace workspace{};
-    std::vector<torch::Tensor> buffers;
-    bool grouped;
-    int fixpipe;
-    int rank;
-    bool split_reads;
-
-    // 收发、激活和点积同时在流水中使用，各自保留独立的对齐地址。
-    Int4Plan(const torch::Tensor& example, int64_t capacity, int64_t local, int64_t intermediate, Int4Config config)
-    {
-        std::tie(grouped, fixpipe) = config;
-        TORCH_CHECK((!grouped || local == 24) &&
-                    (fixpipe == 0 || (grouped && (fixpipe == 1 || fixpipe == 2))),
-                    "Invalid INT4 mode");
-        rank = aclshmem_my_pe();
-        TORCH_CHECK(rank >= 0 && rank < 16 && aclshmem_n_pes() == 16, "Expected EP16 runtime");
-        const int64_t slots = capacity * 8;
-        const int64_t rows = 16 * slots;
-        const int64_t hidden = example.size(1);
-        auto reserve = [&]<typename T>(T*& address, int64_t elements) {
-            buffers.push_back(torch::empty({elements}, example.options().dtype(c10::CppTypeToScalarType<T>::value)));
-            address = buffers.back().data_ptr<T>();
-        };
-        auto& ws = workspace;
-        reserve(ws.inverse, slots);
-        reserve(ws.ends, local * 16);
-        reserve(ws.packed, slots * hidden);
-        reserve(ws.packedScale, 2 * slots + 16 * 32);
-        reserve(ws.groups, local + 1);
-        // 短包额外记录每条路由的反向映射和权重。
-        reserve(ws.index, std::max(rows, 3 * std::min<int64_t>(rows, 16 * 16 * 8)));
-        reserve(ws.expertIds, rows);
-        reserve(ws.completion, 32);
-        reserve(ws.rx, rows * hidden);
-        // 联合加权的三段比例按 16 位路由编号寻址。
-        reserve(ws.rxScale, fixpipe == 2 ? 3 * (1 << 16) : rows);
-        reserve(ws.tx, rows * hidden);
-        reserve(ws.txScale, rows);
-        reserve(ws.activation, rows * intermediate);
-        reserve(ws.activationScale, rows);
-        reserve(ws.dot, rows * hidden);
-        // 建链完成后只查询一次实际队列数。支持三条队列时，让相邻两组 GET 分开排队。
-        uint32_t queues = 0;
-        split_reads = grouped && aclshmemx_get_qp_num(ACLSHMEM_DATA_OP_UDMA, &queues) == 0 && queues >= 3;
-    }
-
-    // 输入行数足以容纳 15 个对端的路由头时，直接在计算阶段分组读取输入。
-    void launch(MegaMoeUrma::Int4Arguments& args, const Int4Weights& weights, int stages)
-    {
-        args.workspace = workspace;
-        args.rank = rank;
-        args.merged = args.inputScale && grouped && args.bs * 8 >= 15 * 32;
-        const int mode = args.merged ? fixpipe : 0;
-        const auto bind = [&](const Int4Projection& layer, int64_t n, int64_t k, uint8_t*& params,
-                              float*& smooth, float*& channels) {
-            const auto& [metadata, multiplier, encoded] = layer;
-            TORCH_CHECK(metadata.numel() == args.local * n * (k / MegaMoeUrma::kInt4GroupSize) * 2 && multiplier.numel() == k,
-                        "Invalid INT4 parameters");
-            params = metadata.data_ptr<uint8_t>();
-            smooth = multiplier.data_ptr<float>();
-            if (mode) {
-                TORCH_CHECK(encoded && encoded->numel() == args.local * n && encoded->element_size() == 8,
-                            "Missing packed Fixpipe scales");
-                channels = static_cast<float*>(encoded->data_ptr());
-            }
-        };
-        const int h = args.local == 24 ? 3840 : 4096;
-        const int i = args.local == 24 ? 1280 : 1536;
-        bind(std::get<0>(weights), 2 * i, h, args.params1, args.smooth1, args.channels1);
-        bind(std::get<1>(weights), h, i, args.params2, args.smooth2, args.channels2);
-        args.splitReads = args.merged && split_reads;
-        launch_int4(c10_npu::getCurrentNPUStream().stream(), args, mode, stages);
-    }
-};
-
 Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
            uint64_t symmetric_address, int64_t symmetric_bytes, const std::string& backend, int64_t topk_weights_type,
-           int64_t private_offset, uint32_t domain, Plan* base_plan, c10::optional<Int4Config> int4_config)
-    : backend_(backend == "urma" ? Backend::Urma : Backend::Mte),
+           int64_t private_offset, uint32_t domain, Plan* base_plan)
+    : backend_(backend == "urma_int4" ? Backend::UrmaInt4 : backend == "urma" ? Backend::Urma : Backend::Mte),
       topk_weights_type_(topk_weights_type),
       ffts_(ffts),
       example_(example),
@@ -681,7 +604,6 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     TORCH_CHECK(topk_weights_type == 0 || topk_weights_type == 1, "topk_weights_type must be 0 or 1");
     TORCH_CHECK(backend == "mte" || backend == "urma" || backend == "ep32" || backend == "urma_int4",
                 "Unknown MegaMoE backend");
-    TORCH_CHECK((backend == "urma_int4") == int4_config.has_value(), "INT4 configuration/backend mismatch");
     CheckTensor(example, 2, "plan input");
     TORCH_CHECK(example.size(0) > 0 && example.size(0) <= max_tokens, "BS outside allocated capacity");
     TORCH_CHECK(ranks_per_node == 0 || (ranks_per_node > 0 && world % ranks_per_node == 0),
@@ -691,7 +613,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
         TORCH_CHECK(is_a8w4 && intermediate >= 256 && intermediate <= 16384 && intermediate % 256 == 0,
                     "URMA supports FP8xFP4 with I256..16384 aligned256");
         TORCH_CHECK(shared_experts == 0 || shared_experts == 1, "URMA supports S0/S1");
-    } else {
+    } else if (backend_ != Backend::UrmaInt4) {
         TORCH_CHECK(intermediate >= 256 && intermediate <= 4096 && intermediate % 128 == 0,
                     "Plan intermediate_hidden must be divisible by 128, in [256,4096]");
         TORCH_CHECK(shared_experts >= 0 && shared_experts <= 8 && (is_a8w4 || shared_experts == 0),
@@ -708,13 +630,18 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     const auto required = buffer_size(world, experts, max_tokens, topk, example.size(1), backend, topk_weights_type);
     TORCH_CHECK(symmetric_address != 0 && symmetric_bytes >= required, "MegaMoE symmetric buffer needs ", required,
                 " bytes, got ", symmetric_bytes);
-    if (int4_config) {
-        TORCH_CHECK(example.scalar_type() == torch::kInt8 && intermediate == (experts == 24 ? 1280 : 1536) &&
+    platform_ = GetPlatformInfo();
+    if (backend_ == Backend::UrmaInt4) {
+        TORCH_CHECK(platform_.aic == MegaMoeUrma::kAic && platform_.aiv == MegaMoeUrma::kLocalWorkers &&
+                    platform_.ub >= MegaMoeUrma::kRequiredUbBytes,
+                    "INT8xINT4 requires 28 AIC, 56 AIV and 248 KiB UB, got ", platform_.aic, " AIC, ",
+                    platform_.aiv, " AIV and ", platform_.ub, " bytes UB");
+        TORCH_CHECK(is_a8w4 && example.scalar_type() == torch::kInt8 &&
+                    intermediate == MegaMoeUrma::Int4Model(experts).intermediate &&
                     !shared_experts && !base_plan, "Invalid INT4 plan");
-        int4_ = std::make_unique<Int4Plan>(example, max_tokens, experts, intermediate, *int4_config);
+        int4_ = std::make_unique<Int4Plan>(example, max_tokens, experts, intermediate);
         return;
     }
-    platform_ = GetPlatformInfo();
     if (urma) {
         const uint32_t min_aic = std::max<uint32_t>(static_cast<uint32_t>(world_) + 1U, MegaMoeUrma::kMinAic);
         TORCH_CHECK(platform_.aic >= min_aic && platform_.aic <= MegaMoeUrma::kMaxAic &&
@@ -821,8 +748,11 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                     weight_scales1.numel() == experts_ * intermediate_ * 2 && weight_scales2.numel() == experts_ * h,
                     "Invalid INT4 weight sizes");
         if (timer) {
+#ifndef DEEPEP_MEGAMOE_TIMER
+            TORCH_CHECK(false, "INT4 timer requires DEEPEP_MEGAMOE_TIMER=ON");
+#endif
             CheckTensor(*timer, 3, "timer");
-            TORCH_CHECK((timer->size(0) == 12 || timer->size(0) == 24) && timer->size(1) == 84 &&
+            TORCH_CHECK((timer->size(0) == 12 || timer->size(0) == 24) && timer->size(1) == MegaMoeUrma::kInt4TraceLanes &&
                         timer->size(2) == 192, "Invalid INT4 trace buffer");
         }
         // 与原生路径共用 Plan::forward，只有设备端参数表按整数权重格式组织。
@@ -1165,13 +1095,15 @@ int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk
     if (backend == "ep32") return megamoe_ep32::layout(experts, tokens, topk, hidden)[0];
     TORCH_CHECK(topk_weights_type == 0 || topk_weights_type == 1, "topk_weights_type must be 0 or 1");
     if (backend == "urma_int4") {
-        TORCH_CHECK(world == 16 && tokens >= 1 && tokens <= 512 && topk == 8 && topk_weights_type == 0 &&
-                    ((experts == 24 && hidden == 3840) || (experts == 40 && hidden == 4096)),
+        const auto model = MegaMoeUrma::Int4Model(experts);
+        TORCH_CHECK(world == MegaMoeUrma::kWorld && tokens >= 1 && tokens <= MegaMoeUrma::kInt4MaxTokens &&
+                    topk == MegaMoeUrma::kInt4TopK && topk_weights_type == 0 &&
+                    experts == model.local && hidden == model.hidden,
                     "Invalid EP16 INT4 layout");
         // 握手信号、各卡专家前缀、16 段输入和一段回传。比例按每行一个 FP32 预留。
         const int64_t slots = tokens * topk;
         int64_t bytes = 4096 + world * world * experts * 4 + (world + 1) * slots * (hidden + 4);
-        if (experts == 24) {
+        if (experts == MegaMoeUrma::kInt4Case3.local) {
             // 按联合加权和短包所需的最大布局分配，切换输入类型和 BS 时复用同一块对称区。
             bytes += world * slots * 4 + 28 * std::min<int64_t>(slots, 16 * topk);
         }

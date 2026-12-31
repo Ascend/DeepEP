@@ -38,13 +38,11 @@ PYBIND11_MODULE(_C, module)
     module.def("copy_prepared_storage", &deepep::megamoe::copy_prepared_storage, py::arg("dst"), py::arg("src"));
     py::class_<Plan>(module, "Plan")
         .def(py::init<torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, uint64_t,
-                      uint64_t, int64_t, const std::string&, int64_t, int64_t, uint32_t, Plan*,
-                      c10::optional<deepep::megamoe::Int4Config>>(),
+                      uint64_t, int64_t, const std::string&, int64_t, int64_t, uint32_t, Plan*>(),
              py::arg("example"), py::arg("intermediate"), py::arg("topk"), py::arg("experts"), py::arg("world"),
              py::arg("max_tokens"), py::arg("is_a8w4"), py::arg("shared_experts"), py::arg("ranks_per_node"),
              py::arg("ffts"), py::arg("symmetric_address"), py::arg("symmetric_bytes"), py::arg("backend") = "mte", py::arg("topk_weights_type") = 0,
-             py::arg("private_offset") = 0, py::arg("domain") = 0, py::arg("base_plan") = nullptr,
-             py::arg("int4_config") = py::none())
+             py::arg("private_offset") = 0, py::arg("domain") = 0, py::arg("base_plan") = nullptr)
         .def("forward", &Plan::forward, py::arg("x"), py::arg("x_scales"), py::arg("topk_ids"), py::arg("topk_weights"),
              py::arg("weight1"), py::arg("weight2"), py::arg("weight_scales1"), py::arg("weight_scales2"),
              py::arg("timer"), py::arg("shared_weight1"), py::arg("shared_weight2"), py::arg("shared_weight_scales1"),

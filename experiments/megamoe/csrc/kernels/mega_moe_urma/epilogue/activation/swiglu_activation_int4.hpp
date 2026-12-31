@@ -2,7 +2,7 @@
 
 #include "kernels/mega_moe_urma/common/mega_moe_int4_compute_contract.hpp"
 
-namespace liquid256::row_quant {
+namespace MegaMoeInt4::row_quant {
 #ifdef __DAV_C310_VEC__
 using namespace AscendC::Reg;
 constexpr CastTrait toFloat = {RegLayout::UNKNOWN, SatMode::NO_SAT, MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
@@ -287,4 +287,4 @@ __simd_vf__ inline void ProjectRow(__ubuf__ int32_t* dots, __ubuf__ float* chann
         Encode<stage == Return, true>(values, codes, scales, maximum, mask, vectors);
 }
 #endif
-}  // namespace liquid256::row_quant
+}  // namespace MegaMoeInt4::row_quant

@@ -910,17 +910,6 @@ class Int4Projection:
         # 只保存模型权重。与设备相关的列系数在加载后的首次预热时生成。
         return {key: value for key, value in vars(self).items() if key != "fixpipe_scales"}
 
-    # 恢复序列化权重，并在图捕获前将旧版 K32 布局一次性转换为当前布局。
-    def __setstate__(self, state):
-        state.pop("fixpipe_scales", None)
-        # Upgrade previously serialized K32 pairs once, before graph capture.
-        tiles = state["tiles"]
-        if tiles.ndim == 7:
-            experts, nb, groups = tiles.shape[:3]
-            packed = tiles.permute(0, 1, 4, 5, 2, 3, 6).reshape(experts, nb * 256, groups * 128)
-            state["tiles"] = _pack_g64(packed)
-        self.__dict__.update(state)
-
     # 返回本层投影持有的设备张量，便于统一管理存储和生命周期。
     def tensors(self):
         return self.tiles, self.scales, self.params, self.smooth

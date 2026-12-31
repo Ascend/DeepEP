@@ -2,7 +2,7 @@
 
 #include "kernels/mega_moe_urma/stage/mega_moe_int4_return.hpp"
 
-namespace liquid256 {
+namespace MegaMoeInt4 {
 // 每条输入最多有八份专家结果。保存本卡和远端的地址，供后面按原顺序取回。
 struct ReturnRows {
     __gm__ int8_t* remoteQ;
@@ -21,7 +21,6 @@ struct ReturnRows {
 };
 
 // 一条输入需要存八行整数、八个缩放系数和八个路由权重。
-constexpr int metaBytes = 9 * 32;
 
 // 按原来选择专家的顺序，取回这一段结果和配套的比例。本卡算出的部分直接从本地读。
 __aicore__ inline int FetchContributions(const ReturnRows& src, int token, LocalTensor<int8_t> codes, int first,
@@ -135,20 +134,14 @@ __simd_vf__ inline void CombineRow(__ubuf__ int8_t* codes, __ubuf__ bfloat16_t* 
 }
 #endif
 
-// 边回传边加权求和。前几项先到时，先把它们的和留在片上，后面到齐再接着算。
-// 不同输入可以先后完成，同一条输入的八项始终按模型给出的顺序相加。
-__aicore__ inline void LiquidCombineReturn(__gm__ uint8_t* base, __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
-                             __gm__ int32_t* expertIds, __gm__ int64_t* groups, __gm__ int32_t* destinations,
-                             __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* inverse, __gm__ int32_t* ends,
-                             __gm__ float* weights, __gm__ bfloat16_t* y, __gm__ int32_t* ids,
-                             Wire w LIQUID_TRACE_PARAM)
-{
 #ifdef __DAV_C310_VEC__
-    // 初始化本核的搬运和向量指令状态，准备处理这一批数据。
-    InitSocState();
-    // 识别本核负责哪张卡，只有负责远端的核需要发回结果。
-    const int owner = GetBlockIdx();
-    ReturnPeer sender;
+// 发送尾批结果与可读通知，队列排空留到没有可规约的行时再做。
+__aicore__ inline void SubmitLastReturn(ReturnPeer& sender, int owner, Wire w, __gm__ uint8_t* base,
+                                        __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
+                                        __gm__ int32_t* expertIds, __gm__ int64_t* groups,
+                                        __gm__ int32_t* destinations, __gm__ int8_t* codes,
+                                        __gm__ float* scales LIQUID_TRACE_PARAM)
+{
     // 定位前面已经发完的行，并把剩余结果压缩好供本核发送。
     const int total = PrepareLastReturn(sender, w, owner, base, dot, channels, rowScales, expertIds, groups,
                                         destinations, codes, scales LIQUID_TRACE_ARG);
@@ -173,6 +166,69 @@ __aicore__ inline void LiquidCombineReturn(__gm__ uint8_t* base, __gm__ int32_t*
         // 记下本核提交完最后一次回传的时间。
         LIQUID_TRACE_MARK(2);
     }
+}
+
+// 只查询尚有行依赖的对端。只在收到新进度时建立标量读取到搬运单元之间的顺序。
+__aicore__ inline uint32_t PollReturnRows(__gm__ uint8_t* base, __gm__ int32_t* ends,
+                                         LocalTensor<uint64_t> epochs, uint32_t wanted, uint32_t& finalPeers,
+                                         const int* startAt, int* readyUntil)
+{
+    constexpr int epochStride = 32 / sizeof(uint64_t);
+    uint32_t progress = 0;
+    for (uint32_t probes = wanted & ~finalPeers; probes; probes &= probes - 1) {
+        // 从待检查的卡里选出下一张，读取它最新的回传进度。
+        const int peer = GetBitCount<1>((probes & -probes) - 1);
+        const uint32_t bit = 1U << peer;
+        // 取出这张卡应当返回的轮次，排除上轮还留在原位置的通知。
+        const uint64_t epoch = epochs.GetValue(peer * epochStride);
+        auto* peerBase = base + peer * signalStride;
+        // 先看这张卡是否已经全部发完，是的话它的所有行都可以读。
+        if (ReadGmBypassDCache(reinterpret_cast<__gm__ uint64_t*>(peerBase + returnSignal)) >= epoch) {
+            finalPeers |= bit;
+            progress |= bit;
+        } else {
+            // 读取对方最新公布的累计行数，能用的行先算。
+            const uint64_t value =
+                ReadGmBypassDCache(reinterpret_cast<__gm__ uint64_t*>(peerBase + rowsReady));
+            int frontier = (value >> rowsProgressBits) == epoch ? startAt[peer] + (value & rowsProgressMask)
+                                                                : readyUntil[peer];
+            // 前几组专家已回传时，至少可以规约到这一组的末行。
+            auto* prefixEpoch = reinterpret_cast<__gm__ uint64_t*>(peerBase + prefixReady);
+            if (ReadGmBypassDCache(prefixEpoch) >= epoch) {
+                const int prefix = ends[peer * case3Local + notifyEnd - 1];
+                if (prefix > frontier) frontier = prefix;
+            }
+            if (frontier > readyUntil[peer]) {
+                readyUntil[peer] = frontier;
+                progress |= bit;
+            }
+        }
+    }
+    if (progress) {
+        // 把已经核对过的就绪状态传给读取单元，防止它提前取数据。
+        SetFlag<HardEvent::S_MTE2>(0);
+        // 确认哪些行已经可读后，才让搬运单元去读取结果。
+        WaitFlag<HardEvent::S_MTE2>(0);
+    }
+    return progress;
+}
+#endif
+
+// 边回传边加权求和。前几项先到时，先把它们的和留在片上，后面到齐再接着算。
+// 不同输入可以先后完成，同一条输入的八项始终按模型给出的顺序相加。
+__aicore__ inline void LiquidCombineReturn(__gm__ uint8_t* base, __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
+                             __gm__ int32_t* expertIds, __gm__ int64_t* groups, __gm__ int32_t* destinations,
+                             __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* inverse, __gm__ int32_t* ends,
+                             __gm__ float* weights, __gm__ bfloat16_t* y, __gm__ int32_t* ids,
+                             Wire w LIQUID_TRACE_PARAM)
+{
+#ifdef __DAV_C310_VEC__
+    InitSocState();
+    // 识别本核负责哪张卡，只有负责远端的核需要发回结果。
+    const int owner = GetBlockIdx();
+    ReturnPeer sender;
+    SubmitLastReturn(sender, owner, w, base, dot, channels, rowScales, expertIds, groups, destinations,
+                     codes, scales LIQUID_TRACE_ARG);
     // 记录本核接收结果并做加权求和的时间。
     LIQUID_TRACE_SCOPE(TraceStage::Combine, owner);
 #ifdef DEEPEP_LIQUID_TRACE
@@ -180,12 +236,11 @@ __aicore__ inline void LiquidCombineReturn(__gm__ uint8_t* base, __gm__ int32_t*
     // 清掉上次运行留下的标记，再记下这次用的是哪种处理方式。
     asc_store_dev(timer.record + 12, static_cast<int64_t>(0));
 #endif
-    // 确保前面写入的中间结果可用，后续会接着使用它们。
     PipeBarrier<PIPE_ALL>();
     const int begin = w.rank ? ends[w.rank * w.local - 1] : 0;
     // 找到各张卡写回结果的区域，供后面按原始路由顺序读取。
     auto* inbox = base + w.Return();
-    constexpr int width = 3840;
+    constexpr int width = case3Width;
     ReturnRows src{reinterpret_cast<__gm__ int8_t*>(inbox),
                    reinterpret_cast<__gm__ float*>(inbox + w.slots * width),
                    codes,
@@ -256,8 +311,8 @@ __aicore__ inline void LiquidCombineReturn(__gm__ uint8_t* base, __gm__ int32_t*
                 for (int slot = 0; slot < 8; ++slot) {
                     // 查出这个位置选中的专家，据此判断是否需要等远端结果。
                     const uint32_t expert = targets.GetValue(i * 8 + slot);
-                    const bool late = expert < 384 && expert % 24 >= notifyEnd && expert / 24 != w.rank;
-                    if (late) peers |= 1U << (expert / 24);
+                    const bool late = expert < case3Experts && expert % case3Local >= notifyEnd && expert / case3Local != w.rank;
+                    if (late) peers |= 1U << (expert / case3Local);
                     if (slot < prefixSlots && late) ready = false;
                 }
                 pending[i] = peers;
@@ -299,7 +354,7 @@ __aicore__ inline void LiquidCombineReturn(__gm__ uint8_t* base, __gm__ int32_t*
             for (int s = 0; s < 8; ++s) {
                 // 查出这个位置选中的专家，据此判断是否需要等远端结果。
                 const uint32_t expert = targets.GetValue(i * 8 + s);
-                if (expert < 384 && expert / 24 != w.rank) pendingPeers[i] |= 1U << (expert / 24);
+                if (expert < case3Experts && expert / case3Local != w.rank) pendingPeers[i] |= 1U << (expert / case3Local);
             }
         }
         uint32_t finalPeers = 1U << w.rank;
@@ -323,42 +378,7 @@ __aicore__ inline void LiquidCombineReturn(__gm__ uint8_t* base, __gm__ int32_t*
                     const int i = GetBitCount<1>((candidates & -candidates) - 1);
                     wanted |= pendingPeers[i];
                 }
-                uint32_t progress = 0;
-                for (uint32_t probes = wanted & ~finalPeers; probes; probes &= probes - 1) {
-                    // 从待检查的卡里选出下一张，读取它最新的回传进度。
-                    const int peer = GetBitCount<1>((probes & -probes) - 1);
-                    const uint32_t bit = 1U << peer;
-                    // 取出这张卡应当返回的轮次，排除上轮还留在原位置的通知。
-                    const uint64_t epoch = epochs.GetValue(peer * epochStride);
-                    auto* peerBase = base + peer * signalStride;
-                    // 先看这张卡是否已经全部发完，是的话它的所有行都可以读。
-                    if (ReadGmBypassDCache(reinterpret_cast<__gm__ uint64_t*>(peerBase + returnSignal)) >= epoch) {
-                        finalPeers |= bit;
-                        progress |= bit;
-                    } else {
-                        // 读取对方最新公布的累计行数，能用的行先算。
-                        const uint64_t value =
-                            ReadGmBypassDCache(reinterpret_cast<__gm__ uint64_t*>(peerBase + rowsReady));
-                        int frontier = (value >> rowsProgressBits) == epoch ? startAt[peer] + (value & rowsProgressMask)
-                                                                            : readyUntil[peer];
-                        // 前几组专家已回传时，至少可以规约到这一组的末行。
-                        auto* prefixEpoch = reinterpret_cast<__gm__ uint64_t*>(peerBase + prefixReady);
-                        if (ReadGmBypassDCache(prefixEpoch) >= epoch) {
-                            const int prefix = ends[peer * 24 + notifyEnd - 1];
-                            if (prefix > frontier) frontier = prefix;
-                        }
-                        if (frontier > readyUntil[peer]) {
-                            readyUntil[peer] = frontier;
-                            progress |= bit;
-                        }
-                    }
-                }
-                if (progress) {
-                    // 把已经核对过的就绪状态传给读取单元，防止它提前取数据。
-                    SetFlag<HardEvent::S_MTE2>(0);
-                    // 确认哪些行已经可读后，才让搬运单元去读取结果。
-                    WaitFlag<HardEvent::S_MTE2>(0);
-                }
+                const uint32_t progress = PollReturnRows(base, ends, epochs, wanted, finalPeers, startAt, readyUntil);
                 for (uint32_t candidates = active; candidates; candidates &= candidates - 1) {
                     // 依次检查候选输入，把可以先处理的行挑出来。
                     const int i = GetBitCount<1>((candidates & -candidates) - 1);
@@ -374,8 +394,8 @@ __aicore__ inline void LiquidCombineReturn(__gm__ uint8_t* base, __gm__ int32_t*
                     for (int s = 0; s < 8; ++s) {
                         // 查出这个位置选中的专家，据此判断是否需要等远端结果。
                         const uint32_t expert = targets.GetValue(i * 8 + s);
-                        if (expert >= 384) continue;
-                        const int peer = expert / 24;
+                        if (expert >= case3Experts) continue;
+                        const int peer = expert / case3Local;
                         const uint32_t bit = 1U << peer;
                         if ((contenders & bit) && rows[i * 8 + s] >= readyUntil[peer]) {
                             waiting |= bit;
@@ -503,7 +523,6 @@ __aicore__ inline void LiquidCombineReturn(__gm__ uint8_t* base, __gm__ int32_t*
     }
     // 等对方通知前几组专家已经回传，即可先处理这部分结果。
     if (owner < 15) WaitSource(base, sender.peer, prefixReady);
-    // 把刚才核对的进度交给负责发布消息的单元，确保它按顺序通知其他核。
     SetFlag<HardEvent::S_MTE3>(6);
     // 等本核检查完前几组结果的通知，再和其他核会合。
     WaitFlag<HardEvent::S_MTE3>(6);
@@ -525,7 +544,6 @@ __aicore__ inline void LiquidCombineReturn(__gm__ uint8_t* base, __gm__ int32_t*
 #endif
     for (int pass = 0; pass < 3; ++pass) {
         const bool phase = pass != 0;
-        // 确保前面写入的中间结果可用，后续会接着使用它们。
         if (pass == 1) PipeBarrier<PIPE_V>();
         for (int step = 0; step < tokens; ++step) {
             int i = step;
@@ -671,7 +689,6 @@ __aicore__ inline void LiquidCombine(__gm__ uint8_t* base, __gm__ int8_t* localQ
 #ifdef __DAV_C310_VEC__
     // 记录本核接收结果并做加权求和的时间。
     LIQUID_TRACE_SCOPE(TraceStage::Combine, GetBlockIdx());
-    // 初始化本核的搬运和向量指令状态，准备处理这一批数据。
     InitSocState();
     const int tokens = w.slots / 8;
     // 小批量时按每 64 个通道分摊求和。切得太细会让多个核反复读取相同的行比例和路由权重。
@@ -745,4 +762,4 @@ __aicore__ inline void LiquidCombine(__gm__ uint8_t* base, __gm__ int8_t* localQ
     }
 #endif
 }
-}  // namespace liquid256
+}  // namespace MegaMoeInt4

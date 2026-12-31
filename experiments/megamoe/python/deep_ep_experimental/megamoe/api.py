@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 import importlib
+import logging
 import os
 import threading
 from typing import TYPE_CHECKING
@@ -16,7 +17,7 @@ from deep_ep._runtime import integer, warn_unclosed
 from ._runtime import _MegaRuntime
 from deep_ep._native import npu_api, require_native
 from deep_ep._store import StoreGroup
-from .validation import INT4_TRACE_SHAPE, check_int4_config, check_int4_forward, collective_check
+from .validation import INT4_SHAPES, check_int4_config, check_int4_forward, collective_check, int4_trace_shape
 from .numerics import normalize_clamp
 
 if TYPE_CHECKING:
@@ -83,7 +84,16 @@ class SymmBuffer:
 
     num_experts is global; intermediate_hidden is the post-SwiGLU width.
     This Beta supports nonempty calls (with per-rank variable BS on URMA) and one in-flight operation per buffer.
-    Use base to share one symmetric allocation and local Plan workspace across sequential configs.
+    FP8 buffers support base for sequential configurations. Their x, x_sf and topk_idx
+    hold FP8 [B,H], packed INT16 [B,H/64] and INT64 [B,K], respectively.
+
+    INT8xINT4 requires an EP16 HCCL ProcessGroup and a dedicated URMA session
+    (no StoreGroup, base, elastic allocation or CLOS). Its x, x_sf and topk_idx hold
+    INT8 [B,H], FP32 [B] and INT32 [B,8]. B is the allocated row capacity.
+    Both layouts store topk_weights as FP32 [B,K]. All ranks must agree on each
+    active INT4 batch, input type, Smooth coefficients and trace format.
+    Set DEEPEP_MEGAMOE_VALIDATE_INPUTS=1 before construction for collective
+    eager preflight, including value checks that synchronize the host.
     """
 
     def __init__(
@@ -110,19 +120,22 @@ class SymmBuffer:
         size = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
         from .backend import select_backend
 
-        self._backend_name = select_backend(group, num_max_tokens_per_rank, ranks_per_node)
+        selected = select_backend(group, num_max_tokens_per_rank, ranks_per_node)
         int4 = mma_type == "int8xint4"
-        if int4:
-            self._backend_name = "urma_int4"
+        self._backend_name = "urma_int4" if int4 and selected == "urma" else selected
         urma = self._backend_name == "urma"
         self._urma_clos = False
         error = None
         try:
-            if urma:
+            if int4 and selected != "urma":
+                raise ValueError("INT8xINT4 requires the URMA backend")
+            if urma or int4:
                 urma_clos = os.environ.get("DEEPEP_MEGAMOE_URMA_CLOS", "").strip()
                 if urma_clos not in ("", "0", "1"):
                     raise ValueError("DEEPEP_MEGAMOE_URMA_CLOS must be 0 or 1")
                 self._urma_clos = urma_clos == "1"
+                if int4 and self._urma_clos:
+                    raise ValueError("INT8xINT4 does not support URMA CLOS")
             integer("num_experts", num_experts, 1, 16384)
             integer("num_max_tokens_per_rank", num_max_tokens_per_rank, 1, 16384 if urma else 65536)
             integer("num_topk", num_topk, 1, min(8 if urma else 32, num_experts))
@@ -138,12 +151,9 @@ class SymmBuffer:
                 if base is not None or topk_weights_type != 0 or ranks_per_node not in (0, 16):
                     raise ValueError("INT8xINT4 requires a standalone EP16 buffer and post-GMM2 weights")
                 check_int4_config(group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden)
-                self._grouped_reads = num_experts == 384 and os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE") != "elastic"
-                mode = os.getenv("DEEPEP_EP16_FIXPIPE", "joint")
-                fixpipe_modes = {"0": 0, "1": 1, "joint": 2}
-                if mode not in fixpipe_modes:
-                    raise ValueError("DEEPEP_EP16_FIXPIPE must be 0, 1 or joint")
-                self.ep16_fixpipe = mode if self._grouped_reads else "0"
+                if os.getenv("DEEPEP_MEGAMOE_RESOURCE_MODE", "") not in ("", "dedicated"):
+                    raise ValueError("INT8xINT4 requires dedicated UDMA queues")
+                self._validate_inputs = os.getenv("DEEPEP_MEGAMOE_VALIDATE_INPUTS") == "1"
             if hidden % h_align or intermediate_hidden % i_align:
                 raise ValueError(f"hidden must be divisible by {h_align}; intermediate_hidden by {i_align}")
             if self._backend_name == "ep32" and (mma_type != "fp8xfp4" or topk_weights_type != 0):
@@ -188,7 +198,7 @@ class SymmBuffer:
             self._urma_clos,
         )
         if int4 and error is None:
-            config += (self._grouped_reads, self.ep16_fixpipe)
+            config += (self._validate_inputs,)
         collective_check(group, "configuration", error, config)
         ext = _extension()
         capacity = int(
@@ -258,10 +268,9 @@ class SymmBuffer:
                     base._sync_ep32()
             self._allocate_inputs()
             if int4:
-                # 只传入固定配置，C++ Plan 在建立通信后按最大容量一次分配工作区。
-                self._plan_options = dict(int4_config=(self._grouped_reads, fixpipe_modes[self.ep16_fixpipe]))
+                # 不同批量可以分开预热、再统一捕获。图引用随缓冲区一起释放。
                 self._captured = {}
-                self._warmed = None
+                self._warmed = set()
                 log_rank = os.getenv("DEEPEP_MEGAMOE_LOG_RANK")
                 self._log_int4 = os.getenv("DEEPEP_MEGAMOE_RUN_LOG") == "1" and log_rank in (None, str(group.rank()))
         except Exception as failure:
@@ -355,19 +364,19 @@ class SymmBuffer:
 
     @property
     def timer_enabled(self) -> bool:
-        return self.mma_type == "int8xint4" or bool(_extension().timer_enabled and self.mma_type == "fp8xfp4")
+        return bool(_extension().timer_enabled and self.mma_type in ("int8xint4", "fp8xfp4"))
 
     def allocate_timer(self, *, bs=None) -> Tensor:
-        """Fresh zeroed device trace; pass only to a separate diagnostic invocation."""
+        """Allocate a zeroed trace. Optional bs checks capacity on both W4 paths."""
         self._ensure_alive()
+        if bs is not None:
+            integer("BS", bs, 1, self.num_max_tokens_per_rank)
+        if not self.timer_enabled:
+            raise RuntimeError("W4A8 timer requires DEEPEP_MEGAMOE_TIMER=ON")
         if self.mma_type == "int8xint4":
             import torch
 
-            if bs is not None:
-                integer("BS", bs, 1, self.num_max_tokens_per_rank)
-            return torch.zeros(INT4_TRACE_SHAPE, dtype=torch.int64, device=self._device)
-        if not self.timer_enabled:
-            raise RuntimeError("W4A8 timer requires DEEPEP_MEGAMOE_TIMER=ON")
+            return torch.zeros(int4_trace_shape(), dtype=torch.int64, device=self._device)
         return _extension().allocate_timer(self.x, backend=self._backend_name)
 
     def _sync_ep32(self, drain=False):
@@ -670,7 +679,18 @@ def mega_moe(
     """Explicit-input convenience API; prefer fp8_fp4_mega_moe for DeepGEMM-style use.
 
     x: BF16 [B,H], or (FP8 E4M3 [B,H], E8M0 [B,H/32]).
-    INT8xINT4 accepts (INT8 [B,H], FP32 [B]) or BF16 [B,H] and prepared w1, w2.
+    INT8xINT4 takes (INT8 [B,H] in [-127,127], finite positive FP32 [B]) or finite
+    BF16 [B,H]. Use transform_weights_for_mega_moe for both G64 projections.
+    Supply distinct in-range expert IDs (INT32 or INT64, converted to INT32) and
+    finite weights. Mask unused slots with (-1, 0). These constraints apply to
+    every call and graph replay. Replay cannot run Python preflight checks.
+    Returns (out, cumulative_local_expert_recv_stats) on INT4. Omit the counters
+    to skip their writes and receive None. Captured tensors live until destroy().
+
+    Case3 uses per-peer folding at B<=16. Larger batches return per expert.
+    Prequantized case3 at B>=60 uses Fixpipe FP16 channel scaling and early
+    routing weights. Rounding may change across these boundaries. Validate each
+    configuration against Golden (cosine > 0.999 and SNR > 35 dB).
     Pass active slices of the input and routing buffers. B may vary up to the buffer capacity.
     FP8 is copied into the original communication record, never dequantized/requantized.
     Routed work uses the prefill scheduler; W4 shared strategy switches at B=256.
@@ -745,45 +765,66 @@ def _run_locked(
             if out is None:
                 out = torch.empty_like(data, dtype=torch.bfloat16)
             b = sym_buffer
+            if b._failure is not None:
+                raise RuntimeError(f"MegaMoE buffer failed; restart the distributed job: {b._failure}")
             npu = npu_api()
             capture = npu.is_current_stream_capturing()
             caller = npu.current_stream(b._device)
             stream = caller if capture else b._runtime.stream
+            preflight = b._validate_inputs and not capture
             error = signature = None
             try:
+                if timer is not None and not b.timer_enabled:
+                    raise RuntimeError("W4A8 timer requires DEEPEP_MEGAMOE_TIMER=ON")
                 bs = check_int4_forward(b, data, scales, topk_idx, topk_weights, l1_weights,
-                                        l2_weights, out, cumulative_stats, timer, capture)
-                signature = (bs, scales is None, l1_weights.smooth_hash, l2_weights.smooth_hash, timer is not None)
-                variant = (bs, scales is None, id(l1_weights), id(l2_weights), timer is not None)
-                if capture and b._warmed != variant:
+                                        l2_weights, out, cumulative_stats, timer, preflight)
+                trace_stages = timer.size(0) if timer is not None else 0
+                signature = (bs, scales is None, l1_weights.smooth_hash, l2_weights.smooth_hash, trace_stages)
+                variant = (bs, scales is None, id(l1_weights), id(l2_weights), trace_stages)
+                if capture and variant not in b._warmed:
                     raise RuntimeError("Warm up this INT8xINT4 batch, input mode, weights and timer before capture")
-                # 固定的列比例由权重对象缓存。是否使用 Fixpipe 由原生 Plan 按本轮行数决定。
-                extra = tuple((w.params, w.smooth, w.fixpipe_scales if b.ep16_fixpipe != "0" else None)
+                # 仅融合分发使用提前加权，权重转换产生的列比例由权重对象缓存。
+                joint = scales is not None and bs * b.num_topk >= (b._world_size - 1) * 32 and (
+                    b.hidden == INT4_SHAPES["case3"][0]
+                )
+                extra = tuple((w.params, w.smooth, w.fixpipe_scales if joint else None)
                               for w in (l1_weights, l2_weights))
                 ids = topk_idx.int()
             except Exception as failure:
-                if capture:
+                if not preflight:
                     raise
                 error = str(failure)
-            if not capture:
+            if preflight:
                 collective_check(b.group, "integer forward", error, signature)
             if b._log_int4:
-                print(f"[MegaMoE rank={b.group.rank()}] BS={bs} G64 "
-                      f"FixpipeConfig={b.ep16_fixpipe} trace={timer is not None} capture={capture}", flush=True)
-            # 输入、路由、权重和输出复用原有参数位置，整数专用参数放在末尾。
-            with _forward_stream(caller, stream):
-                b._plan.forward(
-                    data, scales, ids, topk_weights, l1_weights.tiles, l2_weights.tiles,
-                    l1_weights.scales, l2_weights.scales, timer, None, None, None, None, out,
-                    cumulative=cumulative_stats, int4_weights=extra,
+                logging.getLogger(__name__).info(
+                    "MegaMoE rank=%s BS=%s G64 joint=%s trace_stages=%s capture=%s",
+                    b.group.rank(), bs, joint, trace_stages, capture,
                 )
+            # 记录转换产生的临时编号及跨流张量，防止专属流执行结束前存储被回收。
+            with _forward_stream(caller, stream):
+                try:
+                    if not capture and caller != stream:
+                        for tensor in (data, scales, ids, topk_weights, out, timer, cumulative_stats,
+                                       l1_weights.tiles, l2_weights.tiles, l1_weights.scales, l2_weights.scales,
+                                       *extra[0], *extra[1]):
+                            if tensor is not None:
+                                tensor.record_stream(stream)
+                    b._plan.forward(
+                        data, scales, ids, topk_weights, l1_weights.tiles, l2_weights.tiles,
+                        l1_weights.scales, l2_weights.scales, timer, None, None, None, None, out,
+                        cumulative=cumulative_stats, int4_weights=extra,
+                    )
+                except Exception as failure:
+                    b._failure = str(failure)
+                    raise
             if capture:
                 for value in (data, scales, ids, topk_idx, topk_weights, l1_weights, l2_weights,
                               out, cumulative_stats, timer):
                     if value is not None:
                         b._captured[id(value)] = value
             else:
-                b._warmed = variant
+                b._warmed.add(variant)
             return out, cumulative_stats
     from .weights import WeightHandle
 

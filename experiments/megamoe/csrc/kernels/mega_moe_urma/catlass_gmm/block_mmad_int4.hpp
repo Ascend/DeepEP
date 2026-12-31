@@ -2,7 +2,7 @@
 
 #include "kernels/mega_moe_urma/common/mega_moe_int4_compute_contract.hpp"
 
-namespace liquid256::gmm {
+namespace MegaMoeInt4::gmm {
 #ifdef __DAV_C310_CUBE__
 // 按行块和 K 分段将量化激活预取到 L1。
 __aicore__ inline void LoadActivation(__gm__ int8_t* x, uint32_t k, uint32_t m, uint32_t sequence)
@@ -74,4 +74,4 @@ __aicore__ inline void Consume(uint32_t k, uint32_t m, uint32_t sequence, uint32
     AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(activation);
 }
 #endif
-}  // namespace liquid256::gmm
+}  // namespace MegaMoeInt4::gmm

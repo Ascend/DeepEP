@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include "kernels/mega_moe_urma/mega_moe_urma_tiling.hpp"
 
 // 主机 Plan 和编译后的入口共用这份参数表。所有地址均由 Plan 或调用方持有。
 namespace MegaMoeUrma {
@@ -12,6 +13,27 @@ template <typename T> using Int4Ptr = T*;
 #endif
 
 constexpr int kInt4GroupSize = 64;
+constexpr int kInt4TopK = 8;
+constexpr int kInt4MaxTokens = 512;
+constexpr int kInt4TraceLanes = kAic + kLocalWorkers;
+
+// 主机校验、对称区容量、设备寻址共用这两种模型规格。
+struct Int4Shape {
+    int hidden;
+    int intermediate;
+    int local;
+    int standalone;
+};
+constexpr Int4Shape kInt4Case3{3840, 1280, 24, 16};
+constexpr Int4Shape kInt4Case4{4096, 1536, 40, 80};
+
+#ifdef __NPU_DEVICE__
+__aicore__
+#endif
+constexpr Int4Shape Int4Model(int local)
+{
+    return local == kInt4Case3.local ? kInt4Case3 : kInt4Case4;
+}
 
 // 分发侧和主机调度必须使用相同的短批量上限，否则会等待另一侧没有发送的数据。
 #ifdef __NPU_DEVICE__
@@ -19,7 +41,7 @@ __aicore__
 #endif
 constexpr int Int4StandaloneRows(int local)
 {
-    return local == 24 ? 16 : 80;
+    return local == kInt4Case3.local ? kInt4Case3.standalone : kInt4Case4.standalone;
 }
 
 struct Int4Workspace {

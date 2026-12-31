@@ -10,12 +10,21 @@
 // 矩阵乘的每个结果都是把两组数一一相乘再相加得到的，下文称为点积。
 // 这里负责压缩输入和两层计算的输出，矩阵核只需要处理整数。
 // 独立算子和融合算子共用这些步骤，保证两种执行方式在相同的位置舍入。
-namespace liquid256 {
+namespace MegaMoeInt4 {
 using namespace AscendC;
 
 constexpr int groupsPerTile = 256 / MegaMoeUrma::kInt4GroupSize;
 constexpr int threads = 256;
-constexpr int blocks = 56;
+constexpr int blocks = MegaMoeUrma::kLocalWorkers;
+constexpr int maxSlots = MegaMoeUrma::kInt4MaxTokens * MegaMoeUrma::kInt4TopK;
+// 归并区按 8 个路由比例和一组路由权重各留 32 字节。
+constexpr int metaBytes = 9 * 32;
+constexpr int case3Width = MegaMoeUrma::kInt4Case3.hidden;
+constexpr int case3Local = MegaMoeUrma::kInt4Case3.local;
+constexpr int case3Experts = case3Local * MegaMoeUrma::kWorld;
+// 短包到第 10 行切换为按专家分核，超过 10 行后压缩片上专家编号。
+constexpr int ownerBatch = 10;
+constexpr int wideMapLimit = 10;
 constexpr int firstReadExpert = 6;
 constexpr int firstRowsPerSource = 84;
 // 路由记录的低 16 位保存结果要回到哪张卡、哪一行。
@@ -28,14 +37,14 @@ constexpr int fieldsPerRow = jointMode ? 2 : 1;
 constexpr int maxRoutes = 1 << routeBits;
 
 enum Stage { Activation, Return };
-}  // namespace liquid256
+}  // namespace MegaMoeInt4
 
 // 第一层（FC1）算出两组数，用其中一组控制另一组保留多少，这一步叫 SwiGLU。第二层（FC2）把结果变回输入的宽度。
 // 一次只算矩阵中的一小块。向量核（AIV）在核内临时空间（UB）整理数据，再通过一级缓存（L1）把权重交给矩阵核（AIC）。
 // 每个计算小组有一个矩阵核和两个向量核。矩阵核负责算两层矩阵乘。
 // 第一个向量核把压缩的权重展开，第二个向量核取输入、算两层之间的中间结果，再把最终结果发回去。
 // 每块存储空间都有可写和可读的通知，谁要用这块空间谁再等，其他核可以继续工作。
-namespace liquid256::gmm {
+namespace MegaMoeInt4::gmm {
 constexpr uint32_t tile = 256;
 constexpr uint32_t tileBytes = tile * tile;
 constexpr uint32_t halfBytes = tileBytes / 2;
@@ -59,6 +68,11 @@ constexpr uint32_t actBanks = (useFixpipe ? 7 : 8) - stages;
 constexpr uint32_t emptyFlag = stages;
 // 按行分四批计算。某张卡首批行数过多时，优先只发第一个专家。
 constexpr int parts = 4;
+// case3 每卡累计的路由行数。满 12 个行块才尝试固定切分，满 8 块才对齐热点专家。
+constexpr int balancedWaveRows = 12 * tile;
+constexpr int hotWaveRows = 8 * tile;
+// 尾批至少留出 3 块，才值得增加一次回传通知。
+constexpr int minTailRows = 3 * tile;
 constexpr int headDivisor = 8;
 // 超过均分行数两倍时，缩小第一批，让最早几行尽快送到。
 constexpr int headLoadDivisor = 16 * headDivisor / 2;
@@ -74,6 +88,16 @@ __aicore__ inline int SecondExperts(int experts)
     return experts == 24 ? 14 : 21;
 }
 
+// 0 到 7 表示送给矩阵核的输入已经就绪，8 到 14 用于反向通知向量核读取结果。
+constexpr int headFlag = 0;
+constexpr int gatherFlag = headFlag + 1;
+constexpr int activationFlag = gatherFlag + 3;
+constexpr int sendFlag = activationFlag + parts;
+constexpr int upFlag = 8;
+constexpr int downFlag = upFlag + parts;
+constexpr int sharedWave = parts - 2;
+static_assert(activationFlag + parts <= upFlag && downFlag + parts <= 16);
+
 struct Boundary {
     int expert;
     int row;
@@ -87,7 +111,7 @@ __aicore__ inline Boundary WaveEnd(__gm__ int64_t* ends, int experts, int wave)
     if (wave == parts - 1) return {experts, rows};
     // 如果前八个专家占总行数的三分之一到八分之三，按 8、6、5、5 个专家分批。
     // 让第一批多算一会儿，给第二批输入的搬运留出时间。
-    if (experts == 24 && rows >= 3072 && ends[7] * 3 >= rows && ends[7] * 8 <= rows * 3) {
+    if (experts == 24 && rows >= balancedWaveRows && ends[7] * 3 >= rows && ends[7] * 8 <= rows * 3) {
         constexpr int boundaries[] = {8, 14, 19};
         const int count = boundaries[wave];
         return {count, static_cast<int>(ends[count - 1])};
@@ -98,7 +122,7 @@ __aicore__ inline Boundary WaveEnd(__gm__ int64_t* ends, int experts, int wave)
     const int begin = e ? ends[e - 1] : 0;
     // 第一个专家太忙时，把不足一整块的行放在最前面，后续各批就可以整块处理。
     int aligned = begin + (target - begin + tile - 1) / tile * tile;
-    if (experts == 24 && rows >= 2048 && e == 0 && ends[0] * 3 >= rows)
+    if (experts == 24 && rows >= hotWaveRows && e == 0 && ends[0] * 3 >= rows)
         aligned = ends[0] - (ends[0] - target) / tile * tile;
     if (aligned >= ends[e]) return {e + 1, static_cast<int>(ends[e])};
     return {e, aligned};
@@ -106,11 +130,30 @@ __aicore__ inline Boundary WaveEnd(__gm__ int64_t* ends, int experts, int wave)
 
 constexpr int singleExpertStreamDisabled = 1 << 30;
 
+// 根据本卡每个专家收到的行数，判断能否逐专家穿插执行两层计算。
+// 同一张卡上的矩阵核、向量核和回传任务都要得出相同结论，其他卡可以按自己的行数选择。
+__aicore__ inline bool ExpertStream(__gm__ int64_t* ends, int experts, int merged)
+{
+    if (!merged || experts != 24 || ends[24] != ends[2]) return false;
+    // 每个专家都要有输入，且它分给每个核的那部分都要能放进片上空间。
+    bool fits = true;
+    int previous = 0;
+#pragma unroll 4
+    for (int e = 0; e < 24; ++e) {
+        const int next = ends[e];
+        fits &= static_cast<uint32_t>(next - previous - 1) < streamMaxRows;
+        previous = next;
+    }
+    return fits;
+}
+
+constexpr int streamLead = 4;
+constexpr int streamExperts = case3Local;
 // 如果最后一批两侧都有足够多的行，就在已有块边界处分开，先发已经算好的那部分。
 __aicore__ inline int TailFrontier(__gm__ int64_t* ends, int experts, int begin, bool merged)
 {
     const int rows = ends[experts - 1];
-    if (!merged || experts != 24 || rows - begin < 3 * tile || begin >= ends[18] || ends[0] * 3 < rows) return 0;
+    if (!merged || experts != 24 || rows - begin < minTailRows || begin >= ends[18] || ends[0] * 3 < rows) return 0;
     const int target = begin + (rows - begin) * 43 / 100;
     int first = begin;
     for (int e = 0; e < experts; ++e) {
@@ -146,4 +189,4 @@ __aicore__ inline uint32_t PeerFlag(uint32_t producer, uint32_t id)
 {
     return (producer << 4) | id;
 }
-}  // namespace liquid256::gmm
+}  // namespace MegaMoeInt4::gmm

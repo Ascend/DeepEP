@@ -1,8 +1,8 @@
 #pragma once
 
-#include "kernels/mega_moe_urma/stage/mega_moe_int4_return.hpp"
+#include "kernels/mega_moe_urma/common/mega_moe_int4_transport.hpp"
 
-namespace liquid256::gmm {
+namespace MegaMoeInt4::gmm {
 #ifdef __DAV_C310_VEC__
 // 一行输入可能由多个向量核共同写出，等需要的行都写好后再通知矩阵核读取。
 __aicore__ inline void PublishInput(int flag)
@@ -204,7 +204,6 @@ __aicore__ inline void ReleaseReadGroup(int peer, int worker, int group, bool sp
     if (worker < 15) {
         // 确认本组在所选队列上的读取都已完成，矩阵计算核才可以使用这些行。
         aclshmemx_udma_qp_quiet(peer, ReadQp(group, split));
-        // 把刚才核对的进度交给负责发布消息的单元，确保它按顺序通知其他核。
         SetFlag<HardEvent::S_MTE3>(0);
         // 使后面的就绪通知排在远端读取确认之后。
         WaitFlag<HardEvent::S_MTE3>(0);
@@ -222,4 +221,4 @@ __aicore__ inline void ReleaseReadGroup(int peer, int worker, int group, bool sp
 #endif
 }
 #endif
-}  // namespace liquid256::gmm
+}  // namespace MegaMoeInt4::gmm

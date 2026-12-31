@@ -1,9 +1,9 @@
 #pragma once
 
 #include "kernels/mega_moe_urma/common/mega_moe_int4_transport.hpp"
-#include "kernels/mega_moe_urma/catlass_gmm/mega_moe_int4_grouped_matmul.hpp"
 
-namespace liquid256 {
+
+namespace MegaMoeInt4 {
 #ifdef __DAV_C310_VEC__
 // 专家行数一旦统计完就能先发给接收卡，此时其他核还可以继续打包实际输入。
 __aicore__ inline uint64_t PostPrefix(__gm__ uint8_t* base, __gm__ int32_t* ends, __gm__ uint8_t* scales, Wire w,
@@ -193,7 +193,6 @@ __aicore__ inline void LiquidSend(__gm__ uint8_t* base, __gm__ int32_t* ends, __
                                                  __gm__ uint8_t* scales, Wire w, int returning LIQUID_TRACE_PARAM)
 {
 #ifdef __DAV_C310_VEC__
-    // 初始化本核的搬运和向量指令状态，准备处理这一批数据。
     AscendC::InitSocState();
     // 从 16 张卡中跳过本卡，为负责通信的核分配一张远端卡。
     const int peer = MegaMoeUrma::PeerForOwner(w.rank, get_block_idx());
@@ -288,4 +287,4 @@ __aicore__ inline void LiquidSend(__gm__ uint8_t* base, __gm__ int32_t* ends, __
     PeerHandshake(base, w.rank, peer, signal);
 #endif
 }
-}  // namespace liquid256
+}  // namespace MegaMoeInt4

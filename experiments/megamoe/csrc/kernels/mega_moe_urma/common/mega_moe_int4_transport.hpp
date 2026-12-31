@@ -5,7 +5,7 @@
 #include "kernels/mega_moe_urma/common/mega_moe_int4_compute_contract.hpp"
 #include "kernels/mega_moe_urma/common/mega_moe_transport.hpp"
 
-namespace liquid256 {
+namespace MegaMoeInt4 {
 // 一行输入代表模型正在处理的一个词元。模型为每行选出几个负责计算的小网络，称为专家。
 // 每个专家在一张卡上。下文的本卡指运行这段代码的卡，来源卡指最初拿到这行输入的卡。
 // 分发时把输入送到专家所在的卡。回传时把算出的结果送回来源卡。
@@ -222,4 +222,4 @@ __aicore__ inline void DrainDispatch(Wire w, int owner LIQUID_TRACE_PARAM)
 #endif
 }
 #endif
-}  // namespace liquid256
+}  // namespace MegaMoeInt4

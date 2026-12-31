@@ -1,10 +1,11 @@
 #pragma once
 
 // 把每个核开始工作、等待和结束的时间记下来，用来绘制流水图。关闭打点时这些记录操作会在编译时移除。
-namespace liquid256 {
+namespace MegaMoeInt4 {
+constexpr int traceLanes = MegaMoeUrma::kInt4TraceLanes;
 // 12 个负责激活的核各能暂存 15 行。专家没有输入或超过 180 行时，改用分批计算。
 constexpr int streamMaxRows = 12 * 15;
-}  // namespace liquid256
+}  // namespace MegaMoeInt4
 
 // 细粒度打点才需要计算采样地址，普通调用使用函数的默认参数。
 #ifdef DEEPEP_LIQUID_TRACE_DETAIL
@@ -19,10 +20,10 @@ constexpr int streamMaxRows = 12 * 15;
 
 #define LIQUID_TRACE_PARAM , __gm__ int64_t* trace
 #define LIQUID_TRACE_ARG , trace
-#define LIQUID_TRACE_SCOPE(stage, lane) liquid256::TraceSpan timer(trace, stage, lane)
+#define LIQUID_TRACE_SCOPE(stage, lane) MegaMoeInt4::TraceSpan timer(trace, stage, lane)
 #define LIQUID_TRACE_MARK(index) timer.mark(index)
 
-namespace liquid256 {
+namespace MegaMoeInt4 {
 enum class TraceStage {
     Route,
     InputQuant,
@@ -53,7 +54,7 @@ constexpr int tailWords = 8;
 static_assert(400 + 390 / 10 < activationOffset);
 static_assert(activationWords >= 4 + streamMaxRows / 12 + 1 && returnWords >= 4 + streamMaxRows + 1 &&
               tailWords >= 4 + 3 + 1);
-static_assert(28 * detailStride <= 12 * 84 * 192);
+static_assert(MegaMoeUrma::kAic * detailStride <= 12 * traceLanes * 192);
 static_assert(activationOffset + 24 * activationWords <= returnOffset);
 static_assert(returnOffset + 24 * returnWords <= tailOffset);
 static_assert(tailOffset + 2 * tailWords <= detailStride);
@@ -61,7 +62,7 @@ static_assert(tailOffset + 2 * tailWords <= detailStride);
 // 在阶段时间表之后定位指定核的细粒度打点区。
 __aicore__ inline __gm__ int64_t* Detail(__gm__ int64_t* trace, int block)
 {
-    return trace + 12 * 84 * 192 + detailStride * block;
+    return trace + 12 * traceLanes * 192 + detailStride * block;
 }
 
 // 将当前设备时钟写入指定打点槽。
@@ -108,7 +109,7 @@ __aicore__ inline void SampleFix(__gm__ int64_t* sample)
 #endif
 
 struct TraceSpan {
-    static constexpr int lanes = 84;
+    static constexpr int lanes = traceLanes;
     static constexpr int words = 192;
     __gm__ int64_t* record;
     int64_t start;
@@ -139,7 +140,7 @@ struct TraceSpan {
     }
 };
 #endif
-}  // namespace liquid256
+}  // namespace MegaMoeInt4
 #else
 #define LIQUID_TRACE_PARAM
 #define LIQUID_TRACE_ARG

@@ -1,27 +1,10 @@
 #pragma once
 
 #include "kernels/mega_moe_urma/stage/mega_moe_int4_route_prepare.hpp"
-#include "kernels/mega_moe_urma/epilogue/block_epilogue_activation_int4.hpp"
+#include "kernels/mega_moe_urma/stage/mega_moe_int4_dispatch.hpp"
+#include "kernels/mega_moe_urma/epilogue/activation/swiglu_activation_int4.hpp"
 
-namespace liquid256 {
-// 把一行分给多个线程复制。最多分四段，输入宽度为 3840 时最后一段只复制有效列。
-__simt_callee__ inline void CopyToken(__gm__ const uint32_t* src, __gm__ uint32_t* dst, int words)
-{
-    // 用线程编号把一整行拆成多份，每个线程只搬自己的列。
-    const int lane = Simt::GetThreadIdx<0>();
-    uint32_t value[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int col = i * threads + lane;
-        if (col < words) value[i] = src[col];
-    }
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int col = i * threads + lane;
-        if (col < words) dst[col] = value[i];
-    }
-}
-
+namespace MegaMoeInt4 {
 namespace row_quant {
 #ifdef __DAV_C310_VEC__
 // 先按列调整一行浮点输入，再找出绝对值最大的数，用它确定这一行的压缩比例。
@@ -64,7 +47,6 @@ __aicore__ inline void LiquidRoutePack(__gm__ int32_t* ids, __gm__ int32_t* inve
                          int width, __gm__ uint8_t* base, int rank, __gm__ int32_t* weights LIQUID_TRACE_PARAM)
 {
 #ifdef __DAV_C310_VEC__
-    // 初始化本核的搬运和向量指令状态，准备处理这一批数据。
     InitSocState();
     // 确定本核负责的输入范围和发送目标。
     const int block = get_block_idx();
@@ -327,4 +309,4 @@ __aicore__ inline void LiquidRoutePack(__gm__ int32_t* ids, __gm__ int32_t* inve
 #endif
 }
 }  // namespace row_quant
-}  // namespace liquid256
+}  // namespace MegaMoeInt4

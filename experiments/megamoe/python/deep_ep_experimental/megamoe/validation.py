@@ -47,8 +47,12 @@ def collective_check(group, stage, error, signature=None):
 
 
 # 打点缓冲区按阶段、物理核、记录数排布。详细模式额外记录搬运和等待。
-INT4_TRACE_SHAPE = (24 if os.getenv("DEEPEP_LIQUID_TRACE_DETAIL") == "1" else 12, 84, 192)
 INT4_SHAPES = {"case3": (3840, 1280, 24), "case4": (4096, 1536, 40)}
+
+
+def int4_trace_shape():
+    """按创建打点张量时的选项决定记录数量，后续使用张量自身的形状。"""
+    return (24 if os.getenv("DEEPEP_LIQUID_TRACE_DETAIL") == "1" else 12, 84, 192)
 
 
 # 检查请求的 token 数是否符合缓冲区容量和设备支持的范围。
@@ -79,7 +83,7 @@ def _tensor(value, name, device, dtype, shape):
         raise ValueError(f"{name} expected {dtype} {shape}, got {value.dtype} {tuple(value.shape)}")
 
 
-def check_int4_forward(buf, data, scales, ids, probs, w1, w2, out, stats, timer, capturing):
+def check_int4_forward(buf, data, scales, ids, probs, w1, w2, out, stats, timer, preflight):
     """校验当前输入行数和张量布局。捕获时只读主机元数据，避免设备同步。"""
     import torch
     from .weights import Int4Projection
@@ -95,7 +99,7 @@ def check_int4_forward(buf, data, scales, ids, probs, w1, w2, out, stats, timer,
     if scales is not None:
         _tensor(scales, "x_sf", device, (torch.float32,), (bs,))
         inputs.append(scales)
-    if not capturing:
+    if preflight:
         if scales is None:
             if not torch.isfinite(data).all().item():
                 raise ValueError("x must be finite")
@@ -124,7 +128,11 @@ def check_int4_forward(buf, data, scales, ids, probs, w1, w2, out, stats, timer,
     if stats is not None:
         _tensor(stats, "stats", buf._device, (torch.int32,), (local,))
     if timer is not None:
-        _tensor(timer, "timer", buf._device, (torch.int64,), INT4_TRACE_SHAPE)
+        if timer.ndim != 3 or timer.size(0) not in (12, 24):
+            raise ValueError("Expected 12 or 24 timer stages")
+        _tensor(timer, "timer", buf._device, (torch.int64,), (timer.size(0), 84, 192))
+    if any(t.requires_grad for t in (*inputs, out)):
+        raise ValueError("INT8xINT4 is inference-only")
     storage = {t.untyped_storage().data_ptr() for t in inputs}
     for dest in (out, stats, timer):
         if dest is not None:

@@ -1,7 +1,6 @@
 # Copyright (c) 2026, Lu Lu
 # Modified by SimpleBright_Man 2026
 
-from dataclasses import replace
 import pickle
 import sys
 from types import SimpleNamespace
@@ -24,6 +23,7 @@ from deep_ep_experimental.megamoe.reference import (
     fp8_decode,
     fp8_encode,
     local_reference,
+    quantize,
     quantize_input,
     unpack_weight,
 )
@@ -228,9 +228,8 @@ def test_fixpipe_scales_rebuilt_after_loading(monkeypatch):
 
 
 def _quantize_rows(values):
-    """用 CPU 独立计算每行的整数编码和比例。"""
-    scales = values.float().abs().amax(dim=-1).clamp_min(1e-12) / 127
-    return torch.round(values.float() / scales[:, None]).clamp(-127, 127).to(torch.int8), scales
+    codes, scales = quantize(values.float())
+    return codes.to(torch.int8), scales.squeeze(-1)
 
 
 def _decode_groups(weight, expert):
@@ -301,9 +300,7 @@ def test_liquid64_paired_planes_and_saved_projection():
     _, second = transform_weights_for_mega_moe(raw, down)
     assert second.tiles.shape == (1, 1, 1, 4, 256, 32)
     assert second.tiles[0, 0, 0, 0, 17].tolist() == [0x31, 0x42] * 16
-    legacy = down[0].view(1, 1, 16, 16, 1, 8, 16).permute(0, 1, 4, 5, 2, 3, 6).contiguous()
-    saved = pickle.dumps(replace(second, tiles=legacy))
-    restored = pickle.loads(saved)
+    restored = pickle.loads(pickle.dumps(second))
     assert torch.equal(restored.tiles, second.tiles)
     assert torch.equal(restored.unpack()[0], down[0])
 
@@ -388,3 +385,31 @@ def test_g64_rejects_other_groups_and_mixed_formats():
         )
     with pytest.raises(ValueError, match="G64"):
         transform_weights_for_mega_moe(raw, down[:2])
+
+
+@requires_torch
+def test_int4_metadata_and_eager_preflight():
+    from deep_ep_experimental.megamoe.validation import check_int4_forward
+
+    buf = SimpleNamespace(_device=torch.device("cpu"), num_max_tokens_per_rank=1, num_experts=16,
+                          hidden=256, intermediate_hidden=256)
+    w1, w2 = transform_weights_for_mega_moe(
+        liquid_quantize(torch.zeros(1, 512, 256)), liquid_quantize(torch.zeros(1, 256, 256))
+    )
+    x = torch.zeros((1, 256), dtype=torch.int8)
+    probs = torch.ones((1, 8))
+    ids = torch.arange(8).reshape(1, 8)
+    out = torch.empty_like(x, dtype=torch.bfloat16)
+    args = (buf, x, torch.ones(1), ids, probs, w1, w2, out, None, None)
+    assert check_int4_forward(*args, preflight=True) == 1
+    x[0, 0] = -128
+    with pytest.raises(ValueError, match="INT8"):
+        check_int4_forward(*args, preflight=True)
+    x.zero_()
+    ids[0, 0] = -1
+    with pytest.raises(ValueError, match="zero weight"):
+        check_int4_forward(*args, preflight=True)
+    probs[0, 0] = 0
+    probs.requires_grad_()
+    with pytest.raises(ValueError, match="inference-only"):
+        check_int4_forward(*args, preflight=False)

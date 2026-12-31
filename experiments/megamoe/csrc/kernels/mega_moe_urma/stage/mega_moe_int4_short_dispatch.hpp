@@ -2,16 +2,16 @@
 
 #include <type_traits>
 #include "kernels/mega_moe_urma/common/mega_moe_int4_transport.hpp"
-#include "kernels/mega_moe_urma/stage/mega_moe_int4_reorder.hpp"
+#include "kernels/mega_moe_urma/catlass_gmm/block_prologue_int4.hpp"
 
-namespace liquid256 {
+namespace MegaMoeInt4 {
 // 输入很少时，将输入行、专家编号和路由权重合在一起发给各张卡。
 // 每张卡挑出自己负责的行，算完两层后先把同一条输入的本卡结果加起来，只发回一份。
 // 原卡按卡号顺序合并各份结果。这样可以减少短批量时的建表和传输开销。
 #ifdef __DAV_C310_VEC__
 // 专家编号只有 0 到 383，另用 -1 表示忽略。改用 16 位存放，编号和计数表就能一起放进前 8 KiB。
 template <int bs>
-using MapId = std::conditional_t<(bs > 10), int16_t, int32_t>;
+using MapId = std::conditional_t<(bs > wideMapLimit), int16_t, int32_t>;
 
 // 每个专家编号只占两个字节，省下的位置用来记录每个专家收到了多少行。
 __simd_vf__ inline void PackMapIds(__ubuf__ int32_t* src, __ubuf__ int16_t* dst, uint16_t vectors)
@@ -34,14 +34,14 @@ __simt_callee__ inline void SlotMap(__ubuf__ MapId<bs>* ids, __gm__ uint8_t* inb
                                     __gm__ int32_t* map, __gm__ int32_t* experts, __gm__ int32_t* stats,
                                     __gm__ int8_t* q, __gm__ float* scales, int rank, int physical)
 {
-    constexpr int w = 3840, slots = bs * 8, total = 16 * slots, stride = bs * w + slots * 8 + ((bs + 7) / 8) * 32;
+    constexpr int w = case3Width, slots = bs * 8, total = 16 * slots, stride = bs * w + slots * 8 + ((bs + 7) / 8) * 32;
     // 按线程编号分摊专家编号的检查，避免每个线程都读一遍完整路由。
     const int tid = Simt::GetThreadIdx<0>(), lane = tid % 32, block = physical;
-    const int e0 = rank * 24;
-    for (int item = block * 8 + tid / 32; item < total + 24; item += blocks * 8) {
+    const int e0 = rank * case3Local;
+    for (int item = block * 8 + tid / 32; item < total + case3Local; item += blocks * 8) {
         const bool slot = item < total;
         const int key = slot ? ids[item] : e0 + item - total;
-        if (key < e0 || key >= e0 + 24) continue;
+        if (key < e0 || key >= e0 + case3Local) continue;
         int n = 0, same = 0;
         for (int j = lane; j < total; j += 32) {
             const int id = ids[j];
@@ -66,7 +66,7 @@ __simt_callee__ inline void SlotMap(__ubuf__ MapId<bs>* ids, __gm__ uint8_t* inb
         if constexpr (bs > 1) {
             const int id = ids[(item & ~7) + (lane & 7)];
             // 把同一条输入落在本卡的专家位置记成八个标记，回传时据此判断要合并几项。
-            peers = Simt::WarpBallotSync(lane < 8 && id >= e0 && id < e0 + 24);
+            peers = Simt::WarpBallotSync(lane < 8 && id >= e0 && id < e0 + case3Local);
         }
         if (!lane) {
             map[row] = item | (peers << 12) | ((key - e0) << 20);
@@ -88,11 +88,11 @@ __simt_callee__ inline void ExpertMap(__ubuf__ MapId<bs>* ids, __gm__ uint8_t* i
                                       __gm__ int32_t* map, __gm__ int32_t* experts, __gm__ int32_t* stats,
                                       __gm__ int8_t* q, __gm__ float* scales, int rank, int physical)
 {
-    constexpr int w = 3840, slots = bs * 8, total = 16 * slots, stride = bs * w + slots * 8 + ((bs + 7) / 8) * 32;
+    constexpr int w = case3Width, slots = bs * 8, total = 16 * slots, stride = bs * w + slots * 8 + ((bs + 7) / 8) * 32;
     constexpr int chunks = (total + 255) / 256;
     // 按线程编号分摊专家编号的检查，避免每个线程都读一遍完整路由。
     const int tid = Simt::GetThreadIdx<0>(), lane = tid % 32, warp = tid / 32, block = physical;
-    const int e = block % 24, key = rank * 24 + e;
+    const int e = block % case3Local, key = rank * case3Local + e;
     auto* partial = reinterpret_cast<__ubuf__ int32_t*>(ids + total);
     auto* hits = reinterpret_cast<__ubuf__ uint16_t*>(partial + 16);
     // 本卡实际命中数不超过本批路由位置数的 1.25 倍时，才按专家分配建表工作。
@@ -102,7 +102,7 @@ __simt_callee__ inline void ExpertMap(__ubuf__ MapId<bs>* ids, __gm__ uint8_t* i
 #pragma unroll
     for (int j = 0; j < chunks; ++j) {
         const int i = (warp * chunks + j) * 32 + lane, id = i < total ? ids[i] : -1;
-        lower += id >= rank * 24 && id < key;
+        lower += id >= rank * case3Local && id < key;
         // 让每组线程一起标出命中当前专家的位置。
         masks[j] = Simt::WarpBallotSync(id == key);
         // 数出标记中的有效位置，得到命中总数或当前输入在这一组的次序。
@@ -122,7 +122,7 @@ __simt_callee__ inline void ExpertMap(__ubuf__ MapId<bs>* ids, __gm__ uint8_t* i
     const int sum = Simt::WarpReduceAddSync(lane < 8 ? partial[8 + lane] : 0);
     // 统计前面几组已经占用的行数，给本组留出独立的写入范围。
     int before = Simt::WarpReduceAddSync(lane < warp ? partial[8 + lane] : 0);
-    if (!tid && block < 24) {
+    if (!tid && block < case3Local) {
         ends[e] = base + sum;
 
         if (stats) stats[e] = static_cast<uint32_t>(stats[e]) + sum;
@@ -137,7 +137,7 @@ __simt_callee__ inline void ExpertMap(__ubuf__ MapId<bs>* ids, __gm__ uint8_t* i
     }
     // 等所有线程看到相同的统计结果，再按统一的行号安排输入。
     Simt::ThreadBarrier();
-    for (int h = warp + 8 * (block / 24); h < sum; h += 16) {
+    for (int h = warp + 8 * (block / case3Local); h < sum; h += 16) {
         const int item = hits[h], token = (item % slots) / 8;
         auto* packet = inbox + (item / slots) * stride;
         // 用八个标记记下同一条输入有哪些路由落在本卡，回传时可一次合并。
@@ -145,7 +145,7 @@ __simt_callee__ inline void ExpertMap(__ubuf__ MapId<bs>* ids, __gm__ uint8_t* i
         if constexpr (bs > 1) {
             const int id = ids[(item & ~7) + (lane & 7)];
             // 把同一条输入落在本卡的专家位置记成八个标记，回传时据此判断要合并几项。
-            peers = Simt::WarpBallotSync(lane < 8 && id >= rank * 24 && id < (rank + 1) * 24);
+            peers = Simt::WarpBallotSync(lane < 8 && id >= rank * case3Local && id < (rank + 1) * case3Local);
         }
         if (!lane) {
             map[base + h] = item | (peers << 12) | (e << 20);
@@ -177,7 +177,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void TokenMap(__ubuf__ MapId
     if constexpr (bs > 1) {
         int local = 0;
 #pragma unroll
-        for (int i = tid; i < 16 * bs * 8; i += threads) local += (ids[i] >= rank * 24 && ids[i] < (rank + 1) * 24);
+        for (int i = tid; i < 16 * bs * 8; i += threads) local += (ids[i] >= rank * case3Local && ids[i] < (rank + 1) * case3Local);
         // 先在每组线程内统计有多少次路由落到本卡。
         int partial = Simt::WarpReduceAddSync(local);
         auto* count = reinterpret_cast<__ubuf__ int32_t*>(ids + 16 * bs * 8);
@@ -228,7 +228,7 @@ __aicore__ inline void StageToken(__gm__ uint8_t* base, __gm__ int32_t* route, _
 #ifdef __DAV_C310_VEC__
     // 先初始化本核的搬运状态，再开始装包和发送。
     InitSocState();
-    constexpr int width = 3840, slots = bs * 8, dataSize = bs * width, idSize = 4 * slots,
+    constexpr int width = case3Width, slots = bs * 8, dataSize = bs * width, idSize = 4 * slots,
                   stride = dataSize + 2 * idSize + ((bs + 7) / 8) * 32;
     {
         // 记录向其他卡送出输入和专家编号的时间。
@@ -335,7 +335,7 @@ __aicore__ inline void StageToken(__gm__ uint8_t* base, __gm__ int32_t* route, _
     if (bs > 1 || block < 19) {
         constexpr int total = 16 * slots;
         // 为所有来源卡的编号预留临时位置，批量较大时给压缩后的表留出空间。
-        LocalTensor<int32_t> table(TPosition::VECCALC, bs > 10 ? 8192 : 0, total);
+        LocalTensor<int32_t> table(TPosition::VECCALC, bs > wideMapLimit ? 8192 : 0, total);
         GlobalTensor<int32_t> ids;
         // 跳过整数激活，直接定位第一张卡报文中的编号段。
         ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(base + w.Inbox() + dataSize));
@@ -347,7 +347,7 @@ __aicore__ inline void StageToken(__gm__ uint8_t* base, __gm__ int32_t* route, _
         WaitFlag<HardEvent::MTE2_V>(0);
 
         auto* compact = reinterpret_cast<__ubuf__ MapId<bs>*>(0);
-        if constexpr (bs > 10) {
+        if constexpr (bs > wideMapLimit) {
             // 短包行数较多时用 16 位保存编号，把行号表放进核内有限的空间。
             PackMapIds(reinterpret_cast<__ubuf__ int32_t*>(table.GetPhyAddr()), compact, total / 64);
             // 确保较短的编号已经全部写好，再让建表线程读取。
@@ -359,4 +359,4 @@ __aicore__ inline void StageToken(__gm__ uint8_t* base, __gm__ int32_t* route, _
     }
 #endif
 }
-}  // namespace liquid256
+}  // namespace MegaMoeInt4

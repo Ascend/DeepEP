@@ -1,8 +1,9 @@
 #pragma once
 
-#include "kernels/mega_moe_urma/stage/mega_moe_int4_reorder.hpp"
+#include "kernels/mega_moe_urma/common/mega_moe_int4_transport.hpp"
+#include "kernels/mega_moe_urma/epilogue/block_epilogue_activation_int4.hpp"
 
-namespace liquid256 {
+namespace MegaMoeInt4 {
 #ifdef __DAV_C310_VEC__
 // 已完成的结果按专家、来源卡和原输入顺序排列。根据最后完成的那行，算出当前可以连续回给每张卡多少行。
 __aicore__ inline int ReturnPrefix(__gm__ int32_t* prefix, __gm__ int32_t* expertIds, __gm__ int32_t* destinations,
@@ -15,7 +16,7 @@ __aicore__ inline int ReturnPrefix(__gm__ int32_t* prefix, __gm__ int32_t* exper
     if (peer == source) return last % slots + 1;
     const int expert = expertIds[end - 1];
     // 如果这一批只算到本地行，远端还没有这个专家的新结果可以收。
-    const bool localFirst = merged && (expert < launchExperts || expert == extraExpert) && source == begin / 24;
+    const bool localFirst = merged && (expert < launchExperts || expert == extraExpert) && source == begin / case3Local;
     const bool afterPeer = !localFirst && peer < source;
     if (expert == 0) {
         // 先算出对方交给专家 0 的总行数，再判断它有多少结果可以先发。
@@ -133,7 +134,6 @@ __aicore__ inline int PrepareLastReturn(ReturnPeer& sender, Wire w, int owner, _
                                        groups[w.local - 1], w.width, GetBlockIdx(), GetBlockNum(), -1);
         // 标出本核完成尾部量化的时刻，之后的时间用于等待其他核。
         LIQUID_TRACE_MARK(2);
-        // 把刚才核对的进度交给负责发布消息的单元，确保它按顺序通知其他核。
         SetFlag<HardEvent::S_MTE3>(6);
         // 先让发送单元看到已算好的行范围，再汇报本核写入进度。
         WaitFlag<HardEvent::S_MTE3>(6);
@@ -152,7 +152,6 @@ __aicore__ inline void LiquidReturn(__gm__ uint8_t* base, __gm__ int32_t* dot, _
                       __gm__ int8_t* codes, __gm__ float* scales, Wire w LIQUID_TRACE_PARAM)
 {
 #ifdef __DAV_C310_VEC__
-    // 初始化本核的搬运和向量指令状态，准备处理这一批数据。
     InitSocState();
     // 识别本核负责哪张卡，只有负责远端的核需要发回结果。
     const int owner = GetBlockIdx();
@@ -181,4 +180,4 @@ __aicore__ inline void LiquidReturn(__gm__ uint8_t* base, __gm__ int32_t* dot, _
     }
 #endif
 }
-}  // namespace liquid256
+}  // namespace MegaMoeInt4

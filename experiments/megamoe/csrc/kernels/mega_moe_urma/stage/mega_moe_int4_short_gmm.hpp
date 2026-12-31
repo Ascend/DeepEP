@@ -1,16 +1,119 @@
 #pragma once
 
 #include "kernels/mega_moe_urma/stage/mega_moe_int4_short_combine.hpp"
-#include "kernels/mega_moe_urma/stage/mega_moe_int4_gmm.hpp"
+#include "kernels/mega_moe_urma/catlass_gmm/mega_moe_int4_grouped_matmul.hpp"
+#include "kernels/mega_moe_urma/epilogue/block_epilogue_activation_int4.hpp"
 
-namespace liquid256::gmm {
+namespace MegaMoeInt4::gmm {
+// 小批量的输入已经按专家排好。两个向量核分摊权重展开，其中一个算中间激活时，另一个可以先读第二层权重。
+template <uint32_t width, uint32_t hidden, uint32_t banks, bool packets = false>
+__aicore__ inline void ShortBody(__gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int64_t* ends,
+                                 __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales,
+                                 __gm__ int32_t* expertIds, __gm__ float* smooth, __gm__ int8_t* codes,
+                                 __gm__ float* scales, __gm__ int32_t* completion, __gm__ uint8_t* down,
+                                 __gm__ uint8_t* downParams, __gm__ float* downChannels, __gm__ int8_t* txQ,
+                                 __gm__ float* txS, __gm__ int32_t* index, int experts LIQUID_TRACE_PARAM)
+{
+#if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
+    // 初始化本核的计算和搬运状态，准备在同一任务里配合执行两层计算。
+    asc_init();
+    const uint32_t worker = get_block_idx();
+    const int rows = ends[experts - 1];
+    const Boundary last{experts, rows};
+    Projection up{x, packed, params, 2 * hidden, width, width, worker};
+    Projection reduce{codes, down, downParams, width, hidden, width, worker};
+    up.shortPrime = packets;
+    up.smallRank = reduce.smallRank = packets && banks == 5;
+    uint32_t sequence = 0;
+#ifdef __DAV_C310_VEC__
+    // 只让一个核清零计数器，随后用它统计有多少核已经写好中间结果。
+    if (worker == 0 && get_subblockid() == 1) AscendC::WriteGmBypassDCache(completion, 0);
+#endif
+    // 给第一层的输入和权重预留可轮流使用的片上空间，第一批可以直接写入。
+    OpenRing<banks, false>();
+    // 按每个专家实际收到的行数计算第一层，得到门控和待筛选的两组数。
+    RunGmm<banks, Pass::Standalone>(up, ends, dot, experts, {0, 0}, last, 0, sequence LIQUID_TRACE_ARG, expertIds);
+    // 等第一层读完最后几块权重，再把暂存空间让给激活计算。
+    CloseRing<banks, false>();
+    // 等各核写完同一行的不同列，随后才能用完整的一行做量化。
+    AscendC::SyncAll<false>();
+#ifdef __DAV_C310_VEC__
+    // 把第一层结果交给第二个向量核做门控，另一个核可以先准备下一层权重。
+    if (get_subblockid() == 1) {
+        // 记录第一层结果经过门控并压成第二层输入所花的时间。
+        LIQUID_TRACE_SCOPE(TraceStage::ActivationQuant, worker);
+#ifdef DEEPEP_LIQUID_TRACE
+        // 记下小批量路径只处理一个整体，便于和分批计算对照。
+        asc_store_dev(timer.record + 2, static_cast<int64_t>(1));
+#endif
+        // 用门控值筛选第一层输出，再逐行压成第二层要用的整数输入。
+        row_quant::ProjectRows<Activation, false, packets>(dot, channels, rowScales, expertIds, smooth, codes, scales,
+                                                           nullptr, 0, rows, hidden, worker, get_block_num(), width);
+        // 将完成标记放在最后一次写入之后，方便发送前核对数据是否齐全。
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
+        // 确认中间结果已经写完，第二层才能从这些位置读取。
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+        // 每个核写完自己的激活后把完成数加一，供第二层检查是否已经收齐。
+        AscendC::AtomicAdd(completion, 1);
+    }
+#endif
+    sequence = 0;
+    // 为第二层权重准备可交替读写的空间，可以先读权重再等激活。
+    OpenRing<banks, false>();
+#ifdef __DAV_C310_CUBE__
+#ifdef DEEPEP_LIQUID_TRACE
+    auto* wait = trace + (static_cast<int>(TraceStage::Gmm2) * TraceSpan::lanes + worker) * TraceSpan::words;
+    // 标记开始等各核交付中间结果的时刻。
+    asc_store_dev(wait + 189, asc_get_system_cycle());
+#endif
+    // 等全部参与核写好中间激活，第二层要用到它们合起来的一整行。
+    while (AscendC::ReadGmBypassDCache(completion) < get_block_num()) {
+    }
+    // 所有中间行就绪后，通知第二层可以开始搬入。
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
+    // 收到激活已经算好的信号后，才开始读取第二层输入。
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
+#endif
+    // 用刚生成的中间激活和第二层权重计算每个专家的输出。
+    RunGmm<banks, Pass::Standalone>(reduce, ends, dot, experts, {0, 0}, last, 0, sequence LIQUID_TRACE_ARG, expertIds);
+    // 等第二层的最后一次写回结束，才能复用权重暂存区。
+    CloseRing<banks, false>();
+    // 等各核补齐第二层的所有列，随后按整行计算量化比例。
+    AscendC::SyncAll<false>();
+#ifdef __DAV_C310_VEC__
+    // 确定当前向量核负责哪几行，两核分担回传时的量化工作。
+    const int lane = 2 * worker + get_subblockid();
+    // 记录第二层结果从点积转换为回传整数行的时间。
+    LIQUID_TRACE_SCOPE(TraceStage::ReturnQuant, lane);
+    if constexpr (!packets) {
+        // 把每行专家结果压成整数，并按来源卡放好，方便发回原卡。
+        row_quant::ProjectRows<Return>(dot, downChannels, scales, expertIds, nullptr, txQ, txS, index, 0, rows, width,
+                                       lane, 2 * get_block_num());
+    }
+#endif
+#endif
+}
+// 按短批次的形状启动混合核，让矩阵计算与向量后处理共用一条流水。
+template <uint32_t width, uint32_t hidden, uint32_t banks>
+__aicore__ inline void LiquidShortMix(__gm__ int8_t* x, __gm__ uint8_t* packed, __gm__ uint8_t* params, __gm__ int64_t* ends,
+                        __gm__ int32_t* dot, __gm__ float* channels, __gm__ float* rowScales, __gm__ int32_t* expertIds,
+                        __gm__ float* smooth, __gm__ int8_t* codes, __gm__ float* scales, __gm__ int32_t* completion,
+                        __gm__ uint8_t* down, __gm__ uint8_t* downParams, __gm__ float* downChannels,
+                        __gm__ int8_t* txQ, __gm__ float* txS, __gm__ int32_t* index, int experts LIQUID_TRACE_PARAM)
+{
+    // 在一个任务中串起小批量的两次矩阵乘和中间激活，减少分开启动的开销。
+    ShortBody<width, hidden, banks>(x, packed, params, ends, dot, channels, rowScales, expertIds, smooth, codes, scales,
+                                    completion, down, downParams, downChannels, txQ, txS, index,
+                                    experts LIQUID_TRACE_ARG);
+}
+
 #ifdef __DAV_C310_VEC__
 // 先用第一层的一半结果决定另一半保留多少，再压成第二层能直接用的整数。
 __aicore__ inline void OwnerActivation(__gm__ int32_t* dot, __gm__ float* channels, __gm__ float* sx,
                                        __gm__ float* smooth, __gm__ int8_t* q, __gm__ float* sf, int e, int begin,
                                        int end)
 {
-    constexpr int I = 1280, H = 3840, chunk = 6;
+    constexpr int I = MegaMoeUrma::kInt4Case3.intermediate, H = case3Width, chunk = 6;
     // 临时保存第一层的两组输出，后面按行配对做门控计算。
     LocalTensor<int32_t> dx(TPosition::VECCALC, 0, chunk * 2 * I);
     // 把门控和候选值对应的比例放在一起。
@@ -84,10 +187,10 @@ __aicore__ inline void OwnerBody(__gm__ int8_t* x, __gm__ uint8_t* w1, __gm__ ui
 #if defined(__DAV_C310_VEC__) || defined(__DAV_C310_CUBE__)
     // 用矩阵核编号分配专家，确定本核需要执行哪两层计算。
     const int e = get_block_idx();
-    if (e >= 24) return;
+    if (e >= case3Local) return;
     const int begin = e ? ends[e - 1] : 0, end = ends[e];
     if (end == begin) return;
-    Projection up{x, w1, p1, 2560, 3840, 3840, 0}, dn{qa, w2, p2, 3840, 1280, 3840, 0};
+    Projection up{x, w1, p1, 2 * MegaMoeUrma::kInt4Case3.intermediate, case3Width, case3Width, 0}, dn{qa, w2, p2, case3Width, MegaMoeUrma::kInt4Case3.intermediate, case3Width, 0};
     uint32_t seq = 0;
     // 允许两组核轮流填充空闲的片上位置，让读取和矩阵乘同时进行。
     OpenRing<banks, false>();
@@ -218,10 +321,10 @@ __aicore__ inline void LiquidRouteShortPeerFold(__gm__ int8_t* rx, __gm__ uint8_
     AscendC::SyncAll<false>();
     // 每张卡按自己本轮的命中情况选择分工，卡内所有核都要采用同一种方式。
     bool owned = false;
-    if constexpr (bs >= 10) {
+    if constexpr (bs >= ownerBatch) {
         int begin = 0, active = 0, peak = 0;
 #pragma unroll 4
-        for (int e = 0; e < 24; ++e) {
+        for (int e = 0; e < case3Local; ++e) {
             int end = static_cast<int>(ends[e]), n = end - begin;
             active += (n != 0);
             peak = n > peak ? n : peak;
@@ -229,7 +332,7 @@ __aicore__ inline void LiquidRouteShortPeerFold(__gm__ int8_t* rx, __gm__ uint8_
         }
         // 每个专家的两个向量核各处理最多四行。只有少数专家有输入，或某个专家行数超过满载均值两倍时，
         // 改用全部 28 个矩阵核和 56 个向量核分摊工作。
-        owned = active >= 22 && peak <= 8 && peak * 24 <= 2 * begin;
+        owned = active >= 22 && peak <= 8 && peak * case3Local <= 2 * begin;
     }
     if (owned) {
         // 专家负载合适时，给各专家分配固定的核，连续做完两层和可提前发送的行。
@@ -239,8 +342,8 @@ __aicore__ inline void LiquidRouteShortPeerFold(__gm__ int8_t* rx, __gm__ uint8_
         AscendC::SyncAll<false>();
     } else {
         // 如果输入集中在少数专家，就把两层矩阵乘分给全部计算核，让空闲核也能帮忙。
-        ShortBody<3840, 1280, (bs > 1 ? 5 : 3), true>(rx, w1, p1, ends, dot, c1, sx, experts, smooth, qa, sa,
-                                                      completion, w2, p2, c2, rx, sx, map, 24 LIQUID_TRACE_ARG);
+        ShortBody<case3Width, MegaMoeUrma::kInt4Case3.intermediate, (bs > 1 ? 5 : 3), true>(rx, w1, p1, ends, dot, c1, sx, experts, smooth, qa, sa,
+                                                      completion, w2, p2, c2, rx, sx, map, case3Local LIQUID_TRACE_ARG);
     }
 #ifdef __DAV_C310_VEC__
     // 把矩阵核编号和配对的向量核编号合成唯一编号，均分回传工作。
@@ -263,4 +366,4 @@ __aicore__ inline void LiquidRouteShortPeerFold(__gm__ int8_t* rx, __gm__ uint8_
 #endif
 #endif
 }
-}  // namespace liquid256::gmm
+}  // namespace MegaMoeInt4::gmm

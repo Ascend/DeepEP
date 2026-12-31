@@ -2,7 +2,7 @@
 
 #include "kernels/mega_moe_urma/epilogue/activation/swiglu_activation_int4.hpp"
 
-namespace liquid256::row_quant {
+namespace MegaMoeInt4::row_quant {
 // 把矩阵乘算出的一行整数读进核内临时空间，接下来要把它们还原成浮点数。
 __aicore__ inline void LoadDots(TQue<QuePosition::VECIN, 4>& inputs, const GlobalTensor<int32_t>& gDot, int row,
                                 int inputWidth, int rowStride)
@@ -453,4 +453,4 @@ __aicore__ inline void LiquidProjection(__gm__ int32_t* dot, __gm__ float* chann
                        width);
 #endif
 }
-}  // namespace liquid256::row_quant
+}  // namespace MegaMoeInt4::row_quant

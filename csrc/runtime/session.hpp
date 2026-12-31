@@ -61,10 +61,8 @@ public:
         return use_1g_huge_pages_ ? huge_page_bytes_ : allocation_bytes_;
     }
     uint32_t pin_low_latency_cores(uint32_t cores) {
-        // 先确认当前设备和创建会话时一致，避免在另一张卡上修改用核数量。
         check_context();
         if (low_latency_cores_ && low_latency_cores_ != cores)
-            // 同一会话里的任务需要相同的核数，配置不一致时提示调用方重新创建会话。
             throw std::runtime_error("LL core count changed within a Session; recreate it");
         low_latency_cores_ = cores;
         return cores;
@@ -82,7 +80,6 @@ public:
 
     void* workspace() const
     {
-        // 返回显存地址前核对当前设备，避免把其他卡的地址交给调用者。
         check_context();
         return workspace_;
     }
@@ -108,9 +105,7 @@ public:
     }
     uint64_t next_generation()
     {
-        // 轮次用尽时停止递增，防止旧消息再次被当成本轮的完成信号。
         if (generation_ == std::numeric_limits<uint64_t>::max())
-            // 明确提示需要重建会话，才能重新从第一轮开始计数。
             throw std::overflow_error("Dispatch generation exhausted; recreate Session");
         return ++generation_;
     }
@@ -134,7 +129,6 @@ public:
     }
     bool ll_rdma() const { return ll_rdma_; }
     uint32_t ll_rdma_qps() const { return ll_rdma_qps_; }
-    // 先核对设备，再返回这张卡用于中转通信数据的地址。
     void* ll_rdma_stage() const { check_context(); return ll_rdma_stage_; }
     const std::string& peer_access_error() const { return peer_access_error_; }
 

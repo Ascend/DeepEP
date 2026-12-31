@@ -21,7 +21,6 @@ struct Int4Plan;
 // 两层各自的分组参数、平滑系数，以及可选的 Fixpipe 通道比例。
 using Int4Projection = std::tuple<torch::Tensor, torch::Tensor, c10::optional<torch::Tensor>>;
 using Int4Weights = std::tuple<Int4Projection, Int4Projection>;
-using Int4Config = std::tuple<bool, int>;  // 允许分组读取、Fixpipe 模式
 
 // One Host plan; backend selects private resource layout and the device entry.
 class Plan {
@@ -29,8 +28,7 @@ public:
     Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world, int64_t max_tokens,
          bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts, uint64_t symmetric_address,
          int64_t symmetric_bytes, const std::string& backend = "mte", int64_t topk_weights_type = 0,
-         int64_t private_offset = 0, uint32_t domain = 0, Plan* base_plan = nullptr,
-         c10::optional<Int4Config> int4_config = {});
+         int64_t private_offset = 0, uint32_t domain = 0, Plan* base_plan = nullptr);
     ~Plan();
 
     std::tuple<torch::Tensor, torch::Tensor> forward(

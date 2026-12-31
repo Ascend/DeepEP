@@ -2,7 +2,7 @@
 
 #include "kernels/mega_moe_urma/common/mega_moe_int4_compute_contract.hpp"
 
-namespace liquid256 {
+namespace MegaMoeInt4 {
 // 用这一行绝对值最大的数除以 127，得到还原时要乘的比例，并修正除法带来的微小误差。
 __simt_callee__ inline float RowScale(float maximum)
 {
@@ -93,4 +93,4 @@ __aicore__ inline void LiquidQuantRow(__gm__ bfloat16_t* input, __gm__ const flo
     Simt::VF_CALL<QuantRow<width, g64Dispatch>>(Simt::Dim3{threads}, input, smooth, codes, scales, rows, partial);
 #endif
 }
-}  // namespace liquid256
+}  // namespace MegaMoeInt4

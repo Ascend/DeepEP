@@ -286,6 +286,7 @@ std::string Int4Source(const Int4Stage& stage, int fixpipe, int trace_stages)
     std::string source = "#define DEEPEP_EP16_FIXPIPE_MODE " + std::to_string(fixpipe) + "\n";
     if (trace_stages) source += "#define DEEPEP_LIQUID_TRACE 1\n";
     if (trace_stages == 24) source += "#define DEEPEP_LIQUID_TRACE_DETAIL 1\n";
+    source += "#define DEEPEP_INT4_" + std::string(stage.name) + " 1\n";
     source += "#include <kernels/mega_moe_urma/mega_moe_int4_entry.hpp>\n"
               "extern \"C\" ";
     if (stage.ordered) source += "__schedmode__(1) ";
@@ -293,7 +294,7 @@ std::string Int4Source(const Int4Stage& stage, int fixpipe, int trace_stages)
     source += std::string(stage.name) + "(MegaMoeUrma::Int4Arguments args)\n{\n"
               "    MegaMoeUrma::Int4Arguments local = args;\n"
               "    util_set_ffts_config(local.ffts);\n"
-              "    MegaMoeInt4Entry::Run<MegaMoeInt4Entry::Stage::" + stage.name + ", " +
+              "    MegaMoeInt4Entry::Run<" +
               std::to_string(stage.variant) + ">(local);\n}\n";
     return source;
 }

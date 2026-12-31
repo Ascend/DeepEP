@@ -1,9 +1,9 @@
 #pragma once
 
-#include "kernels/mega_moe_urma/stage/mega_moe_int4_dispatch.hpp"
-#include "kernels/mega_moe_urma/stage/mega_moe_int4_input_quant.hpp"
+#include "kernels/mega_moe_urma/common/mega_moe_int4_transport.hpp"
 
-namespace liquid256 {
+
+namespace MegaMoeInt4 {
 // 小批量时用一组线程共同扫描路由表，确定每行摆放的位置和每个专家的结束行。
 __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteSmall(__gm__ const int32_t* ids, __gm__ int32_t* inverse,
                                                                     __gm__ int32_t* ends, int experts, int slots,
@@ -43,7 +43,6 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteSmall(__gm__ const
 // 每个核处理一小段连续的路由。用一个整数的低 16 位存总数，高 16 位存前面几段的数量。
 // 即使所有输入都被屏蔽，最多也只有 4096 个位置，两种计数都放得下。
 constexpr int routeStripe = 80;
-constexpr int maxSlots = 512 * 8;
 static_assert(maxSlots < (pullBit >> routeBits));
 constexpr int maxExperts = 640;
 constexpr int stripeUnit = 1 << 16;
@@ -400,4 +399,4 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(threads) inline void RouteLarge(__gm__ const
         }
     }
 }
-}  // namespace liquid256
+}  // namespace MegaMoeInt4
