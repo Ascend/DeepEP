@@ -160,35 +160,64 @@ __simd_callee__ inline void AddOutputRow(AscendC::Reg::RegTensor<float>& sum, __
     }
 }
 
-#ifdef DEEPEP_EP32_READY_RETURN
-// Preserve the original k positions. Issue all selected rows before a
-// single MTE2->V handoff and accumulate in registers in ascending slot order.
-__simd_vf__ inline void TokenSumVF(__ubuf__ bfloat16_t* rows, __ubuf__ float* weights,
-                                   __ubuf__ float* sumOut, uint32_t mask)
-{
-    using namespace AscendC::Reg;
-    constexpr uint32_t stride = 17U * 256U;
-    auto active = CreateMask<float, MaskPattern::ALL>();
-    RegTensor<float> weight, sum;
-    for (uint32_t i = 0; i < RETURN_H; i += AscendC::GetVecLen() / sizeof(float)) {
-        Duplicate(sum, 0.0F, active);
-#pragma unroll
-        for (uint32_t k = 0; k < 8; ++k) {
-            if (mask & (1U << k)) {
-                LoadAlign<float, LoadDist::DIST_BRC_B32>(weight, weights + k);
-                AddOutputRow<false>(sum, rows + k * stride + i, weight, active);
-            }
-        }
-        StoreAlign(sumOut + i, sum, active);
-    }
-}
-#endif
-
 constexpr AscendC::Reg::CastTrait FINAL_BF16 = {
     AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT,
     AscendC::Reg::MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};
 
-#if defined(DEEPEP_EP32_BALANCED_PACKTAIL)
+#ifdef DEEPEP_EP32_TOKEN_INT8
+template <unsigned N>
+__simd_vf__ inline void SparseRemoteVF(__ubuf__ bfloat16_t* rows, __ubuf__ float* weights, __ubuf__ float* out,
+                                       uint32_t ids)
+{
+    using namespace AscendC::Reg;
+    static_assert(N >= 1 && N <= 8 && RETURN_H == 4096U);
+    auto active = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> w0;
+    if constexpr (N > 0U)
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(w0, weights + ((ids >> 0U) & 7U));
+    RegTensor<float> w1;
+    if constexpr (N > 1U)
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(w1, weights + ((ids >> 3U) & 7U));
+    RegTensor<float> w2;
+    if constexpr (N > 2U)
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(w2, weights + ((ids >> 6U) & 7U));
+    RegTensor<float> w3;
+    if constexpr (N > 3U)
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(w3, weights + ((ids >> 9U) & 7U));
+    RegTensor<float> w4;
+    if constexpr (N > 4U)
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(w4, weights + ((ids >> 12U) & 7U));
+    RegTensor<float> w5;
+    if constexpr (N > 5U)
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(w5, weights + ((ids >> 15U) & 7U));
+    RegTensor<float> w6;
+    if constexpr (N > 6U)
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(w6, weights + ((ids >> 18U) & 7U));
+    RegTensor<float> w7;
+    if constexpr (N > 7U)
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(w7, weights + ((ids >> 21U) & 7U));
+    for (uint32_t i = 0; i < RETURN_H; i += AscendC::GetVecLen() / sizeof(float)) {
+        RegTensor<float> sum;
+        Duplicate(sum, 0.0F, active);
+        if constexpr (N > 0U)
+            AddOutputRow<false>(sum, rows + 0U * 4352U + i, w0, active);
+        if constexpr (N > 1U)
+            AddOutputRow<false>(sum, rows + 1U * 4352U + i, w1, active);
+        if constexpr (N > 2U)
+            AddOutputRow<false>(sum, rows + 2U * 4352U + i, w2, active);
+        if constexpr (N > 3U)
+            AddOutputRow<false>(sum, rows + 3U * 4352U + i, w3, active);
+        if constexpr (N > 4U)
+            AddOutputRow<false>(sum, rows + 4U * 4352U + i, w4, active);
+        if constexpr (N > 5U)
+            AddOutputRow<false>(sum, rows + 5U * 4352U + i, w5, active);
+        if constexpr (N > 6U)
+            AddOutputRow<false>(sum, rows + 6U * 4352U + i, w6, active);
+        if constexpr (N > 7U)
+            AddOutputRow<false>(sum, rows + 7U * 4352U + i, w7, active);
+        StoreAlign(out + i, sum, active);
+    }
+}
 template <unsigned Count, unsigned Step, bool Incoming>
 __simd_vf__ inline void CompactFinishVF(__ubuf__ bfloat16_t* rows, __ubuf__ float* weights, __ubuf__ float* remote,
                                         __ubuf__ int8_t* codes, uint32_t positions)
@@ -222,14 +251,22 @@ __simd_vf__ inline void CompactFinishVF(__ubuf__ bfloat16_t* rows, __ubuf__ floa
     for (uint32_t i = 0; i < 4096U; i += AscendC::GetVecLen() / sizeof(float)) {
         RegTensor<float> sum, value;
         RegTensor<bfloat16_t> raw;
-        if constexpr (Count > 0U) AddOutputRow<true>(sum, rows + 1U * Step + i, w0, active);
-        if constexpr (Count > 1U) AddOutputRow<false>(sum, rows + 2U * Step + i, w1, active);
-        if constexpr (Count > 2U) AddOutputRow<false>(sum, rows + 3U * Step + i, w2, active);
-        if constexpr (Count > 3U) AddOutputRow<false>(sum, rows + 4U * Step + i, w3, active);
-        if constexpr (Count > 4U) AddOutputRow<false>(sum, rows + 5U * Step + i, w4, active);
-        if constexpr (Count > 5U) AddOutputRow<false>(sum, rows + 6U * Step + i, w5, active);
-        if constexpr (Count > 6U) AddOutputRow<false>(sum, rows + 7U * Step + i, w6, active);
-        if constexpr (Count > 7U) AddOutputRow<false>(sum, rows + 8U * Step + i, w7, active);
+        if constexpr (Count > 0U)
+            AddOutputRow<true>(sum, rows + 1U * Step + i, w0, active);
+        if constexpr (Count > 1U)
+            AddOutputRow<false>(sum, rows + 2U * Step + i, w1, active);
+        if constexpr (Count > 2U)
+            AddOutputRow<false>(sum, rows + 3U * Step + i, w2, active);
+        if constexpr (Count > 3U)
+            AddOutputRow<false>(sum, rows + 4U * Step + i, w3, active);
+        if constexpr (Count > 4U)
+            AddOutputRow<false>(sum, rows + 5U * Step + i, w4, active);
+        if constexpr (Count > 5U)
+            AddOutputRow<false>(sum, rows + 6U * Step + i, w5, active);
+        if constexpr (Count > 6U)
+            AddOutputRow<false>(sum, rows + 7U * Step + i, w6, active);
+        if constexpr (Count > 7U)
+            AddOutputRow<false>(sum, rows + 8U * Step + i, w7, active);
         if constexpr (Incoming) {
             if constexpr (Count == 0U)
                 LoadAlign(sum, remote + i);
@@ -244,6 +281,7 @@ __simd_vf__ inline void CompactFinishVF(__ubuf__ bfloat16_t* rows, __ubuf__ floa
     }
 }
 #endif
+
 __simd_vf__ inline void OutputStripeVF(__ubuf__ bfloat16_t* rows, __ubuf__ float* weights, __ubuf__ float* remote,
                                        uint32_t mask, bool incoming, uint32_t top, uint32_t shared,
                                        uint32_t stride, uint32_t n)

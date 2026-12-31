@@ -24,10 +24,10 @@ class Plan {
 public:
     Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world, int64_t max_tokens,
          int64_t shared_experts, int64_t ranks_per_node, uint64_t symmetric_address,
-         int64_t symmetric_bytes, int64_t private_offset, uint32_t domain, Plan* base, bool balanced_packtail = false);
+         int64_t symmetric_bytes, int64_t private_offset, uint32_t domain, Plan* base, bool packtail_root = false);
 
     ~Plan();
-    bool balanced_packtail() const { return balanced_packtail_; }
+    bool packtail_root() const { return packtail_root_; }
     uint32_t effective_wave() const;
     bool bf16_decode_active(uint32_t bs = 0) const;
 
@@ -51,7 +51,7 @@ private:
     std::unique_ptr<Ep32TilingData> tiling_storage_, regular_;
     std::shared_ptr<LocalScratch> scratch_;
     bool native_view_ = false;
-    bool balanced_packtail_ = false;
+    bool packtail_root_ = false;
     torch::Tensor workspace_;
     int64_t workspace_bytes_;
     torch::Tensor context_, native_context_, direct_context_;

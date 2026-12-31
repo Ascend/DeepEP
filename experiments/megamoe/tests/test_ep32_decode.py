@@ -10,8 +10,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.parametrize("token_epoch", [False, True])
-def test_ep32_bs512_arena(tmp_path, token_epoch):
+@pytest.mark.parametrize("token_int8", [False, True])
+def test_ep32_bs512_arena(tmp_path, token_int8):
     """Check real control/payload offsets and the last token's Combine storage."""
     compiler = shutil.which("g++")
     if not compiler:
@@ -84,8 +84,9 @@ int main() {
             t.topK = topk;
             t.moeExpertPerRank = experts;
             auto owners = HierarchicalCombineOwnerCount(&t);
-#ifdef DEEPEP_EP32_TOKEN_EPOCH
-            if (h != 4096 || topk != 8 || experts != 20 || tokens < 448) continue;
+#ifdef DEEPEP_EP32_TOKEN_INT8
+            if (h != 4096 || topk != 8 || experts != 20) continue;
+            assert(!UseAiv0CombineOwners(&t));
             assert(owners == 28 && UnpermuteJobCount(&t) == 28);
             assert(PLAN_FLAG_SLOTS >= 98);
             assert(out.commit + 512 <= out.compact);
@@ -118,8 +119,8 @@ int main() {
     }
 }
 """
-    if token_epoch:
-        source = "#define DEEPEP_EP32_TOKEN_EPOCH 1\n#define DEEPEP_EP32_PACK_GROUP 1\n" + source
+    if token_int8:
+        source = "#define DEEPEP_EP32_TOKEN_INT8 1\n#define DEEPEP_EP32_PACKTAIL 1\n" + source
     exe = tmp_path / "arena"
     subprocess.run([compiler, "-std=c++17", "-DDEEPEP_MEGAMOE_ROCE", "-I.", "-Icsrc",
                     f"-I{tmp_path}", "-x", "c++", "-", "-o", exe],
@@ -223,14 +224,12 @@ int main() {
     Ep32Geometry token{20,8,4096,1536,0,false,{},true,512,true,true};
     assert(launch_ep32_jit(28,248*1024,nullptr,{data},false,true,false,false,token)=="mega_moe_ep32_i8_token");
     assert(has("EP32_TOKEN_INT8") && has("EP32_PACKTAIL") && !has("EP32_NATIVE"));
-    assert(!has("DEEPEP_EP32_BALANCED_PACKTAIL"));
-    token.balancedPackTail = true;
     std::string single_schedule;
-    for (unsigned b : {1U, 2U, 63U, 64U, 96U, 255U, 256U, 257U, 448U, 512U}) {
+    for (unsigned b = 1; b <= 512; ++b) {
         token.batch = b;
         for (bool stats : {false,true}) {
             launch_ep32_jit(28,248*1024,nullptr,{data},false,true,false,stats,token);
-            assert(has("DEEPEP_EP32_BALANCED_PACKTAIL") && has("EP32_TOKEN_INT8"));
+            assert(has("EP32_TOKEN_INT8") && !has("EP32_NATIVE"));
             assert(has("EP32_ACCUMULATE")==stats);
             if (!stats) {
                 if (single_schedule.empty()) single_schedule=code;
@@ -246,7 +245,6 @@ int main() {
         } catch (const std::invalid_argument&) { rejected=true; }
         assert(rejected);
     }
-    token.balancedPackTail=false;
     token.tokenInt8=false;
     assert(launch_ep32_jit(28,248*1024,nullptr,{data},false,true,false,false,token)=="mega_moe_ep32_packtail");
     assert(!has("EP32_TOKEN_INT8"));
@@ -354,100 +352,109 @@ int main(){
     subprocess.run([exe],check=True)
 
 
-def test_ready_return_grouping(tmp_path):
-    """Run the device batching code with a recording transport."""
+PACKTAIL = ROOT / "csrc/kernels/mega_moe_ep32/packtail"
+
+
+def run_packtail_model(tmp_path, code):
     compiler = shutil.which("g++")
     if not compiler:
-        pytest.skip("requires a C++17 compiler")
-    header = (ROOT / "csrc/kernels/mega_moe_ep32/stage/mega_moe_hierarchical_reduce.hpp").read_text()
-    start = header.index("struct ReadyReturns {")
-    code = r"""
-#include <algorithm>
-#include <array>
+        pytest.skip("requires C++17")
+    exe = tmp_path / "packtail"
+    subprocess.run([compiler, "-std=c++17", "-O2", "-x", "c++", "-", "-o", exe],
+                   input=code, text=True, check=True)
+    subprocess.run([exe], check=True)
+
+
+def test_ready_return_progress(tmp_path):
+    """Exercise the actual pending-token cursor with separately controlled hints and full acquires."""
+    header = (PACKTAIL / "reduce.hpp").read_text()
+    loop = header[header.index("enum ReturnProgress"):header.index("__aicore__ inline void DrainHierarchical")]
+    run_packtail_model(tmp_path, r"""
 #include <cassert>
 #include <cstdint>
 #define __aicore__
 #define __ubuf__
-using GM_ADDR = uint8_t*;
-constexpr unsigned RETURN_BYTES=4128;
-uint8_t rx[512*8192],tx[512*8192];
-struct Mem {GM_ADDR combinePartialRecvPtr=rx,combinePartialSendPtr=tx;};
-struct Params {Mem peermemInfo;};
-int writes[512], calls;
-void RocePutBytes(GM_ADDR dst,GM_ADDR src,unsigned bytes,unsigned peer,GM_ADDR,unsigned qp) {
-    assert(dst-rx==src-tx && peer==16 && qp==8 && bytes%RETURN_BYTES==0);
-    const auto n=bytes/RETURN_BYTES;
-    assert(n==1 || n==2 || n==4);
-    ++calls;
-    for(unsigned i=0;i<n;++i) assert(++writes[(dst-rx)/RETURN_BYTES+i]==1);
+#define __gm__
+constexpr int g_coreType=1, AIC=0;
+struct MoeStageCommonConfig {};
+struct Tiling { unsigned hierarchicalSequence=37; };
+struct Params { Tiling* tilingData; struct {int32_t* gatewayCombinePtr;} peermemInfo; };
+struct HierarchicalCombineProgress {
+    bool initialized=true;
+    unsigned expectedRows=0, sentRows=0, nextRow=0, owned=3;
+    unsigned tokens[3]={0,1,2}, pendingTopkMasks[3]{};
+};
+int32_t rows[3*8*2176];
+unsigned visible[3], posted[3], acquires[3];
+unsigned CombineMaskCount(unsigned mask) { return __builtin_popcount(mask); }
+bool UseHierarchicalCombineReduction(Tiling*) { return true; }
+unsigned HierarchicalCombineOwnerCount(Tiling*) { return 28; }
+void trap() { assert(false); }
+int ReadGmByPassDCache(int32_t* p) { return *p; }
+unsigned GatewayCombinePacketReadyMask(const Params&, unsigned t, unsigned m) {
+    ++acquires[t]; return m & visible[t];
 }
-"""
-    code += header[start:header.index("\n};",start)+3]
-    code += r"""
+void ReduceAndPostHierarchicalToken(const MoeStageCommonConfig&, const Params&, unsigned t,
+                                   unsigned m, unsigned lane, uint8_t*, unsigned slot) {
+    assert(t==slot && lane==27 && m && !posted[t] && m==visible[t]);
+    posted[t]=m;
+}
+""" + loop + r"""
 int main() {
-    for(unsigned mask=1;mask<256;++mask) {
-        if (__builtin_popcount(mask)>4) continue;
-        std::array<unsigned,4> group{};
-        unsigned count=0;
-        for(unsigned i=0;i<8;++i) if(mask>>i&1) group[count++]=504+i;
-        do {
-            std::fill(writes,writes+512,0);
-            calls=0;
-            ReadyReturns batch;
-            for(unsigned j=0;j<count;++j) batch.Add(group[j]);
-            batch.Flush(Params{},7,16,nullptr);
-            assert(!batch.used);
-            for(unsigned i=0;i<8;++i)
-                assert(writes[504+i]==int(mask>>i&1));
-            if (mask==15) assert(calls==1);
-            if (mask==7) assert(calls==2);
-            if (mask==85) assert(calls==4);
-        } while(std::next_permutation(group.begin(),group.begin()+count));
+    Tiling tiling;
+    for (unsigned m=1; m<256; ++m) {
+        HierarchicalCombineProgress state;
+        state.expectedRows=3*CombineMaskCount(m);
+        for (unsigned t=0; t<3; ++t) {
+            state.pendingTopkMasks[t]=m;
+            posted[t]=acquires[t]=0;
+            visible[t]=(t==0 ? m & (m-1) : m);
+            for (unsigned k=0; k<8; ++k) rows[(t*8+k+1)*2176-1]=(t==2 ? 36 : 37);
+        }
+        const auto poll=[&](unsigned budget) {
+            return TryProgressHierarchicalReducedCombine({}, {&tiling,{rows}}, state, 27, nullptr, budget, 1);
+        };
+        assert(!poll(1) && acquires[0]==1); // Last fragment visible, earlier fragment missing.
+        assert(poll(1) && posted[1]==m);
+        assert(!poll(1) && !acquires[2]);   // Previous epoch is ignored.
+        visible[0]=m;
+        for (unsigned k=0; k<8; ++k) rows[(2*8+k+1)*2176-1]=37;
+        assert(poll(8) && posted[0]==m && posted[2]==m);
+        assert(state.sentRows==state.expectedRows && !poll(8));
     }
 }
-"""
-    exe = tmp_path/"ready"
-    subprocess.run([compiler,"-std=c++17","-x","c++","-","-o",exe],input=code,text=True,check=True)
-    subprocess.run([exe],check=True)
+""")
 
 
 def test_ep32_remote_first_stripes(tmp_path):
-    """Every source row must be sent once, including short and rotated tiles."""
-    compiler = shutil.which("g++")
-    if not compiler:
-        pytest.skip("requires C++17")
-    header = (ROOT / "csrc/kernels/mega_moe/mega_moe_wave_a8w4.hpp").read_text()
-    start = header.index("    template <class Job>\n    __aicore__ inline WorkRange RemoteFirst")
-    code = r"""
+    """Check the actual first-tile stripe expressions for every split and both host directions."""
+    header = (PACKTAIL / "forward.hpp").read_text()
+    def declaration(start):
+        i = header.index(start)
+        return header[i:header.index(";", i) + 1]
+
+    run_packtail_model(tmp_path, r"""
 #include <cassert>
 #include <cstdint>
-#define __aicore__
-struct Job { uint32_t jobIndex, totalJobs; };
-struct WorkRange { uint32_t start, count; };
-struct Owner {
-    struct { unsigned rankId; } commonConfig_;
-""" + header[start:header.index("#endif", start)] + r"""
-};
+struct WorkRange { unsigned start, count; };
 int main() {
-    for (unsigned rank=0; rank<32; rank+=16)
-    for (unsigned rows=0; rows<=256; ++rows)
-    for (unsigned prefix=0; prefix<28; ++prefix) {
+    for (unsigned rank=0; rank<=16; rank+=16)
+    for (unsigned n=0; n<=256; ++n)
+    for (unsigned left=0; left<=n; ++left)
+    for (unsigned e=0; e<20; ++e) {
+        struct { unsigned rankId; } commonConfig_{rank};
         unsigned hits[256]{};
-        Owner owner{{rank}};
-        for (unsigned i=0; i<28; ++i) {
-            const Job job{i,28};
-            const auto range=owner.RemoteFirst(job,rows,prefix);
-            const int step=owner.RemoteStep(job);
-            for (unsigned j=0; j<range.count; ++j) {
-                const int t=int(range.start)+int(j)*step;
-                assert(t>=0 && unsigned(t)<rows && ++hits[t]==1);
-                assert((rank ? unsigned(t) : rows-1-t)/28==j);
+        for (unsigned worker=0; worker<28; ++worker) {
+""" + declaration("const unsigned far = commonConfig_") + declaration("const unsigned piece = (worker") +
+        declaration("const int32_t step = commonConfig_") + r"""
+            if (piece>=far) continue;
+""" + declaration("WorkRange owned{step") + r"""
+            for (unsigned j=0; j<owned.count; ++j) {
+                const int t=int(owned.start)+int(j)*step;
+                assert(t>=0 && unsigned(t)<n && ++hits[t]==1);
             }
         }
-        for (unsigned i=0; i<rows; ++i) assert(hits[i]==1);
+        for (unsigned i=0; i<n; ++i) assert(hits[i]==(rank ? i<left : i>=left));
     }
 }
-"""
-    exe = tmp_path / "remote_stripes"
-    subprocess.run([compiler, "-std=c++17", "-x", "c++", "-", "-o", exe], input=code, text=True, check=True)
-    subprocess.run([exe], check=True)
+""")

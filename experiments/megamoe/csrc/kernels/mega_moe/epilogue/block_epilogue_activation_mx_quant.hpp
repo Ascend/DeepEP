@@ -31,8 +31,6 @@ namespace ActivationQuantMsg {
 using ActMode = MegaMoeImpl::MegaMoeActMode;
 using ActSubMode = MegaMoeImpl::MegaMoeActSubMode;
 
-
-
 constexpr uint32_t Y_IDX = 0;
 constexpr uint32_t Y_SCALE_IDX = 1;
 }  // namespace ActivationQuantMsg
@@ -458,9 +456,6 @@ __aicore__ inline void BlockEpilogueActivationMxQuant<DataTypeOut_, DataTypeIn_,
     RunGatedActivationTile(ubPointers.firstInput, ubPointers.secondInput, ubPointers.activationOutput,
                            static_cast<uint16_t>(tileRowCount), static_cast<uint16_t>(tileColumnCount),
                            outputRowStrideElements);
-#ifdef DEEPEP_EP32_TOKEN_INT8
-    PipeBarrier<PIPE_V>();  // Retire all scale reads before reusing UB for quantized output.
-#endif
     RunMxQuantTile(ubPointers, static_cast<uint16_t>(tileRowCount), outputRowStrideElements);
 #ifdef DEEPEP_EP32_N256
     if constexpr (!IsInterleaved_ && !TopkWeightsPrefetch) {

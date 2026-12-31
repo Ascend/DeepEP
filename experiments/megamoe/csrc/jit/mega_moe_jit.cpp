@@ -358,12 +358,10 @@ std::string launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream,
         std::to_string(s.experts) + "/" + std::to_string(s.topk) + "/" +
         std::to_string(s.h) + "/" + std::to_string(s.intermediate) + "/" + std::to_string(s.shared) +
         (s.tokenInt8 ? " int8 " : s.fp8 ? " fp8 " : " bf16 ") + std::to_string(block_dim) + "/" + std::to_string(ub_bytes) + "\n";
-    if (s.balancedPackTail) {
-        if (!s.tokenInt8 || !s.packTail || !s.liquid || s.fp8 || s.shared || !int64_ids ||
-            !s.batch || s.batch > 512 || block_dim != 28 || ub_bytes < 248U * 1024U)
-            throw std::invalid_argument("Balanced PackTail requires per-token INT8 and INT64 routes at BS1..512");
-        spec += "#define DEEPEP_EP32_BALANCED_PACKTAIL 1\n";
-    }
+    if (s.tokenInt8 && (!s.packTail || !s.liquid || s.fp8 || s.shared || !int64_ids ||
+                        !s.batch || s.batch > 512 || block_dim != 28 || ub_bytes < 248U * 1024U ||
+                        s.h != 4096 || s.intermediate != 1536 || s.experts != 20 || s.topk != 8))
+        throw std::invalid_argument("Invalid EP32 per-token INT8 geometry or route type");
     const auto [native, bs96, direct] = s.plan;
     if (s.liquid) {
         if (native || tiled || small_batch || s.fp8 || ub_bytes < 196U * 1024U)
@@ -423,12 +421,7 @@ std::string launch_ep32_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream,
         return name;
     }
     if (s.packTail) spec += "#define DEEPEP_EP32_PACKTAIL 1\n";
-    if (s.tokenInt8) {
-        if (!s.packTail || !s.liquid || s.fp8 || s.shared || s.h != 4096 || s.intermediate != 1536 ||
-            s.experts != 20 || s.topk != 8)
-            throw std::invalid_argument("Invalid per-token INT8 geometry");
-        spec += "#define DEEPEP_EP32_TOKEN_INT8 1\n";
-    }
+    if (s.tokenInt8) spec += "#define DEEPEP_EP32_TOKEN_INT8 1\n";
     const std::string name = s.tokenInt8 ? "mega_moe_ep32_i8_token" : s.packTail ? "mega_moe_ep32_packtail" : s.liquid ? "mega_moe_ep32_liquid" : tiled ? "mega_moe_ep32_n256" : "mega_moe_ep32";
     if (cumulative) spec += "#define DEEPEP_EP32_ACCUMULATE 1\n";
     auto source = MteSource(true, small_batch || s.packTail, false);

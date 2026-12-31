@@ -157,11 +157,11 @@ dist.destroy_process_group()
 
 每机 16 个连续 rank，HNS_1825，两端安装相同的 wheel 和 SHMEM SDK。仅 UBX 双机 2×16、EP32 且 `num_max_tokens_per_rank <= 512` 时使用分层 MTE + RoCE。rank 须按主机连续排列。`ranks_per_node=0` 时自动核对布局，显式 16 时也核对。其他配置沿用上游选择，UBX EP4/8/16 走 URMA。
 
-容量 257～512 使用普通 EP32 计划，按实际 B 选择 GMM 布局；容量不超过 256 时仍可使用原生 decode 计划。原生计划的 8 位 token 编码和 N256 专用路径继续限制容量不超过 256。容量 512 的同一 buffer 可切换 BS256/257/448/512，无需拆分输入。
+FP8×FP4 的容量 257～512 使用普通 EP32 计划，按实际 B 选择 GMM 布局；容量不超过 256 时仍可使用原生 decode 计划。原生计划的 8 位 token 编码和 N256 专用路径继续限制容量不超过 256。容量 512 的同一 buffer 可切换 BS256/257/448/512，无需拆分输入。
 
 #### EP32 INT8×INT4 实验
 
-`mma_type="int8xint4"` 选择 [LiquidGEMM](https://arxiv.org/abs/2509.01229) 的两级 W4A8 量化和整数解码。当前覆盖 BF16 输入输出、H4096、I1536、S0/1、实际 B=257～512、SwiGLU 和 GMM2 后路由加权。每个 rank 的两个路由投影和共享专家投影均使用 K64 的 UINT4 码。离线打包把同一列 K 位置相差 32 的两个值放入一个字节，按 N256、K64 连续存放。AIV0 从 NZ 取数，用 16 位乘加同时展开两个字节，直接写入 L1。AIC 用 INT8 乘法和 INT32 累加，FIX 应用每通道乘数并输出 BF16。传输仍沿用原有 W4A8 缓冲区的字节布局，权重的 scale 区现在保存整数参数及通道乘数。
+`mma_type="int8xint4"` 选择 [LiquidGEMM](https://arxiv.org/abs/2509.01229) 的两级 W4A8 量化和整数解码。显式传入 BF16 激活时支持 H4096、I1536、S0/1、实际 B=257～512、SwiGLU 和 GMM2 后路由加权。预量化 INT8 输入的独立约束见下文。每个 rank 的两个路由投影和共享专家投影均使用 K64 的 UINT4 码。离线打包把同一列 K 位置相差 32 的两个值放入一个字节，按 N256、K64 连续存放。AIV0 从 NZ 取数，用 16 位乘加同时展开两个字节，直接写入 L1。AIC 用 INT8 乘法和 INT32 累加，FIX 应用每通道乘数并输出 BF16。传输仍沿用原有 W4A8 缓冲区的字节布局，权重的 scale 区现在保存整数参数及通道乘数。
 
 EP32 目标用例使用 `e640` 合成分布，每个 rank 20 个路由专家。输入、SwiGLU 后的校准步长分别取 1/128 和 1/256，采用最近偶数舍入并饱和到 INT8。论文端到端服务实验使用的 SmoothQuant 动态逐 token 量化尚未接入。实际模型应先检查饱和率和输出误差。基准从同一随机种子生成原始 FP4 权重，先还原再离线重新量化，准备时间不计入设备 kernel 指标。
 
@@ -186,33 +186,6 @@ buf.destroy()
 
 在两机使用相同的构建版本。整数路径的 Golden 和 benchmark 都要加 `--liquid`，并使用相同的 `--config e640 --bs-values 448,512 --input bf16 --routing balanced`。Golden 按 FIX 通道乘数的有效精度计算。数值正确性对照该路径自己的 Golden，另行报告与原 FP8×FP4 输出的差异。
 
-#### Pack42 双机复现
-
-历史基线使用 `--packtail --input bf16` 选择 EP32 INT8×INT4 的 Pack42 版本，模型为 E640、H4096、I1536、TopK8，无共享专家，输入输出为 BF16。路由用 `ref-balanced`，与 moe-comm-bench 的严格均衡路由逐元素对齐（路由种子 0，hot_multiplier_x2=2）。只验证了 BS448、BS512 的合成负载。
-
-每个专家使用完整 M。AIV0 解码 K128 记录中的 INT4 权重和 K64 参数，完成最后一批权重写入后接手末 6 个专家的 Combine。AIV1 继续处理网关归并和跨机回传。网关把远端贡献按行量化为 INT8，连同 FP32 scale 发送，连续行最多合并 4 行。两机须使用相同的构建。
-
-在每台机器上设置 `NODE_RANK`（0 或 1）、`MASTER_ADDR` 和 `DEEPEP_SHMEM_ENDPOINT`，后者使用独立的空闲端口。在安装 MegaMoE wheel 的环境中运行以下 Bash 命令。两机都生成好 Golden 后再启动分布式测试，输出目录须为新路径。
-
-```bash
-args=(--config e640 --bs-values 448,512 --input bf16 --routing ref-balanced)
-ranks=0-15
-if [[ "$NODE_RANK" == 1 ]]; then ranks=16-31; fi
-python -m deep_ep_experimental.megamoe.golden "${args[@]}" --liquid --ep-size 32 \
-    --ranks "$ranks" --golden-dir pack42-golden
-launch=(torchrun --nnodes=2 --nproc-per-node=16 --node-rank="$NODE_RANK"
-        --master-addr="$MASTER_ADDR" -m deep_ep_experimental.megamoe.benchmark)
-"${launch[@]}" "${args[@]}" --packtail --mode accuracy --golden-dir pack42-golden --output-dir pack42-accuracy
-"${launch[@]}" "${args[@]}" --packtail --mode perf --output-dir pack42-perf
-```
-
-UBX 双机 Ascend 950PR 的历史实测如下。预热 15 次，采集 30 轮，取后 15 轮每轮最慢 rank 的内核耗时均值（`rank_max_mean_us`）。结果不含离线权重打包和 JIT 编译。相对 RMSE 为各 rank 对照该整数路径 CPU Golden 的最大值。
-
-| BS | 全量精度通过 | 最大相对 RMSE | 稳态耗时 |
-|---:|---:|---:|---:|
-| 448 | 32/32 | 0.6780% | 902.30 µs |
-| 512 | 32/32 | 0.6774% | 972.67 µs |
-
 #### PackTail 上游已量化的 INT8 输入
 
 用 `mma_type="int8xint4"` 创建 EP32 E640 S0 缓冲区。上游直接写入 `buf.x[:bs]`（连续 INT8，形状 [BS,4096]，范围 [-127,127]）和 `buf.x_sf[:bs]`（连续 FP32，形状 [BS]，有限正数）。每行按 `real = code * scale` 解释。若上游使用平滑系数，权重必须已做对应变换。调用前确保缓冲区内容有效，同一轮所有 rank 选择相同输入模式。
@@ -229,7 +202,7 @@ buf = SymmBuffer(group, num_experts=640, num_topk=8, hidden=4096,
 weights = prepare(pairs)
 
 # 每轮更新激活和路由。若上游直接写这两个缓冲区，可省略前两次复制。
-bs = y.shape[0]  # BF16 [448,4096] 或 [512,4096]
+bs = y.shape[0]  # BF16 [BS, 4096]，1 <= BS <= 512
 buf.x[:bs].copy_(codes)
 buf.x_sf[:bs].copy_(scales)
 buf.topk_idx[:bs].copy_(ids)
@@ -239,36 +212,49 @@ int8_int4_mega_moe(y, weights, buf, x=None)
 
 `x=None` 直接使用缓冲区输入。显式传入 BF16 仍走原校准路径。每个 token 的 scale 跟随输入重排，通信记录保留原始对齐。GMM1 复用现有 FIX 权重乘数和 BF16 写回，在 SwiGLU 限幅前分别将 gate 和 up 乘以 `128 * scale`，抵消已折入 FIX 的 1/128。GMM2 保留 1/256 校准。该舍入顺序与 INT32 点积直接乘两种比例后再转 BF16 略有差别。
 
-HNS 1825 的预量化 INT8 版本把最后 3 个专家的 Combine 交给 AIV0。每个 M tile 按源 rank 排列，两机分别从远端一侧开始，每轮跨 28 个核分发。AIV1 使用独立的四槽行缓冲区，在专家发送之间检查网关就绪状态。网关仍需等齐一个 token 在本机的所有专家贡献，按原 TopK 槽位顺序加权归并。
+#### EP32 共享行池与通信
 
-每个 AIV1 独占一条回传队列。每个 token 的一次 RDMA Write 包含 4096 字节 INT8 数据和 32 字节尾部，其中首个 FP32 为 scale，最后一个 32 位字为本轮序号。行起点按 512 字节对齐，步长 4608 字节，实际发送 4128 字节。输出核等机内生产者完成，再按行检查序号。QP1 还负责交换两机的输入读完信号。每条队列仍须在内核返回前回收未完成请求。两机所有 rank 必须使用同一版本。
+两机各 16 卡，使用 HNS 1825 和同版本的 MegaMoE wheel。同机各卡需同时具备 MTE 和 URMA 连通性。
+创建独立的容量 512 根缓冲区，每卡另预留 104 MiB 对称空间。升级时请移除旧调用中的
+`balanced_packtail` 参数，重新构建两端 wheel 和缓冲区。
 
-UBX 双机测试使用下文的预量化输入和路由。对照为提交 `c2af792b`，两者都关闭内部打点，取后 15 轮每轮最慢 rank 的均值。使用 CPU Golden 对照，每个 BS 的 32 个 rank 全部通过。
+[PackTailForward](csrc/kernels/mega_moe_ep32/packtail/forward.hpp) 是 EP32 E640 S0、H4096、
+I1536、TopK8 预量化 INT8×INT4 的唯一前向入口。所有 rank 每轮使用相同 BS，允许在 1–512
+之间切换。正式 JIT 源码与 BS、路由和峰均比无关。内部计时和累计计数有各自的构建选项。
 
-| BS | 原预量化输入 | 逐行回传 | 耗时降幅 | 最大相对 RMSE |
-|---:|---:|---:|---:|---:|
-| 448 | 846.79 µs | 767.16 µs | 9.40% | 0.67781% |
-| 512 | 915.36 µs | 858.85 µs | 6.17% | 0.67774% |
+- 路由使用 INT64 全局专家 ID，范围为 0–639。每行选择八个不同的专家，可以位于同一张卡。
+  同卡多次命中会保留独立槽位。空专家、空目标卡和集中到单卡的路由都使用同一入口。
+- [打包](csrc/kernels/mega_moe_ep32/packtail/input.hpp)时按最早命中的远端本地专家号分成 E0、E1、
+  E2、E3 和其余五组。源 token 跨机只发一次，纯本机 token 留在本机。8 条 RoCE QP 分别发往对端同号卡。
+- [落位](csrc/kernels/mega_moe_ep32/packtail/dispatch.hpp)时使用 MTE 和 URMA，所有就绪轮询都在本卡。
+  每专家首块最多 256 行，两侧来源分别落位。超出部分按实际行数分配共享行池。
+  单源到单专家最多 BS 行，单专家最多 32×BS 行，每卡最多 32×BS×8 行。
+- [计算](csrc/kernels/mega_moe_ep32/packtail/gmm.hpp)按实际行数推进。首块到齐即可启动，
+  无需等待其他专家。只有超出计算块容量才增加 M 块。28 个 AIC 与 AIV0 配合解码权重和计算，
+  AIV1 推进通信。计算释放后，AIV0 与 AIV1 动态领取已就绪的回传任务。
+- [回传](csrc/kernels/mega_moe_ep32/packtail/return.hpp)保留原 token 身份和 TopK 槽。
+  [跨机规约](csrc/kernels/mega_moe_ep32/packtail/reduce.hpp)检查每个有效贡献的全部 17 个分片，
+  按固定槽序加权并量化为 INT8。[输出](csrc/kernels/mega_moe_ep32/packtail/output.hpp)合入本机贡献并写回 BF16。
 
-复现实验时，沿用上面的命令，将公共参数改为 `--input int8 --routing ref-balanced`，Golden 使用 `--liquid`，测试使用 `--packtail`。测试夹具在计时前按行量化，生产者可以直接写入缓冲区。输入值检查请放在预热之前，以免在热路径插入设备同步。
+#### 双机复验
 
-#### EP32 均衡路由的 PackTail 调度
+在两端设好 `NODE_RANK`（0 或 1）、`MASTER_ADDR`、`DEEPEP_SHMEM_ENDPOINT`。
+两边都完成 CPU Golden 后再启动分布式测试。各次测试使用新的输出目录。
+`ref-balanced` 使用 moe-comm-bench 均衡路由和种子 0。
+将两边的 `routing` 同时改为 `skewed` 可验证所有 token 集中在 rank 0 的八个专家上。
 
-使用 `--packtail --input int8 --routing ref-balanced`，或在上面的 `SymmBuffer` 示例中传入
-`balanced_packtail=True`。两台 950PR 都需重新构建同版本 wheel，重建容量 512 的独立根缓冲区。
-EP32 E640 S0 H4096 I1536 TopK8 使用 INT64 专家索引和逐 token INT8 输入，BS1–512 共用
-一套 MIX 内核。每卡额外预留 104 MiB 对称空间，其中 32 MiB 用于激活、路由与控制区，
-72 MiB 用于按来源寻址的通信区。构建时仅在 wheel 的 JIT 头文件副本中应用仓库内的 UDMA 补丁。
-
-调用者需保证各 rank 的 BS 相同，路由符合 `ref-balanced` 的配额和专家排列规则。
-每个 token 的 8 个目标 rank 必须互异，每个来源给单个专家最多 16 行，每个专家最多
-208 行。BS1 和 BS2 的非空专家从本地编号 0 开始连续排列。不要给该专用缓冲区传入任意倾斜路由。
-
-此路径采用双段输入和整专家计算。源卡按最早命中的远端专家分组，通过 8 条 RoCE QP
-向对端同号卡发送去重后的激活。目标卡先在本地确认就绪，再用 MTE 读取早期行。
-后续行由同机供数卡通过独占的 UDMA 队列按获准行段直写。两段激活在 L1 中拼接，
-AIV0 解码 INT4 权重，执行 SwiGLU、量化和后段回传。按原 token 和 TopK 槽还原输出。
-每个 rank 需要到本机其余 15 个 rank 的 MTE 和 UDMA 连通性。
+```bash
+routing=ref-balanced
+args=(--config e640 --bs-values 448,512 --input int8 --routing "$routing")
+ranks=0-15
+if [[ "$NODE_RANK" == 1 ]]; then ranks=16-31; fi
+python -m deep_ep_experimental.megamoe.golden "${args[@]}" --liquid --ep-size 32 \
+    --ranks "$ranks" --golden-dir "$routing-golden"
+launch=(torchrun --nnodes=2 --nproc-per-node=16 --node-rank="$NODE_RANK"
+        --master-addr="$MASTER_ADDR" -m deep_ep_experimental.megamoe.benchmark)
+"${launch[@]}" "${args[@]}" --packtail --mode accuracy --golden-dir "$routing-golden" --output-dir "$routing-accuracy"
+"${launch[@]}" "${args[@]}" --packtail --mode perf --output-dir "$routing-perf"
+```
 
 #### 原生 decode 与构建
 

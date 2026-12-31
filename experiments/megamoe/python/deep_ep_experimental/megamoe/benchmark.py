@@ -278,8 +278,8 @@ def run(args, config, group):
         if (world != 32 or any(b not in valid_bs for b in config["bs_values"])
                 or (model["num_experts"], model["num_shared_experts"], model["num_topk"],
                     model["hidden"], model["intermediate_hidden"]) != (640,0,8,4096,1536)
-                or args.routing != "ref-balanced"):
-            raise ValueError("--packtail requires EP32 E640 S0 and --routing ref-balanced (INT8 BS1..512, BF16 BS448/512)")
+                or (args.input != "int8" and args.routing != "ref-balanced")):
+            raise ValueError("--packtail requires EP32 E640 S0 (INT8 BS1..512, BF16 ref-balanced BS448/512)")
     if liquid:
         config["liquid"] = True
     if liquid and (backend != "ep32" or getattr(args, "dual_reference", False) or args.input not in ("bf16", "int8")
@@ -354,12 +354,10 @@ def run(args, config, group):
         raise ValueError("MTE shared width must match routed width")
     if getattr(args, "dual_reference", False) and args.mode != "accuracy":
         raise ValueError("--dual-reference requires --mode accuracy")
-    # The PackTail validation above guarantees the ref-balanced route contract.
-    balanced_packtail = packtail and args.input == "int8"
+    token_int8 = packtail and args.input == "int8"
     buffer = SymmBuffer(
         group,
-        num_max_tokens_per_rank=512 if balanced_packtail else max(config["bs_values"]),
-        balanced_packtail=balanced_packtail,
+        num_max_tokens_per_rank=512 if token_int8 else max(config["bs_values"]),
         mma_type="int8xint4" if liquid else "fp8xfp4",
         ranks_per_node=int(os.environ["LOCAL_WORLD_SIZE"]),
         **{k: v for k, v in model.items() if k not in ("shared_intermediate_hidden", "shared_output_rounding", "activation_clamp")},

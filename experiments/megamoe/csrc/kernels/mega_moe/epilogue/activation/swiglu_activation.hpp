@@ -62,7 +62,7 @@ __aicore__ inline void RunSwiGLU(const GatedActivationTileContext<InputType>& co
 #ifdef DEEPEP_EP32_TOKEN_INT8
             AscendC::Reg::RegTensor<float> tokenScale;
             AscendC::Reg::DataCopy<float, AscendC::Reg::LoadDist::DIST_BRC_B32>(
-                tokenScale, reinterpret_cast<__ubuf__ float*>(128U * 1024U) + rowIndex * 8U);
+                tokenScale, context.topkWeights + rowIndex * 8U);
             // FIX already includes the calibrated 1/128 weight multiplier.
             AscendC::Reg::Muls(tokenScale, tokenScale, 128.0f, fullMask);
 #endif

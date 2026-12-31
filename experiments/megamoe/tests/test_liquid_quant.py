@@ -227,7 +227,12 @@ def test_token_golden_contract():
     from deep_ep_experimental.megamoe.benchmark import load_config
     from deep_ep_experimental.megamoe.golden import contract
     cfg = dict(load_config("e640"), liquid=True)
-    for bs in (448, 512):
+    for bs in (1, 256, 448, 512):
         spec = contract(cfg, 32, bs, "int8", "ref-balanced", 0)
         assert spec["numerical_contract"] == "liquid_k64_token_int8_v1"
-        assert spec != contract(cfg, 32, bs, "bf16", "ref-balanced", 0)
+        if bs > 256:
+            assert spec != contract(cfg, 32, bs, "bf16", "ref-balanced", 0)
+        for routing in ("balanced", "random", "skewed", "random-balanced"):
+            other = contract(cfg, 32, bs, "int8", routing, 0)
+            assert other["numerical_contract"] == spec["numerical_contract"]
+            assert other != spec

@@ -584,7 +584,7 @@ struct UrmaWorkspace {
 Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
            uint64_t symmetric_address, int64_t symmetric_bytes, const std::string& backend, int64_t topk_weights_type,
-           int64_t private_offset, uint32_t domain, Plan* base_plan, bool balanced_packtail)
+           int64_t private_offset, uint32_t domain, Plan* base_plan, bool packtail_root)
     : backend_(backend == "urma" ? Backend::Urma : Backend::Mte),
       topk_weights_type_(topk_weights_type),
       ffts_(ffts),
@@ -617,13 +617,13 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
         TORCH_CHECK(shared_experts >= 0 && shared_experts <= 8 && (is_a8w4 || shared_experts == 0),
                     "Plan shared experts require W4A8, with count in [0,8]");
     }
-    TORCH_CHECK(!balanced_packtail || backend == "ep32", "Balanced PackTail requires EP32");
+    TORCH_CHECK(!packtail_root || backend == "ep32", "EP32 PackTail requires EP32");
     if (backend == "ep32") {
         TORCH_CHECK(world == 32 && ranks_per_node == 16 && max_tokens <= 512 && is_a8w4 && topk_weights_type == 0,
                     "Invalid hierarchical EP32 plan");
         ep32_ = std::make_unique<megamoe_ep32::Plan>(example, intermediate, topk, experts, world, max_tokens,
             shared_experts, ranks_per_node, symmetric_address, symmetric_bytes, private_offset, domain,
-            base_plan ? base_plan->ep32_.get() : nullptr, balanced_packtail);
+            base_plan ? base_plan->ep32_.get() : nullptr, packtail_root);
         return;
     }
     const auto required = buffer_size(world, experts, max_tokens, topk, example.size(1), backend, topk_weights_type);
@@ -771,10 +771,10 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     const int64_t stored = routed_table ? 1 : experts_;
     const bool packTail = liquid && weight1.size(2) == h * 17 / 32;
     TORCH_CHECK(!tokenInt8 || packTail, "Per-token INT8 requires PackTail weights");
-    const bool balanced = tokenInt8 && ep32_ && ep32_->balanced_packtail();
+    TORCH_CHECK(!tokenInt8 || (ep32_ && ep32_->packtail_root()), "EP32 per-token INT8 requires the capacity-512 root");
     TORCH_CHECK(!packTail || (shared_experts_ == 0 && experts_ == 20 && topk_ == 8 &&
-                 (balanced ? (bs >= 1 && bs <= 512) : (bs == 448 || bs == 512))),
-                "PackTail requires E640 S0 TopK8, BS448/512 or a balanced INT8 root for BS1..512");
+                 (tokenInt8 ? (bs >= 1 && bs <= 512) : (bs == 448 || bs == 512))),
+                "PackTail requires E640 S0 TopK8, BS448/512 or an INT8 root for BS1..512");
     TORCH_CHECK(weight1.sizes() == torch::IntArrayRef({stored, hidden, packTail ? h * 17 / 32 : is_a8w4_ ? h / 2 : h}) &&
                     weight2.sizes() == torch::IntArrayRef({stored, h, packTail ? intermediate_ * 17 / 32 : is_a8w4_ ? intermediate_ / 2 : intermediate_}),
                 "Routed weight shape differs from plan");
@@ -810,9 +810,9 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         (urma && !shared_is_bf16) ||
         (ep32_ && has_shared && shared_weight1->scalar_type() == c10::ScalarType::Float8_e4m3fn);
     TORCH_CHECK(!liquid || (ep32_ && (!prequantized || tokenInt8) && !routed_table && !shared_table && !shared_fp8 &&
-                           (bs > 256 || (balanced && bs > 0)) && bs <= 512 && h == 4096 && intermediate_ == 1536 &&
+                           (bs > 256 || (tokenInt8 && bs > 0)) && bs <= 512 && h == 4096 && intermediate_ == 1536 &&
                            weight1.scalar_type() == torch::kUInt8 && weight2.scalar_type() == torch::kUInt8),
-                "Liquid W4A8 requires EP32 BF16 or PackTail INT8 input, H4096/I1536 and 257..512 tokens or balanced INT8 BS1..512");
+                "Liquid W4A8 requires EP32 BF16 or PackTail INT8 input, H4096/I1536 and 257..512 tokens or INT8 BS1..512");
     int64_t shared_i = intermediate_;
     if (has_shared) {
         CheckTensor(*shared_weight1, 3, "shared_weight1");

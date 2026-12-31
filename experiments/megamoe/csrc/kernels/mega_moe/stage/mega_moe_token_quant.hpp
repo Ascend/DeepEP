@@ -139,18 +139,8 @@ __aicore__ inline void PackFp8LocalTokens(const WorkRange& range, uint32_t hidde
                           .template ReinterpretCast<uint8_t>();
         WaitFlag<HardEvent::MTE3_MTE2>(event);
         DataCopyPad(buffer, input[row * hidden], {1U, hidden, 0U, 0U, 0U}, {false, 0U, 0U, 0U});
-#ifdef DEEPEP_EP32_TOKEN_INT8
-        // Keep the 128-byte scale slot for wire compatibility. Read exactly one
-        // float from the producer, including on the last row of the allocation.
-        auto pad = buffer[config.quantTokenAlignBytes + 32U].template ReinterpretCast<int32_t>();
-        Duplicate<int32_t>(pad, 0, 24U);
-        DataCopyPad(buffer[config.quantTokenAlignBytes], scales[row * 4U], {1U, 4U, 0U, 0U, 0U},
-                    {true, 0U, 0U, 0U});
-        SyncFuncStatic<HardEvent::V_MTE3, SYNC_EVENT_ID5>();
-#else
         DataCopyPad(buffer[config.quantTokenAlignBytes], scales[row * scaleBytes], {1U, scaleBytes, 0U, 0U, 0U},
                     {false, 0U, 0U, 0U});
-#endif
 #ifndef DEEPEP_MEGAMOE_ROCE
         if constexpr (TopkWeightsPrefetch) {
             // FP8 direct input bypasses QuantizeLocalTokens' BF16 branch, but

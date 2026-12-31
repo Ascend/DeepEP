@@ -152,7 +152,7 @@ HOST_DEVICE uint32_t HostExpertMultiplier(uint32_t experts)
 }
 HOST_DEVICE uint32_t PartialStride(uint32_t hidden)
 {
-#ifdef DEEPEP_EP32_TOKEN_EPOCH
+#ifdef DEEPEP_EP32_TOKEN_INT8
     // Each HNS Write starts on a packet boundary. The 32-byte suffix is
     // the final fragment. The arena already reserves a full FP32 plane.
     return (hidden + 512U) / sizeof(float);
@@ -248,7 +248,7 @@ HOST_DEVICE uint32_t HierarchicalCombineOwnerCount(const MegaMoeTilingData* t)
 {
     const bool prefill = UseHierarchicalRoce(t) && t->bs > 256U && t->aicNum == 28U &&
                          t->h == 4096U && t->hiddenDim == 3072U && t->moeExpertPerRank == 20U && t->topK == 8U;
-#ifdef DEEPEP_EP32_TOKEN_EPOCH
+#ifdef DEEPEP_EP32_TOKEN_INT8
     // QP1..28 are reserved by the EP32 session. Only QP1 needs a control line.
     const uint32_t lanes = t->aicNum < 28U ? t->aicNum : 28U;
 #else
@@ -270,7 +270,8 @@ HOST_DEVICE bool IsDsvSharedCombineShape(const MegaMoeTilingData* t)
 
 HOST_DEVICE bool UseAiv0CombineOwners(const MegaMoeTilingData* t)
 {
-#ifdef DEEPEP_EP32_PACK_GROUP
+#if defined(DEEPEP_EP32_TOKEN_INT8) || defined(DEEPEP_EP32_PACK_GROUP)
+    // AIV1 owns the return QPs even when AIV0 wins a local send task.
     return false;
 #endif
     return UseHierarchicalRoce(t) && !t->bf16Decode &&
@@ -775,7 +776,7 @@ struct PeermemInfo {
     GM_ADDR hierarchicalControlPtr{nullptr};
     GM_ADDR gatewayPayloadReadyPtr{nullptr};
     GM_ADDR combinePartialSendPtr{nullptr};
-#if defined(DEEPEP_EP32_BALANCED_PACKTAIL) && defined(DEEPEP_MEGAMOE_TIMER)
+#if defined(DEEPEP_EP32_TOKEN_INT8) && defined(DEEPEP_MEGAMOE_TIMER)
     // Only 84 core banks are active. Keep sparse diagnostics in the unused timer banks.
     GM_ADDR flowTimer = nullptr;
     __aicore__ inline void flow(uint32_t row, uint32_t col, uint64_t value) const
@@ -887,7 +888,7 @@ struct PeermemInfo {
 };
 
 #if defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
-#if defined(DEEPEP_EP32_BALANCED_PACKTAIL)
+#if defined(DEEPEP_EP32_TOKEN_INT8)
 // One [source][token] inbox per rank directly before arena.route. The
 // dedicated EP32 root reserves both regions before the route arena.
 constexpr uint32_t HEAD_PACKETS = 9U;

@@ -1015,7 +1015,7 @@ def test_liquid_rejects_incompatible_buffer_before_allocating(backend, monkeypat
     assert not backend.events
 
 
-def test_balanced_packtail_inbox(backend, monkeypatch):
+def test_packtail_inbox(backend, monkeypatch):
     monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "ep32")
     ext, core = backend.ext, api.require_native("MegaMoE")
     for field in ("combine_reduce_version", "combine_qps", "dispatch_qps", "dispatch_workers"):
@@ -1033,20 +1033,14 @@ def test_balanced_packtail_inbox(backend, monkeypatch):
     def create(**kw):
         return api.SymmBuffer(group, 640, 512, 8, 4096, 1536, mma_type="int8xint4", **kw)
 
-    normal = create()
-    assert normal.num_bytes == 2 << 20
-    assert "balanced_packtail" not in normal._plan.options
-    normal.destroy()
-    b = create(balanced_packtail=True)
+    b = create()
     assert b.num_bytes == 106 << 20
     assert b._arena[0] == (0, 128, (104 << 20) + 1024)
-    assert b._plan.options["balanced_packtail"]
+    assert b._plan.options["packtail_root"]
     assert b._runtime.backend == "ep32_packtail"
     with pytest.raises(ValueError, match="dedicated"):
         create(base=b)
     b.destroy()
-    with pytest.raises(ValueError, match="dedicated"):
-        create(balanced_packtail=True, num_shared_experts=1)
 
 
 def test_packtail_buffered_input(backend, monkeypatch):
@@ -1066,7 +1060,6 @@ def test_packtail_buffered_input(backend, monkeypatch):
     codes, scales = captured[0]
     assert codes.shape == y.shape and scales.shape == (448,)
     assert np.shares_memory(codes.data, b.x.data) and np.shares_memory(scales.data, b.x_sf.data)
-    b._plan_options = {"balanced_packtail": True}
     for bs in (1, 2, 63, 64, 256, 257, 448, 512):
         int8_int4_mega_moe(Tensor(np.zeros((bs, 4096)), "bfloat16"), w, b)
         codes, scales = captured[-1]

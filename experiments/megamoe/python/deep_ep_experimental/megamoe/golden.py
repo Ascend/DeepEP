@@ -33,8 +33,8 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
     if input_kind not in ("bf16", "fp8", "int8") or routing not in ("balanced", "random", "skewed", "random-balanced", "ref-balanced"):
         raise ValueError("Invalid Golden input/routing")
     if input_kind == "int8" and (not config.get("liquid") or config["model"]["num_shared_experts"]
-                                or not 1 <= bs <= 512 or routing != "ref-balanced"):
-        raise ValueError("INT8 input requires PackTail S0 and ref-balanced")
+                                or not 1 <= bs <= 512):
+        raise ValueError("INT8 input requires PackTail S0 and BS1..512")
     token_indices(bs, check_tokens)
     # 权重/输入或参考算法变化自动失效；编译参数、性能轮数不影响 Golden。
     source = inspect.getsource(numerics) + inspect.getsource(reference) + inspect.getsource(inputs) + Path(__file__).read_text(encoding="utf-8")

@@ -15,9 +15,6 @@
 #include "kernels/mega_moe_ep32/direct96/layout.hpp"
 #endif
 
-#if defined(DEEPEP_EP32_BALANCED_PACKTAIL)
-#include "kernels/mega_moe_ep32/stage/mega_moe_balanced_gmm.hpp"
-#endif
 namespace MegaMoeImpl {
 
 #ifdef DEEPEP_EP32_NATIVE
@@ -233,23 +230,6 @@ private:
     {
         return e + DEEPEP_EP32_PACK_AIV0_TAIL >= commonConfig_.moeExpertPerRank;
     }
-#ifdef DEEPEP_EP32_TOKEN_PIPELINE
-    // Dispatch preserves source-rank order in each M tile. Start at the
-    // remote half, then walk by one complete round of physical workers.
-    template <class Job>
-    __aicore__ inline WorkRange RemoteFirst(const Job& job, uint32_t rows, uint32_t prefix) const
-    {
-        const uint32_t n = job.totalJobs;
-        const uint32_t index = (job.jobIndex + n - prefix % n) % n;
-        if (index >= rows) return {0U, 0U};
-        return {commonConfig_.rankId < 16U ? rows - 1U - index : index, 1U + (rows - 1U - index) / n};
-    }
-    template <class Job>
-    __aicore__ inline int32_t RemoteStep(const Job& job) const
-    {
-        return commonConfig_.rankId < 16U ? -static_cast<int32_t>(job.totalJobs) : static_cast<int32_t>(job.totalJobs);
-    }
-#endif
     __aicore__ inline void SendTail()
     {
         static_assert(DEEPEP_EP32_PACK_AIV0_TAIL <= 20U);
@@ -262,11 +242,7 @@ private:
             const uint32_t total = Get<M_VALUE>(state.problemShape);
             for (uint32_t offset = 0; offset < total; offset += GMM1_TILE_M) {
                 const uint32_t rows = total-offset < GMM1_TILE_M ? total-offset : GMM1_TILE_M;
-#ifdef DEEPEP_EP32_TOKEN_PIPELINE
-                const auto owned = RemoteFirst(job, rows, state.globalTokenStartIndex + offset);
-#else
                 const auto owned = GetRotatedBalancedTokenRange(rows,job.jobIndex,job.totalJobs,state.globalTokenStartIndex+offset);
-#endif
                 if (!owned.count) continue;
                 WaitUntilGmFlagAtLeast(GetTokenCombineReadyCounter(params_,e,offset),
                                         GetTokenCombineProducerCount(commonConfig_,job,rows));
@@ -275,11 +251,7 @@ private:
                 timer_.SetSlice(e,offset+owned.start,owned.count);
                 const auto issue = timer_.IssueStart();
 #endif
-#ifdef DEEPEP_EP32_TOKEN_PIPELINE
-                combinePipeline_.IssueSlice(commonConfig_, params_, state, offset, owned, RemoteStep(job));
-#else
                 combinePipeline_.IssueSlice(commonConfig_,params_,state,offset,owned);
-#endif
 #ifdef DEEPEP_MEGAMOE_TIMER
                 timer_.RecordIssue(AscendTimer::AIV_COMBINE,issue);
                 timer_.ClearSlice();
@@ -396,7 +368,6 @@ private:
                params_.workspaceInfo.metaInfoPtr && params_.workspaceInfo.gmm2ReadyPtr && params_.workspaceInfo.routedConsumedPtr &&
                waveCombineJob_.totalJobs == 28U && RoutedPipeline() != nullptr;
     }
-
 
 #endif
     __aicore__ inline void RunGmm1ActivationForExpert(ExpertLoopState& state, GMMAddrInfo& gmmAddrInfo,
@@ -774,15 +745,7 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
     if (TakeLastCombine(begin.expertIdx, cursor.done, rows)) return true;
 #endif
 #ifdef DEEPEP_EP32_PACK_AIV0_TAIL
-#if defined(DEEPEP_EP32_BALANCED_PACKTAIL)
-    // Exclusive producer ownership per expert, only after the AIV0 compute completion.
-    if (begin.expertIdx >= 8U || begin.expertIdx < 2U) {
-        issued = false;
-        return true;
-    }
-#else
     if (InTail(begin.expertIdx)) return true;
-#endif
 #endif
     auto combineJob = waveCombineJob_;
     if (combineJob.totalJobs != 0U && combineJob.jobIndex < combineJob.totalJobs) {
@@ -798,10 +761,6 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
     WorkRange owned = GetWaveCombineOwnedRange(combineJob, rows, begin.globalTokenIndex);
 #ifdef DEEPEP_MEGAMOE_ROCE
     int32_t step = 1;
-#ifdef DEEPEP_EP32_TOKEN_PIPELINE
-    owned = RemoteFirst(combineJob, rows, begin.globalTokenIndex);
-    step = RemoteStep(combineJob);
-#endif
 #ifdef DEEPEP_EP32_NATIVE
     if (schedule_.cores == 28U && rows > 28U && rows <= 56U) {
         // Small-batch dispatch stores rows in ascending source rank. Start at the remote end.
@@ -828,11 +787,7 @@ __aicore__ inline bool MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::TryRunR
 #endif
     ExpertLoopState state = CreateExpertLoopState(commonConfig_);
     state.expertIdx = begin.expertIdx;
-#if defined(DEEPEP_EP32_BALANCED_PACKTAIL)
-    state.globalTokenStartIndex = begin.expertIdx * PackTailDispatch::pitch;
-#else
     state.globalTokenStartIndex = begin.globalTokenIndex - begin.tokenIndexInExpert;
-#endif
 #ifndef DEEPEP_MEGAMOE_ROCE
     timer_.SetWave(static_cast<int64_t>(cursor.wave));
 #endif
@@ -899,21 +854,13 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     while (OpeningPriority() && dispatch.expertIdx < dispatchEnd && dispatchGroups < WaveGroups(0U))
         DispatchNextExpertSlice(dispatch, dispatchGroups, dispatchWave);
 #else
-#if defined(DEEPEP_EP32_BALANCED_PACKTAIL)
-    dispatch.expertIdx = dispatchEnd;
-#else
     if (!params_.tilingData->bf16Decode) DispatchNextExpertSlice(dispatch, dispatchGroups, dispatchWave);
-#endif
 #endif
     const bool early = UseInputEarlyClosure(params_.tilingData, params_.inputScaleGmAddr != nullptr);
     bool readersDone = dispatch.expertIdx >= dispatchEnd;
     if (early && readersDone) PublishCoreClosure(params_, countWorkspace_.blockIdx, false);
 #endif
-#if defined(DEEPEP_EP32_BALANCED_PACKTAIL)
-    bool hasActivation = false;
-#else
     bool hasActivation = NextAivSlice(activation, true);
-#endif
     bool hasCombine = NextAivSlice(combine, false);
     SharedActivationCursor shared{};
 #ifdef DEEPEP_MEGAMOE_ROCE
@@ -1010,12 +957,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
                 TryProgressHierarchicalReducedCombine(commonConfig_, params_, this->hierarchicalCombine_,
                                                       waveCombineJob_.jobIndex, HierarchicalRoceScratch(params_), 1U, 4U);
 #endif
-#ifdef DEEPEP_EP32_TOKEN_PIPELINE
-            // Interleave a bounded gateway turn between ready expert slices.
-            if (!issued || !combinePipeline_.Independent() || combine.slice.begin.expertIdx < 4U) continue;
-#else
             continue;
-#endif
         }
 #ifdef DEEPEP_MEGAMOE_ROCE
 
@@ -1058,22 +1000,11 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
                 }
             }
 #else
-#ifdef DEEPEP_EP32_TOKEN_PIPELINE
-            if (!combinePipeline_.Independent()) DrainCombine();
-#else
             DrainCombine();
-#endif
 #ifdef DEEPEP_MEGAMOE_TIMER
             const auto progressStart = timer_.IssueStart();
 #endif
-#ifdef DEEPEP_EP32_TOKEN_PIPELINE
-            auto* nextActivation = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.flagGmmToEpiloguePtr) +
-                                   gmmExecutionConfig_.blockJob.jobIndex * INT_CACHELINE;
-            if (TryProgressHierarchicalReducedCombine(commonConfig_, params_, progress, lane, scratch,
-                    1U, issued ? 4U : 1U, hasActivation ? nextActivation : nullptr, readySequence)) {
-#else
             if (TryProgressHierarchicalReducedCombine(commonConfig_, params_, progress, lane, scratch)) {
-#endif
 #ifdef DEEPEP_MEGAMOE_TIMER
                 timer_.RecordIssue(AscendTimer::AIV_GATEWAY_PROGRESS, progressStart);
 #endif
@@ -1081,9 +1012,6 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
             }
 #endif
         }
-#endif
-#ifdef DEEPEP_EP32_TOKEN_PIPELINE
-        if (issued) continue;
 #endif
         // 没有可执行任务才退避；不能进入 Combine 的阻塞等待，否则可能挡住 GMM2 所需的 SwiGLU。
         int64_t start = AscendC::GetSystemCycle();
@@ -1208,220 +1136,6 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
 {
     // GMM1/GMM2 交错流水只记录一次阶段入口，各 Wave 完成轮次由独立计数记录。
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::MOE_GMM1_ACTIVATION);
-#if defined(DEEPEP_EP32_BALANCED_PACKTAIL)
-    DispatchBuffInit();
-    if constexpr (g_coreType == AIV && CombineQuantMode == COMBINE_NO_QUANT) {
-        if (GetSubBlockIdx() == 1U) {
-            auto send = [&](unsigned g) __aicore__ {
-                AivJobContext job{.jobIndex = g, .totalJobs = 16U};
-                auto* home = HeadBase(params_.peermemInfo, commonConfig_.rankId);
-                const unsigned epoch = params_.tilingData->hierarchicalSequence;
-                unsigned pending = (1U << 2U) - 1U;
-                while (pending) {
-                    unsigned todo = pending;
-                    while (todo) {
-                        unsigned e = __builtin_ctz(todo);
-                        todo &= todo - 1;
-                        if (ReadGmByPassDCache(GetTokenCombineReadyCounter(params_, e, 0U)) < 16) continue;
-                        DataSyncBarrier<MemDsbT::DDR>();
-                        const unsigned both = PackTailDispatch::await(home, PackTailDispatch::sealOffset(e), epoch);
-                        const unsigned n = (both & 65535U) + (both >> 16U);
-                        if (n > PackTailDispatch::pitch) trap();
-                        pending &= ~(1U << e);
-                        const auto owned = RemoteFirst(job, n, e * PackTailDispatch::pitch);
-                        if (!owned.count) continue;
-                        auto state = CreateExpertLoopState(commonConfig_);
-                        state.expertIdx = e;
-                        state.globalTokenStartIndex = e * PackTailDispatch::pitch;
-#ifdef DEEPEP_MEGAMOE_TIMER
-                        timer_.SetWave(e);
-                        timer_.SetSlice(e, owned.start, owned.count);
-                        const auto t0 = timer_.IssueStart();
-#endif
-                        combinePipeline_.IssueSlice(commonConfig_, params_, state, 0U, owned, RemoteStep(job));
-#ifdef DEEPEP_MEGAMOE_TIMER
-                        timer_.RecordIssue(AscendTimer::AIV_COMBINE, t0);
-                        timer_.ClearSlice();
-#endif
-                    }
-                }
-                DrainCombine();
-                PipeBarrier<PIPE_ALL>();
-                DataSyncBarrier<MemDsbT::DDR>();
-                timer_.SetWave(AscendTimer::NO_WAVE);
-            };
-            PackTailDispatch::run(params_, commonConfig_, countWorkspace_.blockIdx, g_winRankAddr_,
-                                  this->hierarchicalCombine_, countWorkspace_, send);
-            ProcessAiv1PriorityStages(gmm1TileReadySequence);
-            return;
-        }
-    }
-    {
-        // AIV1 returned above. Acquire the genuine distributed rank counts
-        // for all 20 experts. Never use fixture prefixes as input addresses.
-        PackTailGmm::Plan plan{};
-        auto& w = params_.workspaceInfo;
-        plan.lane = gmmExecutionConfig_.blockJob.jobIndex;
-        plan.bs = commonConfig_.tokenNum;
-        plan.links = &params_.peermemInfo;
-        if ((!plan.bs || plan.bs > 512U) || sharedExpertNum_ || gmmExecutionConfig_.blockJob.totalJobs != 28 ||
-            gmmExecutionConfig_.isPerExpertWeightTensor || commonConfig_.moeExpertPerRank != 20)
-            trap();
-        plan.home = HeadBase(params_.peermemInfo, commonConfig_.rankId);
-        plan.seq = params_.tilingData->hierarchicalSequence;
-        for (unsigned e = 0; e <= 20; ++e) plan.rows[e] = e * PackTailDispatch::pitch;
-        plan.strideD = syncWorkspaceLayout_.dispatchFlagSlotCountPerExpert;
-        plan.strideQ = syncWorkspaceLayout_.activationFlagSlotCountPerExpert;
-        plan.strideR = GetMGroupCountForRows(params_.tilingData->maxOutputSize, L1_TILE_M_256) * INT_CACHELINE;
-        plan.dispatch = reinterpret_cast<__gm__ int32_t*>(w.flagDispatchToGmm1Ptr);
-        plan.up = reinterpret_cast<__gm__ int32_t*>(w.flagGmmToEpiloguePtr);
-        plan.quant = reinterpret_cast<__gm__ int32_t*>(w.flagActivationToGmm2Ptr);
-        plan.down = GetTokenCombineReadyCounter(params_, 0, 0);
-        plan.x = w.dispatchRevDataPtr;
-        plan.sx = w.dispatchRevScalePtr;
-        plan.act = w.gmm1MmadResPtr;
-        plan.q = w.activationQuantDataPtr;
-        plan.qs = w.activationQuantScalePtr;
-        plan.y = w.gmm2MmadResPtr;
-        plan.w1 = GetTensorAddr(0, moeWeightTensorListAddrs_.weight1);
-        plan.sw1 = GetTensorAddr(0, moeWeightTensorListAddrs_.weightScales1);
-        plan.w2 = GetTensorAddr(0, moeWeightTensorListAddrs_.weight2);
-        plan.sw2 = GetTensorAddr(0, moeWeightTensorListAddrs_.weightScales2);
-        plan.clamp = params_.tilingData->clampLimit;
-#ifdef DEEPEP_MEGAMOE_TIMER
-        plan.m = &params_.peermemInfo;
-#endif
-        PackTailGmm::run(plan);
-        // AIV0 only. The GMM epilogue has relinquished the entire local UB and its
-        // WBUF/FIX credits. The same PE cannot run the next generation until closure.
-        if constexpr (g_coreType == AIV) {
-            if (GetSubBlockIdx() != 0U) trap();
-            PipeBarrier<PIPE_ALL>();
-            DataSyncBarrier<MemDsbT::DDR>();
-            constexpr unsigned first = 8U;
-            const unsigned active = plan.active();
-            const auto job = waveCombineJob_;
-            if (job.totalJobs != 28U || job.jobIndex != plan.lane) trap();
-            uint32_t pending = (active > first) ? ((1U << active) - (1U << first)) : 0U;
-            // No inter-AIV UB exchange. All 16 real D epilogues publish to
-            // the local rank's ready counter only after MTE3 and a DDR fence.
-            while (pending) {
-                uint32_t sweep = pending;
-                while (sweep) {
-                    const unsigned e = __builtin_ctz(sweep);
-                    sweep &= sweep - 1U;
-                    auto* completed = GetTokenCombineReadyCounter(params_, e, 0U);
-                    if (AscendC::ReadGmByPassDCache(completed) < 16) continue;
-                    DataSyncBarrier<MemDsbT::DDR>();
-                    const unsigned n = plan.height(e);
-                    if (GetTokenCombineProducerCount(commonConfig_, job, n) != 16U) trap();
-                    auto owned = RemoteFirst(job, n, e * PackTailDispatch::pitch);
-                    const unsigned left = plan.left[e];
-                    const bool rev = commonConfig_.rankId < 16U;
-                    unsigned remote = 0;
-                    if (owned.count) {
-                        if (rev && owned.start >= left) remote = 1U + (owned.start - left) / 28U;
-                        if (!rev && owned.start < left) remote = 1U + (left - 1U - owned.start) / 28U;
-                        if (remote > owned.count) trap();
-
-                        owned.count = remote;
-                    }
-                    pending &= ~(1U << e);
-                    if (!owned.count) continue;
-                    auto state = CreateExpertLoopState(commonConfig_);
-                    state.expertIdx = e;
-                    state.globalTokenStartIndex = e * PackTailDispatch::pitch;
-                    if (!combinePipeline_.Enabled(params_)) trap();
-#ifdef DEEPEP_MEGAMOE_TIMER
-                    timer_.SetWave(e);
-                    timer_.SetSlice(e, owned.start, owned.count);
-                    const auto issuedAt = timer_.IssueStart();
-#endif
-                    combinePipeline_.IssueSlice(commonConfig_, params_, state, 0U, owned, RemoteStep(job));
-#ifdef DEEPEP_MEGAMOE_TIMER
-                    timer_.RecordIssue(AscendTimer::AIV_COMBINE, issuedAt);
-                    timer_.ClearSlice();
-#endif
-                }
-            }
-            DrainCombine();
-            PipeBarrier<PIPE_ALL>();
-            // The original result ring has retired. Each pair (e,s) maps
-            // to one lane. No other AIV pushes these local contributions.
-            unsigned turns = 0;
-            for (unsigned item = job.jobIndex; item + first * 16U < active * 16U; item += 28U) {
-                const unsigned e = first + item / 16U;
-                const unsigned s = (item + e * 5U) & 15U;
-                const unsigned n = plan.height(e);
-                const auto& gm = params_.peermemInfo;
-                const auto desc = ReadGmByPassDCache(PackTailDispatch::word(HyMap(gm), 262144U + (e * 16U + s) * 64U));
-                if (uint32_t(desc >> 32U) != plan.seq) trap();
-                const unsigned v = unsigned(desc);
-                unsigned count = v >> 16U;
-                if (!count) continue;
-                if (count > 16U || (v & 65535U) < e * PackTailDispatch::pitch) trap();
-                unsigned at = (v & 65535U) - e * PackTailDispatch::pitch;
-                if (commonConfig_.rankId >= 16U) {
-                    if (at < PackTailDispatch::pitch - n + plan.left[e]) trap();
-                    at -= PackTailDispatch::pitch - n;
-                } else if (at + count > plan.left[e])
-                    trap();
-                if (at + count > n) trap();
-                const unsigned peer = (commonConfig_.rankId & 16U) | s;
-                const auto offset = HeadOffset(gm, e) + 262144U + (commonConfig_.rankId & 15U) * 16U * 8192U;
-                GlobalTensor<uint32_t> input, out;
-                input.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(HeadBase(gm, 12U + e) + 262144U) + at * 2048U);
-                out.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(GetRankWinAddrWithOffset(peer, offset)));
-#ifdef DEEPEP_MEGAMOE_TIMER
-                timer_.SetWave(e);
-                timer_.SetSlice(e, at, count);
-                const auto sentAt = timer_.IssueStart();
-                gm.flow(14900U + e * 16U + s, 0, plan.seq);
-                gm.flow(14900U + e * 16U + s, 1, job.jobIndex);
-                gm.flow(14900U + e * 16U + s, 2, at);
-                gm.flow(14900U + e * 16U + s, 3, count);
-#endif
-                if (BorrowedResult(commonConfig_.rankId, peer)) {
-                    // 32B non-payload descriptor. Same group and same peer as
-                    // the contiguous push. No storage overlaps either 64K bank.
-                    LocalTensor<uint64_t> offer(TPosition::VECCALC, 133120U, 4U);
-                    offer.SetValue(0U, (uint64_t(plan.seq) << 32U) | (count << 16U) | at);
-                    GlobalTensor<uint64_t> slot;
-                    const unsigned delta = 655360U + 64U * (16U * e + (commonConfig_.rankId & 15U));
-                    slot.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(
-                        GetRankWinAddrWithOffset(peer, HyMap(gm) - gm.rankSyncInWorldPtr + delta)));
-                    SyncFuncStatic<HardEvent::S_MTE3, SYNC_EVENT_ID2>();
-                    DataCopy(slot, offer, 4U);
-                    SyncFuncStatic<HardEvent::MTE3_S, SYNC_EVENT_ID2>();
-#ifdef DEEPEP_MEGAMOE_TIMER
-                    gm.flow(14900U + e * 16U + s, 5, 1U);
-#endif
-                } else
-                    for (unsigned j = 0; j < count; j += 8U) {
-                        TEventID bank = static_cast<TEventID>(turns & 1U);
-                        if (turns >= 2) WaitFlag<HardEvent::MTE3_MTE2>(bank);
-                        unsigned size = (count - j > 8U ? 8U : count - j) * 2048U;
-                        LocalTensor<uint32_t> data(TPosition::VECCALC, (turns & 1U) * 65536U, 16384U);
-                        DataCopy(data, input[j * 2048U], size);
-                        SyncFuncStatic<HardEvent::MTE2_MTE3, SYNC_EVENT_ID2>();
-                        DataCopy(out[j * 2048U], data, size);
-                        SetFlag<HardEvent::MTE3_MTE2>(bank);
-                        ++turns;
-                    }
-#ifdef DEEPEP_MEGAMOE_TIMER
-                timer_.RecordIssue(AscendTimer::AIV_COMBINE, sentAt);
-                timer_.ClearSlice();
-#endif
-            }
-            for (unsigned j = 0; j < turns && j < 2; ++j) WaitFlag<HardEvent::MTE3_MTE2>(static_cast<TEventID>(j));
-
-            PipeBarrier<PIPE_ALL>();
-            DataSyncBarrier<MemDsbT::DDR>();
-            timer_.SetWave(AscendTimer::NO_WAVE);
-        }
-        return;
-    }
-#else
     uint64_t gmm1Count = 0U;
     uint64_t gmm2Count = 0U;
 #ifndef DEEPEP_EP32_NATIVE
@@ -1699,7 +1413,6 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
 #endif
 #endif
     timer_.SetWave(AscendTimer::NO_WAVE);
-#endif
 }
 
 template <TemplateMegaMoeA8W4WaveTypeClass>

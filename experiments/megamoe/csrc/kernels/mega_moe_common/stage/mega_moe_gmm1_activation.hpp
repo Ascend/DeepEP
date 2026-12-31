@@ -544,14 +544,8 @@ __aicore__ inline void Gmm1Aiv1EpilogueTileA8W4(ActivationQuantOp& activationQua
         return;
     }
 #ifdef DEEPEP_MEGAMOE_ROCE
-#ifdef DEEPEP_EP32_TOKEN_INT8
-    // A full N256 tile is one gate/up pair. Its contiguous UB image leaves
-    // the second 128 KiB region available for routed activation scales.
-    constexpr bool packed = true;
-#else
     const bool packed = packShortTile && Config::FUSED_GATE_UP && Get<N_VALUE>(actualShape) * 2 == L1_TILE_N &&
                         Get<M_VALUE>(actualShape) <= L1_TILE_M_128;
-#endif
     if (direct) {
         AscendC::CrossCoreWaitFlag<4, PIPE_V>(ROUTED_FIX_READY);
     } else
@@ -578,13 +572,6 @@ __aicore__ inline void Gmm1Aiv1EpilogueTileA8W4(ActivationQuantOp& activationQua
             auto pair = l0cOutGm.Slice(Te::MakeCoord(mLoc, gateLoc),
                                        Te::MakeShape(Get<M_VALUE>(actualShape), 2 * Get<N_VALUE>(actualShape)));
             AscendC::Te::Copy(copyGm2Ub, tensorBlockUbFirst, pair);
-#ifdef DEEPEP_EP32_TOKEN_INT8
-            AscendC::GlobalTensor<float> rowScales;
-            rowScales.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(gmmAddrInfo.aScaleGlobal) + mLoc * 32U);
-            AscendC::LocalTensor<float> scaleUb(AscendC::TPosition::VECCALC, 128U * 1024U, 256U * 8U);
-            AscendC::DataCopy(scaleUb, rowScales,
-                AscendC::DataCopyParams{static_cast<uint16_t>(Get<M_VALUE>(actualShape)),1U,3U,0U});
-#endif
         } else
 #endif
         {

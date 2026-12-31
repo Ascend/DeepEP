@@ -6,21 +6,13 @@
 // read the same packed parameter block through MegaMoeArgs so both launches
 // share one ABI, exactly like the LL dispatch entry.
 #pragma once
-#ifdef DEEPEP_EP32_BALANCED_PACKTAIL
-#if !defined(DEEPEP_EP32_TOKEN_INT8) || !defined(DEEPEP_EP32_INT64_IDS) || !defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
-#error "Balanced PackTail requires EP32 HNS 1825, per-token INT8 and INT64 routes"
+#ifdef DEEPEP_EP32_TOKEN_INT8
+#if !defined(DEEPEP_EP32_PACKTAIL) || !defined(DEEPEP_EP32_INT64_IDS) || !defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
+#error "EP32 per-token INT8 requires PackTail, INT64 route IDs and HNS 1825"
 #endif
-#endif
-#ifdef DEEPEP_EP32_PACKTAIL
+#elif defined(DEEPEP_EP32_PACKTAIL)
 #define DEEPEP_EP32_PACK_GROUP 1
-#if defined(DEEPEP_EP32_TOKEN_INT8) && defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825)
-#define DEEPEP_EP32_READY_RETURN 1
-#define DEEPEP_EP32_TOKEN_PIPELINE 1
-#define DEEPEP_EP32_TOKEN_EPOCH 1
-#define DEEPEP_EP32_PACK_AIV0_TAIL 3U
-#else
 #define DEEPEP_EP32_PACK_AIV0_TAIL 6U
-#endif
 #endif
 
 #include <cstddef>
@@ -35,8 +27,12 @@
 #include "kernels/mega_moe_common/common/mega_moe_constants.hpp"
 
 #if defined(__NPU_DEVICE__)
+#ifdef DEEPEP_EP32_TOKEN_INT8
+#include "kernels/mega_moe_ep32/packtail/forward.hpp"
+#else
 #include "mega_moe_wave_a8w4.hpp"
 #include "mega_moe_wave_a8w8.hpp"
+#endif
 #endif
 
 namespace MegaMoeEntry {
@@ -87,6 +83,11 @@ __aicore__ inline void MegaMoeBody(const MegaMoeArgs* args)
 {
     InitSocState();
     util_set_ffts_config(args->ffts);
+#ifdef DEEPEP_EP32_TOKEN_INT8
+    static_assert(IsA8W4 && FuseGateUp && !EarlyWeights);
+    MegaMoeImpl::PackTailForward op;
+    op.Run(*args);
+#else
     constexpr int32_t kDispatchE4M3 = 4;
     // The wave keeps its own tiling copy: Init takes a mutable pointer while the
     // SuperKernel argument block is read-only.
@@ -132,6 +133,7 @@ __aicore__ inline void MegaMoeBody(const MegaMoeArgs* args)
                 args->workspace, &tiling, nullptr);
         op.Process();
     }
+#endif
 }
 
 template <bool IsA8W4, bool FuseGateUp, bool EarlyWeights, uint32_t kSkSlot>

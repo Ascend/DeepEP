@@ -83,7 +83,7 @@ class SymmBuffer:
     num_experts is global; intermediate_hidden is the post-SwiGLU width.
     This Beta supports nonempty calls (with per-rank variable BS on URMA) and one in-flight operation per buffer.
     Use base to share one symmetric allocation and local Plan workspace across sequential configs.
-    balanced_packtail requires a dedicated E640 S0 root and the ref-balanced BS1..512 route contract.
+    E640 S0 per-token INT8 uses a dedicated capacity-512 EP32 root for every route distribution.
     """
 
     def __init__(
@@ -101,7 +101,6 @@ class SymmBuffer:
         *,
         ranks_per_node: int = 0,
         topk_weights_type: int = 0,
-        balanced_packtail: bool = False,
     ):
         import torch
         import torch.distributed as dist
@@ -136,10 +135,11 @@ class SymmBuffer:
             h_align, i_align = (256, 256) if urma else (64, 128)
             if hidden % h_align or intermediate_hidden % i_align:
                 raise ValueError(f"hidden must be divisible by {h_align}; intermediate_hidden by {i_align}")
-            if balanced_packtail and (base is not None or
-                    (size, num_experts, num_shared_experts, num_max_tokens_per_rank, num_topk, mma_type) !=
-                    (32, 640, 0, 512, 8, "int8xint4")):
-                raise ValueError("Balanced PackTail requires a dedicated EP32 E640 S0 INT8 buffer with capacity 512")
+            packtail_root = (self._backend_name == "ep32" and mma_type == "int8xint4" and
+                             (size, num_experts, num_shared_experts, num_topk, num_max_tokens_per_rank)
+                             == (32, 640, 0, 8, 512))
+            if packtail_root and base is not None:
+                raise ValueError("EP32 per-token INT8 requires a dedicated root")
             if mma_type == "int8xint4":
                 if (self._backend_name != "ep32" or hidden != 4096 or intermediate_hidden != 1536
                         or num_max_tokens_per_rank <= 256 or num_shared_experts > 1 or topk_weights_type != 0):
@@ -159,8 +159,8 @@ class SymmBuffer:
             if base is not None:
                 if not isinstance(base, SymmBuffer) or base._destroyed or base._runtime is None:
                     raise ValueError("Cannot reuse an invalid symmetric buffer")
-                if base._plan_options.get("balanced_packtail"):
-                    raise ValueError("Balanced PackTail requires a dedicated root")
+                if base._plan_options.get("packtail_root"):
+                    raise ValueError("EP32 PackTail requires a dedicated root")
                 base._runtime.ensure_alive()
                 if base._device != torch.device(f"npu:{npu_api().current_device()}"):
                     raise ValueError("base buffer must belong to the current device")
@@ -235,11 +235,11 @@ class SymmBuffer:
                     capacity = (capacity + self._native_reserved + alignment - 1) // alignment * alignment
                 _, controls, payload = ext._ep32_layout(
                     num_experts // size, num_max_tokens_per_rank, num_topk, hidden, _EP32_PROTOCOL)
-                if balanced_packtail:
+                if packtail_root:
                     # The receiver inbox precedes the regular, right-aligned route payload.
                     inbox = getattr(ext, "packtail_inbox_bytes", 0)
                     if inbox != 104 << 20:
-                        raise RuntimeError("Balanced PackTail inbox mismatch; reinstall the complete wheel")
+                        raise RuntimeError("EP32 PackTail inbox mismatch; reinstall the complete wheel")
                     capacity += inbox
                     payload += inbox
                 # All views launch serially on the runtime stream. Each gets its own control records.
@@ -258,8 +258,8 @@ class SymmBuffer:
                 if domain is None:
                     raise ValueError("EP32 control domains exhausted")
                 self._plan_options = dict(private_offset=offset, domain=domain)
-                if balanced_packtail:
-                    self._plan_options["balanced_packtail"] = True
+                if packtail_root:
+                    self._plan_options["packtail_root"] = True
                 if base is not None:
                     base._sync_ep32()
             self._allocate_inputs()
@@ -271,7 +271,7 @@ class SymmBuffer:
             signature = (_EP32_PROTOCOL, signature, self._native_reserved, self._capture_on_caller)
         collective_check(group, "input allocation", error, signature)
         if base is None:
-            runtime_backend = "ep32_packtail" if balanced_packtail else self._backend_name
+            runtime_backend = "ep32_packtail" if packtail_root else self._backend_name
             self._runtime = _MegaRuntime(group, capacity, _DEFAULT_TIMEOUT, backend=runtime_backend)
         else:
             self._runtime = base._runtime
