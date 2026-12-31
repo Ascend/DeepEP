@@ -568,12 +568,15 @@ __aicore__ inline ExpertTokenRange PlanNextExpertTokenRangeInWave(GM_ADDR expert
                                                                   const BlockWorkspaceContext& countWorkspace,
                                                                   uint32_t expertCount, uint32_t waveMGroupTarget,
                                                                   uint32_t& waveMGroupCount,
-                                                                  const ExpertTokenPosition& position)
+                                                                  const ExpertTokenPosition& position,
+                                                                  const uint32_t* cachedCounts)
 {
     ExpertTokenPosition plannedPosition = position;
     while (plannedPosition.expertIdx < expertCount && waveMGroupCount < waveMGroupTarget) {
-        uint32_t expertTokenCount = GetExpertTokenCountFromWorkspace(expertTokenCountWorkspace, countWorkspace,
-                                                                     expertCount, plannedPosition.expertIdx);
+        uint32_t expertTokenCount = cachedCounts != nullptr
+                                        ? cachedCounts[plannedPosition.expertIdx]
+                                        : GetExpertTokenCountFromWorkspace(expertTokenCountWorkspace, countWorkspace,
+                                                                           expertCount, plannedPosition.expertIdx);
         // 空专家或已完成专家不占用 WAVE 容量，继续寻找下一个非空专家。
         if (expertTokenCount == 0U || plannedPosition.tokenIndexInExpert >= expertTokenCount) {
             ++plannedPosition.expertIdx;
@@ -587,6 +590,17 @@ __aicore__ inline ExpertTokenRange PlanNextExpertTokenRangeInWave(GM_ADDR expert
         return range;
     }
     return {plannedPosition, plannedPosition};
+}
+
+template <uint32_t TileM>
+__aicore__ inline ExpertTokenRange PlanNextExpertTokenRangeInWave(GM_ADDR expertTokenCountWorkspace,
+                                                                  const BlockWorkspaceContext& countWorkspace,
+                                                                  uint32_t expertCount, uint32_t waveMGroupTarget,
+                                                                  uint32_t& waveMGroupCount,
+                                                                  const ExpertTokenPosition& position)
+{
+    return PlanNextExpertTokenRangeInWave<TileM>(expertTokenCountWorkspace, countWorkspace, expertCount,
+                                                 waveMGroupTarget, waveMGroupCount, position, nullptr);
 }
 
 // 轮询 GM 中的 int32 flag 直至等于期望值，并在两次读取之间加入短暂退避。

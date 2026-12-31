@@ -2,6 +2,7 @@
 // Modified by SimpleBright_Man 2026
 
 #include "plan.hpp"
+#include "plan_quantized_policy.hpp"
 #include "plan_urma.hpp"
 
 #include <cmath>
@@ -14,10 +15,55 @@
 #include "kernels/mega_moe/common/ascend_timer_v2.hpp"
 #include "kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
+#include "kernels/mega_moe/common/mega_moe_dedup_layout.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants_quant.hpp"
 #include "mega_moe_optimized_tiling.hpp"
 
 namespace deepep::megamoe {
+
+std::map<std::string, int64_t> Plan::route_info() const
+{
+    using namespace MegaMoeImpl;
+    TORCH_CHECK(launched_, "MegaMoE route info is available after forward");
+    if (used_optimized_ && optimized_tiling_) {
+        const auto& opt = *optimized_tiling_;
+        return {{"bs", opt.bs},
+                {"window", opt.numMaxTokensPerRank},
+                {"shared", opt.sharedExpertNum},
+                {"aic", opt.aicNum},
+                {"aiv", opt.blockAivNum},
+                {"block_dim", platform_.block_dim},
+                {"combine_quant_mode", opt.combineQuantMode},
+                {"wave_groups", opt.mGroupsPerWave},
+                {"panel_pipeline", opt.panelPipeline},
+                {"dedup", 0},
+                {"optimized", 1},
+                {"shared_fp8", shared_fp8_}};
+    }
+    const auto& t = used_dedup_ ? dedup_tiling_ : tiling_;
+    return {{"bs", t.bs},
+            {"window", t.numMaxTokensPerRank},
+            {"stride", DedupTokenCapacity(&t)},
+            {"shared", t.sharedExpertNum},
+            {"aic", t.aicNum},
+            {"aiv", t.blockAivNum},
+            {"block_dim", platform_.block_dim},
+            {"combine_quant_mode", t.combineQuantMode},
+            {"ep4_s0_prefill", t.ep4S0Prefill},
+            {"wave_groups", t.mGroupsPerWave},
+            {"ep4_ws_combine", !!(t.ep4S0Prefill & EP4_S0_WS_COMBINE)},
+            {"ep4_mxfp8_dedup_combine", !!(t.ep4S0ExpOpt & EP4_EXP_MXFP8_DEDUP_COMBINE)},
+            {"ep4_gmm2_n512", !!(t.ep4S0ExpOpt & EP4_EXP_GMM2_N512)},
+            {"ep4_w0_groups", DecodeEp4W0Groups(t.ep4S0ExpOpt)},
+            {"ep4_expert_order", DecodeEp4ExpertOrder(t.prefillAiv1RowSlots)},
+            {"gmm2_wave_lag", Gmm2WaveLagEnabled(t)},
+            {"combine_local_reduce", used_dedup_ && (t.dedupMode & DEDUP_COMBINE)},
+            {"dispatch_dedup", used_dedup_ && (t.dedupMode & DEDUP_DISPATCH)},
+            {"tail_half_waves", DecodeAiv0TailHalfWaves(t)},
+            {"dedup", used_dedup_},
+            {"optimized", 0},
+            {"shared_fp8", shared_fp8_}};
+}
 
 std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     torch::Tensor x, c10::optional<torch::Tensor> x_scales, torch::Tensor topk_ids, torch::Tensor topk_weights,
@@ -213,9 +259,14 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
     const auto stream = c10_npu::getCurrentNPUStream();
     auto ptr = [](const torch::Tensor& tensor) { return static_cast<uint8_t*>(tensor.data_ptr()); };
     auto opt = [&](const c10::optional<torch::Tensor>& tensor) { return tensor ? ptr(*tensor) : nullptr; };
-    last_launched_backend_ = use_optimized ? "mte_optimized" : "mte_legacy";
+    const bool use_dedup = !use_optimized && dedup_available() && !has_shared && !routed_table.has_value() &&
+                           !shared_table.has_value() && !activation_clamp.has_value() && !rms_weight.has_value() &&
+                           !soft_clamp && !compute_replay_;
+    const bool use_dedup_order = use_dedup && MegaMoeImpl::DecodeEp4ExpertOrder(dedup_tiling_.prefillAiv1RowSlots) !=
+                                                  MegaMoeImpl::EP4_EXPERT_ORDER_NATURAL;
+    last_launched_backend_ = use_optimized ? "mte_optimized" : (use_dedup ? "mte_dedup" : "mte_legacy");
     const auto* tiling = use_optimized ? reinterpret_cast<const uint8_t*>(optimized_tiling_.get())
-                                       : reinterpret_cast<const uint8_t*>(&tiling_);
+                                       : reinterpret_cast<const uint8_t*>(use_dedup ? &dedup_tiling_ : &tiling_);
     MegaMoeTilingData local_legacy_tiling;
     MegaMoeOptimizedTilingData local_opt_tiling;
     if (use_optimized && (activation_clamp || routed_table || shared_table || rms_weight)) {
@@ -233,7 +284,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         local_opt_tiling.isPerExpertWeightTensor = routed_table.has_value();
         local_opt_tiling.sharedWeightList = shared_table.has_value();
         tiling = reinterpret_cast<const uint8_t*>(&local_opt_tiling);
-    } else if (!use_optimized && (routed_table || shared_table)) {
+    } else if (!use_optimized && !use_dedup && (routed_table || shared_table)) {
         local_legacy_tiling = tiling_;
         local_legacy_tiling.isPerExpertWeightTensor = routed_table.has_value();
         local_legacy_tiling.sharedWeightList = shared_table.has_value();
@@ -269,11 +320,16 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                ptr(y), ptr(expert_tokens), ptr(workspace_), opt(timer), tiling, ffts_, launch_flag, opt(x_fp4),
                opt(x_fp4_sf));
     } else {
-        mega_moe_kernel_do(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x),
-                           opt(x_scales), ptr(topk_ids), ptr(topk_weights), w1_ptr, w2_ptr, s1_ptr, s2_ptr, sw1_ptr,
-                           sw2_ptr, ss1_ptr, ss2_ptr, ptr(y), ptr(expert_tokens), ptr(workspace_), opt(timer), tiling,
-                           ffts_, launch_flag);
+        const auto launch = use_dedup_order ? mega_moe_dedup_order_kernel_do
+                                            : (use_dedup ? mega_moe_dedup_kernel_do : mega_moe_kernel_do);
+        launch(platform_.block_dim, platform_.ub, stream.stream(), is_a8w4, ptr(context_), ptr(x), opt(x_scales),
+               ptr(topk_ids), ptr(topk_weights), w1_ptr, w2_ptr, s1_ptr, s2_ptr, sw1_ptr, sw2_ptr, ss1_ptr, ss2_ptr,
+               ptr(y), ptr(expert_tokens), ptr(workspace_), opt(timer), tiling, ffts_, launch_flag);
     }
+    launched_ = true;
+    used_dedup_ = use_dedup;
+    used_optimized_ = use_optimized;
+    shared_fp8_ = shared_weight_fp8;
     // The direct kernel launch bypasses the PyTorch dispatcher; record that
     // every argument remains live until the current NPU stream reaches it.
     for (const auto* tensor : {&x, &topk_ids, &topk_weights, &weight1, &weight2, &weight_scales1, &weight_scales2,

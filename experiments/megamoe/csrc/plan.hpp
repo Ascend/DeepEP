@@ -7,8 +7,8 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <map>
+#include <memory>
 #include <vector>
 #include <string>
 #include <tuple>
@@ -74,6 +74,14 @@ public:
     void prepare_local_compute(torch::Tensor data, torch::Tensor scales, torch::Tensor counts);
     torch::Tensor local_compute_output();
 
+    static std::string options();
+    std::map<std::string, int64_t> route_info() const;
+
+    bool dedup_available() const
+    {
+        return dedup_tiling_.dedupMode != 0U;
+    }
+
     bool optimized_available() const
     {
         return static_cast<bool>(optimized_tiling_);
@@ -107,6 +115,7 @@ public:
 private:
     PlatformInfo platform_;
     MegaMoeTilingData tiling_{};
+    MegaMoeTilingData dedup_tiling_{};
     std::shared_ptr<const MegaMoeOptimized::MegaMoeOptimizedTilingData> optimized_tiling_;
     std::unique_ptr<UrmaPlan> urma_plan_;
     torch::Tensor workspace_;
@@ -117,6 +126,10 @@ private:
     std::string last_launched_backend_;
     uint64_t ffts_;
     int64_t local_rows_ = 0;
+    bool launched_ = false;
+    bool used_dedup_ = false;
+    bool used_optimized_ = false;
+    bool shared_fp8_ = false;
     bool is_a4w4_ = false;
     bool requires_optimized_ = false;
     bool compute_replay_ = false;

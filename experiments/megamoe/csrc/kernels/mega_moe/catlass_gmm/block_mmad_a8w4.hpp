@@ -529,6 +529,127 @@ public:
         }
     }
 
+    // L1A-resident paired N=512 (2 x N256) compute for GMM2 (K <= 1024, 256*K <= 256 KiB):
+    // Loads A and ScaleA once into contiguous [A0, A1] (256 KiB) and SA0 (32 KiB), plus both
+    // ScaleB halves into SB0/SB1, then computes both N256 outputs back-to-back with 100% L1A reuse.
+    template <class TensorA, class TensorC, class TensorMxScaleA, class TensorMxScaleB>
+    CATLASS_DEVICE void ComputePairN512(TensorA& tensorA, TensorC& tensorC0, TensorC& tensorC1,
+                                        GemmCoord const& actualShape256, TensorMxScaleA const& tensorMxScaleA,
+                                        TensorMxScaleB const& tensorMxScaleB0, TensorMxScaleB const& tensorMxScaleB1)
+    {
+        static_assert(!HAS_BIAS && ENABLE_UNIT_FLAG && L1A_STAGES == 2 && L1B_STAGES == 2,
+                      "ComputePairN512 requires standard M256 2-stage unit-flag A8W4 pipeline");
+        using CopyGmToL1A = typename TileCopy::template CopyGmToL1A<TensorA>;
+        using CopyGmToL1MxScaleA = typename TileCopy::template CopyGmToL1MxScaleA<TensorMxScaleA>;
+        using CopyGmToL1MxScaleB = typename TileCopy::template CopyGmToL1MxScaleB<TensorMxScaleB>;
+        using CopyL0CToDst = typename TileCopy::template CopyL0CToDst<TensorC>;
+        CopyGmToL1A copyGmToL1A;
+        CopyGmToL1MxScaleA copyGmToL1MxScaleA;
+        CopyGmToL1MxScaleB copyGmToL1MxScaleB;
+        CopyL0CToDst copyL0CToDst;
+
+        const uint32_t mBlockActual = actualShape256.m();
+        const uint32_t nBlockActual = actualShape256.n();
+        const uint32_t kBlockActual = actualShape256.k();
+        const uint32_t mL1Actual = mBlockActual;
+        const uint32_t nL1Actual = nBlockActual;
+        const uint32_t kAligned = RoundUp<MX_BASEK_FACTOR>(kBlockActual);
+        const uint32_t scaleCount = CeilDiv<MX_BASEK_FACTOR>(kBlockActual) * 2U;
+
+        auto layoutInL0C = tla::MakeLayoutL0C(mL1Actual, nL1Actual);
+        auto tensorL0C = tla::MakeTensor(l0CTensorList[l0CListId], layoutInL0C, Arch::PositionL0C{});
+
+        // Acquire both contiguous L1A slots [128KiB, 384KiB) and both scale slots (SA0, SB0, SB1).
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[0]);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[1]);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[0]);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[1]);
+
+        auto tensorL1A = tla::MakeTensor(l1ATensorList[0], tla::MakeLayout<ElementA, LayoutTagL1A>(mL1Actual, kAligned),
+                                         Arch::PositionL1{});
+        auto tensorTileA = GetTile(tensorA, tla::MakeCoord(0, 0), tla::MakeShape(mBlockActual, kBlockActual));
+        copyGmToL1A(tensorL1A, tensorTileA);
+        // Caller ComputeProjectionPairN512 guarantees kBlockActual % 64 == 0, so no L1A/L1B zero-pad is needed.
+
+        auto scaleLayoutA = tla::MakeMxScaleLayout<ElementMxScaleA, LayoutTagL1MxScaleA, false>(mL1Actual, scaleCount);
+        auto scaleLayoutB = tla::MakeMxScaleLayout<ElementMxScaleB, LayoutTagL1MxScaleB, true>(scaleCount, nL1Actual);
+        auto tensorL1MxScaleA = tla::MakeTensor(l1MxScaleATensorList[0], scaleLayoutA, Arch::PositionL1{});
+        auto tensorL1MxScaleB0 = tla::MakeTensor(l1MxScaleBTensorList[0], scaleLayoutB, Arch::PositionL1{});
+        auto tensorL1MxScaleB1 = tla::MakeTensor(l1MxScaleBTensorList[1], scaleLayoutB, Arch::PositionL1{});
+        copyGmToL1MxScaleA(tensorL1MxScaleA,
+                           GetTile(tensorMxScaleA, tla::MakeCoord(0, 0), tla::MakeShape(mBlockActual, scaleCount)));
+        copyGmToL1MxScaleB(tensorL1MxScaleB0,
+                           GetTile(tensorMxScaleB0, tla::MakeCoord(0, 0), tla::MakeShape(scaleCount, nBlockActual)));
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(0);
+        // Overlap ScaleB1 DMA with sub==0 execution; sub==1 waits on event 1.
+        copyGmToL1MxScaleB(tensorL1MxScaleB1,
+                           GetTile(tensorMxScaleB1, tla::MakeCoord(0, 0), tla::MakeShape(scaleCount, nBlockActual)));
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(1);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(0);
+
+        constexpr uint32_t kb = L1_TILE_K;
+        const uint32_t kL1Loop = CeilDiv(kBlockActual, kb);
+        for (uint32_t sub = 0U; sub < 2U; ++sub) {
+            if (sub == 1U) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(1);
+            }
+            auto& tensorL1MxScaleB = (sub == 0U) ? tensorL1MxScaleB0 : tensorL1MxScaleB1;
+            auto& tensorC = (sub == 0U) ? tensorC0 : tensorC1;
+            for (uint32_t kL1Idx = 0U; kL1Idx < kL1Loop; ++kL1Idx) {
+                const uint32_t kOffset = kL1Idx * kb;
+                const uint32_t kL1Actual = Min(kb, kBlockActual - kOffset);
+                auto tensorL1B =
+                    tla::MakeTensor(l1BTensorList[l1BListId], tla::MakeLayout<ElementB, LayoutTagL1B>(kb, nL1Actual),
+                                    Arch::PositionL1{});
+                AscendC::CrossCoreWaitFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIV_SYNC_AIC_FLAG + l1BListId);
+                const uint32_t kL0Loop = CeilDiv<L0_TILE_K>(kL1Actual);
+                for (uint32_t kL0Idx = 0U; kL0Idx < kL0Loop; ++kL0Idx) {
+                    uint32_t kL0Actual = (kL0Idx < kL0Loop - 1U) ? L0_TILE_K : (kL1Actual - kL0Idx * L0_TILE_K);
+                    kL0Actual = RoundUp<MX_BASEK_FACTOR>(kL0Actual);
+
+                    auto layoutAInL0 = tla::MakeLayout<ElementL0A, LayoutTagL0A>(mL1Actual, kL0Actual);
+                    auto tensorL0A = tla::MakeTensor(l0ATensorList[l0AListId], layoutAInL0, Arch::PositionL0A{});
+                    auto tensorTileL1A = GetTile(tensorL1A, tla::MakeCoord(0, kOffset + kL0Idx * L0_TILE_K),
+                                                 tla::MakeShape(mL1Actual, kL0Actual));
+                    auto tensorTileL1MxScaleA = GetTile(
+                        tensorL1MxScaleA, tla::MakeCoord(0, (kOffset + kL0Idx * L0_TILE_K) / MX_SCALE_GROUP_NUM),
+                        tla::MakeShape(mL1Actual, CeilDiv<MX_SCALE_GROUP_NUM>(kL0Actual)));
+
+                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
+                    copyL1ToL0A(tensorL0A, tensorTileL1A, tensorTileL1MxScaleA);
+
+                    auto layoutBInL0 = tla::MakeLayout<ElementB, LayoutTagL0B>(kL0Actual, nL1Actual);
+                    auto tensorL0B = tla::MakeTensor(l0BTensorList[l0BListId], layoutBInL0, Arch::PositionL0B{});
+                    auto tensorTileL1B =
+                        GetTile(tensorL1B, tla::MakeCoord(kL0Idx * L0_TILE_K, 0), tla::MakeShape(kL0Actual, nL1Actual));
+                    auto tensorTileL1MxScaleB = GetTile(
+                        tensorL1MxScaleB, tla::MakeCoord((kOffset + kL0Idx * L0_TILE_K) / MX_SCALE_GROUP_NUM, 0),
+                        tla::MakeShape(CeilDiv<MX_SCALE_GROUP_NUM>(kL0Actual), nL1Actual));
+                    copyL1ToL0B(tensorL0B, tensorTileL1B, tensorTileL1MxScaleB);
+
+                    const bool initC = (kL1Idx == 0U && kL0Idx == 0U);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0CEventList[l0CListId]);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0CEventList[l0CListId]);
+                    const uint8_t unitFlag = (kL1Idx == kL1Loop - 1U && kL0Idx == kL0Loop - 1U) ? 0b11 : 0b10;
+                    tileMmad(tensorL0C, tensorL0A, tensorL0B, mL1Actual, nL1Actual, kL0Actual, initC, unitFlag);
+
+                    l0BListId = (l0BListId + 1U < L0B_STAGES) ? (l0BListId + 1U) : 0U;
+                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
+                    l0AListId = (l0AListId + 1U < L0A_STAGES) ? (l0AListId + 1U) : 0U;
+                }
+                AscendC::CrossCoreSetFlag<AIC_SYNC_AIV_MODE, PIPE_MTE1>(AIC_SYNC_AIV_FLAG + l1BListId);
+                l1BListId = (l1BListId + 1U) % L1B_STAGES;
+            }
+            copyL0CToDst.params.scale = MegaMoeImpl::GmmKernel::WeightFixScale(PackedWeight);
+            copyL0CToDst(tensorC, tensorL0C, 0b11);
+        }
+
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[0]);
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[1]);
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[0]);
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[1]);
+    }
+
 protected:
     template <class TensorL1, class Shape>
     CATLASS_DEVICE void InitZeroInL1A(TensorL1& tensorL1, Shape actualShape)

@@ -109,12 +109,16 @@ class A8W4MatmulPipeline {
     GM_ADDR output_ = nullptr;
     uint32_t outputRowStride_ = 0;
     bool active_ = false;
+    bool singleUsePackedWeight_ = false;
 
     template <class Element, class Layout>
-    __aicore__ inline auto Tensor(GM_ADDR address, const Layout& layout)
+    __aicore__ inline auto Tensor(GM_ADDR address, const Layout& layout, bool singleUse = false)
     {
         AscendC::GlobalTensor<Element> gm;
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ Element*>(address));
+        if (singleUse) {
+            gm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        }
         return tla::MakeTensor(gm, layout, Catlass::Arch::PositionGM{});
     }
 
@@ -154,6 +158,7 @@ public:
         addr_ = {addr.aGlobal, addr.bGlobal, addr.aScaleGlobal, addr.bScaleGlobal};
         output_ = output;
         outputRowStride_ = outputRowStride;
+        singleUsePackedWeight_ = addr.singleUsePackedWeight;
         if constexpr (g_coreType == AscendC::AIV) {
             block_.params.layoutPrologueB = tla::MakeLayout<W, LayoutB>(config.k, config.n);
         }
@@ -199,9 +204,32 @@ protected:
         block_(tileA, tileC, Catlass::GemmCoord{rows, cols, config_.k}, tileSA, tileSB, config_.m < 256U);
     }
 
+    __aicore__ inline void ComputeProjectionPairN512(uint32_t m, uint32_t weightN, uint32_t rows)
+    {
+        if (config_.k <= 1024U && (config_.k % 64U == 0U) && rows <= 256U) {
+            auto a = Tensor<A>(addr_.aGlobal, tla::MakeLayout<A, LayoutA>(config_.m, config_.k));
+            auto sa = Tensor<SA>(addr_.aScaleGlobal,
+                                 tla::MakeMxScaleLayout<SA, LayoutScaleA, false>(config_.m, config_.scaleK));
+            auto sb = Tensor<SB>(addr_.bScaleGlobal,
+                                 tla::MakeMxScaleLayout<SB, LayoutScaleB, true>(config_.scaleK, config_.n));
+            auto c = Tensor<Out>(output_, tla::MakeLayout<Out, LayoutC>(config_.m, outputRowStride_));
+            auto tileA = tla::GetTile(a, tla::MakeCoord(m, 0), tla::MakeShape(rows, config_.k));
+            auto tileSA = tla::GetTile(sa, tla::MakeCoord(m, 0), tla::MakeShape(rows, config_.scaleK));
+            auto tileSB0 = tla::GetTile(sb, tla::MakeCoord(0, weightN), tla::MakeShape(config_.scaleK, 256U));
+            auto tileSB1 = tla::GetTile(sb, tla::MakeCoord(0, weightN + 256U), tla::MakeShape(config_.scaleK, 256U));
+            auto tileC0 = tla::GetTile(c, tla::MakeCoord(m, weightN), tla::MakeShape(rows, 256U));
+            auto tileC1 = tla::GetTile(c, tla::MakeCoord(m, weightN + 256U), tla::MakeShape(rows, 256U));
+            block_.ComputePairN512(tileA, tileC0, tileC1, Catlass::GemmCoord{rows, 256U, config_.k}, tileSA, tileSB0,
+                                   tileSB1);
+            return;
+        }
+        ComputeProjection(m, weightN, rows, 256U, weightN);
+        ComputeProjection(m, weightN + 256U, rows, 256U, weightN + 256U);
+    }
+
     __aicore__ inline void DequantizeWeight(uint32_t weightN, uint32_t rows, uint32_t cols)
     {
-        auto b = Tensor<W>(addr_.bGlobal, block_.params.layoutPrologueB);
+        auto b = Tensor<W>(addr_.bGlobal, block_.params.layoutPrologueB, singleUsePackedWeight_);
         auto tileB = tla::GetTile(b, tla::MakeCoord(0, weightN), tla::MakeShape(config_.k, cols));
         block_.op(tileB, Catlass::GemmCoord{rows, cols, config_.k}, block_.params, config_.m < 256U, weightN);
     }
@@ -217,10 +245,40 @@ class CatlassGmm1 : private detail::A8W4MatmulPipeline<Config> {
     bool fused_ = false;
     bool planarSingle_ = false;
     uint32_t halfN_ = 0;
+    bool deferGmm1Fix_ = false;
+    __gm__ int32_t* pendingGmm1Ready_ = nullptr;
     using Pipeline = detail::A8W4MatmulPipeline<Config>;
 
 public:
     __aicore__ inline CatlassGmm1() = default;
+
+    __aicore__ inline void EnableDeferredGmm1Fix()
+    {
+        deferGmm1Fix_ = true;
+    }
+    __aicore__ inline bool HasPendingGmm1Fix() const
+    {
+        return pendingGmm1Ready_ != nullptr;
+    }
+
+    __aicore__ inline void RetireGmm1Fix(int32_t& sequence)
+    {
+        if (!HasPendingGmm1Fix()) return;
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+        AscendC::WriteGmByPassDCache(pendingGmm1Ready_, ++sequence);
+        pendingGmm1Ready_ = nullptr;
+    }
+
+    __aicore__ inline bool DeferGmm1Fix(__gm__ int32_t* ready, int32_t& sequence)
+    {
+        if (!deferGmm1Fix_) return false;
+        RetireGmm1Fix(sequence);
+        if (ready == nullptr) return false;
+        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
+        pendingGmm1Ready_ = ready;
+        return true;
+    }
+
     using Pipeline::Begin;
     using Pipeline::End;
 
@@ -245,6 +303,8 @@ public:
         // Logical activation columns map to contiguous gate/up pairs in GM.
         if (fused_) {
             Pipeline::ComputeProjection(m, n * 2U, rows, cols * 2U, n * 2U);
+        } else if (planarSingle_ && cols == 512U) {
+            Pipeline::ComputeProjectionPairN512(m, n, rows);
         } else {
             Pipeline::ComputeProjection(m, n, rows, cols, n);
             if (!planarSingle_) {
@@ -256,6 +316,9 @@ public:
     {
         if (fused_) {
             Pipeline::DequantizeWeight(n * 2U, rows, cols * 2U);
+        } else if (planarSingle_ && cols == 512U) {
+            Pipeline::DequantizeWeight(n, rows, 256U);
+            Pipeline::DequantizeWeight(n + 256U, rows, 256U);
         } else {
             Pipeline::DequantizeWeight(n, rows, cols);
             if (!planarSingle_) {

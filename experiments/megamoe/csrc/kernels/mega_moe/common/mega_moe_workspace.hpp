@@ -9,6 +9,9 @@
 #ifndef MEGA_MOE_WORKSPACE_H
 #define MEGA_MOE_WORKSPACE_H
 
+#include "mega_moe_dedup_layout.hpp"
+#include "mega_moe_aiv0_tail.hpp"
+
 // peermem 窗口的布局与尺寸（含 HOST_DEVICE / GM_ADDR 宏与基础 include）。
 #include "mega_moe_peermem.hpp"
 
@@ -33,6 +36,7 @@ struct WorkspaceInfo {
     GM_ADDR flagGmmToEpiloguePtr{nullptr};
     GM_ADDR gmm2ReadyPtr{nullptr};
     GM_ADDR gmm2SubmittedPtr{nullptr};
+    GM_ADDR flagDedupPrepassPtr{nullptr};
     GM_ADDR gmm2CombineSyncCounterPtr{nullptr};
     GM_ADDR cumsumInfoPtr{nullptr};
     GM_ADDR scratchReleased{nullptr};
@@ -61,23 +65,30 @@ struct WorkspaceInfo {
     GM_ADDR flagRoutedFfnDonePtr{nullptr};
     GM_ADDR flagSharedActivationDonePtr{nullptr};
     GM_ADDR flagSharedGmm1DonePtr{nullptr};
+    GM_ADDR combineWsLockPtr{nullptr};
     int64_t flagResetElementCount{0};
     // prefetch 软同步 GMM1 tile 状态区的 int32 元素总数（未分配时为 0）。
     int64_t gmm1TileStatusElementCount{0};
 
     int64_t workspaceSize;
+    GM_ADDR dedupRowsPtr{nullptr};
+    GM_ADDR dedupGroupsPtr{nullptr};
+    GM_ADDR expertExecOrderPtr{nullptr};
     HOST_DEVICE WorkspaceInfo() = default;
-    HOST_DEVICE WorkspaceInfo(GM_ADDR base, const MegaMoeTilingData* tilingData, uint32_t serverNum = 1)
+    HOST_DEVICE WorkspaceInfo(GM_ADDR base, const MegaMoeTilingData* tilingData, uint32_t serverNum = 1,
+                              bool dedupKernel = false)
     {
-        InitializeWorkspaceLayout(base, tilingData, serverNum);
+        InitializeWorkspaceLayout(base, tilingData, serverNum, dedupKernel);
     }
 
 private:
-    HOST_DEVICE void InitializeWorkspaceLayout(GM_ADDR base, const MegaMoeTilingData* tilingData, uint32_t serverNum)
+    HOST_DEVICE void InitializeWorkspaceLayout(GM_ADDR base, const MegaMoeTilingData* tilingData, uint32_t serverNum,
+                                               bool dedupKernel)
     {
-        const int64_t payloadRows = tilingData->scratchWaveSlots ? int64_t(tilingData->scratchWaveSlots) *
-                                                                       tilingData->mGroupsPerWave * L1_TILE_M_256
-                                                                 : tilingData->maxOutputSize;
+        int64_t payloadRows = tilingData->maxOutputSize;
+        if (tilingData->scratchWaveSlots) {
+            payloadRows = int64_t(tilingData->scratchWaveSlots) * tilingData->mGroupsPerWave * L1_TILE_M_256;
+        }
         workspaceSize = 0;
         dispatchRevDataPtr = base;
         workspaceSize += Ops::Base::CeilAlign(SIZE_INT_8 * payloadRows * tilingData->h, ALIGN_512);
@@ -88,7 +99,8 @@ private:
             MXFP_MULTI_BASE_SIZE;
         workspaceSize += Ops::Base::CeilAlign(SIZE_INT_8 * payloadRows * dispatchScaleElementsPerToken, ALIGN_512);
 
-        if (tilingData->topkWeightsPrefetch == 1 && tilingData->topoType == TOPO_TYPE_URMA) {
+        if ((tilingData->topkWeightsPrefetch == 1 && tilingData->topoType == TOPO_TYPE_URMA) ||
+            (dedupKernel && (tilingData->dedupMode & DEDUP_COMBINE))) {
             dispatchRevWeightsPtr = base + workspaceSize;
             uint32_t weightAlignBytes = Ops::Base::CeilAlign(static_cast<uint32_t>(tilingData->topK * sizeof(float)),
                                                              static_cast<uint32_t>(ALIGN_32));
@@ -157,14 +169,17 @@ private:
             // 用最大 M-group 数预留地址，避免跨 wave 复用槽而让快核提前放行旧 slice。
             // 本区仍位于连续 flag reset 范围内，每次算子调用统一清零；量化路径布局不变。
             gmm2ReadyPtr = base + workspaceSize;
-            int64_t readySlotsPerExpert = tilingData->combineQuantMode == COMBINE_NO_QUANT
+            int64_t readySlotsPerExpert = (tilingData->combineQuantMode == COMBINE_NO_QUANT ||
+                                           (dedupKernel && tilingData->combineQuantMode == MXFP8_E4M3_COMM_QUANT))
                                               ? waveFlagSlotsPerExpert
                                               : static_cast<int64_t>(tilingData->aicNum) * INT_CACHELINE;
             workspaceSize += SIZE_INT_32 * moeExpertCount * readySlotsPerExpert;
         }
 
         if (useMteWaveCombine && tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 &&
-            tilingData->combineQuantMode == COMBINE_NO_QUANT && tilingData->sharedExpertNum == 0U) {
+            (tilingData->combineQuantMode == COMBINE_NO_QUANT ||
+             (dedupKernel && tilingData->combineQuantMode == MXFP8_E4M3_COMM_QUANT)) &&
+            (dedupKernel || tilingData->sharedExpertNum == 0U)) {
             // Per-AIC slice sequence. Reset together with the existing ready counters.
             gmm2SubmittedPtr = base + workspaceSize;
             workspaceSize += static_cast<int64_t>(tilingData->aicNum) * INT_CACHELINE * SIZE_INT_32;
@@ -199,9 +214,17 @@ private:
             flagSharedGmm1DonePtr = base + workspaceSize;
             workspaceSize += coreFlagBytes;
         }
+        if (tilingData->decodeEarlyShared & HEADTAIL_PREPASS) {
+            flagDedupPrepassPtr = base + workspaceSize;
+            workspaceSize += INT_CACHELINE * SIZE_INT_32;
+        }
         if (tilingData->scratchWaveSlots) {
             scratchReleased = base + workspaceSize;
             workspaceSize += uint64_t(tilingData->scratchWaveSlots) * INT_CACHELINE * sizeof(int32_t);
+        }
+        if (dedupKernel && (tilingData->ep4S0Prefill & EP4_S0_WS_COMBINE) != 0U) {
+            combineWsLockPtr = base + workspaceSize;
+            workspaceSize += static_cast<int64_t>(tilingData->aicNum) * INT_CACHELINE * SIZE_INT_32;
         }
         flagResetElementCount = (workspaceSize - flagRegionBeginOffset) / SIZE_INT_32;
 
@@ -227,8 +250,9 @@ private:
         }
         // Once all SwiGLU tiles for a row group signal ready, GMM2 can overwrite its Gate/Up rows.
         const bool reuseRoutedOutput = tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 && useMteWaveCombine &&
-                                       tilingData->sharedExpertNum == 0U &&
-                                       tilingData->combineQuantMode == COMBINE_NO_QUANT &&
+                                       (dedupKernel || tilingData->sharedExpertNum == 0U) &&
+                                       (tilingData->combineQuantMode == COMBINE_NO_QUANT ||
+                                        (dedupKernel && tilingData->combineQuantMode == MXFP8_E4M3_COMM_QUANT)) &&
                                        tilingData->topkWeightsPrefetch == 0 && tilingData->h >= tilingData->hiddenDim;
         gmm1OutRowStride = reuseRoutedOutput ? tilingData->h : tilingData->hiddenDim;
         if (!reuseRoutedOutput &&
@@ -329,6 +353,23 @@ private:
             workspaceSize += Ops::Base::CeilAlign(SIZE_INT_8 * tilingData->bs * tilingData->sharedExpertNum *
                                                       tilingData->hiddenDim / ACTIVATION_N_HALF / MXFP_SCALE_GROUP_NUM,
                                                   ALIGN_512);
+        }
+        if (dedupKernel) {
+            dedupRowsPtr = base + workspaceSize;
+            workspaceSize += Ops::Base::CeilAlign(
+                int64_t(tilingData->maxOutputSize) * int64_t(DEDUP_ROW_WORDS * sizeof(int32_t)), ALIGN_512);
+            dedupGroupsPtr = base + workspaceSize;
+            workspaceSize += Ops::Base::CeilAlign(int64_t(tilingData->epWorldSize) * DedupTokenCapacity(tilingData) *
+                                                      int64_t(DedupGroupWords(tilingData->topK) * sizeof(int32_t)),
+                                                  ALIGN_512);
+            // Append rank-local exec -> physical table (512B int32[128] + 128B packed uint8[128]).
+            // Appended at tail so no existing peer or workspace offset moves.
+            if (DecodeEp4ExpertOrder(tilingData->prefillAiv1RowSlots) != EP4_EXPERT_ORDER_NATURAL) {
+                expertExecOrderPtr = base + workspaceSize;
+                workspaceSize += Ops::Base::CeilAlign(
+                    int64_t(tilingData->moeExpertPerRank) * SIZE_INT_32 + int64_t(tilingData->moeExpertPerRank),
+                    ALIGN_512);
+            }
         }
     }
 };

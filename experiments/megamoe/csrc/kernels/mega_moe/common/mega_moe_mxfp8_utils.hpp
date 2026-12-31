@@ -47,11 +47,13 @@ __aicore__ inline void QuantMxFp8(LocalTensor<ExpandXType>& outLocal, LocalTenso
                                           static_cast<uint32_t>(processLen), mxScaleNum);
 }
 
-// 将一条 MXFP8 token 记录反量化为 FP32，供 Unpermute 累加。
-template <typename T, typename XType>
-__aicore__ inline void DeQuantMxFp8(LocalTensor<XType>& inLocal, LocalTensor<float>& sumTensor,
-                                    LocalTensor<bfloat16_t>& scaleBf16Tensor, LocalTensor<float>& scaleFP32Tensor,
-                                    uint32_t scaleLen, uint32_t tokenLen)
+// Fused MXFP8 dequant + optional scalar weight multiply + FP32 accumulation directly into sumTensor.
+// For bounded normal FP32 router weights (0 <= weight <= 1) and normal E8M0 exponents, folding weight
+// into the exact power-of-two scale ((scale * weight) * val) avoids the main-loop multiply with matching results.
+template <typename T, typename XType, bool First, bool Weighted>
+__aicore__ inline void DeQuantAccumMxFp8(LocalTensor<XType>& inLocal, LocalTensor<float>& sumTensor,
+                                         LocalTensor<bfloat16_t>& scaleBf16Tensor, LocalTensor<float>& scaleFP32Tensor,
+                                         uint32_t scaleLen, uint32_t tokenLen, float weight)
 {
     LocalTensor<T> castFp8LocalTensor_ = inLocal.template ReinterpretCast<T>();
     LocalTensor<fp8_e8m0_t> scaleDivFp8Tensor_ =
@@ -78,6 +80,10 @@ __aicore__ inline void DeQuantMxFp8(LocalTensor<XType>& inLocal, LocalTensor<flo
         AscendC::MicroAPI::RegTensor<float> dyScaleFp32Reg;
         AscendC::MicroAPI::RegTensor<float> sumDstReg;
         AscendC::MicroAPI::RegTensor<float> sumLocalDstReg;
+        AscendC::MicroAPI::RegTensor<float> weightReg;
+        if constexpr (Weighted) {
+            AscendC::MicroAPI::Duplicate(weightReg, weight);
+        }
         static constexpr AscendC::MicroAPI::CastTrait FP82BF16CastTraitZero = {
             AscendC::MicroAPI::RegLayout::ZERO, AscendC::MicroAPI::SatMode::UNKNOWN,
             AscendC::MicroAPI::MaskMergeMode::ZEROING, AscendC::RoundMode::UNKNOWN};
@@ -100,19 +106,39 @@ __aicore__ inline void DeQuantMxFp8(LocalTensor<XType>& inLocal, LocalTensor<flo
             MicroAPI::DataCopy<bfloat16_t, MicroAPI::LoadDist::DIST_UNPACK_B16>(dyScaleBf16Reg,
                                                                                 dyScaleBf16Ptr + i * fp32RepeatSize);
             MicroAPI::Cast<float, bfloat16_t, FP162FP32CastTraitZero>(dyScaleFp32Reg, dyScaleBf16Reg, maskReg1);
+            if constexpr (Weighted) {
+                // Fold route weight into exact power-of-two E8M0 scales (3 iters vs 40 in main loop).
+                MicroAPI::Mul(dyScaleFp32Reg, dyScaleFp32Reg, weightReg, maskReg1);
+            }
             MicroAPI::DataCopy<float, MicroAPI::StoreDist::DIST_INTLV_B32>(dyScaleFp32Ptr + i * fp32RepeatSize * 2,
                                                                            dyScaleFp32Reg, dyScaleFp32Reg, maskReg1);
         }
         MicroAPI::LocalMemBar<AscendC::MicroAPI::MemType::VEC_STORE, AscendC::MicroAPI::MemType::VEC_LOAD>();
         for (uint16_t i = 0; i < fp32RepeatTimes; i++) {
             maskReg2 = AscendC::MicroAPI::UpdateMask<float>(tokenLen);
+            if constexpr (!First) {
+                MicroAPI::DataCopy(sumDstReg, sumDstPtr + i * fp32RepeatSize);
+            }
             MicroAPI::DataCopy<float, MicroAPI::LoadDist::DIST_E2B_B32>(dyScaleFp32Reg, dyScaleFp32Ptr + i * 8);
             MicroAPI::DataCopy<T, MicroAPI::LoadDist::DIST_UNPACK4_B8>(tokenSrcReg, tokenPtr0 + i * fp32RepeatSize);
             MicroAPI::Cast<float, T, FP82BF16CastTraitZero>(tokenFp32SrcReg, tokenSrcReg, maskReg2);
             MicroAPI::Mul(sumLocalDstReg, dyScaleFp32Reg, tokenFp32SrcReg, maskReg2);
+            if constexpr (!First) {
+                MicroAPI::Add(sumLocalDstReg, sumDstReg, sumLocalDstReg, maskReg2);
+            }
             MicroAPI::DataCopy(sumDstPtr + i * fp32RepeatSize, sumLocalDstReg, maskReg2);
         }
     }
+}
+
+// 将一条 MXFP8 token 记录反量化为 FP32，供 Unpermute 累加。
+template <typename T, typename XType>
+__aicore__ inline void DeQuantMxFp8(LocalTensor<XType>& inLocal, LocalTensor<float>& sumTensor,
+                                    LocalTensor<bfloat16_t>& scaleBf16Tensor, LocalTensor<float>& scaleFP32Tensor,
+                                    uint32_t scaleLen, uint32_t tokenLen)
+{
+    DeQuantAccumMxFp8<T, XType, true, false>(inLocal, sumTensor, scaleBf16Tensor, scaleFP32Tensor, scaleLen, tokenLen,
+                                             1.0F);
 }
 
 }  // namespace Mxfp8

@@ -13,12 +13,12 @@ namespace deepep::megamoe::quantized_buffers {
 namespace {
 
 template <typename Config, typename Tiling>
-Config DispatchConfig(const Tiling& t, uint32_t copy_bytes, uint32_t ub)
+Config DispatchConfig(const Tiling& t, uint32_t copy_bytes, uint32_t ub, uint64_t token_capacity = 0)
 {
     Config c{};
     // Compact-route receive stores at most one local-expert index per source
     // token.  The old mask route used numMaxTokens * topK here.
-    const uint64_t total = static_cast<uint64_t>(t.numMaxTokensPerRank);
+    const uint64_t total = token_capacity != 0 ? token_capacity : static_cast<uint64_t>(t.numMaxTokensPerRank);
     const uint64_t aligned = AlignUp(total, uint64_t{256});
     c.copyBufferBytes = copy_bytes;
     const uint32_t fixed =
@@ -45,10 +45,11 @@ Config DispatchConfig(const Tiling& t, uint32_t copy_bytes, uint32_t ub)
 }
 
 template <typename Config, typename Tiling>
-Config SendMaskConfig(const Tiling& t, uint32_t fixed, uint32_t owned_experts, uint32_t ub)
+Config SendMaskConfig(const Tiling& t, uint32_t fixed, uint32_t owned_experts, uint32_t ub, uint64_t token_capacity = 0)
 {
     Config c{};
-    const uint64_t total = static_cast<uint64_t>(t.numMaxTokensPerRank) * t.topK;
+    const uint64_t tokens = token_capacity != 0 ? token_capacity : static_cast<uint64_t>(t.numMaxTokensPerRank);
+    const uint64_t total = tokens * t.topK;
     const uint64_t aligned = AlignUp(total, uint64_t{256});
     c.routeItemsPerBatch = static_cast<int32_t>(std::min<uint64_t>(aligned, BASE_SEND_ROUTE_ITEMS_PER_BATCH));
     c.routeBatchCount = static_cast<int32_t>(CeilDiv(total, static_cast<uint64_t>(c.routeItemsPerBatch)));
@@ -126,17 +127,19 @@ Config UnpermuteConfig(const Tiling& t, uint32_t core_tokens, uint32_t ub)
 }
 
 template <typename Config, typename Tiling>
-void SetUnpermuteConfigs(Tiling& t, uint32_t ub, bool striped)
+void SetUnpermuteConfigs(Tiling& t, uint32_t ub, bool striped = false, uint32_t batch_limit = 0)
 {
     const uint32_t full = CeilDiv(t.bs, t.blockAivNum);
     const uint32_t active = CeilDiv(t.bs, full);
     const uint32_t tail = t.bs - (active - 1U) * full;
     const bool tail_full = tail == full;
+    const uint32_t full_tokens = batch_limit != 0 ? std::min(full, batch_limit) : full;
+    const uint32_t tail_tokens = batch_limit != 0 ? std::min(tail, batch_limit) : tail;
     t.unpermuteFullTokenChunkCoreCount = tail_full ? active : active - 1U;
-    t.unpermuteConfigForFullTokenChunk = UnpermuteConfig<Config>(t, full, ub);
+    t.unpermuteConfigForFullTokenChunk = UnpermuteConfig<Config>(t, full_tokens, ub);
     // Striped reduction can give work to lanes beyond the last contiguous chunk.
     const Config aligned_tail = striped ? t.unpermuteConfigForFullTokenChunk : Config{};
-    t.unpermuteConfigForTailTokenChunk = tail_full ? aligned_tail : UnpermuteConfig<Config>(t, tail, ub);
+    t.unpermuteConfigForTailTokenChunk = tail_full ? aligned_tail : UnpermuteConfig<Config>(t, tail_tokens, ub);
 }
 
 }  // namespace

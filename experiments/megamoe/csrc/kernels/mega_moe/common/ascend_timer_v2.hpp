@@ -19,6 +19,7 @@ enum FixedTiming {
     AIV_FINAL_CROSS_RANK_WAIT,
     AIV_UNPERMUTE,
     AIC_WAIT_INPUT_PREP,
+    AIV_DEDUP_PREPASS,
     FIXED_TIMING_COUNT
 };
 
@@ -72,6 +73,8 @@ static constexpr int TASK_METADATA_OFFSET = N_TIMING_COUNTER + DYNAMIC_ITER_TOTA
 // 每个动态槽追加两个 int64：(expert+1,row_start)、(n_tile+1,row_count)，各占 32 bit。
 // 全零表示旧路径无任务坐标；n_tile+1 为零表示 slice 级记录。
 static constexpr int TASK_METADATA_SIZE = N_CORE_COUNT * DYNAMIC_TYPE_COUNT * MAX_DYNAMIC_ITER * 2;
+// A tagged second word on a Dedup Combine interval stores its actual remote BF16 row count.
+static constexpr uint32_t COMBINE_REMOTE_ROWS_TAG = 1U << 30;
 // 保留任务坐标，在尾部追加真实 Wave ID；-1 表示全局或未标记的路径。
 static constexpr int NO_WAVE = -1;
 static constexpr int WAVE_ID_OFFSET = TASK_METADATA_OFFSET + TASK_METADATA_SIZE;

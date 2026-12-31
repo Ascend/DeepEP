@@ -207,6 +207,8 @@ __aicore__ inline void Gmm1AicMmadGeneric(WorkSet& workSet, const GMMAddrInfo& g
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
         uint32_t kLoc = Get<K_VALUE>(blockCoord);
+        AscendTimerTileScope tileTimer(IsShared ? gmmAddrInfo.timer : nullptr, AscendTimer::AIC_SHARED_GMM1, mLoc, nLoc,
+                                       Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
         auto gmBlockA = workSet.gmA.Slice(Te::MakeCoord(mLoc, kLoc),
                                           Te::MakeShape(Get<M_VALUE>(actualShape), Get<K_VALUE>(actualShape)));
         auto gmBlockScaleA =
@@ -261,6 +263,9 @@ __aicore__ inline void Gmm1AicMmadA8W4(BlockMmad& blockMmad, WorkSet& workSet, c
         }
 
         blockMmad.Compute(mLoc, nLoc, Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
+        if constexpr (!IsShared && !TopkWeightsPrefetch && std::is_same_v<BlockMmad, CatlassGmm1<Config>>) {
+            if (blockMmad.DeferGmm1Fix(gmmAddrInfo.gmmToEpilogueFlag, gmm1TileReadySequence)) continue;
+        }
 
         AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
@@ -497,23 +502,17 @@ __aicore__ inline void Gmm1Aiv1PrefetchEpilogueTileA8W4(ActivationQuantOp& activ
 }
 
 // 非 Prefetch 路径的 AIV1 从 GM 取回完整 A8W4 GMM1 tile 并执行 SwiGLU/量化。
-template <typename ElementC, typename MakeLayoutC, bool IsWaveFlagGrained, typename TensorC, typename ActivationQuantOp,
-          typename Config, typename ActualShape>
-__aicore__ inline void Gmm1Aiv1EpilogueTileA8W4(ActivationQuantOp& activationQuantOp, TensorC& l0cOutGm,
-                                                const GMMAddrInfo& gmmAddrInfo, const Config& config,
-                                                const ActualShape& actualShape, uint32_t mLoc, uint32_t nLoc)
+template <typename ElementC, typename MakeLayoutC, typename TensorC, typename ActivationQuantOp, typename Config>
+__aicore__ inline void Gmm1Aiv1EpilogueRowsA8W4(ActivationQuantOp& activationQuantOp, TensorC& l0cOutGm,
+                                                const Config& config, uint32_t rows, uint32_t cols, uint32_t mLoc,
+                                                uint32_t nLoc)
 {
-    if (Get<M_VALUE>(actualShape) == 0U) {
-        return;
-    }
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
     AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
     const uint32_t gateLoc = Config::FUSED_GATE_UP ? nLoc * ACTIVATION_N_HALF : nLoc;
-    const uint32_t upLoc = gateLoc + (Config::FUSED_GATE_UP ? Get<N_VALUE>(actualShape) : config.outputN);
-    auto tensorBlockGmFirst = l0cOutGm.Slice(Te::MakeCoord(mLoc, gateLoc),
-                                             Te::MakeShape(Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
-    auto tensorBlockGmSecond =
-        l0cOutGm.Slice(Te::MakeCoord(mLoc, upLoc), Te::MakeShape(Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape)));
+    const uint32_t upLoc = gateLoc + (Config::FUSED_GATE_UP ? cols : config.outputN);
+    auto tensorBlockGmFirst = l0cOutGm.Slice(Te::MakeCoord(mLoc, gateLoc), Te::MakeShape(rows, cols));
+    auto tensorBlockGmSecond = l0cOutGm.Slice(Te::MakeCoord(mLoc, upLoc), Te::MakeShape(rows, cols));
     auto layoutL0cUb = MakeLayoutC{}(config.tileM, L1_TILE_N);
     int64_t ubOffsetFirst = 0;
     uint32_t ubBufferSize =
@@ -526,8 +525,7 @@ __aicore__ inline void Gmm1Aiv1EpilogueTileA8W4(ActivationQuantOp& activationQua
     AscendC::Te::Copy(copyGm2Ub, tensorBlockUbSecond, tensorBlockGmSecond);
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
-    Std::tuple<int64_t, int64_t, int64_t, int64_t> epilogueShape{Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape),
-                                                                 0, 0};
+    Std::tuple<int64_t, int64_t, int64_t, int64_t> epilogueShape{rows, cols, 0, 0};
     Std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t> epilogueOffset{
         mLoc * config.outputN + nLoc,
         mLoc * CeilDiv(config.outputN, MXFP_DIVISOR_SIZE) * MXFP_MULTI_BASE_SIZE +
@@ -538,7 +536,31 @@ __aicore__ inline void Gmm1Aiv1EpilogueTileA8W4(ActivationQuantOp& activationQua
         0};
     AscendC::SetCtrlSpr<60, 60>(0);
     activationQuantOp(epilogueShape, epilogueOffset);
-    NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo.activationToGmm2Flag, mLoc / L1_TILE_M_256);
+}
+
+// Only the nonempty original tile publishes ready. Both GM payload and scales
+// have retired (MTE3 -> S in activationQuantOp) before recycling the same UB.
+template <typename ElementC, typename MakeLayoutC, bool IsWaveFlagGrained, typename TensorC, typename ActivationQuantOp,
+          typename Config, typename ActualShape>
+__aicore__ inline void Gmm1Aiv1EpilogueTileA8W4(ActivationQuantOp& activationQuantOp, TensorC& l0cOutGm,
+                                                const GMMAddrInfo& gmmAddrInfo, const Config& config,
+                                                const ActualShape& actualShape, uint32_t mLoc, uint32_t nLoc,
+                                                uint32_t rowLimit = L1_TILE_M_256)
+{
+    uint32_t rows = Get<M_VALUE>(actualShape);
+    if (rows == 0U) return;
+    const uint32_t cols = Get<N_VALUE>(actualShape);
+    const uint32_t readySlot = mLoc / L1_TILE_M_256;
+    // The host supplies a positive plane capacity. Keep the existing M128
+    // interior chunks and publish the original tile only after its final store.
+    const uint32_t chunk = rowLimit < L1_TILE_M_128 ? rowLimit : L1_TILE_M_128;
+    do {
+        const uint32_t step = rows > rowLimit ? chunk : rows;
+        Gmm1Aiv1EpilogueRowsA8W4<ElementC, MakeLayoutC>(activationQuantOp, l0cOutGm, config, step, cols, mLoc, nLoc);
+        mLoc += step;
+        rows -= step;
+    } while (rows > 0U);
+    NotifyGmm2InputReady<IsWaveFlagGrained>(gmmAddrInfo.activationToGmm2Flag, readySlot);
     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
     AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
 }
@@ -605,6 +627,10 @@ __aicore__ inline void Gmm1Aiv0EpilogueGeneric(WorkSet& workSet, const GMMAddrIn
         auto actualShape = workSet.scheduler.GetBlockShape(blockCoord);
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
+        using KernelConfig = typename Config::KernelConfig;
+        AscendTimerTileScope tileTimer(KernelConfig::IS_SHARED ? gmmAddrInfo.timer : nullptr,
+                                       AscendTimer::AIV_SHARED_SWIGLU, mLoc, nLoc, Get<M_VALUE>(actualShape),
+                                       Get<N_VALUE>(actualShape));
         if constexpr (IsGmm1Interleaved) {
             WaitForCube(pingpongIdx);
             Gmm1Aiv0InterleavedEpilogueTileGeneric<IsWaveFlagGrained>(config, activationQuantOp, gmmAddrInfo,
@@ -916,7 +942,7 @@ template <typename ElementA, typename ElementB, typename ElementC, typename Elem
 __aicore__ inline void RunReadyGmm1ActivationTileA8W4(
     ActivationQuantOp& activationQuantOp, const ProblemShape& problemShape, const GMMAddrInfo& gmmAddrInfo,
     const BlockJobContext& blockJob, uint32_t loopIdx, uint32_t expertBeforeCnt,
-    AscendTimer::DynamicTimingType timingType = AscendTimer::AIV_SWIGLU)
+    AscendTimer::DynamicTimingType timingType = AscendTimer::AIV_SWIGLU, uint32_t rowLimit = L1_TILE_M_256)
 {
     using GmmConfig = GmmKernel::Config<true, 0, ElementA, ElementB, ElementC, ElementMxScaleA, ElementMxScaleB, false,
                                         TopkWeightsPrefetch, false, false, false, true, FuseGateUp>;
@@ -942,7 +968,7 @@ __aicore__ inline void RunReadyGmm1ActivationTileA8W4(
             activationQuantOp, gmC, meta, gmmAddrInfo, config, shape, m, n, expertBeforeCnt);
     } else {
         GmmKernel::Gmm1Aiv1EpilogueTileA8W4<ElementC, typename GmmConfig::MakeLayoutC, true>(
-            activationQuantOp, gmC, gmmAddrInfo, config, shape, m, n);
+            activationQuantOp, gmC, gmmAddrInfo, config, shape, m, n, rowLimit);
     }
 }
 
@@ -1009,7 +1035,8 @@ __aicore__ inline void RunGmm1A8W4(BlockEpilogueActivationMxQuant<ElementA, Elem
 }
 
 template <typename ActivationType, typename WeightType, typename ActivationOutType, typename QuantScaleType,
-          uint32_t ActivationElementsPerByte, bool EnableA8W4, bool TopkWeightsPrefetch, typename BlockEpilogue>
+          uint32_t ActivationElementsPerByte, bool EnableA8W4, bool TopkWeightsPrefetch, bool ExpertOrder = false,
+          typename BlockEpilogue>
 __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
     const GmmExecutionConfig& gmmConfig, const MoeSyncWorkspaceLayout& syncLayout, const WorkspaceInfo& workspace,
     const ExpertWeightTensorListAddrs& weights, BlockEpilogue& epilogueOp, GMMAddrInfo& gmmAddrInfo,
@@ -1048,12 +1075,14 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
     gmmAddrInfo.aGlobal =
         workspace.dispatchRevDataPtr + globalTokenStartIndex * k / ActivationElementsPerByte * sizeof(ActivationType);
     gmmAddrInfo.aScaleGlobal = workspace.dispatchRevScalePtr + globalTokenStartIndex * scaleK * sizeof(QuantScaleType);
+    const uint32_t physical =
+        ExpertOrder ? static_cast<uint32_t>(gmmAddrInfo.execToPhys[state.expertIdx]) : state.expertIdx;
     gmmAddrInfo.bGlobal =
-        GetExpertWeightAddr<ActivationType>(weights.weight1, gmmConfig.isPerExpertWeightTensor, state.expertIdx,
-                                            static_cast<uint64_t>(state.expertIdx) * n * k / weightElementsPerByte);
+        GetExpertWeightAddr<ActivationType>(weights.weight1, gmmConfig.isPerExpertWeightTensor, physical,
+                                            static_cast<uint64_t>(physical) * n * k / weightElementsPerByte);
     gmmAddrInfo.bScaleGlobal =
-        GetExpertWeightAddr<QuantScaleType>(weights.weightScales1, gmmConfig.isPerExpertWeightTensor, state.expertIdx,
-                                            static_cast<uint64_t>(state.expertIdx) * n * scaleK);
+        GetExpertWeightAddr<QuantScaleType>(weights.weightScales1, gmmConfig.isPerExpertWeightTensor, physical,
+                                            static_cast<uint64_t>(physical) * n * scaleK);
     if constexpr (g_coreType == AIV) {
         bool runsActivation = true;
         if constexpr (EnableA8W4) {

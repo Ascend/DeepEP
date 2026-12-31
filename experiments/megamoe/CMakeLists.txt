@@ -139,6 +139,20 @@ foreach(cores IN ITEMS 32 28)
     endforeach()
 endforeach()
 
+set(dedup_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/mega_moe_dedup.cpp")
+set(dedup_object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_dedup.o")
+add_custom_command(OUTPUT "${dedup_object}"
+    COMMAND "${BISHENG}" ${megamoe_device_flags} -c "${dedup_entry}" -o "${dedup_object}"
+    DEPENDS "${dedup_entry}" ${megamoe_headers} VERBATIM)
+list(APPEND megamoe_objects "${dedup_object}")
+
+set(dedup_order_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/mega_moe_dedup_order.cpp")
+set(dedup_order_object "${CMAKE_CURRENT_BINARY_DIR}/mega_moe_dedup_order.o")
+add_custom_command(OUTPUT "${dedup_order_object}"
+    COMMAND "${BISHENG}" ${megamoe_device_flags} -c "${dedup_order_entry}" -o "${dedup_order_object}"
+    DEPENDS "${dedup_order_entry}" ${megamoe_headers} VERBATIM)
+list(APPEND megamoe_objects "${dedup_order_object}")
+
 set(clock_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/clock.cpp")
 set(clock_object "${CMAKE_CURRENT_BINARY_DIR}/clock.o")
 add_custom_command(OUTPUT "${clock_object}"

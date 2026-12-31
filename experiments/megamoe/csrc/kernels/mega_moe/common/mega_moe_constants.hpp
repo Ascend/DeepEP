@@ -62,6 +62,7 @@ constexpr uint32_t SYNC_EVENT_ID2 = 2;
 constexpr uint32_t SYNC_EVENT_ID3 = 3;
 constexpr uint32_t SYNC_EVENT_ID4 = 4;
 constexpr uint32_t SYNC_EVENT_ID5 = 5;
+constexpr uint32_t SYNC_EVENT_ID6 = 6;
 constexpr int64_t GM_FLAG_POLL_BACKOFF_CYCLES = 200;
 constexpr int64_t E5M2_QUANT = 3U;
 constexpr int64_t E2M1_QUANT = 5U;
@@ -85,6 +86,17 @@ constexpr uint32_t ACTIVATION_N_HALF = 2U;
 constexpr uint32_t GMM1_FUSED_TILE_N = L1_TILE_N / ACTIVATION_N_HALF;
 // W4A8 的 host wave 预算和 device Dispatch 共用同一实际每卡 BS 边界。
 constexpr uint32_t W4A8_SMALL_BATCH_MAX_TOKENS = 256U;
+
+// Internal EP4 S0 wave controls packed in decodeEarlyShared (offset 55).
+constexpr uint8_t HEADTAIL_PREPASS = 1U << 1;
+constexpr uint8_t AIV0_TAIL_WAVES_EXT = 1U << 2;
+constexpr uint8_t HEADTAIL_UNPERMUTE = 1U << 4;
+constexpr uint8_t AIV0_TAIL_WAVES_LOW = 1U << 5;
+constexpr uint8_t AIV0_TAIL_WAVES_HIGH = 1U << 7;
+constexpr uint8_t AIV0_TAIL_WAVES_MASK = AIV0_TAIL_WAVES_LOW | AIV0_TAIL_WAVES_HIGH;
+static_assert((HEADTAIL_PREPASS & AIV0_TAIL_WAVES_EXT) == 0U &&
+              ((HEADTAIL_PREPASS | AIV0_TAIL_WAVES_EXT) & HEADTAIL_UNPERMUTE) == 0U &&
+              ((HEADTAIL_PREPASS | AIV0_TAIL_WAVES_EXT | HEADTAIL_UNPERMUTE) & AIV0_TAIL_WAVES_MASK) == 0U);
 }  // namespace MegaMoeImpl
 
 #endif  // MEGA_MOE_CONSTANTS_H

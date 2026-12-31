@@ -102,6 +102,16 @@ constexpr uint32_t RAIL_PACKET_BYTES = 512U;
 constexpr uint32_t RAIL_PACKET_WORDS = RAIL_PACKET_BYTES / sizeof(int32_t);
 constexpr uint32_t RAIL_PACKET_DATA_WORDS = RAIL_PACKET_WORDS - 1U;
 
+HOST_DEVICE uint32_t RailPacketCount(uint32_t items)
+{
+    return items == 0U ? 1U : (items + RAIL_PACKET_DATA_WORDS - 1U) / RAIL_PACKET_DATA_WORDS;
+}
+
+HOST_DEVICE uint32_t RailPacketMarker(uint32_t epoch, uint32_t items)
+{
+    return (epoch << 24) | items;
+}
+
 HOST_DEVICE int64_t CalcServerNum(int64_t epWorldSize)
 {
     return Ops::Base::CeilDiv(epWorldSize, MEGA_MOE_SERVER_SIZE);
@@ -193,7 +203,7 @@ struct PeermemSizeParams {
     bool topkWeightsPrefetch;
     bool isQuantCombine;
     int64_t topoType;
-    bool reserveDecodeRail = false;
+    bool reserveDecodeRail = true;
 };
 
 /*
@@ -243,7 +253,7 @@ struct PeermemInfo {
 
     __aicore__ inline PeermemInfo() = default;
     __aicore__ inline PeermemInfo(GM_ADDR base, const MegaMoeTilingData* tilingData, uint32_t elemsPerByte = 1,
-                                  uint32_t serverNum = 1)
+                                  uint32_t serverNum = 1, bool packDedupWeights = false)
     {
         rankSyncInWorldPtr = base;
         int64_t offset = PEERMEM_DATA_OFFSET;
@@ -259,17 +269,19 @@ struct PeermemInfo {
         }
 
         expertCountRecvPtr = base + offset;
-        if (UseDecodeRailRouting(tilingData)) {
+        if (tilingData->topoType == TOPO_TYPE_MTE) {
             offset += CalcMteExpertCountRecvSize(tilingData->moeExpertPerRank, tilingData->epWorldSize);
-            railTopkIdsRecvPtr = base + offset;
+            if (UseDecodeRailRouting(tilingData)) {
+                railTopkIdsRecvPtr = base + offset;
+            }
             offset += CalcRailTopkIdsRecvSize(tilingData);
         } else {
             offset += CalcExpertCountRecvSize(tilingData->moeExpertPerRank, tilingData->epWorldSize);
         }
 
-        int64_t tokenScaleBytes =
-            CalcQuantTokenScaleBytes(static_cast<int64_t>(tilingData->h), elemsPerByte,
-                                     static_cast<int64_t>(tilingData->topK), tilingData->topkWeightsPrefetch == 1);
+        int64_t tokenScaleBytes = CalcQuantTokenScaleBytes(static_cast<int64_t>(tilingData->h), elemsPerByte,
+                                                           static_cast<int64_t>(tilingData->topK),
+                                                           tilingData->topkWeightsPrefetch == 1 || packDedupWeights);
         if (tilingData->topoType == TOPO_TYPE_MTE) {
             quantTokenScalePtr = base + offset;
             offset += Ops::Base::CeilAlign(static_cast<int64_t>(tilingData->numMaxTokensPerRank) * tokenScaleBytes,

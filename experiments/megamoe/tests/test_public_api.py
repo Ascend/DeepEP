@@ -542,10 +542,38 @@ def test_urma_clos_env_validation_and_consensus(backend, monkeypatch):
     orig_gather = backend.dist.all_gather_object
 
     def disagree(dest, value, **kwargs):
-        other = (value[0], value[1][:-1] + (False,)) if isinstance(value[1], tuple) else value
+        if isinstance(value, tuple) and len(value) >= 2 and isinstance(value[1], tuple):
+            # Flip urma_clos (index -2 when _ep4_options() tuple is appended, else index -1).
+            cfg = list(value[1])
+            idx = -2 if isinstance(cfg[-1], tuple) else -1
+            cfg[idx] = not cfg[idx]
+            other = (value[0], tuple(cfg))
+        else:
+            other = value
         dest[:] = [value, other] + [value] * (len(dest) - 2)
 
     backend.dist.all_gather_object = disagree
+    try:
+        with pytest.raises(ValueError, match="ranks disagree"):
+            make_urma_buf()
+    finally:
+        backend.dist.all_gather_object = orig_gather
+
+    def disagree_ep4(dest, value, **kwargs):
+        if (
+            isinstance(value, tuple)
+            and len(value) >= 2
+            and isinstance(value[1], tuple)
+            and isinstance(value[1][-1], tuple)
+        ):
+            cfg = list(value[1])
+            cfg[-1] = (("DEEPEP_MEGAMOE_DEDUP", "off"),)
+            other = (value[0], tuple(cfg))
+        else:
+            other = value
+        dest[:] = [value, other] + [value] * (len(dest) - 2)
+
+    backend.dist.all_gather_object = disagree_ep4
     try:
         with pytest.raises(ValueError, match="ranks disagree"):
             make_urma_buf()
