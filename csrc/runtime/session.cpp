@@ -195,14 +195,15 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     // MPI_Init/Finalize when the application has not initialized MPI itself.
     attr.comm_args = mpi ? nullptr : &uid;
     const bool ep16_combine = !udma && !megamoe && size == 16 && bytes == (8ULL << 30);
+    const bool ep32 = ll_rdma_ && size == 32 && low_latency_cores_ == 56;
     attr.option_attr.data_op_engine_type =
         (udma || ep16_combine) ? static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA)
-                                  : ACLSHMEM_DATA_OP_MTE;
+                               : ACLSHMEM_DATA_OP_MTE;
 #ifdef DEEPEP_LL_RDMA
-    if (ep16_combine && ll_rdma_)
-        attr.option_attr.data_op_engine_type = static_cast<data_op_engine_type_t>(
-            ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA | ACLSHMEM_DATA_OP_ROCE);
-    if (cross_host_roce)
+    if ((ep16_combine && ll_rdma_) || ep32)
+        attr.option_attr.data_op_engine_type =
+            static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA | ACLSHMEM_DATA_OP_ROCE);
+    else if (cross_host_roce)
         attr.option_attr.data_op_engine_type =
             static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE);
 #endif
@@ -215,11 +216,11 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     attr.option_attr.shm_create_timeout = timeout;
     attr.option_attr.control_operation_timeout = timeout;
     using SetPeerQpMasks = int (*)(const uint64_t*, uint32_t);
-    auto set_masks = udma ? reinterpret_cast<SetPeerQpMasks>(dlsym(RTLD_DEFAULT, "aclshmemx_set_udma_peer_qp_masks"))
-                          : nullptr;
+    auto set_masks =
+        udma ? reinterpret_cast<SetPeerQpMasks>(dlsym(RTLD_DEFAULT, "aclshmemx_set_udma_peer_qp_masks")) : nullptr;
     // Preserve option_attr.version from attr{}: the SDK uses it to recognize
     // the appended runtime_config layout.
-    if (udma || ep16_combine) attr.runtime_config.udma_shared_jetty = ACLSHMEM_CONFIG_ENABLED;
+    if (udma || ep16_combine || ep32) attr.runtime_config.udma_shared_jetty = ACLSHMEM_CONFIG_ENABLED;
     // A failed initialization can leave SDK state behind. Keep the process
     // reserved until a new process is launched; do not finalize foreign state.
     occupied = true;
@@ -229,16 +230,15 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
 #ifdef DEEPEP_LL_RDMA
         if (cross_host_roce) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, ll_rdma_qps_), "ROCE QP configuration");
 #endif
+        if (ep32) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, 24U), "EP32 URMA QP configuration");
         if (ep16_combine) {
             // EP16 Dispatch and Combine share the 24-QP layout for the
             // same-device URMA transport. Each physical SQ has one writer.
             constexpr uint32_t kEp16QpCount = 24U;
             if (ll_rdma_) {
-                check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, 5U),
-                      "EP16 Combine RoCE QPs");
+                check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, 5U), "EP16 Combine RoCE QPs");
             }
-            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, kEp16QpCount),
-                  "aclshmemx_set_qp_num(EP16 URMA)");
+            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, kEp16QpCount), "aclshmemx_set_qp_num(EP16 URMA)");
         }
         if (megamoe_roce_) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, options.roce_qps), "MegaMoE RoCE QPs");
         if (options.dedicated_peer_qp) {
@@ -292,7 +292,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
             // Peer-table aggregate packets require physical 512B boundaries.
             init_trace(rank, "workspace allocation enter");
             workspace_ = (udma || ll_rdma_ || megamoe_roce_ || ep16_combine) ? aclshmem_align(512U, allocation_bytes)
-                                                                                : aclshmem_malloc(allocation_bytes);
+                                                                             : aclshmem_malloc(allocation_bytes);
             init_trace(rank, "workspace allocation return");
         }
         if (workspace_ == nullptr) {

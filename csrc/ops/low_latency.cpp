@@ -21,6 +21,7 @@
 #include "runtime/ll_core_config.hpp"
 #include "ubx/v2.hpp"
 #include "ubx/launch.hpp"
+#include "host/init/shmem_host_init.h"
 #include "host/mem/shmem_host_heap.h"
 #include "host/data_plane/shmem_host_rma.h"
 #include "host/data_plane/shmem_host_p2p_sync.h"
@@ -52,6 +53,38 @@ uint32_t pin_session_cores(Session& session)
     const auto config = query_ll_core_config();
     if (config.device < 0) throw std::runtime_error("LL launch requires a current device for core verification");
     return session.pin_low_latency_cores(config.active);
+}
+
+// Build the paired sender schedule once, before the cached CommArgs upload.
+// A direct sender owns each QP 1..7 on its native peer. Reuse that index only
+// across disjoint MESH and CLOS endpoints. Relay owns QPs 8..23.
+uint32_t ep16_paired_plan(uint32_t rank)
+{
+    static_assert(deep_ep::kSenderCount == 8U && deep_ep::kRelayPairedRankBit == 8U);
+    constexpr auto engine = ACLSHMEM_DATA_OP_UDMA;
+    // QP 0 is always available. Each 4-bit command contains a QP index and
+    // a skip-Quiet bit for a lane whose first use is already covered.
+    constexpr uint32_t single_qp = 0x888880U;
+    uint32_t count = 0;
+    if (aclshmemx_get_qp_num(engine, &count) != 0 || count < deep_ep::kSenderCount) return single_qp;
+    const uint32_t paired = rank ^ deep_ep::kRelayPairedRankBit;
+    uint32_t extra[3]{};
+    uint32_t used = 0;
+    for (uint32_t qp = 1; qp < deep_ep::kSenderCount && used < 3U; ++qp) {
+        const uint32_t direct = (rank & 8U) | ((rank + qp) & 7U);
+        aclshmemx_net_layer_t local = ACLSHMEM_NET_LAYER_DEFAULT;
+        aclshmemx_net_layer_t remote = ACLSHMEM_NET_LAYER_DEFAULT;
+        if (aclshmemx_get_qp_net_layer(engine, direct, qp, &local) == 0 && local == ACLSHMEM_NET_LAYER_0 &&
+            aclshmemx_get_qp_net_layer(engine, paired, qp, &remote) == 0 && remote == ACLSHMEM_NET_LAYER_1)
+            extra[used++] = qp;
+    }
+    if (!used) return single_qp;
+    // Two 24-producer halves per wave. Wave 0 covers all active halves,
+    // so wave 2 can reuse its queues without draining in-flight sends.
+    const uint32_t first = extra[0] << 4U;
+    const uint32_t reuse = first | 0x88U;
+    const uint32_t middle = used == 3U ? extra[1] | (extra[2] << 4U) : reuse;
+    return first | (middle << 8U) | (reuse << 16U);
 }
 
 uint8_t* peer_buffer_base(Session& session, int peer)
@@ -354,6 +387,8 @@ void bind_low_latency(py::module_& module)
         args.reserved0 = deep_ep::kNumRanksPerHost;
         args.peerMemBytes = session.capacity();
         args.fftsVal = shmemx_get_ffts_config();
+        if (session.ll_rdma() && session.world() == 16)
+            args.ep16_paired_plan = ep16_paired_plan(uint32_t(session.rank()));
         if (session.ll_rdma_qps() != 0U) {
             args.reservedAddresses[0] = static_cast<uint8_t*>(session.workspace());
             args.reservedAddresses[1] = static_cast<uint8_t*>(session.ll_rdma_stage());
@@ -566,7 +601,9 @@ void bind_low_latency(py::module_& module)
         void* input_scales =
             smooth_int8 ? smooth_ptr : (fp8 ? get("scales", {b, (h + 127) / 128}, scale_dtype) : nullptr);
         void* profile_out = reference_profile(tensors, cores);
-        if (smooth_int8 && !ep16) throw std::invalid_argument("Shared Smooth INT8 requires EP16 Group4");
+        const bool ep32 = session.ll_rdma() && session.world() == 32 && smooth_int8;
+        if (smooth_int8 && !ep16 && (!ep32 || cores != 56 || k != 8 || capacity > 512 || h <= 0 || h > 8192 || h % 32))
+            throw std::invalid_argument("EP32 Smooth INT8 requires RoCE, 56 AIV, K=8, H aligned to 32 and M<=512");
         if (ep16) {
             if (profile_out != nullptr)
                 throw std::invalid_argument("EP16 Dispatch does not support reference-profile capture");
@@ -583,15 +620,16 @@ void bind_low_latency(py::module_& module)
             input_scales, peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out, session.rank(), b,
             deep_ep::kNumRanksPerHost, session.ll_rdma() ? int(deep_ep::rdma::kBackend) : 0,
             session.ll_rdma() ? int(session.ll_rdma_qps()) : 0, int64_t(session.capacity()), session.world(), capacity,
-            fp8 ? h : h * 2, k, e, int(cores), int(deep_ep::jit_num_ubuf_bytes_per_vec_core()), int(group), fp8,
-            smooth_int8, dedup, session.ll_rdma(), reinterpret_cast<void*>(stream_address));
+            fp8 ? h : h * 2, k, e, int(cores), int(deep_ep::jit_num_ubuf_bytes_per_vec_core()), ep32 ? 8 : int(group),
+            fp8, smooth_int8, dedup, session.ll_rdma(), reinterpret_cast<void*>(stream_address));
     });
     module.def("combine_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int capacity,
                                          const std::string& dtype, uintptr_t stream_address) {
         if (session.combine_only()) throw std::invalid_argument("LL requires a dense-channel Session");
         ubx::PutLaunchPlan put_plan{};
         const bool ep16 = session.ll_rdma() && session.world() == 16;
-        const int pitch = ep16 ? capacity : b;
+        const bool ep32 = session.ll_rdma() && session.world() == 32 && tensors.contains("ep32_folds");
+        const int pitch = (ep16 || ep32) ? capacity : b;
         if (!stream_address || session.capacity() != deep_ep::kEpServerDedupPeerBytes ||
             (dtype != "bfloat16" && dtype != "float16") || b < 0 || (!ep16 && !b) || capacity < b) {
             throw std::invalid_argument("Invalid LL combine dtype, shape, workspace or stream");
@@ -605,8 +643,13 @@ void bind_low_latency(py::module_& module)
         if (session.ll_rdma()) {
             cores = pin_session_cores(session);
             ub_bytes = device_combine_ub_bytes();
-            put_plan = ubx::v2_plan(session.world(), pitch, h, k, e, cores, deep_ep::kNumRanksPerHost, ub_bytes,
-                                    input_shape[0]);
+            if (ep32) {
+                if (cores != 56 || k != 8 || pitch > 512 || h <= 0 || h > 8192 || h % 32 || dtype != "bfloat16")
+                    throw std::invalid_argument("EP32 paired Combine requires BF16 and a Smooth INT8 Dispatch handle");
+            } else {
+                put_plan = ubx::v2_plan(session.world(), pitch, h, k, e, cores, deep_ep::kNumRanksPerHost, ub_bytes,
+                                        input_shape[0]);
+            }
         } else {
             CombineDedup::Layout plan{};
             if (!CombineDedup::BuildLayout(session.world(), b, h, k, e, plan, query_ll_core_config().active))
@@ -637,11 +680,13 @@ void bind_low_latency(py::module_& module)
         args.destinationIndex = get("destination_index", {c, 3}, "int32");
         args.sendCounts = get("send_counts", {e}, "int32");
         args.yOut = get("output", {b, h}, dtype.c_str());
-        args.expertScales = get("source_weights", {capacity, k}, "float32");
+        if (!ep32) args.expertScales = get("source_weights", {capacity, k}, "float32");
         uint8_t* lengths = nullptr;
         if (ep16) {
             args.relayReadIndex = get("raw_ids", {b, k}, "int64");
             lengths = get("num_tokens_per_rank", {16}, "int32");
+        } else if (ep32) {
+            args.relayReadIndex = get("ep32_folds", {c, k, 2}, "int32");
         } else {
             args.tokenType = get("token_type", {c}, "int32");
             args.relayReadIndex = get("relay_read_index", {c, k, 2}, "int32");
@@ -656,7 +701,7 @@ void bind_low_latency(py::module_& module)
                                         k, e, dtype == "bfloat16", put_plan, args.commArgs, args.expertOut,
                                         args.destinationIndex, args.sendCounts, args.expertScales, args.tokenType,
                                         args.relayReadIndex, args.sourceMask, args.yOut, args.tilingData, pitch,
-                                        lengths);
+                                        lengths, ep32);
         } else {
             combine_server_dedup_kernel_do(reinterpret_cast<void*>(stream_address), &args);
         }

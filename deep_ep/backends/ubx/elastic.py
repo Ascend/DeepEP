@@ -26,6 +26,7 @@ def combine(
     if handle._buffer_token is not buffer._handle_token or handle.metadata_only:
         raise ValueError("UBX Combine requires this buffer's successful LL Dispatch handle")
     ep16 = runtime.world_size == 16
+    paired = runtime.world_size == 32 and getattr(handle, "smooth_int8", False)
     if ep16:
         if getattr(handle, "source_weights", None) is None or not hasattr(handle, "num_tokens_per_rank"):
             raise ValueError("EP16 Combine requires original routes, FP32 source_weights and per-rank lengths")
@@ -43,16 +44,18 @@ def combine(
         if dependency is not None and (not isinstance(dependency, EventHandle) or dependency._device != runtime.device):
             raise ValueError("Combine events must belong to the buffer NPU")
     b, k, h, e = handle.num_tokens, handle.num_topk, handle.hidden, handle.num_experts
+    allowed_dtypes = (torch.bfloat16,) if paired else (torch.bfloat16, torch.float16)
     if (
         not isinstance(x, torch.Tensor)
-        or x.dtype not in (torch.bfloat16, torch.float16)
+        or x.dtype not in allowed_dtypes
         or tuple(x.shape) != (handle.num_expanded_tokens, h)
         or not x.is_contiguous()
         or x.requires_grad
         or x.device.type != "npu"
         or x.device.index != runtime.device
     ):
-        raise ValueError("UBX Combine requires contiguous BF16/FP16 expert output on the buffer NPU")
+        expected = "BF16" if paired else "BF16/FP16"
+        raise ValueError(f"UBX Combine requires contiguous {expected} expert output on the buffer NPU")
     biases = () if bias is None else bias if isinstance(bias, tuple) else (bias,)
     if len(biases) > 2 or (isinstance(bias, tuple) and len(biases) != 2):
         raise ValueError("bias must be a Tensor or a pair of Tensors")
@@ -93,15 +96,16 @@ def combine(
                     "output": output,
                     "destination_index": handle.destination_index,
                     "send_counts": handle.send_counts,
-                    # EP16 uses the original gate for each valid source slot.
-                    "source_weights": handle.source_weights,
                     "comm_args": runtime.low_latency_comm_args,
                 }
-                if ep16:
+                if paired:
+                    # The four source folds already contain the original FP32 gates.
+                    tensors["ep32_folds"] = handle.relay_read_index
+                elif ep16:
+                    tensors["source_weights"] = handle.source_weights
                     tensors["raw_ids"] = handle.topk_idx
                     tensors["num_tokens_per_rank"] = handle.num_tokens_per_rank
                 else:
-                    # Only the multi-host kernel accepts a tiling tensor.
                     key = (runtime.world_size, b, h, k, e, dtype, handle.num_max_tokens_per_rank, cores)
                     cached = getattr(handle, "_ubx_combine_tiling", None)
                     if cached is None or cached[0] != key:
@@ -109,7 +113,7 @@ def combine(
                         cached = (key, buffer._upload_low_latency(tiling, x.device))
                         handle._ubx_combine_tiling = cached
                     tensors["tiling"] = cached[1]
-                    for name in ("token_type", "relay_read_index", "source_mask"):
+                    for name in ("token_type", "relay_read_index", "source_mask", "source_weights"):
                         tensors[name] = getattr(handle, name)
                 retained = (*tensors.values(), *biases, handle)
                 runtime.notify_inflight = retained
@@ -118,8 +122,15 @@ def combine(
                         raise ValueError("LL handle is missing a required tensor")
                     value.record_stream(runtime.stream)
                 native.combine_low_latency(
-                    runtime.native, tensors, b, h, k, e, handle.num_max_tokens_per_rank, dtype,
-                    runtime.stream.npu_stream
+                    runtime.native,
+                    tensors,
+                    b,
+                    h,
+                    k,
+                    e,
+                    handle.num_max_tokens_per_rank,
+                    dtype,
+                    runtime.stream.npu_stream,
                 )
                 for value in biases:
                     output.add_(value)

@@ -17,6 +17,9 @@ struct CommArgs {
     int rankSize = 0;        // global rank size
     int localRankSize = -1;  // 此参数是指fullmesh互联的卡数
     uint32_t extraFlag = 0;  // legacy collective flag map; unused by LL
+    // In former padding. Six paired sends in 4-bit slots, low slot first (QP bits 0..2, bit 3 skips Quiet).
+    // The first paired lane uses QP 0. Other transports ignore this field.
+    uint32_t ep16_paired_plan = 0U;
     __gm__ uint8_t* peerMems[DISPATCH_DEDUP_MAX_RANK_SIZE] = {};  // 传入初始化获得的buff，所有allreduce都是同一个参数
 
     // Legacy collective fields. LL never writes or reads them, but the
@@ -42,6 +45,7 @@ struct CommArgs {
     uint32_t reservedConfig[2] = {};
 };
 
+static_assert(offsetof(CommArgs, ep16_paired_plan) == 20U && offsetof(CommArgs, peerMems) == 24U);
 static_assert(sizeof(CommArgs) == 529944U, "256-rank communication ABI; rebuild Host and kernel together");
 static_assert(offsetof(CommArgs, reservedAddresses) == 529904U, "reserved ABI tail offset");
 
