@@ -44,62 +44,6 @@ constexpr uint32_t kFlexGmm2Lag2 = 1U << 26;
 constexpr uint32_t kFlexRouteSplit = 1U << 27;
 constexpr uint32_t kFlexBurst8 = 1U << 28;
 constexpr uint32_t kFlexSharedEarly = 1U << 29;
-// Bits [30..31] encode the MegaMoE sparse peer-QP mode:
-//   0=dense, 1=on_demand (4+8), 2=sparse4w12 (4+12).
-constexpr uint32_t kSparseQpShift = 30U;
-constexpr uint32_t kSparseQpMask = 3U << kSparseQpShift;
-
-inline __attribute__((always_inline))
-#if defined(__NPU_DEVICE__)
-__aicore__
-#endif
-constexpr uint32_t SparseQpMode(uint32_t stages)
-{
-    return (stages >> kSparseQpShift) & 3U;
-}
-
-inline __attribute__((always_inline))
-#if defined(__NPU_DEVICE__)
-__aicore__
-#endif
-constexpr uint32_t SparseQpSpec(uint32_t stages)
-{
-    switch (SparseQpMode(stages)) {
-        case 1U: return 4U;
-        case 2U: return 12U;
-        default: return 0U;
-    }
-}
-
-inline __attribute__((always_inline))
-#if defined(__NPU_DEVICE__)
-__aicore__
-#endif
-constexpr uint32_t SparseQpLanes(uint32_t stages)
-{
-    const uint32_t mode = SparseQpMode(stages);
-    return (mode == 1U || mode == 2U) ? 4U : 0U;
-}
-
-inline __attribute__((always_inline))
-#if defined(__NPU_DEVICE__)
-__aicore__
-#endif
-constexpr uint32_t SparseQpWeightLanes(uint32_t stages)
-{
-    const uint32_t mode = SparseQpMode(stages);
-    return mode == 1U ? 8U : (mode == 2U ? 12U : 0U);
-}
-
-inline __attribute__((always_inline))
-#if defined(__NPU_DEVICE__)
-__aicore__
-#endif
-constexpr uint32_t WithSparseQpLanes(uint32_t stages, uint32_t spec)
-{
-    const uint32_t mode = spec == 4U ? 1U : (spec == 12U ? 2U : 0U);
-    return (stages & ~kSparseQpMask) | (mode << kSparseQpShift);
-}
 
 enum PipelineBit : uint32_t {
     kFlexProduce = 1U << 8, kFlexFix = 1U << 9, kFlexCombine = 1U << 10,

@@ -1,11 +1,11 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 // Exercise the production Cube poller with delayed, out-of-order producers.
 #include <array>
 #include <cassert>
 #include <cstdint>
 
 #include "kernels/mega_moe/common/mega_moe_w8a8_cube_schedule.hpp"
-#include "kernels/mega_moe/common/mega_moe_w8a8_dw1_ready.hpp"
+#include "kernels/mega_moe/stage/mega_moe_w8a8_dw1_ready.hpp"
 
 namespace {
 using namespace MegaMoeTrainW8A8;

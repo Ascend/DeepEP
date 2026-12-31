@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Independent CPU placement and owner delivery around the per-expert W8A8 oracle."""
 
 import numpy as np

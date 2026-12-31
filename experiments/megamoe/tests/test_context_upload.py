@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Guard stream ordering of communication tables in all host plan variants."""
 
 from pathlib import Path

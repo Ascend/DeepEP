@@ -1,3 +1,5 @@
+// Copyright (c) 2026, Lu Lu
+
 #include <algorithm>
 #include <array>
 #include <cassert>

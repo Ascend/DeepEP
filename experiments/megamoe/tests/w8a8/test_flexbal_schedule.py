@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Exercise the actual FlexBal dY / X schedules on a host C++17 compiler."""
 
 import os

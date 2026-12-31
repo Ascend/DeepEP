@@ -1,4 +1,4 @@
-# Copyright (c) 2026, Wanhao Zhang
+# Copyright (c) 2026, Lu Lu
 
 """Fixed-owner BF16 load balancing on the native MegaMoE execution path.
 
@@ -26,16 +26,12 @@ from .balancing_plan import (
     FixedOwnerPlan,
     proportional_rank_plan,
     plan_expert_balance,
-    plan_from_quota,
-    _source_quota,
-    _proportional_source_quota,
 )
 from .validation import collective_check
 
 
 _SUPPORTED_EP_SIZES = (2, 4, 8, 16, 32, 64, 128)
-_PROPORTIONAL_EP_SIZES = (8, 16, 32, 64, 128)
-_PLANNER_MODES = {"default": 0, "device_v4": 3, "owner_cost": 2}
+_PROPORTIONAL_EP_SIZES = (2, 4, 8, 16, 32, 64, 128)
 
 
 @dataclass(frozen=True)
@@ -45,12 +41,11 @@ class _BalancedCall:
     save_type: str
     has_replicas: bool
     execution: tuple | None = None
-    gradient_return: str = "tile"
     direct_home: bool = False
     online_plan: object = None
     peer_home_weights: object = None
     rank_launch: tuple | None = None
-    hy4_replay: bool = False
+    dense_x_relay: bool = False
     weight_grad_out: tuple | None = None
     provider: object = None
     weight_version: int | None = None
@@ -95,12 +90,21 @@ def _check_destinations(destinations, inputs):
         spans.append((begin, end))
 
 
-def _hy4_replay_enabled(owner, bs, online_rank, peer_home_weights):
-    """Schedule 0 with preloaded replicas, matching the native Hy4Pipe shape."""
+def _dense_x_relay_env():
+    raw = os.environ.get("DEEPEP_MEGAMOE_DENSE_X_RELAY", "off").strip().lower()
+    if raw in ("", "0", "off", "false"):
+        return False
+    if raw in ("1", "on", "true", "x"):
+        return True
+    raise ValueError("DEEPEP_MEGAMOE_DENSE_X_RELAY must be off/0 or on/1/x")
+
+
+def _dense_x_relay_enabled(owner, bs, online_rank, peer_home_weights):
+    """Schedule 0 with preloaded replicas, matching the native DenseXRelayPipe shape."""
     b = owner._buffer
     return (
         online_rank
-        and getattr(owner, "_hy4_relay", False)
+        and getattr(owner, "_dense_x_relay", False)
         and b.ranks_per_node == 8
         and not getattr(owner, "_k3_situ", False)
         and owner.planner == "moonep_rank_proportional"
@@ -115,18 +119,8 @@ def _hy4_replay_enabled(owner, bs, online_rank, peer_home_weights):
         and peer_home_weights is None
         and b.save_dispatched_x
         and b._udma_stages == 31
-        and not b._replica_weight_udma
+        and not getattr(b, "_replica_weight_udma", False)
     )
-
-
-def vmm_granularity() -> int:
-    """Removed legacy VMM helper; symmetric weights now use SymmetricWeightArena."""
-    raise RuntimeError("Legacy VmmBuffer zero-copy weights were replaced by SymmetricWeightArena")
-
-
-def allocate_vmm_weight(shape, device):
-    """Removed legacy VMM helper; symmetric weights now use SymmetricWeightArena."""
-    raise RuntimeError("Legacy VmmBuffer zero-copy weights were replaced by SymmetricWeightArena")
 
 
 def _gather(group, value, stage):
@@ -176,13 +170,7 @@ def remap_routes_device(logical_ids, plan: FixedOwnerPlan, source_rank: int):
 
 
 class BalancedBF16Buffer(api.SymmBuffer):
-    """Balanced BF16 training buffer (returned by ``SymmBuffer(mma_type='bf16xbf16', flexbal=True)``).
-
-    NOTE: Direct instantiation via ``BalancedBF16Buffer(...)`` / ``BalancedBF16Buffer.fast(...)``
-    is retained as a temporary compatibility shim and is planned for removal before the official
-    release merge; prefer ``SymmBuffer(..., mma_type="bf16xbf16", need_grad=True, flexbal=True)``
-    together with ``bf16_mega_moe`` / ``mega_moe``.
-    """
+    """Internal balanced BF16 training buffer created by ``SymmBuffer(mma_type='bf16xbf16', flexbal=True)``."""
 
     mma_type = "bf16xbf16"
     flexbal = True
@@ -203,29 +191,15 @@ class BalancedBF16Buffer(api.SymmBuffer):
         max_recv_tokens: int | None = None,
         need_grad: bool = True,
         flexbal: bool = True,
-        flexbal_proportional: bool = False,
-        flexbal_planner: str | None = None,
-        flexbal_locality_quota: bool = False,
+        flexbal_proportional: bool = True,
         route_weight_before_gmm2: bool | None = None,
         gmm1_save_type: str = "bf16",
         ranks_per_node: int | None = None,
         timeout: int = 120,
-        planner: str | None = None,
         save_dispatched_x: bool = True,
-        fuse_shared_and_redispatch: bool | None = None,
         redispatch_x: bool = True,
-        gradient_return: str = "tile",
-        in_kernel_backward_restore: bool = True,
-        zero_copy_home_weights: bool = False,
-        external_vmm_buffers=(),
-        symmetric_weight_layers: int = 0,
+        symmetric_weight_layers: int | None = None,
         udma_stages: int | None = None,
-        replica_weight_udma: bool = False,
-        tile_rows: int = 256,
-        min_transfer_rows: int = 256,
-        min_gain_rows: int = 0,
-        planner_mode: str = "default",
-        locality_quota: bool = False,
         async_dispatch: bool = False,
         shared_gmm1_save_type: str = "bf16",
     ):
@@ -242,30 +216,12 @@ class BalancedBF16Buffer(api.SymmBuffer):
         if ranks_per_node is None:
             ranks_per_node = min(world, 8) if (world <= 8 or world % 8 == 0) else 0
         home_default = num_experts // world if world > 0 and num_experts % world == 0 else 0
-        explicit_slots = replica_slots is not None
         if replica_slots is None:
             replica_slots = home_default
-        if flexbal_planner is not None:
-            if flexbal_planner in ("tile", "moonep_plus", *RANK_PLANNERS):
-                if planner is None:
-                    planner = flexbal_planner
-            elif planner_mode == "default":
-                planner_mode = {
-                    "device": "default",
-                    "device_v4": "device_v4",
-                    "v4": "device_v4",
-                    "owner_cost": "owner_cost",
-                }.get(flexbal_planner, flexbal_planner)
-        if planner is None:
-            if flexbal_proportional or (not explicit_slots and world in _PROPORTIONAL_EP_SIZES and flexbal):
-                planner = "moonep_rank_proportional"
-            else:
-                planner = "tile"
-        locality_quota = bool(locality_quota or flexbal_locality_quota)
-        if fuse_shared_and_redispatch is None:
-            fuse_shared_and_redispatch = bool(num_shared_experts)
-        elif not fuse_shared_and_redispatch and num_shared_experts == 0:
-            num_shared_experts = None
+        planner = "moonep_rank_proportional" if flexbal_proportional else "moonep_rank"
+        fuse_shared_and_redispatch = bool(num_shared_experts)
+        if symmetric_weight_layers is None:
+            symmetric_weight_layers = 1 if replica_slots > 0 else 0
         error = None
         try:
             if world not in _SUPPORTED_EP_SIZES:
@@ -275,48 +231,19 @@ class BalancedBF16Buffer(api.SymmBuffer):
                 raise ValueError("logical experts must divide EP")
             integer("replica_slots", replica_slots, 0, 32)
             integer("num_topk", num_topk, 1, min(32, num_experts))
-            if planner not in ("tile", "moonep_plus", *RANK_PLANNERS):
-                raise ValueError(
-                    f"unknown planner {planner!r}; supported: tile, moonep_plus, {', '.join(RANK_PLANNERS)}"
-                )
             if num_experts + world * replica_slots > 2048:
                 raise ValueError("at most 2048 global physical expert slots")
-            if planner == "moonep_rank_proportional" and (
-                world not in _PROPORTIONAL_EP_SIZES or replica_slots != num_experts // world
-            ):
-                raise ValueError("proportional planner requires EP8/16/32/64/128 and one replica slot per home slot")
-            if planner in ("moonep_plus", "moonep_rank", "moonep_rank_prefix_proportional") and (
-                world != 8 or replica_slots != num_experts // world
-            ):
-                raise ValueError("MoonEP+ requires EP8 and one replica slot per home slot")
-            if gradient_return not in ("tile", "staged"):
-                raise ValueError("gradient_return must be tile or staged")
+            if replica_slots != num_experts // world:
+                raise ValueError("FlexBal device planner requires one replica slot per home slot")
             if type(save_dispatched_x) is not bool:
                 raise TypeError("save_dispatched_x must be bool")
             if num_shared_experts is not None and (
-                type(num_shared_experts) is not int
-                or not 0 <= num_shared_experts <= 8
-                or bool(num_shared_experts) != fuse_shared_and_redispatch
+                type(num_shared_experts) is not int or not 0 <= num_shared_experts <= 8
             ):
-                raise ValueError("num_shared_experts must match shared fusion and be at most 8")
-            if type(fuse_shared_and_redispatch) is not bool:
-                raise TypeError("fuse_shared_and_redispatch must be bool")
+                raise ValueError("num_shared_experts must be an integer in [0, 8]")
             if type(redispatch_x) is not bool:
                 raise TypeError("redispatch_x must be bool")
-            if type(in_kernel_backward_restore) is not bool:
-                raise TypeError("in_kernel_backward_restore must be bool")
-            if type(replica_weight_udma) is not bool:
-                raise TypeError("replica_weight_udma must be bool")
-            if type(zero_copy_home_weights) is not bool:
-                raise TypeError("zero_copy_home_weights must be bool")
-            if zero_copy_home_weights or external_vmm_buffers:
-                raise ValueError(
-                    "Legacy zero_copy_home_weights / external_vmm_buffers were replaced by SymmetricWeightArena"
-                )
             integer("symmetric_weight_layers", symmetric_weight_layers, 0, 1024)
-            integer("tile_rows", tile_rows, 1, (1 << 20))
-            integer("min_transfer_rows", min_transfer_rows, 1, (1 << 31) - 1)
-            integer("min_gain_rows", min_gain_rows, 0, (1 << 31) - 1)
             if max_recv_tokens is None:
                 max_recv_tokens = _receive_capacity(
                     num_max_tokens_per_rank, num_topk, world, num_experts // world, replica_slots, planner
@@ -335,20 +262,13 @@ class BalancedBF16Buffer(api.SymmBuffer):
                 )
             if gmm1_save_type not in ("bf16", "mxfp8", "none"):
                 raise ValueError("gmm1_save_type must be bf16, mxfp8, or none")
-            if planner_mode not in _PLANNER_MODES:
-                raise ValueError(f"unknown planner_mode {planner_mode!r}; supported: {', '.join(_PLANNER_MODES)}")
-            if type(locality_quota) is not bool:
-                raise TypeError("locality_quota must be bool")
             if type(async_dispatch) is not bool:
                 raise TypeError("async_dispatch must be bool")
-            relay = os.environ.get("HY4_P0_RELAY", "off")
-            if relay not in ("off", "x"):
-                raise ValueError("HY4_P0_RELAY must be off or x")
-            self._hy4_relay = relay == "x"
+            self._dense_x_relay = _dense_x_relay_env()
         except (TypeError, ValueError) as failure:
             error = str(failure)
         signature = (
-            os.environ.get("HY4_P0_RELAY", "off"),
+            getattr(self, "_dense_x_relay", False),
             num_experts,
             num_max_tokens_per_rank,
             num_topk,
@@ -359,22 +279,12 @@ class BalancedBF16Buffer(api.SymmBuffer):
             need_grad,
             gmm1_save_type,
             ranks_per_node,
-            tile_rows,
-            min_transfer_rows,
-            min_gain_rows,
             planner,
-            planner_mode,
-            locality_quota,
             save_dispatched_x,
-            gradient_return,
             fuse_shared_and_redispatch,
             num_shared_experts,
             redispatch_x,
-            in_kernel_backward_restore,
-            zero_copy_home_weights,
-            len(external_vmm_buffers),
             udma_stages,
-            replica_weight_udma,
         )
         if shared_gmm1_save_type != "bf16" or async_dispatch:
             signature += (shared_gmm1_save_type, async_dispatch)
@@ -388,7 +298,7 @@ class BalancedBF16Buffer(api.SymmBuffer):
             error = None
             if world > getattr(ext, "max_balance_ep_ranks", 8):
                 error = f"EP{world} needs the large-EP MegaMoE wheel on every rank"
-            if planner == "moonep_rank_proportional" and not hasattr(ext, "rank_window_size"):
+            if not hasattr(ext, "rank_window_size"):
                 error = "rebuild the wheel for large-EP rank planning"
             collective_check(group, "large-EP balance capability", error)
         home = num_experts // world
@@ -400,8 +310,7 @@ class BalancedBF16Buffer(api.SymmBuffer):
             if use_sym_weights
             else ext.bf16_balance_buffer_size(world, hidden, intermediate_hidden, home, replica_slots)
         )
-        if planner in RANK_PLANNERS:
-            extra += ext.rank_planner_window_bytes if world == 8 else ext.rank_window_size(world, home)
+        extra += ext.rank_planner_window_bytes if world == 8 else ext.rank_window_size(world, home)
         sym_kw = (
             dict(symmetric_weight_layers=symmetric_weight_layers, _symmetric_weight_layer_bytes=sym_layer_bytes)
             if use_sym_weights
@@ -426,9 +335,6 @@ class BalancedBF16Buffer(api.SymmBuffer):
             _reserve_replica_weight_qps=replica_slots > 0,
             **sym_kw,
         )
-        # Keep 56 QPs allocated for backward FP32 Owner dW UDMA GET without
-        # forcing forward away from stream_weights=True / fused rank_launch.
-        self._buffer._replica_weight_udma = bool(replica_weight_udma and self._buffer._replica_weight_udma)
         b = self._buffer
         self.group, self.rank, self.world_size = group, rank, world
         self.num_experts, self.home_experts, self.replica_slots = num_experts, home, replica_slots
@@ -440,13 +346,10 @@ class BalancedBF16Buffer(api.SymmBuffer):
         self.mma_type = "bf16xbf16"
         self.flexbal = True
         self._device = b._device
-        self.tile_rows, self.min_transfer_rows, self.min_gain_rows = tile_rows, min_transfer_rows, min_gain_rows
         self.x, self.topk_idx, self.topk_weights = b.x, b.topk_idx, b.topk_weights
         self.planner = planner
-        self.planner_mode = planner_mode
-        self.locality_quota = locality_quota
-        self.gradient_return = gradient_return
-        self.in_kernel_backward_restore = in_kernel_backward_restore
+        self.gradient_return = "tile"
+        self.in_kernel_backward_restore = True
         self.zero_copy_home_weights = use_sym_weights
         self.symmetric_weight_layers = symmetric_weight_layers
         self.fuse_shared_and_redispatch = fuse_shared_and_redispatch
@@ -478,14 +381,8 @@ class BalancedBF16Buffer(api.SymmBuffer):
                 replica_slots,
             )
             self._balance = ext.BalancePlan(*plan_args, True) if use_sym_weights else ext.BalancePlan(*plan_args)
-            if planner in RANK_PLANNERS:
-                self._balance.enable_rank_planner(
-                    planner_mode=_PLANNER_MODES[planner_mode],
-                    locality_quota=locality_quota,
-                    fp32_dw=True,
-                    has_shared=fuse_shared_and_redispatch,
-                )
-                self._native_rank_plan = self._balance
+            self._balance.enable_rank_planner()
+            self._native_rank_plan = self._balance
         except Exception as failure:
             error = str(failure)
         try:
@@ -551,34 +448,9 @@ class BalancedBF16Buffer(api.SymmBuffer):
         sources = np.asarray(_gather(self.group, counts, "balanced source counts"), dtype=np.int64)
         error, result = None, supplied
         try:
-            if result is None and self.planner == "moonep_rank_proportional" and self.world_size > 8:
+            if result is None:
                 result = proportional_rank_plan(
                     sources, home_experts=self.home_experts, max_recv_tokens=self.max_recv_tokens
-                )
-            if result is None and self.planner in ("moonep_plus", "moonep_rank", "moonep_rank_proportional"):
-                global_counts = sources.sum(axis=0)
-                if global_counts.sum() > np.iinfo(np.int32).max:
-                    raise ValueError("MoonEP+ route count exceeds int32")
-                counts_device = torch.as_tensor(global_counts, dtype=torch.int32, device=self.x.device)
-                # The device policy owns threshold, destination quotas and replica slot order.
-                destination, copies = self._balance.moonep_plus(counts_device, self.max_recv_tokens)
-                quota_fn = _proportional_source_quota if self.planner == "moonep_rank_proportional" else _source_quota
-                result = plan_from_quota(
-                    sources,
-                    copies.cpu().numpy(),
-                    quota_fn(sources, destination.cpu().numpy()),
-                    home_experts=self.home_experts,
-                    max_recv_tokens=self.max_recv_tokens,
-                )
-            if result is None:
-                result = plan_expert_balance(
-                    sources,
-                    home_experts=self.home_experts,
-                    replica_slots=self.replica_slots,
-                    max_recv_tokens=self.max_recv_tokens,
-                    tile_rows=self.tile_rows,
-                    min_transfer_rows=self.min_transfer_rows,
-                    min_gain_rows=self.min_gain_rows,
                 )
             result.validate()
             if (
@@ -634,10 +506,6 @@ class BalancedBF16Buffer(api.SymmBuffer):
         b.prepare(bs)
         return self
 
-    def build_peer_home_weights(self, w1_index: int, w2_index: int):
-        """Removed legacy VMM helper; symmetric weights now use SymmetricWeightArena."""
-        raise RuntimeError("Legacy VmmBuffer zero-copy weights were replaced by SymmetricWeightArena")
-
     def allocate_symmetric_weights(self, slot: int = 0, *, requires_grad: bool = True, megatron: bool = False):
         """Return zero-copy BF16 (w1, w2) views backed directly by SymmetricWeightArena."""
         w1, w2 = self._buffer._bf16_symmetric_slot_views(slot, self.home_experts, self.intermediate_hidden, self.hidden)
@@ -687,57 +555,6 @@ class BalancedBF16Buffer(api.SymmBuffer):
             self._peer_home_weights_cache[addrs] = table
             cached = table
         return cached
-
-    @classmethod
-    def fast(
-        cls,
-        group,
-        num_experts: int,
-        num_max_tokens_per_rank: int,
-        num_topk: int,
-        hidden: int,
-        intermediate_hidden: int,
-        *,
-        max_recv_tokens: int | None = None,
-        replica_slots: int | None = None,
-        symmetric_weight_layers: int = 1,
-        ranks_per_node: int | None = None,
-        fuse_shared_and_redispatch: bool = True,
-        timeout: int = 120,
-        **overrides,
-    ):
-        """Performance-first BF16 training buffer aligned with W8A8 FlexBal full stack.
-
-        Enables SymmetricWeightArena zero-copy weights, UDMA transport (udma_stages=31,
-        replica_weight_udma=True), saved dispatched X (redispatch_x=False), tile gradient
-        return, in-kernel backward restore, and zero-sync async_dispatch=True.
-        """
-        import torch.distributed as dist
-
-        world = group.size() if isinstance(group, StoreGroup) else dist.get_world_size(group)
-        home = num_experts // world
-        slots = home if replica_slots is None else replica_slots
-        default_planner = "moonep_rank_proportional" if world in _PROPORTIONAL_EP_SIZES and slots == home else "tile"
-        kwargs = dict(
-            replica_slots=slots,
-            max_recv_tokens=max_recv_tokens,
-            need_grad=True,
-            gmm1_save_type="bf16",
-            ranks_per_node=ranks_per_node,
-            timeout=timeout,
-            planner=default_planner,
-            save_dispatched_x=True,
-            fuse_shared_and_redispatch=fuse_shared_and_redispatch,
-            redispatch_x=False,
-            gradient_return="tile",
-            in_kernel_backward_restore=True,
-            symmetric_weight_layers=max(1, int(symmetric_weight_layers)),
-            udma_stages=31,
-            replica_weight_udma=True,
-            async_dispatch=True,
-        )
-        kwargs.update(overrides)
-        return cls(group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden, **kwargs)
 
     def _get_replica_ready_buffer(self, device):
         """Return persistent forward replica-ready buffer (cleared inside forward kernel)."""
@@ -1015,8 +832,8 @@ def balanced_bf16_mega_moe(
         online_rank = rank_mode and plan is None
         b._runtime.use_bf16_caller_stream()
         save_type = owner.gmm1_save_type if gradients else "none"
-        hy4_replay = error is None and _hy4_replay_enabled(owner, bs, online_rank, peer_home_weights)
-        call_key = (signature, online_rank, owner.planner, hy4_replay)
+        dense_x_relay = error is None and _dense_x_relay_enabled(owner, bs, online_rank, peer_home_weights)
+        call_key = (signature, online_rank, owner.planner, dense_x_relay)
         recompute_shared = fused and getattr(owner, "shared_gmm1_save_type", "bf16") == "none"
         direct_home = online_rank
         # Registered home weights need no host-side identity decision or publication.
@@ -1041,7 +858,7 @@ def balanced_bf16_mega_moe(
                     l2_weights,
                     direct_home=direct_home,
                     peer_home_weights=peer_home_weights,
-                    hy4_replay=hy4_replay,
+                    dense_x_relay=dense_x_relay,
                 )
             except Exception as failure:
                 error = str(failure)
@@ -1079,12 +896,11 @@ def balanced_bf16_mega_moe(
                 save_type,
                 has_replicas,
                 execution,
-                owner.gradient_return,
                 direct_home,
                 placement if defer_status else None,
                 peer_home_weights,
                 rank_launch,
-                hy4_replay=hy4_replay,
+                dense_x_relay=dense_x_relay,
                 weight_grad_out=weight_grad_out,
                 provider=backward_weights_provider,
                 weight_version=weight_version,
@@ -1110,7 +926,6 @@ def balanced_bf16_mega_moe(
                     limit,
                     save_type,
                     not placement.is_identity,
-                    gradient_return=owner.gradient_return,
                     peer_home_weights=peer_home_weights,
                     weight_grad_out=weight_grad_out,
                     provider=backward_weights_provider,
@@ -1181,7 +996,7 @@ def fast_bf16_mega_moe(
     import torch
 
     if not isinstance(sym_buffer, BalancedBF16Buffer):
-        raise TypeError("fast_bf16_mega_moe requires a BalancedBF16Buffer (e.g. BalancedBF16Buffer.fast(...))")
+        raise TypeError("fast_bf16_mega_moe requires a balanced BF16 SymmBuffer")
     y = torch.empty_like(x, requires_grad=False) if out is None else out
     with getattr(sym_buffer, "_slot_lock", nullcontext()):
         sym_buffer.x = x

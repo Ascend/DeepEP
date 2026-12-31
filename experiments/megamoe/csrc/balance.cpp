@@ -1,8 +1,8 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 
 #include "balance.hpp"
-#include "kernels/mega_moe/common/moonep_rank_layout.hpp"
-#include <kernels/mega_moe/common/moonep_small_replicas.hpp>
+#include "kernels/mega_moe/balance/moonep_rank_layout.hpp"
+#include <kernels/mega_moe/balance/moonep_small_replicas.hpp>
 
 #include <algorithm>
 #include <array>
@@ -19,25 +19,20 @@
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 
-#if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
-extern "C" void mega_moe_balance_kernel_do(uint32_t block_dim, void* stream, uint8_t* context, uint8_t* first,
-                                           uint8_t* second, uint8_t* mapping, uint8_t* output1, uint8_t* output2,
-                                           const MegaMoeBalance::KernelConfig* config, bool reduce,
-                                           bool fp32_grad = false);
-
-extern "C" void moonep_placement_do(void* stream, uint8_t* counts, uint8_t* destination, uint8_t* copies,
-                                    int32_t home, int32_t capacity);
-#endif
-
 extern "C" void moonep_rank_budget_do(
     uint32_t blocks, void* stream, uint8_t* ids, uint8_t* peers, uint8_t* mapped, uint8_t* slots, uint8_t* work,
     int32_t rank, int32_t world, int32_t routes, int32_t home, int32_t capacity, uint64_t offset, bool capture,
-    bool proportional, bool fixed_owner, int32_t row_ns, int32_t owner_replica_ns, int32_t worker_replica_ns,
-    int32_t active_ns, int32_t uncertainty_ns, int32_t homeBudget, int32_t planner_mode, bool locality_quota,
-    int32_t hidden, int32_t ffn, int32_t topk, bool fp32_dw, bool has_shared, bool rank_prefix, bool admit,
-    uint64_t signature, uint8_t* probabilities, bool fp32, bool integrated_admission, bool trap_on_failure);
+    bool proportional, int32_t homeBudget, int32_t topk, bool rank_prefix, bool admit, uint64_t signature,
+    uint8_t* probabilities, bool fp32, bool integrated_admission, bool trap_on_failure);
 
 extern "C" void moonep_control_do(uint32_t, void*, uint8_t*, uint8_t*, int, int, int, uint64_t, uint64_t, int);
+
+#if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
+extern "C" void mega_moe_bf16_restore_replica_weights_do(uint32_t block_dim, void* stream, uint8_t* context,
+                                                         uint8_t* first, uint8_t* second, uint8_t* mapping,
+                                                         uint8_t* output1, uint8_t* output2,
+                                                         const MegaMoeBalance::KernelConfig* config);
+#endif
 
 namespace deepep::megamoe::bf16 {
 constexpr auto kWindowError = "symmetric buffer is too small for balance weights and gradient scratch";
@@ -120,26 +115,6 @@ void BalancePlan::CheckAlive() const
     TORCH_CHECK(address_ != 0, "balance plan has been closed");
 }
 
-#if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
-void BalancePlan::CheckWeights(const torch::Tensor& first, const torch::Tensor& second, uint32_t experts,
-                               bool allow_fp32) const
-{
-    CheckTensor(first, 3, "balance weight1/gradient1");
-    CheckTensor(second, 3, "balance weight2/gradient2");
-    TORCH_CHECK(first.device() == context_.device() && second.device() == context_.device(),
-                "balance operands must be on the plan device");
-    const bool bf16 = first.scalar_type() == torch::kBFloat16 && second.scalar_type() == torch::kBFloat16;
-    const bool fp32 = allow_fp32 && first.scalar_type() == torch::kFloat32 && second.scalar_type() == torch::kFloat32;
-    TORCH_CHECK(bf16 || fp32, allow_fp32 ? "balance gradients must both be BF16 or both be FP32"
-                                         : "balance operands must be BF16");
-    const auto h = config_.hidden, f = config_.ffn;
-    const bool canonical = first.size(1) == 2 * f && first.size(2) == h && second.size(1) == h && second.size(2) == f;
-    const bool megatron = first.size(1) == h && first.size(2) == 2 * f && second.size(1) == f && second.size(2) == h;
-    TORCH_CHECK(first.size(0) == experts && second.size(0) == experts && (canonical || megatron),
-                "balance operands must be a matching canonical or Megatron weight/gradient pair");
-}
-#endif
-
 void BalancePlan::CheckMap(const torch::Tensor& mapping) const
 {
     CheckTensor(mapping, 2, "physical_to_logical");
@@ -153,64 +128,17 @@ void BalancePlan::Record(const torch::Tensor& tensor) const
     c10_npu::NPUCachingAllocator::recordStream(tensor.storage().data_ptr(), c10_npu::getCurrentNPUStream());
 }
 
-#if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
-std::tuple<torch::Tensor, torch::Tensor> BalancePlan::moonep_plus(torch::Tensor counts, int64_t capacity)
+void BalancePlan::enable_rank_planner()
 {
     CheckAlive();
-    CheckTensor(counts, 1, "expert counts");
-    TORCH_CHECK(config_.world == 8 && config_.replicas == config_.home, "MoonEP+ requires EP8 and S=L");
-    TORCH_CHECK(counts.device() == context_.device() && counts.scalar_type() == torch::kInt32 &&
-                counts.numel() == 8 * config_.home && capacity > 0 && capacity <= INT32_MAX,
-                "invalid MoonEP+ input shape, dtype, device or capacity");
-    auto destinations = torch::empty({counts.numel(), 8}, counts.options());
-    auto copies = torch::empty({8, config_.home}, counts.options());
-    moonep_placement_do(c10_npu::getCurrentNPUStream().stream(), Ptr(counts), Ptr(destinations),
-                        Ptr(copies), config_.home, static_cast<int32_t>(capacity));
-    Record(counts);
-    return {destinations, copies};
-}
-#endif
-
-void BalancePlan::enable_rank_planner(const std::vector<int64_t>& cost_ns, int32_t planner_mode,
-                                      bool locality_quota, bool fp32_dw, bool has_shared)
-{
-    CheckAlive();
-    TORCH_CHECK(cost_ns.empty() || planner_mode == 0,
-                "cost placement and v4 placement are mutually exclusive");
-    std::array<int32_t, 5> cost{};
-    if (!cost_ns.empty()) {
-        TORCH_CHECK(config_.world == MegaMoeBalance::kMoonEpWorld &&
-                    (cost_ns.size() == 4 || cost_ns.size() == 5) && cost_ns[0] > 0,
-                    "cost placement requires EP8 and four or five costs with positive row cost");
-        for (size_t i = 0; i < cost_ns.size(); ++i) {
-            TORCH_CHECK(cost_ns[i] >= 0 && cost_ns[i] <= INT32_MAX, "invalid rank placement cost");
-            cost[i] = static_cast<int32_t>(cost_ns[i]);
-        }
-    }
     const uint64_t offset = config_.baseOffset + layout_.totalBytes;
     const auto bytes = rank_planner_window_size(config_.world, config_.home);
     TORCH_CHECK(!rank_enabled_ && config_.home == config_.replicas &&
                 offset + bytes <= uint64_t(capacity_bytes_), "invalid rank planner window");
     ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(reinterpret_cast<void*>(address_ + offset),
                                         bytes, 0, bytes));
-    placement_cost_ns_ = cost;
-    v4_planner_mode_ = planner_mode;
-    v4_locality_quota_ = locality_quota;
-    v4_fp32_dw_ = fp32_dw;
-    v4_has_shared_ = has_shared;
     admission_result_ = torch::empty({1}, context_.options().dtype(torch::kInt32));
     rank_enabled_ = true;
-}
-
-void BalancePlan::set_v4_options(int32_t planner_mode, bool locality_quota, bool fp32_dw, bool has_shared)
-{
-    CheckAlive();
-    TORCH_CHECK(!placement_cost_ns_[0] || planner_mode == 0,
-                "cost placement and v4 placement are mutually exclusive");
-    v4_planner_mode_ = planner_mode;
-    v4_locality_quota_ = locality_quota;
-    v4_fp32_dw_ = fp32_dw;
-    v4_has_shared_ = has_shared;
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> BalancePlan::rank_outputs(torch::Tensor ids, bool capture)
@@ -250,8 +178,7 @@ torch::Tensor BalancePlan::rank_control(uint64_t signature, bool error)
 }
 
 void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Tensor map, torch::Tensor work,
-                            int64_t capacity, bool proportional, bool fixed_owner, int32_t planner_mode,
-                            bool locality_quota, bool fp32_dw, bool has_shared, c10::optional<uint64_t> signature,
+                            int64_t capacity, bool proportional, c10::optional<uint64_t> signature,
                             c10::optional<torch::Tensor> probabilities, bool rank_prefix, bool integrated_admission,
                             bool trap_on_failure)
 {
@@ -268,14 +195,6 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
 #ifdef DEEPEP_MEGAMOE_TIMER
     capture = work.numel() == ws.size + MegaMoeBalance::kRankTimerInts;
 #endif
-    const bool use_stored = planner_mode < 0;
-    const int32_t eff_planner_mode = use_stored ? v4_planner_mode_ : planner_mode;
-    const bool eff_locality_quota = use_stored ? v4_locality_quota_ : locality_quota;
-    const bool eff_fp32_dw = use_stored ? v4_fp32_dw_ : fp32_dw;
-    const bool eff_has_shared = use_stored ? v4_has_shared_ : has_shared;
-    TORCH_CHECK(!fixed_owner || !placement_cost_ns_[0], "fixed owner and cost placement are mutually exclusive");
-    TORCH_CHECK(!placement_cost_ns_[0] || eff_planner_mode == 0,
-                "cost placement and v4 placement are mutually exclusive");
     TORCH_CHECK(rank_enabled_ && capacity >= ids.numel() && capacity <= INT32_MAX && ids.numel() > 0 &&
                 ids.numel() <= INT32_MAX / config_.world && ids.size(1) > 0 && ids.size(1) <= 32 &&
                 ids.sizes() == physical.sizes() && (work.numel() == ws.size || capture),
@@ -297,65 +216,15 @@ void BalancePlan::rank_plan(torch::Tensor ids, torch::Tensor physical, torch::Te
     }
     for (const auto* t : {&ids, &physical, &map, &work, &context_}) Record(*t);
     const auto homeBudget = MegaMoeBalance::HomeRowBudget(config_.world, config_.home, config_.hidden, config_.ffn,
-                                                          ids.size(0), ids.size(1), capacity, proportional, fixed_owner);
+                                                          ids.size(0), ids.size(1), capacity, proportional, false);
     moonep_rank_budget_do(MegaMoeBalance::kRankBlocks, stream.stream(), Ptr(ids), Ptr(context_), Ptr(physical),
                           Ptr(map), Ptr(work), config_.rank, config_.world, ids.numel(), config_.home, capacity,
-                          config_.baseOffset + layout_.totalBytes, capture, proportional, fixed_owner,
-                          placement_cost_ns_[0], placement_cost_ns_[1], placement_cost_ns_[2], placement_cost_ns_[3],
-                          placement_cost_ns_[4], homeBudget, eff_planner_mode, eff_locality_quota,
-                          static_cast<int32_t>(config_.hidden), static_cast<int32_t>(config_.ffn),
-                          static_cast<int32_t>(ids.size(1)), eff_fp32_dw, eff_has_shared, rank_prefix,
-                          signature.has_value(), signature.value_or(0), probabilities ? Ptr(*probabilities) : nullptr,
+                          config_.baseOffset + layout_.totalBytes, capture, proportional, homeBudget,
+                          static_cast<int32_t>(ids.size(1)), rank_prefix, signature.has_value(),
+                          signature.value_or(0), probabilities ? Ptr(*probabilities) : nullptr,
                           probabilities && probabilities->scalar_type() == torch::kFloat, integrated_admission,
                           trap_on_failure);
 }
-
-#if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
-void BalancePlan::publish_weights(torch::Tensor weight1, torch::Tensor weight2, c10::optional<torch::Tensor> map)
-{
-    CheckAlive();
-    TORCH_CHECK(MegaMoeReplicaForward::ScratchFits(config_.hidden, config_.world, config_.home + config_.replicas),
-                "balanced BF16 replica copy scratch does not fit in AIV1 UB");
-    CheckWeights(weight1, weight2, config_.home);
-    if (map) { CheckMap(*map); Record(*map); }
-    const auto stream = c10_npu::getCurrentNPUStream();
-    mega_moe_balance_kernel_do(platform_.aic, stream.stream(), Ptr(context_), Ptr(weight1), Ptr(weight2),
-                               map ? Ptr(*map) : nullptr, nullptr, nullptr, &config_, false);
-    Record(weight1);
-    Record(weight2);
-    Record(context_);
-}
-
-void BalancePlan::restore_replica_weights(torch::Tensor weight1, torch::Tensor weight2,
-                                          torch::Tensor physical_to_logical, torch::Tensor output1,
-                                          torch::Tensor output2)
-{
-    CheckAlive();
-    TORCH_CHECK(MegaMoeReplicaForward::ScratchFits(config_.hidden, config_.world, config_.home + config_.replicas),
-                "balanced BF16 replica copy scratch does not fit in AIV1 UB");
-    CheckWeights(weight1, weight2, config_.home);
-    CheckMap(physical_to_logical);
-    TORCH_CHECK(config_.replicas > 0, "restore_replica_weights requires replica_slots > 0");
-    const bool compact = output1.size(0) == config_.replicas;
-    CheckWeights(output1, output2, compact ? config_.replicas : config_.home + config_.replicas);
-    TORCH_CHECK(weight1.size(1) == output1.size(1) && weight2.size(1) == output2.size(1),
-                "replica outputs must preserve the home layout");
-    torch::Tensor replicaOut1 = output1;
-    torch::Tensor replicaOut2 = output2;
-    if (!compact) {
-        output1.narrow(0, 0, config_.home).copy_(weight1);
-        output2.narrow(0, 0, config_.home).copy_(weight2);
-        replicaOut1 = output1.narrow(0, config_.home, config_.replicas);
-        replicaOut2 = output2.narrow(0, config_.home, config_.replicas);
-    }
-    const auto stream = c10_npu::getCurrentNPUStream();
-    mega_moe_balance_kernel_do(platform_.aic, stream.stream(), Ptr(context_), Ptr(weight1), Ptr(weight2),
-                               Ptr(physical_to_logical), Ptr(replicaOut1), Ptr(replicaOut2), &config_, false);
-    for (const auto* tensor : {&weight1, &weight2, &physical_to_logical, &output1, &output2, &context_}) {
-        Record(*tensor);
-    }
-}
-#endif
 
 void BalancePlan::CheckReplicaReady(const torch::Tensor& ready) const
 {
@@ -367,6 +236,49 @@ void BalancePlan::CheckReplicaReady(const torch::Tensor& ready) const
 }
 
 #if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
+void BalancePlan::restore_replica_weights(torch::Tensor weight1, torch::Tensor weight2,
+                                          torch::Tensor physical_to_logical, torch::Tensor output1,
+                                          torch::Tensor output2)
+{
+    CheckAlive();
+    TORCH_CHECK(MegaMoeReplicaForward::ScratchFits(config_.hidden, config_.world, config_.home + config_.replicas),
+                "balanced BF16 replica copy scratch does not fit in AIV1 UB");
+    auto check_weights = [&](const torch::Tensor& w1, const torch::Tensor& w2, int64_t experts) {
+        CheckTensor(w1, 3, "balance weight1");
+        CheckTensor(w2, 3, "balance weight2");
+        TORCH_CHECK(w1.device() == context_.device() && w2.device() == context_.device() &&
+                        w1.scalar_type() == torch::kBFloat16 && w2.scalar_type() == torch::kBFloat16 &&
+                        w1.size(0) == experts && w2.size(0) == experts,
+                    "balance weights must be BF16 [experts, ...] on the plan device");
+        const bool w1_ok = (w1.size(1) == config_.hidden && w1.size(2) == 2 * config_.ffn) ||
+                           (w1.size(1) == 2 * config_.ffn && w1.size(2) == config_.hidden);
+        const bool w2_ok = (w2.size(1) == config_.ffn && w2.size(2) == config_.hidden) ||
+                           (w2.size(1) == config_.hidden && w2.size(2) == config_.ffn);
+        TORCH_CHECK(w1_ok && w2_ok, "balance weight shapes disagree with plan hidden/intermediate dimensions");
+    };
+    check_weights(weight1, weight2, config_.home);
+    CheckMap(physical_to_logical);
+    TORCH_CHECK(config_.replicas > 0, "restore_replica_weights requires replica_slots > 0");
+    const bool compact = output1.size(0) == config_.replicas;
+    check_weights(output1, output2, compact ? config_.replicas : config_.home + config_.replicas);
+    TORCH_CHECK(weight1.size(1) == output1.size(1) && weight2.size(1) == output2.size(1),
+                "replica outputs must preserve the home layout");
+    torch::Tensor replicaOut1 = output1;
+    torch::Tensor replicaOut2 = output2;
+    if (!compact) {
+        output1.narrow(0, 0, config_.home).copy_(weight1);
+        output2.narrow(0, 0, config_.home).copy_(weight2);
+        replicaOut1 = output1.narrow(0, config_.home, config_.replicas);
+        replicaOut2 = output2.narrow(0, config_.home, config_.replicas);
+    }
+    const auto stream = c10_npu::getCurrentNPUStream();
+    mega_moe_bf16_restore_replica_weights_do(platform_.aic, stream.stream(), Ptr(context_), Ptr(weight1), Ptr(weight2),
+                                             Ptr(physical_to_logical), Ptr(replicaOut1), Ptr(replicaOut2), &config_);
+    for (const auto* tensor : {&weight1, &weight2, &physical_to_logical, &output1, &output2, &context_}) {
+        Record(*tensor);
+    }
+}
+
 torch::Tensor BalancePlan::make_forward_descriptor(torch::Tensor physical_to_logical, torch::Tensor ready,
                                                    bool stream_weights, c10::optional<torch::Tensor> peer_home_weights)
 {
@@ -432,24 +344,6 @@ MegaMoeBalance::ReplicaDescriptor BalancePlan::make_forward_descriptor(
     Record(ready);
     return descriptor;
 }
-
-#if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
-std::tuple<torch::Tensor, torch::Tensor> BalancePlan::reduce_gradients(torch::Tensor grad1, torch::Tensor grad2,
-                                                                       torch::Tensor physical_to_logical)
-{
-    CheckAlive();
-    CheckWeights(grad1, grad2, config_.home + config_.replicas, /*allow_fp32=*/true);
-    CheckMap(physical_to_logical);
-    const bool fp32_grad = grad1.scalar_type() == torch::kFloat32;
-    auto output1 = torch::empty({config_.home, grad1.size(1), grad1.size(2)}, grad1.options());
-    auto output2 = torch::empty({config_.home, grad2.size(1), grad2.size(2)}, grad2.options());
-    const auto stream = c10_npu::getCurrentNPUStream();
-    mega_moe_balance_kernel_do(platform_.aic, stream.stream(), Ptr(context_), Ptr(grad1), Ptr(grad2),
-                               Ptr(physical_to_logical), Ptr(output1), Ptr(output2), &config_, true, fp32_grad);
-    for (const auto* tensor : {&grad1, &grad2, &physical_to_logical, &context_}) Record(*tensor);
-    return {output1, output2};
-}
-#endif
 
 void BalancePlan::close()
 {

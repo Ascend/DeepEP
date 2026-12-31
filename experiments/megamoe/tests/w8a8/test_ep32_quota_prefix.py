@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """EP32 proportional quota VF regression.
 
 Run with pytest for the CPU checks. For one Ascend 950, source CANN and run

@@ -52,46 +52,13 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
     const uint32_t sendBytes = columns * sizeof(bfloat16_t);
     const uint32_t traceColumn = a.balanceMap ? col : UINT32_MAX;
     const uint32_t traceWidth = a.balanceMap ? columns : 0;
-    const uint32_t dxWorker = VCore() / 2U, dxWorkers = GetBlockNum();
-#ifdef DEEPEP_MEGAMOE_UDMA
-    const uint32_t dxSparseLanes = MegaMoeTransport::SparseQpLanes(a.udmaStages);
-    const bool dxSparseActive = dxSparseLanes > 0U && (a.udmaStages & MegaMoeTransport::BackwardCombine) != 0U &&
-                                MegaMoeUdmaPlan::SparseActive(dxWorkers, dxSparseLanes);
-#else
-    constexpr uint32_t dxSparseLanes = 0U;
-    constexpr bool dxSparseActive = false;
-#endif
-    bool sparseSinglePeer = false;
-    if (dxSparseActive && rows > 0U) {
-        const uint32_t p0 = uint32_t(I32(a.maps, uint64_t(start) * a.mapStride));
-        const uint32_t p1 = uint32_t(I32(a.maps, uint64_t(start + rows - 1U) * a.mapStride));
-        if (p0 == p1) {
-            const bool useUdma =
-                MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, p0, a.world, a.ranksPerNode, dxSparseLanes);
-            MegaMoeImpl::WorkRange sub{};
-            if (!useUdma) {
-                sub = MegaMoeImpl::GetBalancedTokenRange(rows, dxWorker, dxWorkers);
-            } else {
-                uint32_t lane = 0U;
-                if (MegaMoeUdmaPlan::TokenPeerLane(a.rank, p0, BackwardUdmaQueue(), a.world, a.ranksPerNode,
-                                                   dxWorkers, dxSparseLanes, lane)) {
-                    sub = MegaMoeImpl::GetBalancedTokenRange(rows, lane, dxSparseLanes);
-                }
-            }
-            if (!sub.count) return;
-            start += sub.start;
-            row += sub.start;
-            rows = sub.count;
-            sparseSinglePeer = true;
-        }
-    }
     const auto src = Addr(a.packedY + uint64_t(start) * rowBytes + colBytes);
 #ifdef DEEPEP_MEGAMOE_UDMA
     // ComputeFlexDp retires both slots and skips prefetch at a dX poll.
     // Submit copies the descriptors to SQ before EVENT_ID3 is reused.
     constexpr uint32_t wqeBase = 136U * 1024U;
     static_assert(wqeBase + MegaMoeUrma::indexedPutBurstRows * 64U <= 140288U);
-    const bool burst16 = rows > 8U && (UsesDxTeam16() || UsesDxTeamBurst() || dxSparseActive);
+    const bool burst16 = rows > 8U && (UsesDxTeam16() || UsesDxTeamBurst());
     const uint32_t wqeRows = burst16 ? MegaMoeUrma::indexedPutBurstRows : 8U;
 #endif
     // Preload maps in 4 KiB chunks at UB 220 KiB (disjoint from [0,128K) data, 136K wqe, 228K records).
@@ -114,54 +81,13 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
         auto dstSlot = [&](uint32_t idx) __aicore__ -> uint64_t {
             return uint64_t(rec(idx, 1U)) * a.topk + rec(idx, 2U);
         };
-        const uint32_t worker = VCore() / 2U, workers = GetBlockNum();
-#ifdef DEEPEP_MEGAMOE_UDMA
-        const uint32_t sparseLanes = MegaMoeTransport::SparseQpLanes(a.udmaStages);
-        const bool sparseDx = !sparseSinglePeer && sparseLanes > 0U &&
-                              (a.udmaStages & MegaMoeTransport::BackwardCombine) != 0U &&
-                              MegaMoeUdmaPlan::SparseActive(workers, sparseLanes);
-#else
-        constexpr uint32_t sparseLanes = 0U;
-        constexpr bool sparseDx = false;
-#endif
         for (uint32_t first = 0U; first < chunkRows;) {
             const uint32_t target = rec(first, 0U);
-            uint32_t end = sparseSinglePeer ? chunkRows : (first + 1U);
-            // Sparse workers see the entire tile. Source ranks are grouped
-            // within an expert, just as for the X and dY peer spans.
-            if (sparseDx) {
-                uint32_t limit = chunkRows;
-                if (rec(chunkRows - 1U, 0U) == target) end = limit;
-                while (end < limit) {
-                    const uint32_t mid = (end + limit) / 2U;
-                    if (rec(mid, 0U) == target) end = mid + 1U;
-                    else limit = mid;
-                }
-            } else {
-                while (end < chunkRows && rec(end, 0U) == target) ++end;
-            }
-            const uint32_t runLen = end - first;
-            const bool useUdma = MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, target, a.world, a.ranksPerNode, sparseLanes);
-            uint32_t subStart = 0U, span = runLen;
-            if (sparseDx) {
-                MegaMoeImpl::WorkRange sub{};
-                if (!useUdma) {
-                    sub = MegaMoeImpl::GetBalancedTokenRange(runLen, worker, workers);
-                } else {
-                    uint32_t lane = 0U;
-                    if (MegaMoeUdmaPlan::TokenPeerLane(a.rank, target, BackwardUdmaQueue(), a.world, a.ranksPerNode,
-                                                       workers, sparseLanes, lane)) {
-                        sub = MegaMoeImpl::GetBalancedTokenRange(runLen, lane, sparseLanes);
-                    }
-                }
-                if (!sub.count) {
-                    first = end;
-                    continue;
-                }
-                subStart = sub.start;
-                span = sub.count;
-            }
-            const uint32_t gFirst = chunkBase + first + subStart;
+            uint32_t end = first + 1U;
+            while (end < chunkRows && rec(end, 0U) == target) ++end;
+            const uint32_t span = end - first;
+            const bool useUdma = target != a.rank;
+            const uint32_t gFirst = chunkBase + first;
 #ifdef DEEPEP_MEGAMOE_UDMA
             if (useUdma && (a.udmaStages & MegaMoeTransport::BackwardCombine)) {
                 const uint32_t peers = DxWindowPeers();
@@ -189,7 +115,7 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
                 MegaMoeUrma::PutIndexedRows<false>(Peer(a.rank, peer.result + colBytes), src + uint64_t(gFirst) * rowBytes,
                                                    span, rowBytes, sendBytes, target, BackwardUdmaQueue(),
                                                    reinterpret_cast<__ubuf__ uint8_t*>(wqe.GetPhyAddr()), EVENT_ID3,
-                                                   [&](uint32_t i) __aicore__ { return dstSlot(first + subStart + i); },
+                                                   [&](uint32_t i) __aicore__ { return dstSlot(first + i); },
                                                    wqeRows);
 #ifdef DEEPEP_MEGAMOE_TIMER
                 if (window.rows == 0) {
@@ -230,7 +156,7 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
                         SetFlag<HardEvent::MTE2_MTE3>(ev);
                         WaitFlag<HardEvent::MTE2_MTE3>(ev);
                         for (uint32_t j = 0U; j < batch; ++j) {
-                            DataCopy(gmDst[dstSlot(first + subStart + off + j) * rowBytes], buf[j * rowBytes], rowBytes);
+                            DataCopy(gmDst[dstSlot(first + off + j) * rowBytes], buf[j * rowBytes], rowBytes);
                         }
                         SetFlag<HardEvent::MTE3_MTE2>(ev);
                         off += batch;
@@ -240,7 +166,7 @@ __aicore__ inline void FusedTrain::SendDxRows(uint32_t expert, uint32_t row, uin
                     MegaMoeImpl::SyncFuncStatic<HardEvent::MTE3_S, EVENT_ID4>();
                 } else {
                     for (uint32_t i = 0U; i < span; ++i)
-                        Copy(reinterpret_cast<uint64_t>(dst) + dstSlot(first + subStart + i) * rowBytes,
+                        Copy(reinterpret_cast<uint64_t>(dst) + dstSlot(first + i) * rowBytes,
                              reinterpret_cast<uint64_t>(src) + uint64_t(gFirst + i) * rowBytes, sendBytes);
                 }
             }

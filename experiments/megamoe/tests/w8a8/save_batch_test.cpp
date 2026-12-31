@@ -1,3 +1,5 @@
+// Copyright (c) 2026, Lu Lu
+
 // Run both production save schedules, including DMA pitches, fences and CTRL[60].
 // Numerical vector intrinsics are replaced with independent 32-value groups.
 #include <algorithm>

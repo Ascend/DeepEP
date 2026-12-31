@@ -1,3 +1,5 @@
+// Copyright (c) 2026, Lu Lu
+
 // Included inside MegaMoeTrainW8A8. The caller must preserve dGate/dUp
 // and pin CTRL[60]. Both credits are passed on to feature dZ.
 #pragma once

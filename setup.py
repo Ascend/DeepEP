@@ -37,7 +37,10 @@ cmdclass = {
 }
 licenses = ["LICENSE", "third-party/deepseek-deepep.LICENSE", "third-party/cann.LICENSE"]
 if megamoe_enabled:
-    licenses.append("experiments/megamoe/csrc/kernels/mega_moe/moonep_rank.LICENSE")
+    licenses += [
+        "experiments/megamoe/csrc/kernels/mega_moe/moonep_rank.LICENSE",
+        "experiments/megamoe/csrc/kernels/mega_moe/LICENSE.DeepSeek",
+    ]
 if dispatch_jit:
     licenses += ["third-party/deepseek-deepjit.LICENSE", "third-party/fmt/LICENSE"]
 if ep_gmm_fused:

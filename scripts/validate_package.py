@@ -333,8 +333,7 @@ assert callable(getattr(getattr(module, "Plan", None), "forward", None)) is infe
 assert callable(module.BalancePlan.rank_plan) and module.w8a8_balance_protocol == 5
 if bf16:
     assert callable(module.BF16Plan.forward) and callable(module.BF16Plan.backward)
-    assert module.balance_protocol == 4 and callable(module.BalancePlan.publish_weights)
-    assert callable(module.BalancePlan.reduce_gradients)
+    assert module.balance_protocol == 4 and callable(module.BalancePlan.make_forward_descriptor)
 if w8a8:
     assert callable(module.Plan.training_forward) and callable(module.W8A8BackwardPlan.backward)
     assert callable(module.flexbal_pipeline_masks) and callable(module._stage_mx_replica)

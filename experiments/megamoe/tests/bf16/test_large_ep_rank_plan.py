@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """CPU regressions for large-rank placement, status and per-source remapping."""
 
 import numpy as np

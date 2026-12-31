@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 from types import SimpleNamespace
 
 import pytest

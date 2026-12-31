@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Exercise FlexBal runner selection and provider arguments without torch or an NPU."""
 
 from contextlib import nullcontext

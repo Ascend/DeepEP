@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """CPU checks for the saved projection boundary, independent of NPU quantized GEMMs."""
 
 import pytest
@@ -99,30 +101,6 @@ def test_unclipped_shared_mx_gradient_rounding(operands, monkeypatch):
     expected = torch.cat((dg[:2], du[2:4])).bfloat16()
     assert torch.equal(dx[0, [1, 2, 7, 8]], expected)
     assert torch.equal(dw1[0, [0, 1, 34, 35], 0], expected)
-
-    # The benchmark loads its own adapter against frozen source releases.
-    bench = Path(__file__).resolve().parents[2] / "scripts" / "p50"
-    monkeypatch.syspath_prepend(str(bench))
-    adapter = runpy.run_path(str(bench / "worker.py"))["shared_mx_activation"]
-    calls = []
-
-    def swiglu_grad(dh, z, dim):
-        assert dh.is_contiguous() and z.is_contiguous() and dim == -1
-        assert dh.dtype == z.dtype == torch.float32
-        assert torch.equal(dh, dy.float()) and torch.equal(z, w1[0, :, 0][None].float())
-        calls.append(dim)
-        g, u = z.chunk(2, dim=-1)
-        sig = torch.ones_like(g) / (1.0 + torch.exp(-g))
-        return torch.cat(((1.0 + (1.0 - sig) * g) * (sig * dh) * u, (sig * dh) * g), dim=-1)
-
-    monkeypatch.setattr(torch.ops.npu, "npu_swiglu_backward", swiglu_grad, raising=False)
-    frozen = mx.run_shared_mx_reference(x, w1, w2, dy, 0, backward_activation=adapter, **options)
-    assert calls == [-1]
-    legacy = torch.tensor([1.8828125, -0.439453125, -0.1884765625, -0.007080078125], dtype=x.dtype)
-    assert torch.equal(frozen[1][0, [1, 2, 7, 8]], legacy)
-    assert torch.equal(frozen[2][0, [0, 1, 34, 35], 0], legacy)
-    assert not torch.equal(legacy, expected)
-    assert torch.equal(oracle[0], frozen[0])
 
 
 @pytest.mark.parametrize("precision", ["bf16", "mxfp8"])

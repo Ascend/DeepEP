@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 
 #include <array>
 #include <cassert>
@@ -9,7 +9,7 @@
 #include <numeric>
 
 #include "experiments/megamoe/csrc/kernels/mega_moe/common/mega_moe_balance_layout.hpp"
-#include "experiments/megamoe/csrc/kernels/mega_moe/common/moonep_rank_layout.hpp"
+#include "experiments/megamoe/csrc/kernels/mega_moe/balance/moonep_rank_layout.hpp"
 
 namespace {
 struct Region {

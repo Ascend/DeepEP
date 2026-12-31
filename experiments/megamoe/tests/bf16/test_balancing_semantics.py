@@ -1,4 +1,4 @@
-# Copyright (c) 2026, Wanhao Zhang
+# Copyright (c) 2026, Lu Lu
 
 """Independent CPU semantics for route remapping and replica-gradient SUM.
 

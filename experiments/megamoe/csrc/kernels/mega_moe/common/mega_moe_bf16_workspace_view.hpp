@@ -288,7 +288,7 @@ struct Bf16PeermemInfo {
         payloadOffset = countLayout.payloadOffset;
         const MegaMoeBF16Impl::PeerPayloadLayout layout(payloadOffset, tilingData->m, tilingData->k, tilingData->topK,
                                                         MegaMoeBF16Impl::TopkWeightBytes(tilingData->topkWeightType),
-                                                        tilingData->hy4RelayBase != 0);
+                                                        tilingData->denseXRelayBase != 0);
         ptrTokenPerExpert = base + tokenCountsOffset;
         sourceTokens = base + payloadOffset;
         routeIndices = base + layout.routeIndexOffset;

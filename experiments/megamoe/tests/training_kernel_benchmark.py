@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Single-call training kernel profiles. A sample owns its forward state and matching backward."""
 
 from contextlib import contextmanager

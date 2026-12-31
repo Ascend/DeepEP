@@ -1,4 +1,4 @@
-# Copyright (c) 2026, DeepEP contributors
+# Copyright (c) 2026, Lu Lu
 """Pack local experts for the fused W8A8 inference entry."""
 
 from .api import _pair, _routed_weight_layout

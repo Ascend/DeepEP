@@ -1,10 +1,9 @@
-// Copyright (c) 2026, DeepEP contributors.
+// Copyright (c) 2026, Lu Lu.
 // Bounded replica-weight service for the BF16 Wave forward.
 
 #pragma once
 
 #include <cstdint>
-#include "runtime/megamoe_udma_plan.hpp"
 #include "mega_moe_bf16_wave_plan.hpp"
 #include "mega_moe_peer_slots.hpp"
 
@@ -489,9 +488,9 @@ public:
     __aicore__ inline AsyncGetService(GM_ADDR address, uint32_t rank, uint32_t hidden, uint32_t ffn,
                                       uint32_t block, uint32_t blocks, uint32_t workers, uint32_t firstExpert,
                                       uint32_t offset, MegaMoeTrainTimerDevice* timer,
-                                      uint32_t world = 0, uint32_t ranksPerNode = 0, uint32_t sparseLanes = 0)
+                                      uint32_t world = 0)
         : desc_(address), rank_(rank), block_(block), blocks_(blocks), qp_(blocks + block), workers_(workers),
-          offset_(offset), world_(world), ranksPerNode_(ranksPerNode), sparseLanes_(sparseLanes), timer_(timer),
+          offset_(offset), world_(world), timer_(timer),
           w1_(desc_.physical, firstExpert, block, workers, hidden, ffn, 0),
           w2_(desc_.physical, firstExpert, block, workers, hidden, ffn, 1)
     {}
@@ -523,19 +522,9 @@ public:
             return true;
         }
         peer_ = uint32_t(expert) / desc_.home;
-        activeUdma_ = MegaMoeUdmaPlan::UseUdmaForPeer(rank_, peer_, world_, ranksPerNode_, sparseLanes_);
+        activeUdma_ = (peer_ != rank_);
         activeLane_ = block_;
         activeLanes_ = workers_;
-        if (sparseLanes_ > 0U && activeUdma_) {
-            uint32_t lane = 0U;
-            if (!MegaMoeUdmaPlan::WeightPeerLane(rank_, peer_, qp_, world_, ranksPerNode_,
-                                                 blocks_, blocks_ + workers_, sparseLanes_, lane)) {
-                cursor.AdvanceStripe();
-                return true;
-            }
-            activeLane_ = lane;
-            activeLanes_ = MegaMoeUdmaPlan::SparseWeightLanes(sparseLanes_);
-        }
         timerStage_ = cursor.matrix ? MegaMoeTrainTimer::AIV_W2_STRIPE_READY : MegaMoeTrainTimer::AIV_W1_STRIPE_READY;
         if (timer_ != nullptr && timer_->Enabled()) {
             timer_->SetSlice(slot, 0, 1);
@@ -601,7 +590,7 @@ private:
     }
 
     Descriptor desc_;
-    uint32_t rank_, block_, blocks_, qp_, workers_, offset_, world_, ranksPerNode_, sparseLanes_, peer_ = 0;
+    uint32_t rank_, block_, blocks_, qp_, workers_, offset_, world_, peer_ = 0;
     uint32_t activeLane_ = 0, activeLanes_ = 1;
     bool activeUdma_ = false;
     MegaMoeTrainTimerDevice* timer_;

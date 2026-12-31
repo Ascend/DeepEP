@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Independent EP32 quota oracle for the bounded home-row experiment."""
 
 import numpy as np

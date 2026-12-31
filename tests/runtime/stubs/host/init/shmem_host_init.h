@@ -3,11 +3,6 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
-#ifndef TEST_LEGACY_SHMEM
-#define ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS 1
-#define ACLSHMEM_HAS_UDMA_ON_DEMAND_QP0 1
-#define ACLSHMEM_HAS_UDMA_SPARSE_PORT_WEIGHTED_QPS 1
-#endif
 constexpr int ACLSHMEM_MAX_IP_PORT_LEN = 64;
 constexpr int ACLSHMEM_STATUS_NOT_INITIALIZED = 0;
 constexpr int ACLSHMEM_STATUS_SHM_CREATED = 1;
@@ -44,9 +39,6 @@ struct aclshmemx_init_attr_t {
         unsigned shm_init_timeout = 120, shm_create_timeout = 120, control_operation_timeout = 120;
     } option_attr;
     struct {
-#ifdef ACLSHMEM_HAS_UDMA_PORT_WEIGHTED_QPS
-        aclshmem_config_state_t udma_port_weighted_qps = ACLSHMEM_CONFIG_DEFAULT;
-#endif
         aclshmem_config_state_t udma_shared_jetty = ACLSHMEM_CONFIG_DEFAULT;
     } runtime_config;
 };

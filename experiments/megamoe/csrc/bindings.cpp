@@ -6,7 +6,7 @@
 #include "plan.hpp"
 #include "host_utils.hpp"
 #include "balance.hpp"
-#include "kernels/mega_moe/common/moonep_rank_layout.hpp"
+#include "kernels/mega_moe/balance/moonep_rank_layout.hpp"
 #if DEEPEP_MEGAMOE_BUILD_INFERENCE
 #include "plan_urma.hpp"
 #include "jit/mega_moe_jit.hpp"
@@ -128,23 +128,15 @@ PYBIND11_MODULE(_C, module)
              py::arg("address"), py::arg("bytes"), py::arg("base_offset"), py::arg("rank"), py::arg("world"),
              py::arg("like"), py::arg("hidden"), py::arg("intermediate"), py::arg("home_experts"),
              py::arg("replica_slots"), py::arg("zero_copy_weights") = false, py::arg("grad_element_bytes") = 4U)
-        .def("enable_rank_planner", &BalancePlan::enable_rank_planner,
-             py::arg("cost_ns") = std::vector<int64_t>{}, py::arg("planner_mode") = 0,
-             py::arg("locality_quota") = false, py::arg("fp32_dw") = true, py::arg("has_shared") = true)
-        .def("set_v4_options", &BalancePlan::set_v4_options, py::arg("planner_mode"), py::arg("locality_quota"),
-             py::arg("fp32_dw") = true, py::arg("has_shared") = true)
+        .def("enable_rank_planner", &BalancePlan::enable_rank_planner)
         .def("rank_control", &BalancePlan::rank_control)
         .def("rank_outputs", &BalancePlan::rank_outputs, py::arg("ids"), py::arg("capture") = false)
         .def("rank_plan", &BalancePlan::rank_plan, py::arg("ids"), py::arg("physical"), py::arg("mapping"),
-             py::arg("work"), py::arg("capacity"), py::arg("proportional") = false, py::arg("fixed_owner") = false,
-             py::arg("planner_mode") = -1, py::arg("locality_quota") = false, py::arg("fp32_dw") = true,
-             py::arg("has_shared") = true, py::arg("signature") = c10::nullopt,
-             py::arg("probabilities") = c10::nullopt, py::arg("rank_prefix") = false,
-             py::arg("integrated_admission") = false, py::arg("trap_on_failure") = false)
+             py::arg("work"), py::arg("capacity"), py::arg("proportional") = false,
+             py::arg("signature") = c10::nullopt, py::arg("probabilities") = c10::nullopt,
+             py::arg("rank_prefix") = false, py::arg("integrated_admission") = false,
+             py::arg("trap_on_failure") = false)
 #if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
-        .def("moonep_plus", &BalancePlan::moonep_plus)
-        .def("publish_weights", &BalancePlan::publish_weights, py::arg("weight1"), py::arg("weight2"),
-             py::arg("map") = c10::nullopt)
         .def("restore_replica_weights", &BalancePlan::restore_replica_weights, py::arg("weight1"), py::arg("weight2"),
              py::arg("physical_to_logical"), py::arg("output1"), py::arg("output2"))
         .def("make_forward_descriptor",
@@ -152,8 +144,6 @@ PYBIND11_MODULE(_C, module)
                  &BalancePlan::make_forward_descriptor),
              py::arg("physical_to_logical"), py::arg("ready"), py::arg("stream_weights") = false,
              py::arg("peer_home_weights") = c10::nullopt)
-        .def("reduce_gradients", &BalancePlan::reduce_gradients, py::arg("grad1"), py::arg("grad2"),
-             py::arg("physical_to_logical"))
 #endif
         .def("make_forward_descriptor",
              py::overload_cast<torch::Tensor, torch::Tensor, bool, bool, const std::vector<uint64_t>&>(
@@ -259,7 +249,7 @@ PYBIND11_MODULE(_C, module)
              py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default,
              py::arg("replica") = c10::nullopt, py::arg("home") = std::vector<torch::Tensor>{},
              py::arg("planner") = nullptr, py::arg("planner_inputs") = std::vector<torch::Tensor>{},
-             py::arg("proportional") = false, py::arg("fixed_owner") = false)
+             py::arg("proportional") = false)
 #endif
         .def_property_readonly("workspace_bytes", &Plan::workspace_bytes)
         .def_property_readonly("workspace_tensor", &Plan::workspace_tensor);

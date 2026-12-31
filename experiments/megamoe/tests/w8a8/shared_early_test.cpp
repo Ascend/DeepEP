@@ -1,3 +1,5 @@
+// Copyright (c) 2026, Lu Lu
+
 // Run the actual packed-reduction and final-handshake branch on the host.
 // Model per-worker GM windows, typed hard-event credits and BF16 conversions.
 #include <algorithm>

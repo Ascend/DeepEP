@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 #pragma once
 
 #include "kernels/mega_moe/common/mega_moe_forward_transport.hpp"
@@ -43,10 +43,10 @@ constexpr uint32_t DefaultBackwardFlags(const TrainParams& a)
     const bool replay = packed && a.flexbalFastPath && flexWave &&
         sharedOk && a.tokens && a.tokens % 256U == 0 && FitsDpPage(a.ffn, a.mapStride);
     if (replay) {
-        // Large expert weights (H>=5120, F>=2048: DS Pro / P1 / Flash) exceed
-        // 11-22 MB per W2.T and 22-44 MB per W1.T per guest slot; pulling them
-        // asynchronously via AIV0 spare UDMA QPs (kOwnerDwGet + kMixedW1Pull)
-        // avoids stalling AIV1 MTE before DispatchTiles.
+        // Large expert weights (H>=5120, F>=2048) exceed 11-22 MB per W2.T
+        // and 22-44 MB per W1.T per guest slot; pulling them asynchronously via
+        // AIV0 spare UDMA QPs (kOwnerDwGet + kMixedW1Pull) avoids stalling AIV1
+        // MTE before DispatchTiles.
         if (a.hidden >= 5120U && a.ffn >= 2048U) {
             return (kBackwardPolicy & ~kReplicaW1Mte) | kMixedW1Pull | kOwnerDwGet |
                    kReuseOwnerList | kOwnerAllPeerGet;

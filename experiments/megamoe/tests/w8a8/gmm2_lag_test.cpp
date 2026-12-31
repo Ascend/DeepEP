@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 #include "kernels/mega_moe/common/mega_moe_forward_gmm2.hpp"
 #include <algorithm>
 #include <array>

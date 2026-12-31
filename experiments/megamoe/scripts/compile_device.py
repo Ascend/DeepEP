@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Build one Ascend MegaMoE entry and report its real includes to CMake."""
 
 import hashlib

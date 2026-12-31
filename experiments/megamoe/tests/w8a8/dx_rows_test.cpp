@@ -1,3 +1,5 @@
+// Copyright (c) 2026, Lu Lu
+
 // Exercise the production dX sender with host counters and one nonempty
 // expert. A repeated or prematurely sent half is an error.
 #include <cassert>
@@ -10,7 +12,7 @@
 #include "kernels/mega_moe/common/mega_moe_udma_qp.hpp"
 #include "kernels/mega_moe/common/mega_moe_flexbal_training.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_saved_layout.hpp"
-#include "kernels/mega_moe/common/mega_moe_w8a8_vector_pipeline.hpp"
+#include "kernels/mega_moe/stage/mega_moe_w8a8_vector_pipeline.hpp"
 
 #define __aicore__
 #define __gm__
@@ -50,23 +52,7 @@ struct FusedTrain {
     bool SendFlexDxGroup(uint32_t, uint32_t, uint32_t&, bool);
     void SendDxRows(uint32_t e, uint32_t first, uint32_t count, uint32_t col, uint32_t width, bool) {
         assert(e == 1 && count && first + count <= rows);
-        const auto sparse = MegaMoeTransport::SparseQpLanes(a.udmaStages);
-        if (sparse) {
-            // All lanes see the full group. Alternate remote and local peer runs.
-            assert(first % 256U == 0 && count == (rows - first < 256U ? rows - first : 256U));
-            assert(col == 0 && width == a.hidden);
-            const auto peer = a.rank ^ ((first / 256U) % 2U ? 1U : 9U);
-            uint32_t lane = worker, lanes = GetBlockNum();
-            if (MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, peer, a.world, 8, sparse)) {
-                const auto qp = MegaMoeImpl::W8A8UdmaQueueForOwner(worker, a.rank, a.world, 8, lanes);
-                if (!MegaMoeUdmaPlan::TokenPeerLane(a.rank, peer, qp, a.world, 8, lanes, sparse, lane)) return;
-                lanes = sparse;
-            }
-            const auto sub = MegaMoeImpl::GetBalancedTokenRange(count, lane, lanes);
-            if (!sub.count) return;
-            first += sub.start;
-            count = sub.count;
-        } else if (UsesDxTeams() && first / 256U < rows / 256U) {
+        if (UsesDxTeams() && first / 256U < rows / 256U) {
             const uint32_t lanes = UsesDxTeam16() ? 16U : 8U;
             assert(count == 256U / lanes && first % count == 0U && col == 0U && width == a.hidden);
             assert(worker / lanes == first / 256U % (kFlexWorkers / lanes) && worker % lanes == first % 256U / count);
@@ -91,7 +77,7 @@ struct FusedTrain {
 #include "dx_rows_device.hpp"
 }  // namespace MegaMoeTrainW8A8
 
-void CheckRows(uint32_t world, bool fp32, bool external = false, bool sparse = false)
+void CheckRows(uint32_t world, bool fp32, bool external = false)
 {
     using namespace MegaMoeTrainW8A8;
     using namespace deepep::megamoe::flexbal;
@@ -117,10 +103,6 @@ void CheckRows(uint32_t world, bool fp32, bool external = false, bool sparse = f
                     a.shared.mxXToken = a.shared.mxDyToken = a.shared.mxDy;
                 }
                 a.udmaStages = kW8A8Default | kW8A8UdmaTuning | kW8A8UdmaSchedule | kBackwardPipeline;
-                if (sparse) {
-                    a.udmaStages = WithSparseQpLanes(a.udmaStages, 4);
-                    a.ffn = a.shared.f = 3072;  // Exceed the dP page budget to select FP32 owner GET.
-                }
                 a.backwardTransportFlags = EligibleBackwardFlags(a, DefaultBackwardFlags(a));
                 assert(FitsTrainingShape(a.world, a.experts, a.tokens, a.topk, a.hidden, a.ffn));
                 assert(op.UsesUdmaDxHalves() == split && op.UsesDxPutWindows() == !split);
@@ -204,8 +186,7 @@ int main()
         CheckRows(world, true);
     }
 #endif
-    CheckRows(32, true, true);  // External 200B replay keeps the W1.T MTE schedule.
-    CheckRows(32, true, false, true);
+    CheckRows(32, true, true);  // External replay keeps the W1.T MTE schedule.
     for (uint32_t world : {8U, 16U, 32U, 64U, 128U}) {
         CheckRows(world, false);
         CheckRows(world, true);

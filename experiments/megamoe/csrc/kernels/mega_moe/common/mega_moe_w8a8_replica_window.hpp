@@ -1,15 +1,7 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 #pragma once
 
 #include <cstdint>
-
-#ifndef DEEPEP_MEGAMOE_W8A8_REPLICA_WINDOW
-#define DEEPEP_MEGAMOE_W8A8_REPLICA_WINDOW 1
-#endif
-
-#ifndef DEEPEP_MEGAMOE_W8A8_REPLICA_COALESCE
-#define DEEPEP_MEGAMOE_W8A8_REPLICA_COALESCE 1
-#endif
 
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
 #define MEGAMOE_REPLICA_WINDOW_HD __host_aicore__
@@ -30,19 +22,17 @@ MEGAMOE_REPLICA_WINDOW_HD constexpr bool UseForwardReplicaWindow(uint32_t worker
     // every lane, including the lane that submits the deferred data GET.
     const uint32_t small = hidden < ffn ? hidden : ffn;
     const uint32_t large = hidden < ffn ? ffn : hidden;
-    return DEEPEP_MEGAMOE_W8A8_REPLICA_WINDOW && workers && !(hidden % kForwardReplicaStripe) &&
+    return workers && !(hidden % kForwardReplicaStripe) &&
            !(ffn % kForwardReplicaStripe) && uint64_t(small) * kForwardReplicaStripe >= uint64_t(workers) * 32U * 32U &&
            uint64_t(large) * kForwardReplicaStripe <= uint64_t(workers) * kForwardReplicaGetBytes;
 }
 
 // Merge only contiguous stripes of the same plane inside a single submit
-// range. Budget coalescing against dense weight workers (112 KiB/worker);
-// under sparse 8-lane weight pulls each active lane issues up to 3x larger
-// contiguous GETs while keeping the same stripe-aligned completion prefix.
+// range. Budget coalescing against dense weight workers (112 KiB/worker).
 MEGAMOE_REPLICA_WINDOW_HD constexpr uint32_t ForwardReplicaGetRows(uint32_t workers,
                                                                   uint32_t hidden, uint32_t ffn, uint32_t matrix)
 {
-    if (!DEEPEP_MEGAMOE_W8A8_REPLICA_COALESCE || !UseForwardReplicaWindow(workers, hidden, ffn))
+    if (!UseForwardReplicaWindow(workers, hidden, ffn))
         return kForwardReplicaStripe;
     // Each W1 submit covers two projections. W2 may therefore coalesce
     // twice as many stripes. Every worker's rounded slice must fit.

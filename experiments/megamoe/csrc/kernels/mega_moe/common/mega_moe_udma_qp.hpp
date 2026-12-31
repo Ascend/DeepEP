@@ -2,7 +2,6 @@
 #pragma once
 
 #include <cstdint>
-#include "runtime/megamoe_udma_plan.hpp"
 
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)
 #include "kernel_operator.h"
@@ -44,14 +43,6 @@ MEGA_MOE_UDMA_QP_HD constexpr uint32_t TrainingUdmaQueueForOwner(
     return InterleavedUdmaQueue(owner, rank);
 }
 
-// Private BF16 specialization. No new tiling fields, scratch or QPs.
-template <class T>
-MEGA_MOE_UDMA_QP_HD inline bool K3Bf16Transport(const T& t)
-{
-    return t.k == 3584U && t.n == 6144U && t.topK == 16U && t.dispatchRanksPerNode == 8U &&
-           (t.epWorldSize == 8U || t.epWorldSize == 128U) && t.routeWeightBeforeGmm2;
-}
-
 // Generalized multi-node BF16 training transport (paired weight+X GET).
 // Queue depth is dynamically bounded by Bf16DispatchPairFits(rows, kIndexBatch).
 template <class T>
@@ -75,12 +66,6 @@ MEGA_MOE_UDMA_QP_HD constexpr uint32_t Bf16ForwardQuartetBand(
     return (workers == 32U && ranksPerNode == 8U && world >= 16U && (world % 8U) == 0U && (rows % 256U) == 0U)
                ? ((owner & ~3U) | ((owner + (owner >> 2U) + wave) & 3U))
                : owner;
-}
-
-MEGA_MOE_UDMA_QP_HD constexpr uint32_t K3Bf16Band(uint32_t owner, uint32_t wave, uint32_t workers,
-                                                 uint32_t world, uint32_t rows)
-{
-    return Bf16ForwardQuartetBand(owner, wave, workers, world, 8U, rows);
 }
 }  // namespace MegaMoeImpl
 

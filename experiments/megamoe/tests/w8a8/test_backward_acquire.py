@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Check explicit cross-core acquisition on the routed W8A8 backward paths."""
 
 import os

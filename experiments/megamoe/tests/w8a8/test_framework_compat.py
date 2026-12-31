@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Host-only framework compatibility checks for the unified W8A8/BF16 API."""
 
 from inspect import signature
@@ -15,9 +17,8 @@ torch = pytest.importorskip("torch")
 
 def test_framework_import_paths():
     from deep_ep_experimental.megamoe import _w8a8, _w8a8_flexbal
-    from deep_ep_experimental.megamoe.flexbal import FlexBalTrain
 
-    assert FlexBalTrain is megamoe.FlexBalTrain
+    assert not hasattr(megamoe, "FlexBalTrain")
     assert hasattr(_w8a8, "PreparedW8A8Weight")
     assert hasattr(_w8a8, "_quantize")
     assert hasattr(_w8a8, "enqueue_shared_forward")
@@ -79,11 +80,6 @@ def test_unbalanced_buffer_accepts_framework_config(monkeypatch, mode):
         flexbal=False,
         shared_weight_quant="1d",
         flexbal_proportional=False,
-        flexbal_fixed_owner=False,
-        flexbal_cost_ns=None,
-        flexbal_owner_push=False,
-        flexbal_planner="device",
-        flexbal_locality_quota=False,
         symmetric_weight_layers=0,
         fuse_shared_and_redispatch=False,
     )

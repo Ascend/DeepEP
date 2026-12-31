@@ -1,11 +1,11 @@
 /**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See third-party/cann.LICENSE for the full text of the License.
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See third-party/cann.LICENSE for the full text of the License.
  */
 // Modified by SimpleBright_Man 2026
 
@@ -179,8 +179,7 @@ struct MegaMoeTilingData {
     uint8_t w8a8RowMajorWeightScale{0};  // [E,K/64,N,2], in the padding before topoType.
     int64_t topoType;
     uint32_t sharedExpertNum;  // 独立 dense 路径的共享专家数，不进入 topK/SendMask expert id 空间
-    // MegaMoE peer-QP lanes (0=dense, 4=on-demand), occupying natural padding before uint64_t.
-    uint32_t udmaSparseLanes{0};
+    uint32_t reservedUdmaPad{0};
 
     // 每个 MoE 专家固定预留的 GMM2 -> Combine 同步 slot 数。
     uint64_t combineSyncSlotCountPerExpert;

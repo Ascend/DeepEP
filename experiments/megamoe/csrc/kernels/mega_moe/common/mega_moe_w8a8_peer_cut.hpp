@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 #pragma once
 #include "csrc/kernels/common/mega_moe_peer_rows.hpp"
 #include "mega_moe_transport.hpp"

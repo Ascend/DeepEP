@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """CPU checks for FlexBal storage aliasing and per-call registered addresses."""
 
 from types import SimpleNamespace

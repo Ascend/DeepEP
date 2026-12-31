@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Compile a self-contained host harness with assertions enabled."""
 
 import os

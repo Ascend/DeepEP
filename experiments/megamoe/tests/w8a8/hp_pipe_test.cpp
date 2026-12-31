@@ -1,3 +1,5 @@
+// Copyright (c) 2026, Lu Lu
+
 // Run the device transpose and issue order on the host. Keep stores live
 // until their MTE3->V credit is consumed. The mock compares BF16 bit patterns
 // per MX group and the GM addresses, not device FP8 arithmetic or latency.

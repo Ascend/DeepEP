@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Exercise the production forward rank handshake on CPU with bounded polling."""
 
 import os

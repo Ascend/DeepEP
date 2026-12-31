@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 #pragma once
 
 #include <cstdint>
@@ -9,22 +9,9 @@
 #define MEGAMOE_CUBE_HD
 #endif
 
-#ifndef DEEPEP_MEGAMOE_W8A8_LOCAL_DW1
-#define DEEPEP_MEGAMOE_W8A8_LOCAL_DW1 1
-#endif
-#ifndef DEEPEP_MEGAMOE_W8A8_OWNER_DX
-#define DEEPEP_MEGAMOE_W8A8_OWNER_DX 1
-#endif
-#ifndef DEEPEP_MEGAMOE_W8A8_OWNER_DX_BATCH
-#define DEEPEP_MEGAMOE_W8A8_OWNER_DX_BATCH 4
-#endif
-#ifndef DEEPEP_MEGAMOE_W8A8_ROTATE_200B
-#define DEEPEP_MEGAMOE_W8A8_ROTATE_200B 1
-#endif
-
 namespace MegaMoeTrainW8A8 {
 
-constexpr uint32_t kOwnerDxBatch = DEEPEP_MEGAMOE_W8A8_OWNER_DX_BATCH;
+constexpr uint32_t kOwnerDxBatch = 4U;
 static_assert(kOwnerDxBatch == 2 || kOwnerDxBatch == 4 || kOwnerDxBatch == 8);
 // Only the extra ready queue uses one bit per physical slot and per
 // worker-local tile. The regular drain has neither restriction.
@@ -117,7 +104,7 @@ MEGAMOE_CUBE_HD constexpr uint32_t WeightStart200B(uint32_t cube, uint32_t order
 
 // Generalized cube-start rotation for any non-zero dW2 remainder on 32 Cubes.
 // Preserves WeightStart200B bit-for-bit when dw2Rem == 2; for other shapes
-// (e.g. DS Pro rem=16, P1 rem=24, Flash rem=20), steps by (dw2Rem + dw1Rem) mod 32.
+// (e.g. rem=16, 20, 24), steps by (dw2Rem + dw1Rem) mod 32.
 MEGAMOE_CUBE_HD constexpr uint32_t WeightStartForShape(uint32_t cube, uint32_t order, bool dw1, uint32_t dw2Rem)
 {
     if (dw2Rem == 2U) return WeightStart200B(cube, order, dw1);

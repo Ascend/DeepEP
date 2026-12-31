@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Host-only checks for unified single-_C W8A8/BF16 selection and route_weight_before_gmm2."""
 
 import inspect

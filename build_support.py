@@ -217,9 +217,9 @@ def source_fingerprint(*, deepjit):
         "csrc",
         "cmake",
         "scripts",
-        "tests",
-        "benchmarks",
-        "experiments/megamoe",
+        "experiments/megamoe/csrc",
+        "experiments/megamoe/cmake",
+        "experiments/megamoe/python",
         "experiments/ep_gmm_fused",
         *(("third-party/deep_jit/include", "third-party/fmt/include") if deepjit else ()),
     ):
@@ -231,9 +231,16 @@ def source_fingerprint(*, deepjit):
             and not path.is_relative_to(ROOT / "ascend_deepep/jit")
             and not path.is_relative_to(ROOT / "ascend_deepep/_kernel_src")
         )
+    for extra in (
+        "experiments/megamoe/CMakeLists.txt",
+        "experiments/megamoe/scripts/compile_device.py",
+        "experiments/megamoe/scripts/prepare_jit_headers.py",
+    ):
+        extra_path = ROOT / extra
+        if extra_path.is_file():
+            files.append(extra_path)
     digest = hashlib.sha256()
-    files.extend((ROOT / "third-party/patches").glob("*.patch"))
-    for path in sorted(files):
+    for path in sorted(set(files)):
         digest.update(path.relative_to(ROOT).as_posix().encode() + b"\0")
         digest.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
     return digest.hexdigest()
@@ -266,27 +273,7 @@ def shmem_sdk_inputs(root):
     return sorted(files)
 
 
-def shmem_release_identity(expected):
-    patch = expected.get("release_patch")
-    return {"kind": "deepep-release", "sha256": patch["sha256"]} if patch else None
-
-
-def uses_shmem_release_patch(expected, source_patches, *, required=False):
-    if not isinstance(source_patches, list) or any(not isinstance(patch, dict) for patch in source_patches):
-        raise RuntimeError("Invalid SHMEM source patch metadata")
-    recorded = [patch for patch in source_patches if patch.get("kind") == "deepep-release"]
-    identity = shmem_release_identity(expected)
-    if recorded and (identity is None or recorded != [identity]):
-        raise RuntimeError("SHMEM SDK release patch differs from dependencies.lock.json")
-    if required and identity is not None and not recorded:
-        raise RuntimeError(
-            "SHMEM SDK lacks the locked dual-QP patch. Rebuild it with scripts/build_shmem.py --rebuild "
-            "or supply a matching SHMEM_ROOT"
-        )
-    return bool(recorded)
-
-
-def validate_shmem_headers(root, expected, *, patched=False):
+def validate_shmem_headers(root, expected):
     mode = shmem_metadata_mode(root)
     headers = dict(expected["header_sha256_lf"])
     if mode == "dynamic":
@@ -294,8 +281,6 @@ def validate_shmem_headers(root, expected, *, patched=False):
         if not overrides:
             raise RuntimeError("Pinned SHMEM SDK does not support dynamic metadata")
         headers.update(overrides)
-    if patched:
-        headers.update(expected["release_patch"].get("header_sha256_lf", {}))
     for relative, digest in headers.items():
         data = (Path(root) / "include" / relative).read_bytes().replace(b"\r\n", b"\n")
         if hashlib.sha256(data).hexdigest() != digest:
@@ -303,7 +288,7 @@ def validate_shmem_headers(root, expected, *, patched=False):
     return mode
 
 
-def validate_shmem_sdk(root, expected, *, require_release_patch=False):
+def validate_shmem_sdk(root, expected):
     manifest = Path(root) / "deepep-sdk.json"
     if not manifest.is_file():
         raise RuntimeError("SHMEM SDK needs deepep-sdk.json; see scripts/record_shmem_sdk.py")
@@ -312,11 +297,7 @@ def validate_shmem_sdk(root, expected, *, require_release_patch=False):
         raise ValueError("Invalid SHMEM SDK manifest")
     if sdk.get("revision") != expected["revision"]:
         raise RuntimeError("SHMEM SDK source revision differs from dependencies.lock.json")
-    build = sdk.get("build", {})
-    if not isinstance(build, dict):
-        raise RuntimeError("Invalid SHMEM SDK build identity")
-    patched = uses_shmem_release_patch(expected, build.get("source_patches", []), required=require_release_patch)
-    mode = validate_shmem_headers(root, expected, patched=patched)
+    mode = validate_shmem_headers(root, expected)
     if sdk.get("metadata_mode", "fixed") != mode:
         raise RuntimeError("SHMEM metadata mode differs from SDK identity")
     if mode == "dynamic":
@@ -455,15 +436,10 @@ def build_configuration(environment=None):
     library = sdk_root / "lib/libshmem.so"
     if not library.is_file():
         raise RuntimeError(f"SHMEM SDK is missing {library}")
-    sdk = validate_shmem_sdk(
-        sdk_root,
-        lock["shmem"],
-        require_release_patch=megamoe_enabled and enabled("DEEPEP_MEGAMOE_UDMA", env),
-    )
+    sdk = validate_shmem_sdk(sdk_root, lock["shmem"])
     result["shmem"] = {
         "metadata_mode": sdk.get("metadata_mode", "fixed"),
         "revision": sdk["revision"],
-        "source_patches": sdk.get("build", {}).get("source_patches", []),
         "sha256": {
             path.relative_to(sdk_root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
             for path in shmem_sdk_inputs(sdk_root)

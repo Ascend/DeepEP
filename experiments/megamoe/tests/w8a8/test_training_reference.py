@@ -1161,7 +1161,6 @@ def test_flexbal_counts_reduce_only_when_requested(monkeypatch, return_counts, w
         flexbal=True,
         fuse_shared_and_redispatch=False,
         flexbal_proportional=False,
-        flexbal_fixed_owner=False,
         dispatch_rebuilder=None,
     )
     caller.wait_event = lambda event: launches.append(event)

@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Run the rank planner's logical-column and V4 fallback regressions on CPU."""
 
 import os
@@ -8,16 +10,10 @@ import subprocess
 import pytest
 
 
-def test_rank_planner_uses_logical_columns_and_preserves_failed_v4_starts():
+def test_rank_planner_uses_logical_columns():
     kernel = Path(__file__).resolve().parents[2] / "csrc/kernels/mega_moe/moonep_rank.cpp"
     source = kernel.read_text(encoding="utf-8")
     assert "SourceQuotaSlice(logicalExperts, quota_workers, quota_lane)" in source
-    # Neither failed seed may overwrite the zero transfer words before the
-    # ordinary solve. Keep the joins even when all workers skip the polish.
-    starts = source.index("useGreedy = !MegaMoeBalance::InitV4Groups(")
-    v4 = source[starts : source.index("if (useGreedy) {", starts)]
-    assert v4.count("if (!useGreedy && active && wid == 0)") == 2
-    assert "AscendC::SyncAll<true>();" in v4[v4.index("RANK_STAMP(EXPERT_ALLOC);") :]
 
 
 def test_rank_planner_guards(tmp_path):

@@ -1,3 +1,5 @@
+// Copyright (c) 2026, Lu Lu
+
 #pragma once
 #include <cstdint>
 

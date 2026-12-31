@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -8,7 +8,7 @@
 
 #include "kernels/mega_moe/common/mega_moe_bf16_layout.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_saved_layout.hpp"
-#include "kernels/mega_moe/common/mega_moe_w8a8_vector_pipeline.hpp"
+#include "kernels/mega_moe/stage/mega_moe_w8a8_vector_pipeline.hpp"
 
 namespace {
 using namespace MegaMoeTrainW8A8;
@@ -79,7 +79,7 @@ void CheckGroupedDp()
     static_assert(GroupedDpUb::alternate + bytes <= GroupedDpUb::scratch);
     static_assert(!GroupedDpUb::Supports(1792, 1) && !GroupedDpUb::Supports(128, 7));
     static_assert(!GroupedDpUb::Supports(64, 28) && !GroupedDpUb::Supports(384, 5));
-    constexpr auto enabled = bool(DEEPEP_MEGAMOE_W8A8_GROUPED_DP);
+    constexpr auto enabled = true;
     constexpr uint32_t mapStart = DpUb::maps + DpUb::sendShift;
     for (uint32_t rows : {32694U, 32898U, 32805U, 32833U, 32618U, 32578U, 32791U,
                           32801U, 32708U, 32751U, 32604U}) {
@@ -166,7 +166,7 @@ int main()
 {
     static_assert(SavedGateUpQuantUbLayout::totalBytes + 128 * 128 * 2 <= 248U * 1024U);
     static_assert(!FullDzTokenTile(128, 128) && !FullDzTokenTile(64, 256));
-    static_assert(FullDzTokenTile(128, 256) == bool(DEEPEP_MEGAMOE_W8A8_DZ_128));
+    static_assert(FullDzTokenTile(128, 256));
     for (uint32_t rows : {0U, 1U, 3U, 63U, 64U, 65U, 127U, 128U}) {
         assert(TokenGroups(rows, 64) == TokenGroups(rows, FullDzTokenTile(rows, 256) ? 128 : 64));
         for (uint32_t cols : {64U, 128U, 192U, 256U})

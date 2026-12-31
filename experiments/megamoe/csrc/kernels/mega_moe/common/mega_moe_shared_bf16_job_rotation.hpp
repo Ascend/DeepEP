@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 #pragma once
 
 #include "kernels/mega_moe/common/mega_moe_shared_bf16_args.hpp"

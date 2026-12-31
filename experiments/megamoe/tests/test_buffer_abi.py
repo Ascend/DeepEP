@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Host-only contracts for the unified W8A8 buffer and validation error priority."""
 
 from types import SimpleNamespace

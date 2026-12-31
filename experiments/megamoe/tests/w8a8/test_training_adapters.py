@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """CPU checks for differences between the two unbalanced W8A8 training ABIs."""
 
 from types import SimpleNamespace

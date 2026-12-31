@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """torchrun integration check for externally quantized MXFP8 planes on Ascend.
 
 Use --routes with a frozen [EP,4096 or 8192,8] int32/int64 .npy file (EP8/16/32).

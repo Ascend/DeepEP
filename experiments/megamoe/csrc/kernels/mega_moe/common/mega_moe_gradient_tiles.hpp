@@ -1,7 +1,6 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 // Tile publication and FP32 Owner SUM, adapted from FlexBal's mega_moe_gradient_pipe.h.
 #pragma once
-#include "runtime/megamoe_udma_plan.hpp"
 #include "mega_moe_peer_slots.hpp"
 #include "mega_moe_flexbal_training.hpp"
 
@@ -239,9 +238,8 @@ struct GradientTiles {
     static constexpr uint32_t kOwnerWeightLanes = 24U;
     // Only enable 56-way weighted owner partitioning and aggressive AIV0 24..31
     // donation when per-replica FP32 gradient volume is large (>= 1024 128x256
-    // half-tiles = 128 MiB: DS Flash 1080, M6144 1152, P1 1680, DS Pro 2016).
-    // Smaller models (e.g. P2small 588 tiles) perform better with rotated
-    // 32-way queues and standard WorthOwnerAssist thresholding.
+    // half-tiles = 128 MiB). Smaller tile-count shapes perform better with
+    // rotated 32-way queues and standard WorthOwnerAssist thresholding.
     static constexpr uint64_t kWeightedOwnerMinTiles = 1024U;
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
     static constexpr uint32_t partialBytes = kGradTileM * kGradTileN * sizeof(float);
@@ -250,7 +248,7 @@ struct GradientTiles {
     GM_ADDR udmaScratch = nullptr;
     uint32_t udmaQp = 0;
 
-    uint32_t ownerNodeRanks = 0, ownerWorker = 0, ownerWorkers = 0, ownerTotalQps = 0, ownerSparseLanes = 0;
+    uint32_t ownerNodeRanks = 0, ownerWorker = 0, ownerWorkers = 0, ownerTotalQps = 0;
     bool assistUdmaReady = false;
 
     // Leave bandwidth for X replay and dX, favoring cross-node traffic
@@ -260,29 +258,21 @@ struct GradientTiles {
     __aicore__ inline bool CanPullOwner(uint32_t peer) const
     {
         if (peer == rank) return false;
-        if (ownerSparseLanes > 0U) {
-            // The peer mask already limits local GETs. Applying the dense
-            // worker cap as well would exclude entire weight quartets.
-            return MegaMoeUdmaPlan::WeightQpSelected(rank, peer, udmaQp, world, ownerNodeRanks,
-                                                     ownerWorkers, ownerTotalQps, ownerSparseLanes);
-        }
         return ownerWorker < localGetLanes || !ownerNodeRanks ||
                world <= ownerNodeRanks || peer / ownerNodeRanks != rank / ownerNodeRanks;
     }
 
     // Only bind after this AIV0 has retired its W1.T requests.
-    __aicore__ inline void BindUdma(GM_ADDR scratch, uint32_t worker, uint32_t workers, uint32_t laneLimit,
-                                    uint32_t sparseLanes = 0U)
+    __aicore__ inline void BindUdma(GM_ADDR scratch, uint32_t worker, uint32_t workers, uint32_t laneLimit)
     {
         if (!scratch || !sharedHomes.Any() || !fp32 || !packedPartials || !prefetchRemote) return;
         const uint32_t totalQps = aclshmemi_udma_qp_info_fetch()->qp_num;
         ownerWorker = worker;
         ownerWorkers = workers;
         ownerTotalQps = totalQps;
-        ownerSparseLanes = sparseLanes;
-        // Record whether AIV1 will have an idle token QP in dense mode so
-        // non-UDMA AIV0 workers (24..31) can donate remaining tiles at handoff.
-        assistUdmaReady = (sparseLanes == 0U && worker < totalQps);
+        // Record whether AIV1 will have an idle token QP so non-UDMA AIV0
+        // workers (24..31) can donate remaining tiles at handoff.
+        assistUdmaReady = (worker < totalQps);
         if (worker >= laneLimit) return;
         const uint32_t qp = workers + worker;
         if (qp >= totalQps) return;
@@ -291,21 +281,20 @@ struct GradientTiles {
     }
 
     // Called only on assisting AIV1 strictly after FenceReturnedDxDp() / RankFence(1)
-    // has quieted all token QPs across all 32 AIV1 cores in dense mode.
+    // has quieted all token QPs across all 32 AIV1 cores.
     // Reuse this AIV1 core's own token QP (`qp = BackwardUdmaQueue()`) so the
     // L1-cached UDMA queue state stays strictly core-local with zero cross-core
     // handoff (and strictly disjoint from AIV0's weight QPs [workers, workers + laneLimit)).
     __aicore__ inline void BindAssistUdma(GM_ADDR scratch, uint32_t worker, uint32_t workers,
-                                          uint32_t laneLimit, uint32_t qp, uint32_t sparseLanes = 0U)
+                                          uint32_t laneLimit, uint32_t qp)
     {
-        if (!scratch || !sharedHomes.Any() || sparseLanes != 0U || !fp32 || !packedPartials ||
+        if (!scratch || !sharedHomes.Any() || !fp32 || !packedPartials ||
             !prefetchRemote || worker >= workers || qp >= workers) return;
         const uint32_t totalQps = aclshmemi_udma_qp_info_fetch()->qp_num;
         if (qp >= totalQps) return;
         ownerWorker = worker;
         ownerWorkers = workers;
         ownerTotalQps = totalQps;
-        ownerSparseLanes = 0U;
         udmaQp = qp;
         udmaScratch = scratch + uint64_t(laneLimit + worker) * kScratchTilesPerLane * partialBytes;
     }

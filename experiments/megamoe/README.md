@@ -5,8 +5,6 @@ Modified by Joyce_An 2026
 
 # MegaMoE
 
-[HY4-Flash BF16 融合训练优化、配置与验证](docs/hy4-flash-bf16.md)
-
 MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。各路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。构建和多机批量测试脚本位于 [scripts/](scripts/)。
 
 | 路径 | `mma_type` | 公开接口 | 共享专家 |
@@ -18,7 +16,6 @@ MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和
 BF16 与 W8A8 两条路径均已统一到 `SymmBuffer` + 单一 `_C` 扩展 + 单一 `libmegamoe_kernel.so`：
 - **训推一体**：推理（`need_grad=False`）默认使用后乘（`route_weight_before_gmm2=False`，通信与计算更轻）；显式传入 `route_weight_before_gmm2=True` 时切换为前乘，与对应路径的 Native 训练前向保持逐 bit 一致（W4A8 保持原有后乘推理不变）。
 - **负载均衡与非负载均衡统一**：BF16 与 W8A8 训练均通过 `SymmBuffer(..., need_grad=True, flexbal=False|True)` 切换 Native 与 FlexBal 路径，并共用 `bf16_mega_moe` / `fp8_fp4_mega_moe` / `mega_moe`。
-- **临时兼容层说明**：既有的 `BalancedBF16Buffer`、`balanced_bf16_mega_moe`、`fast_bf16_mega_moe` 仍作为临时兼容入口保留（转发至同一底层实现），**计划在后续正式版本合入前移除**，新接入请直接使用统一的 `SymmBuffer(..., mma_type="bf16xbf16", need_grad=True, flexbal=True)` 与 `bf16_mega_moe`。负载均衡算法与验收细节见 [负载均衡说明](docs/balancing.md)。
 
 ## 训练构建模式与快速迭代
 
@@ -45,36 +42,10 @@ export CMAKE_BUILD_PARALLEL_LEVEL=8
 python -m pip wheel -v --no-deps --no-build-isolation . -w "dist/$DEEPEP_MEGAMOE_BUILD_MODE"
 ```
 
-前向、反向、balance 和 moonep_rank 各有独立设备对象。Bisheng 分别提取 Vector、Cube 和 Host
+前向、反向和 moonep_rank 各有独立设备对象。Bisheng 分别提取 Vector、Cube 和 Host
 的依赖，公共头变更会重新检查相关对象。可选缓存需使用私有绝对路径，命中时显示
 `[MegaMoE] hit`。编译器、参数、源码或依赖内容变化会更换缓存键。跨容器复用时保持源码和 SDK
 挂载路径一致。直接替换同路径工具链或系统头时应使用全新构建目录和缓存。
-
-### 200B EP32 固定路由回放
-
-四台各执行一次。每台设置相同的 MASTER_ADDR、MASTER_PORT 和 ROUTES，NODE_RANK 分别为 0–3。
-使用已安装的对应 wheel。输入为 [32,4096,8] 整数 NPY，专家编号 0–255，每个 token 无重复。
-P50-corr 文件 SHA256 为 `6f80711cf8074b2adf8fdda56ec79b68b2e8196e14bfd50ec0fbac214208e1a8`。
-
-传入 ProcessGroup 或 StoreGroup 时，默认由组内 rank 0 生成 SHMEM UID，所有 rank 经组内通信取得同一份 UID。
-若使用已有 TCP 建链脚本，可在所有 rank 上显式设置相同的 `DEEPEP_SHMEM_ENDPOINT`。下例第一行可省略。
-
-```bash
-export DEEPEP_SHMEM_ENDPOINT="tcp://$MASTER_ADDR:$((MASTER_PORT+1))"
-torchrun --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" \
-  --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
-  experiments/megamoe/tests/bf16/test_balanced_mega_moe.py \
-  --proportional --fuse-shared-and-redispatch --gradient-return tile \
-  --seq 4096 --hidden 3584 --ffn 1792 --topk 8 --home 8 --replica-slots 8 \
-  --save bf16 --probability-dtype fp32 --clamp 10 --ranks-per-node 8 \
-  --routes-npy "$ROUTES" --capacity 78080 --warmup 5 --loops 30 --timeout 300
-```
-
-对照使用普通 BF16 加独立共享专家和外部重分发，FlexBal 用融合路径。
-逐 rank 检查物理路由、配额、槽计数及输出、dX、路由权重梯度、两组路由和两组共享权重梯度。
-仅接受最终 PASS 的结果。每次采样的 `event_ms` 依次为前向、反向、同卡配对前反向的跨卡最大值，
-包含公开接口内的调度与通信。wall 单独统计。评估代码改动时，对比相同输入上不同 wheel
-的 balanced 项，普通路径与融合路径之差包含共享分支和重分发的实现差异。
 
 ## 1. 输入、输出与公开接口
 
@@ -385,7 +356,7 @@ buffer.destroy()                  # 所有反向完成后，所有 rank 同序�
 
 推理时构造 `need_grad=False` 的 buffer，填入相同的输入和权重，调用 `bf16_mega_moe(y, w1, w2, buffer)` 即可。连续推理若复用预分配的 `y`，应在调用流上先排入对上一份结果的读取，再发起下一次前向。其他流也在读取该结果时，调用流须先等待这些读取完成。训练 buffer 在 `torch.no_grad()` 下仍按训练顺序乘权，同时跳过构图和跨调用保存。
 
-BF16 支持 EP=2～1024，E 须能被 EP 整除，本分支将每卡物理专家槽位上限扩至 64，E≤2048。负载均衡接口进一步限定为每卡最多 32 个 Home 和 32 个副本。Host `tile` 策略支持 EP2/4/8/16/32/64/128。在线 `moonep_rank_proportional` 支持 EP8/16/32/64/128，要求每卡副本槽数等于 Home 数。`moonep_plus` 和 `moonep_rank` 使用原 EP8 协议。EP32/64 的真机门禁和 P1 对照见 [多机验收](docs/balancing.md#large-ep-bf16)。B=1～65536，1≤K≤min(32,E)，H 和 I 均为 256 的倍数，具体形状还须满足 Dispatch 和激活的 UB 容量。`max_recv_tokens` 按单个 rank 接收的路由行数配置。训练必须显式传入；推理和 W4A8 使用相同的默认上限 `num_max_tokens_per_rank × EP × min(K,L)`。每个 token 的 TopK 专家互不重复，最多有 `min(K,L)` 条路由落到同一 rank，因此该值覆盖路由集中到热卡的情况。已知峰值时可指定较紧的容量。
+BF16 支持 EP=2～1024，E 须能被 EP 整除，本分支将每卡物理专家槽位上限扩至 64，E≤2048。负载均衡接口进一步限定为每卡最多 32 个 Home 和 32 个副本，在线均衡器默认支持 EP2～128（每卡副本槽数等于 Home 数）。B=1～65536，1≤K≤min(32,E)，H 和 I 均为 256 的倍数，具体形状还须满足 Dispatch 和激活的 UB 容量。`max_recv_tokens` 按单个 rank 接收的路由行数配置。训练必须显式传入；推理和 W4A8 使用相同的默认上限 `num_max_tokens_per_rank × EP × min(K,L)`。每个 token 的 TopK 专家互不重复，最多有 `min(K,L)` 条路由落到同一 rank，因此该值覆盖路由集中到热卡的情况。已知峰值时可指定较紧的容量。
 
 `num_max_tokens_per_rank` 是每个 EP rank 单次输入 `x[B,H]` 的最大行数，不乘 EP 或 TopK。扩容到 65536 需要同时更新 Python 和 Host 扩展并重新编译安装。较大的 B 仍受显存容量限制。对于各 rank 都为 B=49152、K=10 的 EP8 `moonep_rank_proportional` 训练，`max_recv_tokens=565248` 覆盖现有 115% Home 直通门槛及目标均衡负载，保持与更大接收容量相同的配额和副本选择；其他策略不能直接套用这一容量。
 

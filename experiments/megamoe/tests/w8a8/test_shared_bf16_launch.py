@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Guard the host contracts shared across three independently compiled device ABIs."""
 
 from pathlib import Path

@@ -76,7 +76,7 @@ struct MegaMoeBf16TilingData {
     uint32_t fp32WeightGrad{0}; // 1=FP32 routed dW & packed FP32 replica partials, 0=BF16.
     uint64_t ownerDwScratch{0}; // Optional local GM scratch for 56-QP Owner dW UDMA GET.
     MegaMoeImpl::SharedBF16Args shared{};
-    // Nonzero only for the compact schedule-0 HY4 training graph.
-    uint64_t hy4RelayBase{0};
+    // Nonzero only when dense X relay is active for compact EP64 recompute training.
+    uint64_t denseXRelayBase{0};
 };
 #endif

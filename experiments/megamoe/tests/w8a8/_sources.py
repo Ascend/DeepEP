@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Read MegaMoE kernel sources for static inspection tests."""
 
 from pathlib import Path

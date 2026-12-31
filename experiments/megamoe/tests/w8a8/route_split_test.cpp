@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 #include "kernels/mega_moe/common/mega_moe_forward_transport.hpp"
 #define __aicore__
 #include "kernels/mega_moe/common/mega_moe_route_experts.hpp"

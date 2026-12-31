@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """CPU-only coverage for W8A8 and BF16 sharing the training Timer entry point."""
 
 from array import array
@@ -28,7 +30,7 @@ def test_device_timer_enums():
 
 
 def test_planner_marks():
-    header = (KERNELS / "common/moonep_rank_layout.hpp").read_text(encoding="utf-8")
+    header = (KERNELS / "balance/moonep_rank_layout.hpp").read_text(encoding="utf-8")
     common = header.split("#define DEEPEP_RANK_MARKS(X)", 1)[1].split("enum RankMark", 1)[0]
     assert tuple(re.findall(r"^    X\((\w+)\)", common, re.M)) == p.RANK_PLANNER_MARKS
     assert int(re.search(r"kRankBlocks = (\d+)", header)[1]) == p.RANK_PLANNER_LANES

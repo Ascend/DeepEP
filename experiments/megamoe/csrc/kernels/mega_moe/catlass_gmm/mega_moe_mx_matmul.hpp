@@ -248,7 +248,7 @@ public:
 #if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
         // Specialize only the parent strides and loop trip count. The actual
         // M/N tile, each K128 MMAD and its accumulation order are unchanged.
-        // Only persistent routed forward contexts opt into these 200B
+        // Only persistent routed forward contexts opt into these fixed-shape
         // specializations. RunFixed retains the runtime A/SA row pitch.
         const auto fixed = ForwardBurst8::FixedK(burst8_, n_, k_, AscendC::Std::get<0>(shape),
                                                   AscendC::Std::get<1>(shape), AscendC::Std::get<2>(shape));

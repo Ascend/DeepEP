@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 // Execute the actual dY and X schedules with host event and DMA recorders. The stub
 // quantizer models the issue/retire protocol, not Ascend arithmetic or latency.
 #include <algorithm>
@@ -8,8 +8,8 @@
 #include <iostream>
 #include <type_traits>
 #include <vector>
-#include "kernels/mega_moe/common/mega_moe_w8a8_dw2_ready.hpp"
-#include "kernels/mega_moe/common/mega_moe_w8a8_early_dx.hpp"
+#include "kernels/mega_moe/stage/mega_moe_w8a8_dw2_ready.hpp"
+#include "kernels/mega_moe/stage/mega_moe_w8a8_early_dx.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_saved_layout.hpp"
 
 namespace {

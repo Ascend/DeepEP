@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Readiness probes that replace the normal waits in quantized inference."""
 
 import re

@@ -53,18 +53,12 @@ SessionOptions options_for(bool bf16, const std::string& backend)
 
 std::unique_ptr<Session> create_runtime(int rank, int size, uint64_t bytes, const std::string& endpoint,
                                         unsigned timeout, bool bf16, const std::string& backend,
-                                        uint32_t udma_qps, bool udma_port_weighted_qps,
+                                        uint32_t udma_qps,
                                         std::shared_ptr<SymmetricWeightArena> weight_arena,
-                                        const std::vector<uint8_t>& uid,
-                                        uint32_t udma_sparse_lanes, uint32_t ranks_per_node,
-                                        uint32_t udma_token_qps)
+                                        const std::vector<uint8_t>& uid)
 {
     auto options = options_for(bf16, backend);
     options.megamoe_udma_qps = udma_qps;
-    options.udma_port_weighted_qps = udma_port_weighted_qps;
-    options.megamoe_udma_sparse_lanes = udma_sparse_lanes;
-    options.megamoe_ranks_per_node = ranks_per_node;
-    options.megamoe_udma_token_qps = udma_token_qps;
     options.weight_arena = std::move(weight_arena);
     return std::make_unique<Session>(rank, size, bytes, endpoint, timeout, options, uid);
 }

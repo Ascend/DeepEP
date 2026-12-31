@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Byte-level contract for prequantized inputs. No device or quantizer required."""
 
 from types import SimpleNamespace

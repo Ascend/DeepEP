@@ -1,3 +1,5 @@
+// Copyright (c) 2026, Lu Lu
+
 // BF16 Kimi K3 routed experts. The activation and its derivatives are
 // FP32 until the caller stores a GEMM operand.
 #pragma once

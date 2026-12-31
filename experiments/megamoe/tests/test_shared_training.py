@@ -1,4 +1,4 @@
-# Copyright (c) 2026, DeepEP contributors
+# Copyright (c) 2026, Lu Lu
 """Shared FFN folding, master views and inverse destination layouts."""
 
 import pytest
@@ -47,7 +47,7 @@ def test_decoupled_master_and_gradients(legacy):
 def test_prepared_shared_mx_planes(monkeypatch):
     from types import SimpleNamespace
     from deep_ep_experimental.megamoe import prepare_shared_w8a8_weights
-    from deep_ep_experimental.megamoe._prepared_w8a8 import PreparedW8A8Weight
+    from deep_ep_experimental.megamoe._w8a8 import PreparedW8A8Weight
 
     if not hasattr(torch, "float8_e8m0fnu"):
         pytest.skip("MX scale dtype unavailable")

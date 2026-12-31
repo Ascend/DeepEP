@@ -1,3 +1,5 @@
+// Copyright (c) 2026, Lu Lu
+
 // Exercise the device carry itself. Check ordering, stale aliases and the
 // producer metadata on both slots, without attempting to simulate hardware.
 #include <cassert>

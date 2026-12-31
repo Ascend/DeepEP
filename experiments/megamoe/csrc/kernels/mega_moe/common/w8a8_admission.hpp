@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 #pragma once
 #include "kernel_operator.h"
 #include "mega_moe_balance_layout.hpp"

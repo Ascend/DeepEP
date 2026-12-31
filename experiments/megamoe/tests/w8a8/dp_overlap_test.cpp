@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 // Execute the real dP producer and scatter. Use exact row IDs in place of
 // vector arithmetic to detect a stale bank, stale map, or duplicated send.
 #include <algorithm>
@@ -11,7 +11,7 @@
 #include "kernels/mega_moe/common/mega_moe_flexbal_training.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_backward_params.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_saved_layout.hpp"
-#include "kernels/mega_moe/common/mega_moe_w8a8_vector_pipeline.hpp"
+#include "kernels/mega_moe/stage/mega_moe_w8a8_vector_pipeline.hpp"
 #define __aicore__
 #define __gm__
 using namespace MegaMoeTrainW8A8;

@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Exercise the proportional routing oracle across the product EP range."""
 
 import re
@@ -203,7 +205,7 @@ def test_small_bs_early_gmm2_guard_and_owner_phase0_acquire() -> None:
 
 
 def test_flexbal_plan_round_trips_through_public_remapper():
-    from deep_ep_experimental.megamoe import FixedOwnerPlan
+    from deep_ep_experimental.megamoe.balancing_plan import FixedOwnerPlan
     from deep_ep_experimental.megamoe.balancing_plan import remap_physical_ids as public_remap
     from deep_ep_experimental.megamoe.balancing_plan import identity_plan
 

@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Full-wheel W8A8 inference, with CPU tensors and a stand-in for the device launch."""
 
 from contextlib import nullcontext

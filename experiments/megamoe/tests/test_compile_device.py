@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """CPU-only checks of the MegaMoE device dependency and object cache contract."""
 
 import hashlib

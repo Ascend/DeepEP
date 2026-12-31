@@ -1,3 +1,5 @@
+// Copyright (c) 2026, Lu Lu
+
 // CPU schedule injection for the two forward barriers sharing a peer line.
 #include <cassert>
 #include <cstdint>

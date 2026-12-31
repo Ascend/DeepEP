@@ -15,7 +15,6 @@ recursive-include tests *.py *.json *.cpp *.h *.md
 recursive-include benchmarks *.py *.json *.csv *.md
 include third-party/*.md third-party/*.LICENSE
 recursive-include third-party/deep_jit *.hpp *.h *.cmake CMakeLists.txt LICENSE* *.md
-recursive-include third-party/patches *.patch
 recursive-include third-party/fmt *.hpp *.h *.cc *.cmake CMakeLists.txt LICENSE* *.md
 prune third-party/shmem
 prune third-party/catlass

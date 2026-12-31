@@ -86,10 +86,6 @@ class Runtime:
     _megamoe_train = False
     _submissions_frozen = False
     _megamoe_udma_qps = 0
-    _megamoe_udma_port_weighted_qps = False
-    _megamoe_udma_sparse_lanes = 0
-    _megamoe_ranks_per_node = 0
-    _megamoe_udma_token_qps = 0
     _use_caller_stream = False
     _weight_arena = None
 
@@ -173,15 +169,6 @@ class Runtime:
                 factory = partial(factory, backend=megamoe_backend)
             if self._megamoe_udma_qps:
                 factory = partial(factory, udma_qps=self._megamoe_udma_qps)
-            if self._megamoe_udma_port_weighted_qps:
-                factory = partial(factory, udma_port_weighted_qps=True)
-            if self._megamoe_udma_sparse_lanes:
-                factory = partial(
-                    factory,
-                    udma_sparse_lanes=self._megamoe_udma_sparse_lanes,
-                    ranks_per_node=self._megamoe_ranks_per_node,
-                    udma_token_qps=self._megamoe_udma_token_qps,
-                )
             if self._weight_arena is not None:
                 factory = partial(factory, weight_arena=self._weight_arena)
         else:
@@ -253,11 +240,6 @@ class Runtime:
                         ]
                     )
                     local_values.append(self._weight_arena.size if self._weight_arena is not None else 0)
-                    local_values.append(
-                        int(self._megamoe_udma_sparse_lanes)
-                        + (int(self._megamoe_ranks_per_node) << 8)
-                        + (int(self._megamoe_udma_token_qps) << 24)
-                    )
                 # Keep engine, JIT metadata, training QPs and instance ID disjoint.
                 local_values.append(
                     ((1 << 24) if megamoe else 256) * instance_id
@@ -270,7 +252,6 @@ class Runtime:
                     + 64 * int(self._megamoe and megamoe_backend == "urma")
                     + 128 * int(dynamic_meta)
                     + (1 << 8) * int(self._megamoe_udma_qps)
-                    + (1 << 23) * int(self._megamoe_udma_port_weighted_qps)
                 )
                 if store_group:
                     values = group.all_gather(local_values, "runtime configuration")

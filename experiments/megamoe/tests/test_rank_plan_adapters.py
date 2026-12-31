@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Exercise both RankWorkspace adapters with the same CPU-only device layout."""
 
 import runpy
@@ -40,7 +42,6 @@ def workspace():
         (w8, {}, [[2, 3, 0], [0, 1, 2], [0, 0, 4]]),
         (bf16, dict(proportional=True), [[1, 2, 2], [0, 1, 2], [1, 1, 2]]),
         (w8, dict(proportional=True), [[1, 2, 2], [0, 1, 2], [1, 1, 2]]),
-        (w8, dict(proportional=True, locality=True), [[2, 1, 2], [0, 3, 0], [0, 0, 4]]),
     ],
 )
 def test_aligned_snapshot_quota_and_cache(adapter, options, expected, workspace, monkeypatch):

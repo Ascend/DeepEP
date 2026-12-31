@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 #include <cassert>
 #include <cstdint>
 #include <initializer_list>

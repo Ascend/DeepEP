@@ -1,4 +1,4 @@
-# Copyright (c) 2026, FlexBal contributors
+# Copyright (c) 2026, Lu Lu
 
 """Host unit tests (no NPU/torch install required) for FlexBal single-slot reuse & backward_weights_provider."""
 
@@ -820,20 +820,6 @@ def test_flexbal_auto_max_recv_tokens_default(backend, monkeypatch):
         assert explicit_buf.max_recv_tokens == 24
     finally:
         explicit_buf.destroy()
-
-    with pytest.raises(ValueError, match="flexbal_fixed_owner"):
-        api.SymmBuffer(
-            backend.buffer.group,
-            4,
-            16,
-            1,
-            1024,
-            256,
-            mma_type="fp8xfp8",
-            need_grad=True,
-            flexbal=True,
-            flexbal_fixed_owner=True,
-        )
 
 
 @pytest.mark.parametrize("use_fused_stage", [True, False])

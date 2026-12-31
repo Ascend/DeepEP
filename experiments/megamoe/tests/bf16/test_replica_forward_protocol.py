@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """CPU checks for the cursor and UB budget used by the native AIV1 service."""
 
 from pathlib import Path

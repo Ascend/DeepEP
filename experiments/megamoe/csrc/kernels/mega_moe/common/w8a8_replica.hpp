@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 #pragma once
 #include "mega_moe_peer_slots.hpp"
 #if defined(__NPU_DEVICE__)

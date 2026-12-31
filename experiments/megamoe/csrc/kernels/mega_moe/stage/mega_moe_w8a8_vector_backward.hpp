@@ -572,17 +572,17 @@ __aicore__ inline void FusedTrain::ComputeFlexDp(uint32_t worker, uint32_t worke
 #else
     const bool fullWidthReduce = plan.width == f;
     const bool grouped1792 =
-        DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && UsesFlexVectorPath() && cachedProducts &&
+        UsesFlexVectorPath() && cachedProducts &&
         batch == kMaxBatchRows && a.mapStride <= 8U && !fullWidthReduce &&
         f == 1792U && GroupedDpUb::Supports(plan.width, plan.stripesPerGroup);
 #endif
-    const bool flexBatch = DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && UsesFlexVectorPath() &&
+    const bool flexBatch = UsesFlexVectorPath() &&
                            cachedProducts && dpBatch != 0U && batch == dpBatch && a.mapStride <= 8U &&
                            (fullWidthReduce || grouped1792);
     // Standalone full-width dP can stage the next cached batch in the alternate
     // bank. Keep page service, dX polling and owner handoffs on their old paths.
     const bool prefetchMaps = flexBatch ||
-        (DEEPEP_MEGAMOE_W8A8_OVERLAP_DP && !wholePage && !dxVisit && !pair &&
+        (!wholePage && !dxVisit && !pair &&
          a.balanceMap && a.flexbalFastPath && cachedProducts && a.mapStride <= 8U &&
          fullWidthReduce && f % 256U == 0 && fullBatchBytes <= kGateOffset - kProductsOffset &&
          UsesReplicaSchedule());

@@ -46,10 +46,6 @@ private:
 
 struct SessionOptions {
     uint32_t megamoe_udma_qps = 0;
-    bool udma_port_weighted_qps = false;
-    uint32_t megamoe_udma_sparse_lanes = 0;
-    uint32_t megamoe_ranks_per_node = 0;
-    uint32_t megamoe_udma_token_qps = 0;
     std::shared_ptr<SymmetricWeightArena> weight_arena;
     bool megamoe = false;
     bool megamoe_train = false;

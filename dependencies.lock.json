@@ -16,14 +16,6 @@
     },
     "dynamic_header_sha256_lf": {
       "host_device/shmem_common_macros.h": "afc042d4f2e578f30f07663750ed10cda13534f61207aa941328a3b10b3f7d8a"
-    },
-    "release_patch": {
-      "path": "third-party/patches/shmem-udma-port-weighted-qps.patch",
-      "sha256": "c0a8a769b26b13d45f05e090a97fbfe04b125fd3df4a681a950389e166c5cfbf",
-      "header_sha256_lf": {
-        "host/shmem_host_def.h": "7272106d3ac2406b99e65e2e02ae01707a99a55d59894bd492964332efb5d51b",
-        "host/init/shmem_host_init.h": "bea74bd4d1b0f4c9b455d66f3f14a0981e08e9d147815d39e5cf0a683b204787"
-      }
     }
   },
   "python_build": {

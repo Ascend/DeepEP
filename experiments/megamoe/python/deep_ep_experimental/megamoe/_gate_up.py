@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Shared training state. Native paths encode and decode in the fused kernel."""
 
 import inspect

@@ -1,3 +1,5 @@
+// Copyright (c) 2026, Lu Lu
+
 #pragma once
 #include <cstdint>
 #if defined(__NPU_DEVICE__) || defined(__ASC_NPU_HOST__)

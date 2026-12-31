@@ -128,105 +128,6 @@ static void CheckBackwardWaveRows()
     }
 }
 
-// Sparse dY signals the number of rows transferred, once per nonempty
-// producer. A strip can contain both MTE and UDMA spans on the same worker.
-static void CheckSparseDyArrivals(const std::vector<uint32_t>& counts, uint32_t rank, uint32_t rows)
-{
-    using MegaMoeBF16Impl::BackwardWavePlan;
-    constexpr uint32_t cores = 32, rpn = 8, lanes = 4, tile = BackwardWavePlan::tileM;
-    constexpr uint32_t cols = 9, previous = 5, start = previous * cols % cores;
-    const uint32_t ep = counts.size();
-    std::vector<uint32_t> ends(ep);
-    std::partial_sum(counts.begin(), counts.end(), ends.begin());
-    assert(rows <= ends.back());
-    const uint32_t pivot = rank ? ends[rank - 1] : 0;
-    const BackwardWavePlan geometry(rows, cols * 256, cores, pivot, previous);
-    const auto chunk = geometry.SelectChunkTiles(Prefix{ends}, ep, 1, 0, rpn);
-    const BackwardWavePlan plan(rows, cols * 256, cores, pivot, previous, chunk, true);
-    std::vector<uint32_t> writes(rows), arrived(plan.tiles), publishers(plan.tiles);
-    for (uint32_t worker = 0; worker < cores; ++worker) {
-        const auto qp = MegaMoeImpl::TrainingUdmaQueueForOwner(worker, rank, ep, rpn, cores);
-        plan.ForEachTile([&](uint32_t row, uint32_t extent) {
-            uint32_t sent = 0;
-            MegaMoeBF16Impl::VisitCanonicalPeerRows(
-                Prefix{ends}, ep, 1, 0, row, row + extent,
-                [&](uint32_t peer, uint32_t ordinal, uint32_t target, uint32_t count) {
-                    uint32_t lane = worker, workers = cores;
-                    if (MegaMoeUdmaPlan::UseUdmaForPeer(rank, peer, ep, rpn, lanes)) {
-                        if (!MegaMoeUdmaPlan::TokenPeerLane(rank, peer, qp, ep, rpn, cores, lanes, lane)) return;
-                        workers = lanes;
-                    }
-                    const auto part = MegaMoeImpl::GetBalancedTokenRange(count, lane, workers);
-                    assert(target == ends[peer] - counts[peer] + ordinal && ordinal + count <= counts[peer]);
-                    for (uint32_t i = 0; i < part.count; ++i) {
-                        const auto dst = target + part.start + i;
-                        assert(dst >= row && dst < row + extent);
-                        ++writes[dst];
-                    }
-                    sent += part.count;
-                });
-            if (!sent) return;
-            assert(arrived[row / tile] < extent);
-            arrived[row / tile] += sent;
-            ++publishers[row / tile];
-            assert(arrived[row / tile] <= extent);
-        });
-    }
-    assert(std::all_of(writes.begin(), writes.end(), [](uint32_t n) { return n == 1; }));
-
-    // A paired Cube waits on two independent 128-row slots, including a
-    // partial second strip. An odd final strip needs only the first slot.
-    const bool single = std::count_if(counts.begin(), counts.end(), [](uint32_t n) { return n > 0; }) == 1;
-    for (uint32_t pair = 0; pair < rows; pair += 2 * tile) {
-        for (uint32_t row = pair; row < std::min(rows, pair + 2 * tile); row += tile) {
-            const uint32_t extent = std::min(tile, rows - row);
-            assert(arrived[row / tile] == extent && plan.ArrivalsForRow(row) == extent);
-            if (single) {
-                const uint32_t peer = std::upper_bound(ends.begin(), ends.end(), row) - ends.begin();
-                const uint32_t workers = lanes;
-                assert(publishers[row / tile] == std::min(workers, extent));
-            }
-        }
-    }
-
-    // The plain and lookahead schedules must see the same row/column visits
-    // and the same threshold, even across the rotated first and last waves.
-    for (uint32_t core = 0; core < cores; ++core) {
-        std::vector<Row> visits;
-        plan.ForEachDhpRow(core, cols, start, [&](uint32_t row, uint32_t extent, uint32_t col, uint32_t needed) {
-            assert(needed == extent && needed == arrived[row / tile]);
-            visits.emplace_back(row, col);
-        });
-        std::size_t visit = 0;
-        plan.ForEachDhpRowWithNext(core, cols, start,
-            [&](uint32_t row, uint32_t extent, uint32_t col, uint32_t needed, bool hasNext, uint32_t next, uint32_t ncol) {
-                assert(needed == extent && needed == arrived[row / tile]);
-                assert(visit < visits.size() && visits[visit] == Row(row, col));
-                ++visit;
-                assert(hasNext == (visit < visits.size()));
-                if (hasNext) assert(visits[visit] == Row(next, ncol));
-            });
-        assert(visit == visits.size());
-    }
-}
-
-static void CheckSparseDyRoutes()
-{
-    std::vector<uint32_t> counts(16);
-    counts[11] = 4097;
-    for (uint32_t rows : {1U, 3U, 31U, 32U, 33U, 127U, 128U, 129U, 255U, 256U, 257U, 4097U}) {
-        CheckSparseDyArrivals(counts, 0, rows);   // Four remote lanes.
-        CheckSparseDyArrivals(counts, 10, rows);  // Intra-node MTE.
-    }
-    counts[1] = 1517;
-    counts[7] = 37;
-    counts[8] = 57;
-    for (uint32_t rank : {3U, 9U, 15U}) {
-        CheckSparseDyArrivals(counts, rank, 1591);  // Capacity cut inside a mixed strip.
-        CheckSparseDyArrivals(counts, rank, 5708);
-    }
-}
-
 static void CheckBf16BackwardBandDrain()
 {
     using MegaMoeBF16Impl::UseEp32Bf16BackwardBandDrain;
@@ -511,7 +412,6 @@ int main()
     CheckTokenCountExchange();
     CheckCanonicalPeerPrefixReuse();
     CheckBackwardWaveRows();
-    CheckSparseDyRoutes();
     CheckDhpWaveOwnership();
     CheckBf16BackwardBandDrain();
     // A prefix above 2^32 still rotates the remainder to the correct worker.

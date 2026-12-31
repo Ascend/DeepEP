@@ -1,4 +1,4 @@
-# Copyright (c) 2026, DeepEP contributors
+# Copyright (c) 2026, Lu Lu
 """Training-only shared expert layouts. The kernel sees one concatenated FFN."""
 
 import torch

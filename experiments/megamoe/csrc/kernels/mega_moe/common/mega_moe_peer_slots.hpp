@@ -1,3 +1,5 @@
+// Copyright (c) 2026, Lu Lu
+
 // Per-worker lists of replica transfers in deterministic peer/slot order.
 #pragma once
 #include "mega_moe_balance_layout.hpp"

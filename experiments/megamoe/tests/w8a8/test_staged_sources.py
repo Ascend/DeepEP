@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Guard the production W8A8 include trees and ABI-specific header selection."""
 
 from pathlib import Path
@@ -31,11 +33,9 @@ def test_single_source_planner():
     for name in (
         "balance.cpp",
         "balance.hpp",
-        "kernels/mega_moe/mega_moe_balance.cpp",
         "kernels/mega_moe/moonep_rank.cpp",
         "kernels/mega_moe/common/mega_moe_balance_layout.hpp",
-        "kernels/mega_moe/common/moonep_placement_v4.hpp",
-        "kernels/mega_moe/common/moonep_rank_layout.hpp",
+        "kernels/mega_moe/balance/moonep_rank_layout.hpp",
     ):
         assert (CSRC / name).is_file()
         assert not (CSRC / "w8a8").exists()
@@ -52,7 +52,6 @@ def test_no_cross_abi_shadowing(w8a8_includes):
             "balance.cpp",
             "kernels/mega_moe/mega_moe_w8a8_forward.cpp",
             "kernels/mega_moe/mega_moe_w8a8_backward.cpp",
-            "kernels/mega_moe/mega_moe_balance.cpp",
             "kernels/mega_moe/moonep_rank.cpp",
         )
     ]

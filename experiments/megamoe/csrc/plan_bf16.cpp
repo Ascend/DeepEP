@@ -75,14 +75,6 @@ uint32_t SaveMode(const std::string& mode)
     return kSaveBf16;
 }
 
-bool Bf16EnvSwitchDefaultOn(const char* name)
-{
-    const char* value = std::getenv(name);
-    if (value == nullptr || value[0] == '\0') return true;
-    return std::strcmp(value, "0") != 0 && std::strcmp(value, "OFF") != 0 && std::strcmp(value, "off") != 0 &&
-           std::strcmp(value, "false") != 0 && std::strcmp(value, "FALSE") != 0;
-}
-
 float ClampLimit(double limit)
 {
     return limit > 0.0 ? static_cast<float>(limit) : kMegaMoeSwigluLimitDisabled;
@@ -155,8 +147,13 @@ BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, 
     // Reserve both the local dY plane and the remote X slots for eligible
     // buffers only. BindHomeWeights disables their use on ordinary calls.
 #ifdef DEEPEP_MEGAMOE_UDMA
-    const char* relay = std::getenv("HY4_P0_RELAY");
-    const bool reserveRelay = relay && std::string_view(relay) == "x" && tiling.routeWeightBeforeGmm2 &&
+    const char* relay = std::getenv("DEEPEP_MEGAMOE_DENSE_X_RELAY");
+    const bool relayOn = relay != nullptr &&
+                         (std::string_view(relay) == "x" || std::string_view(relay) == "X" ||
+                          std::string_view(relay) == "1" || std::string_view(relay) == "on" ||
+                          std::string_view(relay) == "ON" || std::string_view(relay) == "true" ||
+                          std::string_view(relay) == "TRUE");
+    const bool reserveRelay = relayOn && tiling.routeWeightBeforeGmm2 &&
                               world_size == 64 && expert_per_rank == 16 && m >= 8192 &&
                               k == 1536 && f == 1536 && topk == 16;
 #else
@@ -164,7 +161,7 @@ BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, 
 #endif
     const PeerPayloadLayout payload(counts.payloadOffset, m, k, topk, TopkWeightBytes(topk_weight_type), reserveRelay);
     uint64_t peerBytes = tiling.routeWeightBeforeGmm2 ? payload.totalBytes : payload.topkGradOffset;
-    tiling.hy4RelayBase = 0;
+    tiling.denseXRelayBase = 0;
     if (reserveRelay) {
         constexpr uint32_t ranksPerNode = 8;
         const uint64_t base = MegaMoeBF16Impl::AlignUp(peerBytes, MegaMoeBF16Impl::kAlignment512);
@@ -172,8 +169,8 @@ BufferSizes MakeBf16Tiling(MegaMoeBf16TilingData& tiling, int64_t m, int64_t k, 
         if (m == 8192 && !tiling.kimiSiTU &&
             tiling.dispatchRanksPerNode == ranksPerNode &&
             tiling.udmaStages == 31 && tiling.udmaQps > 0 && tiling.savedGateUpMode == kSaveNone) {
-            TORCH_CHECK(aic_num == 32, "HY4 dense X relay requires 32 AIC groups");
-            tiling.hy4RelayBase = base;
+            TORCH_CHECK(aic_num == 32, "dense X relay requires 32 AIC groups");
+            tiling.denseXRelayBase = base;
         }
     }
     return {workspaceBytes + optiling::CalcBf16EarlyTopkWeightWorkspaceSize(tiling), peerBytes};
@@ -373,7 +370,7 @@ BF16Plan::BF16Plan(uintptr_t address, int64_t bytes, int rank, int world_size, t
       udma_stages_(udma_stages),
       udma_qps_(udma_qps)
 {
-    const uint32_t stage_bits = udma_stages & ~MegaMoeTransport::kSparseQpMask;
+    const uint32_t stage_bits = udma_stages;
     TORCH_CHECK(stage_bits <= 31U && (!stage_bits || udma_qps > 0U) &&
                     (weight_before_gmm2 || (stage_bits & ~3U) == 0U),
                 "invalid BF16 transport");
@@ -469,7 +466,7 @@ MegaMoeBf16TilingData BF16Plan::TilingForCall(int64_t m, int64_t k, int64_t n, i
     }
     auto tiling = tiling_;
     tiling.transW = tiling.transW2 = trans_w;
-    tiling.bf16Switches = Bf16EnvSwitchDefaultOn("DEEPEP_MEGAMOE_BF16_SKEW_PEER_CUT") ? kMegaMoeBf16SkewPeerCut : 0U;
+    tiling.bf16Switches = kMegaMoeBf16SkewPeerCut;
     return tiling;
 }
 

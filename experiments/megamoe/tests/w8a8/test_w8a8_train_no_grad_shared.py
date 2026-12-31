@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Run both full-wheel W8A8 training forwards without autograd or an NPU."""
 
 from importlib import import_module
@@ -8,7 +10,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 from deep_ep_experimental import megamoe  # noqa: E402
-from deep_ep_experimental.megamoe._prepared_w8a8 import PreparedSharedW8A8Weights, PreparedW8A8Weight  # noqa: E402
+from deep_ep_experimental.megamoe._w8a8 import PreparedSharedW8A8Weights, PreparedW8A8Weight  # noqa: E402
 
 
 @pytest.mark.parametrize("flex", [False, True], ids=["native", "flexbal"])
@@ -110,8 +112,6 @@ def test_no_grad_training_shared(monkeypatch, flex, count, width, legacy, separa
         topk_weights=torch.ones(m, 1, dtype=x.dtype),
         flexbal=flex,
         _sequence=0,
-        flexbal_owner_push=False,
-        flexbal_fixed_owner=False,
         flexbal_proportional=True,
         fuse_shared_and_redispatch=flex,
         dispatch_bf16=False,

@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 // Replay the production visit loop and row publications with synchronous
 // transfers. Each AIV1 has its own two event credits and W2 slot bitmap.
 #include <algorithm>
@@ -88,13 +88,8 @@ struct FusedTrain {
         return {m, a.ffn, GetBlockNum(), m / 3, preceding};
     }
     void DispatchDy(U e, U first, U count, U&, bool remote) {
-        const U lanes = MegaMoeTransport::SparseQpLanes(a.udmaStages);
         const U peer = I32(a.maps, Begin(e) + first);
-        assert(remote == MegaMoeUdmaPlan::UseUdmaForPeer(a.rank, peer, a.world, a.ranksPerNode, lanes));
-        if (lanes && remote) {
-            const auto mask = MegaMoeUdmaPlan::TokenPeerMask(a.rank, peer, a.world, a.ranksPerNode, GetBlockNum(), lanes);
-            assert(mask & (1ULL << BackwardUdmaQueue()));
-        }
+        assert(remote == (peer != a.rank));
         assert(credits == 3 && count && first + count <= Rows(e));
         for (U i = 0; i < count; ++i) assert(++covered.at(Begin(e) + first + i) == 1);
     }
@@ -131,11 +126,6 @@ void Run(U world, U ffn, std::vector<U> guests, bool pair)
         std::copy(guests.begin(), guests.end(), op.rows.begin() + home);
         op.firstBackwardExpert_ = op.Total() > op.Begin(home) ? home : 0;
         op.Check(pair);
-        FusedTrain sparse{op.a};
-        sparse.a.udmaStages = MegaMoeTransport::WithSparseQpLanes(op.a.udmaStages, 4U);
-        sparse.rows = op.rows;
-        sparse.firstBackwardExpert_ = op.firstBackwardExpert_;
-        sparse.Check(pair);
         if (!MegaMoeFlexTrain::kOnly && pair) {
             FusedTrain fallback{op.a};
             fallback.compatible = false;
@@ -149,13 +139,6 @@ void Run(U world, U ffn, std::vector<U> guests, bool pair)
 
 int main()
 {
-    // Synthetic 64-node map: one span per node plus self takes nonzero
-    // quartets past the 64-entry collection buffer. Verify both flushes.
-    FusedTrain many{{512U, 2U, 2048U}};
-    many.a.maps = 3U;
-    many.a.udmaStages = MegaMoeTransport::WithSparseQpLanes(many.a.udmaStages, 4U);
-    many.rows = {many.a.world * 32U, 0U};
-    many.Check(false);
     for (U ffn : {1792U, 2560U}) {
         for (U world : {16U, 32U, 64U, 128U}) {
             Run(world, ffn, {}, false);

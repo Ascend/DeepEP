@@ -1,7 +1,6 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 // Tile publication and FP32/BF16 Owner SUM, adapted from FlexBal's mega_moe_gradient_pipe.h.
 #pragma once
-#include "runtime/megamoe_udma_plan.hpp"
 #include "mega_moe_peer_slots.hpp"
 
 #ifndef MEGAMOE_BALANCE_OWNER_HELPERS_DEFINED
@@ -128,24 +127,19 @@ struct GradientTiles {
     static constexpr uint32_t localGetLanes = 8U;
     GM_ADDR udmaScratch = nullptr;
     uint32_t udmaQp = 0;
-    uint32_t ownerNodeRanks = 0, ownerWorker = 0, ownerWorkers = 0, ownerTotalQps = 0, ownerSparseLanes = 0;
+    uint32_t ownerNodeRanks = 0, ownerWorker = 0, ownerWorkers = 0, ownerTotalQps = 0;
     bool assistUdmaReady = false;
 
     __aicore__ inline bool CanPullOwner(uint32_t peer) const
     {
         if (peer == rank) return false;
-        if (ownerSparseLanes > 0U) {
-            return MegaMoeUdmaPlan::WeightQpSelected(rank, peer, udmaQp, world, ownerNodeRanks,
-                                                     ownerWorkers, ownerTotalQps, ownerSparseLanes);
-        }
         return ownerWorker < localGetLanes || !ownerNodeRanks ||
                world <= ownerNodeRanks || peer / ownerNodeRanks != rank / ownerNodeRanks;
     }
 
     // Called on AIV1 before Reduce: binds weight QPs [workers, workers + laneLimit)
     // on workers [0, laneLimit). Never touches token QPs [0, workers).
-    __aicore__ inline void BindUdma(GM_ADDR scratch, uint32_t worker, uint32_t workers, uint32_t laneLimit,
-                                    uint32_t sparseLanes = 0U, uint32_t nodeRanks = 0U)
+    __aicore__ inline void BindUdma(GM_ADDR scratch, uint32_t worker, uint32_t workers, uint32_t laneLimit)
     {
         udmaScratch = nullptr;
         udmaQp = 0U;
@@ -156,10 +150,9 @@ struct GradientTiles {
         ownerWorker = worker;
         ownerWorkers = workers;
         ownerTotalQps = totalQps;
-        ownerSparseLanes = sparseLanes;
-        ownerNodeRanks = (sparseLanes > 0U) ? nodeRanks : 0U;
-        assistUdmaReady = (sparseLanes == 0U && worker < totalQps);
-        weightedOwnerDrain = (sparseLanes == 0U && workers == 32U && laneLimit == kOwnerWeightLanes &&
+        ownerNodeRanks = 0U;
+        assistUdmaReady = (worker < totalQps);
+        weightedOwnerDrain = (workers == 32U && laneLimit == kOwnerWeightLanes &&
                               totalQps >= workers + kOwnerWeightLanes &&
                               tileCount[0] + tileCount[1] >= kWeightedOwnerMinTiles);
         if (worker >= laneLimit) return;
@@ -173,19 +166,18 @@ struct GradientTiles {
     // Reuses this AIV0 core's own token QP [0, workers) so L1-cached QP state stays
     // strictly core-local with zero cross-core handoff.
     __aicore__ inline void BindAssistUdma(GM_ADDR scratch, uint32_t worker, uint32_t workers,
-                                          uint32_t laneLimit, uint32_t qp, uint32_t sparseLanes = 0U)
+                                          uint32_t laneLimit, uint32_t qp)
     {
         udmaScratch = nullptr;
         udmaQp = 0U;
         weightedOwnerDrain = false;
-        if (!scratch || !sharedHomes || sparseLanes != 0U || !fp32 || !packedPartials ||
+        if (!scratch || !sharedHomes || !fp32 || !packedPartials ||
             worker >= workers || qp >= workers) return;
         const uint32_t totalQps = aclshmemi_udma_qp_info_fetch()->qp_num;
         if (qp >= totalQps) return;
         ownerWorker = worker;
         ownerWorkers = workers;
         ownerTotalQps = totalQps;
-        ownerSparseLanes = 0U;
         ownerNodeRanks = 0U;
         weightedOwnerDrain = (workers == 32U && laneLimit == kOwnerWeightLanes &&
                               totalQps >= workers + kOwnerWeightLanes &&
@@ -907,7 +899,7 @@ struct GradientTiles {
     // remaining Owner dW tiles using this AIV0 core's own token QP.
     __aicore__ inline void AssistReduce(uint32_t worker, uint32_t workers, GM_ADDR dw1, GM_ADDR dw2,
                                         bool dw2First, GM_ADDR ptrOwnerAssist, GM_ADDR ownerScratch,
-                                        uint32_t tokenQp, uint32_t sparseLanes, MegaMoeTrainTimerDevice* timer)
+                                        uint32_t tokenQp, MegaMoeTrainTimerDevice* timer)
     {
         if (!sharedHomes || !ptrOwnerAssist) return;
         const AdaptiveHandoff handoff = MakeHandoff(ptrOwnerAssist, worker);
@@ -920,11 +912,10 @@ struct GradientTiles {
         if (reply != int32_t(AssistSum)) return;
 
 #if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
-        BindAssistUdma(ownerScratch, worker, workers, kOwnerWeightLanes, tokenQp, sparseLanes);
+        BindAssistUdma(ownerScratch, worker, workers, kOwnerWeightLanes, tokenQp);
 #else
         (void)ownerScratch;
         (void)tokenQp;
-        (void)sparseLanes;
 #endif
         Contributors table;
         const WindowLayout layout(world, hidden, ffn, home, slots - home, zeroCopy, sizeof(float));

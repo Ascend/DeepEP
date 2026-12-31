@@ -1,12 +1,9 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 #include <cassert>
 #include <cstdint>
-#include <initializer_list>
 #include <type_traits>
 
-#include "kernels/mega_moe/common/moonep_placement.hpp"
-#include "kernels/mega_moe/common/moonep_placement_v4.hpp"
-#include "kernels/mega_moe/common/moonep_rank_layout.hpp"
+#include "kernels/mega_moe/balance/moonep_rank_layout.hpp"
 
 using namespace MegaMoeBalance;
 
@@ -53,63 +50,7 @@ static void CheckQuotaSlices()
     }
 }
 
-static void CheckFallback(const int32_t* counts, int home, int seq, int topk, int capacity)
-{
-    constexpr int world = 8;
-    const int experts = world * home;
-    V4StepTimeConfig cfg;
-    cfg.seq = seq;
-    cfg.topk = topk;
-    V4EvalCtx ctx;
-    InitV4Ctx(ctx, world, home, home, capacity, cfg);
-    int32_t dest[kV4MaxExperts * world]{};
-    for (int e = 0; e < experts; ++e) dest[e * world + e / home] = counts[e];
-    const bool identity = RepairCapacityV4(ctx, dest);
-    BuildAcyclicPairSpreadStartV4(ctx, counts, cfg.tileRows, dest);
-    const bool spread = RepairCapacityV4(ctx, dest);
-    bool done[kV4NumStarts];
-    assert(!InitV4Groups(identity, spread, done));
-    assert(done[0] && done[1]);
-
-    // EP8's host MoonEP implementation mirrors the ordinary rank solver.
-    // Check both conservation and slot capacity regardless of old contents.
-    for (int poison : {0, -256, 1}) {
-        for (int& value : dest) value = poison;
-        int copies[kV4MaxExperts];
-        assert(PlaceMoonEp(counts, home, capacity, dest, copies));
-        int loads[world]{};
-        for (int e = 0; e < experts; ++e) {
-            int total = 0;
-            for (int d = 0; d < world; ++d) {
-                const int rows = dest[e * world + d];
-                assert(rows >= 0);
-                if (rows && d != e / home) {
-                    int listed = 0;
-                    for (int i = 0; i < home; ++i) listed += copies[d * home + i] == e;
-                    assert(listed == 1);
-                }
-                loads[d] += rows;
-                total += rows;
-            }
-            assert(total == counts[e]);
-        }
-        for (int load : loads) assert(load == seq * topk && load <= capacity);
-    }
-}
-
 int main()
 {
     CheckQuotaSlices();
-    for (int mask = 0; mask < 4; ++mask) {
-        bool done[kV4NumStarts];
-        assert(InitV4Groups(mask & 1, mask >> 1, done) == (mask != 0));
-        assert(done[0] == !(mask & 1) && done[1] == !(mask & 2));
-    }
-    const int32_t tiny[8] = {257, 257, 254, 256, 256, 256, 256, 256};
-    CheckFallback(tiny, 1, 256, 1, 256);
-    const int32_t topOne[8] = {4872, 4872, 4872, 4872, 4872, 4872, 1768, 1768};
-    CheckFallback(topOne, 1, 4096, 1, 4864);
-    int32_t topEight[64];
-    for (int e = 0; e < 64; ++e) topEight[e] = e < 16 ? 5120 : (e < 56 ? 4352 : 768);
-    CheckFallback(topEight, 8, 4096, 8, 32768);
 }

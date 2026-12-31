@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 from pathlib import Path
 import re
 import pytest

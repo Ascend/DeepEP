@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Compile the real host/device window layout without Torch or a CANN SDK."""
 
 from pathlib import Path

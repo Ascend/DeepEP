@@ -1,11 +1,10 @@
-// Copyright (c) 2026, DeepEP contributors.
+// Copyright (c) 2026, Lu Lu.
 // In-kernel AIV1 backward replica weight prefetch and AIC panel readiness.
 #pragma once
 
 #include <cstdint>
 #include <type_traits>
 #include "mega_moe_balance_layout.hpp"
-#include "csrc/runtime/megamoe_udma_plan.hpp"
 
 #if defined(__NPU_DEVICE__)
 #include "kernel_operator.h"
@@ -457,8 +456,7 @@ __aicore__ inline void SubmitUdmaReplicaGet(GM_ADDR const* peerWindows, uint64_t
                                             uint32_t hidden, uint32_t ffn, GM_ADDR dstBase,
                                             uint32_t replicaWeightOffset, uint32_t projection, uint32_t weightWorkers,
                                             GM_ADDR peerHomeWeights, UdmaGetState& state,
-                                            MegaMoeTrainTimerDevice* timer = nullptr, uint32_t ranksPerNode = 0U,
-                                            uint32_t sparseLanes = 0U)
+                                            MegaMoeTrainTimerDevice* timer = nullptr)
 {
     if constexpr (g_coreType == AscendC::AIV) {
         if (state.submitted || physicalMap == nullptr || replicas == 0U || weightWorkers == 0U) return;
@@ -503,9 +501,7 @@ __aicore__ inline void SubmitUdmaReplicaGet(GM_ADDR const* peerWindows, uint64_t
             const uint64_t dstSlot = static_cast<uint64_t>(physSlot - replicaWeightOffset);
             GM_ADDR srcExpert = symBase + static_cast<uint64_t>(expert) * plane * sizeof(bfloat16_t);
             GM_ADDR dstExpert = dstBase + dstSlot * plane * sizeof(bfloat16_t);
-            const bool useUdma =
-                MegaMoeUdmaPlan::UseUdmaForPeer(rankId, owner, worldSize, ranksPerNode, sparseLanes);
-            if (!useUdma) {
+            if (owner == rankId) {
                 GM_ADDR peerSrc =
                     (peerWeights != nullptr)
                         ? reinterpret_cast<GM_ADDR>(aclshmem_ptr(srcExpert, static_cast<int>(owner)))
@@ -529,17 +525,8 @@ __aicore__ inline void SubmitUdmaReplicaGet(GM_ADDR const* peerWindows, uint64_t
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
                 continue;
             }
-            uint32_t activeLane = worker;
-            uint32_t activeWorkers = weightWorkers;
-            if (sparseLanes > 0U) {
-                uint32_t lane = 0U;
-                if (!MegaMoeUdmaPlan::WeightPeerLane(rankId, owner, qp, worldSize, ranksPerNode, blockNum,
-                                                     blockNum + weightWorkers, sparseLanes, lane)) {
-                    continue;
-                }
-                activeLane = lane;
-                activeWorkers = MegaMoeUdmaPlan::SparseWeightLanes(sparseLanes);
-            }
+            const uint32_t activeLane = worker;
+            const uint32_t activeWorkers = weightWorkers;
             for (uint64_t firstRow = 0ULL; firstRow < width; firstRow += rowsPerWqe) {
                 const uint64_t rows = (width - firstRow < rowsPerWqe) ? (width - firstRow) : rowsPerWqe;
                 const uint64_t chunkBytes = rows * rowWidth * sizeof(bfloat16_t);

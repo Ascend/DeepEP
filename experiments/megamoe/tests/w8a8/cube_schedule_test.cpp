@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -7,8 +7,8 @@
 #include <vector>
 
 #include "kernels/mega_moe/common/mega_moe_w8a8_cube_schedule.hpp"
-#include "kernels/mega_moe/common/mega_moe_w8a8_dw1_ready.hpp"
-#include "kernels/mega_moe/common/mega_moe_w8a8_early_dx.hpp"
+#include "kernels/mega_moe/stage/mega_moe_w8a8_dw1_ready.hpp"
+#include "kernels/mega_moe/stage/mega_moe_w8a8_early_dx.hpp"
 
 namespace {
 using namespace MegaMoeTrainW8A8;
@@ -25,7 +25,7 @@ void CheckWeightRotation()
     static_assert(!FitsWeightRotation(32, 6144, 2048));
     static_assert(!FitsWeightRotation(32, 3584, 1920));
     static_assert(!FitsWeightRotation(16, 3584, 1792));
-    // Verify generalized WeightStartForShape bijectively covers all tiles for DS Pro (rem=16), P1 (rem=24), Flash (rem=20).
+    // Verify generalized WeightStartForShape bijectively covers all tiles for non-zero remainders (rem=16, 20, 24).
     for (uint32_t dw2Tiles : {336U, 280U, 180U}) {
         const uint32_t rem = dw2Tiles % 32U;
         for (uint32_t order = 0; order < 16; ++order) {

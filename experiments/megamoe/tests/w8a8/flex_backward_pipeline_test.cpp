@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 // Host-only. Build with a C++17 compiler and -I experiments/megamoe/csrc.
 #include <algorithm>
 #include <cassert>
@@ -8,8 +8,8 @@
 #include <vector>
 
 #include "kernels/mega_moe/common/mega_moe_gradient_tiles.hpp"
-#include "kernels/mega_moe/common/mega_moe_w8a8_early_dx.hpp"
-#include "kernels/mega_moe/common/mega_moe_w8a8_vector_pipeline.hpp"
+#include "kernels/mega_moe/stage/mega_moe_w8a8_early_dx.hpp"
+#include "kernels/mega_moe/stage/mega_moe_w8a8_vector_pipeline.hpp"
 
 namespace {
 using namespace MegaMoeTrainW8A8;

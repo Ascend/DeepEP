@@ -1,4 +1,4 @@
-# Copyright (c) 2026, FlexBal contributors
+# Copyright (c) 2026, Lu Lu
 """Execute the real legacy and EP32 SIMT quota function bodies with host lanes."""
 
 from pathlib import Path

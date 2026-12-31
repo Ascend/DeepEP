@@ -1,4 +1,4 @@
-# Copyright (c) 2026, Wanhao Zhang
+# Copyright (c) 2026, Lu Lu
 
 """CPU-only fixed-owner planner tests; neither Torch nor an NPU is imported."""
 

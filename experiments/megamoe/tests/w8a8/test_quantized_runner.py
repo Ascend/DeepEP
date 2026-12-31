@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Host checks for route selection and fault detection in the two-layer EP runner."""
 
 from contextlib import contextmanager

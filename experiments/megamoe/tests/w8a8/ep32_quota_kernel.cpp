@@ -1,3 +1,5 @@
+// Copyright (c) 2026, Lu Lu
+
 // Build as a separate test library so the actual internal SIMT function runs
 // on one device without exporting a test entry from the production library.
 #include "moonep_rank.cpp"

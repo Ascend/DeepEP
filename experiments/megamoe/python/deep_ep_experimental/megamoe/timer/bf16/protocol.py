@@ -118,7 +118,7 @@ def layout(cores, capacity, *, with_waves=False, fixed_count=len(FIXED_NAMES), d
 
 
 # Keep the stable prefix shared, then follow the two distinct device enums.
-# The P50 renderer also loads this file directly, without importing Torch.
+# Keep this module standalone without importing Torch.
 W8A8_FIXED_NAMES = FIXED_NAMES[:20] + [
     "AIV_BW_REDISPATCH_X",
     "AIC_BW_SHARED_INPUTS",

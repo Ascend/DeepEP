@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Public training clamp and framework/native shared saved-state interchange."""
 
 import pytest

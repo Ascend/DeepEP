@@ -1,4 +1,4 @@
-# Copyright (c) 2026, FlexBal contributors
+# Copyright (c) 2026, Lu Lu
 from pathlib import Path
 import shutil
 import subprocess

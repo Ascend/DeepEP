@@ -1,4 +1,4 @@
-# Copyright (c) 2026, DeepEP contributors
+# Copyright (c) 2026, Lu Lu
 """BF16 forward-only shared operands through the public APIs, with a CPU native double."""
 
 from contextlib import nullcontext
@@ -22,13 +22,20 @@ def make_buffer(monkeypatch):
         def prepare(self, *args):
             self.mode = args[-2]
 
-        def forward(self, y, x, ids, p, w1, w2, capacity, limit, mode, timer, save_x, descriptor=None, shared=()):
+        def forward(
+            self, y, x, ids, p, w1, w2, capacity, limit, mode, timer, save_x, descriptor=None, shared=(), **kwargs
+        ):
             assert self.mode == mode == "none"
             calls.append((self.before, shared))
             y.copy_(x)
             if len(shared) == 5:
                 shared[4].copy_(shared[0])
-            return SimpleNamespace(counts=torch.ones(len(w1), dtype=torch.int32), saved_state=torch.empty(0))
+            return SimpleNamespace(
+                counts=torch.ones(len(w1), dtype=torch.int32),
+                saved_state=torch.empty(0),
+                planner_min_status=0,
+                planner_has_replicas=False,
+            )
 
     def check(group, stage, error, signature=None):
         if error:
@@ -40,7 +47,18 @@ def make_buffer(monkeypatch):
         bf16_buffer_size=lambda *args: 1 << 21,
         balance_protocol=4,
         bf16_balance_buffer_size=lambda *args: 0,
-        BalancePlan=lambda *args: SimpleNamespace(close=lambda: None),
+        rank_window_size=lambda *args: 0,
+        BalancePlan=lambda *args: SimpleNamespace(
+            aic_workers=2,
+            enable_rank_planner=lambda: None,
+            rank_outputs=lambda ids: (
+                ids.clone(),
+                torch.tensor([[0, 1, -1, -1], [2, 3, -1, -1]], dtype=torch.int32),
+                torch.zeros(16, dtype=torch.int32),
+            ),
+            make_forward_descriptor=lambda *a, **kw: torch.zeros(10, dtype=torch.int64),
+            close=lambda: None,
+        ),
     )
     runtime = SimpleNamespace(
         rank=0,
@@ -72,7 +90,7 @@ def make_buffer(monkeypatch):
             patch.setattr(torch, "device", lambda name: cpu)
             if path == "flex":
                 buf = balancing.BalancedBF16Buffer(
-                    group, 4, 2, 1, 256, 256, replica_slots=0, fuse_shared_and_redispatch=True, **params
+                    group, 4, 2, 1, 256, 256, replica_slots=2, symmetric_weight_layers=0, **params
                 )
             else:
                 buf = api.SymmBuffer(

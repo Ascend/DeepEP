@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Ascend/MoonEP rank planner adapter. Diagnostic materialization is explicit."""
 
 from functools import cached_property
@@ -6,7 +8,7 @@ import pickle
 
 import numpy as np
 
-from .balancing_plan import _locality_source_quota, _proportional_source_quota, _source_quota, plan_from_quota
+from .balancing_plan import _proportional_source_quota, _source_quota, plan_from_quota
 
 
 RANK_PLANNERS = ("moonep_rank", "moonep_rank_proportional", "moonep_rank_prefix_proportional")
@@ -102,12 +104,8 @@ class DeviceRankPlan(_RankWorkspace):
 class W8A8DeviceRankPlan(_RankWorkspace):
     """W8A8 FlexBal device rank planner handle with lazy CPU status inspection."""
 
-    def __init__(
-        self, physical_ids, mapping, work, home, capacity, proportional=False, fixed_owner=False, locality=False
-    ):
-        quota_fn = (
-            _locality_source_quota if locality else (_proportional_source_quota if proportional else _source_quota)
-        )
+    def __init__(self, physical_ids, mapping, work, home, capacity, proportional=False, fixed_owner=False):
+        quota_fn = _proportional_source_quota if proportional else _source_quota
         super().__init__(physical_ids, mapping, work, home, capacity, quota_fn)
         self._fixed_owner = fixed_owner
         self.uses_physical = True
@@ -141,7 +139,7 @@ class W8A8DeviceRankPlan(_RankWorkspace):
 class HostRankPlan:
     """Host-solved FixedOwnerPlan materialized onto NPU with the same contract as W8A8DeviceRankPlan."""
 
-    def __init__(self, plan, physical_ids, device, *, fixed_owner=False):
+    def __init__(self, plan, physical_ids, device):
         import torch
 
         self.snapshot = plan
@@ -152,12 +150,11 @@ class HostRankPlan:
         self._source_counts = torch.from_numpy(np.ascontiguousarray(plan.source_counts, dtype=np.int32).copy()).to(
             device
         )
-        self._fixed_owner = fixed_owner
         self.uses_physical = True
 
     @property
     def is_identity(self):
-        return not self._fixed_owner and self.snapshot.is_identity
+        return self.snapshot.is_identity
 
     def source_counts(self):
         return self._source_counts

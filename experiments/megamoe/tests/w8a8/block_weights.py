@@ -32,7 +32,7 @@ def block_quant(weight):
 
 
 def row_major_operands(weights, *, backward=False, recompute=False):
-    """Derive PanGu operands from the exact same 2D blocks as the canonical run."""
+    """Derive row-major operands from the exact same 2D blocks as the canonical run."""
     import torch
     from deep_ep_experimental.megamoe._w8a8 import PreparedW8A8Weight
 

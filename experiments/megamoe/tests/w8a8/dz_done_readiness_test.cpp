@@ -1,10 +1,10 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 #include <array>
 #include <cassert>
 #include <cstdint>
 #include <iostream>
 
-#include "kernels/mega_moe/common/mega_moe_w8a8_dw2_ready.hpp"
+#include "kernels/mega_moe/stage/mega_moe_w8a8_dw2_ready.hpp"
 
 namespace {
 using namespace MegaMoeTrainW8A8;
@@ -49,7 +49,7 @@ void CheckSplitReadiness()
     const auto target = [&](uint32_t e) { return Dw2CubeDzLines(a, e, vectors, true, true); };
     for (uint32_t e = 0; e < a.experts; ++e) {
         const auto lines = target(e);
-        const bool split = DEEPEP_MEGAMOE_W8A8_SPLIT_DW2_READY || e == 0;
+        const bool split = true;
         assert(lines.count == (split ? 1U : 0U));
         if (split) assert(lines.required == static_cast<int32_t>(vectors));
         // All dY stores can retire before the last Hp producer. Without
@@ -83,11 +83,11 @@ void CheckSplitReadiness()
     assert(!Dw2CubeDzLines(a, 1, 56, true, true).count);
     for (auto* field : {&a.tokens, &a.topk, &a.experts, &a.shared.f}) {
         ++*field;
-        assert(target(1).count == uint32_t(DEEPEP_MEGAMOE_W8A8_SPLIT_DW2_READY));
+        assert(target(1).count == 1U);
         --*field;
     }
     ++a.fp32WeightGrad;
-    assert(target(1).count == uint32_t(DEEPEP_MEGAMOE_W8A8_SPLIT_DW2_READY));
+    assert(target(1).count == 1U);
     --a.fp32WeightGrad;
 }
 
@@ -209,7 +209,7 @@ int main()
     CheckIndependentStripes();
     CheckStripeOwnership();
     for (uint32_t workers : {1U, 28U, 32U, 36U}) {
-        // None/unaligned F, F1536, Pangu F1792 and F2560. The flag layout
+        // None/unaligned F, F1536, F1792 and F2560. The flag layout
         // uses the local worker count and never assumes a group size or rank.
         for (uint32_t stripes : {0U, 6U, 7U, 10U}) {
             Check(workers, false, stripes);

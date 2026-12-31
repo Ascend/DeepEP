@@ -139,8 +139,7 @@ if(build_bf16_train)
         mega_moe_bf16_forward_bf16_none
         mega_moe_bf16_forward_bf16_mxfp8
         mega_moe_bf16_backward
-        mega_moe_bf16_backward_bf16
-        mega_moe_balance)
+        mega_moe_bf16_backward_bf16)
     list(APPEND megamoe_host_sources csrc/plan_bf16.cpp csrc/forward.cpp csrc/backward.cpp)
 endif()
 
@@ -153,25 +152,10 @@ foreach(entry IN LISTS megamoe_entries)
 endforeach()
 
 if(build_inference)
-    file(GLOB_RECURSE megamoe_headers CONFIGURE_DEPENDS
-        "csrc/kernels/mega_moe/*.hpp" "csrc/*.hpp" "${PROJECT_SOURCE_DIR}/csrc/kernels/common/*.hpp")
-    list(FILTER megamoe_headers EXCLUDE REGEX "csrc/kernels/mega_moe_urma/|csrc/kernels/mega_moe_common/")
-    # Keep device-only panel dependencies out of the ordinary Wave and training builds.
-    file(GLOB panel_headers CONFIGURE_DEPENDS
-        "csrc/kernels/mega_moe/cube/*.hpp"
-        "csrc/kernels/mega_moe/*panel*.hpp"
-        "csrc/kernels/mega_moe/common/*panel*.hpp"
-        "csrc/kernels/mega_moe/stage/*panel*.hpp")
-    list(REMOVE_ITEM megamoe_headers ${panel_headers})
-    list(APPEND megamoe_headers
-        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_urma/common/mega_moe_transport.hpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_urma/common/mega_moe_compute_contract.hpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe_urma/mega_moe_urma_tiling.hpp")
-
     set(optimized_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/mega_moe_quant.cpp")
     set(panel_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/mega_moe/mega_moe_panel.cpp")
-    # Each Wave entry links only its own panel launchers. Keep the original
-    # template signatures and symbols for the default build.
+    # Each Wave entry links only its own panel launchers. Route inference objects
+    # through megamoe_device_object() for exact compiler depfiles and object caching.
     foreach(cores IN ITEMS 32 28)
         set(wave_flags)
         set(panel_flags)
@@ -185,29 +169,25 @@ if(build_inference)
                 -Dmega_moe_optimized_kernel_do=mega_moe_optimized_kernel_do_28
                 -DMegaMoeOptimizedImpl=MegaMoeOptimizedImpl28)
         endif()
-        add_custom_command(OUTPUT "${optimized_object}"
-            COMMAND "${BISHENG}" ${megamoe_device_flags} ${wave_flags} ${panel_flags}
-                -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1 -c "${optimized_entry}" -o "${optimized_object}"
-            DEPENDS "${optimized_entry}" ${megamoe_headers} VERBATIM)
+        megamoe_device_object("${optimized_object}" "${optimized_entry}"
+            ${megamoe_device_flags} ${wave_flags} ${panel_flags}
+            -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1)
         list(APPEND megamoe_objects "${optimized_object}")
 
         foreach(packed IN ITEMS 0 1)
             set(panel_object "${CMAKE_CURRENT_BINARY_DIR}/wave_panel_${cores}_${packed}.o")
-            add_custom_command(OUTPUT "${panel_object}"
-                COMMAND "${BISHENG}" ${megamoe_device_flags} -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1
-                    --cce-disable-vf-stack-reserved-ubuf -mllvm -enable-hiipu-vf-loop-unroll
-                    -mllvm -cce-aicore-dcpreload-args=false
-                    ${panel_flags} -DDEEPEP_PANEL_FP4=${packed} -c "${panel_entry}" -o "${panel_object}"
-                DEPENDS "${panel_entry}" ${panel_headers} ${megamoe_headers} VERBATIM)
+            megamoe_device_object("${panel_object}" "${panel_entry}"
+                ${megamoe_device_flags} -DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1
+                --cce-disable-vf-stack-reserved-ubuf -mllvm -enable-hiipu-vf-loop-unroll
+                -mllvm -cce-aicore-dcpreload-args=false
+                ${panel_flags} -DDEEPEP_PANEL_FP4=${packed})
             list(APPEND megamoe_objects "${panel_object}")
         endforeach()
     endforeach()
 
     set(clock_entry "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/clock.cpp")
     set(clock_object "${CMAKE_CURRENT_BINARY_DIR}/clock.o")
-    add_custom_command(OUTPUT "${clock_object}"
-        COMMAND "${BISHENG}" ${megamoe_device_flags} -c "${clock_entry}" -o "${clock_object}"
-        DEPENDS "${clock_entry}" VERBATIM)
+    megamoe_device_object("${clock_object}" "${clock_entry}" ${megamoe_device_flags})
     list(APPEND megamoe_objects "${clock_object}")
 endif()
 

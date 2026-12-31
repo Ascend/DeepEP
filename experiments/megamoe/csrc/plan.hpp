@@ -132,8 +132,7 @@ public:
                                       const std::vector<torch::Tensor>& shared, bool dispatch_bf16,
                                       uint32_t udma_stages, c10::optional<MegaMoeBalance::ReplicaDescriptor> replica,
                                       const std::vector<torch::Tensor>& home, bf16::BalancePlan* planner,
-                                      const std::vector<torch::Tensor>& plannerInputs, bool proportional,
-                                      bool fixedOwner);
+                                      const std::vector<torch::Tensor>& plannerInputs, bool proportional);
 
     int64_t workspace_bytes() const
     {

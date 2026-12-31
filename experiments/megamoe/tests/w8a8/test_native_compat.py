@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """CPU guards for numerical and layout parity across the two W8A8 ABIs.
 
 The fast FlexBal wheel uses its ordinary entry for flexbal=False. The

@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Host checks for the production FlexBal W8A8 scheduler, independent of CANN."""
 
 import os

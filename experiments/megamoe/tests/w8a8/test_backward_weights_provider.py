@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Exercise per-call W8A8 weight lifetimes with real CPU autograd and a stand-in native plan."""
 
 import gc
@@ -395,17 +397,12 @@ def test_flexbal_single_slot_reuse_with_provider(monkeypatch, with_shared, share
     buf.gmm1_save_type = save_mode
     buf.save_dispatched_x = False
     buf.dispatch_bf16 = False
-    buf.flexbal_owner_push = False
-    buf.flexbal_planner = "greedy"
     buf.group = SimpleNamespace(size=lambda: 1)
     buf.flexbal_proportional = False
-    buf.flexbal_fixed_owner = False
-    buf.flexbal_locality_quota = False
     buf.shared_forward = None
     buf.shared_backward = None
     buf.dispatch_rebuilder = None
     buf.dispatch_rebuilder_factory = None
-    buf._host_plan_cache = {}
     buf._weight_stream = weight_stream
     buf._sequence = 0
     buf._gradient_epoch = 0
@@ -468,24 +465,17 @@ def test_flexbal_single_slot_reuse_with_provider(monkeypatch, with_shared, share
     )
     buf._balance = SimpleNamespace(
         aic_workers=2,
+        rank_outputs=lambda ids, capture=False: (
+            ids,
+            torch.tensor([[0, 1, -1, -1]], dtype=torch.int32),
+            torch.zeros(16, dtype=torch.int32),
+        ),
+        rank_plan=lambda *a, **kw: None,
         make_forward_descriptor=lambda *a, **kw: object(),
     )
     buf._plan = SimpleNamespace(training_forward=forward)
     buf._prepare_w8a8_backward = lambda dy: SimpleNamespace(backward=backward)
 
-    from deep_ep_experimental.megamoe import balancing_plan
-
-    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", lambda dst, src, group=None: dst.copy_(src[None]))
-    monkeypatch.setattr(
-        balancing_plan,
-        "plan_expert_balance",
-        lambda *a, **kw: SimpleNamespace(
-            physical_to_logical=np.array([[0, 1, -1, -1]], dtype=np.int32),
-            source_counts=np.array([[2, 0]], dtype=np.int32),
-            is_identity=True,
-        ),
-    )
-    monkeypatch.setattr(balancing_plan, "remap_physical_ids_fast", lambda plan, rank, ids_np: ids_np)
     monkeypatch.setattr(api, "SymmBuffer", _Buf)
     monkeypatch.setattr(api, "W8A8Buffer", _Buf)
 
@@ -644,17 +634,12 @@ def test_flexbal_route_b_single_slot_auto_staging_no_requant(monkeypatch, save_m
     buf.gmm1_save_type = save_mode
     buf.save_dispatched_x = False
     buf.dispatch_bf16 = False
-    buf.flexbal_owner_push = False
-    buf.flexbal_planner = "greedy"
     buf.group = SimpleNamespace(size=lambda: 1)
     buf.flexbal_proportional = False
-    buf.flexbal_fixed_owner = False
-    buf.flexbal_locality_quota = False
     buf.shared_forward = None
     buf.shared_backward = None
     buf.dispatch_rebuilder = None
     buf.dispatch_rebuilder_factory = None
-    buf._host_plan_cache = {}
     buf._weight_stream = caller
     buf._sequence = 0
     buf._gradient_epoch = 0
@@ -707,19 +692,16 @@ def test_flexbal_route_b_single_slot_auto_staging_no_requant(monkeypatch, save_m
         )[1]
     )
 
-    from deep_ep_experimental.megamoe import balancing_plan
-
-    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", lambda dst, src, group=None: dst.copy_(src[None]))
-    monkeypatch.setattr(
-        balancing_plan,
-        "plan_expert_balance",
-        lambda *a, **kw: SimpleNamespace(
-            physical_to_logical=np.array([[0, 1, -1, -1]], dtype=np.int32),
-            source_counts=np.array([[2, 0]], dtype=np.int32),
-            is_identity=True,
+    buf._balance = SimpleNamespace(
+        aic_workers=2,
+        rank_outputs=lambda ids, capture=False: (
+            ids,
+            torch.tensor([[0, 1, -1, -1]], dtype=torch.int32),
+            torch.zeros(16, dtype=torch.int32),
         ),
+        rank_plan=lambda *a, **kw: None,
+        make_forward_descriptor=lambda *a, **kw: object(),
     )
-    monkeypatch.setattr(balancing_plan, "remap_physical_ids_fast", lambda plan, rank, ids_np: ids_np)
 
     def make_ord_pair(fill):
         def pair(n, k, val):

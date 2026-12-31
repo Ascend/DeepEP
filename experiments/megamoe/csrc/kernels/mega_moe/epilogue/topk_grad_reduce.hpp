@@ -86,11 +86,11 @@ __aicore__ inline TopkGradTile ReduceTopkGradGroupedRow(Tensor products, uint32_
     return sums;
 }
 
-// Match Pangu omni-ops aclnnPanguSwigluBackwardGroupQuantWithDualAxis grad_weight
-// reduction: 2D AscendC::ReduceSum<float, Pattern::Reduce::AR, true>(..., {1, f}, true).
+// Match dual-axis SwiGLU backward group-quant grad_weight reduction:
+// 2D AscendC::ReduceSum<float, Pattern::Reduce::AR, true>(..., {1, f}, true).
 __aicore__ inline TopkGradTile ReduceTopkGradRowDualAxis(TopkGradTile products, uint32_t f, uint32_t scratchOffset)
 {
-    // Match Pangu partialCount = CeilDiv(f, 64 * 64) * 64 (VF_LEN_FP32 = 64 on DAV_3510).
+    // partialCount = CeilDiv(f, 64 * 64) * 64 (VF_LEN_FP32 = 64 on DAV_3510).
     const uint32_t partialElems = ((f + 4095U) / 4096U) * 64U;
     TopkGradTile partial{AscendC::TPosition::VECCALC, scratchOffset, partialElems};
     TopkGradTile reduced{AscendC::TPosition::VECCALC, scratchOffset + partialElems * 4U, 8U};

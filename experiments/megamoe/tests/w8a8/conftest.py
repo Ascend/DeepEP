@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Use the production W8A8 include order for host tests without CANN."""
 
 from pathlib import Path

@@ -1,4 +1,4 @@
-// Copyright (c) 2026, FlexBal contributors
+// Copyright (c) 2026, Lu Lu
 // Host and device share one unified balance window layout across BF16 and W8A8.
 #pragma once
 

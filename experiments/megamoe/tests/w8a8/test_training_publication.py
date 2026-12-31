@@ -1,3 +1,5 @@
+# Copyright (c) 2026, Lu Lu
+
 """Cross-core publication contracts shared by the training entry points."""
 
 from pathlib import Path
@@ -19,10 +21,10 @@ def test_bf16_active_table_precedes_peer_notification_and_owner_read():
         < replay.rindex("CrossRankSyncInWorldSize()")
     )
     process = text[text.index("::Process(bool dyPublishedDuringShared") :]
-    start = process.index("const bool publishActive = gradients_.map && !Hy4Pipe()")
+    start = process.index("const bool publishActive = gradients_.map && !DenseXRelayPipe()")
     publish = process.index("gradients_.Begin(", start)
     sync = process.index("if (!dyPublishedDuringShared || publishActive) SyncAll<true>()", publish)
-    assert sync < process.index("if (!Hy4Pipe()) CrossRankSyncInWorldSize()", start)
+    assert sync < process.index("if (!DenseXRelayPipe()) CrossRankSyncInWorldSize()", start)
     # Both split-vector schedules publish the same slot before the owner can collect.
     assert text.count("Aiv0CrossRankSync(2U)") == 2
     acquire = process.index("WaitUntilGmFlagAtLeast(Aiv0Arrivals(2U), static_cast<int32_t>(2U * blockNum_))")
