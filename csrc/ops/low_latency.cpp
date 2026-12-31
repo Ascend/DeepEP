@@ -21,6 +21,7 @@
 #include "runtime/ll_core_config.hpp"
 #include "ubx/v2.hpp"
 #include "ubx/launch.hpp"
+#include "host/init/shmem_host_init.h"
 #include "host/mem/shmem_host_heap.h"
 #include "host/data_plane/shmem_host_rma.h"
 #include "host/data_plane/shmem_host_p2p_sync.h"
@@ -52,6 +53,38 @@ uint32_t pin_session_cores(Session& session)
     const auto config = query_ll_core_config();
     if (config.device < 0) throw std::runtime_error("LL launch requires a current device for core verification");
     return session.pin_low_latency_cores(config.active);
+}
+
+// Build the paired sender schedule once, before the cached CommArgs upload.
+// A direct sender owns each QP 1..7 on its native peer. Reuse that index only
+// across disjoint MESH and CLOS endpoints. Relay owns QPs 8..23.
+uint32_t ep16_paired_plan(uint32_t rank)
+{
+    static_assert(deep_ep::kSenderCount == 8U && deep_ep::kRelayPairedRankBit == 8U);
+    constexpr auto engine = ACLSHMEM_DATA_OP_UDMA;
+    // QP 0 is always available. Each 4-bit command contains a QP index and
+    // a skip-Quiet bit for a lane whose first use is already covered.
+    constexpr uint32_t single_qp = 0x888880U;
+    uint32_t count = 0;
+    if (aclshmemx_get_qp_num(engine, &count) != 0 || count < deep_ep::kSenderCount) return single_qp;
+    const uint32_t paired = rank ^ deep_ep::kRelayPairedRankBit;
+    uint32_t extra[3]{};
+    uint32_t used = 0;
+    for (uint32_t qp = 1; qp < deep_ep::kSenderCount && used < 3U; ++qp) {
+        const uint32_t direct = (rank & 8U) | ((rank + qp) & 7U);
+        aclshmemx_net_layer_t local = ACLSHMEM_NET_LAYER_DEFAULT;
+        aclshmemx_net_layer_t remote = ACLSHMEM_NET_LAYER_DEFAULT;
+        if (aclshmemx_get_qp_net_layer(engine, direct, qp, &local) == 0 && local == ACLSHMEM_NET_LAYER_0 &&
+            aclshmemx_get_qp_net_layer(engine, paired, qp, &remote) == 0 && remote == ACLSHMEM_NET_LAYER_1)
+            extra[used++] = qp;
+    }
+    if (!used) return single_qp;
+    // Two 24-producer halves per wave. Wave 0 covers all active halves,
+    // so wave 2 can reuse its queues without draining in-flight sends.
+    const uint32_t first = extra[0] << 4U;
+    const uint32_t reuse = first | 0x88U;
+    const uint32_t middle = used == 3U ? extra[1] | (extra[2] << 4U) : reuse;
+    return first | (middle << 8U) | (reuse << 16U);
 }
 
 uint8_t* peer_buffer_base(Session& session, int peer)
@@ -354,6 +387,8 @@ void bind_low_latency(py::module_& module)
         args.reserved0 = deep_ep::kNumRanksPerHost;
         args.peerMemBytes = session.capacity();
         args.fftsVal = shmemx_get_ffts_config();
+        if (session.ll_rdma() && session.world() == 16)
+            args.ep16_paired_plan = ep16_paired_plan(uint32_t(session.rank()));
         if (session.ll_rdma_qps() != 0U) {
             args.reservedAddresses[0] = static_cast<uint8_t*>(session.workspace());
             args.reservedAddresses[1] = static_cast<uint8_t*>(session.ll_rdma_stage());

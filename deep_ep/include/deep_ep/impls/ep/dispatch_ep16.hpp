@@ -26,6 +26,7 @@
 #include <kernel_operator.h>
 #include <simt_api/device_functions.h>
 
+#include <deep_ep/comm/comm_args.hpp>
 #include <deep_ep/common/compiled.hpp>
 #include <deep_ep/common/math.hpp>
 #include <deep_ep/layout/ep/dispatch_ep16.hpp>
@@ -378,9 +379,6 @@ __aicore__ inline void ep16_forward_counts(__gm__ const uint64_t* peer_bases, ui
 
 constexpr uint64_t kEp16UrmaPeerBiasBytes = 1024U;
 static_assert(kEp16MaxPeerBiasBytes == kEp16UrmaPeerBiasBytes * (kNumMaxRanksPerGroup - 1U));
-static_assert(ACLSHMEMX_UDMA_PREPARED_HEADER_BYTES == 48U && ACLSHMEMX_UDMA_PREPARED_SGE_BYTES == 16U);
-static_assert(ACLSHMEMX_UDMA_PREPARED_BB_BYTES == kEp16UrmaWqeBytes);
-
 template <class L>
 __simt_vf__ __launch_bounds__(32) inline void ep16_group_relay_tokens_vf(__ubuf__ uint32_t* tokens,
                                                                          __ubuf__ uint32_t* scratch, uint32_t count,
@@ -882,195 +880,29 @@ __simd_vf__ inline void ep16_quantize_pack_tokens_vf(__ubuf__ uint8_t* output, _
                                   epoch);
 }
 
-// Exclude aliased Sender states when selecting extra paired QPs.
-__aicore__ inline uint32_t ep16_find_sender_qps(uint32_t rank, uint32_t peer, uint32_t* qps)
-{
-    qps[0] = 0U;
-    if (aclshmemx_udma_qp_scope().count < kSenderCount) return 1U;
-    uint64_t occupied_states[kSenderCount + 3U]{};
-    for (uint32_t core = 0U; core < kSenderCount; ++core) {
-        const uint32_t native_peer = core == 0U ? rank ^ kRelayPairedRankBit : (rank & 8U) | ((rank + core) & 7U);
-        occupied_states[core] = aclshmemx_udma_qp_identity(native_peer, core);
-        if (!occupied_states[core]) return 1U;
-    }
-    uint32_t count = 1U;
-    for (uint32_t qp = 1U; qp < kSenderCount && count < 4U; ++qp) {
-        const uint64_t identity = aclshmemx_udma_qp_identity(peer, qp);
-        if (!identity) continue;
-        bool occupied = false;
-        for (uint32_t i = 0U; i < kSenderCount + count - 1U; ++i) occupied |= identity == occupied_states[i];
-        if (!occupied) {
-            occupied_states[kSenderCount + count - 1U] = identity;
-            qps[count++] = qp;
-        }
-    }
-    return count >= 4U ? 4U : (count >= 2U ? 2U : 1U);
-}
-
-struct alignas(64) Ep16SenderQpSelection {
-    uint64_t info_address;
-    uint64_t sq_table;
-    uint32_t qp_num;
-    uint32_t rank;
-    uint32_t peer;
-    uint32_t count;
-    uint32_t qps[4];
-    uint32_t tag;
-};
-static_assert(sizeof(Ep16SenderQpSelection) == 64U);
-static_assert(128U + sizeof(Ep16SenderQpSelection) <= kEp16PrepackReadyStride);
-
-__aicore__ inline uint32_t ep16_find_sender_qps_cached(uint32_t rank, uint32_t peer, uint32_t* qps, uint64_t local,
-                                                       uint32_t phase, uint32_t epoch)
-{
-    constexpr uint32_t tag = 0x51505331U;
-    auto* cache = reinterpret_cast<__gm__ Ep16SenderQpSelection*>(local + kEp16PrepackReadyOffset + 128U);
-    const auto scope = aclshmemx_udma_qp_scope();
-    const uint64_t info_address = scope.instance;
-    const uint64_t sq_table = scope.table;
-    const uint32_t qp_num = scope.count;
-    __asc_aicore::asc_dcci_single(cache);
-    if (phase != 0U && epoch != 0U && cache->tag == tag && cache->info_address == info_address &&
-        cache->sq_table == sq_table && cache->qp_num == qp_num && cache->rank == rank && cache->peer == peer) {
-        const uint32_t count = cache->count;
-        for (uint32_t i = 0U; i < count; ++i) qps[i] = cache->qps[i];
-        return count;
-    }
-    const uint32_t count = ep16_find_sender_qps(rank, peer, qps);
-    cache->info_address = info_address;
-    cache->sq_table = sq_table;
-    cache->qp_num = qp_num;
-    cache->rank = rank;
-    cache->peer = peer;
-    cache->count = count;
-    for (uint32_t i = 0U; i < count; ++i) cache->qps[i] = qps[i];
-    cache->tag = tag;
-    __asc_aicore::asc_dcci_single(cache);
-    asc_sync_data_barrier(mem_dsb_t::DSB_DDR);
-    return count;
-}
-
-class Ep16UrmaQueues {
-public:
-    __aicore__ inline void init(__ubuf__ layout::Ep16UrmaQueueUBLayout* ub, uint32_t qp, uint64_t local_workspace,
-                                uint32_t rank)
+// Each physical send queue has one writer, including shared-jetty peers.
+inline constexpr aclshmemx_udma_op_config_t kEp16DeferRo{0U, 0U, 0U, ACLSHMEMX_UDMA_ODR_RO};
+struct PublicPut {
+    __ubuf__ uint8_t* scratch;
+    uint64_t destination;
+    uint32_t peer, qp;
+    __aicore__ inline void add(aclshmemx_submit_state_t& state, uint64_t source, uint64_t offset, uint32_t bytes,
+                               bool last)
     {
-        ub_ = ub;
-        qp_ = qp;
-        local_workspace_ = local_workspace;
-        (void)rank;
+        auto* dst = reinterpret_cast<__gm__ uint8_t*>(destination + offset);
+        auto* src = reinterpret_cast<__gm__ uint8_t*>(source);
+        if (last)
+            aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, ACLSHMEMX_UDMA_OP_CONFIG_RO>(
+                dst, src, scratch, bytes, peer, qp, EVENT_ID5, aclshmemx_submit_t(state));
+        else
+            aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, kEp16DeferRo>(dst, src, scratch, bytes, peer, qp, EVENT_ID5,
+                                                                        aclshmemx_defer_t(state));
     }
-
-    __aicore__ inline void bind(uint32_t index, uint32_t peer, uint64_t remote_base, uint32_t qp_override = UINT32_MAX)
+    __aicore__ inline void put(uint64_t source, uint64_t offset, uint32_t bytes)
     {
-        const uint32_t qp = qp_override == UINT32_MAX ? qp_ : qp_override;
-        if (qp_override != UINT32_MAX && index > 0U)
-            EP_DEVICE_ASSERT(aclshmemx_udma_qp_identity(peer, qp) != aclshmemx_udma_qp_identity(peer, qp_));
-        ub_->remote_bases[index] = remote_base;
-        const uint32_t slot = context_index(index);
-        EP_DEVICE_ASSERT(slot < kContextCount);
-        aclshmemx_udma_qp_prepare_put(contexts_[slot], ub_->headers[index],
-                                      reinterpret_cast<__gm__ uint8_t*>(local_workspace_), peer, qp);
+        aclshmemx_submit_state_t state{};
+        add(state, source, offset, bytes, true);
     }
-
-    __aicore__ inline void submit_wqes(uint32_t index, __ubuf__ uint8_t* wqes, uint32_t count,
-                                       uint32_t basic_blocks = 0U, bool final = false)
-    {
-        if (!count) return;
-        // Full 8-SGE WQEs occupy three BBs; only the last may be shorter.
-        const uint32_t bb_count = basic_blocks ? basic_blocks : count;
-        const uint32_t slot = context_index(index);
-        EP_DEVICE_ASSERT(!(signaled_ & (1U << slot)));
-        // Request one CQE on the last existing data WQE, preserving RO.
-        // Direct WQEs have three BBs except the truncated last WQE.
-        const uint32_t final_bb_offset = final && count > 1U ? (count - 1U) * (bb_count == count ? 1U : 3U) : 0U;
-        // Relay has one physical SQ per worker. Retire its ready prefix during
-        // the first WQE copy and publish both tails with the new SQ head.
-        if (qp_ >= kSenderCount && !(progressed_ & (1U << slot))) {
-            auto pending = aclshmemx_udma_qp_prepare_put_batch_progress(contexts_[slot], wqes, bb_count, EVENT_ID5,
-                                                                        final, final_bb_offset, kProgressBudget);
-            progressed_ |= 1U << slot;
-            aclshmemx_udma_qp_publish_put_batch(pending);
-        } else {
-            aclshmemx_udma_qp_submit_put_batch(contexts_[slot], wqes, bb_count, EVENT_ID5, final, final_bb_offset);
-        }
-        if (final) signaled_ |= 1U << slot;
-        submitted_ |= 1U << slot;
-    }
-
-    __aicore__ inline void prepare_one_wqe(uint32_t index, __ubuf__ uint8_t* wqe, bool final)
-    {
-        EP_DEVICE_ASSERT(prepared_index_ == UINT32_MAX);
-        const uint32_t slot = context_index(index);
-        EP_DEVICE_ASSERT(!(signaled_ & (1U << slot)));
-        if (final) {
-            // Retire the SIMD producer before changing this one header word.
-            ep16_sync<PIPE_V, PIPE_S>(EVENT_ID5);
-        }
-        if (progressed_ & (1U << slot)) {
-            pending_ = aclshmemx_udma_qp_prepare_put_batch(contexts_[slot], wqe, 1U, EVENT_ID5, final);
-        } else {
-            pending_ =
-                aclshmemx_udma_qp_prepare_put_batch_window(contexts_[slot], wqe, pending_window_, 1U, EVENT_ID5, final);
-        }
-        if (final) signaled_ |= 1U << slot;
-        prepared_index_ = index;
-    }
-
-    // Direct sender: no outstanding prepare while the VF compacts routes.
-    __aicore__ inline void progress_ready(uint32_t index)
-    {
-        EP_DEVICE_ASSERT(prepared_index_ == UINT32_MAX);
-        const uint32_t slot = context_index(index);
-        if (progressed_ & (1U << slot)) return;
-        progressed_ |= 1U << slot;
-        (void)aclshmemx_udma_qp_progress(contexts_[slot], kProgressBudget);
-    }
-
-    // Paired sender: prepare may already have reserved the final CQE. Only
-    // consume completions covered by the snapshot taken before that prepare.
-    __aicore__ inline void progress_pending(uint32_t index)
-    {
-        EP_DEVICE_ASSERT(prepared_index_ == index);
-        const uint32_t slot = context_index(index);
-        if (progressed_ & (1U << slot)) return;
-        progressed_ |= 1U << slot;
-        (void)aclshmemx_udma_qp_progress_window(pending_window_, kProgressBudget);
-    }
-
-    __aicore__ inline void publish_prepared_wqe(uint32_t index)
-    {
-        EP_DEVICE_ASSERT(prepared_index_ == index);
-        aclshmemx_udma_qp_publish_put_batch(pending_);
-        submitted_ |= 1U << context_index(index);
-        prepared_index_ = UINT32_MAX;
-    }
-
-    __aicore__ inline void finish()
-    {
-        EP_DEVICE_ASSERT(prepared_index_ == UINT32_MAX);
-        // Empty queues produce no CQE. Every used physical SQ has one final
-        // data WQE requesting a CQE; the SDK retires earlier CQEs on credit pressure.
-        EP_DEVICE_ASSERT(submitted_ == signaled_);
-    }
-
-private:
-    static constexpr uint32_t kContextCount = 4U;
-    // One completion per used SQ per invocation. Extra budget absorbs short lags.
-    static constexpr uint32_t kProgressBudget = 4U;
-    aclshmemx_udma_qp_progress_window_t pending_window_;
-    uint32_t progressed_ = 0U;
-    __aicore__ inline uint32_t context_index(uint32_t index)
-    {
-        return qp_ == 0U ? index : 0U;
-    }
-    // prepare_put initializes every bound context; unbound entries are never read.
-    aclshmemx_udma_qp_context_t contexts_[kContextCount];
-    aclshmemx_udma_qp_pending_t pending_;
-    uint32_t prepared_index_ = UINT32_MAX;
-    __ubuf__ layout::Ep16UrmaQueueUBLayout* ub_ = nullptr;
-    uint32_t qp_ = 0U, submitted_ = 0U, signaled_ = 0U;
-    uint64_t local_workspace_ = 0U;
 };
 
 template <class L>
@@ -1230,75 +1062,6 @@ __simt_vf__ __launch_bounds__(32) inline void ep16_compact_relay_bitmap_vf(__ubu
     }
 }
 
-__simt_vf__ __launch_bounds__(128) inline void ep16_build_reorder_sge8_vf(
-    __ubuf__ uint32_t* output, __ubuf__ const uint32_t* header, __ubuf__ const uint32_t* tokens, uint64_t local_base,
-    uint64_t remote_base, uint32_t ordinal, uint32_t rows, uint32_t wire_bytes)
-{
-    if (!rows) return;
-    const uint32_t data_words = ((rows + 7U) / 8U) * 48U;
-    for (uint32_t i = threadIdx.x; i < data_words; i += 128U) {
-        const uint32_t word = i % 48U;
-        const uint32_t row = (i / 48U) * 8U;
-        const uint32_t sges = math::min(rows - row, 8U);
-        if (word >= math::align(12U + sges * 4U, 16U)) continue;
-        uint32_t value = word < 10U ? header[word] : 0U;
-        if (word == 2U) value = (value & 0x00FFFFFFU) | (sges << 24U);
-        if (word == 10U || word == 11U) {
-            const uint64_t address = uint64_t(header[10U]) | (uint64_t(header[11U]) << 32U);
-            const uint64_t target = address + remote_base + uint64_t(ordinal + row) * wire_bytes;
-            value = word == 10U ? uint32_t(target) : uint32_t(target >> 32U);
-        }
-        if (word >= 12U && word < 12U + sges * 4U) {
-            const uint32_t field = (word - 12U) % 4U;
-            const uint64_t source = local_base + uint64_t(tokens[row + (word - 12U) / 4U]) * wire_bytes;
-            value = field == 0U ? wire_bytes
-                                : (field == 2U ? uint32_t(source) : (field == 3U ? uint32_t(source >> 32U) : 0U));
-        }
-        output[i] = value;
-    }
-}
-
-template <class L>
-__simt_vf__ __launch_bounds__(128) inline void ep16_build_split_sge8_vf(__ubuf__ uint32_t* output,
-                                                                        __ubuf__ const uint32_t* header,
-                                                                        __ubuf__ const uint32_t* tokens,
-                                                                        uint64_t local_base, uint64_t remote_base,
-                                                                        uint32_t ordinal, uint32_t rows)
-{
-    if (!rows) return;
-    const uint32_t data_words = ((rows + 7U) / 8U) * 48U;
-    for (uint32_t i = threadIdx.x; i < data_words; i += 128U) {
-        const uint32_t word = i % 48U;
-        const uint32_t row = (i / 48U) * 8U;
-        const uint32_t sges = math::min(rows - row, 8U);
-        if (word >= math::align(12U + sges * 4U, 16U)) continue;
-        uint32_t value = word < 10U ? header[word] : 0U;
-        if (word == 2U) value = (value & 0x00FFFFFFU) | (sges << 24U);
-        if (word == 10U || word == 11U) {
-            const uint64_t address = uint64_t(header[10U]) | (uint64_t(header[11U]) << 32U);
-            const uint64_t target = address + remote_base + uint64_t(ordinal + row) * L::kHiddenBytes;
-            value = word == 10U ? uint32_t(target) : uint32_t(target >> 32U);
-        }
-        if (word >= 12U && word < 12U + sges * 4U) {
-            const uint32_t field = (word - 12U) % 4U;
-            const uint64_t source = local_base + uint64_t(tokens[row + (word - 12U) / 4U]) * L::kTokenWireBytes;
-            value = field == 0U ? L::kHiddenBytes
-                                : (field == 2U ? uint32_t(source) : (field == 3U ? uint32_t(source >> 32U) : 0U));
-        }
-        output[i] = value;
-    }
-}
-
-// Construct one single-SGE descriptor targeting an aligned contiguous region.
-__aicore__ inline void ep16_split_wqe(__ubuf__ uint64_t* output, __ubuf__ const uint64_t* header, uint64_t source,
-                                      uint64_t remote, uint32_t bytes)
-{
-    for (uint32_t word = 0U; word < 5U; ++word) output[word] = header[word];
-    output[5U] = header[5U] + remote;
-    output[6U] = bytes;
-    output[7U] = source;
-}
-
 template <class L>
 __simt_vf__ __launch_bounds__(128) inline void ep16_pack_network_meta_vf(__ubuf__ uint32_t* output,
                                                                          __ubuf__ const uint32_t* packets,
@@ -1311,15 +1074,13 @@ __simt_vf__ __launch_bounds__(128) inline void ep16_pack_network_meta_vf(__ubuf_
 }
 
 template <class L>
-__aicore__ inline void ep16_send_direct_meta(uint64_t source, uint64_t staging, __ubuf__ const uint32_t* tokens,
-                                             uint32_t first, uint32_t end, __ubuf__ typename L::SenderUB* ub,
-                                             Ep16UrmaQueues& urma, bool final)
+__aicore__ inline void ep16_stage_direct_meta(uint64_t source, uint64_t staging, __ubuf__ const uint32_t* tokens,
+                                              uint32_t first, uint32_t end, __ubuf__ typename L::SenderUB* ub)
 {
-    constexpr uint32_t descriptor_bytes = ((L::kCapacity + 7U) / 8U) * 192U;
     constexpr uint32_t max_rows = ((L::kCapacity + 63U) / 64U) * 16U;
-    static_assert(sizeof(ub->tokens) >= descriptor_bytes + math::align(max_rows, 4U) * 128U + 64U);
-    auto* metadata = ub->tokens[0] + descriptor_bytes;
-    auto* wqe = reinterpret_cast<__ubuf__ uint64_t*>(metadata + math::align(max_rows, 4U) * 128U);
+    constexpr uint32_t descriptor_bytes = (max_rows + 1U) * 64U;
+    static_assert(sizeof(ub->tokens) >= descriptor_bytes + math::align(max_rows, 4U) * 128U);
+    auto* metadata = reinterpret_cast<__ubuf__ uint8_t*>(ub->tokens) + descriptor_bytes;
     ep16_sync<PIPE_V, PIPE_MTE2>(EVENT_ID3);
     ep16_sync<PIPE_S, PIPE_MTE2>(EVENT_ID3);
     for (uint32_t row = first; row < end;) {
@@ -1335,47 +1096,6 @@ __aicore__ inline void ep16_send_direct_meta(uint64_t source, uint64_t staging, 
     const uint32_t bytes = math::align(end - first, 4U) * 128U;
     const uint64_t offset = L::kNetworkMetaOffset + uint64_t(first) * 128U;
     ep16_store(reinterpret_cast<__gm__ uint8_t*>(staging + offset), metadata, 1U, bytes);
-    ep16_split_wqe(wqe, reinterpret_cast<__ubuf__ const uint64_t*>(ub->state.urma.headers[0]), staging + offset,
-                   ub->state.urma.remote_bases[0] + offset, bytes);
-    ep16_sync<PIPE_S, PIPE_MTE3>(EVENT_ID5);
-    urma.submit_wqes(0U, reinterpret_cast<__ubuf__ uint8_t*>(wqe), 1U, 1U, final);
-    // This scratch is reused by the following publication group.
-    ep16_sync<PIPE_MTE3, PIPE_MTE2>(EVENT_ID3);
-}
-
-__aicore__ inline constexpr uint32_t ep16_reorder_sge8_blocks(uint32_t rows)
-{
-    const uint32_t tail = rows % 8U;
-    return (rows / 8U) * 3U + (tail ? (48U + tail * 16U + 63U) / 64U : 0U);
-}
-
-template <class L, bool Paired>
-__simt_vf__ __launch_bounds__(128) inline void ep16_build_contiguous_wqes_vf(__ubuf__ uint64_t* output,
-                                                                             __ubuf__ const uint64_t* headers,
-                                                                             uint64_t local_base, uint64_t remote_base,
-                                                                             uint32_t first, uint32_t count,
-                                                                             uint32_t sq_count)
-{
-    using P = Ep16ActivePrepackPlan<L::kCapacity>;
-    const P p(count);
-    const uint32_t batches = Paired ? (sq_count == 4U ? 4U : 2U) : (count + 7U) / 8U;
-    for (uint32_t i = threadIdx.x; i < batches * 8U; i += 128U) {
-        const uint32_t batch = i / 8U, word = i & 7U;
-        uint32_t token = first + batch * 8U, rows = math::min(8U, count - batch * 8U), queue = 0U;
-        if constexpr (Paired) {
-            const uint32_t producers = p.kWorkers / batches, producer = batch * producers;
-            token = p.base(first) + p.prefix(producer, first);
-            rows = p.active_prefix(count, producer + producers, first) - p.active_prefix(count, producer, first);
-            queue = sq_count > 1U ? batch : 0U;
-        }
-        const uint64_t offset = uint64_t(token) * L::kTokenWireBytes;
-        uint64_t value = 0U;
-        if (word < 5U) value = headers[queue * 8U + word];
-        if (word == 5U) value = headers[queue * 8U + 5U] + remote_base + offset;
-        if (word == 6U) value = uint64_t(rows) * L::kTokenWireBytes;
-        if (word == 7U) value = local_base + offset;
-        output[i] = value;
-    }
 }
 
 template <class L>
@@ -1391,73 +1111,46 @@ __aicore__ inline void ep16_send_prepacked(__gm__ uint8_t* expert_ids, __gm__ co
     const uint32_t peer = paired ? rank ^ kRelayPairedRankBit : ((rank & 8U) | peer_index);
     const uint64_t unbiased = peers[rank] - uint64_t(rank) * kEp16UrmaPeerBiasBytes;
     const uint64_t source = peers[rank] + mem.recv + uint64_t(rank) * L::kCapacity * L::kTokenGmStride;
-    Ep16UrmaQueues urma;
-    urma.init(&ub->state.urma, core, unbiased, rank);
     const uint64_t remote = uint64_t(peer) * kEp16UrmaPeerBiasBytes +
                             (paired ? mem.mirror : mem.recv + uint64_t(rank) * L::kCapacity * L::kTokenGmStride);
-    if (bs) urma.bind(0U, peer, remote);
-    static_assert(sizeof(ub->tokens) >= uint64_t(L::kCapacity + 1U) * kEp16UrmaWqeBytes);
-    auto* wqes = reinterpret_cast<__ubuf__ uint64_t*>(ub->tokens[0]);
+    static_assert(sizeof(ub->tokens) >= L::kCapacity * 64U);
+    PublicPut urma{reinterpret_cast<__ubuf__ uint8_t*>(ub->tokens), unbiased + remote, peer, core};
     if (paired && bs) {
         using P = Ep16ActivePrepackPlan<L::kCapacity>;
         const P p(bs);
-        uint32_t qps[4U]{};
-        const uint32_t sq_count = ep16_find_sender_qps_cached(rank, peer, qps, peers[rank], phase, epoch);
-        for (uint32_t i = 1U; i < sq_count; ++i) urma.bind(i, peer, remote, qps[i]);
-        const uint32_t sq_batch = sq_count == 4U ? 12U : 24U;
+        // Only the paired core reads the Host plan, adjacent to the cached peer pointers.
+        const auto* args = reinterpret_cast<__gm__ const comm::CommArgs*>(reinterpret_cast<uint64_t>(peers) -
+                                                                          offsetof(comm::CommArgs, peerMems));
+        const uint32_t plan = args->ep16_paired_plan;
+        constexpr uint32_t sq_batch = 24U;
         for (uint32_t group = 0U; group < 3U; ++group) {
             if (!p.active_prefix(bs, p.kWorkers, group)) continue;
-            ep16_sync<PIPE_S, PIPE_V>(EVENT_ID5);
-            asc_vf_call<ep16_build_contiguous_wqes_vf<L, true>>(
-                dim3(128U), wqes, reinterpret_cast<__ubuf__ const uint64_t*>(ub->state.urma.headers[0]), source,
-                ub->state.urma.remote_bases[0], group, bs, sq_count);
-            ep16_sync<PIPE_V, PIPE_MTE3>(EVENT_ID5);
-            for (uint32_t offset = 0U; offset < p.kWorkers; offset += sq_batch) {
+            for (uint32_t offset = 0U, lane = 0U; offset < p.kWorkers; offset += sq_batch, ++lane) {
                 const uint32_t rows =
                     p.active_prefix(bs, offset + sq_batch, group) - p.active_prefix(bs, offset, group);
                 if (!rows) continue;
-                const uint32_t queue = sq_count > 1U ? offset / sq_batch : 0U;
-                const uint32_t producer_end = sq_count > 1U ? offset + sq_batch : p.kWorkers;
-                const uint32_t producer_begin = sq_count > 1U ? offset : 0U;
-                const bool last_in_group = sq_count > 1U || p.active_prefix(bs, p.kWorkers, group) ==
-                                                                p.active_prefix(bs, offset + sq_batch, group);
-                const bool no_next = group == 2U || p.active_prefix(bs, producer_end, group + 1U) ==
-                                                        p.active_prefix(bs, producer_begin, group + 1U);
-                const bool no_last =
-                    group >= 1U || p.active_prefix(bs, producer_end, 2U) == p.active_prefix(bs, producer_begin, 2U);
-                urma.prepare_one_wqe(queue, reinterpret_cast<__ubuf__ uint8_t*>(wqes + (offset / sq_batch) * 8U),
-                                     last_in_group && no_next && no_last);
                 ep16_sync<PIPE_S, PIPE_V>(EVENT_ID6);
                 asc_vf_call<ep16_wait_prepack_range_vf<L>>(dim3(32U), peers[rank], epoch, (group + 1U) * 32U, bs,
                                                            offset, sq_batch);
-                urma.progress_pending(queue);
+                const uint32_t command = plan >> (group * 8U + lane * 4U);
+                urma.qp = command & 7U;
+                if (!(command & 8U)) aclshmemx_udma_qp_quiet(peer, urma.qp);
                 ep16_sync<PIPE_V, PIPE_S>(EVENT_ID6);
                 cleanup.step();
-                urma.publish_prepared_wqe(queue);
+                const uint64_t pos = uint64_t(p.base(group) + p.prefix(offset, group)) * L::kTokenWireBytes;
+                urma.put(source + pos, pos, rows * L::kTokenWireBytes);
             }
         }
     } else if (!paired) {
         auto* tokens = ub->state.selected;
         ep16_sync<PIPE_S, PIPE_V>();
         ep16_compact_direct_tokens_simd_vf<L>(tokens, ub->state.poll.result, ub->state.routes, peer, bs);
-        if (bs) urma.progress_ready(0U);
+        if (bs) aclshmemx_udma_qp_quiet(peer, core);
         ep16_sync<PIPE_V, PIPE_S>();
         const uint32_t count = ub->state.poll.result[0];
         if (count) {
             ep16_sync<PIPE_S, PIPE_V>(EVENT_ID5);
             asc_vf_call<ep16_group_relay_tokens_vf<L>>(dim3(32U), tokens, ub->state.seen, count, bs);
-            if constexpr (L::kSplitNetwork) {
-                asc_vf_call<ep16_build_split_sge8_vf<L>>(
-                    dim3(128U), reinterpret_cast<__ubuf__ uint32_t*>(wqes),
-                    reinterpret_cast<__ubuf__ const uint32_t*>(ub->state.urma.headers[0]), tokens, source,
-                    ub->state.urma.remote_bases[0], 0U, count);
-            } else {
-                asc_vf_call<ep16_build_reorder_sge8_vf>(
-                    dim3(128U), reinterpret_cast<__ubuf__ uint32_t*>(wqes),
-                    reinterpret_cast<__ubuf__ const uint32_t*>(ub->state.urma.headers[0]), tokens, source,
-                    ub->state.urma.remote_bases[0], 0U, count, L::kTokenWireBytes);
-            }
-            ep16_sync<PIPE_V, PIPE_MTE3>(EVENT_ID5);
             // The sorted slots are grouped by producer publication wave.
             // Retire the sorter before Scalar reads a batch's last slot.
             ep16_sync<PIPE_V, PIPE_S>(EVENT_ID5);
@@ -1476,17 +1169,27 @@ __aicore__ inline void ep16_send_prepacked(__gm__ uint8_t* expert_ids, __gm__ co
                     ready_stage = needed_stage;
                 }
                 cleanup.step();
-                const uint32_t rows = end - first;
-                urma.submit_wqes(0U, reinterpret_cast<__ubuf__ uint8_t*>(wqes + (first / 8U) * 24U), (rows + 7U) / 8U,
-                                 ep16_reorder_sge8_blocks(rows), !L::kSplitNetwork && group + 1U == groups);
-                if constexpr (L::kSplitNetwork)
-                    ep16_send_direct_meta<L>(source,
-                                             peers[rank] + mem.ReorderOffset(false, peer_index, 0U, L::kTokenWireBytes),
-                                             tokens, first, end, ub, urma, group + 1U == groups);
+                const uint64_t staging = peers[rank] + mem.ReorderOffset(false, peer_index, 0U, L::kTokenWireBytes);
+                if constexpr (L::kSplitNetwork) ep16_stage_direct_meta<L>(source, staging, tokens, first, end, ub);
+                constexpr uint32_t bytes = L::kSplitNetwork ? L::kHiddenBytes : L::kTokenWireBytes;
+                aclshmemx_submit_state_t batch{};
+                for (uint32_t row = first; row < end;) {
+                    uint32_t run = 1U;
+                    if constexpr (!L::kSplitNetwork)
+                        while (row + run < end && tokens[row + run] == tokens[row] + run) ++run;
+                    urma.add(batch, source + uint64_t(tokens[row]) * L::kTokenWireBytes, uint64_t(row) * bytes,
+                             run * bytes, !L::kSplitNetwork && row + run == end);
+                    row += run;
+                }
+                if constexpr (L::kSplitNetwork) {
+                    // The final public submit uses the same MTE3 pipe as the preceding metadata store.
+                    const uint64_t offset = L::kNetworkMetaOffset + uint64_t(first) * 128U;
+                    urma.add(batch, staging + offset, offset, math::align(end - first, 4U) * 128U, true);
+                    ep16_sync<PIPE_MTE3, PIPE_MTE2>(EVENT_ID3);
+                }
             }
         }
     }
-    urma.finish();
 }
 
 template <class L>
@@ -1620,8 +1323,8 @@ __simt_vf__ __launch_bounds__(128) inline void ep16_poll_relay_chunk_ballot_vf(
 template <class L>
 __aicore__ inline void ep16_relay_split_chunks(__gm__ uint8_t* mirror, uint64_t staging, uint32_t first,
                                                __ubuf__ const uint32_t* tokens, uint32_t count,
-                                               __ubuf__ typename L::SenderUB* ub, Ep16UrmaQueues& urma,
-                                               uint32_t peer_index, WorkspaceCleanup<L>& cleanup, uint32_t epoch,
+                                               __ubuf__ typename L::SenderUB* ub, PublicPut& urma, uint32_t peer_index,
+                                               WorkspaceCleanup<L>& cleanup, uint32_t epoch,
                                                __gm__ uint8_t* shared_ready)
 {
     constexpr uint32_t kChunk = 8U, kMaxChunks = (L::kCapacity + 7U) / 8U;
@@ -1656,8 +1359,7 @@ __aicore__ inline void ep16_relay_split_chunks(__gm__ uint8_t* mirror, uint64_t 
                 offset = ready[index] * kChunk;
                 const uint32_t n = math::min(kChunk, count - offset);
                 auto* packets = pipeline->tokens[bank][0U];
-                auto* wqes = reinterpret_cast<__ubuf__ uint64_t*>(pipeline->tokens[bank][kChunk]);
-                auto* metadata = reinterpret_cast<__ubuf__ uint8_t*>(wqes + 16U);
+                auto* metadata = pipeline->tokens[bank][kChunk] + 128U;
                 static_assert(sizeof(pipeline->tokens[0]) - kChunk * L::kTokenUbStride >= 128U + 1024U);
                 asc_sync_wait(PIPE_MTE2, PIPE_MTE3, EVENT_ID2);
                 ep16_sync<PIPE_MTE2, PIPE_V>(EVENT_ID2);
@@ -1684,16 +1386,9 @@ __aicore__ inline void ep16_relay_split_chunks(__gm__ uint8_t* mirror, uint64_t 
                     const uint64_t batch_hidden = uint64_t(first + batch_first) * L::kHiddenBytes;
                     const uint64_t batch_meta = L::kNetworkMetaOffset + uint64_t(first + batch_first) * 128U;
                     ep16_sync<PIPE_V, PIPE_S>(EVENT_ID5);
-                    const auto* header = reinterpret_cast<__ubuf__ const uint64_t*>(ub->state.urma.headers[peer_index]);
-                    ep16_split_wqe(wqes, header, staging + batch_hidden,
-                                   ub->state.urma.remote_bases[peer_index] + batch_hidden,
-                                   batch_rows * L::kHiddenBytes);
-                    ep16_split_wqe(wqes + 8U, header, staging + batch_meta,
-                                   ub->state.urma.remote_bases[peer_index] + batch_meta,
-                                   math::align(batch_rows, 4U) * 128U);
-                    ep16_sync<PIPE_S, PIPE_MTE3>(EVENT_ID5);
-                    urma.submit_wqes(peer_index, reinterpret_cast<__ubuf__ uint8_t*>(wqes), 2U, 2U,
-                                     deferred == 0U && index + 1U == ready_count);
+                    aclshmemx_submit_state_t batch{};
+                    urma.add(batch, staging + batch_hidden, batch_hidden, batch_rows * L::kHiddenBytes, false);
+                    urma.add(batch, staging + batch_meta, batch_meta, math::align(batch_rows, 4U) * 128U, true);
                     batch_rows = 0U;
                 }
                 if (index + 2U < ready_count) asc_sync_notify(PIPE_MTE3, PIPE_MTE2, EVENT_ID4);
@@ -1706,7 +1401,7 @@ __aicore__ inline void ep16_relay_split_chunks(__gm__ uint8_t* mirror, uint64_t 
 template <class L>
 __aicore__ inline void ep16_relay_reordered_chunks(__gm__ uint8_t* mirror, uint64_t staging, uint32_t first,
                                                    __ubuf__ const uint32_t* tokens, uint32_t count,
-                                                   __ubuf__ typename L::SenderUB* ub, Ep16UrmaQueues& urma,
+                                                   __ubuf__ typename L::SenderUB* ub, PublicPut& urma,
                                                    uint32_t peer_index, WorkspaceCleanup<L>& cleanup, uint32_t epoch,
                                                    __gm__ uint8_t* shared_ready = nullptr)
 {
@@ -1721,17 +1416,6 @@ __aicore__ inline void ep16_relay_reordered_chunks(__gm__ uint8_t* mirror, uint6
         auto* pending = ub->state.seen;
         auto* ready_chunks = pending + kMaxChunks;
         auto* results = pipeline->results[0];
-        auto* wqes = pipeline->tokens[0U][kChunk];
-        static_assert(sizeof(pipeline->tokens[0U]) - kChunk * L::kTokenUbStride >=
-                      (kMaxChunks + 1U) * kEp16UrmaWqeBytes);
-        if (count) {
-            ep16_sync<PIPE_S, PIPE_V>(EVENT_ID5);
-            asc_vf_call<ep16_build_contiguous_wqes_vf<L, false>>(
-                dim3(128U), reinterpret_cast<__ubuf__ uint64_t*>(wqes),
-                reinterpret_cast<__ubuf__ const uint64_t*>(ub->state.urma.headers[peer_index]), staging,
-                ub->state.urma.remote_bases[peer_index], first, count, 0U);
-            ep16_sync<PIPE_V, PIPE_MTE3>(EVENT_ID5);
-        }
         uint32_t remaining = (count + kChunk - 1U) / kChunk;
         for (uint32_t chunk = 0U; chunk < remaining; ++chunk) pending[chunk] = chunk;
         while (remaining) {
@@ -1777,9 +1461,8 @@ __aicore__ inline void ep16_relay_reordered_chunks(__gm__ uint8_t* mirror, uint6
                     const bool extend = batch_rows < kSubmitTokens && index + 1U < ready_count &&
                                         ready_chunks[index + 1U] == ready_chunks[index] + 1U;
                     if (!extend) {
-                        auto* batch_wqe = wqes + uint64_t(batch_first / kChunk) * kEp16UrmaWqeBytes;
-                        reinterpret_cast<__ubuf__ uint64_t*>(batch_wqe)[6U] = uint64_t(batch_rows) * L::kTokenWireBytes;
-                        urma.submit_wqes(peer_index, batch_wqe, 1U, 1U, deferred == 0U && index + 1U == ready_count);
+                        const uint64_t pos = uint64_t(first + batch_first) * L::kTokenWireBytes;
+                        urma.put(staging + pos, pos, batch_rows * L::kTokenWireBytes);
                         batch_rows = 0U;
                     }
                 }
@@ -1802,24 +1485,21 @@ __aicore__ inline void ep16_relay_peer_tiles(__gm__ const uint64_t* peers, uint3
     const uint32_t source = rank ^ kRelayPairedRankBit;
     const uint32_t target = (rank & 8U) | peer_index;
     const uint64_t local_unbiased = reinterpret_cast<uint64_t>(local) - uint64_t(rank) * kEp16UrmaPeerBiasBytes;
-    Ep16UrmaQueues urma;
-    urma.init(&ub->state.urma, relay_qp, local_unbiased, rank);
     if (target == rank) {
         if (share_ready && ready_shards)
             ep16_publish_mirror_ready<L>(mirror.get_token_buffer(0U).template get_base_ptr<__gm__ uint8_t>(),
                                          local + kEp16MirrorReadyOffset, ready_shard, ready_shards, ub, cleanup, epoch,
                                          bs);
     } else {
-        if (count)
-            urma.bind(peer_index, target,
-                      uint64_t(target) * kEp16UrmaPeerBiasBytes + mem.recv +
-                          uint64_t(source) * L::kCapacity * L::kTokenGmStride);
+        const uint64_t remote = local_unbiased + uint64_t(target) * kEp16UrmaPeerBiasBytes + mem.recv +
+                                uint64_t(source) * L::kCapacity * L::kTokenGmStride;
+        PublicPut urma{ub->state.urma.wqes[0], remote, target, relay_qp};
+        if (count) aclshmemx_udma_qp_quiet(target, relay_qp);
         ep16_relay_reordered_chunks<L>(mirror.get_token_buffer(0U).template get_base_ptr<__gm__ uint8_t>(),
                                        peers[rank] + mem.ReorderOffset(true, peer_index, 0U, L::kTokenWireBytes), first,
                                        tokens, count, ub, urma, peer_index, cleanup, epoch,
                                        share_ready ? local + kEp16MirrorReadyOffset : nullptr);
     }
-    urma.finish();
 }
 
 template <class L>
