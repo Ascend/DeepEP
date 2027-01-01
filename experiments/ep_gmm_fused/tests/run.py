@@ -14,7 +14,7 @@ import signal
 import subprocess
 import sys
 
-from .framework.cases import generate, load_cases, save_cases
+from .framework.cases import MX_OPS, generate, load_cases, save_cases
 from .performance.metrics import summarize
 
 
@@ -135,17 +135,19 @@ def report_run(root, baseline=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("accuracy", "bench", "profile", "report"))
-    parser.add_argument("--suite", choices=("smoke", "model", "generalization", "all", "nightly"), default="smoke")
+    parser.add_argument(
+        "--suite", choices=("smoke", "model", "generalization", "all", "nightly", "mxfp8"), default="smoke"
+    )
     parser.add_argument("--cases", help="saved schema_version=1 case manifest (exact replay)")
     parser.add_argument("--case-id")
     parser.add_argument("--ep-size", type=int, choices=(1, 2, 4, 8))
-    parser.add_argument("--operator", choices=("alltoallv_gmm", "gmm_alltoallv", "composition"))
+    parser.add_argument("--operator", choices=("alltoallv_gmm", "gmm_alltoallv", "composition", *MX_OPS))
     parser.add_argument("--category", action="append", help="include category; repeat to select several")
     parser.add_argument("--exclude-category", action="append", default=[])
     parser.add_argument("--model", help="model ID substring")
     parser.add_argument("--shard-count", type=int, default=1)
     parser.add_argument("--shard-index", type=int, default=0)
-    parser.add_argument("--golden-backend", choices=("npu-fp32",), default="npu-fp32")
+    parser.add_argument("--golden-backend", choices=("npu-fp32",), help="FP32 reference for BF16 cases")
     parser.add_argument("--golden-block-rows", type=int, default=1024)
     parser.add_argument("--reference-cache", help="existing local scratch directory (temporary files cleaned on exit)")
     parser.add_argument("--blas-threads", type=int, default=1, help="CPU BLAS threads per worker")
@@ -202,6 +204,13 @@ def main(argv=None):
     cases = cases[args.shard_index :: args.shard_count]
     if not cases:
         parser.error("case selection is empty")
+    if args.mode != "accuracy" and any(c.operator in MX_OPS for c in cases):
+        parser.error("MXFP8 cases are accuracy-only")
+    if all(c.operator in MX_OPS for c in cases):
+        if args.golden_backend or args.reference_cache:
+            parser.error("MXFP8 uses fixed CPU references without a reference cache")
+    elif args.golden_backend is None:
+        args.golden_backend = "npu-fp32"
     if args.mode != "accuracy" and any(c.expected_error for c in cases):
         parser.error("select positive cases for benchmark/profiling")
     if args.mode != "accuracy" and any(
@@ -275,9 +284,11 @@ def main(argv=None):
             "--batches",
             str(args.batches),
         ]
-        command += ["--golden-backend", args.golden_backend, "--golden-block-rows", str(args.golden_block_rows)]
-        if args.reference_cache:
-            command += ["--reference-cache", str(Path(args.reference_cache).resolve())]
+        command += ["--golden-block-rows", str(args.golden_block_rows)]
+        if case.operator not in MX_OPS:
+            command += ["--golden-backend", args.golden_backend]
+            if args.reference_cache:
+                command += ["--reference-cache", str(Path(args.reference_cache).resolve())]
         if profiler_config:
             command += ["--profiler-config", str(profiler_config)]
         selections.append(

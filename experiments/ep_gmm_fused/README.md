@@ -5,8 +5,8 @@ Modified by Joyce_An 2026
 
 # EpGmmFused Beta
 
-Ascend950 上的两个 BF16 通算融合算子：`alltoallv_gmm`（AllToAllV → GMM）和
-`gmm_alltoallv`（GMM → AllToAllV）。
+Ascend950 上的两个通算融合方向为 AllToAllV → GMM 和 GMM → AllToAllV。
+原有 `alltoallv_gmm` 和 `gmm_alltoallv` 接口保留 BF16 语义。MXFP8 使用独立的实验接口。
 
 本目录包含内核、Host、Python API 和设备验证工具。根构建按 `DEEPEP_BUILD_EP_GMM_FUSED`
 选择完整实验单元。Linux/CANN 原生构建、
@@ -26,7 +26,7 @@ SHMEM 的初始化、内部对称工作区和销毁复用根 `csrc/runtime/sessi
 
 ## 构建
 
-根构建要求 Linux、Python ≥3.11、Ascend950、CANN 9.2.0、配套 PyTorch/torch_npu 和系统 `libhcomm.so`。
+根构建要求 Linux、Python ≥3.11、Ascend950、CANN ≥9.2.0、配套 PyTorch/torch_npu 和系统 `libhcomm.so`。
 Host 编译器与核心 runtime 的通用要求见[根构建指南](../../docs/build.md)；本模块的依赖准备、安装与验证见本节。
 已有主线 SDK 时设置 `SHMEM_ROOT`；没有时由准备脚本构建：
 
@@ -154,7 +154,53 @@ destroy_udma_group()
 连续/交错分组的 64 卡 EP4 域隔离用例及多节点启动参数见[测试说明](tests/README.md)。
 跨节点域需要部署的 UDMA 网络可达，资格以实际拓扑测试为准。
 
-## 张量与路由约定
+## MXFP8 训练接口（实验）
+
+使用同一个 `udma_group`，各 rank 按相同顺序调用。需要重新编译包含两个 MXFP8 算子的 wheel。
+传入值为连续的 E4M3FN 数据和对应的 E8M0 原始字节。每 32 个元素共享一个 scale，
+沿最后一维量化。以 X 为 `[M,K]`、本地权重为 `[E,N,K]` 为例，两个 scale 的形状分别为
+`[M,K/64,2]` 和 `[E,N,K/64,2]`。注意权重按输出通道存放，和 BF16 的布局不同。
+
+```python
+from deep_ep_experimental.ep_gmm_fused import mxfp8_alltoallv_gmm, mxfp8_gmm_alltoallv
+
+h, routed_x, routed_scale = mxfp8_alltoallv_gmm(
+    x, sx, w13, sw13, local_counts, received_counts,
+    ep_size=4, expert_num=28, received_rows=R,
+)
+# After applying the activation to h, quantize its result to a and sa.
+y = mxfp8_gmm_alltoallv(
+    a, sa, w2, sw2, local_counts, received_counts,
+    ep_size=4, expert_num=28, output_rows=M,
+)
+```
+
+- 复用下文的计数表顺序。各 rank 的发送行数 M 相等且为正，本地实际接收行数 R 可以为零。
+  同一次调用各 rank 的 K、N、expert_num 和 EP 配置必须一致。路由校验不检查 K、N。
+  计数在设备上时，调用方保证 `R=sum(received_counts)` 和 `M=sum(local_counts)`，传入两者可省去读回。
+  显式行数用于分配输出，内核按表中计数写入。少报行数可能导致越界写入。
+- 两个投影的 K、N 均要求为 256 的倍数，范围为 256 至 8192。每卡最多 32 个专家。
+- 分发返回 BF16 结果、按本地专家和源 rank 重排的 E4M3FN 行及对应的 uint8 scale。
+  两个导出张量不依赖对称工作区，可保留到反向。回传返回 BF16，使用原始分发计数表。
+  两向固定使用 128×256×256 分块，不支持自定义 tiling 或 out。
+- 调用方负责 autograd。输入梯度使用转置后重新量化的权重，分发可用于反向发送加权输出梯度。
+  权重梯度可使用导出的数据和 scale 解码后计算。此处不包含激活函数、路由分数或梯度累积。
+
+调试新路由时，在 `udma_group(group=ep_group)` 内、首次使用该组计数前，
+所有 rank 按相同顺序执行以下检查。传入实际的 M、R 和初始化使用的同一个进程组。
+检查会读回计数并执行一次 all_gather，核对行数、专家数及逐专家收发对应关系。
+两个算子默认不执行此检查。真机回归命令见[测试说明](tests/README.md#mxfp8-真机回归)。
+
+```python
+from deep_ep_experimental.ep_gmm_fused import validate_mxfp8_routes
+
+validate_mxfp8_routes(
+    local_counts, received_counts,
+    group=ep_group, expert_num=28, output_rows=M, received_rows=R,
+)
+```
+
+## BF16 张量与路由约定
 
 - EP size 1–8；BF16 contiguous NPU 输入；每卡权重 `[local_experts, K, N]`。
 - `local_counts` 长度 `expert_num`，按目标 EP rank、目标 local expert 排列。
@@ -167,7 +213,7 @@ destroy_udma_group()
 - 两算子均支持 `out=`；正向导出还支持 `all_to_allv_out=`。异步结果需按 NPU stream 规则消费。
 - 所有 rank 必须使用一致的形状配置、路由对应关系及 tiling；本库不是 autograd 封装。
 
-## Tiling 兼容与 EP4 配置
+## BF16 Tiling 兼容与 EP4 配置
 
 两方向均支持 `128×256×256`、`256×128×256`、`256×256×256` MMAD 分块。
 `gmm_alltoallv` 的 `tiling=` 新增 `stage_rows`、`workspace_stages`、`self_copy_cores`：

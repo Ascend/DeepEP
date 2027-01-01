@@ -15,6 +15,9 @@ _EXPORTS = {
     "ops": [
         "alltoallv_gmm",
         "gmm_alltoallv",
+        "mxfp8_alltoallv_gmm",
+        "mxfp8_gmm_alltoallv",
+        "validate_mxfp8_routes",
         "all_to_allv_grouped_matmul",
         "grouped_matmul_all_to_allv",
     ],
