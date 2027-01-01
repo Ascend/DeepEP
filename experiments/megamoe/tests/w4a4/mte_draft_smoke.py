@@ -38,7 +38,7 @@ def exercise(group, rows, capacity, modes):
                 expected[key] = out
             group.barrier(f"standalone {name} {mode} released")
 
-    owner = SymmBuffer.mixed_ll(
+    owner = SymmBuffer.mixed_model(
         group,
         **configs["main"]["model"],
         num_max_tokens_per_rank=capacity,

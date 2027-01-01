@@ -1,4 +1,4 @@
-"""Host tests for SymmBuffer(..., base=...) and pre-converted LL weight layouts."""
+"""Host tests for shared model resources and pre-converted LL weight layouts."""
 
 import contextlib
 import sys
@@ -323,145 +323,6 @@ def env(monkeypatch, request):
     return SimpleNamespace(Group=Group, events=events, windows=windows, capturing=capturing, ext=ext)
 
 
-def test_base_ll_shares_runtime_workspace_and_disjoint_window(env):
-    group = env.Group(size=8, rank=0)
-    target = api.SymmBuffer(
-        group,
-        384,
-        768,
-        6,
-        5120,
-        2304,
-        num_shared_experts=1,
-        mma_type="fp4xfp4",
-        ranks_per_node=8,
-        variable_token_counts=True,
-    )
-    draft = api.SymmBuffer(
-        group,
-        128,
-        768,
-        3,
-        5120,
-        2304,
-        num_shared_experts=1,
-        mma_type="fp4xfp4",
-        ranks_per_node=8,
-        variable_token_counts=True,
-        base=target,
-    )
-    assert target.uses_ll and draft.uses_ll
-    assert draft._runtime is target._runtime
-    assert draft._lock is target._lock
-    assert draft._shared_workspace is target._shared_workspace
-    assert not draft._ll_view
-    assert draft._ll_heap_offset == target._mte_symm_bytes
-    assert len([e for e in env.events if e[0] == "runtime_init"]) == 1
-    assert env.windows[1].other == [env.windows[0]]
-    assert env.windows[1].base == env.windows[0].base + target._mte_symm_bytes
-
-    draft.destroy()
-    assert not target._runtime.closed
-    assert env.windows[1].closed and not env.windows[0].closed
-    target.destroy()
-    assert target._runtime.closed
-
-
-@pytest.mark.parametrize(
-    "preweighted,force_urma", [(False, False), (False, True), (True, False)], ids=["auto", "urma-target", "preweighted"]
-)
-def test_base_prefill_partitions_windows_with_mte_draft(env, monkeypatch, preweighted, force_urma):
-    if force_urma:
-        monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "urma")
-    group = env.Group(size=8, rank=0)
-    target = api.SymmBuffer(
-        group,
-        384,
-        8192,
-        6,
-        5120,
-        2304,
-        num_shared_experts=1,
-        mma_type="fp8xfp4",
-        ranks_per_node=8,
-        route_weight_before_quant=preweighted,
-        variable_token_counts=True,
-    )
-    # Only the postweighted 28-core target defaults to MTE for this shape.
-    expect_urma = force_urma or preweighted or not env.ext._is_28_core()
-    assert target._session_backend == ("urma" if expect_urma else "mte")
-    assert target._urma_capable == expect_urma
-    if force_urma:
-        monkeypatch.delenv("DEEPEP_MEGAMOE_BACKEND")
-
-    draft = api.SymmBuffer(
-        group,
-        128,
-        2048,
-        3,
-        5120,
-        2304,
-        num_shared_experts=1,
-        mma_type="fp8xfp4",
-        ranks_per_node=8,
-        variable_token_counts=True,
-        base=target,
-    )
-    assert not draft.uses_ll
-    assert draft._session_backend == "mte"
-    assert draft._runtime is target._runtime
-    assert draft._ll_heap_offset == target._mte_symm_bytes
-    assert draft._ll_heap_offset + draft._mte_symm_bytes <= target._urma_heap_offset
-    assert not draft._ll_view
-    assert draft._shared_workspace is not None
-    # The two views share compute scratch but keep their communication windows disjoint.
-    assert target._shared_workspace is draft._shared_workspace
-    assert len([e for e in env.events if e[0] == "runtime_init"]) == 1
-    draft.destroy()
-    assert not target._runtime.closed
-    assert target._shared_workspace is not None
-    target.destroy()
-
-
-def test_base_downgrades_dual_urma_child_to_mte_instead_of_colliding(env, monkeypatch):
-    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "urma")
-    group = env.Group(size=8, rank=0)
-    target = api.SymmBuffer(
-        group,
-        384,
-        8192,
-        6,
-        5120,
-        2304,
-        num_shared_experts=1,
-        mma_type="fp8xfp4",
-        ranks_per_node=8,
-        variable_token_counts=True,
-    )
-    assert target._session_backend == "urma"
-    assert target._urma_capable
-
-    draft = api.SymmBuffer(
-        group,
-        128,
-        8192,
-        3,
-        5120,
-        2304,
-        num_shared_experts=1,
-        mma_type="fp8xfp4",
-        ranks_per_node=8,
-        variable_token_counts=True,
-        base=target,
-    )
-    assert draft._session_backend == "mte"
-    assert not draft._urma_capable
-    assert draft._shared_workspace is not None
-    assert target._shared_workspace is draft._shared_workspace
-    draft.destroy()
-    target.destroy()
-
-
 @pytest.mark.parametrize("mma_type,layout", [("fp4xfp4", "a4w4_ll"), ("fp8xfp4", "a8w4_ll")])
 def test_preconverted_ll_weights_skip_cache_allow_capture_and_inplace_eplb(env, mma_type, layout):
     group = env.Group(size=8, rank=0)
@@ -694,8 +555,20 @@ def test_failed_collective_growth_preserves_draft_and_retry(env, monkeypatch, fa
     monkeypatch.setattr(_Tensor, "__hash__", object.__hash__)
     group = env.Group()
     opts = dict(num_shared_experts=1, ranks_per_node=8, variable_token_counts=True, route_weight_before_quant=True)
-    main = api.SymmBuffer(group, 384, 8192, 6, 5120, 2304, **opts)
-    draft = api.SymmBuffer(group, 128, 2048, 3, 5120, 2304, base=main, **opts)
+    owner = api.SymmBuffer.mixed_model(
+        group,
+        384,
+        8192,
+        6,
+        5120,
+        2304,
+        **opts,
+        modes=("a8w4",),
+        draft=dict(num_experts=128, num_topk=3, num_max_tokens_per_rank=2048),
+    )
+    main, draft = owner.main.a8w4, owner.draft.a8w4
+    size = env.ext.max_workspace_bytes
+    env.ext.max_workspace_bytes = lambda *a, **kw: size(*a, **kw) * 2
     try:
         draft.prepare(64)
         ws, plan, state = draft._shared_workspace, draft._plan, draft._prepared_protocol
@@ -727,8 +600,7 @@ def test_failed_collective_growth_preserves_draft_and_retry(env, monkeypatch, fa
         draft.prepare(64)
         assert draft._plan.workspace_tensor is main._plan.workspace_tensor
     finally:
-        draft.destroy()
-        main.destroy()
+        owner.destroy()
 
 
 def test_preconverted_ll_joins_first_collective_and_caches_agreement(env, monkeypatch):
@@ -819,7 +691,7 @@ def test_preconverted_ll_rejects_mixed_representation_after_collective(env, monk
     buf.destroy()
 
 
-def test_preconverted_ll_rejects_non_ll_buffer_and_base_validates_mismatches(env):
+def test_preconverted_ll_rejects_non_ll_buffer(env):
     group = env.Group(size=8, rank=0)
     non_ll = api.SymmBuffer(
         group,
@@ -844,58 +716,12 @@ def test_preconverted_ll_rejects_non_ll_buffer_and_base_validates_mismatches(env
     with pytest.raises(ValueError, match="LL-enabled"):
         api.fp4_fp4_mega_moe(out, l1_ll, l2_ll, non_ll)
 
-    with pytest.raises(ValueError, match="LL enabled"):
-        api.SymmBuffer(
-            group, 16, 64, 2, 1024, 512, num_shared_experts=0, mma_type="fp4xfp4", ranks_per_node=8, base=non_ll
-        )
-    with pytest.raises(ValueError, match="MTE window"):
-        api.SymmBuffer(
-            group, 16, 4096, 2, 1024, 512, num_shared_experts=0, mma_type="fp4xfp4", ranks_per_node=8, base=non_ll
-        )
     non_ll.destroy()
-
-
-def test_base_detach_requires_fresh_dispatch_and_blocks_reuse_of_dead_child(env):
-    group = env.Group()
-    options = dict(num_shared_experts=0, route_weight_before_quant=True, ranks_per_node=8)
-    main = api.SymmBuffer(group, 16, 2048, 2, 1024, 512, **options)
-    draft = api.SymmBuffer(group, 16, 2048, 2, 1024, 512, base=main, **options)
-    main.prepare(8)
-    draft.prepare(8)
-    assert draft._plan.workspace_tensor is main._plan.workspace_tensor
-    with pytest.raises(RuntimeError, match="attached"):
-        main.destroy()
-    with pytest.raises(RuntimeError, match="shared model"):
-        main.enable_compute_replay()
-    with pytest.raises(ValueError, match="already has an attached"):
-        api.SymmBuffer(group, 16, 2048, 2, 1024, 512, base=main, **options)
-    cleared = []
-    main._plan.disable_compute_replay = lambda: cleared.append(True)
-    draft.destroy()
-    draft.destroy()
-    assert cleared == [True]
-    with pytest.raises(RuntimeError, match="destroyed"):
-        draft.allocate_inputs()
-    with pytest.raises(ValueError, match="destroyed"):
-        draft.prepare(1)
-    main.destroy()
-
-
-def test_ll_child_returns_space_to_base(env):
-    group = env.Group()
-    opts = dict(ranks_per_node=8, mma_type="fp4xfp4")
-    main = api.SymmBuffer(group, 16, 64, 2, 1024, 512, **opts)
-    original = main._fallback_bytes
-    for _ in range(2):
-        draft = api.SymmBuffer(group, 8, 64, 1, 1024, 512, base=main, **opts)
-        assert draft._ll_heap_offset == main._mte_symm_bytes and not main._fallback_bytes
-        draft.destroy()
-        assert main._ll_heap_end == main._mte_symm_bytes and main._fallback_bytes == original
-    main.destroy()
 
 
 @pytest.mark.parametrize("ll", [True, False])
 def test_dual_prepare_keeps_ll_or_banked_workspace(env, ll):
+    env.ext.urma_shape_supported = lambda *args: False
     # The first plan must use the same sizing mode as the initial allocation.
     if not ll:
         # Make even a full main plus a split draft exceed 1 GiB so both must split.
@@ -908,7 +734,7 @@ def test_dual_prepare_keeps_ll_or_banked_workspace(env, ll):
         return 1024
 
     env.ext.max_workspace_bytes = size
-    owner = api.SymmBuffer.mixed_ll(
+    owner = api.SymmBuffer.mixed_model(
         env.Group(), 16, 64 if ll else 2048, 2, 1024, 512, 1, ranks_per_node=8, modes=("a8w4",), draft={}
     )
     try:
@@ -923,131 +749,149 @@ def test_dual_prepare_keeps_ll_or_banked_workspace(env, ll):
         owner.destroy()
 
 
-def test_failed_ll_child_registration_invalidates_overlapping_fallback(env, monkeypatch):
-    import torch.distributed as dist
+@pytest.mark.parametrize("main_cap,draft_cap", [(8192, 2048), (512, 8192), (8192, 512), (1024, 256)])
+def test_mixed_capacities_and_switch(env, main_cap, draft_cap):
+    from deep_ep_experimental.megamoe.mixed_model import Mixed_model
 
-    group = env.Group()
-    opts = dict(ranks_per_node=8, mma_type="fp4xfp4")
-    main = api.SymmBuffer(group, 16, 64, 2, 1024, 512, **opts)
-    try:
-        main._prepare(8, call_backend="mte", fallback=True)
-        fallback_start = main._plan.args[9]
-        gather = dist.all_gather_object
-
-        def fail_peer(output, value, **kwargs):
-            gather(output, value, **kwargs)
-            _, signature = value
-            if isinstance(signature, tuple) and signature[0] == "register":
-                # The local constructor already cleared the parent's fallback directory.
-                assert env.windows[-1].base == fallback_start
-                output[1] = ("peer registration failed", signature)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(dist, "all_gather_object", fail_peer)
-            with pytest.raises(RuntimeError, match="LL registration failed"):
-                api.SymmBuffer(group, 8, 64, 1, 1024, 512, base=main, **opts)
-        assert env.windows[-1].closed and not main._attached
-        with pytest.raises(ValueError, match="recreate"):
-            main.prepare(8)
-        with pytest.raises(ValueError, match="recreate"):
-            api.SymmBuffer(group, 8, 64, 1, 1024, 512, base=main, **opts)
-    finally:
-        main.destroy()
-    assert main._runtime.closed
-
-
-@pytest.mark.parametrize("capture", [False, True])
-def test_ll_child_rejects_live_fallback_graph(env, capture):
-    group = env.Group()
-    opts = dict(ranks_per_node=8, mma_type="fp4xfp4")
-    main = api.SymmBuffer(group, 16, 64, 2, 1024, 512, **opts)
-    main._prepare(8, call_backend="mte", fallback=True, capturing=capture)
-    if not capture:
-        main.retain_prepared_plan()
-    main.prepare(9)
-    with pytest.raises(ValueError, match="fallback window"):
-        api.SymmBuffer(group, 8, 64, 1, 1024, 512, base=main, **opts)
-    assert not main._attached and len(env.windows) == 1
-    main.destroy()
-
-
-def test_mte_partition_keeps_live_addresses_and_rejects_layout_changes(env, monkeypatch):
-    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
-    group = env.Group()
-    args = (group, 16, 2048, 2, 1024, 512)
-    options = dict(ranks_per_node=8, route_weight_before_quant=True)
-    main = api.SymmBuffer(*args, **options)
-    capacity = main.symmetric_buffer_bytes
-    draft = api.SymmBuffer(*args, base=main, **options)
-    offset = draft._ll_heap_offset
-    assert 0 < main._mte_symm_bytes <= offset
-    assert draft._mte_symm_bytes + offset <= capacity
-    main.prepare(2048)
-    draft.prepare(2048)
-    plan = main._plan
-    draft.destroy()
-    with pytest.raises(ValueError, match="different draft"):
-        api.SymmBuffer(*args, base=main, mma_type="fp4xfp4", **options)
-    assert not main._attached and main._plan is plan
-    draft = api.SymmBuffer(*args, base=main, **options)
-    assert draft._ll_heap_offset == offset and main._plan is plan
-    draft.destroy()
-    main.destroy()
-
-
-def test_mte_attach_after_prepare_rejected_without_modifying_base(env, monkeypatch):
-    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "mte")
-    args = (env.Group(), 16, 2048, 2, 1024, 512)
-    main = api.SymmBuffer(*args, ranks_per_node=8)
-    main.prepare(8)
-    plan = main._plan
-    with pytest.raises(ValueError, match="before preparing"):
-        api.SymmBuffer(*args, ranks_per_node=8, base=main)
-    assert not main._attached and main._plan is plan and main._child_window is None
-    assert not main._wave_rows and main._mte_symm_bytes == main.symmetric_buffer_bytes
-    main.destroy()
-
-
-def test_bf16_base_child_reports_runtime_capacity():
-    runtime = SimpleNamespace(native=SimpleNamespace(capacity=64 << 20))
-    child = SimpleNamespace(
-        mma_type="bf16xbf16",
-        _runtime=runtime,
-        _ll_view=False,
-        _owns_runtime=False,
-        _mte_symm_bytes=0,
-    )
-    assert api.SymmBuffer.symmetric_buffer_bytes.__get__(child, api.SymmBuffer) == 64 << 20
-
-
-def test_base_rejects_different_ep_group_members(env):
-    group = env.Group(size=8, rank=0)
-    other = env.Group(size=8, rank=0)
-    main = api.SymmBuffer(
-        group,
+    owner = api.SymmBuffer.mixed_model(
+        env.Group(),
         16,
-        64,
+        main_cap,
         2,
         1024,
         512,
-        num_shared_experts=0,
-        mma_type="fp4xfp4",
-        ranks_per_node=8,
+        modes=("a8w4", "a4w4"),
+        draft=dict(num_max_tokens_per_rank=draft_cap, num_topk=1),
     )
     try:
-        with pytest.raises(ValueError, match="same ordered EP group members"):
-            api.SymmBuffer(
-                other,
-                8,
-                64,
-                1,
-                1024,
-                512,
-                num_shared_experts=0,
-                mma_type="fp4xfp4",
-                ranks_per_node=8,
-                base=main,
-            )
-        assert not main._attached
+        assert isinstance(owner, Mixed_model)
+        main, draft = owner.main.a8w4, owner.draft.a8w4
+        assert [v.x.shape[0] for v in owner._layers] == [main_cap, main_cap, draft_cap, draft_cap]
+        assert all(v.uses_ll == (v.num_max_tokens_per_rank <= 1024) for v in owner._layers)
+        assert main._urma_capable == (main_cap == 8192)
+        assert not any(v._urma_capable for v in owner._layers[1:])
+        assert len([e for e in env.events if e[0] == "runtime_init"]) == 1
+        owner.main.prepare(main_cap)
+        owner.draft.prepare(draft_cap)
+        assert draft._plan_key[1] == "mte"
+        assert (main._plan.bs, draft._plan.bs) == (main_cap, draft_cap)
+        plans = [v._plan for v in owner._layers]
+        with pytest.raises(ValueError, match="BS"):
+            owner.prepare(min(main_cap, draft_cap) + 1)
+        assert plans == [v._plan for v in owner._layers]
+        owner.prepare(min(main_cap, draft_cap))
+        assert all(v._plan.workspace_tensor is main._shared_workspace for v in owner._layers)
+        if main._urma_capable:
+            assert owner._runtime.options["backend"] == "urma"
+            assert main._urma_heap_offset + main._urma_symm_bytes == owner.symmetric_buffer_bytes
+            for v in owner._layers:
+                assert v._ll_heap_offset + v._ll_span() <= main._urma_heap_offset
+            for bs, path in ((64, "mte"), (4096, "urma"), (64, "mte")):
+                owner.main.prepare(bs)
+                assert main._plan_key[1] == path
+                offset = main._urma_heap_offset if path == "urma" else main._ll_heap_offset
+                assert main._plan.args[9] == (1 << 24) + offset
+                assert main._plan.workspace_tensor is draft._plan.workspace_tensor
     finally:
-        main.destroy()
+        owner.destroy()
+
+
+def test_segmented_mte_reserves_logical_urma_capacity_and_releases_once(env):
+    calls = []
+
+    def size(*args, **kwargs):
+        calls.append((args[5], args[11], args[13], kwargs.get("banked", False)))
+        return args[5] * (3 if args[11] else 1)
+
+    def window(*args, **kwargs):
+        if "urma" in args:
+            return 200 << 20
+        return (256 if kwargs.get("double_combine") else 800) << 20
+
+    env.ext.max_workspace_bytes = size
+    env.ext.buffer_size = window
+    owner = api.SymmBuffer.mixed_model(
+        env.Group(), 16, 8192, 2, 1024, 512, modes=("a8w4",), draft={"num_max_tokens_per_rank": 4096}
+    )
+    released = []
+    try:
+        main, draft = owner.main.a8w4, owner.draft.a8w4
+        assert main._wave_rows == 4096 and draft._wave_rows == 2048
+        assert (4096, False, True, True) in calls and (8192, True, False, False) in calls
+        assert main._shared_workspace.numel() == 3 * 8192
+        assert main._urma_heap_offset == 512 << 20
+        assert owner.symmetric_buffer_bytes == 712 << 20
+        owner.prepare(4096)
+        assert main._plan_key[1] == "urma" and draft._plan_key[1] == "mte"
+        assert "wave_rows" not in main._plan.kwargs and draft._plan.kwargs["wave_rows"] == 2048
+        assert main._plan.args[4] == 8192
+        main._plan.release_urma_channels = lambda: released.append(owner._runtime.closed)
+        owner.main.prepare(32)
+        assert main._plan.kwargs["wave_rows"] == 4096
+    finally:
+        owner.destroy()
+    owner.destroy()
+    assert released == [False]
+
+
+def test_removed_base_and_no_unused_ll_reservation(env):
+    g = env.Group()
+    with pytest.raises(TypeError, match="base"):
+        api.SymmBuffer(g, 16, 64, 2, 1024, 512, base=None)
+    buf = api.SymmBuffer(g, 16, 64, 2, 1024, 512, ranks_per_node=8)
+    try:
+        assert buf.uses_ll and buf._fallback_bytes > 0
+        assert buf.symmetric_buffer_bytes == buf._mte_symm_bytes + buf._fallback_bytes
+    finally:
+        buf.destroy()
+
+
+@pytest.mark.parametrize(
+    "override,udma,expected", [("auto", True, "urma"), ("mte", True, "mte"), ("auto", False, "mte")]
+)
+def test_single_main_respects_backend_policy_and_no_draft(env, monkeypatch, override, udma, expected):
+    from deep_ep_experimental.megamoe import Mixed_model
+
+    monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", override)
+    monkeypatch.setattr(backend, "_board_supports_udma", lambda: udma)
+    owner = Mixed_model(env.Group(), 16, 4096, 2, 1024, 512, modes=("a8w4",))
+    try:
+        assert owner.draft is None
+        owner.prepare(4096)
+        assert owner.a8w4._plan_key[1] == expected
+        assert owner.a8w4.symmetric_buffer_bytes == owner.symmetric_buffer_bytes
+    finally:
+        owner.destroy()
+
+
+def test_ragged_auto_uses_group_mean_and_forced_urma_never_selects_draft(env, monkeypatch):
+    group = env.Group()
+    owner = api.SymmBuffer.mixed_model(
+        group,
+        16,
+        4096,
+        2,
+        1024,
+        512,
+        modes=("a8w4",),
+        draft={"num_max_tokens_per_rank": 3072},
+    )
+    try:
+
+        def gather(rows, value, **kw):
+            rows[:] = [value] * group.size()
+            if len(value) == 4:
+                rows[1:] = [(None, 3072, False, value[3])] * (group.size() - 1)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sys.modules["torch.distributed"], "all_gather_object", gather)
+            owner.prepare(512)
+        assert owner.main.a8w4._plan_key[1] == "urma"
+        assert owner.draft.a8w4._plan_key[1] == "mte"
+        assert owner.draft.a8w4._prepared_protocol.bound == 3072
+        monkeypatch.setenv("DEEPEP_MEGAMOE_BACKEND", "urma")
+        owner.prepare(128)
+        assert owner.main.a8w4._plan_key[1] == "urma"
+        assert owner.draft.a8w4._plan_key[1] == "mte"
+    finally:
+        owner.destroy()

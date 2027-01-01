@@ -98,7 +98,7 @@ A8W4 和 A4W4 在构造 `SymmBuffer` 时用 `route_weight_before_quant` 选择�
 | `False` | SwiGLU → 量化 → GMM2 → 乘权 → 归并 | 符合下节条件时可使用 LL |
 | `True` | SwiGLU → 乘权 → 量化 → GMM2 → 归并 | 符合下节条件时可使用 LL |
 
-benchmark、CPU Golden 和级联验证应指定相同的 `--route-weight-before-quant` 或 `--no-route-weight-before-quant`。省略参数时沿用配置，`deepll-a8w4` 和 `deepll-a4w4` 预设默认前乘。`SymmBuffer.mixed_ll` 的 W4 路径默认前乘，设 `route_weight_before_quant=False` 可切换到 GMM2 后乘权。
+benchmark、CPU Golden 和级联验证应指定相同的 `--route-weight-before-quant` 或 `--no-route-weight-before-quant`。省略参数时沿用配置，`deepll-a8w4` 和 `deepll-a4w4` 预设默认前乘。`SymmBuffer.mixed_model` 的 W4 路径默认前乘，设 `route_weight_before_quant=False` 可切换到 GMM2 后乘权。
 
 A8W4 后乘权时，LL 和普通 MTE 对中间激活使用不同的 FP8 缩放规则。CPU Golden 命令在两条路径均可能执行时分别生成参考结果，benchmark 根据预热后实际启动的路径读取缓存。仅验证其中一条时，可在生成参考结果时使用 `--panel`（LL）或 `--no-panel`（普通路径）。A8W4 前乘权命中 URMA 时，参考计算在乘权后先舍入到 BF16，再按组最大指数确定 FP8 尺度。Golden 为可能使用 URMA 的前乘权配置分别准备缓存，预热后按实际后端选择。升级后请重新生成缓存。
 
@@ -157,15 +157,11 @@ torchrun --standalone --nproc-per-node=8 -m deep_ep_experimental.megamoe.benchma
 
 **单模型 prefill 的窗口选择**
 
-`SymmBuffer` 省略 `compact_prefill` 或传入 `None` 时按核数选择普通单模型 W4 MTE 的布局，保留已选中的 LL 或 URMA 路径。
+`SymmBuffer` 在初始化时按硬件、形状和可用通信空间选择普通单模型 W4 MTE 的布局，保留已选中的 LL 或 URMA 路径。
 
-- **28 核**优先尝试完整窗口，避免大批量输入因主动分段增加时延。窗口超过 1 GiB 时仍按原策略缩小物理窗口重试。满足条件的单共享专家布局可在输入读完后复用分发区尾部，保留一个完整的结果区。需要优先节省显存时显式传入 `compact_prefill=True`。
+- **28 核**优先尝试完整窗口，避免大批量输入因主动分段增加时延。窗口超过 1 GiB 时仍按原策略缩小物理窗口重试。满足条件的单共享专家布局可在输入读完后复用分发区尾部，保留一个完整的结果区。
 - **32 核**在 H 对齐到 256、容量至少 4096 行时，为 A4W4 或明确要求优化布局且有共享专家的 A8W4（例如显式设置 `route_weight_before_quant=True` 或 `variable_token_counts=True`）优先分段。定长后乘权 A8W4、可回退旧版布局的 A8W4 以及仅路由专家的 A8W4 在原窗口能放下时保留原策略。单窗口超过 1 GiB 时，符合条件且容量大于 1024 的普通 W4 可以缩小物理窗口重试。
-
-显式指定布局时，两种核数均支持以下选项。
-
-- `compact_prefill=True` 显式选择分段 MTE，要求 W4、H 为 256 的倍数、容量超过 1024，不可与强制 URMA 同用。A8W4 须使用优化布局的权重。分段不保留完整分发结果，不能执行依赖该结果的计算重放。
-- `compact_prefill=False` 保留原策略。28 核与省略参数时一致，32 核普通单窗口超限会报错。
+- 分段的 A8W4 须使用优化布局的权重。分段不保留完整分发结果，不能执行依赖该结果的计算重放。
 - 优先分段时，每段最多容纳逻辑容量的一半（向上取整），A8W4 上限 4096 行，A4W4 上限 2048 行。两个 BF16 回传区和元数据必须放入 1 GiB，必要时进一步缩小。实际物理行数和回传区数量可在准备后查看 `flash_schedule["wave_rows"]` 和 `flash_schedule["combine_banks"]`。
 - 布局在创建时确定。独立 decode 会话（容量不超过 1024）保留原路径。若在大容量的分段会话中调用小 BS，仍使用该会话的物理布局。需要独立的低时延路径时，使用单独的 decode 会话。
 
@@ -183,7 +179,6 @@ buf = SymmBuffer(
     ranks_per_node=8,
     route_weight_before_quant=True,
     variable_token_counts=True,
-    compact_prefill=True,  # 28 核需要优先节省显存时开启，优先保障时延时省略此参数。
 )
 try:
     buf.prepare(16384)
@@ -205,7 +200,7 @@ finally:
 两种精度共用通信会话和工作流，各自保留输入、工作区和执行计划。只用 W4 时可通过 `modes` 省去 A8W8 的分配。各卡须选择相同的精度集合，并按相同顺序调用前向。
 
 ```python
-owner = SymmBuffer.mixed_ll(
+owner = SymmBuffer.mixed_model(
     group, num_experts=384, num_max_tokens_per_rank=2249, num_topk=6,
     hidden=5120, intermediate_hidden=2304, num_shared_experts=1,
     modes=("a4w4", "a8w4"), variable_token_counts=True, route_weight_before_quant=False,
@@ -217,51 +212,71 @@ finally:
     owner.destroy()
 ```
 
-- 首次变长前向前及任一卡 BS 改变时，所有卡调用 `owner.prepare(local_bs)`。各卡一次协商两种精度的接收上界，全部准备成功后一起切换计划。BS 不变时可直接交替前向。W4 在各容量下默认支持变长，MixedLL 默认前乘权。
+- 首次变长前向前及任一卡 BS 改变时，所有卡调用 `owner.prepare(local_bs)`。各卡一次协商两种精度的接收上界，全部准备成功后一起切换计划。BS 不变时可直接交替前向。W4 在各容量下默认支持变长，Mixed_model 默认前乘权。
 - 所有 LL 视图已预热，且仅改变 BS 或路由值时，可用 `owner.prepare(local_bs, reuse_ll=True)` 复用各卡已确认的 LL 选择。更换输入存储、权重布局或融合操作时，使用默认值重新预热。
 - 省略 `modes` 时仍创建 A8W4、A4W4 和 A8W8。未选择的视图为 `None`。A8W8 只支持等长，变长后需在所有卡以相同 BS 调用 `owner.prepare` 才能恢复使用。等长时仍可轮换已准备的等长尺寸。
 
 仅更改 BS 或路由值时，普通变长 W4 buffer 可使用 `prepare(B, reuse_ll=True)`。只有所有 rank 都请求复用且此前均已选中 LL 才跳过下一次 LL 能力确认。更换输入存储、权重布局或融合操作时使用默认的 `prepare(B)` 并重新预热。原地更新权重仍须按上文调用 `invalidate_ll_weights()`。
 
-**在一个 MixedLL 中交替执行主模型和草稿模型**
+**使用 Mixed_model 统一管理主模型和草稿模型**
 
-推测解码时，两个模型可以使用不同的隐藏维度、路由专家总数和每个 token 的路由数。把主模型参数传给 `mixed_ll`，在 `draft` 字典中只填写草稿模型需要覆盖的参数。各卡共用一套通信会话和执行流，每个模型的每种精度单独保存输入、路由、权重缓存和执行计划。双模型先计算所有视图的临时工作区上限，再按最大值一次分配。两个模型可以使用相同精度。
+推测解码时，两个模型可以使用不同的隐藏维度、路由专家总数和每个 token 的路由数。把主模型参数传给 `mixed_model`，在 `draft` 字典中只填写草稿模型需要覆盖的参数。各卡共用一套通信会话和执行流，每个模型的每种精度单独保存输入、路由、权重缓存和执行计划。双模型先计算所有视图的临时工作区上限，再按最大值一次分配。两个模型可以使用相同精度。
 
 ```python
-owner = SymmBuffer.mixed_ll(
-    group, num_experts=384, num_max_tokens_per_rank=512, num_topk=6,
+owner = SymmBuffer.mixed_model(
+    group, num_experts=384, num_max_tokens_per_rank=8192, num_topk=6,
     hidden=5120, intermediate_hidden=2304, num_shared_experts=1,
-    modes=("a8w4", "a4w4"),
-    draft=dict(hidden=4096, num_experts=256, num_topk=4, modes=("a8w4",)),
+    modes=("a8w4",),
+    draft=dict(num_experts=128, num_topk=3, num_max_tokens_per_rank=256),
 )
 try:
     main = owner.main.a8w4       # 也可以使用原有的 owner.a8w4
     draft = owner.draft.a8w4
-    owner.main.prepare(main_bs)
-    owner.draft.prepare(draft_bs)
+    owner.main.prepare(4096)
+    owner.draft.prepare(128)
     # 分别填入 main 和 draft 的输入，使用各自的权重、输出张量预热并执行前向。
     # 当任一卡的变长批量发生变化时，各卡同序调用对应模型的 prepare。
 finally:
     owner.destroy()
 ```
 
-- `draft` 可覆盖 `hidden`、`num_experts`、`num_topk`、`intermediate_hidden`、`num_shared_experts` 和 `modes`。省略的字段继承主模型值。省略 `draft` 时只创建主模型，`owner.draft` 为 `None`。两边共用容量、进程组和 W4 的变长与乘权设置。各自的专家数都要能被 EP 整除。
-- 批量相同时可一次调用 `owner.prepare(bs)` 准备全部视图。单独准备某一模型不会替换另一模型的计划。显式准备不等长批量时，本次范围内的等长视图（A8W8 或仅支持等长的旧版 A8W4）会暂停使用，直至各卡以相同批量重新准备。所有卡必须按同一顺序准备和执行相同模型、相同精度。不同模型的视图不可并发使用。
-- 低时延路径（LL）在同一 MixedLL 会话中为每个 W4 视图保留 38 MiB 的控制区及输入，独立维护路由、计数、调用代次与通信队列。所有 LL 视图串行共用两个专家结果回传区，每个区占用 `1024 × max(H × TopK) × 2` 字节。例如主模型和草稿模型均为 H5120、TopK 分别为 6 和 3，各有两种 W4 精度，四个视图总计占用 272 MiB。视图的 `symmetric_buffer_bytes` 仅统计私有区，会话计入共享区一次。
-- 共享回传区按实际发射顺序交替使用。每个向量核保存上次使用的物理区编号和字节数，在原有回收阶段恢复上次写入范围的段尾标记。模型切换不重新注册、不清空整个回传区、不增加跨卡同步。所有卡必须在同一工作流上按相同顺序使用各视图。单独创建的缓冲区和通过 `base=` 动态挂载的缓冲区保持原有布局。
-- 普通 MTE 为每个模型的每种精度保留独立通信窗口，避免切换时覆盖下一次调用所需的计数或跨机消息头。在 28 核和 32 核上，双模型的窗口总和超过 1 GiB 时，对支持分段的 W4 视图逐次减半物理行数，保留两个交替使用的回传区。28 核找到可行分区后，如果只缩小草稿模型窗口就能满足容量限制，会保留主模型的原始窗口，不额外增加草稿模型段数。输入和输出仍按完整容量分配。每个视图按实际物理行数重新计算工作区上界。分段需要优化权重布局，无法放下所有窗口时在建链前报错。只选择实际需要的路由精度，A8W8 共享专家不需要额外的 A8W8 路由视图。
+- `draft` 可覆盖 `hidden`、`num_experts`、`num_topk`、`intermediate_hidden`、`num_shared_experts` 和 `modes`。省略的字段继承主模型值。省略 `draft` 时只创建主模型，`owner.draft` 为 `None`。两边共用进程组和 W4 的变长与乘权设置。用 `draft["num_max_tokens_per_rank"]` 单独指定草稿容量，默认继承主模型容量。各自的专家数都要能被 EP 整除。
+- 批量相同时可调用 `owner.prepare(bs)`，每卡行数必须在两个容量的交集内。不同批量用 `owner.main.prepare(main_bs)` 和 `owner.draft.prepare(draft_bs)` 分别准备。显式准备不等长批量时，本次范围内的等长视图（A8W8 或仅支持等长的旧版 A8W4）会暂停使用，直至各卡以相同批量重新准备。所有卡必须按同一顺序准备和执行相同模型、相同精度。不同模型的视图不可并发使用。
+- 低时延路径（LL）在同一 Mixed_model 会话中为每个命中 LL 的 W4 视图保留 38 MiB 的控制区及输入，独立维护路由、计数、调用代次与通信队列。有多个 LL 视图时串行共用两个专家结果回传区，每个区占用 `1024 × max(H × TopK) × 2` 字节。例如主模型和草稿模型均为 H5120、TopK 分别为 6 和 3，各有两种 W4 精度，四个视图总计占用 272 MiB。视图的 `symmetric_buffer_bytes` 仅统计私有区，会话计入共享区一次。
+- 共享回传区按实际发射顺序交替使用。每个向量核保存上次使用的物理区编号和字节数，在原有回收阶段恢复上次写入范围的段尾标记。模型切换不重新注册、不清空整个回传区、不增加跨卡同步。所有卡必须在同一工作流上按相同顺序使用各视图。单独创建的 LL 缓冲区仅为自身和普通回退路径分配空间。
+- 普通 MTE 为每个模型的每种精度保留独立通信窗口，避免切换时覆盖下一次调用所需的计数或跨机消息头。在 28 核和 32 核上，单模型多精度或主草模型的 MTE 与 LL 窗口总和超过 1 GiB 时，对支持分段的 W4 视图逐次减半物理行数，保留两个交替使用的回传区。28 核找到可行分区后，如果只缩小草稿模型窗口就能满足容量限制，会保留主模型的原始窗口，不额外增加草稿模型段数。输入和输出仍按完整容量分配。每个视图按实际物理行数重新计算工作区上界。分段需要优化权重布局，无法放下所有窗口时在建链前报错。只选择实际需要的路由精度，A8W8 共享专家不需要额外的 A8W8 路由视图。
 - 用 `owner.symmetric_buffer_bytes` 读取物理通信区总量。每个视图的 `workspace_bytes` 表示当前计划持有的临时区容量，不能将多个视图对同一张量的引用重复相加。两项均不包含模型权重、输入输出和框架缓存。普通 A8W4 在要求量化前乘权或变长时，仅为优化路径预留工作区。允许旧版布局的定长后乘场景仍预留两种布局中的较大值。实际切换到兼容布局或额外投影时可能另行申请。
 - 共享临时区只能串行使用。不同模型不得并发发射或并发回放图。显式调用 `retain_prepared_plan()` 会保留当前计划及其临时区，并使借用同一临时区的其他普通计划失效。需要再次准备这些计划时将分配新的工作区。保留多份计划可能增加常驻显存。共享期间不能启用依赖上次分发结果的 `enable_compute_replay()`。
 - 所有卡使用配套的 Python 包和原生扩展（协议 22），退出时在各卡同序调用 `owner.destroy()`，不要单独销毁模型视图。
 - 实机回归脚本为 `tests/w4a4/ll_draft_smoke.py`。默认分别改变以上三个维度，再同时改变三项。追加 `--case combined --large` 可验证示例中的两种形状，两个模型都开启两种 W4 精度。用 `torchrun --nproc-per-node=8 experiments/megamoe/tests/w4a4/ll_draft_smoke.py --case combined --large` 运行单机测试，提前设置可用的 `DEEPEP_SHMEM_ENDPOINT`。
 - 普通 MTE 回归入口为 `tests/w4a4/mte_draft_smoke.py`。同样设置对称内存端点。多机用 `--bs 64 --capacity 256` 跨过 7 位计数回绕，检查旧消息头是否影响下一轮。用 `--bs 8192` 检查多段回传、专家计数和两个模型的结果与独立执行是否一致。
 
-**将草稿模型挂到已创建的 Buffer**
+**后端选择和迁移**
 
-当主模型已经独立创建时，使用 `SymmBuffer(group, ..., base=target)` 借用主模型的运行时、锁和工作流。同一时间只挂载一个草稿模型。两者须在同一设备、使用相同的 EP 成员与顺序、同属量化或 BF16 类型。不能把 MixedLL 视图作为 base。普通 MTE 首次挂载必须在主模型准备执行计划或捕获计算图之前完成。所有 rank 同序挂载、交替执行，先销毁草稿模型，再销毁主模型。
+通过 `SymmBuffer.mixed_model(...)` 或同签名的 `Mixed_model(...)` 创建会话。原来的 `mixed_ll` 工厂已更名，`SymmBuffer(..., base=target)` 已移除。调用方在初始化时传入两个模型的配置，之后只销毁 owner。更换模型配置时重新创建会话。BF16 继续使用独立的 `SymmBuffer`，不再支持动态挂载。
 
-- 量化模型共享可复用的临时工作区。普通 MTE 在主模型已有窗口内划分两个独立区间，草稿需求不能超出原窗口容量。必要时对 W4 分段，解除挂载后仍保留分区，后续挂载需要相同配置。若需要更换草稿配置或一次确定两个模型的工作区上限，使用新的 `mixed_ll` 会话。两个 URMA 视图不能复用同一通信状态，草稿需要能切换到 MTE。分段后无法执行计算重放。其他模式若依赖计算重放，解除挂载后先执行一次完整前向。
-- LL 主模型会为草稿或普通回退预留额外区间。挂载 LL 草稿后，该区间用于草稿窗口，主模型不能再回退到该区域。已有图或显式保留的计划占用回退窗口时，挂载会被拒绝。两边需要同时使用 LL 或同时使用普通路径。
+为降低跨卡通信开销，主模型 A8W4 沿用普通缓冲区的自动选路。满足低时延条件时使用 LL。其他情况下，在硬件和形状允许时为 URMA 分配独立通信区，每次按协商的批量、共享权重类型和融合操作选择 URMA 或 MTE。各卡配置相同的 `DEEPEP_MEGAMOE_BACKEND=auto`，变长输入每次改变批量时先集体准备。显式设置 `mte` 可作为普通 MTE 对照。草稿模型不会分配 URMA 区域，按自身容量和硬件条件选用 MTE 或 LL。查看每次前向后的 `last_launched_backend` 和 `last_launched_ll` 确认实际执行路径。
+
+```text
+单进程通信区示意，按需分配
+[LL 私有区 ...][共享回传区][各视图的 MTE 窗口 ...] [主模型 URMA]
+└────────────────── 合计最多 1 GiB ────────────────┘
+计算工作区 = max(各视图的 MTE / LL 需求, 主模型完整容量的 URMA 需求)
+```
+
+URMA 只由主模型 A8W4 持有，整个会话可能超过 1 GiB。分段 MTE 按每段物理行数估算临时空间，URMA 仍按主模型最大行数计算。各卡须以相同顺序准备和执行，避免在同一工作区并发运行。
+
+在支持 URMA 的单机八卡上，设置可用的 `DEEPEP_SHMEM_ENDPOINT` 后按顺序运行下列对照。每个进程使用相同种子生成数据，先用各自独立的缓冲区计算，再用统一会话交替运行相同输入。同后端对照校验整卡和最差 token 的相对二范数误差均不超过 2%，同时记录相对纯 MTE 的差异。前乘权 URMA 和 MTE 的舍入及缩放规则不同，跨后端误差单独报告。逐卡检查专家计数、实际后端和临时区地址，计时只覆盖整次前向。每轮取最慢卡后计算 P50 和 P95。
+
+```bash
+for mode in mte auto ll; do
+    torchrun --standalone --nproc-per-node=8 experiments/megamoe/tests/w4a4/mixed_model_ep8.py \
+        --case "$mode" --tag "$mode" --output /tmp/megamoe-mixed-ep8 || exit 1
+done
+```
+
+**权重和图捕获**
+
 - 加载权重时，路由专家可用 `layout="a4w4_ll"` 或 `layout="a8w4_ll"`，共享专家用 `shared=True, layout="ll"` 做预转换，将内核需要的排列交给调用方管理。这套权重仅支持已注册的 LL 路径，切换到普通 MTE 时应另行准备对应布局。
 - 使用计算图时，所有 rank 先在捕获外调用 `prepare(bs)`，再用将要捕获的输入、权重和精度执行一次普通前向。首次前向会汇总每张卡的校验结果，任一卡权重不匹配时所有卡一起报错。修正后可重新预热。仅调用 `prepare` 不会完成 LL 权重协商。更换权重表示、调用 `invalidate_ll_weights()` 或重新准备且未复用 LL 协议时，需要在捕获前重新预热。
 - 共享工作区需要扩容时，先用候选工作区构造计划，所有 rank 准备成功后再切换。某张卡分配失败时，仍可按原来的 BS 使用已准备的主模型和草稿模型计划。
@@ -297,7 +312,7 @@ python experiments/megamoe/scripts/run_flash_ep64.py --hosts-file "$HOSTS_FILE" 
 
 入口只读取所选精度的配置。标准用例固定使用 SwiGLU、限幅 10.0、量化前乘权和容量 1024，不启用 RMSNorm。汇总性能时，控制机从共享目录读取各卡的 `kernel_samples.json`，核对实际内核和调度信息，逐轮重算 64 卡的最大时延，并校验 30 轮统计与保留的后 15 轮逐卡样本。请保留各卡的原始文件直至汇总完成。
 
-完整结果写入 `benchmark-runs/flash_ep64_<编号>.json`，其中 `case_count=24`（仅筛选一个精度时为 12）。混合精度层间切换由 `tests/w4a4/mixed_ll_ep64.py` 单独验证。
+完整结果写入 `benchmark-runs/flash_ep64_<编号>.json`，其中 `case_count=24`（仅筛选一个精度时为 12）。混合精度层间切换由 `tests/w4a4/mixed_model_ep64.py` 单独验证。
 
 #### 共享专家策略
 

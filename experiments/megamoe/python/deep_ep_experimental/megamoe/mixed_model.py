@@ -20,15 +20,15 @@ def _modes(names):
 
 
 class _View(api.SymmBuffer):
-    _ll_view = True
+    _mixed_view = True
+
+    def __init__(self, *args, draft, **kwargs):
+        # Backend selection happens in the buffer constructor, before allocation.
+        self._is_draft = draft
+        super().__init__(*args, **kwargs)
 
     def destroy(self):
-        raise RuntimeError("Destroy the mixed_ll owner, not an individual layer")
-
-
-class _DualView(_View):
-    # Only dual sessions may partition an oversized 32-core MTE window.
-    _dual_view = True
+        raise RuntimeError("Destroy the mixed_model owner, not an individual layer")
 
 
 class _Views:
@@ -51,7 +51,7 @@ class _Views:
             error = None
             try:
                 runtime.ensure_alive()
-                integer("BS", bs, 1, first.num_max_tokens_per_rank)
+                integer("BS", bs, 1, min(v.num_max_tokens_per_rank for v in self._layers))
                 if type(reuse_ll) is not bool:
                     raise TypeError("reuse_ll must be bool")
             except Exception as failure:
@@ -113,23 +113,22 @@ class _Model(_Views):
         self._scope = scope
         self.a8w4 = self.a4w4 = self.a8w8 = None
         shared = shape["num_shared_experts"]
-        view_type = _DualView if scope is not None else _View
         for name in modes:
             w4 = name != "a8w8"
-            view = view_type(
+            view = _View(
                 group,
                 **dict(shape, num_shared_experts=shared if w4 else 0),
                 **common,
+                draft=scope == "draft",
                 mma_type=_MMA[name],
                 variable_token_counts=variable_token_counts if w4 else False,
                 route_weight_before_quant=route_weight_before_quant if w4 else False,
             )
-            view._ll_draft = scope == "draft"
             setattr(self, name, view)
         self._layers = tuple(getattr(self, name) for name in modes)
 
 
-def _layout_views(views, dual, budget):
+def _layout_views(views, budget):
     """Keep private LL prefixes contiguous, followed by one physical result pair.
 
     Ordinary Wave windows are outside the registered region. Account for the
@@ -146,16 +145,16 @@ def _layout_views(views, dual, budget):
         stride = max(pairs) // 2
         saved = sum(pairs) - 2 * stride
     windows = tuple((v._mte_symm_bytes, v._wave_rows) for v in views)
-    if dual:
+    if sum(size for size, _ in windows) > budget + saved:
         # The partitioner counts a result pair per LL view. Only one pair is
         # physical, so credit the saved bytes for both candidate layouts.
         available = budget + saved
         partition = api._partition_windows(views, available)
-        if partition != windows and views[0]._use_28_core:
+        if views[0]._use_28_core and any(v._is_draft for v in views):
             # Keep the main model's full windows when the draft's existing
             # split suffices. Never add extra draft passes to achieve this.
             keep_main = tuple(
-                small if v._ll_draft else original for v, original, small in zip(views, windows, partition)
+                small if v._is_draft else original for v, original, small in zip(views, windows, partition)
             )
             if sum(size for size, _ in keep_main) <= available:
                 partition = keep_main
@@ -184,32 +183,35 @@ def _layout_views(views, dual, budget):
     return total, windows
 
 
-class MixedLL(_Views):
+class Mixed_model(_Views):
     """Own one runtime, with independent inputs, epochs and plans per model and precision."""
 
     def __init__(
         self,
         group,
-        experts,
-        capacity,
-        topk,
+        num_experts,
+        num_max_tokens_per_rank,
+        num_topk,
         hidden,
-        intermediate,
-        shared,
-        ranks_per_node,
-        timeout,
-        variable_token_counts,
-        route_weight_before_quant,
-        modes,
+        intermediate_hidden,
+        num_shared_experts=1,
         *,
-        draft=None,
+        ranks_per_node=None,
+        timeout=120,
+        variable_token_counts: bool | None = None,
+        route_weight_before_quant: bool = True,
+        modes: tuple[str, ...] = ("a8w4", "a4w4", "a8w8"),
+        draft: dict | None = None,
     ):
+        if ranks_per_node is None:
+            ranks_per_node = min(group.size(), 8)
         shape = dict(
+            num_max_tokens_per_rank=num_max_tokens_per_rank,
             hidden=hidden,
-            num_experts=experts,
-            num_topk=topk,
-            intermediate_hidden=intermediate,
-            num_shared_experts=shared,
+            num_experts=num_experts,
+            num_topk=num_topk,
+            intermediate_hidden=intermediate_hidden,
+            num_shared_experts=num_shared_experts,
         )
         error = None
         selected = draft_modes = None
@@ -235,7 +237,6 @@ class MixedLL(_Views):
         collective_check(group, "mixed modes", error, (selected, draft_modes))
 
         common = dict(
-            num_max_tokens_per_rank=capacity,
             ranks_per_node=ranks_per_node,
             timeout=timeout,
             variable_token_counts=variable_token_counts,
@@ -252,9 +253,19 @@ class MixedLL(_Views):
         self.a8w4, self.a4w4, self.a8w8 = self.main.a8w4, self.main.a4w4, self.main.a8w8
         self._lock = self._layers[0]._lock
         dual = draft is not None
+        backend = "mte"
         error = windows = None
         try:
-            total, windows = _layout_views(self._layers, dual, 1 << 30)
+            # Keep the entire MTE/LL prefix within the device's 1 GiB limit.
+            # Only main A8W4 can own URMA. Its queue metadata follows all views,
+            # including the shared LL result banks and the main MTE fallback.
+            total, windows = _layout_views(self._layers, 1 << 30)
+            urma = self.main.a8w4
+            if urma is not None and urma._urma_capable:
+                backend = "urma"
+                urma._urma_heap_offset = total
+                total += urma._urma_symm_bytes
+                windows = (*windows, ("urma", urma._urma_heap_offset, urma._urma_symm_bytes))
         except Exception as failure:
             error = str(failure)
         collective_check(group, "mixed partition", error, windows)
@@ -275,7 +286,7 @@ class MixedLL(_Views):
         except Exception as failure:
             error = str(failure)
         collective_check(group, "mixed workspace", error)
-        self._runtime = api._MegaRuntime(group, total, timeout)
+        self._runtime = api._MegaRuntime(group, total, timeout, backend=backend)
         bound = []
         try:
             for view in self._layers:

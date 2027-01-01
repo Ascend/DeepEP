@@ -70,23 +70,6 @@ def _matching_hccl(dist, group):
     return pg
 
 
-def _same_group_members(left, right):
-    """Prove that a base and child use the same ordered EP membership."""
-    if left is right:
-        return True
-    if isinstance(left, StoreGroup) or isinstance(right, StoreGroup):
-        return False
-    try:
-        import torch.distributed as dist
-
-        getter = getattr(dist, "get_process_group_ranks", None)
-        if getter is None:
-            return False
-        return tuple(getter(left)) == tuple(getter(right))
-    except (AttributeError, RuntimeError, TypeError):
-        return False
-
-
 class _MegaRuntime(Runtime):
     _megamoe = True
 
@@ -163,7 +146,7 @@ def _partition_windows(views, budget):
 
     When the original windows do not fit, use the existing two-bank W4
     protocol. Halve the physical rows as for single-model Wave plans.
-    This is a sizing query only: a failed child attach must not change its base.
+    Compute the full layout before allocating the session.
     """
     original = tuple((v._mte_symm_bytes, v._wave_rows) for v in views)
     if sum(n for n, _ in original) <= budget:
@@ -228,27 +211,20 @@ class SymmBuffer:
     Ordinary MTE supports capacities up to 65536 for both W4 modes, subject
     to symmetric window and workspace limits. Above 1024, both modes default
     to routing weights applied after GMM2.
-    compact_prefill=True selects two-bank segmented W4 MTE above 1024
-    rows. False preserves the previous policy. None keeps the original
-    full-window-first policy on 28 cores and automatically compacts eligible
-    large MTE windows on 32 cores, without overriding LL or URMA.
+    W4 MTE prefill automatically prefers full windows on 28 cores and
+    compact windows for eligible large batches on 32 cores.
     Shared experts never use route weights.
     Differentiable BF16 forwards retain independent states for their backwards.
     """
 
-    _ll_view = False
-    _dual_view = False
-    _ll_draft = False
+    _mixed_view = False
+    _is_draft = False
     _workspace_peers = None
-    _attached = False
     _destroyed = False
-    _pinned_fallback = False
-    _ll_registration_failed = False
     _ll_heap_offset = 0
     _ll_results_offset = 0
     _ll_bank_stride = 0
     _wave_rows = 0
-    _child_window = None
 
     def _ll_span(self):
         # Addressable from this view, including intervening private prefixes.
@@ -257,7 +233,7 @@ class SymmBuffer:
         return self._mte_symm_bytes
 
     @staticmethod
-    def mixed_ll(
+    def mixed_model(
         group,
         num_experts,
         num_max_tokens_per_rank,
@@ -273,11 +249,13 @@ class SymmBuffer:
         modes: tuple[str, ...] = ("a8w4", "a4w4", "a8w8"),
         draft: dict | None = None,
     ):
-        """Share one MTE session across .a4w4/.a8w4 (S0/S1) and .a8w8 (S0).
+        """Plan serial MTE, URMA and LL resources for one or two quantized models.
 
         Pass draft as a dict to add a second model. Override hidden, num_experts,
-        num_topk, intermediate_hidden, num_shared_experts or modes there. Omitted
-        fields inherit the main model's settings. Both use the same token capacity.
+        num_topk, intermediate_hidden, num_shared_experts, num_max_tokens_per_rank
+        or modes there. Omitted fields inherit the main model's settings.
+        Only main A8W4 may select URMA, following the ordinary automatic policy.
+        A joint prepare must fit both capacities.
         owner.main.a8w4 (also owner.a8w4) and owner.draft.a8w4 share transient
         scratch on one serial stream, with separate inputs and plans. LL views
         also share one result pair sized for the largest H * top-k. View
@@ -290,11 +268,9 @@ class SymmBuffer:
         any count changes. A8W8 requires an equal-size prepare. Submit modes
         in the same order on all ranks and destroy the owner when finished.
         """
-        from .mixed_ll import MixedLL
+        from .mixed_model import Mixed_model
 
-        if ranks_per_node is None:
-            ranks_per_node = min(group.size(), 8)
-        return MixedLL(
+        return Mixed_model(
             group,
             num_experts,
             num_max_tokens_per_rank,
@@ -302,11 +278,11 @@ class SymmBuffer:
             hidden,
             intermediate_hidden,
             num_shared_experts,
-            ranks_per_node,
-            timeout,
-            variable_token_counts,
-            route_weight_before_quant,
-            modes,
+            ranks_per_node=ranks_per_node,
+            timeout=timeout,
+            variable_token_counts=variable_token_counts,
+            route_weight_before_quant=route_weight_before_quant,
+            modes=modes,
             draft=draft,
         )
 
@@ -331,8 +307,6 @@ class SymmBuffer:
         save_dispatched_x: bool = True,
         route_weight_before_quant: bool | None = None,
         variable_token_counts: bool | None = None,
-        base: SymmBuffer | None = None,
-        compact_prefill: bool | None = None,
     ):
         import torch
         import torch.distributed as dist
@@ -374,22 +348,12 @@ class SymmBuffer:
                 raise ValueError("Only SwiGLU with fp8xfp4, fp4xfp4, fp8xfp8 or bf16xbf16 is supported")
             from .backend import (
                 default_preweight,
-                get_backend_override,
                 ll_eligible,
                 mte_config_supported,
                 select_session_backend,
                 urma_config_supported,
             )
 
-            if compact_prefill is not None and type(compact_prefill) is not bool:
-                raise TypeError("compact_prefill must be bool or None")
-            if compact_prefill is True and (
-                mma_type not in ("fp8xfp4", "fp4xfp4")
-                or hidden % 256
-                or num_max_tokens_per_rank <= 1024
-                or get_backend_override() == "urma"
-            ):
-                raise ValueError("compact_prefill requires aligned W4 MTE with capacity above 1024")
             if activation == "swiglu_soft_clamp" and mma_type != "fp8xfp4":
                 raise ValueError("Soft clamp requires FP8xFP4")
             if route_weight_before_quant is None:
@@ -450,9 +414,10 @@ class SymmBuffer:
                     require_optimized=route_weight_before_quant or variable_token_counts,
                     postweighted_28=self._use_28_core and not route_weight_before_quant,
                 )
-                if self._ll_view or activation == "swiglu_soft_clamp" or compact_prefill is True:
-                    if not mte_capable:
-                        raise ValueError("The requested transport requires a native MTE plan")
+                force_mte = self._is_draft or activation == "swiglu_soft_clamp"
+                if (self._mixed_view or force_mte) and not mte_capable:
+                    raise ValueError("The requested transport requires a native MTE plan")
+                if force_mte:
                     session_backend = "mte"
                 urma_capable = session_backend == "urma"
                 if (
@@ -499,52 +464,6 @@ class SymmBuffer:
                 raise ValueError("Training and receive-capacity settings require bf16xbf16")
             if ranks_per_node and size % ranks_per_node:
                 raise ValueError("ranks_per_node must divide EP (contiguous node-major ranks)")
-            if base is not None:
-                if self._ll_view:
-                    raise ValueError("base cannot be combined with mixed_ll views")
-                if not isinstance(base, SymmBuffer) or base._ll_view or not base._owns_runtime:
-                    raise TypeError("base must be a primary MegaMoE SymmBuffer")
-                base._check_ready()
-                if base._attached:
-                    raise ValueError("A base SymmBuffer already has an attached buffer")
-                if base._device != torch.device(f"npu:{npu_api().current_device()}"):
-                    raise ValueError("base must be on the current device")
-                if getattr(base._plan, "compute_replay_enabled", False):
-                    raise ValueError("Disable compute replay before attaching another buffer")
-                base_size = base.group.size() if isinstance(base.group, StoreGroup) else dist.get_world_size(base.group)
-                base_rank = base.group.rank() if isinstance(base.group, StoreGroup) else dist.get_rank(base.group)
-                cur_rank = group.rank() if isinstance(group, StoreGroup) else dist.get_rank(group)
-                if base_size != size or base_rank != cur_rank:
-                    raise ValueError("base SymmBuffer must match this EP group rank and world size")
-                if not _same_group_members(base.group, group):
-                    raise ValueError("base SymmBuffer must use the same ordered EP group members")
-                # BF16 and quantized buffers initialize different runtimes. A8W4 and A4W4 can share one.
-                base_is_bf16 = base.mma_type == "bf16xbf16"
-                if base_is_bf16 != is_bf16:
-                    raise ValueError("base SymmBuffer precision family must match (quantized vs bf16)")
-                if use_ll and not base.uses_ll:
-                    raise ValueError("LL SymmBuffer with base= requires a base SymmBuffer with LL enabled")
-                if use_ll and base._pinned_fallback:
-                    raise ValueError("An LL child cannot overwrite a captured or retained fallback window")
-                if not is_bf16 and not use_ll:
-                    if base._session_backend == "mte" and session_backend == "urma":
-                        if not mte_capable:
-                            raise ValueError("Cannot attach a URMA-only SymmBuffer to an MTE base SymmBuffer")
-                        session_backend = "mte"
-                        urma_capable = False
-                    elif base._urma_capable and urma_capable:
-                        # Two URMA views sharing the same symmetric URMA heap offset
-                        # deadlock on device because their URMA plan metadata collides.
-                        if mte_capable:
-                            session_backend = "mte"
-                            urma_capable = False
-                        else:
-                            raise ValueError(
-                                "Cannot attach a URMA-only SymmBuffer to a URMA base SymmBuffer "
-                                "sharing the same URMA window"
-                            )
-                    if base.uses_ll:
-                        raise ValueError("Non-LL SymmBuffer cannot attach to an LL-only base SymmBuffer")
         except (TypeError, ValueError, ImportError, RuntimeError) as failure:
             error = str(failure)
         # 在进入 SHMEM 之前共同校验布局，不能各 rank 各自选择通信偏移。
@@ -568,15 +487,12 @@ class SymmBuffer:
             variable_token_counts,
             self._allow_legacy,
             self._use_28_core,
-            compact_prefill,
             session_backend,
             use_ll,
             urma_clos,
         )
-        if self._ll_view:
-            config += ("mixed_ll",)
-        if base is not None:
-            config += ("base", getattr(base, "_session_backend", None), getattr(base, "_use_ll", None))
+        if self._mixed_view:
+            config += ("mixed_model",)
         collective_check(group, "configuration", error, config)
         ext = _extension()
         mte_symm_bytes = 0
@@ -611,30 +527,25 @@ class SymmBuffer:
                 req_opt = mma_type == "fp4xfp4" or route_weight_before_quant or variable_token_counts
                 # Fix the physical window once at construction. All ranks must
                 # use the same offsets, even when preparing different local BS.
-                eligible = mma_type in ("fp8xfp4", "fp4xfp4") and not use_ll and not urma_capable and hidden % 256 == 0
+                eligible = (
+                    mma_type in ("fp8xfp4", "fp4xfp4")
+                    and not use_ll
+                    and (not urma_capable or self._mixed_view)
+                    and hidden % 256 == 0
+                )
                 # Keep the legacy and routed-only replay paths when the caller
                 # did not explicitly request optimized weights. Mixed sessions
                 # have their own partition budget and must not be resized here.
-                single = not self._ll_view and num_max_tokens_per_rank > 1024
-                primary = base is None or bool(base._wave_rows)
+                single = not self._mixed_view and num_max_tokens_per_rank > 1024
+                # 28 cores try the full window and prefix reuse before segmenting.
                 prefer_compact = (
                     eligible
                     and single
-                    and (
-                        compact_prefill is True
-                        or (
-                            compact_prefill is None
-                            # On 28 cores try the full window and prefix reuse before segmenting.
-                            and not self._use_28_core
-                            and primary
-                            and num_max_tokens_per_rank >= 4096
-                            and (mma_type == "fp4xfp4" or (num_shared_experts and not self._allow_legacy))
-                        )
-                    )
+                    and not self._use_28_core
+                    and num_max_tokens_per_rank >= 4096
+                    and (mma_type == "fp4xfp4" or (num_shared_experts and not self._allow_legacy))
                 )
-                can_slice = eligible and (
-                    self._use_28_core or self._dual_view or (single and compact_prefill is not False)
-                )
+                can_slice = eligible and (self._use_28_core or self._mixed_view or single)
                 if prefer_compact:
                     # Keep two physical BF16 return banks within 1 GiB even
                     # for high fan-out shapes. buffer_size also checks metadata.
@@ -672,7 +583,7 @@ class SymmBuffer:
                             mte_rows = (mte_rows + parts - 1) // parts
                             self._wave_rows = mte_rows
                 except RuntimeError:
-                    if not urma_capable:
+                    if not urma_capable or self._mixed_view:
                         raise
                     lo, hi, best_tok, best_bytes = 1, num_max_tokens_per_rank, 0, 0
                     while lo <= hi:
@@ -719,25 +630,15 @@ class SymmBuffer:
             # In auto mode an ordinary forward may still be requested with
             # external input, RMSNorm or a different weight layout. Keep its
             # symmetric address range disjoint from the LL epoch words.
-            if use_ll and not self._ll_view and base is None and mte_config_supported(*shape):
+            if use_ll and not self._mixed_view and mte_config_supported(*shape):
                 fallback_bytes = int(
                     ext.buffer_size(
                         size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden, True, **a4_size
                     )
                 )
-            if use_ll and not self._ll_view and base is None:
-                # Reserve headroom for either Wave fallback or one child LL view
-                # (e.g. DSpark draft) sharing this runtime via base=.
-                ll_spare = min(mte_symm_bytes, max(0, (1 << 30) - mte_symm_bytes))
-                extra_bytes = max(fallback_bytes, ll_spare)
-                capacity = mte_symm_bytes + urma_symm_bytes + extra_bytes
-            else:
-                capacity = mte_symm_bytes + urma_symm_bytes + fallback_bytes
-        self._owns_runtime = base is None and not self._ll_view
-        self._shared_base = base
-        self._ll_heap_end = mte_symm_bytes if (use_ll and base is None and not self._ll_view) else 0
-        self._urma_heap_offset = base._mte_symm_bytes if base is not None else mte_symm_bytes
-        self._lock = base._lock if base is not None else threading.Lock()
+            capacity = mte_symm_bytes + urma_symm_bytes + fallback_bytes
+        self._urma_heap_offset = mte_symm_bytes
+        self._lock = threading.Lock()
         self._device = torch.device(f"npu:{npu_api().current_device()}")
         self._plan = self._plan_bs = None
         self._plans_by_key = OrderedDict()
@@ -780,105 +681,25 @@ class SymmBuffer:
         self._ll_graph_panels = {}
         self.x = self.x_sf = self.topk_idx = self.topk_weights = None
         error = None
-        partition = None
         try:
-            base_bound = 0
-            if base is not None:
-                base_cap = int(base._runtime.native.capacity)
-                if is_bf16:
-                    if capacity > base_cap:
-                        raise ValueError(f"base SymmBuffer capacity {base_cap} < required {capacity}")
-                elif use_ll:
-                    # All ranks must drain prior Wave writes before registering
-                    # a child over the parent's optional fallback interval.
-                    if base._fallback_bytes:
-                        npu_api().current_stream(base._runtime.device).synchronize()
-                        base._runtime.stream.synchronize()
-                    if base._ll_heap_end + mte_symm_bytes > base_cap:
-                        raise ValueError(
-                            f"base SymmBuffer has insufficient LL headroom: "
-                            f"{base._ll_heap_end} + {mte_symm_bytes} > {base_cap}"
-                        )
-                else:
-                    if mte_capable:
-                        # Never move live peer addresses. A reattachment may
-                        # reuse only a previously reserved, identical layout.
-                        if base._child_window is not None:
-                            previous, partition = base._child_window
-                            if previous != config:
-                                raise ValueError("A different draft MTE layout needs a new owner")
-                        else:
-                            if mte_symm_bytes > base._mte_symm_bytes:
-                                raise ValueError("Draft MTE window exceeds the base MTE window")
-                            if base._plan or base._plans_by_key or base._graph_plans or base._mte_context is not None:
-                                raise ValueError("Attach an ordinary MTE child before preparing the base")
-                            partition = _partition_windows((base, self), base._mte_symm_bytes)
-                        if not base._urma_capable:
-                            base_bound = base._workspace_bound(rows=partition[0][1])
-                        self._set_window(partition[1])
-                        self._ll_heap_offset = base._ll_heap_offset + partition[0][0]
-                        prefix_ws = 0
-                    if urma_capable and urma_symm_bytes > base._urma_symm_bytes:
-                        raise ValueError(
-                            f"base SymmBuffer URMA window {base._urma_symm_bytes} < required {urma_symm_bytes}"
-                        )
             self.allocate_inputs()
-            if not is_bf16 and not urma_capable and hasattr(ext, "max_workspace_bytes"):
-                ws_bytes = max(self._workspace_bound(), prefix_ws)
-                # MixedLL sizes all views before allocating the owner's high-water mark.
-                self._workspace_size = ws_bytes
-                ws_bytes = max(ws_bytes, base_bound)
-                if ws_bytes > 0 and not self._ll_view:
-                    base_ws = None if base is None else base._shared_workspace
-                    if base_ws is not None and base_ws.numel() >= ws_bytes:
-                        self._shared_workspace = base_ws
-                    else:
-                        self._shared_workspace = torch.empty((ws_bytes,), dtype=torch.uint8, device=self._device)
+            if not is_bf16 and (self._mixed_view or not urma_capable) and hasattr(ext, "max_workspace_bytes"):
+                self._workspace_size = max(self._workspace_bound(), prefix_ws)
+                if self._workspace_size and not self._mixed_view:
+                    self._shared_workspace = torch.empty(
+                        (self._workspace_size,), dtype=torch.uint8, device=self._device
+                    )
 
         except Exception as failure:
             error = str(failure)
         # 输入分配失败先通知所有 rank，再进入 SHMEM，避免其他 rank 已在建链等待。
-        layout = partition if partition is not None else (bool(prefix_ws) if self._wave_rows else None)
+        layout = bool(prefix_ws) if self._wave_rows else None
         collective_check(group, "input allocation", error, layout)
         runtime_kwargs = dict(bf16=is_bf16, debug_collectives=debug_collectives)
         if session_backend != "mte":
             runtime_kwargs["backend"] = session_backend
-        if self._ll_view:
+        if self._mixed_view:
             # The owner will partition the symmetric window after collective sizing.
-            return
-        if base is not None:
-            if partition is not None and base._child_window is None:
-                base._set_window(partition[0])
-                base._workspace_size = base_bound
-                base._child_window = (config, partition)
-            self._runtime = base._runtime
-            self._base_fallback_bytes = base._fallback_bytes
-            if use_ll:
-                offset = base._ll_heap_end
-                self._ll_heap_offset = offset
-                overlaps_fallback = offset < base._mte_symm_bytes + base._fallback_bytes
-                try:
-                    self._ll_draft = True
-                    self._bind_window(bound=(base,))
-                except BaseException:
-                    # Some ranks may already have cleared the parent's fallback
-                    # counters. Its cached plans cannot resume with mismatched epochs.
-                    if overlaps_fallback:
-                        base._ll_registration_failed = True
-                    self._clear_layer_resources()
-                    raise
-                base._ll_heap_end = offset + mte_symm_bytes
-                # Disable base fallback if this child LL window overlaps base's fallback range.
-                if overlaps_fallback:
-                    base._fallback_bytes = 0
-                    base._agreed_ll = None
-            # Publish only after every rank has finished allocation and registration.
-            if not is_bf16:
-                shared = self._shared_workspace if self._shared_workspace is not None else base._shared_workspace
-                if base._shared_workspace is not None and base._shared_workspace is not shared:
-                    base._drop_workspace_plans(base._shared_workspace)
-                _share_workspace((base, self), shared)
-            base._attached = True
             return
         self._runtime = _MegaRuntime(group, capacity, timeout, **runtime_kwargs)
         if use_ll:
@@ -939,10 +760,10 @@ class SymmBuffer:
         """Exchange validation failures and capabilities in the same first collective."""
         self._agreed_ll = self._ll_prepacked = None
         local = (ready, error, legacy, prepacked) if prepacked else (ready, error, legacy)
-        if self._ll_view:
+        if self._mixed_view:
             # Check model and precision in the existing warmup exchange. There
             # is no exchange when alternating already warmed LL views.
-            local += (self._ll_heap_offset, self._ll_draft, self.mma_type)
+            local += (self._ll_heap_offset, self._is_draft, self.mma_type)
         if isinstance(self.group, StoreGroup):
             choices = self.group.all_gather(local, "LL forward capabilities")
         else:
@@ -952,12 +773,12 @@ class SymmBuffer:
             dist.all_gather_object(choices, local, group=self.group)
         # Mixed views append their three identity fields after the optional
         # pre-conversion flag. Compare the suffix independently of the flag.
-        if self._ll_view and any(value[-3:] != choices[0][-3:] for value in choices):
+        if self._mixed_view and any(value[-3:] != choices[0][-3:] for value in choices):
             raise ValueError("LL warmup: ranks disagree on the mixed model or precision")
 
         # Pre-converted and ordinary handles must join this same first
         # collective. Reject mixed representations after all ranks join it.
-        ordinary_fields = 6 if self._ll_view else 3
+        ordinary_fields = 6 if self._mixed_view else 3
         if any((len(value) > ordinary_fields and bool(value[3])) != prepacked for value in choices):
             raise ValueError("LL warmup: ranks disagree on pre-converted weight layout")
         failures = [f"rank={rank}: {value[1]}" for rank, value in enumerate(choices) if value[1]]
@@ -995,7 +816,7 @@ class SymmBuffer:
             self.mma_type,
             self._ll_heap_offset,
             self._mte_symm_bytes,
-            self._ll_draft,
+            self._is_draft,
             self._ll_results_offset,
             self._ll_bank_stride,
         )
@@ -1037,7 +858,7 @@ class SymmBuffer:
                 name,
                 self.hidden,
                 self.num_topk,
-                self._ll_draft,
+                self._is_draft,
                 *((self._ll_results_offset, self._ll_bank_stride, not bound) if self._ll_bank_stride else ()),
             )
             return lane.target().hex()
@@ -1131,30 +952,35 @@ class SymmBuffer:
             self._mte_symm_bytes, self._wave_rows = window
             self._prefix_capable = False
 
-    def _workspace_bound(self, *, rows=None):
-        if rows is None:
-            rows = self._wave_rows
+    def _workspace_bound(self, *, fallback=False, shared_intermediate=0):
+        """MTE uses physical rows, URMA needs the full logical capacity even after MTE segmentation."""
         world = self.group.size()
-        return int(
-            _extension().max_workspace_bytes(
-                self.hidden,
-                self.intermediate_hidden,
-                self.num_topk,
-                self.num_experts // world,
-                world,
-                rows or self.num_max_tokens_per_rank,
-                self.mma_type in ("fp8xfp4", "fp4xfp4"),
-                self.num_shared_experts,
-                self.ranks_per_node,
-                self.route_weight_before_quant,
-                self.variable_token_counts,
-                False,
-                0,
-                **({"is_a4w4": True} if self.mma_type == "fp4xfp4" else {}),
-                **({"native_ll": True} if self.uses_ll else {}),
-                **({"banked": True} if rows else {}),
-            )
+        rows = self._wave_rows
+        query = _extension().max_workspace_bytes
+        shape = (self.hidden, self.intermediate_hidden, self.num_topk, self.num_experts // world, world)
+        options = (
+            self.mma_type in ("fp8xfp4", "fp4xfp4"),
+            self.num_shared_experts,
+            self.ranks_per_node,
+            self.route_weight_before_quant,
+            self.variable_token_counts,
         )
+        split = bool(rows and self._urma_capable)
+        size = query(
+            *shape,
+            rows or self.num_max_tokens_per_rank,
+            *options,
+            self._urma_capable and not split,
+            shared_intermediate,
+            True,
+            **({"is_a4w4": True} if self.mma_type == "fp4xfp4" else {}),
+            **({"native_ll": True} if self.uses_ll and not fallback else {}),
+            **({"banked": True} if rows else {}),
+        )
+        if split:
+            urma = query(*shape, self.num_max_tokens_per_rank, *options, True, shared_intermediate, False)
+            size = max(size, urma)
+        return int(size)
 
     def allocate_inputs(self):
         """Legacy idempotent helper. Inputs are already allocated by the constructor."""
@@ -1237,9 +1063,9 @@ class SymmBuffer:
             if raw_urma_clos not in ("", "0", "1") or (raw_urma_clos == "1") != getattr(self, "_urma_clos", False):
                 raise ValueError("DEEPEP_MEGAMOE_URMA_CLOS changed after SymmBuffer initialization")
         protocol = None
-        if self._ll_view and not self.variable_token_counts and prepared is not None and not prepared.all_equal:
+        if self._mixed_view and not self.variable_token_counts and prepared is not None and not prepared.all_equal:
             raise ValueError("This mixed view requires equal BS. Call owner.prepare on all ranks with the same BS")
-        if self._ll_view and self.variable_token_counts and (prepared is None or prepared.all_equal):
+        if self._mixed_view and self.variable_token_counts and (prepared is None or prepared.all_equal):
             # Equal-size mixed sessions can cycle prewarmed sizes.
             protocol = (bs, True)
         elif prepared is not None and call_backend == "mte":
@@ -1251,8 +1077,6 @@ class SymmBuffer:
                 raise ValueError("Legacy A8W4 weights require fixed counts and post-GMM2 weighting")
             if self.variable_token_counts and (prepared is None or not prepared.all_equal or bs != prepared.local_bs):
                 raise ValueError("Legacy A8W4 weights need equal BS. Call prepare on all ranks or use fixed counts")
-        if capturing and fallback:
-            self._pinned_fallback = True
         plan_key = (bs, call_backend, force_s0_mte, fallback, protocol, legacy)
         if staged_workspace is not None and plan_key in self._retained_plan_keys:
             staged_workspace = None
@@ -1294,27 +1118,7 @@ class SymmBuffer:
                     or (not fallback and (self._urma_capable or self._workspace_peers))
                 )
             ):
-                needed_shared_ws = int(
-                    ext.max_workspace_bytes(
-                        self.hidden,
-                        self.intermediate_hidden,
-                        self.num_topk,
-                        self.num_experts // self.group.size(),
-                        self.group.size(),
-                        self._wave_rows or self.num_max_tokens_per_rank,
-                        self.mma_type in ("fp8xfp4", "fp4xfp4"),
-                        self.num_shared_experts,
-                        self.ranks_per_node,
-                        self.route_weight_before_quant,
-                        self.variable_token_counts,
-                        self._urma_capable,
-                        shared_intermediate,
-                        True,
-                        **({"is_a4w4": True} if self.mma_type == "fp4xfp4" else {}),
-                        **({"native_ll": True} if self.uses_ll and not fallback else {}),
-                        **({"banked": True} if self._wave_rows else {}),
-                    )
-                )
+                needed_shared_ws = self._workspace_bound(fallback=fallback, shared_intermediate=shared_intermediate)
                 if needed_shared_ws > 0 and (
                     workspace_hint is None
                     or getattr(workspace_hint, "numel", lambda: getattr(workspace_hint, "data").size)()
@@ -1447,9 +1251,9 @@ class SymmBuffer:
         paths; forwards without a prepare() keep the capacity-based fallback.
         """
         # An invalid local BS must still participate in the collective.
-        # MixedLL already checked every LL view in scope. The view gathering
+        # Mixed_model already checked every LL view in scope. The view gathering
         # the counts can itself be a Wave-only model with no LL agreement.
-        keep_ll = reuse_ll is True and (self._ll_view or self._agreed_ll is True)
+        keep_ll = reuse_ll is True and (self._mixed_view or self._agreed_ll is True)
         payload = (error, 0 if error else int(bs), keep_ll)
         if scope is not None:
             payload += (scope,)
@@ -1497,22 +1301,22 @@ class SymmBuffer:
                 raise RuntimeError("Call prepare collectively before graph capture")
             try:
                 self._check_ready()
-                if self._ll_view and self._prepared_protocol is not None and not self._prepared_protocol.all_equal:
+                if self._mixed_view and self._prepared_protocol is not None and not self._prepared_protocol.all_equal:
                     raise ValueError("Use owner.prepare on all ranks to change a variable-size mixed session")
                 integer("BS", bs, 1, self.num_max_tokens_per_rank)
                 if type(reuse_ll) is not bool:
                     raise TypeError("reuse_ll must be bool")
             except Exception as failure:
                 error = str(failure)
-            signature = (self.mma_type, self._ll_heap_offset, self._ll_draft, bs) if self._ll_view else bs
+            signature = (self.mma_type, self._ll_heap_offset, self._is_draft, bs) if self._mixed_view else bs
             prepared = None
             keep_ll = False
-            if self.variable_token_counts and not self._ll_view and self.mma_type in ("fp8xfp4", "fp4xfp4"):
+            if self.variable_token_counts and not self._mixed_view and self.mma_type in ("fp8xfp4", "fp4xfp4"):
                 # One collective reports failures and agrees the protocol bound.
                 prepared, keep_ll = self._negotiate_protocol(error, bs, reuse_ll)
             else:
                 collective_check(self.group, "prepare", error, signature)
-                if self._ll_view and self.variable_token_counts:
+                if self._mixed_view and self.variable_token_counts:
                     prepared = _PreparedProtocol(bs, bs, True, bs, bs)
             candidate = None
             try:
@@ -1553,8 +1357,6 @@ class SymmBuffer:
             self._check_ready()
             if self.mma_type == "bf16xbf16" or self._plan is None:
                 raise RuntimeError("Prepare a quantized MegaMoE plan before retaining it")
-            if self._plan_key[3]:
-                self._pinned_fallback = True
             retained_ws = getattr(self._plan, "workspace_tensor", None)
             if retained_ws is not None:
                 for view in self._workspace_peers or (self,):
@@ -1598,8 +1400,8 @@ class SymmBuffer:
         if self._ll_bank_stride:
             # Only the owner accounts for the shared pair.
             return _extension()._ll_control_bytes
-        if self._ll_view or not getattr(self, "_owns_runtime", True):
-            return self._mte_symm_bytes
+        if self._mixed_view:
+            return self._mte_symm_bytes + self._urma_symm_bytes
         return self._runtime.native.capacity
 
     @property
@@ -1744,35 +1546,34 @@ class SymmBuffer:
     def _check_ready(self):
         if self._destroyed:
             raise RuntimeError("SymmBuffer has been destroyed")
-        if self._ll_registration_failed:
-            raise RuntimeError("LL child registration failed; destroy and recreate the base SymmBuffer")
         self._runtime.ensure_alive()
 
     def destroy(self):
         with self._lock:
             if self._destroyed:
                 return
-            if self._attached:
-                raise RuntimeError("Destroy the attached buffer before its base")
-            seen = set()
-            plans = []
-            if self._plan is not None:
-                plans.append(self._plan)
-            if getattr(self, "_urma_anchor", None) is not None:
-                plans.append(self._urma_anchor)
-            if hasattr(self, "_plans_by_key"):
-                plans.extend(self._plans_by_key.values())
-            if hasattr(self, "_graph_plans"):
-                plans.extend(self._graph_plans.values())
-            for p in plans:
-                if id(p) not in seen:
-                    seen.add(id(p))
-                    if hasattr(p, "release_urma_channels"):
-                        p.release_urma_channels()
             self._clear_layer_resources()
             self._prepared_protocol = None
 
+    def _release_urma_channels(self):
+        seen = set()
+        plans = []
+        if self._plan is not None:
+            plans.append(self._plan)
+        if getattr(self, "_urma_anchor", None) is not None:
+            plans.append(self._urma_anchor)
+        if hasattr(self, "_plans_by_key"):
+            plans.extend(self._plans_by_key.values())
+        if hasattr(self, "_graph_plans"):
+            plans.extend(self._graph_plans.values())
+        for p in plans:
+            if id(p) not in seen:
+                seen.add(id(p))
+                if hasattr(p, "release_urma_channels"):
+                    p.release_urma_channels()
+
     def _clear_layer_resources(self):
+        self._release_urma_channels()
         self._plan = self._plan_bs = self._plan_key = None
         if hasattr(self, "_plans_by_key"):
             self._plans_by_key.clear()
@@ -1785,18 +1586,7 @@ class SymmBuffer:
         if self._workspace_peers is not None:
             self._workspace_peers.discard(self)
             self._workspace_peers = None
-        base = getattr(self, "_shared_base", None)
-        if base is not None and base._attached:
-            base._workspace_peers = None
-            if base._plan is not None and base.mma_type != "bf16xbf16":
-                # A child forward may have overwritten the parent's primed rows.
-                base._plan.disable_compute_replay()
-            if self._ll_draft:
-                base._ll_heap_end = base._mte_symm_bytes
-                base._fallback_bytes = self._base_fallback_bytes
-            base._attached = False
-        self._shared_base = None
-        if getattr(self, "_owns_runtime", not self._ll_view):
+        if not self._mixed_view:
             self._runtime.close()
         self._shared_workspace = None
         self._fallback_workspace = None
