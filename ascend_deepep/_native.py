@@ -30,7 +30,12 @@ def _preload_dynamic_device_libraries(directory, info):
     import ctypes
 
     with _shmem_lock:
-        libraries = [directory / name for name in ("libdeepep_kernels.so", "libdeepep_clos_kernels.so")]
+        names = (
+            ("libdeepep_kernels.so",)
+            if info.get("arch") == "Ascend910_93"
+            else ("libdeepep_kernels.so", "libdeepep_clos_kernels.so")
+        )
+        libraries = [directory / name for name in names]
         for path in libraries:
             if not path.is_file():
                 raise ImportError(f"Missing dynamic SHMEM device library: {path}; rebuild DeepEP")

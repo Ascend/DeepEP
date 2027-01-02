@@ -343,6 +343,7 @@ def test_sdist_requires_deepjit_only_for_runtime_compilation(build, tmp_path, mo
     monkeypatch.setattr(build, "ROOT", tmp_path)
     monkeypatch.setattr(build.sdist, "run", lambda self: "sdist")
     command = build.SourceDistribution(Distribution())
+    monkeypatch.setenv("DEEPEP_NPU_ARCH", "Ascend950")
     monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", "OFF")
     monkeypatch.delenv("DEEPEP_DISPATCH_JIT", raising=False)
     assert command.run() == "sdist"
@@ -354,6 +355,8 @@ def test_sdist_requires_deepjit_only_for_runtime_compilation(build, tmp_path, mo
     monkeypatch.setenv("DEEPEP_BUILD_MEGAMOE", "ON")
     with pytest.raises(RuntimeError, match="DeepJIT and fmt headers"):
         command.run()
+    monkeypatch.setenv("DEEPEP_NPU_ARCH", "Ascend910_93")
+    assert command.run() == "sdist"
 
 
 @pytest.mark.parametrize(
@@ -733,6 +736,7 @@ def test_aot_skip_build_rejects_stale_jit_staging(build, monkeypatch, tmp_path, 
 def test_skip_build_install_preserves_direct_aot_library(build, monkeypatch, tmp_path, side):
     from setuptools import Distribution
 
+    monkeypatch.setenv("DEEPEP_NPU_ARCH", "Ascend950")
     command = build.CheckedInstallLib(Distribution())
     command.build_dir = str(tmp_path / "build")
     command.install_dir = str(tmp_path / "install")

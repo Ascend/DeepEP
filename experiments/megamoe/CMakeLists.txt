@@ -2,6 +2,11 @@
 # Modified by SimpleBright_Man 2026
 
 # MegaMoE is an optional Torch-bound extension. The core _C keeps its original ABI.
+if(DEEPEP_NPU_ARCH STREQUAL "Ascend910_93")
+    add_subdirectory(a3)
+    return()
+endif()
+
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Headers.cmake")
 ascend_deepep_find_mega_moe_headers()
 find_program(BISHENG bisheng PATHS "${ASCEND_HOME_PATH}/tools/bisheng_compiler/bin" NO_DEFAULT_PATH REQUIRED)

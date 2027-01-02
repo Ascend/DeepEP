@@ -24,16 +24,22 @@ def build(root=ROOT, *, rebuild_shmem=False):
     if platform.system() != "Linux" or sys.version_info < (3, 11):
         raise RuntimeError("Build requires Linux and Python >= 3.11")
     lock = json.loads((root / "dependencies.lock.json").read_text(encoding="utf-8"))
-    cann_version(lock["cann_version"])
     env = dict(os.environ)
-    env.setdefault("DEEPEP_NPU_ARCH", lock["target"])
+    sys.path.insert(0, str(ROOT))
+    from build_support import build_configuration, resolve_npu_arch
+
+    env["DEEPEP_NPU_ARCH"] = env.get("DEEPEP_NPU_ARCH") or "auto"
+    arch = resolve_npu_arch(env)
+    env["DEEPEP_NPU_ARCH"] = arch
+    is_a3 = arch == "Ascend910_93"
+    cann_version("8.0.0" if is_a3 else lock["cann_version"])
     env.setdefault("DEEPEP_BUILD_MEGAMOE", "ON")
-    env.setdefault("DEEPEP_MEGAMOE_TIMER", env["DEEPEP_BUILD_MEGAMOE"])
+    env.setdefault("DEEPEP_MEGAMOE_TIMER", "OFF" if is_a3 else env["DEEPEP_BUILD_MEGAMOE"])
     beta, timer = env["DEEPEP_BUILD_MEGAMOE"], env["DEEPEP_MEGAMOE_TIMER"]
     if beta not in {"ON", "OFF"} or timer not in {"ON", "OFF"} or (beta == "OFF" and timer == "ON"):
         raise ValueError("Build options must be ON/OFF; timer requires MegaMoE")
-    if env["DEEPEP_NPU_ARCH"] != lock["target"]:
-        raise ValueError(f"This build requires {lock['target']}")
+    if is_a3 and timer == "ON":
+        raise ValueError("DEEPEP_MEGAMOE_TIMER=ON requires DEEPEP_NPU_ARCH=Ascend950")
     for tool in ("git", "bash", "cmake", env.get("CXX", "c++")):
         if not shutil.which(tool):
             raise RuntimeError(f"Required build tool not found: {tool}")
@@ -76,14 +82,11 @@ def build(root=ROOT, *, rebuild_shmem=False):
         submodule("catlass", lock["megamoe"]["catlass_revision"])
     run([sys.executable, "-m", "pip", "install", "-r", str(root / "requirements-build.txt")])
     if "SHMEM_ROOT" not in env:
-        prepare(root, rebuild=rebuild_shmem, if_needed=True)
+        prepare(root, rebuild=rebuild_shmem, if_needed=True, soc_type=arch)
         env["SHMEM_ROOT"] = str(root / "third-party/shmem/install/shmem")
     env.setdefault("CATLASS_ROOT", str(root / "third-party/catlass"))
     env["LD_LIBRARY_PATH"] = str(Path(env["SHMEM_ROOT"]) / "lib") + ":" + env.get("LD_LIBRARY_PATH", "")
     # 复用与外部 SDK 同样走原有完整预检，主构建仍只有一个 CMake/wheel 路径。
-    sys.path.insert(0, str(ROOT))
-    from build_support import build_configuration
-
     build_configuration(env)
     (root / "dist").mkdir(exist_ok=True)
     wheel_dir = Path(tempfile.mkdtemp(prefix="build-", dir=root / "dist"))

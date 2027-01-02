@@ -8,12 +8,14 @@
 #include <pybind11/stl.h>
 #include "runtime/instances.hpp"
 
+#ifndef DEEPEP_TARGET_A3
 #include "ops/notify.hpp"
 #include "ops/dispatch.hpp"
 #include "ops/combine.hpp"
 #include "ops/low_latency.hpp"
 #ifndef DEEPEP_DISPATCH_AOT
 #include "kernels/dispatch/jit_launcher.hpp"
+#endif
 #endif
 
 namespace py = pybind11;
@@ -137,8 +139,12 @@ PYBIND11_MODULE(_C, module)
                py::call_guard<py::gil_scoped_release>());
 #endif
 
+#ifndef DEEPEP_TARGET_A3
     deepep::bind_notify(module);
     deepep::bind_dispatch(module);
     deepep::bind_combine(module);
     deepep::bind_low_latency(module);
+#else
+    module.attr("target_arch") = "Ascend910_93";
+#endif
 }
